@@ -1,0 +1,32 @@
+{
+  "Server": {
+    "BindAddress": "127.0.0.1",
+    "Port": 8080,
+    "WorkerThreads": 0,
+    "MaxRequestBytes": 67108864,
+    "DefaultDatabase": "Planning"
+  },
+  "Logging": {
+    "Directory": "../logs",
+    "Level": "info",
+    "Console": true
+  },
+  "Databases": [
+    {
+      "Name": "Planning",
+      "Storage": {
+        "DataDirectory": "../data/Planning",
+        "SyncMode": "Always",
+        "LogSegmentBytes": 268435456,
+        "CheckpointAfterLogBytes": 1073741824
+      },
+      "Engine": { "ConsolidationCacheEntries": 1048576 }
+    },
+    {
+      "Name": "Actuals",
+      "Storage": {
+        "DataDirectory": "../data/Actuals"
+      }
+    }
+  ]
+}

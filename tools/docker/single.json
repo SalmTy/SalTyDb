@@ -1,0 +1,11 @@
+{
+  "Server": { "BindAddress": "0.0.0.0", "Port": 8080 },
+  "Logging": { "Directory": "/var/lib/saltydb/logs", "Level": "info", "Console": true },
+  "Databases": [
+    {
+      "Name": "SalTyDB",
+      "Storage": { "DataDirectory": "/var/lib/saltydb/data" },
+      "Security": { "Mode": "Basic", "AdminUser": "Admin" }
+    }
+  ]
+}

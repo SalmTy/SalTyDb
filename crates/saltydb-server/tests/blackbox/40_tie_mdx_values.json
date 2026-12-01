@@ -1,0 +1,4667 @@
+{
+  "description": "Value expressions of queries: empty cells in arithmetic and comparison, text, conditions, aggregates and statistics at their edges, properties, levels, formats, cell properties, axes, slicers, errors. Captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "setup: dimension zzTieP",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieP",
+        "Hierarchies": [
+          {
+            "Name": "zzTieP",
+            "Elements": [
+              {
+                "Name": "All",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Fruit",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "apple",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "pear",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "fig",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Veg",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "leek",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "loose",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Mix",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Empty",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "All",
+                "ComponentName": "Fruit",
+                "Weight": 1
+              },
+              {
+                "ParentName": "All",
+                "ComponentName": "Veg",
+                "Weight": 1
+              },
+              {
+                "ParentName": "All",
+                "ComponentName": "loose",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "apple",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "pear",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "fig",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Veg",
+                "ComponentName": "leek",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Mix",
+                "ComponentName": "apple",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Mix",
+                "ComponentName": "leek",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieT",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieT",
+        "Hierarchies": [
+          {
+            "Name": "zzTieT",
+            "Elements": [
+              {
+                "Name": "Year",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "H1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Q1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jan",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Feb",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Mar",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Q2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Apr",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "May",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Jun",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "H2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Q3",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jul",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Year",
+                "ComponentName": "H1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Year",
+                "ComponentName": "H2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H1",
+                "ComponentName": "Q1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H1",
+                "ComponentName": "Q2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Jan",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Feb",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Mar",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "Apr",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "May",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "Jun",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H2",
+                "ComponentName": "Q3",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q3",
+                "ComponentName": "Jul",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieM",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieM",
+        "Hierarchies": [
+          {
+            "Name": "zzTieM",
+            "Elements": [
+              {
+                "Name": "qty",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "amt",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "note",
+                "Type": "String"
+              },
+              {
+                "Name": "net",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "net",
+                "ComponentName": "amt",
+                "Weight": 1
+              },
+              {
+                "ParentName": "net",
+                "ComponentName": "qty",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieC",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieC",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieP')",
+          "Dimensions('zzTieT')",
+          "Dimensions('zzTieM')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Col",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Col",
+        "Type": "String"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ord",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ord",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ali",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ali",
+        "Type": "Alias"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attributes",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieP')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "red"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "green"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "green"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('Fruit')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "mixed"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 3
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ali')"
+              ]
+            }
+          ],
+          "Value": "Pomme"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ali')"
+              ]
+            }
+          ],
+          "Value": "Lauch"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 20
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Apr')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 5
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Mar')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 7
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('May')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": -4
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 8
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('loose')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 100
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 50
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 64
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "first"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "last"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('All')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Year')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "all"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "an empty cell plus, minus, times and divided by a number",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieM].[zzTieM].[amt] + 1 MEMBER [zzTieM].[zzTieM].[x2] AS 1 - [zzTieM].[zzTieM].[amt] MEMBER [zzTieM].[zzTieM].[x3] AS [zzTieM].[zzTieM].[amt] * 5 MEMBER [zzTieM].[zzTieM].[x4] AS 5 / [zzTieM].[zzTieM].[amt] MEMBER [zzTieM].[zzTieM].[x5] AS [zzTieM].[zzTieM].[amt] / 5 SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4],[zzTieM].[zzTieM].[x5]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[fig],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "empty cells with each other",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieM].[zzTieM].[qty] + [zzTieM].[zzTieM].[amt] MEMBER [zzTieM].[zzTieM].[x2] AS [zzTieM].[zzTieM].[qty] * [zzTieM].[zzTieM].[amt] MEMBER [zzTieM].[zzTieM].[x3] AS [zzTieM].[zzTieM].[qty] - [zzTieM].[zzTieM].[amt] MEMBER [zzTieM].[zzTieM].[x4] AS [zzTieM].[zzTieM].[qty] / [zzTieM].[zzTieM].[amt] SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[fig],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "comparisons of empty cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF([zzTieM].[zzTieM].[amt] = 0, 1, 2) MEMBER [zzTieM].[zzTieM].[x2] AS IIF([zzTieM].[zzTieM].[amt] > -1, 1, 2) MEMBER [zzTieM].[zzTieM].[x3] AS IIF([zzTieM].[zzTieM].[amt] = NULL, 1, 2) MEMBER [zzTieM].[zzTieM].[x4] AS IIF([zzTieM].[zzTieM].[amt] <> 0, 1, 2) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[fig],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a negative sign before a cell and brackets",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS -[zzTieM].[zzTieM].[qty] MEMBER [zzTieM].[zzTieM].[x2] AS -([zzTieM].[zzTieM].[qty] + 1) MEMBER [zzTieM].[zzTieM].[x3] AS 2 - -[zzTieM].[zzTieM].[qty] SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -10
+            },
+            {
+              "Ordinal": 1,
+              "Value": -11
+            },
+            {
+              "Ordinal": 2,
+              "Value": 12
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "precedence of the operators",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 2 + 3 * 4 MEMBER [zzTieM].[zzTieM].[x2] AS (2 + 3) * 4 MEMBER [zzTieM].[zzTieM].[x3] AS 10 - 4 - 3 MEMBER [zzTieM].[zzTieM].[x4] AS 2 * 3 / 4 MEMBER [zzTieM].[zzTieM].[x5] AS 100 / 10 / 5 SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4],[zzTieM].[zzTieM].[x5]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 14
+            },
+            {
+              "Ordinal": 1,
+              "Value": 20
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1.5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "numbers written with points and exponents",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS .5 + 1 MEMBER [zzTieM].[zzTieM].[x2] AS 1.25 MEMBER [zzTieM].[zzTieM].[x3] AS 1e3 SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1.5
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1.25
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "IIF without a value",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF(1 = 2, 5, NULL) MEMBER [zzTieM].[zzTieM].[x2] AS IIF(1 = 1, [zzTieM].[zzTieM].[qty], 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "IIF of text",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF([zzTieM].[zzTieM].[qty] > 5, \"many\", \"few\") MEMBER [zzTieM].[zzTieM].[x2] AS IIF([zzTieM].[zzTieM].[note] = \"first\", 1, 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "many"
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "CASE without ELSE",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS CASE WHEN [zzTieM].[zzTieM].[qty] = 1 THEN 5 END MEMBER [zzTieM].[zzTieM].[x2] AS CASE WHEN [zzTieM].[zzTieM].[qty] = 10 THEN 5 END SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "CASE takes the first branch that holds",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS CASE WHEN [zzTieM].[zzTieM].[qty] > 1 THEN 1 WHEN [zzTieM].[zzTieM].[qty] > 5 THEN 2 ELSE 3 END SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "simple CASE of text",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS CASE [zzTieM].[zzTieM].[note] WHEN \"none\" THEN 1 WHEN \"first\" THEN 2 ELSE 3 END SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "COALESCEEMPTY of several",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS COALESCEEMPTY([zzTieM].[zzTieM].[amt], [zzTieM].[zzTieM].[qty], 7) MEMBER [zzTieM].[zzTieM].[x2] AS COALESCEEMPTY(NULL, NULL, 7) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[pear],[zzTieT].[zzTieT].[Mar])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ISEMPTY of cells, nothing and of a calculated member",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF(ISEMPTY([zzTieM].[zzTieM].[amt]), 1, 0) MEMBER [zzTieM].[zzTieM].[x2] AS IIF(ISEMPTY([zzTieM].[zzTieM].[qty]), 1, 0) MEMBER [zzTieM].[zzTieM].[x3] AS IIF(ISEMPTY(NULL), 1, 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[pear],[zzTieT].[zzTieT].[Mar])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text put together",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS \"a\" + \"b\" MEMBER [zzTieM].[zzTieM].[x2] AS [zzTieM].[zzTieM].[note] + \"!\" SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "ab"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "first!"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "LEFT, RIGHT and their edges",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS LEFT(\"abc\", 2) MEMBER [zzTieM].[zzTieM].[x2] AS RIGHT(\"abc\", 2) MEMBER [zzTieM].[zzTieM].[x3] AS LEFT(\"abc\", 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "ab"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "bc"
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "LEN, UCASE and LCASE",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS LEN(\"abcd\") MEMBER [zzTieM].[zzTieM].[x2] AS UCASE(\"aB1\") MEMBER [zzTieM].[zzTieM].[x3] AS LCASE(\"aB1\") MEMBER [zzTieM].[zzTieM].[x4] AS LEN(\"\") SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 4
+            },
+            {
+              "Ordinal": 1,
+              "Value": "AB1"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "ab1"
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "INSTR of text that is there and not",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS INSTR(\"abcabc\", \"c\") MEMBER [zzTieM].[zzTieM].[x2] AS INSTR(\"abc\", \"z\") SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "INSTR with a start",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS INSTR(4, \"abcabc\", \"c\") SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "VAL of text",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS VAL(\"12.5\") SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 12.5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "VAL of text that goes on after the number",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS VAL(\"7x\") SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "STRTOVALUE",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS STRTOVALUE(\"3\") + 1 SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the name of the parent of a root",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS \"[\" + [zzTieP].[zzTieP].CurrentMember.Parent.Name + \"]\" SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[All],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "level numbers and names",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieT].[zzTieT].CurrentMember.Level.Ordinal MEMBER [zzTieM].[zzTieM].[x2] AS [zzTieT].[zzTieT].CurrentMember.Level.Name MEMBER [zzTieM].[zzTieM].[x3] AS [zzTieT].[zzTieT].Levels.Count SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3
+            },
+            {
+              "Ordinal": 1,
+              "Value": "level003"
+            },
+            {
+              "Ordinal": 2,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "properties: text, number, unset, none",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieP].[zzTieP].CurrentMember.Properties(\"Col\") MEMBER [zzTieM].[zzTieM].[x2] AS [zzTieP].[zzTieP].CurrentMember.Properties(\"Ord\") MEMBER [zzTieM].[zzTieM].[x3] AS [zzTieP].[zzTieP].CurrentMember.Properties(\"Ord\", TYPED) + 1 MEMBER [zzTieM].[zzTieM].[x4] AS \"[\" + [zzTieP].[zzTieP].CurrentMember.Properties(\"NoSuch\") + \"]\" SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "red"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "3.000000"
+            },
+            {
+              "Ordinal": 2,
+              "Value": 4
+            },
+            {
+              "Ordinal": 3,
+              "Value": "[]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a property of an element that has none",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS \"[\" + [zzTieP].[zzTieP].[fig].Properties(\"Col\") + \"]\" MEMBER [zzTieM].[zzTieM].[x2] AS \"[\" + [zzTieP].[zzTieP].[loose].Properties(\"Ord\") + \"]\" SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[]"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "[]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the caption by alias property",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieP].[zzTieP].CurrentMember.Properties(\"Ali\") MEMBER [zzTieM].[zzTieM].[x2] AS [zzTieP].[zzTieP].[fig].Properties(\"Ali\") SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "Pomme"
+            },
+            {
+              "Ordinal": 1,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "counts of sets",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Count({[zzTieP].[zzTieP].[Fruit].Children}) MEMBER [zzTieM].[zzTieM].[x2] AS Count({[zzTieP].[zzTieP].[Fruit].Children}, EXCLUDEEMPTY) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3
+            },
+            {
+              "Ordinal": 1,
+              "Value": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Sum over a set, of an expression, of nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Sum({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS Sum({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty] * 2 + 1) MEMBER [zzTieM].[zzTieM].[x3] AS Sum({}, [zzTieM].[zzTieM].[qty]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 20
+            },
+            {
+              "Ordinal": 1,
+              "Value": 43
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Min and Max with empty and negative cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Min({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS Max({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x3] AS Min({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[amt]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Year])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -4
+            },
+            {
+              "Ordinal": 1,
+              "Value": 35
+            },
+            {
+              "Ordinal": 2,
+              "Value": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Median of an even and an odd count",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Median({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear]}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS Median({[zzTieP].[zzTieP].[Fruit].Children, [zzTieP].[zzTieP].[leek]}, [zzTieM].[zzTieM].[qty]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Year])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 26
+            },
+            {
+              "Ordinal": 1,
+              "Value": 13
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Stddev and Variance, the other spellings",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Stddev({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS StddevP({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x3] AS Variance({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x4] AS VarianceP({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Year])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 19.519221295943137
+            },
+            {
+              "Ordinal": 1,
+              "Value": 15.937377450509228
+            },
+            {
+              "Ordinal": 2,
+              "Value": 381
+            },
+            {
+              "Ordinal": 3,
+              "Value": 254
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Stdev of one value",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Stdev({[zzTieP].[zzTieP].[apple]}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS Var({[zzTieP].[zzTieP].[apple]}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x3] AS StdevP({[zzTieP].[zzTieP].[apple]}, [zzTieM].[zzTieM].[qty]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Covariance and CovarianceN",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Covariance({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear], [zzTieP].[zzTieP].[leek]}, [zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[amt]) MEMBER [zzTieM].[zzTieM].[x2] AS CovarianceN({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear], [zzTieP].[zzTieP].[leek]}, [zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[amt]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Rank in a set, of what is not in it, in a set with duplicates",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Rank([zzTieP].[zzTieP].[pear], {[zzTieP].[zzTieP].[Fruit].Children}) MEMBER [zzTieM].[zzTieM].[x2] AS Rank([zzTieP].[zzTieP].[leek], {[zzTieP].[zzTieP].[Fruit].Children}) MEMBER [zzTieM].[zzTieM].[x3] AS Rank([zzTieP].[zzTieP].[fig], {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig]}) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 2
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Rank by a value with ties",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Rank([zzTieP].[zzTieP].[fig], {[zzTieP].[zzTieP].[Fruit].Children}, [zzTieC].([zzTieT].[zzTieT].[Jan], [zzTieM].[zzTieM].[qty])) MEMBER [zzTieM].[zzTieM].[x2] AS Rank([zzTieP].[zzTieP].[pear], {[zzTieP].[zzTieP].[Fruit].Children}, [zzTieC].([zzTieT].[zzTieT].[Jan], [zzTieM].[zzTieM].[qty])) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "IsLeaf, IsAncestor, IsSibling and IsGeneration as values",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF(IsLeaf([zzTieP].[zzTieP].[apple]), 1, 0) MEMBER [zzTieM].[zzTieM].[x2] AS IIF(IsAncestor([zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[apple]), 1, 0) MEMBER [zzTieM].[zzTieM].[x3] AS IIF(IsAncestor([zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[All]), 1, 0) MEMBER [zzTieM].[zzTieM].[x4] AS IIF(IsSibling([zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[apple]), 1, 0) MEMBER [zzTieM].[zzTieM].[x5] AS IIF(IsGeneration([zzTieP].[zzTieP].[Fruit], 1), 1, 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4],[zzTieM].[zzTieM].[x5]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Generate makes text of a set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Generate({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieP].[zzTieP].CurrentMember.Name, \"-\") SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "apple-pear-fig"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a tuple of other dimensions takes the rest from the query",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS ([zzTieT].[zzTieT].[Feb], [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS ([zzTieP].[zzTieP].[All], [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x3] AS ([zzTieP].[zzTieP].[All], [zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 20
+            },
+            {
+              "Ordinal": 1,
+              "Value": 21
+            },
+            {
+              "Ordinal": 2,
+              "Value": 59
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a tuple in brackets of one member",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS ([zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS (([zzTieM].[zzTieM].[qty]) + ([zzTieM].[zzTieM].[amt])) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": 110
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a share of the parent at the root",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieM].[zzTieM].[qty] / ([zzTieM].[zzTieM].[qty], [zzTieP].[zzTieP].CurrentMember.Parent) SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[All],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the cell of the member before, at the first",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS ([zzTieM].[zzTieM].[qty], [zzTieT].[zzTieT].CurrentMember.PrevMember) SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a value of a text cell in arithmetic",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieM].[zzTieM].[note] * 2 SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a number added to a text cell",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieM].[zzTieM].[note] + 1 SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text compared with a number",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF([zzTieM].[zzTieM].[note] = 5, 1, 0) MEMBER [zzTieM].[zzTieM].[x2] AS IIF([zzTieM].[zzTieM].[qty] = \"10\", 1, 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text compared without regard to case",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF([zzTieM].[zzTieM].[note] = \"FIRST\", 1, 0) MEMBER [zzTieM].[zzTieM].[x2] AS IIF(\"a\" < \"b\", 1, 0) MEMBER [zzTieM].[zzTieM].[x3] AS IIF(\"B\" < \"a\", 1, 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "AND, OR, XOR and NOT",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF(1 = 1 AND 1 = 2, 1, 0) MEMBER [zzTieM].[zzTieM].[x2] AS IIF(1 = 1 OR 1 = 2, 1, 0) MEMBER [zzTieM].[zzTieM].[x3] AS IIF(1 = 1 XOR 2 = 2, 1, 0) MEMBER [zzTieM].[zzTieM].[x4] AS IIF(NOT 1 = 2, 1, 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "AND binds tighter than OR",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS IIF(1 = 1 OR 1 = 1 AND 1 = 2, 1, 0) MEMBER [zzTieM].[zzTieM].[x2] AS IIF((1 = 1 OR 1 = 1) AND 1 = 2, 1, 0) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "division by zero and by an empty cell",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 1 / 0 MEMBER [zzTieM].[zzTieM].[x2] AS 0 / 0 MEMBER [zzTieM].[zzTieM].[x3] AS [zzTieM].[zzTieM].[qty] / ([zzTieM].[zzTieM].[qty] - [zzTieM].[zzTieM].[qty]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an attribute of the current member, by shorthand",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS [zzTieP].[zzTieP].[Col] MEMBER [zzTieM].[zzTieM].[x2] AS [zzTieP].[zzTieP].CurrentMember.Parent.Properties(\"Col\") SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "red"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "mixed"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Aggregate of leaves and of nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS Aggregate({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieM].[zzTieM].[qty]) MEMBER [zzTieM].[zzTieM].[x2] AS Aggregate({[zzTieT].[zzTieT].[Jan], [zzTieT].[zzTieT].[Feb]}, [zzTieM].[zzTieM].[qty]) SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 20
+            },
+            {
+              "Ordinal": 1,
+              "Value": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "formats of whole numbers and decimals",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 1234.567, FORMAT_STRING = '0' MEMBER [zzTieM].[zzTieM].[x2] AS 1234.567, FORMAT_STRING = '#,##0' MEMBER [zzTieM].[zzTieM].[x3] AS 1234.567, FORMAT_STRING = '#,##0.0' MEMBER [zzTieM].[zzTieM].[x4] AS 0.5, FORMAT_STRING = '0.000' SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3],[zzTieM].[zzTieM].[x4]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1234.567,
+              "FormatString": "0",
+              "FormattedValue": "1235"
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1234.567,
+              "FormatString": "#,##0",
+              "FormattedValue": "1,235"
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1234.567,
+              "FormatString": "#,##0.0",
+              "FormattedValue": "1,234.6"
+            },
+            {
+              "Ordinal": 3,
+              "Value": 0.5,
+              "FormatString": "0.000",
+              "FormattedValue": "0.500"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a format with optional decimals",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 0.5, FORMAT_STRING = '#.##' SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 0.5,
+              "FormatString": "#.##",
+              "FormattedValue": "0.5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "formats of percents",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 0.256, FORMAT_STRING = '0%' MEMBER [zzTieM].[zzTieM].[x2] AS 0.256, FORMAT_STRING = '0.0%' MEMBER [zzTieM].[zzTieM].[x3] AS -0.05, FORMAT_STRING = '0.00%' SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 0.256,
+              "FormatString": "0%",
+              "FormattedValue": "26%"
+            },
+            {
+              "Ordinal": 1,
+              "Value": 0.256,
+              "FormatString": "0.0%",
+              "FormattedValue": "25.6%"
+            },
+            {
+              "Ordinal": 2,
+              "Value": -0.05,
+              "FormatString": "0.00%",
+              "FormattedValue": "-5.00%"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "formats of negative numbers",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS -1234.5, FORMAT_STRING = '#,##0.00' MEMBER [zzTieM].[zzTieM].[x2] AS -0.004, FORMAT_STRING = '0.00' MEMBER [zzTieM].[zzTieM].[x3] AS -5, FORMAT_STRING = '0' SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2],[zzTieM].[zzTieM].[x3]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -1234.5,
+              "FormatString": "#,##0.00",
+              "FormattedValue": "-1,234.50"
+            },
+            {
+              "Ordinal": 1,
+              "Value": -0.004,
+              "FormatString": "0.00",
+              "FormattedValue": "0.00"
+            },
+            {
+              "Ordinal": 2,
+              "Value": -5,
+              "FormatString": "0",
+              "FormattedValue": "-5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "formats with sections",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 5, FORMAT_STRING = '0.0;(0.0)' MEMBER [zzTieM].[zzTieM].[x2] AS -5, FORMAT_STRING = '0.0;(0.0)' SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 5,
+              "FormatString": "0.0;(0.0)",
+              "FormattedValue": "5.0"
+            },
+            {
+              "Ordinal": 1,
+              "Value": -5,
+              "FormatString": "0.0;(0.0)",
+              "FormattedValue": "(5.0)"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "formats with text around the number",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 5, FORMAT_STRING = '$#,##0.00' SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 5,
+              "FormatString": "$#,##0.00",
+              "FormattedValue": "$5.00"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a format of text and of nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS \"txt\", FORMAT_STRING = '0.00' MEMBER [zzTieM].[zzTieM].[x2] AS NULL, FORMAT_STRING = '0.0' SELECT {[zzTieM].[zzTieM].[x1],[zzTieM].[zzTieM].[x2]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "txt",
+              "FormatString": "0.00",
+              "FormattedValue": "txt"
+            },
+            {
+              "Ordinal": 1,
+              "Value": null,
+              "FormatString": "0.0",
+              "FormattedValue": "0.0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "no format",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 3.14159 SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3.14159,
+              "FormatString": "0.00",
+              "FormattedValue": "3.14"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an empty format",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue,FormatString)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[x1] AS 3.14159, FORMAT_STRING = '' SELECT {[zzTieM].[zzTieM].[x1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3.14159,
+              "FormatString": "0.00",
+              "FormattedValue": "3.14"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NON EMPTY of both axes drops what is empty",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT NON EMPTY {[zzTieT].[zzTieT].Levels(3).Members} ON 0, NON EMPTY {[zzTieP].[zzTieP].[Fruit].Children, [zzTieP].[zzTieP].[loose]} ON 1 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 5,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Feb"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Mar"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "Apr"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "May"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 4,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "pear"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "fig"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "loose"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": 20
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 5
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 10
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": 7
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": null
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": -4
+            },
+            {
+              "Ordinal": 15,
+              "Value": null
+            },
+            {
+              "Ordinal": 16,
+              "Value": 2
+            },
+            {
+              "Ordinal": 17,
+              "Value": null
+            },
+            {
+              "Ordinal": 18,
+              "Value": null
+            },
+            {
+              "Ordinal": 19,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NON EMPTY of a crossjoin",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT NON EMPTY {[zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[amt]} ON 0, NON EMPTY {[zzTieP].[zzTieP].Members} * {[zzTieT].[zzTieT].[Jan], [zzTieT].[zzTieT].[May]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "amt"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 12,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "All"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "All"
+                    },
+                    {
+                      "Name": "May"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Fruit"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "Fruit"
+                    },
+                    {
+                      "Name": "May"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "pear"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "fig"
+                    },
+                    {
+                      "Name": "May"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "Veg"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "leek"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 9,
+                  "Members": [
+                    {
+                      "Name": "Mix"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 10,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 11,
+                  "Members": [
+                    {
+                      "Name": "leek"
+                    },
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 21
+            },
+            {
+              "Ordinal": 1,
+              "Value": 130
+            },
+            {
+              "Ordinal": 2,
+              "Value": -4
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": 20
+            },
+            {
+              "Ordinal": 5,
+              "Value": 130
+            },
+            {
+              "Ordinal": 6,
+              "Value": -4
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": 10
+            },
+            {
+              "Ordinal": 9,
+              "Value": 100
+            },
+            {
+              "Ordinal": 10,
+              "Value": 10
+            },
+            {
+              "Ordinal": 11,
+              "Value": 30
+            },
+            {
+              "Ordinal": 12,
+              "Value": -4
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": 1
+            },
+            {
+              "Ordinal": 15,
+              "Value": null
+            },
+            {
+              "Ordinal": 16,
+              "Value": 1
+            },
+            {
+              "Ordinal": 17,
+              "Value": null
+            },
+            {
+              "Ordinal": 18,
+              "Value": 9
+            },
+            {
+              "Ordinal": 19,
+              "Value": 100
+            },
+            {
+              "Ordinal": 20,
+              "Value": 10
+            },
+            {
+              "Ordinal": 21,
+              "Value": 100
+            },
+            {
+              "Ordinal": 22,
+              "Value": 1
+            },
+            {
+              "Ordinal": 23,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NON EMPTY over text cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT NON EMPTY {[zzTieT].[zzTieT].Members} ON 0, NON EMPTY {[zzTieP].[zzTieP].Members} ON 1 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[note])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 3,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Jul"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 5,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "All"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "leek"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "leek"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "note"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "all"
+            },
+            {
+              "Ordinal": 1,
+              "Value": ""
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": ""
+            },
+            {
+              "Ordinal": 4,
+              "Value": "first"
+            },
+            {
+              "Ordinal": 5,
+              "Value": ""
+            },
+            {
+              "Ordinal": 6,
+              "Value": ""
+            },
+            {
+              "Ordinal": 7,
+              "Value": ""
+            },
+            {
+              "Ordinal": 8,
+              "Value": "last"
+            },
+            {
+              "Ordinal": 9,
+              "Value": ""
+            },
+            {
+              "Ordinal": 10,
+              "Value": "first"
+            },
+            {
+              "Ordinal": 11,
+              "Value": ""
+            },
+            {
+              "Ordinal": 12,
+              "Value": ""
+            },
+            {
+              "Ordinal": 13,
+              "Value": ""
+            },
+            {
+              "Ordinal": 14,
+              "Value": "last"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NON EMPTY over a total whose parts cancel",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0, NON EMPTY {[zzTieP].[zzTieP].[Mix], [zzTieP].[zzTieP].[Veg], [zzTieP].[zzTieP].[Empty]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jul])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Mix"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Veg"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jul"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -8
+            },
+            {
+              "Ordinal": 1,
+              "Value": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "every cell empty under NON EMPTY",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[amt]} ON 0, NON EMPTY {[zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[loose]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[May])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "amt"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 0,
+              "Tuples": []
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "May"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": []
+        }
+      }
+    },
+    {
+      "name": "one axis only",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[amt]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "amt"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "All"
+                    },
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 59
+            },
+            {
+              "Ordinal": 1,
+              "Value": 244
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "three axes by name",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON COLUMNS, {[zzTieP].[zzTieP].[apple]} ON ROWS, {[zzTieT].[zzTieT].[Jan], [zzTieT].[zzTieT].[Feb]} ON PAGES FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Feb"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": 20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the rows before the columns",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[leek]} ON ROWS, {[zzTieM].[zzTieM].[qty]} ON COLUMNS FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "leek"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 35
+            },
+            {
+              "Ordinal": 1,
+              "Value": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "axes 0 and 2 are refused",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0, {[zzTieP].[zzTieP].[apple]} ON 2 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "one axis twice is refused",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0, {[zzTieP].[zzTieP].[apple]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "a slicer of one member without brackets",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[apple]} ON 0 FROM [zzTieC] WHERE [zzTieM].[zzTieM].[amt]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "amt"
+                    },
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 150
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a slicer with a consolidated member",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[Fruit]} ON 0 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[H1],[zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Fruit"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "H1"
+                    },
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 48
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a slicer of a set of two members is refused or summed",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC] WHERE ({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "a set of the same member twice on an axis",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[apple]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    },
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 35
+            },
+            {
+              "Ordinal": 1,
+              "Value": 35
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "tuples on an axis",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {([zzTieP].[zzTieP].[apple], [zzTieT].[zzTieT].[Feb]), ([zzTieP].[zzTieP].[leek], [zzTieT].[zzTieT].[Jul])} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    },
+                    {
+                      "Name": "Feb"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "leek"
+                    },
+                    {
+                      "Name": "Jul"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 20
+            },
+            {
+              "Ordinal": 1,
+              "Value": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "tuples of one hierarchy in another order are refused",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {([zzTieP].[zzTieP].[apple], [zzTieT].[zzTieT].[Feb]), ([zzTieT].[zzTieT].[Jul], [zzTieP].[zzTieP].[leek])} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "weights in totals of totals",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[net], [zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[amt]} ON 0, {[zzTieP].[zzTieP].[Mix], [zzTieP].[zzTieP].[All]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Year])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 3,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "net"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "amt"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Mix"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "All"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 60
+            },
+            {
+              "Ordinal": 1,
+              "Value": 26
+            },
+            {
+              "Ordinal": 2,
+              "Value": 86
+            },
+            {
+              "Ordinal": 3,
+              "Value": 185
+            },
+            {
+              "Ordinal": 4,
+              "Value": 59
+            },
+            {
+              "Ordinal": 5,
+              "Value": 244
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "WITH SET used twice and in another set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH SET [zzS] AS {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[leek]} SET [zzU] AS {[zzS], [zzTieP].[zzTieP].[fig]} SELECT {[zzS]} ON 1, {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Year])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "leek"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 35
+            },
+            {
+              "Ordinal": 1,
+              "Value": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a calculated member on the rows",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieP].[zzTieP].[both] AS [zzTieP].[zzTieP].[apple] + [zzTieP].[zzTieP].[leek] SELECT {[zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[amt]} ON 0, {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[both]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Year])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "amt"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "both"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 35
+            },
+            {
+              "Ordinal": 1,
+              "Value": 150
+            },
+            {
+              "Ordinal": 2,
+              "Value": 44
+            },
+            {
+              "Ordinal": 3,
+              "Value": 214
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a calculated member that is not used",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[zz] AS 1 SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    },
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 35
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "two calculated members of one name",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[zz] AS 1 MEMBER [zzTieM].[zzTieM].[zz] AS 2 SELECT {[zzTieM].[zzTieM].[zz]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "a calculated member with the name of an element",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieM].[zzTieM].[qty] AS 1 SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "a calculated member of a hierarchy on no axis",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzTieT].[zzTieT].[zz] AS [zzTieT].[zzTieT].[Jan] + [zzTieT].[zzTieT].[Feb] SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[zz],[zzTieP].[zzTieP].[apple])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "zz"
+                    },
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a query in lower case with comments",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "select {[zzTieM].[zzTieM].[qty]} on columns /* the first */ , {[zzTieP].[zzTieP].[apple]} on rows -- the second\nfrom [zzTieC] where ([zzTieT].[zzTieT].[Jan]) // the end"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "names without the hierarchy written in full brackets",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0, {[zzTieP].[zzTieP].[Fruit].[apple]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "apple"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cell properties: text, rule, consolidated, empty",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,Status,Updateable,RuleDerived,Consolidated,HasPicklist,Annotated)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[note], [zzTieM].[zzTieM].[net]} ON 0, {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[fig]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Status": "Data",
+              "Value": 10,
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 1,
+              "Status": "Data",
+              "Value": "first",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 2,
+              "Status": "Data",
+              "Value": 90,
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 3,
+              "Status": "Data",
+              "Value": 21,
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 4,
+              "Status": "Data",
+              "Value": "",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 5,
+              "Status": "Data",
+              "Value": 109,
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 6,
+              "Status": "Null",
+              "Value": null,
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 7,
+              "Status": "Data",
+              "Value": "",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "HasPicklist": false
+            },
+            {
+              "Ordinal": 8,
+              "Status": "Null",
+              "Value": null,
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "HasPicklist": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "members carry their type, level and element",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 0;$expand=Tuples($expand=Members($select=Name,UniqueName,Type,Weight,Ordinal;$expand=Element($select=Name,Type,Level,Index))))",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[apple]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "All",
+                      "UniqueName": "[zzTieP].[zzTieP].[All]",
+                      "Type": "Regular",
+                      "Ordinal": 1,
+                      "Weight": 0,
+                      "Element": {
+                        "@odata.etag": "$etag",
+                        "Name": "All",
+                        "Type": "Consolidated",
+                        "Level": 2,
+                        "Index": 1
+                      }
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "apple",
+                      "UniqueName": "[zzTieP].[zzTieP].[apple]",
+                      "Type": "Regular",
+                      "Ordinal": 3,
+                      "Weight": 1,
+                      "Element": {
+                        "@odata.etag": "$etag",
+                        "Name": "apple",
+                        "Type": "Numeric",
+                        "Level": 0,
+                        "Index": 3
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the ordinal of a member after members with several parents",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 0;$expand=Tuples($expand=Members($select=Name,Ordinal)))",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[Empty]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Empty",
+                      "Ordinal": 12
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "error: FROM without a cube",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM "
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a missing closing brace",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty] ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a missing axis name",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a member of a dimension the cube does not have",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieNo].[zzTieNo].[a]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a function with too few arguments",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT Head() ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a set where a number is taken",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT Head({[zzTieP].[zzTieP].[apple]}, {[zzTieP].[zzTieP].[pear]}) ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a tuple with one hierarchy twice",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {([zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear])} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: one hierarchy on two axes",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[apple]} ON 0, {[zzTieP].[zzTieP].[pear]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: one hierarchy on an axis and in the slicer",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[apple]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[pear])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a calculated member of a dimension that is not there",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [zzNo].[zzNo].[x] AS 1 SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: an empty statement",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": " "
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: text after the end of the query",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC] xyz"
+      },
+      "tie": true,
+      "knownGap": "Text after the end of a query is passed over on the reference server, a syntax error here",
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "qty"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "All"
+                    },
+                    {
+                      "Name": "Year"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 59
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "error: a set of another hierarchy in Except",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT Except({[zzTieP].[zzTieP].[apple]}, {[zzTieT].[zzTieT].[Jan]}) ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "error: a union of two hierarchies",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[apple], [zzTieT].[zzTieT].[Jan]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    }
+  ]
+}

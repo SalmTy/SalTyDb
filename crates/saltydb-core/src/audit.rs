@@ -1,0 +1,375 @@
+//! The audit log: model changes (objects created, changed, deleted; users
+//! and groups) with the user who made them, as NDJSON lines in
+//! `audit.ndjson` in the data folder, when `Engine.AuditLog` is on.
+//!
+//! The user a change is recorded for is the one the calling thread acts for
+//! ([`act_as`]); changes made without one are recorded for `Admin`.
+
+use std::cell::RefCell;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+pub const FILE: &str = "audit.ndjson";
+
+/// Entries numbered in the order they are logged, each carrying a hash of
+/// itself and of the entry before it.
+pub trait Numbered: Serialize + DeserializeOwned {
+    fn id(&self) -> u64;
+    fn set_id(&mut self, id: u64);
+    fn hash(&self) -> &str;
+    fn set_hash(&mut self, hash: String);
+}
+
+/// One model change, sign-in or other event (the audit log).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: u64,
+    pub time: u64,
+    pub user: String,
+    pub description: String,
+    pub object_type: String,
+    pub object_name: String,
+    /// SHA-256 (hex) of the hash of the entry before it and of this entry
+    /// written without it: an entry changed, removed or put in between
+    /// breaks the chain from there on (see [`verify`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+}
+
+impl Numbered for AuditEntry {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn set_id(&mut self, id: u64) {
+        self.id = id;
+    }
+    fn hash(&self) -> &str {
+        &self.hash
+    }
+    fn set_hash(&mut self, hash: String) {
+        self.hash = hash;
+    }
+}
+
+pub type AuditLog = Log<AuditEntry>;
+
+/// The hash an entry carries: of the previous one's and of the entry as
+/// written without its own.
+fn chained(previous: &str, entry_without_hash: &[u8]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(previous.as_bytes());
+    ctx.update(entry_without_hash);
+    ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How long the log keeps itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Keeping {
+    /// The current file is put aside (renamed with the time) past this size.
+    pub max_bytes: u64,
+    /// Files put aside are deleted after this many days (0: never).
+    pub keep_days: u32,
+}
+
+impl Default for Keeping {
+    fn default() -> Self {
+        Keeping { max_bytes: 100 << 20, keep_days: 0 }
+    }
+}
+
+struct Writer {
+    out: Option<BufWriter<File>>,
+    /// Bytes in the current file.
+    len: u64,
+    /// The last entry's hash.
+    last: String,
+}
+
+/// An append-only log of entries, one JSON line each, chained by hash, the
+/// current file put aside past a size and the old ones deleted after a
+/// time.
+pub struct Log<T> {
+    path: PathBuf,
+    keeping: Keeping,
+    out: Mutex<Writer>,
+    next: AtomicU64,
+    _of: std::marker::PhantomData<fn() -> T>,
+}
+
+/// The files of a log, oldest first: those put aside, then the current one.
+fn files_of(path: &std::path::Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().map(|s| s.to_string_lossy().into_owned())) else {
+        return vec![path.to_path_buf()];
+    };
+    let prefix = format!("{stem}-");
+    let mut aside: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".ndjson"))
+        })
+        .collect();
+    aside.sort();
+    aside.push(path.to_path_buf());
+    aside
+}
+
+impl<T: Numbered> Log<T> {
+    pub fn open(path: PathBuf) -> Log<T> {
+        Self::open_keeping(path, Keeping::default())
+    }
+
+    pub fn open_keeping(path: PathBuf, keeping: Keeping) -> Log<T> {
+        // The last entry (only the end of the newest file with one is read):
+        // the next id follows its id, the next hash its hash.
+        let last = files_of(&path).iter().rev().find_map(|p| {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = File::open(p).ok()?;
+            let len = f.metadata().ok()?.len();
+            f.seek(SeekFrom::Start(len.saturating_sub(1 << 16))).ok()?;
+            let mut tail = Vec::new();
+            f.read_to_end(&mut tail).ok()?;
+            String::from_utf8_lossy(&tail).lines().rev().find_map(|l| serde_json::from_str::<T>(l).ok())
+        });
+        let next = last.as_ref().map_or(0, |e| e.id() + 1);
+        let hash = last.map(|e| e.hash().to_string()).unwrap_or_default();
+        let len = fs::metadata(&path).map_or(0, |m| m.len());
+        Log {
+            path,
+            keeping,
+            out: Mutex::new(Writer { out: None, len, last: hash }),
+            next: AtomicU64::new(next),
+            _of: std::marker::PhantomData,
+        }
+    }
+
+    /// Appends changes (their ids and hashes are given here).
+    pub fn append(&self, entries: Vec<T>) {
+        if !entries.is_empty() {
+            self.append_iter(entries.into_iter());
+        }
+    }
+
+    /// Appends changes as they come (nothing is held but the line being
+    /// written).
+    pub fn append_iter(&self, entries: impl Iterator<Item = T>) {
+        let mut w = self.out.lock();
+        if w.len >= self.keeping.max_bytes {
+            self.put_aside(&mut w);
+        }
+        if w.out.is_none() {
+            match OpenOptions::new().create(true).append(true).open(&self.path) {
+                Ok(f) => w.out = Some(BufWriter::with_capacity(1 << 16, f)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "audit log cannot be written");
+                    return;
+                }
+            }
+        }
+        for mut e in entries {
+            e.set_id(self.next.fetch_add(1, Ordering::Relaxed));
+            e.set_hash(String::new());
+            let Ok(bare) = serde_json::to_vec(&e) else { continue };
+            let hash = chained(&w.last, &bare);
+            e.set_hash(hash.clone());
+            let Ok(line) = serde_json::to_vec(&e) else { continue };
+            let out = w.out.as_mut().expect("opened");
+            if out.write_all(&line).and_then(|()| out.write_all(b"\n")).is_ok() {
+                w.len += line.len() as u64 + 1;
+                w.last = hash;
+            }
+        }
+        if let Some(out) = w.out.as_mut() {
+            let _ = out.flush();
+        }
+    }
+
+    /// Renames the current file with the time it was put aside (the chain
+    /// goes on in the next one), and deletes files put aside longer ago
+    /// than the log keeps them.
+    fn put_aside(&self, w: &mut Writer) {
+        if let Some(mut out) = w.out.take() {
+            let _ = out.flush();
+        }
+        let stamp: String = crate::time::utc(crate::time::now_secs() as i64)
+            .iso()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let aside =
+            self.path.with_file_name(format!("{stem}-{stamp}-{:012}.ndjson", self.next.load(Ordering::Relaxed)));
+        match fs::rename(&self.path, &aside) {
+            Ok(()) => w.len = 0,
+            Err(e) => tracing::warn!(error = %e, "the audit log could not be put aside: it goes on growing"),
+        }
+        if self.keeping.keep_days > 0 {
+            let keep = std::time::Duration::from_secs(u64::from(self.keeping.keep_days) * 86_400);
+            for old in files_of(&self.path).into_iter().filter(|p| *p != self.path) {
+                let age = fs::metadata(&old).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                if age.is_some_and(|a| a > keep) {
+                    let _ = fs::remove_file(&old);
+                }
+            }
+        }
+    }
+
+    /// Copies every file of the log into `dir`, with no entry being written
+    /// meanwhile (a copy ends with a whole line). Gives the copies.
+    pub fn copy_into(&self, dir: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+        let mut w = self.out.lock();
+        if let Some(out) = w.out.as_mut() {
+            out.flush()?;
+        }
+        let mut copies = Vec::new();
+        for file in files_of(&self.path) {
+            let Some(name) = file.file_name() else { continue };
+            if !file.exists() {
+                continue;
+            }
+            let to = dir.join(name);
+            fs::copy(&file, &to)?;
+            copies.push(to);
+        }
+        Ok(copies)
+    }
+
+    /// The entries `keep` accepts, oldest first, from every file.
+    pub fn read(&self, mut keep: impl FnMut(&T) -> bool) -> Vec<T> {
+        if let Some(w) = self.out.lock().out.as_mut() {
+            let _ = w.flush();
+        }
+        files_of(&self.path)
+            .into_iter()
+            .filter_map(|p| File::open(p).ok())
+            .flat_map(|f| BufReader::new(f).lines().map_while(std::result::Result::ok))
+            .filter_map(|l| serde_json::from_str::<T>(&l).ok())
+            .filter(|e| keep(e))
+            .collect()
+    }
+}
+
+/// Checks an audit log's chain, every file of it, oldest first: the number
+/// of entries checked, or where it breaks. An entry without a hash breaks
+/// it: one put in without the chain's hash is one put in between.
+pub fn verify(path: &std::path::Path) -> std::result::Result<usize, String> {
+    let mut previous = String::new();
+    let mut count = 0usize;
+    for file in files_of(path) {
+        let Ok(f) = File::open(&file) else { continue };
+        for (n, line) in BufReader::new(f).lines().enumerate() {
+            let line = line.map_err(|e| format!("{}: {e}", file.display()))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut e: AuditEntry = serde_json::from_str(&line)
+                .map_err(|e| format!("{} line {}: not an entry ({e})", file.display(), n + 1))?;
+            count += 1;
+            let given = std::mem::take(&mut e.hash);
+            let bare = serde_json::to_vec(&e).map_err(|e| e.to_string())?;
+            if chained(&previous, &bare) != given {
+                return Err(format!(
+                    "{} line {} (entry {}): the chain breaks here: this entry, or one before it, was changed, removed or put in between",
+                    file.display(),
+                    n + 1,
+                    e.id
+                ));
+            }
+            previous = given;
+        }
+    }
+    Ok(count)
+}
+
+thread_local! {
+    static ACTOR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with this thread's changes recorded for `user`.
+pub fn act_as<T>(user: &str, f: impl FnOnce() -> T) -> T {
+    let prev = ACTOR.with(|a| a.replace(Some(user.to_string())));
+    let out = f();
+    ACTOR.with(|a| *a.borrow_mut() = prev);
+    out
+}
+
+/// The user this thread acts for, if it was told (`act_as`).
+pub fn acting() -> Option<String> {
+    ACTOR.with(|a| a.borrow().clone())
+}
+
+/// Runs `f` acting for `user` when there is one (work handed to another
+/// thread takes its caller's user with it).
+pub fn acting_as<T>(user: Option<String>, f: impl FnOnce() -> T) -> T {
+    match user {
+        Some(u) => act_as(&u, f),
+        None => f(),
+    }
+}
+
+/// The user this thread's changes are recorded for.
+pub fn actor() -> String {
+    ACTOR.with(|a| a.borrow().clone()).unwrap_or_else(|| "Admin".to_string())
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    fn entry(n: u32) -> AuditEntry {
+        AuditEntry {
+            id: 0,
+            time: 1_795_000_000_000 + u64::from(n),
+            user: "rowan".into(),
+            description: format!("Cube created {n}"),
+            object_type: "Cube".into(),
+            object_name: format!("C{n}"),
+            hash: String::new(),
+        }
+    }
+
+    /// Entries chain by hash across the files the log is put aside into and
+    /// across reopening; a changed or removed entry breaks the chain there
+    /// (security R5).
+    #[test]
+    fn the_chain_holds_and_shows_where_it_was_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let keeping = Keeping { max_bytes: 600, keep_days: 0 };
+        {
+            let log: AuditLog = Log::open_keeping(path.clone(), keeping);
+            log.append((0..6).map(entry).collect());
+            for n in 6..12 {
+                log.append(vec![entry(n)]);
+            }
+        }
+        // Reopened: ids and the chain go on.
+        let log: AuditLog = Log::open_keeping(path.clone(), keeping);
+        log.append(vec![entry(12)]);
+        let all = log.read(|_| true);
+        assert_eq!(all.iter().map(|e| e.id).collect::<Vec<_>>(), (0..13).collect::<Vec<u64>>());
+        assert!(files_of(&path).len() > 2, "put aside: {:?}", files_of(&path));
+        assert_eq!(verify(&path), Ok(13));
+        // One entry changed in a file put aside: the chain breaks at it.
+        let aside = files_of(&path)[0].clone();
+        let text = fs::read_to_string(&aside).unwrap();
+        fs::write(&aside, text.replacen("Cube created 1", "Cube created 9", 1)).unwrap();
+        let broken = verify(&path).unwrap_err();
+        assert!(broken.contains("(entry 1)"), "{broken}");
+        // Put back, then one removed: the next one breaks.
+        fs::write(&aside, &text).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        fs::write(&aside, format!("{}\n{}\n", lines[0], lines[2..].join("\n"))).unwrap();
+        assert!(verify(&path).unwrap_err().contains("(entry 2)"));
+    }
+}

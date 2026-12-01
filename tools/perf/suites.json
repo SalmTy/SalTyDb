@@ -1,0 +1,11 @@
+{
+  "comment": "Measurement tests the baseline runner (run.mjs) runs: each suite is a test binary whose ignored tests run one at a time, all of them unless 'tests' names some, with 'env' set (sizes kept to minutes; the full sizes are the tests' defaults). Tests needing a source server or local files are not here; queries on a local model come from local.json (see README.md).",
+  "suites": [
+    { "package": "saltydb-core", "test": "query_perf", "env": { "SALTYDB_LARGE_CELLS": "2000000", "SALTYDB_MIX_CELLS": "2000000", "SALTYDB_ORDER_CELLS": "2000000" } },
+    { "package": "saltydb-core", "test": "bulk_write" },
+    { "package": "saltydb-core", "test": "rule_shapes", "tests": ["many_statements_read_times"] },
+    { "package": "saltydb-core", "test": "process_memory" },
+    { "package": "saltydb-core", "test": "security_scale", "tests": ["element_security_listing"] },
+    { "package": "saltydb-server", "test": "streaming" }
+  ]
+}

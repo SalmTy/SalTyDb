@@ -1,0 +1,26 @@
+[package]
+name = "saltydb-store"
+description = "SalTyDB cell storage: a cube's cells in sorted runs, their run files and cell values"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+parking_lot.workspace = true
+crc32fast.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+# A table of positions for keys kept elsewhere (a transaction's cells;
+# MIT/Apache-2.0).
+hashbrown = { version = "0.17", default-features = false }
+# Maps run files into memory (MIT/Apache-2.0).
+memmap2 = "0.9"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,334 @@
+{
+  "description": "Cross-database MDX: FROM [database].[cube] (SalTyDB extension)",
+  "databases": [
+    "Plan",
+    "Actuals"
+  ],
+  "steps": [
+    {
+      "name": "Region in Actuals",
+      "method": "POST",
+      "path": "/Actuals/api/v1/Dimensions",
+      "body": {
+        "Name": "Region",
+        "Hierarchies": [
+          {
+            "Name": "Region",
+            "Elements": [
+              {
+                "Name": "Total",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "North"
+              },
+              {
+                "Name": "South"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Total",
+                "ComponentName": "North"
+              },
+              {
+                "ParentName": "Total",
+                "ComponentName": "South"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Region",
+          "UniqueName": "[Region]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Region"
+          }
+        }
+      }
+    },
+    {
+      "name": "Measure in Actuals",
+      "method": "POST",
+      "path": "/Actuals/api/v1/Dimensions",
+      "body": {
+        "Name": "Measure",
+        "Hierarchies": [
+          {
+            "Name": "Measure",
+            "Elements": [
+              {
+                "Name": "Sales"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Measure",
+          "UniqueName": "[Measure]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Measure"
+          }
+        }
+      }
+    },
+    {
+      "name": "cube in Actuals",
+      "method": "POST",
+      "path": "/Actuals/api/v1/Cubes",
+      "body": {
+        "Name": "Sales",
+        "Dimensions@odata.bind": [
+          "Dimensions('Region')",
+          "Dimensions('Measure')"
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cubes/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Sales",
+          "Rules": null,
+          "DrillthroughRules": null,
+          "LastSchemaUpdate": "$timestamp",
+          "LastDataUpdate": "$timestamp",
+          "Attributes": {
+            "Caption": "Sales"
+          }
+        }
+      }
+    },
+    {
+      "name": "data in Actuals",
+      "method": "POST",
+      "path": "/Actuals/api/v1/Cubes('Sales')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ],
+            "Value": 3
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('South')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ],
+            "Value": 4
+          }
+        ]
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "Plan has no such cube",
+      "method": "POST",
+      "path": "/Plan/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[Total]} ON 0 FROM [Sales]"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501",
+            "message": "Cube 'Sales' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "Plan queries Actuals",
+      "method": "POST",
+      "path": "/Plan/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,UniqueName))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[North],[Region].[Region].[Total]} ON 0 FROM [Actuals].[Sales] WHERE ([Measure].[Measure].[Sales])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,UniqueName))),Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "North",
+                      "UniqueName": "[Region].[Region].[North]"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Total",
+                      "UniqueName": "[Region].[Region].[Total]"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Sales",
+                      "UniqueName": "[Measure].[Measure].[Sales]"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the cellset lives in Plan",
+      "method": "GET",
+      "path": "/Plan/api/v1/Cellsets('{{cs}}')?$expand=Cells($select=Ordinal,Value)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 3
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "write back into Actuals through the cellset",
+      "method": "POST",
+      "path": "/Plan/api/v1/Cellsets('{{cs}}')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Ordinal": 0,
+            "Value": 30
+          }
+        ]
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "Actuals sees the write",
+      "method": "POST",
+      "path": "/Actuals/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[North],[Region].[Region].[Total]} ON 0 FROM [Sales] WHERE ([Measure].[Measure].[Sales])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 30
+            },
+            {
+              "Ordinal": 1,
+              "Value": 34
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "same database prefix",
+      "method": "POST",
+      "path": "/Actuals/api/v1/ExecuteMDX?$expand=Cells($select=Value)",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[Total]} ON 0 FROM [Actuals].[Sales]"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "@odata.id": "Cellsets('{{cs}}')/Cells(0)",
+              "Value": 34
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "unknown database",
+      "method": "POST",
+      "path": "/Plan/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[Total]} ON 0 FROM [Budget].[Sales]"
+      },
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Database 'Budget' does not exist."
+          }
+        }
+      }
+    }
+  ]
+}

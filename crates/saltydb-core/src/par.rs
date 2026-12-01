@@ -1,0 +1,413 @@
+//! Threads for the parts of one piece of work (scans, kernels, merges).
+//!
+//! The parts run on the threads of one pool, kept between works: a thread
+//! made for every part cost tens of microseconds each, which is what a
+//! small scan takes, and nothing bounded how many there were. A part the
+//! pool has no thread for is done on its caller's thread, there and then:
+//! the parts of a work are independent of each other, and done one after
+//! another they are done all the same. So is a part the system gives no
+//! thread for (`std::thread::Scope::spawn` panics then, and a release
+//! build aborts on a panic).
+//!
+//! A thread of the pool that has had no part for a while ends, and what it
+//! kept for itself (the evaluator's thread-locals) goes with it.
+
+use std::collections::VecDeque;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::{Condvar, Mutex};
+
+/// A part's work, as a thread of the pool runs it.
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// A thread of the pool with no part for this long ends.
+const IDLE: Duration = Duration::from_secs(10);
+
+/// The threads parts run on.
+pub struct Pool {
+    state: Mutex<State>,
+    work: Condvar,
+    /// Threads at most.
+    most: usize,
+}
+
+#[derive(Default)]
+struct State {
+    /// Parts handed to threads that wait (never more than wait).
+    queue: VecDeque<Job>,
+    /// Threads waiting for a part.
+    idle: usize,
+    threads: usize,
+}
+
+impl Pool {
+    pub fn new(most: usize) -> Pool {
+        Pool { state: Mutex::new(State::default()), work: Condvar::new(), most }
+    }
+
+    /// The pool of the process: twice the processors at most, which is
+    /// where `cube::take_threads` stops giving a work more than one.
+    fn shared() -> &'static Pool {
+        static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| Pool::new(crate::numa::cores() * 2))
+    }
+
+    /// Threads the pool has now.
+    pub fn threads(&self) -> usize {
+        self.state.lock().threads
+    }
+
+    /// Hands a part to a thread that waits, or to a new one; gives it back
+    /// when there is neither.
+    fn submit(&'static self, job: Job) -> Result<(), Job> {
+        let mut state = self.state.lock();
+        if state.idle > state.queue.len() {
+            state.queue.push_back(job);
+            drop(state);
+            self.work.notify_one();
+            return Ok(());
+        }
+        if state.threads >= self.most {
+            return Err(job);
+        }
+        state.threads += 1;
+        drop(state);
+        // (Handed over through a slot: a spawn that fails consumes what it
+        // was given, and the part is still to be done.)
+        let slot = Arc::new(Mutex::new(Some(job)));
+        let theirs = slot.clone();
+        let spawned = std::thread::Builder::new().name("saltydb-part".into()).spawn(move || {
+            let first = theirs.lock().take().expect("the thread's first part, taken once");
+            drop(theirs);
+            self.serve(first)
+        });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.state.lock().threads -= 1;
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| tracing::warn!(error = %e, "no thread for a part of a work: done on the caller's"));
+                Err(slot.lock().take().expect("the part, not taken by a thread never started"))
+            }
+        }
+    }
+
+    /// A thread of the pool: its first part, then those handed to it, until
+    /// none has come for a while.
+    fn serve(&self, first: Job) {
+        first();
+        loop {
+            let job = {
+                let mut state = self.state.lock();
+                state.idle += 1;
+                loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        state.idle -= 1;
+                        break job;
+                    }
+                    if self.work.wait_for(&mut state, IDLE).timed_out() && state.queue.is_empty() {
+                        state.idle -= 1;
+                        state.threads -= 1;
+                        return;
+                    }
+                }
+            };
+            job();
+        }
+    }
+}
+
+/// The parts of a work still running, and whether one panicked unseen.
+#[derive(Default)]
+struct Running {
+    parts: Mutex<usize>,
+    none: Condvar,
+    panicked: AtomicBool,
+}
+
+/// Where the parts of one work are started (see [`scope`]).
+pub struct Scope<'scope, 'env: 'scope> {
+    pool: &'static Pool,
+    running: Arc<Running>,
+    scope: PhantomData<&'scope mut &'scope ()>,
+    env: PhantomData<&'env mut &'env ()>,
+}
+
+/// Runs `f`, which starts parts with [`spawn`], and returns once every
+/// part is done: the parts may borrow what outlives the call, as the
+/// threads of `std::thread::scope` may.
+pub fn scope<'env, F, T>(f: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
+{
+    scope_in(Pool::shared(), f)
+}
+
+/// [`scope`] on the threads of `pool`.
+pub fn scope_in<'env, F, T>(pool: &'static Pool, f: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
+{
+    /// Waits for the parts, whether `f` returned or panicked: they borrow
+    /// from the caller until they are done.
+    struct Wait<'a>(&'a Running);
+    impl Drop for Wait<'_> {
+        fn drop(&mut self) {
+            let mut parts = self.0.parts.lock();
+            while *parts > 0 {
+                self.0.none.wait(&mut parts);
+            }
+        }
+    }
+    let scope = Scope { pool, running: Arc::default(), scope: PhantomData, env: PhantomData };
+    let out = {
+        let _wait = Wait(&scope.running);
+        f(&scope)
+    };
+    if scope.running.panicked.load(Ordering::Relaxed) {
+        panic!("a part of a work panicked");
+    }
+    out
+}
+
+/// A part started with [`spawn`]: on a thread of the pool, or done already.
+pub enum Part<'scope, T> {
+    Running(Arc<Slot<T>>, PhantomData<&'scope ()>),
+    Done(T),
+}
+
+/// Where a part on a thread leaves its result.
+pub struct Slot<T> {
+    result: Mutex<Option<std::thread::Result<T>>>,
+    done: Condvar,
+    /// Its result is waited for: a panic is the waiter's to see.
+    joined: AtomicBool,
+}
+
+impl<T> Part<'_, T> {
+    /// The part's result (as `ScopedJoinHandle::join`).
+    pub fn join(self) -> std::thread::Result<T> {
+        match self {
+            Part::Running(slot, _) => {
+                slot.joined.store(true, Ordering::Relaxed);
+                let mut result = slot.result.lock();
+                loop {
+                    if let Some(result) = result.take() {
+                        return result;
+                    }
+                    slot.done.wait(&mut result);
+                }
+            }
+            Part::Done(t) => Ok(t),
+        }
+    }
+}
+
+/// Runs `f` on a thread of the pool, or here, now, when it has none.
+pub fn spawn<'scope, 'env, T, F>(scope: &'scope Scope<'scope, 'env>, f: F) -> Part<'scope, T>
+where
+    T: Send + 'scope,
+    F: FnOnce() -> T + Send + 'scope,
+{
+    let slot = Arc::new(Slot { result: Mutex::new(None), done: Condvar::new(), joined: AtomicBool::new(false) });
+    let theirs = slot.clone();
+    let running = scope.running.clone();
+    // What the calling thread's work is: the part reads at its snapshot, is
+    // cancelled with it, and reads where it reads (architecture A4: a rule
+    // kernel's part read text cells and DB() lookups at the latest version,
+    // and could not be cancelled).
+    let carried = crate::context::Carried::capture();
+    let job: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| carried.run(f)));
+        if result.is_err() && !theirs.joined.load(Ordering::Relaxed) {
+            running.panicked.store(true, Ordering::Relaxed);
+        }
+        *theirs.result.lock() = Some(result);
+        theirs.done.notify_all();
+        // (Nothing of the part's is held once the work is told it is done.)
+        drop(theirs);
+        let mut parts = running.parts.lock();
+        *parts -= 1;
+        if *parts == 0 {
+            running.none.notify_all();
+        }
+    });
+    // SAFETY: the job borrows for 'scope, and a thread of the pool runs it
+    // after this function returns. `scope_in` does not return (nor unwind)
+    // before the count of running parts is back to zero, which this job
+    // brings about as the last thing it does, after it has dropped the
+    // closure and its hold on the result; the result itself is owned by the
+    // `Part`, which does not outlive 'scope. A job the pool gives back is
+    // run below, inside 'scope.
+    let job: Job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Job>(job) };
+    *scope.running.parts.lock() += 1;
+    if let Err(job) = scope.pool.submit(job) {
+        job();
+    }
+    Part::Running(slot, PhantomData)
+}
+
+/// A part started with [`spawn_thread`].
+pub enum Threaded<'scope, T> {
+    Spawned(std::thread::ScopedJoinHandle<'scope, T>),
+    Done(T),
+}
+
+impl<T> Threaded<'_, T> {
+    pub fn join(self) -> std::thread::Result<T> {
+        match self {
+            Threaded::Spawned(h) => h.join(),
+            Threaded::Done(t) => Ok(t),
+        }
+    }
+}
+
+/// Runs `f` on a thread of its own in `scope`, or here, now, when the
+/// system gives none: for parts that are whole requests (the readers of a
+/// batch), which would keep the pool's threads from the scans they start.
+pub fn spawn_thread<'scope, 'env, T, F>(scope: &'scope std::thread::Scope<'scope, 'env>, f: F) -> Threaded<'scope, T>
+where
+    T: Send + 'scope,
+    F: FnOnce() -> T + Send + 'scope,
+{
+    let slot = Arc::new(Mutex::new(Some(f)));
+    let theirs = slot.clone();
+    let carried = crate::context::Carried::capture();
+    let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+        let f = theirs.lock().take().expect("the part's work, taken once");
+        carried.run(f)
+    });
+    match spawned {
+        Ok(h) => Threaded::Spawned(h),
+        Err(e) => {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| tracing::warn!(error = %e, "no thread for a part of a work: done on the caller's"));
+            let f = slot.lock().take().expect("the part's work, not taken by a thread never started");
+            Threaded::Done(f())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(most: usize) -> &'static Pool {
+        Box::leak(Box::new(Pool::new(most)))
+    }
+
+    #[test]
+    fn parts_give_their_results() {
+        let parts: Vec<u64> = scope(|s| {
+            let running: Vec<_> = (0..8u64).map(|i| spawn(s, move || i * i)).collect();
+            running.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        assert_eq!(parts, [0, 1, 4, 9, 16, 25, 36, 49]);
+    }
+
+    /// Parts that are not waited for one by one are done when the scope
+    /// is, and write what they borrowed.
+    #[test]
+    fn a_scope_ends_with_its_parts() {
+        let mut out = vec![0u64; 64];
+        scope(|s| {
+            for (i, slots) in out.chunks_mut(8).enumerate() {
+                spawn(s, move || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    slots.iter_mut().for_each(|x| *x = i as u64);
+                });
+            }
+        });
+        assert!(out.chunks(8).enumerate().all(|(i, c)| c.iter().all(|x| *x == i as u64)));
+    }
+
+    /// One work after another runs on the threads the first one made.
+    #[test]
+    fn threads_are_kept_between_works() {
+        let pool = pool(8);
+        let ids = |pool| {
+            scope_in(pool, |s| {
+                let parts: Vec<_> = (0..4)
+                    .map(|_| {
+                        spawn(s, || {
+                            std::thread::sleep(Duration::from_millis(20));
+                            std::thread::current().id()
+                        })
+                    })
+                    .collect();
+                parts.into_iter().map(|p| p.join().unwrap()).collect::<std::collections::HashSet<_>>()
+            })
+        };
+        let first = ids(pool);
+        assert_eq!((first.len(), pool.threads()), (4, 4));
+        // (A thread counts as waiting a moment after its part is done.)
+        std::thread::sleep(Duration::from_millis(50));
+        let second = ids(pool);
+        assert_eq!(pool.threads(), 4);
+        assert_eq!(first, second);
+    }
+
+    /// A pool with no thread to give: the parts are done on the caller's,
+    /// those of a work started by a part too.
+    #[test]
+    fn a_busy_pool_leaves_parts_to_their_caller() {
+        let pool = pool(2);
+        let here = std::thread::current().id();
+        let (on, inner): (Vec<_>, Vec<u64>) = scope_in(pool, |s| {
+            let parts: Vec<_> = (0..5)
+                .map(|_| {
+                    spawn(s, || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        // A work of the part's own, with the pool busy.
+                        let inner: u64 = scope_in(pool, |s| {
+                            let parts: Vec<_> = (1..=3u64).map(|i| spawn(s, move || i)).collect();
+                            parts.into_iter().map(|p| p.join().unwrap()).sum()
+                        });
+                        (std::thread::current().id(), inner)
+                    })
+                })
+                .collect();
+            parts.into_iter().map(|p| p.join().unwrap()).unzip()
+        });
+        assert_eq!(pool.threads(), 2);
+        // (The third part at least: a thread may be free again for a later one.)
+        assert!(on.contains(&here));
+        assert_eq!(inner, [6; 5]);
+    }
+
+    /// A part's panic reaches whoever waits for it, and the scope when
+    /// nobody does; the pool's thread goes on.
+    #[test]
+    fn a_panic_is_seen_and_the_thread_goes_on() {
+        let pool = pool(1);
+        let joined = scope_in(pool, |s| spawn(s, || -> u64 { panic!("in a part") }).join());
+        assert!(joined.is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        let unseen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scope_in(pool, |s| {
+                spawn(s, || panic!("in a part"));
+            })
+        }));
+        assert!(unseen.is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(scope_in(pool, |s| spawn(s, || 7).join().unwrap()), 7);
+        assert_eq!(pool.threads(), 1);
+    }
+
+    /// A part works as its caller does: with its token and its user.
+    #[test]
+    fn a_part_carries_its_callers_work() {
+        let token = crate::cancel::Token::default();
+        let previous = crate::cancel::install(Some(token.clone()));
+        token.cancel();
+        let (cancelled, user) = crate::audit::act_as("rowan", || {
+            scope(|s| spawn(s, || (crate::cancel::check().is_err(), crate::audit::acting())).join().unwrap())
+        });
+        crate::cancel::install(previous);
+        assert!(cancelled);
+        assert_eq!(user.as_deref(), Some("rowan"));
+    }
+}

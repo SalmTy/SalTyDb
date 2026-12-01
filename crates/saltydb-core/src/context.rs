@@ -1,0 +1,77 @@
+//! What a piece of work is, wherever it runs: carried from the thread that
+//! has it to the thread that does part of it.
+//!
+//! A request's cancellation token, the snapshot its reads are at, where it
+//! reads (a replica or the leader) and the user it acts for live in
+//! thread-locals. Work moves between threads (shard executors, the parts of
+//! a scan or a kernel, a batch's readers, a response's writer), and every
+//! such hop carried over what its author thought of: a query on a shard's
+//! worker could not be cancelled, a kernel's part read outside the query's
+//! snapshot, a write on a worker was logged as nobody's (architecture A4).
+//! A hop takes all of it with [`Carried::capture`] where the work comes from
+//! and [`Carried::run`] where it is done; `par::spawn` and
+//! `ShardExecutor::run` do, so work handed over through them needs nothing
+//! more.
+
+/// The context of the calling thread's work.
+pub struct Carried {
+    token: Option<crate::cancel::Token>,
+    read_at: crate::cube::ReadAt,
+    pin: Option<crate::ReadPin>,
+    user: Option<String>,
+}
+
+impl Carried {
+    /// What the calling thread's work is.
+    pub fn capture() -> Carried {
+        Carried {
+            token: crate::cancel::current(),
+            read_at: crate::cube::snapshot_entries(),
+            pin: crate::ReadPin::current(),
+            user: crate::audit::acting(),
+        }
+    }
+
+    /// Runs `f` as part of that work: cancelled with it, reading at its
+    /// snapshot and where it reads, acting for its user. What the thread
+    /// was doing before is put back afterwards.
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        let Carried { token, read_at, pin, user } = self;
+        let previous = crate::cancel::install(token);
+        let out = crate::audit::acting_as(user, || {
+            crate::cube::reading_at(read_at, || match pin {
+                Some(pin) => pin.run(f),
+                None => f(),
+            })
+        });
+        crate::cancel::install(previous);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hop takes the token and the user with it, and leaves the other
+    /// thread as it was.
+    #[test]
+    fn a_hop_carries_the_work_and_gives_the_thread_back() {
+        let token = crate::cancel::Token::default();
+        let previous = crate::cancel::install(Some(token.clone()));
+        let carried = crate::audit::act_as("rowan", Carried::capture);
+        crate::cancel::install(previous);
+        std::thread::spawn(move || {
+            assert!(crate::cancel::current().is_none() && crate::audit::acting().is_none());
+            let (cancelled, user) = carried.run(|| {
+                token.cancel();
+                (crate::cancel::check().is_err(), crate::audit::acting())
+            });
+            assert!(cancelled);
+            assert_eq!(user.as_deref(), Some("rowan"));
+            assert!(crate::cancel::current().is_none() && crate::audit::acting().is_none());
+        })
+        .join()
+        .unwrap();
+    }
+}

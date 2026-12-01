@@ -1,0 +1,4882 @@
+{
+  "description": "Set functions of queries at the edges of their arguments: counts of zero, negative and past the end, duplicates, ties, ranges, descendants and their flags, drilling, levels, text to members and back, patterns, sorting. Captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "setup: dimension zzTieP",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieP",
+        "Hierarchies": [
+          {
+            "Name": "zzTieP",
+            "Elements": [
+              {
+                "Name": "All",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Fruit",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "apple",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "pear",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "fig",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Veg",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "leek",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "loose",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Mix",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Empty",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "All",
+                "ComponentName": "Fruit",
+                "Weight": 1
+              },
+              {
+                "ParentName": "All",
+                "ComponentName": "Veg",
+                "Weight": 1
+              },
+              {
+                "ParentName": "All",
+                "ComponentName": "loose",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "apple",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "pear",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "fig",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Veg",
+                "ComponentName": "leek",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Mix",
+                "ComponentName": "apple",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Mix",
+                "ComponentName": "leek",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieT",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieT",
+        "Hierarchies": [
+          {
+            "Name": "zzTieT",
+            "Elements": [
+              {
+                "Name": "Year",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "H1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Q1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jan",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Feb",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Mar",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Q2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Apr",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "May",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Jun",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "H2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Q3",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jul",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Year",
+                "ComponentName": "H1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Year",
+                "ComponentName": "H2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H1",
+                "ComponentName": "Q1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H1",
+                "ComponentName": "Q2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Jan",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Feb",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Mar",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "Apr",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "May",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "Jun",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H2",
+                "ComponentName": "Q3",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q3",
+                "ComponentName": "Jul",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieM",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieM",
+        "Hierarchies": [
+          {
+            "Name": "zzTieM",
+            "Elements": [
+              {
+                "Name": "qty",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "amt",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "note",
+                "Type": "String"
+              },
+              {
+                "Name": "net",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "net",
+                "ComponentName": "amt",
+                "Weight": 1
+              },
+              {
+                "ParentName": "net",
+                "ComponentName": "qty",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieC",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieC",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieP')",
+          "Dimensions('zzTieT')",
+          "Dimensions('zzTieM')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Col",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Col",
+        "Type": "String"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ord",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ord",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ali",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ali",
+        "Type": "Alias"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attributes",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieP')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "red"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "green"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "green"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('Fruit')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "mixed"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 3
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ali')"
+              ]
+            }
+          ],
+          "Value": "Pomme"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ali')"
+              ]
+            }
+          ],
+          "Value": "Lauch"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 20
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Apr')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 5
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Mar')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 7
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('May')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": -4
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 8
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('loose')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 100
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 50
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 64
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "first"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "last"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('All')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Year')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "all"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "Head of nothing and of more than there is",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Head({[zzTieP].[zzTieP].[Fruit].Children}, 0), Head({[zzTieP].[zzTieP].[Fruit].Children}, 99)}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Head of a negative count",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Head({[zzTieP].[zzTieP].[Fruit].Children}, -1)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "Tail of nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Tail({[zzTieP].[zzTieP].[Fruit].Children}, 0)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "Tail of more than there is",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Tail({[zzTieP].[zzTieP].[Fruit].Children}, 99)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Subset from the middle without a count",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Subset({[zzTieP].[zzTieP].[Fruit].Children}, 1)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Subset past the end",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Subset({[zzTieP].[zzTieP].[Fruit].Children}, 9, 2)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "Subset of a negative start",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Subset({[zzTieP].[zzTieP].[Fruit].Children}, -1, 2)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "Subset of no members",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Subset({[zzTieP].[zzTieP].[Fruit].Children}, 1, 0)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "an item past the end of a set is nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[Fruit].Children.Item(9), [zzTieP].[zzTieP].[leek]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Lag and Lead of 0 and of negative steps",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Feb].Lag(0), [zzTieT].[zzTieT].[Feb].Lag(-1), [zzTieT].[zzTieT].[Mar].Lead(-2)}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Jan"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Lag over the border of a parent",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Apr].Lag(1), [zzTieT].[zzTieT].[Mar].Lead(1)}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Apr"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "PrevMember of the first and NextMember of the last",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Jan].PrevMember, [zzTieT].[zzTieT].[Jul].NextMember, [zzTieT].[zzTieT].[Q2].PrevMember}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Q1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a range written backwards",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Mar]:[zzTieT].[zzTieT].[Jan]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Jan"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a range of one member",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Mar]:[zzTieT].[zzTieT].[Mar]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a range over two parents",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Feb]:[zzTieT].[zzTieT].[May]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Apr"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "May"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a range of consolidated members",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Q1]:[zzTieT].[zzTieT].[Q3]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Q1"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Q2"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Q3"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a range of members of two levels",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Q1]:[zzTieT].[zzTieT].[Feb]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248"
+          }
+        }
+      }
+    },
+    {
+      "name": "Union drops duplicates, Union ALL keeps them",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Union({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear]}, {[zzTieP].[zzTieP].[pear], [zzTieP].[zzTieP].[apple]}, ALL)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Union of sets with duplicates of their own",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Union({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[apple]}, {[zzTieP].[zzTieP].[fig]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "braces keep duplicates",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[apple]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Intersect ALL of sets with duplicates",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Intersect({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig]}, {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[apple]}, ALL)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Intersect without ALL",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Intersect({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig]}, {[zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[apple]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Except takes every copy",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Except({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[apple]}, {[zzTieP].[zzTieP].[apple]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Except of what is not in the set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Except({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig]}, {[zzTieP].[zzTieP].[leek]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the children of two members in turn",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Q2].Children, [zzTieT].[zzTieT].[Q1].Children}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 6,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Apr"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "May"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Jun"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Jan"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "FirstChild and LastChild of a consolidation and of a leaf",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[Q1].FirstChild, [zzTieT].[zzTieT].[Q1].LastChild, [zzTieT].[zzTieT].[Jan].FirstChild}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Jan"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "FirstSibling and LastSibling",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieT].[zzTieT].[May].FirstSibling, [zzTieT].[zzTieT].[May].LastSibling, [zzTieT].[zzTieT].[H2].FirstSibling}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Apr"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Jun"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "H1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Siblings of a member under a root and of a root",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[Veg].Siblings}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Parent of a root is nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[All].Parent, [zzTieP].[zzTieP].[apple].Parent.Parent}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Ancestor by levels above",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Ancestor([zzTieT].[zzTieT].[Feb], 0), Ancestor([zzTieT].[zzTieT].[Feb], 1), Ancestor([zzTieT].[zzTieT].[Feb], 3)}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Q1"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Year"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Ancestor past the root",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Ancestor([zzTieT].[zzTieT].[Feb], 9)}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "Ascendants of a leaf and of a root",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Ascendants([zzTieT].[zzTieT].[Feb]), Ascendants([zzTieT].[zzTieT].[Year])}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Q1"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "H1"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Year"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "Year"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Descendants to a distance",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Descendants([zzTieT].[zzTieT].[Year], 2)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Q1"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Q2"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Q3"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Descendants SELF_BEFORE_AFTER",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Descendants([zzTieT].[zzTieT].[H2], 1, SELF_BEFORE_AFTER)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "H2"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Q3"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Jul"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Descendants of a leaf",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Descendants([zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Jan"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Descendants to a distance deeper than there is",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Descendants([zzTieT].[zzTieT].[H2], 9)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "Descendants of a ragged hierarchy to distance 1 and 2",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Descendants([zzTieP].[zzTieP].[All], 1), Descendants([zzTieP].[zzTieP].[All], 2)}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 7,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 6,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the members of each level",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].Levels(0).Members, [zzTieP].[zzTieP].Levels(2).Members}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 7,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Empty"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 6,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the members of a level below the last",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].Levels(7).Members}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248"
+          }
+        }
+      }
+    },
+    {
+      "name": "the level of a member and its members",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[Fruit].Level.Members}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "LastPeriods of a negative count",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{LastPeriods(-2, [zzTieT].[zzTieT].[Feb])}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Mar"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "LastPeriods before the first",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{LastPeriods(9, [zzTieT].[zzTieT].[Feb])}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Jan"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ParallelPeriod where there is none",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{ParallelPeriod([zzTieT].[zzTieT].Levels(2), 1, [zzTieT].[zzTieT].[Feb]), [zzTieT].[zzTieT].[Jul]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Jul"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Cousin past the last child",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Cousin([zzTieT].[zzTieT].[Feb], [zzTieT].[zzTieT].[Q3]), [zzTieT].[zzTieT].[Jul]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Jul"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrilldownMember of one member of a set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrilldownMember({[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[Mix]}, {[zzTieP].[zzTieP].[Mix]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrilldownMember of a leaf and of what is not in the set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrilldownMember({[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[apple]}, {[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[Veg]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrilldownMember RECURSIVE",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrilldownMember({[zzTieP].[zzTieP].[All]}, {[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[Veg]}, RECURSIVE)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrilldownLevel of a set of two levels",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrilldownLevel({[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[Fruit], [zzTieP].[zzTieP].[loose]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 6,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrilldownLevel of leaves",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrilldownLevel({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrillupLevel of a ragged set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrillupLevel({[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[Fruit], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[loose]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ToggleDrillState opens and closes",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "ToggleDrillState({[zzTieP].[zzTieP].[Fruit], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear], [zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[Veg]}, {[zzTieP].[zzTieP].[Fruit], [zzTieP].[zzTieP].[Veg]})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrilldownMemberBottom by a value",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrilldownMemberBottom({[zzTieP].[zzTieP].[Fruit]}, {[zzTieP].[zzTieP].[Fruit]}, 1, [zzTieC].([zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DrilldownLevelBottom by a value",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "DrilldownLevelBottom({[zzTieP].[zzTieP].[Fruit], [zzTieP].[zzTieP].[Veg]}, 1, , [zzTieC].([zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "StrToMember of a path of text",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{StrToMember(\"[zzTieP].[zzTieP].[\" + \"fig\" + \"]\")}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "StrToTuple of two members",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{StrToTuple(\"([zzTieP].[zzTieP].[fig],[zzTieT].[zzTieT].[Jan])\")}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                },
+                {
+                  "Name": "Jan"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "StrToSet of text made of MemberToStr",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "StrToSet(\"{\" + MemberToStr([zzTieP].[zzTieP].[fig]) + \",\" + MemberToStr([zzTieP].[zzTieP].[leek]) + \"}\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "StrToMember of text that names nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{StrToMember(\"[zzTieP].[zzTieP].[nothing]\"), [zzTieP].[zzTieP].[fig]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248"
+          }
+        }
+      }
+    },
+    {
+      "name": "a name in another case and with spaces",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[ZZTIEP].[zztiep].[A p p l e]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by Len",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({TM1SubsetAll([zzTieP].[zzTieP])}, Len([zzTieP].[zzTieP].CurrentMember.Name) = 3)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by a property of the parent",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieP].[zzTieP].CurrentMember.Parent.Properties(\"Col\") = \"mixed\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by the level of a member",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({TM1SubsetAll([zzTieP].[zzTieP])}, [zzTieP].[zzTieP].CurrentMember.Level.Ordinal = 1)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by IsAncestor",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({TM1SubsetAll([zzTieP].[zzTieP])}, IsAncestor([zzTieP].[zzTieP].[Fruit], [zzTieP].[zzTieP].CurrentMember))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by IsSibling",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({TM1SubsetAll([zzTieP].[zzTieP])}, IsSibling([zzTieP].[zzTieP].[Fruit], [zzTieP].[zzTieP].CurrentMember))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by IS",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieP].[zzTieP].CurrentMember IS [zzTieP].[zzTieP].[pear])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by IS of the parent",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({TM1SubsetAll([zzTieP].[zzTieP])}, [zzTieP].[zzTieP].CurrentMember.Parent IS [zzTieP].[zzTieP].[Veg])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by NOT and OR",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({[zzTieP].[zzTieP].[Fruit].Children}, NOT ([zzTieP].[zzTieP].CurrentMember.Name = \"fig\" OR [zzTieP].[zzTieP].CurrentMember.Name = \"pear\"))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by XOR",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({[zzTieP].[zzTieP].[Fruit].Children}, ([zzTieP].[zzTieP].CurrentMember.Name = \"fig\") XOR (1 = 1))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by a cell of another member",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieC].([zzTieT].[zzTieT].[Jan], [zzTieM].[zzTieM].[qty]) >= 10)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by an empty text attribute",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieP].[zzTieP].CurrentMember.Properties(\"Col\") = \"\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Filter by Rank in a set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({[zzTieP].[zzTieP].[Fruit].Children}, Rank([zzTieP].[zzTieP].CurrentMember, {[zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[apple]}) > 0)"
+      },
+      "tie": true,
+      "knownGap": "Rank of the current member in a filter is 0 on the reference server",
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "Order by a numeric attribute as text",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Order({TM1FilterByLevel({TM1SubsetAll([zzTieP].[zzTieP])}, 0)}, [zzTieP].[zzTieP].CurrentMember.Properties(\"Ord\"), BASC)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Order ASC keeps members under their parents",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Order({[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[Fruit].Children, [zzTieP].[zzTieP].[Veg], [zzTieP].[zzTieP].[leek]}, [zzTieP].[zzTieP].CurrentMember.Name, ASC)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 6,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Order of ties keeps the order of the set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Order({[zzTieP].[zzTieP].[pear], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[fig]}, [zzTieC].([zzTieT].[zzTieT].[Jan], [zzTieM].[zzTieM].[qty]), BDESC)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TopCount of ties",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TopCount({[zzTieP].[zzTieP].[pear], [zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[leek]}, 1, [zzTieC].([zzTieT].[zzTieT].[Jan], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TopCount of more than there is, empty values last",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TopCount({[zzTieP].[zzTieP].[Fruit].Children, [zzTieP].[zzTieP].[leek]}, 9, [zzTieC].([zzTieT].[zzTieT].[Jan], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "BottomCount with negative and empty values",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "BottomCount({[zzTieP].[zzTieP].[Fruit].Children, [zzTieP].[zzTieP].[leek]}, 3, [zzTieC].([zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TopSum of nothing and of everything",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TopSum({[zzTieP].[zzTieP].[Fruit].Children}, 0, [zzTieC].([zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "TopPercent of a hundred",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TopPercent({[zzTieP].[zzTieP].[Fruit].Children, [zzTieP].[zzTieP].[leek]}, 100, [zzTieC].([zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "BottomSum over negative values",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "BottomSum({[zzTieP].[zzTieP].[Fruit].Children, [zzTieP].[zzTieP].[leek]}, 5, [zzTieC].([zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "BottomPercent of ten",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "BottomPercent({[zzTieP].[zzTieP].[apple], [zzTieP].[zzTieP].[pear], [zzTieP].[zzTieP].[leek]}, 10, [zzTieC].([zzTieT].[zzTieT].[Year], [zzTieM].[zzTieM].[qty]))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1FilterByPattern with one character and with many",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1FilterByPattern({TM1SubsetAll([zzTieP].[zzTieP])}, \"?e*\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1FilterByPattern without regard to case",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1FilterByPattern({TM1SubsetAll([zzTieP].[zzTieP])}, \"*E*R*\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1FilterByPattern that matches nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{TM1FilterByPattern({TM1SubsetAll([zzTieP].[zzTieP])}, \"zz*\"), [zzTieP].[zzTieP].[fig]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1Sort is without regard to case",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1Sort({TM1SubsetAll([zzTieP].[zzTieP])}, ASC)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 10,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Empty"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 6,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            },
+            {
+              "Ordinal": 7,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            },
+            {
+              "Ordinal": 8,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 9,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1SortByIndex of a shuffled set with duplicates",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1SortByIndex({[zzTieP].[zzTieP].[leek], [zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[leek]}, ASC)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1FilterByLevel of a level there is none of",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{TM1FilterByLevel({TM1SubsetAll([zzTieP].[zzTieP])}, 5), [zzTieP].[zzTieP].[fig]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1DrilldownMember of one member of several",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1DrilldownMember({[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[Mix]}, {[zzTieP].[zzTieP].[Mix]}, RECURSIVE)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1DrilldownMember ALL without RECURSIVE",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1DrilldownMember({[zzTieP].[zzTieP].[All], [zzTieP].[zzTieP].[Mix]}, ALL)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 7,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 6,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TM1SubsetAll of a hierarchy with an empty consolidation",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1SubsetAll([zzTieP].[zzTieP])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 10,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 6,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 7,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            },
+            {
+              "Ordinal": 8,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            },
+            {
+              "Ordinal": 9,
+              "Members": [
+                {
+                  "Name": "Empty"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "AllMembers",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].AllMembers}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 12,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "All"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Fruit"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "Veg"
+                }
+              ]
+            },
+            {
+              "Ordinal": 6,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 7,
+              "Members": [
+                {
+                  "Name": "loose"
+                }
+              ]
+            },
+            {
+              "Ordinal": 8,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            },
+            {
+              "Ordinal": 9,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 10,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 11,
+              "Members": [
+                {
+                  "Name": "Empty"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the parent of a member reached through its second parent",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[Mix].FirstChild.Parent}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Mix"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the siblings of a member reached through its second parent",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[Mix].FirstChild.Siblings}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Extract of both hierarchies the other way round",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Extract({[zzTieP].[zzTieP].[fig]} * {[zzTieT].[zzTieT].[Jan], [zzTieT].[zzTieT].[Feb]}, [zzTieT].[zzTieT], [zzTieP].[zzTieP])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Jan"
+                },
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Feb"
+                },
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a crossjoin of three sets is last fastest",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[leek]} * {[zzTieT].[zzTieT].[Jan], [zzTieT].[zzTieT].[Feb]} * {[zzTieM].[zzTieM].[qty], [zzTieM].[zzTieM].[amt]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 8,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                },
+                {
+                  "Name": "Jan"
+                },
+                {
+                  "Name": "qty"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "fig"
+                },
+                {
+                  "Name": "Jan"
+                },
+                {
+                  "Name": "amt"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                },
+                {
+                  "Name": "Feb"
+                },
+                {
+                  "Name": "qty"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "fig"
+                },
+                {
+                  "Name": "Feb"
+                },
+                {
+                  "Name": "amt"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "leek"
+                },
+                {
+                  "Name": "Jan"
+                },
+                {
+                  "Name": "qty"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "leek"
+                },
+                {
+                  "Name": "Jan"
+                },
+                {
+                  "Name": "amt"
+                }
+              ]
+            },
+            {
+              "Ordinal": 6,
+              "Members": [
+                {
+                  "Name": "leek"
+                },
+                {
+                  "Name": "Feb"
+                },
+                {
+                  "Name": "qty"
+                }
+              ]
+            },
+            {
+              "Ordinal": 7,
+              "Members": [
+                {
+                  "Name": "leek"
+                },
+                {
+                  "Name": "Feb"
+                },
+                {
+                  "Name": "amt"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "CrossJoin with an empty set",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "CrossJoin({[zzTieP].[zzTieP].[fig]}, {})"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    },
+    {
+      "name": "the item of an item of a crossjoin is a member, not a set of it",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{(({[zzTieP].[zzTieP].[Fruit].Children} * {[zzTieT].[zzTieT].[Jan], [zzTieT].[zzTieT].[Feb]}).Item(3)).Item(0)}"
+      },
+      "tie": true,
+      "knownGap": "An item of an item of a crossjoin is accepted here, an error on the reference server",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "Head of a crossjoin",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Head({[zzTieP].[zzTieP].[Fruit].Children} * {[zzTieT].[zzTieT].[Jan], [zzTieT].[zzTieT].[Feb]}, 3)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                },
+                {
+                  "Name": "Jan"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                },
+                {
+                  "Name": "Feb"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "pear"
+                },
+                {
+                  "Name": "Jan"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the plus and minus of sets",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[Fruit].Children} + {[zzTieP].[zzTieP].[leek]} - {[zzTieP].[zzTieP].[pear]}"
+      },
+      "tie": true,
+      "knownGap": "The reference server stops reading a set expression at a minus sign between sets (a + b - c is a + b); here it is Except",
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "pear"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a set on text of SetToStr",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "StrToSet(SetToStr({[zzTieP].[zzTieP].[fig], [zzTieP].[zzTieP].[leek]}))"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: static subset",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets",
+      "body": {
+        "Name": "zzTieSt",
+        "Elements@odata.bind": [
+          "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+          "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+          "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dynamic subset",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets",
+      "body": {
+        "Name": "zzTieDy",
+        "Expression": "{TM1SubsetToSet([zzTieP].[zzTieP], \"zzTieSt\")} + {[zzTieP].[zzTieP].[fig]}"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "a static subset keeps its order and what it lists twice",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1SubsetToSet([zzTieP].[zzTieP], \"zzTieSt\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a dynamic subset of a static one",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1SubsetToSet([zzTieP].[zzTieP], \"zzTieDy\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "fig"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a subset that does not exist",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1SubsetToSet([zzTieP].[zzTieP], \"zzTieNope\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248"
+          }
+        }
+      }
+    },
+    {
+      "name": "a subset named as a member of its hierarchy",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[zzTieP].[zzTieP].[zzTieSt]}"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "apple"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "leek"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the default subset name All",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "TM1SubsetToSet([zzTieP].[zzTieP], \"All\")"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,653 @@
+//! What a process holds in memory while it writes cells (a measurement,
+//! run with `--ignored --nocapture`). In a file of its own: it counts every
+//! allocation of the test binary.
+
+use saltydb_core::config::{DatabaseConfig, SyncMode};
+use saltydb_core::ops::Op;
+use saltydb_core::Database;
+use saltydb_ti as ti;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// A process writing a million cells one by one: the most it holds beyond
+/// what was allocated before it started, per cell.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_per_cell_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "r", 2000), ("C", "c", 500)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix}{i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+    db.execute(ops).unwrap();
+    let env = ti::Env {
+        file_root: dir.path().to_path_buf(),
+        user: "admin".into(),
+        max_depth: 16,
+        security_access: true,
+        hash_password: None,
+        sandbox: None,
+        hooks: None,
+        allow_commands: true,
+        files_anywhere: true,
+    };
+    let n = 1_000_000;
+    for (label, call) in [("CellPutN", "CellPutN(i + 1,"), ("CellIncrementN", "CellIncrementN(1,")] {
+        let mut p = ti::Process::new("Load");
+        p.prolog = format!(
+            "i = 0; WHILE(i < {n}); {call} 'Grid', 'r' | NumberToString(INT(i / 500)), 'c' | NumberToString(MOD(i, 500))); i = i + 1; END;"
+        );
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let out = ti::execute_definition(&db, &p, &[], &env).unwrap();
+        let peak = PEAK.load(Ordering::Relaxed) - before;
+        println!(
+            "{label}: {n} cells in {:?}, {:?}; peak {} MB over the start, {} bytes per cell",
+            t.elapsed(),
+            out.status,
+            peak >> 20,
+            peak / n
+        );
+    }
+}
+
+/// A process reading a text file of a million records, and one reading a
+/// view of a million cells: the most each holds beyond what was allocated
+/// before it started, and how long it takes.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_data_sources() {
+    use saltydb_ti::{DataSource, SourceValue, VarKind, Variable};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "r", 2000), ("C", "c", 500)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix}{i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+    db.execute(ops).unwrap();
+    let env = ti::Env {
+        file_root: dir.path().to_path_buf(),
+        user: "admin".into(),
+        max_depth: 16,
+        security_access: true,
+        hash_password: None,
+        sandbox: None,
+        hooks: None,
+        allow_commands: true,
+        files_anywhere: true,
+    };
+    let n = 1_000_000usize;
+    let mut text = String::with_capacity(n * 24);
+    for i in 0..n {
+        text.push_str(&format!("r{},c{},{}.5,\"note {}\"\r\n", i / 500, i % 500, i, i % 97));
+    }
+    let file_bytes = text.len();
+    std::fs::write(dir.path().join("in.csv"), text).unwrap();
+    let var = |name: &str, kind, position| Variable { name: name.into(), kind, position, start_byte: 0, end_byte: 0 };
+    let measure = |label: &str, p: &ti::Process| {
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let out = ti::execute_definition(&db, p, &[], &env).unwrap();
+        let peak = PEAK.load(Ordering::Relaxed) - before;
+        println!("{label}: {n} records in {:?}, {:?}; peak {} MB over the start", t.elapsed(), out.status, peak >> 20);
+    };
+    // The file, counted only.
+    let mut p = ti::Process::new("Read");
+    p.data_source = DataSource {
+        kind: "ASCII".into(),
+        properties: vec![("dataSourceNameForServer".into(), SourceValue::Text("in.csv".into()))],
+    };
+    p.variables = vec![
+        var("vR", VarKind::String, 1),
+        var("vC", VarKind::String, 2),
+        var("vN", VarKind::Numeric, 3),
+        var("vS", VarKind::String, 4),
+    ];
+    p.prolog = "n = 0; t = 0;".into();
+    p.data = "n = n + 1; t = t + vN;".into();
+    println!("a text file of {} MB", file_bytes >> 20);
+    measure("text source, counted", &p);
+    // The file, loaded into the cube.
+    p.data = "CellPutN(vN, 'Grid', vR, vC);".into();
+    measure("text source, loaded", &p);
+    // The cube's cells through a view of all of it.
+    let mut p = ti::Process::new("Export");
+    p.prolog = "ViewCreate('Grid', 'all'); ViewExtractSkipZeroesSet('Grid', 'all', 1); n = 0; t = 0;".into();
+    p.data_source = DataSource {
+        kind: "TM1CubeView".into(),
+        properties: vec![
+            ("dataSourceNameForServer".into(), SourceValue::Text("Grid".into())),
+            ("view".into(), SourceValue::Text("all".into())),
+        ],
+    };
+    p.variables = vec![var("vR", VarKind::String, 1), var("vC", VarKind::String, 2), var("vN", VarKind::Numeric, 3)];
+    p.data = "n = n + 1; t = t + vN;".into();
+    measure("view source, counted", &p);
+}
+
+/// A rule consolidation read again after every write: what the engine's
+/// caches hold after many rounds (each write makes a new version of the
+/// data, and the sets of non-zero cells are cached by version).
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_rule_caches_under_writes() {
+    use saltydb_core::{CellValue, CellWrite, ElementType};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for d in ["A", "B"] {
+        ops.push(Op::CreateDimension { name: d.into() });
+        ops.push(Op::AddElement {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            name: "All".into(),
+            element_type: ElementType::Consolidated,
+        });
+        for i in 0..700 {
+            ops.push(Op::AddElement {
+                dimension: d.into(),
+                hierarchy: String::new(),
+                name: format!("{d}{i}"),
+                element_type: ElementType::Numeric,
+            });
+            ops.push(Op::AddEdge {
+                dimension: d.into(),
+                hierarchy: String::new(),
+                parent: "All".into(),
+                child: format!("{d}{i}"),
+                weight: 1.0,
+            });
+        }
+    }
+    ops.push(Op::CreateDimension { name: "M".into() });
+    for m in ["Units", "Price", "Revenue"] {
+        ops.push(Op::AddElement {
+            dimension: "M".into(),
+            hierarchy: String::new(),
+            name: m.into(),
+            element_type: ElementType::Numeric,
+        });
+    }
+    ops.push(Op::CreateCube { name: "Big".into(), dimensions: vec!["A".into(), "B".into(), "M".into()] });
+    ops.push(Op::CreateDimension { name: "PM".into() });
+    ops.push(Op::AddElement {
+        dimension: "PM".into(),
+        hierarchy: String::new(),
+        name: "Rate".into(),
+        element_type: ElementType::Numeric,
+    });
+    ops.push(Op::CreateCube { name: "Rates".into(), dimensions: vec!["A".into(), "PM".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Big").unwrap().clone();
+    let at = |a: usize, b: usize, m: &str| {
+        model.resolve(&cube, &[format!("A{a}").as_str().into(), format!("B{b}").as_str().into(), m.into()]).unwrap()
+    };
+    let mut cells = Vec::new();
+    for a in 0..700 {
+        for b in (a % 2..700).step_by(2) {
+            cells.push(CellWrite { coords: at(a, b, "Units"), value: CellValue::Number((a + b) as f64 + 1.0) });
+            cells.push(CellWrite { coords: at(a, b, "Price"), value: CellValue::Number(2.0) });
+        }
+    }
+    let stored = cells.len();
+    db.execute(vec![Op::WriteCells { cube: "Big".into(), cells }]).unwrap();
+    db.execute(vec![Op::SetRules {
+        cube: "Big".into(),
+        rules: Some("['Revenue'] = N: ['Units'] * DB('Rates', !A, 'Rate');\n".into()),
+    }])
+    .unwrap();
+    for a in (0..700).step_by(2) {
+        db.write_cell("Rates", &[format!("A{a}").as_str().into(), "Rate".into()], 1.5).unwrap();
+    }
+    let total = || db.read_cell("Big", &["All".into(), "All".into(), "Revenue".into()]).unwrap().as_number().unwrap();
+    total();
+    let before = LIVE.load(Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let rounds = 300;
+    for round in 0..rounds {
+        // A cell that was empty: the set of non-zero cells grows.
+        // A rate that was empty: the cells of its row become non-zero.
+        db.write_cell("Rates", &[format!("A{}", 2 * round + 1).as_str().into(), "Rate".into()], 2.0).unwrap();
+        total();
+        if round == 9 || round == 99 || round + 1 == rounds {
+            let held = LIVE.load(Ordering::Relaxed).saturating_sub(before);
+            println!(
+                "{stored} stored cells, after {} writes each followed by a read: {} MB more held ({:?} per round)",
+                round + 1,
+                held >> 20,
+                t.elapsed() / (round as u32 + 1)
+            );
+        }
+    }
+}
+
+/// A view of a million stored cells emptied with `ViewZeroOut`, and a view
+/// of a cube with rules read as a data source (a million records, half of
+/// them what a rule gives): the most each holds beyond what was allocated
+/// before it started, and how long it takes.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_zero_out_and_rule_extract() {
+    use saltydb_core::{CellValue, CellWrite};
+    use saltydb_ti::{DataSource, SourceValue, VarKind, Variable};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "r", 2000), ("C", "c", 500)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix}{i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateDimension { name: "K".into() });
+    for k in ["held", "given"] {
+        ops.push(Op::AddElement {
+            dimension: "K".into(),
+            hierarchy: String::new(),
+            name: k.into(),
+            element_type: saltydb_core::ElementType::Numeric,
+        });
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+    ops.push(Op::CreateCube { name: "Ruled".into(), dimensions: vec!["R".into(), "C".into(), "K".into()] });
+    db.execute(ops).unwrap();
+    db.execute(vec![Op::SetRules { cube: "Ruled".into(), rules: Some("['given'] = N: ['held'] * 2;\n".into()) }])
+        .unwrap();
+    let model = db.model();
+    let n = 1_000_000usize;
+    let grid = model.cube("Grid").unwrap().clone();
+    let ruled = model.cube("Ruled").unwrap().clone();
+    let (mut plain, mut under) = (Vec::with_capacity(n), Vec::with_capacity(n / 2));
+    for i in 0..n {
+        let (r, c) = (format!("r{}", i / 500), format!("c{}", i % 500));
+        let coords = model.resolve(&grid, &[r.as_str().into(), c.as_str().into()]).unwrap();
+        plain.push(CellWrite { coords, value: CellValue::Number(i as f64 + 1.0) });
+        if i % 2 == 0 {
+            let coords = model.resolve(&ruled, &[r.as_str().into(), c.as_str().into(), "held".into()]).unwrap();
+            under.push(CellWrite { coords, value: CellValue::Number(i as f64 + 1.0) });
+        }
+    }
+    db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: plain }]).unwrap();
+    db.execute(vec![Op::WriteCells { cube: "Ruled".into(), cells: under }]).unwrap();
+    let env = ti::Env {
+        file_root: dir.path().to_path_buf(),
+        user: "admin".into(),
+        max_depth: 16,
+        security_access: true,
+        hash_password: None,
+        sandbox: None,
+        hooks: None,
+        allow_commands: true,
+        files_anywhere: true,
+    };
+    let measure = |label: &str, p: &ti::Process| {
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let out = ti::execute_definition(&db, p, &[], &env).unwrap();
+        let peak = PEAK.load(Ordering::Relaxed) - before;
+        println!(
+            "{label}: {n} cells in {:?}, {:?}; peak {} MB over the start, {} bytes per cell",
+            t.elapsed(),
+            out.status,
+            peak >> 20,
+            peak / n
+        );
+    };
+    let var = |name: &str, kind, position| Variable { name: name.into(), kind, position, start_byte: 0, end_byte: 0 };
+    let mut p = ti::Process::new("Export");
+    p.prolog = "ViewCreate('Ruled', 'all'); n = 0; t = 0;".into();
+    p.data_source = DataSource {
+        kind: "TM1CubeView".into(),
+        properties: vec![
+            ("dataSourceNameForServer".into(), SourceValue::Text("Ruled".into())),
+            ("view".into(), SourceValue::Text("all".into())),
+        ],
+    };
+    p.variables = vec![
+        var("vR", VarKind::String, 1),
+        var("vC", VarKind::String, 2),
+        var("vK", VarKind::String, 3),
+        var("vN", VarKind::Numeric, 4),
+    ];
+    p.data = "n = n + 1; t = t + vN;".into();
+    p.epilog = "IF(n <> 1000000); ProcessError; ENDIF;".into();
+    measure("view of a cube with rules, counted", &p);
+    let mut p = ti::Process::new("Clear");
+    p.prolog = "ViewCreate('Grid', 'all'); ViewZeroOut('Grid', 'all');".into();
+    measure("ViewZeroOut", &p);
+    assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 0);
+}
+
+/// What one write costs beside a reader in a cube of string cells, and
+/// what reading a total costs inside a transaction that has written many
+/// cells: neither copies the cells there are.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_copies_for_readers() {
+    use saltydb_core::ops::CellWrite;
+    use saltydb_core::{CellValue, ElementType};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "r", 2000), ("C", "c", 1000)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix}{i}"),
+                element_type: ElementType::Numeric,
+            });
+        }
+    }
+    for (name, prefix, count) in [("R", "r", 2000), ("C", "c", 1000)] {
+        ops.push(Op::AddElement {
+            dimension: name.into(),
+            hierarchy: String::new(),
+            name: "All".into(),
+            element_type: ElementType::Consolidated,
+        });
+        for i in 0..count {
+            ops.push(Op::AddEdge {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                parent: "All".into(),
+                child: format!("{prefix}{i}"),
+                weight: 1.0,
+            });
+        }
+    }
+    ops.push(Op::CreateDimension { name: "Kind".into() });
+    ops.push(Op::AddElement {
+        dimension: "Kind".into(),
+        hierarchy: String::new(),
+        name: "Note".into(),
+        element_type: ElementType::String,
+    });
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+    ops.push(Op::CreateCube { name: "Notes".into(), dimensions: vec!["R".into(), "C".into(), "Kind".into()] });
+    db.execute(ops).unwrap();
+    let m = db.model();
+    let (grid, notes) = (m.cube("Grid").unwrap().clone(), m.cube("Notes").unwrap().clone());
+    let g0 = m.resolve(&grid, &["r0".into(), "c0".into()]).unwrap();
+    let n0 = m.resolve(&notes, &["r0".into(), "c0".into(), "Note".into()]).unwrap();
+    let all = m.resolve(&grid, &["All".into(), "All".into()]).unwrap();
+    drop(m);
+    let cost = |what: &str, f: &mut dyn FnMut()| {
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        f();
+        println!("{what}: {:.2} MB at most, {:?}", (PEAK.load(Ordering::Relaxed) - before) as f64 / 1e6, t.elapsed());
+    };
+
+    // Two million strings; a value in ten is its own, the others are few.
+    let before = LIVE.load(Ordering::Relaxed);
+    for r in 0..2000u32 {
+        let cells = (0..1000u32)
+            .map(|c| CellWrite {
+                coords: vec![n0[0] + r, n0[1] + c, n0[2]],
+                value: CellValue::String(if c % 10 == 0 {
+                    format!("note {r} on {c}")
+                } else {
+                    format!("state {}", c % 7)
+                }),
+            })
+            .collect();
+        db.execute(vec![Op::WriteCells { cube: "Notes".into(), cells }]).unwrap();
+    }
+    println!("2,000,000 string cells: {:.1} B each", (LIVE.load(Ordering::Relaxed) - before) as f64 / 2e6);
+    // (A checkpoint under way holds a copy of every store: what a snapshot
+    // of a large cube holds too.)
+    let write = |c: u32| Op::WriteCells {
+        cube: "Notes".into(),
+        cells: vec![CellWrite { coords: vec![n0[0] + 3, n0[1] + c, n0[2]], value: CellValue::String("new".into()) }],
+    };
+    std::thread::scope(|s| {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = std::sync::mpsc::channel::<()>();
+        let db = &db;
+        s.spawn(move || {
+            ready.send(()).unwrap();
+            db.checkpoint().unwrap();
+            drop(wait);
+        });
+        started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        cost("a string written beside a checkpoint (its own memory included)", &mut || {
+            db.execute(vec![write(5)]).unwrap();
+        });
+        drop(go);
+    });
+
+    // A transaction that has written two million cells reads totals.
+    let mut t = db.begin();
+    for r in 0..2000u32 {
+        let cells = (0..1000u32)
+            .map(|c| CellWrite { coords: vec![g0[0] + r, g0[1] + c], value: CellValue::Number(f64::from(r + c)) })
+            .collect();
+        t.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    }
+    cost("the total read in a transaction of 2,000,000 cells", &mut || {
+        let m = t.model();
+        let sum = m.read_cell(m.cube("Grid").unwrap(), &all).unwrap().as_number().unwrap();
+        // (2000 rows of 0..999, and 1000 columns of 0..1999.)
+        assert_eq!(sum, 2000.0 * 499_500.0 + 1000.0 * 1_999_000.0);
+    });
+    t.commit().unwrap();
+}
+
+/// What the rows of a long axis take: 400,000 tuples of two members.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_a_long_axis() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "row", 4000), ("C", "column", 100), ("M", "measure", 2)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix} {i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into(), "M".into()] });
+    db.execute(ops).unwrap();
+    let q = saltydb_core::mdx::parse_query(
+        "SELECT {[M].[M].[measure 0]} ON 0, {[R].[R].Members} * {[C].[C].Members} ON 1 FROM [Grid]",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let r = saltydb_core::mdx::execute(
+            &db.model(),
+            &q,
+            saltydb_core::mdx::MdxOptions::default(),
+            &saltydb_core::mdx::AllowAll,
+        )
+        .unwrap();
+        let took = t.elapsed();
+        let rows = r.axes[1].tuples.len() as f64;
+        println!(
+            "{rows} rows of two members: {:.1} B a row held, {:.1} B a row at most, in {took:?}",
+            (LIVE.load(Ordering::Relaxed) - before) as f64 / rows,
+            (PEAK.load(Ordering::Relaxed) - before) as f64 / rows
+        );
+    }
+}
+
+/// What a large dimension holds per element: 200,000 leaves, named as
+/// people name them (capitals and a space), under 2,000 groups in each of
+/// two hierarchies (memory audit 12).
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_a_large_dimension() {
+    use saltydb_core::{Dimension, ElementType};
+    const LEAVES: usize = 200_000;
+    const GROUPS: usize = 2_000;
+    let before = LIVE.load(Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let mut d = Dimension::new("Berth").unwrap();
+    d.add_hierarchy("By Quay").unwrap();
+    for h in ["Berth", "By Quay"] {
+        for g in 0..GROUPS {
+            d.add_element(h, &format!("{h} Group {g:05}"), ElementType::Consolidated).unwrap();
+        }
+        for i in 0..LEAVES {
+            let leaf = format!("Mooring {i:07}");
+            d.add_element(h, &leaf, ElementType::Numeric).unwrap();
+            let group = if h == "Berth" { i % GROUPS } else { i * 7 % GROUPS };
+            d.add_edge(h, &format!("{h} Group {group:05}"), &leaf, 1.0).unwrap();
+        }
+    }
+    let took = t.elapsed();
+    let held = LIVE.load(Ordering::Relaxed) - before;
+    println!(
+        "a dimension of {LEAVES} leaves in two hierarchies: {:.1} B an element held, built in {took:?}",
+        held as f64 / LEAVES as f64
+    );
+    drop(d);
+}
+
+/// What a checkpoint, and the opening of a database from it, hold beyond
+/// the model for a large dimension: 300,000 leaves under groups, each with
+/// a text attribute (memory audit 18).
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_a_checkpoint_of_a_large_dimension() {
+    use saltydb_core::{AttrValue, AttributeKind, ElementType};
+    const LEAVES: usize = 300_000;
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        let mut c = DatabaseConfig::in_dir("T", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        c
+    };
+    let db = Database::open(config()).unwrap();
+    let mut ops = vec![
+        Op::CreateDimension { name: "Berth".into() },
+        Op::AddAttribute { dimension: "Berth".into(), name: "Note".into(), kind: AttributeKind::String },
+    ];
+    for g in 0..LEAVES / 100 {
+        ops.push(Op::AddElement {
+            dimension: "Berth".into(),
+            hierarchy: String::new(),
+            name: format!("Berth Group {g:05}"),
+            element_type: ElementType::Consolidated,
+        });
+    }
+    for i in 0..LEAVES {
+        let leaf = format!("Mooring {i:07}");
+        ops.push(Op::AddElement {
+            dimension: "Berth".into(),
+            hierarchy: String::new(),
+            name: leaf.clone(),
+            element_type: ElementType::Numeric,
+        });
+        ops.push(Op::AddEdge {
+            dimension: "Berth".into(),
+            hierarchy: String::new(),
+            parent: format!("Berth Group {:05}", i / 100),
+            child: leaf.clone(),
+            weight: 1.0,
+        });
+        ops.push(Op::SetAttribute {
+            dimension: "Berth".into(),
+            hierarchy: String::new(),
+            element: leaf,
+            attribute: "Note".into(),
+            value: Some(AttrValue::Text(format!("note on mooring {i}"))),
+        });
+    }
+    db.execute(ops).unwrap();
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    db.checkpoint().unwrap();
+    let (wrote, wrote_in) = (PEAK.load(Ordering::Relaxed) - before, t.elapsed());
+    drop(db);
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let db = Database::open(config()).unwrap();
+    let (held, at_most) = (LIVE.load(Ordering::Relaxed) - before, PEAK.load(Ordering::Relaxed) - before);
+    println!(
+        "a checkpoint of a dimension of {LEAVES} leaves: {:.1} MB at most while written ({wrote_in:?}); opened from it in {:?} holding {:.1} MB, {:.1} MB at most",
+        wrote as f64 / 1e6,
+        t.elapsed(),
+        held as f64 / 1e6,
+        at_most as f64 / 1e6
+    );
+    let model = db.model();
+    let d = model.dimension("Berth").unwrap();
+    let last = d.lookup("Berth", &format!("Mooring {:07}", LEAVES - 1)).unwrap();
+    assert_eq!(d.attribute_value("Note", last), Some(&AttrValue::Text(format!("note on mooring {}", LEAVES - 1))));
+    assert_eq!(d.leaf_weights(d.lookup("Berth", "Berth Group 00007").unwrap()).len(), 100);
+}

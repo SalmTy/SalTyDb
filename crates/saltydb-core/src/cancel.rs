@@ -1,0 +1,196 @@
+//! Cancellation of running work. A request installs a token on the thread
+//! that serves it; long-running loops (processes, cellset materialization,
+//! consolidations) check it and stop with [`Error::Cancelled`].
+//!
+//! The token also says what the work is waiting for, when it waits for
+//! something outside itself (another node, a lock, a majority): whoever
+//! lists the running work sees it (see [`waiting_for`]).
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+
+#[derive(Debug, Default)]
+struct State {
+    cancelled: AtomicBool,
+    /// What the work waits for, and since when.
+    waiting: parking_lot::Mutex<Option<(String, Instant)>>,
+}
+
+/// A cancellation flag shared between the work and whoever may cancel it.
+#[derive(Debug, Clone, Default)]
+pub struct Token(Arc<State>);
+
+impl Token {
+    pub fn new() -> Token {
+        Token::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Tells this work apart from other running work for as long as it runs.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// What the work is waiting for right now, and for how long.
+    pub fn waiting(&self) -> Option<(String, Duration)> {
+        self.0.waiting.lock().as_ref().map(|(what, since)| (what.clone(), since.elapsed()))
+    }
+}
+
+/// Says what the current thread's work waits for until the guard is
+/// dropped (the wait before it, if any, shows again then). Without a token
+/// on the thread nothing is recorded and `what` is not called.
+pub fn waiting_for(what: impl FnOnce() -> String) -> Waiting {
+    if let Some(hook) = WAIT_HOOK.get() {
+        hook(true);
+    }
+    let Some(token) = current() else { return Waiting(None) };
+    let before = token.0.waiting.lock().replace((what(), Instant::now()));
+    Waiting(Some((token, before)))
+}
+
+/// Takes a lock, saying what the thread waits for when it is not free at
+/// once (a wait for one of the engine's locks shows among the server's
+/// threads, as a wait for a lock of a process does).
+pub fn lock<'a, T>(m: &'a parking_lot::Mutex<T>, what: impl FnOnce() -> String) -> parking_lot::MutexGuard<'a, T> {
+    if let Some(g) = m.try_lock() {
+        return g;
+    }
+    let _waiting = waiting_for(what);
+    m.lock()
+}
+
+/// [`lock`] of a lock others may share.
+pub fn read<'a, T>(
+    l: &'a parking_lot::RwLock<T>,
+    what: impl FnOnce() -> String,
+) -> parking_lot::RwLockReadGuard<'a, T> {
+    if let Some(g) = l.try_read() {
+        return g;
+    }
+    let _waiting = waiting_for(what);
+    l.read()
+}
+
+/// [`lock`] of a lock others may share, taken alone.
+pub fn write<'a, T>(
+    l: &'a parking_lot::RwLock<T>,
+    what: impl FnOnce() -> String,
+) -> parking_lot::RwLockWriteGuard<'a, T> {
+    if let Some(g) = l.try_write() {
+        return g;
+    }
+    let _waiting = waiting_for(what);
+    l.write()
+}
+
+/// See [`waiting_for`].
+pub struct Waiting(Option<(Token, Option<(String, Instant)>)>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some((token, before)) = self.0.take() {
+            *token.0.waiting.lock() = before;
+        }
+        if let Some(hook) = WAIT_HOOK.get() {
+            hook(false);
+        }
+    }
+}
+
+/// Called on the waiting thread when a wait begins (`true`) and when it
+/// ends (`false`); waits nest.
+static WAIT_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Has `hook` told of every wait that [`waiting_for`] labels (the first
+/// hook set stays): what holds a thread's place for running work can let
+/// go of it while the thread only waits.
+pub fn set_wait_hook(hook: fn(bool)) {
+    let _ = WAIT_HOOK.set(hook);
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Token>> = const { RefCell::new(None) };
+}
+
+/// Makes `token` the current thread's token; returns the previous one.
+pub fn install(token: Option<Token>) -> Option<Token> {
+    CURRENT.with(|c| c.replace(token))
+}
+
+/// The current thread's token.
+pub fn current() -> Option<Token> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Whether the current thread's work was cancelled.
+pub fn cancelled() -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(Token::is_cancelled))
+}
+
+/// `Err(Cancelled)` when the current thread's work was cancelled.
+pub fn check() -> Result<()> {
+    if cancelled() {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks every `every`-th call of a loop (`n` is the loop counter).
+#[inline]
+pub fn check_every(n: usize, every: usize) -> Result<()> {
+    if n.is_multiple_of(every) {
+        check()
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens() {
+        assert!(check().is_ok());
+        let t = Token::new();
+        let prev = install(Some(t.clone()));
+        assert!(check().is_ok());
+        t.cancel();
+        assert!(matches!(check(), Err(Error::Cancelled)));
+        install(prev);
+        assert!(check().is_ok());
+    }
+
+    #[test]
+    fn waits_are_shown_and_nest() {
+        let t = Token::new();
+        let prev = install(Some(t.clone()));
+        assert!(t.waiting().is_none());
+        {
+            let _outer = waiting_for(|| "a leader".into());
+            assert_eq!(t.waiting().unwrap().0, "a leader");
+            {
+                let _inner = waiting_for(|| "node b".into());
+                assert_eq!(t.waiting().unwrap().0, "node b");
+            }
+            assert_eq!(t.waiting().unwrap().0, "a leader");
+        }
+        assert!(t.waiting().is_none());
+        install(prev);
+        // Without a token: nothing to record.
+        let _nothing = waiting_for(|| unreachable!());
+    }
+}

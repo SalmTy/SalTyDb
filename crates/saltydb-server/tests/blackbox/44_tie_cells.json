@@ -1,0 +1,6095 @@
+{
+  "description": "Cell writes through REST: kinds of values, text and numbers, addresses, duplicates and order inside one request, atomicity; spreading over weights, shared children, two hierarchies, several totals at once and beside rules; element order of the result; writes through cellsets. Captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "setup: dimension zzTieA",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieA",
+        "Hierarchies": [
+          {
+            "Name": "zzTieA",
+            "Elements": [
+              {
+                "Name": "Tot",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "S1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "S2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "a",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "b",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "c",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Neg",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Nil",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Zero",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Tot",
+                "ComponentName": "S1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Tot",
+                "ComponentName": "S2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "S1",
+                "ComponentName": "a",
+                "Weight": 1
+              },
+              {
+                "ParentName": "S1",
+                "ComponentName": "b",
+                "Weight": 1
+              },
+              {
+                "ParentName": "S2",
+                "ComponentName": "c",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Neg",
+                "ComponentName": "a",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Neg",
+                "ComponentName": "b",
+                "Weight": -1
+              },
+              {
+                "ParentName": "Zero",
+                "ComponentName": "a",
+                "Weight": 0
+              },
+              {
+                "ParentName": "Zero",
+                "ComponentName": "c",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieM",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieM",
+        "Hierarchies": [
+          {
+            "Name": "zzTieM",
+            "Elements": [
+              {
+                "Name": "v",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "w",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "s",
+                "Type": "String"
+              },
+              {
+                "Name": "r",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Both",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Both",
+                "ComponentName": "v",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Both",
+                "ComponentName": "w",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieC",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieC",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieA')",
+          "Dimensions('zzTieM')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "a whole number, a fraction and an exponent",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 150
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a number as text",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "12.25"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a number as text with spaces",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": " 3 "
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a number as text with an exponent",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "1e2"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "true into a number",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+            ]
+          }
+        ],
+        "Value": true
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a number into text",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('s')"
+            ]
+          }
+        ],
+        "Value": 12.5
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "null into text",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('s')"
+            ]
+          }
+        ],
+        "Value": null
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "text of digits stays text",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('s')"
+            ]
+          }
+        ],
+        "Value": "007"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "text that looks like a spreading code stays text",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('s')"
+            ]
+          }
+        ],
+        "Value": "S100"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a list as a value",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": [
+          1
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an object as a value",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": {
+          "x": 1
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "the numbers after them",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 262.25
+            },
+            {
+              "Ordinal": 1,
+              "Value": 162.25
+            },
+            {
+              "Ordinal": 2,
+              "Value": 100
+            },
+            {
+              "Ordinal": 3,
+              "Value": 150
+            },
+            {
+              "Ordinal": 4,
+              "Value": 12.25
+            },
+            {
+              "Ordinal": 5,
+              "Value": 100
+            },
+            {
+              "Ordinal": 6,
+              "Value": 137.75
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the text after them",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[s]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": ""
+            },
+            {
+              "Ordinal": 1,
+              "Value": ""
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": "12.5"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "S100"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "007"
+            },
+            {
+              "Ordinal": 6,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "no cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "500"
+          }
+        }
+      }
+    },
+    {
+      "name": "no tuple",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {}
+        ],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "500"
+          }
+        }
+      }
+    },
+    {
+      "name": "a dimension of another cube in the tuple",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('}Cubes')/Hierarchies('}Cubes')/Elements('zzTieC')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "500"
+          }
+        }
+      }
+    },
+    {
+      "name": "the dimensions in another order",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')",
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')"
+            ]
+          }
+        ],
+        "Value": 77
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "where it went",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[w]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 77
+            },
+            {
+              "Ordinal": 1,
+              "Value": 77
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 77
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": 77
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an element that is not there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('nope')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an element without its hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a cube that is not there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieNo')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a number with a thousands comma",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('r')"
+            ]
+          }
+        ],
+        "Value": "1,234"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "what it became",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[zzTieA].[c]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1234
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a number to be taken away",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('r')"
+            ]
+          }
+        ],
+        "Value": 5
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "null into a number",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('r')"
+            ]
+          }
+        ],
+        "Value": null
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "null clears the cell",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[zzTieA].[a]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a number to be taken away again",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('r')"
+            ]
+          }
+        ],
+        "Value": 5
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "empty text into a number",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('r')"
+            ]
+          }
+        ],
+        "Value": ""
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "empty text clears the cell",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[zzTieA].[b]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a number to be taken away once more",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('r')"
+            ]
+          }
+        ],
+        "Value": 5
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "no value",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('r')"
+            ]
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "no value clears the cell",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[zzTieA].[b]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text with spaces around it",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('s')"
+            ]
+          }
+        ],
+        "Value": "  x y "
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the text with spaces",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[s]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "knownGap": "Leading and trailing spaces of text are taken off on the reference server",
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": ""
+            },
+            {
+              "Ordinal": 1,
+              "Value": ""
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": "x y"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "S100"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "007"
+            },
+            {
+              "Ordinal": 6,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: numbers",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 3
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "one cell twice in one request",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 5
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 6
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the last of them stays",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 11
+            },
+            {
+              "Ordinal": 1,
+              "Value": 8
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            },
+            {
+              "Ordinal": 3,
+              "Value": 6
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": 3
+            },
+            {
+              "Ordinal": 6,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a list whose second entry is wrong",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 50
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": "x"
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143"
+          }
+        }
+      }
+    },
+    {
+      "name": "the first entry after it",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 11
+            },
+            {
+              "Ordinal": 1,
+              "Value": 8
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            },
+            {
+              "Ordinal": 3,
+              "Value": 6
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": 3
+            },
+            {
+              "Ordinal": 6,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an empty list",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [],
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: a plain number at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a plain number at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 200
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "148"
+          }
+        }
+      }
+    },
+    {
+      "name": "a plain number at a total: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: proportional at a total with a subtracted child",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "proportional at a total with a subtracted child",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Neg')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P100"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "proportional at a total with a subtracted child: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -140
+            },
+            {
+              "Ordinal": 1,
+              "Value": -200
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": -50
+            },
+            {
+              "Ordinal": 4,
+              "Value": -150
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": 100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: equal at a total with a subtracted child",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "equal at a total with a subtracted child",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Neg')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "S100"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "equal at a total with a subtracted child: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -140
+            },
+            {
+              "Ordinal": 1,
+              "Value": -200
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": -50
+            },
+            {
+              "Ordinal": 4,
+              "Value": -150
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": 100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: repeat at a total of totals",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "repeat at a total of totals",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "R7"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "repeat at a total of totals: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2.8000000000000003
+            },
+            {
+              "Ordinal": 2,
+              "Value": 4.2
+            },
+            {
+              "Ordinal": 3,
+              "Value": 0.7000000000000001
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2.1
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4.2
+            },
+            {
+              "Ordinal": 6,
+              "Value": -1.4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: equal over empty cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "equal over empty cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+            ]
+          }
+        ],
+        "Value": "S90"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "188"
+          }
+        }
+      }
+    },
+    {
+      "name": "equal over empty cells: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[w]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: proportional over empty cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "proportional over empty cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+            ]
+          }
+        ],
+        "Value": "P90"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "proportional over empty cells: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[w]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 90
+            },
+            {
+              "Ordinal": 1,
+              "Value": 90
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 45
+            },
+            {
+              "Ordinal": 4,
+              "Value": 45
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a percentage added at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a percentage added at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P%110"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a percentage added at a total: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 110
+            },
+            {
+              "Ordinal": 1,
+              "Value": 44
+            },
+            {
+              "Ordinal": 2,
+              "Value": 66
+            },
+            {
+              "Ordinal": 3,
+              "Value": 11
+            },
+            {
+              "Ordinal": 4,
+              "Value": 33
+            },
+            {
+              "Ordinal": 5,
+              "Value": 66
+            },
+            {
+              "Ordinal": 6,
+              "Value": -22
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: equal added to what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "equal added to what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "S+30"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "equal added to what is there: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 130
+            },
+            {
+              "Ordinal": 1,
+              "Value": 52
+            },
+            {
+              "Ordinal": 2,
+              "Value": 78
+            },
+            {
+              "Ordinal": 3,
+              "Value": 13
+            },
+            {
+              "Ordinal": 4,
+              "Value": 39
+            },
+            {
+              "Ordinal": 5,
+              "Value": 78
+            },
+            {
+              "Ordinal": 6,
+              "Value": -26
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: equal taken from what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "equal taken from what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "S~30"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "equal taken from what is there: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 70
+            },
+            {
+              "Ordinal": 1,
+              "Value": 28
+            },
+            {
+              "Ordinal": 2,
+              "Value": 42
+            },
+            {
+              "Ordinal": 3,
+              "Value": 7
+            },
+            {
+              "Ordinal": 4,
+              "Value": 21
+            },
+            {
+              "Ordinal": 5,
+              "Value": 42
+            },
+            {
+              "Ordinal": 6,
+              "Value": -14
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: repeat added to what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "repeat added to what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "R+5"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "repeat added to what is there: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 105
+            },
+            {
+              "Ordinal": 1,
+              "Value": 42
+            },
+            {
+              "Ordinal": 2,
+              "Value": 63
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10.5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 31.5
+            },
+            {
+              "Ordinal": 5,
+              "Value": 63
+            },
+            {
+              "Ordinal": 6,
+              "Value": -21
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: repeat taken from what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "repeat taken from what is there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "R~5"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "repeat taken from what is there: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 95
+            },
+            {
+              "Ordinal": 1,
+              "Value": 38
+            },
+            {
+              "Ordinal": 2,
+              "Value": 57
+            },
+            {
+              "Ordinal": 3,
+              "Value": 9.5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 28.5
+            },
+            {
+              "Ordinal": 5,
+              "Value": 57
+            },
+            {
+              "Ordinal": 6,
+              "Value": -19
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: proportional added",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "proportional added",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P+100"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "proportional added: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 200
+            },
+            {
+              "Ordinal": 1,
+              "Value": 80
+            },
+            {
+              "Ordinal": 2,
+              "Value": 120
+            },
+            {
+              "Ordinal": 3,
+              "Value": 20
+            },
+            {
+              "Ordinal": 4,
+              "Value": 60
+            },
+            {
+              "Ordinal": 5,
+              "Value": 120
+            },
+            {
+              "Ordinal": 6,
+              "Value": -40
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: clear at a part",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "clear at a part",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "C"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "clear at a part: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 60
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: leaves: equal",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "leaves: equal",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "LS90"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "leaves: equal: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 90
+            },
+            {
+              "Ordinal": 1,
+              "Value": 60
+            },
+            {
+              "Ordinal": 2,
+              "Value": 30
+            },
+            {
+              "Ordinal": 3,
+              "Value": 30
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 30
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: leaves: repeat",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "leaves: repeat",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "LR4"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "leaves: repeat: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 12
+            },
+            {
+              "Ordinal": 1,
+              "Value": 8
+            },
+            {
+              "Ordinal": 2,
+              "Value": 4
+            },
+            {
+              "Ordinal": 3,
+              "Value": 4
+            },
+            {
+              "Ordinal": 4,
+              "Value": 4
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: growth at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "growth at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "GR100:10"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "growth at a total: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: straight line at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "straight line at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "SL10:40"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "straight line at a total: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": 4
+            },
+            {
+              "Ordinal": 2,
+              "Value": 6
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 3
+            },
+            {
+              "Ordinal": 5,
+              "Value": 6
+            },
+            {
+              "Ordinal": 6,
+              "Value": -2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a spread at a total without children",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread at a total without children",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Nil')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "S10"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "188"
+          }
+        }
+      }
+    },
+    {
+      "name": "a spread at a total without children: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a spread at a total of a child of weight zero",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread at a total of a child of weight zero",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Zero')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "S10"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread at a total of a child of weight zero: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 50
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 10
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 10
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a spread over two totals at once",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread over two totals at once",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('Both')"
+            ]
+          }
+        ],
+        "Value": "P200"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread over two totals at once: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 200
+            },
+            {
+              "Ordinal": 1,
+              "Value": 80
+            },
+            {
+              "Ordinal": 2,
+              "Value": 120
+            },
+            {
+              "Ordinal": 3,
+              "Value": 20
+            },
+            {
+              "Ordinal": 4,
+              "Value": 60
+            },
+            {
+              "Ordinal": 5,
+              "Value": 120
+            },
+            {
+              "Ordinal": 6,
+              "Value": -40
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the other measure of it",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[w]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a relative proportional spread without a number",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a relative proportional spread without a number",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143"
+          }
+        }
+      }
+    },
+    {
+      "name": "a relative proportional spread without a number: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a spread of zero",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread of zero",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P0"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread of zero: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a negative spread",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a negative spread",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P-40"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a negative spread: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 20
+            },
+            {
+              "Ordinal": 1,
+              "Value": -40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": -10
+            },
+            {
+              "Ordinal": 4,
+              "Value": -30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": 20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a code in small letters",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a code in small letters",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "s50"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a code in small letters: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 110
+            },
+            {
+              "Ordinal": 1,
+              "Value": 50
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 12.5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 37.5
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -25
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a code that is none",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a code that is none",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "X50"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143"
+          }
+        }
+      }
+    },
+    {
+      "name": "a code that is none: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a number with letters",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a number with letters",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "5k"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143"
+          }
+        }
+      }
+    },
+    {
+      "name": "a number with letters: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a number with letters at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a number with letters at a total",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "5k"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143"
+          }
+        }
+      }
+    },
+    {
+      "name": "a number with letters at a total: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 40
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -20
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: beside a rule",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['b','v'] = N: 99;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a spread leaves the rule cell out",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "S100"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread leaves the rule cell out: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 160
+            },
+            {
+              "Ordinal": 1,
+              "Value": 100
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 99
+            },
+            {
+              "Ordinal": 5,
+              "Value": 60
+            },
+            {
+              "Ordinal": 6,
+              "Value": -98
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a proportional spread beside a rule cell",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P300"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a proportional spread beside a rule cell: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 300
+            },
+            {
+              "Ordinal": 1,
+              "Value": 102.29508196721312
+            },
+            {
+              "Ordinal": 2,
+              "Value": 197.70491803278688
+            },
+            {
+              "Ordinal": 3,
+              "Value": 3.2950819672131146
+            },
+            {
+              "Ordinal": 4,
+              "Value": 99
+            },
+            {
+              "Ordinal": 5,
+              "Value": 197.70491803278688
+            },
+            {
+              "Ordinal": 6,
+              "Value": -95.70491803278688
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: rules off",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": null
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "setup: second hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies",
+      "body": {
+        "Name": "Alt",
+        "Elements": [
+          {
+            "Name": "X",
+            "Type": "Consolidated"
+          },
+          {
+            "Name": "a",
+            "Type": "Numeric"
+          },
+          {
+            "Name": "c",
+            "Type": "Numeric"
+          }
+        ],
+        "Edges": [
+          {
+            "ParentName": "X",
+            "ComponentName": "a",
+            "Weight": 1
+          },
+          {
+            "ParentName": "X",
+            "ComponentName": "c",
+            "Weight": 2
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: a spread at the total of a second hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread at the total of a second hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('Alt')/Elements('X')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "S100"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a spread at the total of a second hierarchy: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 83.84615384615384
+            },
+            {
+              "Ordinal": 1,
+              "Value": 37.69230769230769
+            },
+            {
+              "Ordinal": 2,
+              "Value": 46.15384615384615
+            },
+            {
+              "Ordinal": 3,
+              "Value": 7.6923076923076925
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 46.15384615384615
+            },
+            {
+              "Ordinal": 6,
+              "Value": -22.307692307692307
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: a proportional spread there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a proportional spread there",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('Alt')/Elements('X')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": "P260"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a proportional spread there: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 170
+            },
+            {
+              "Ordinal": 1,
+              "Value": 50
+            },
+            {
+              "Ordinal": 2,
+              "Value": 120
+            },
+            {
+              "Ordinal": 3,
+              "Value": 20
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 120
+            },
+            {
+              "Ordinal": 6,
+              "Value": -10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: for the cellset",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 60
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": 0
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: cellset",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v],[zzTieM].[zzTieM].[s]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b]} ON 1 FROM [zzTieC]"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "two cells patched",
+      "method": "PATCH",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells",
+      "body": [
+        {
+          "Ordinal": 2,
+          "Value": 11
+        },
+        {
+          "Ordinal": 3,
+          "Value": "note"
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a cell past the end patched",
+      "method": "PATCH",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells",
+      "body": [
+        {
+          "Ordinal": 99,
+          "Value": 1
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "90"
+          }
+        }
+      }
+    },
+    {
+      "name": "text into a number patched",
+      "method": "PATCH",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells",
+      "body": [
+        {
+          "Ordinal": 2,
+          "Value": "abc"
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143"
+          }
+        }
+      }
+    },
+    {
+      "name": "a total patched with a code",
+      "method": "PATCH",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells",
+      "body": [
+        {
+          "Ordinal": 0,
+          "Value": "S60"
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a total patched with a number",
+      "method": "PATCH",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells",
+      "body": [
+        {
+          "Ordinal": 0,
+          "Value": 120
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "148"
+          }
+        }
+      }
+    },
+    {
+      "name": "cells after the patches",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 59.99999999999999
+            },
+            {
+              "Ordinal": 1,
+              "Value": 24.356435643564353
+            },
+            {
+              "Ordinal": 2,
+              "Value": 35.64356435643564
+            },
+            {
+              "Ordinal": 3,
+              "Value": 6.534653465346534
+            },
+            {
+              "Ordinal": 4,
+              "Value": 17.82178217821782
+            },
+            {
+              "Ordinal": 5,
+              "Value": 35.64356435643564
+            },
+            {
+              "Ordinal": 6,
+              "Value": -11.287128712871286
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text after the patches",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[s]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": ""
+            },
+            {
+              "Ordinal": 1,
+              "Value": ""
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": "note"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "S100"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "007"
+            },
+            {
+              "Ordinal": 6,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a list whose second cell is wrong",
+      "method": "PATCH",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells",
+      "body": [
+        {
+          "Ordinal": 2,
+          "Value": 1000
+        },
+        {
+          "Ordinal": 99,
+          "Value": 1
+        }
+      ],
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "90"
+          }
+        }
+      }
+    },
+    {
+      "name": "nothing of it was written",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 59.99999999999999
+            },
+            {
+              "Ordinal": 1,
+              "Value": 24.356435643564353
+            },
+            {
+              "Ordinal": 2,
+              "Value": 35.64356435643564
+            },
+            {
+              "Ordinal": 3,
+              "Value": 6.534653465346534
+            },
+            {
+              "Ordinal": 4,
+              "Value": 17.82178217821782
+            },
+            {
+              "Ordinal": 5,
+              "Value": 35.64356435643564
+            },
+            {
+              "Ordinal": 6,
+              "Value": -11.287128712871286
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one cell by its key",
+      "method": "PATCH",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells(4)",
+      "body": {
+        "Value": 44
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the cell patched by its key",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 86.17821782178217
+            },
+            {
+              "Ordinal": 1,
+              "Value": 50.53465346534654
+            },
+            {
+              "Ordinal": 2,
+              "Value": 35.64356435643564
+            },
+            {
+              "Ordinal": 3,
+              "Value": 6.534653465346534
+            },
+            {
+              "Ordinal": 4,
+              "Value": 44
+            },
+            {
+              "Ordinal": 5,
+              "Value": 35.64356435643564
+            },
+            {
+              "Ordinal": 6,
+              "Value": -37.46534653465346
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

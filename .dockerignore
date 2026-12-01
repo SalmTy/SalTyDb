@@ -1,0 +1,22 @@
+# Only the sources are sent to the image build: no build output, no local
+# data, and none of the private material kept beside the repository.
+/target
+/data
+/logs
+/dist
+/release
+/.git
+/.claude
+/mdx_test_cases_temp
+/rule_test_cases_temp
+# (Local notes and local servers' files beside the sources.)
+/*.md
+!/README.md
+!/COMMERCIAL-LICENSE.md
+!/CONTRIBUTING.md
+/tools/*/data
+/tools/*/logs
+/tools/*/*.cfg
+/tools/perf/results
+/audit
+**/*.tmp

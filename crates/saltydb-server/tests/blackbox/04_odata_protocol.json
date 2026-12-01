@@ -1,0 +1,267 @@
+{
+  "description": "OData protocol behaviour: service document, errors, query options",
+  "steps": [
+    {
+      "name": "service document (implemented entity sets only)",
+      "saltydbOnly": true,
+      "method": "GET",
+      "path": "/api/v1/",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata",
+          "value": [
+            {
+              "name": "Dimensions",
+              "kind": "EntitySet",
+              "url": "Dimensions"
+            },
+            {
+              "name": "Cubes",
+              "kind": "EntitySet",
+              "url": "Cubes"
+            },
+            {
+              "name": "Cellsets",
+              "kind": "EntitySet",
+              "url": "Cellsets"
+            },
+            {
+              "name": "Processes",
+              "kind": "EntitySet",
+              "url": "Processes"
+            },
+            {
+              "name": "Chores",
+              "kind": "EntitySet",
+              "url": "Chores"
+            },
+            {
+              "name": "Sandboxes",
+              "kind": "EntitySet",
+              "url": "Sandboxes"
+            },
+            {
+              "name": "Users",
+              "kind": "EntitySet",
+              "url": "Users"
+            },
+            {
+              "name": "Groups",
+              "kind": "EntitySet",
+              "url": "Groups"
+            },
+            {
+              "name": "Sessions",
+              "kind": "EntitySet",
+              "url": "Sessions"
+            },
+            {
+              "name": "Threads",
+              "kind": "EntitySet",
+              "url": "Threads"
+            },
+            {
+              "name": "Annotations",
+              "kind": "EntitySet",
+              "url": "Annotations"
+            },
+            {
+              "name": "ApplicationContextFacets",
+              "kind": "EntitySet",
+              "url": "ApplicationContextFacets"
+            },
+            {
+              "name": "Contents",
+              "kind": "EntitySet",
+              "url": "Contents"
+            },
+            {
+              "name": "ProcessDebugContexts",
+              "kind": "EntitySet",
+              "url": "ProcessDebugContexts"
+            },
+            {
+              "name": "MessageLogEntries",
+              "kind": "EntitySet",
+              "url": "MessageLogEntries"
+            },
+            {
+              "name": "TransactionLogEntries",
+              "kind": "EntitySet",
+              "url": "TransactionLogEntries"
+            },
+            {
+              "name": "AuditLogEntries",
+              "kind": "EntitySet",
+              "url": "AuditLogEntries"
+            },
+            {
+              "name": "ErrorLogFiles",
+              "kind": "EntitySet",
+              "url": "ErrorLogFiles"
+            },
+            {
+              "name": "Loggers",
+              "kind": "EntitySet",
+              "url": "Loggers"
+            },
+            {
+              "name": "Configuration",
+              "kind": "Singleton",
+              "url": "Configuration"
+            },
+            {
+              "name": "Server",
+              "kind": "Singleton",
+              "url": "Server"
+            },
+            {
+              "name": "ActiveConfiguration",
+              "kind": "Singleton",
+              "url": "ActiveConfiguration"
+            },
+            {
+              "name": "StaticConfiguration",
+              "kind": "Singleton",
+              "url": "StaticConfiguration"
+            },
+            {
+              "name": "ActiveUser",
+              "kind": "Singleton",
+              "url": "ActiveUser"
+            },
+            {
+              "name": "ActiveSession",
+              "kind": "Singleton",
+              "url": "ActiveSession"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "metadata (the document is checked against the schema and live entities by regress_server::schema)",
+      "saltydbOnly": true,
+      "method": "GET",
+      "path": "/api/v1/$metadata",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "unknown entity set",
+      "method": "GET",
+      "path": "/api/v1/Nonsense",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "'Nonsense' is not a resource of this service."
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown navigation property",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Nope')/Nonsense",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Dimension 'Nope' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "negative $top is ignored",
+      "method": "GET",
+      "path": "/api/v1/Dimensions?$top=-1&$select=Name&$filter=not startswith(Name,'}')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "invalid JSON body",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": "{not json",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248",
+            "message": "Invalid JSON: key must be a string at line 1 column 2"
+          }
+        }
+      }
+    },
+    {
+      "name": "PUT on a collection",
+      "method": "PUT",
+      "path": "/api/v1/Dimensions",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "PUT cannot replace a collection: add or delete its members one at a time."
+          }
+        }
+      }
+    },
+    {
+      "name": "element names may contain URL characters",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Chars",
+        "Hierarchies": [
+          {
+            "Name": "Chars",
+            "Elements": [
+              {
+                "Name": "a/b'c;d,e"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Chars",
+          "UniqueName": "[Chars]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Chars"
+          }
+        }
+      }
+    },
+    {
+      "name": "escaped element key",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Chars')/Hierarchies('Chars')/Elements('a%2Fb''c;d,e')?$select=Name,UniqueName",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Chars')/Hierarchies('Chars')/Elements(Name,UniqueName)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "a/b'c;d,e",
+          "UniqueName": "[Chars].[Chars].[a/b'c;d,e]"
+        }
+      }
+    }
+  ]
+}

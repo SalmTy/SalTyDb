@@ -1,0 +1,471 @@
+//! Two-phase commit on a cluster, for transactions spanning consensus groups:
+//! model changes together with cell writes, or cell writes of several shards
+//! (process runs, atomic batches).
+//!
+//! 1. **Prepare**: each shard group logs `PrepareTx` with the transaction's
+//!    writes to its cubes, addressed by element names (the model changes may
+//!    create elements). The shard keeps them without applying them.
+//! 2. **Decide**: the catalog group logs the model changes together with
+//!    `DecideTx { commit: true }` in one entry. That entry is the commit
+//!    point: once it is applied, the transaction has happened.
+//! 3. **Commit**: each shard group logs `CommitTx`, which applies the prepared
+//!    writes in that shard's log order, with names resolved against the
+//!    catalog the decision produced.
+//!
+//! A failure before the decision records `DecideTx { commit: false }` and
+//! then `AbortTx` on the prepared shards. Shard leaders accept `CommitTx` and
+//! `AbortTx` only once the matching decision is in their catalog. If the
+//! coordinator stops midway, the leader of each shard with a prepared
+//! transaction finishes it: after a grace period it commits or aborts as the
+//! catalog decided, and without a decision after a longer one it records an
+//! abort (the first decision stands, so a late commit fails instead).
+
+use super::*;
+use crate::checkpoint::PreparedTx;
+use crate::ops::NamedCells;
+
+/// Decisions kept in the catalog (they are looked up by shards finishing a
+/// transaction, normally moments after it was decided).
+pub(super) const KEEP_DECISIONS: usize = 100_000;
+/// How much later than the oldest decision kept a transaction must have
+/// begun for a decision on it to be among those kept, if there was one: a
+/// transaction is decided after it begins, by as long as its coordinator
+/// takes to prepare its shards.
+const DECIDED_WITHIN_NS: u128 = 3_600_000_000_000;
+
+/// When a transaction began, from its id (see `new_txid`).
+fn began_ns(txid: &str) -> Option<u128> {
+    let mut parts = txid.rsplitn(3, '-');
+    let (_count, nanos) = (parts.next()?, parts.next()?);
+    u128::from_str_radix(nanos, 16).ok()
+}
+
+/// Whether a decision on `txid` may have been made and let go since: the
+/// catalog keeps the latest `KEEP_DECISIONS`, and this transaction began
+/// before (or not long after) the oldest of them did. Nothing kept says
+/// whether it was committed, and "no decision" is not "never decided": a
+/// shard that was without a quorum while the others committed, and came
+/// back after that many other transactions, recorded an abort for a
+/// committed transaction and dropped its part of it (robustness X4).
+pub(super) fn decision_may_be_gone(
+    decisions: &indexmap::IndexMap<String, bool, rustc_hash::FxBuildHasher>,
+    txid: &str,
+) -> bool {
+    if decisions.len() < KEEP_DECISIONS || decisions.contains_key(txid) {
+        return false;
+    }
+    let oldest = decisions.get_index(0).and_then(|(id, _)| began_ns(id));
+    match (began_ns(txid), oldest) {
+        (Some(began), Some(oldest)) => began < oldest + DECIDED_WITHIN_NS,
+        // (Ids of another make: nothing to go by.)
+        _ => false,
+    }
+}
+/// A prepared transaction older than this is finished by its shard leader.
+const RESOLVE_AFTER_MS: u64 = 5_000;
+/// A prepared transaction without a decision after this is aborted.
+const ABORT_AFTER_MS: u64 = 30_000;
+/// How long a shard leader waits for a decision to replicate to it.
+const DECISION_WAIT: Duration = Duration::from_secs(30);
+/// How long a coordinator whose decision got no answer looks for it in
+/// the catalog.
+const DECISION_READ_BACK: Duration = Duration::from_secs(10);
+
+pub(super) fn is_tx_op(op: &Op) -> bool {
+    matches!(op, Op::PrepareTx { .. } | Op::CommitTx { .. } | Op::AbortTx { .. })
+}
+
+fn is_data(op: &Op) -> bool {
+    op.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}'))
+}
+
+/// Element id of a name in any hierarchy of a dimension.
+fn lookup(d: &Dimension, name: &str) -> Option<ElementId> {
+    d.default_hierarchy()
+        .and_then(|h| d.lookup_in(h, name).ok())
+        .or_else(|| d.hierarchies().find_map(|h| d.lookup_in(h, name).ok()))
+}
+
+/// Applies a prepared transaction's writes. Cells whose elements no longer
+/// exist, or that no longer take the value (an element became a
+/// consolidation), are dropped the same way on every replica.
+pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<Effect>) -> Result<()> {
+    for w in &p.writes {
+        let Ok(c) = model.cube(&w.cube).cloned() else { continue };
+        let Ok(dims) = model.cube_dimensions(&c) else { continue };
+        let mut cells = Vec::with_capacity(w.cells.len());
+        'cells: for (names, value) in &w.cells {
+            if names.len() != dims.len() {
+                continue;
+            }
+            let mut coords = Vec::with_capacity(names.len());
+            for (d, n) in dims.iter().zip(names) {
+                match lookup(d, n) {
+                    Some(id) => coords.push(id),
+                    None => continue 'cells,
+                }
+            }
+            let cell = CellWrite { coords, value: value.clone() };
+            if validate_writes(model, c.name(), std::slice::from_ref(&cell), w.add).is_ok() {
+                cells.push(cell);
+            }
+        }
+        if cells.is_empty() {
+            continue;
+        }
+        let (cube, writes) = validate_writes(model, c.name(), &cells, w.add)?;
+        effects.push(if w.add { Effect::Increments { cube, writes } } else { Effect::Writes { cube, writes } });
+    }
+    Ok(())
+}
+
+/// Cell writes of a cube by element names, from ids of `model`.
+fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<NamedCells> {
+    let c = model.cube(cube)?;
+    let dims = model.cube_dimensions(c)?;
+    let cells = cells
+        .iter()
+        .map(|w| {
+            let names = dims.iter().zip(&w.coords).map(|(d, id)| d.element_name(*id).to_string()).collect();
+            (names, w.value.clone())
+        })
+        .collect();
+    Ok(NamedCells { cube: c.name().to_string(), cells, add })
+}
+
+fn new_txid(db: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{db}-{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+impl Database {
+    /// Two-phase transactions prepared on this node's shards and not yet
+    /// committed or aborted.
+    pub fn prepared_transactions(&self) -> usize {
+        self.model().prepared.len()
+    }
+
+    /// The catalog's decision on a two-phase transaction, if any.
+    pub fn transaction_decision(&self, txid: &str) -> Option<bool> {
+        self.model().decisions.get(txid).copied()
+    }
+
+    /// Prepares cell writes on their shard without deciding: what a
+    /// coordinator that stopped after the first phase leaves behind (tests
+    /// of the resolver). Returns the transaction id.
+    #[doc(hidden)]
+    pub fn prepare_without_decision(&self, cube: &str, cells: &[CellWrite]) -> Result<String> {
+        let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
+        let model = self.model();
+        let shard = model.cube(cube)?.shard();
+        let txid = new_txid(self.name());
+        let writes = vec![named(&model, cube, cells, false)?];
+        remote.execute(self.name(), Some(shard), vec![Op::PrepareTx { txid: txid.clone(), shard, writes }])?;
+        Ok(txid)
+    }
+
+    /// Commits `ops` (model changes and cell writes, or cell writes of
+    /// several shards) atomically; cell coordinates are ids of `model`.
+    pub(super) fn commit_two_phase(&self, model: &Model, ops: Vec<Op>) -> Result<u64> {
+        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(is_data);
+        let mut shards: BTreeMap<u32, Vec<NamedCells>> = BTreeMap::new();
+        for op in &cells {
+            let Some((cube, cells)) = op.cell_writes() else { continue };
+            let shard = model.cube(cube)?.shard();
+            shards.entry(shard).or_default().push(named(model, cube, cells, op.adds())?);
+        }
+        self.run_two_phase(catalog, shards)
+    }
+
+    /// A finished transaction's operations (ids of `staged`), committed
+    /// atomically when they span consensus groups. `None` when one group
+    /// takes them all.
+    pub(super) fn commit_staged_two_phase(&self, staged: &Model, ops: &[Op]) -> Result<Option<u64>> {
+        let committed = self.model();
+        let mut shards: BTreeMap<u32, Vec<NamedCells>> = BTreeMap::new();
+        let catalog: Vec<Op> = ops.iter().filter(|o| !is_data(o)).cloned().collect();
+        // Cubes the transaction creates are placed now, so their writes can
+        // be prepared on their shard before the catalog creates them.
+        let catalog = self.place_new_cubes(&committed, catalog);
+        let created = |cube: &str| {
+            catalog.iter().any(|o| matches!(o, Op::CreateCube { name, .. } if NameKey::new(name) == NameKey::new(cube)))
+        };
+        let placed = |cube: &str| {
+            catalog.iter().rev().find_map(|o| match o {
+                Op::AssignShard { cube: c, shard } if NameKey::new(c) == NameKey::new(cube) => Some(*shard),
+                _ => None,
+            })
+        };
+        for op in ops {
+            let Some((cube, cells)) = op.cell_writes() else { continue };
+            if !is_data(op) {
+                continue;
+            }
+            let shard = if created(cube) {
+                match placed(cube) {
+                    Some(s) => s,
+                    None => return Ok(None),
+                }
+            } else {
+                let Ok(c) = committed.cube(cube) else { return Ok(None) };
+                if staged.cube(cube).ok().map(|s| s.created_ms()) != Some(c.created_ms()) {
+                    return Ok(None);
+                }
+                c.shard()
+            };
+            shards.entry(shard).or_default().push(named(staged, cube, cells, op.adds())?);
+        }
+        if shards.len() + usize::from(!catalog.is_empty()) <= 1 {
+            return Ok(None);
+        }
+        self.run_two_phase(catalog, shards).map(Some)
+    }
+
+    fn run_two_phase(&self, catalog: Vec<Op>, shards: BTreeMap<u32, Vec<NamedCells>>) -> Result<u64> {
+        let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
+        let txid = new_txid(self.name());
+        // The shards prepare at the same time: each is an entry of its own
+        // group, and none waits for another's. (One after the other, a
+        // transaction over S shards took S rounds of consensus before its
+        // decision and S after.) From a shard's own worker they are sent in
+        // turn, as before: see `executor::on_worker`.
+        let prepare = |shard: u32, writes: Vec<NamedCells>| {
+            remote.execute(self.name(), Some(shard), vec![Op::PrepareTx { txid: txid.clone(), shard, writes }])
+        };
+        let together = shards.len() > 1 && !crate::executor::on_worker();
+        let mut answers: Vec<(u32, Result<RemoteExecuted>)> = Vec::with_capacity(shards.len());
+        if together {
+            std::thread::scope(|s| {
+                let sent: Vec<_> = shards
+                    .into_iter()
+                    .map(|(shard, writes)| {
+                        let carried = crate::context::Carried::capture();
+                        let prepare = &prepare;
+                        (shard, s.spawn(move || carried.run(|| prepare(shard, writes))))
+                    })
+                    .collect();
+                for (shard, handle) in sent {
+                    let answer =
+                        handle.join().unwrap_or_else(|_| Err(Error::invalid("a shard's prepare ended in a panic")));
+                    answers.push((shard, answer));
+                }
+            });
+        } else {
+            for (shard, writes) in shards {
+                let answer = prepare(shard, writes);
+                let failed = answer.is_err();
+                answers.push((shard, answer));
+                if failed {
+                    break;
+                }
+            }
+        }
+        // Aborted with exactly the shards that said they prepared (one
+        // that failed is left to its leader, which follows the decision).
+        let prepared: Vec<u32> = answers.iter().filter(|(_, a)| a.is_ok()).map(|(shard, _)| *shard).collect();
+        if let Some((_, Err(e))) = answers.into_iter().find(|(_, a)| a.is_err()) {
+            self.abort_two_phase(&*remote, &txid, &prepared);
+            return Err(e);
+        }
+        let mut decide = catalog;
+        decide.push(Op::DecideTx { txid: txid.clone(), commit: true });
+        for shard in &prepared {
+            self.shards.saw_two_phase(*shard);
+        }
+        let lsn = match remote.execute(self.name(), None, decide) {
+            Ok(r) => {
+                self.wait_catalog(r.catalog_lsn, CATALOG_WAIT)?;
+                r.lsn
+            }
+            // The decision may have been made all the same (an entry that
+            // did not reach a majority in time is still in the leader's
+            // log): the catalog says, not the error. Told it had failed, a
+            // client sent a committed transaction again (robustness X5).
+            Err(e) => {
+                let unknown = matches!(e, Error::Cluster { sent: true, .. });
+                let committed = (unknown && self.decision_within(&txid, DECISION_READ_BACK) == Some(true))
+                    || self.abort_two_phase(&*remote, &txid, &prepared);
+                if !committed {
+                    return Err(e);
+                }
+                tracing::warn!(%txid, error = %e, "two-phase commit: the decision was made after all");
+                self.wal.last_lsn()
+            }
+        };
+        let commit = |shard: u32| {
+            if let Err(e) = remote.execute(self.name(), Some(shard), vec![Op::CommitTx { txid: txid.clone(), shard }]) {
+                // Decided: the shard's leader finishes it.
+                tracing::warn!(%txid, shard, error = %e, "two-phase commit: shard commit deferred");
+            }
+        };
+        if together {
+            std::thread::scope(|s| {
+                for shard in prepared {
+                    let carried = crate::context::Carried::capture();
+                    let commit = &commit;
+                    s.spawn(move || carried.run(|| commit(shard)));
+                }
+            });
+        } else {
+            prepared.into_iter().for_each(commit);
+        }
+        Ok(lsn)
+    }
+
+    /// The catalog's decision on a transaction, waited for on this node
+    /// for `wait` at most.
+    fn decision_within(&self, txid: &str, wait: Duration) -> Option<bool> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            if let Some(d) = self.model().decisions.get(txid) {
+                return Some(*d);
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            self.wait_for_catalog_after(self.wal.last_lsn(), left.min(Duration::from_millis(200)));
+        }
+    }
+
+    /// Records an abort decision, then drops the prepared writes. Without a
+    /// recorded decision the shards are left to their leaders. `true` when
+    /// the transaction turns out to be committed: the abort was refused
+    /// because the decision to commit stands.
+    fn abort_two_phase(&self, remote: &dyn Remote, txid: &str, prepared: &[u32]) -> bool {
+        if prepared.is_empty() {
+            return false;
+        }
+        match remote.execute(self.name(), None, vec![Op::DecideTx { txid: txid.into(), commit: false }]) {
+            Ok(_) => {
+                for shard in prepared {
+                    let _ = remote.execute(
+                        self.name(),
+                        Some(*shard),
+                        vec![Op::AbortTx { txid: txid.into(), shard: *shard }],
+                    );
+                }
+                false
+            }
+            Err(e) => {
+                tracing::warn!(%txid, error = %e, "two-phase commit: abort deferred");
+                self.decision_within(txid, DECISION_READ_BACK) == Some(true)
+            }
+        }
+    }
+
+    /// Leader-side check of a transaction op: `CommitTx` / `AbortTx` wait
+    /// until the matching decision has reached this node's catalog.
+    pub(super) fn prepare_tx_op(&self, op: &Op) -> Result<()> {
+        let (txid, commit) = match op {
+            // The cubes may not exist yet (created by the same transaction).
+            Op::PrepareTx { .. } => return Ok(()),
+            Op::CommitTx { txid, .. } => (txid, true),
+            Op::AbortTx { txid, .. } => (txid, false),
+            _ => return Ok(()),
+        };
+        let deadline = std::time::Instant::now() + DECISION_WAIT;
+        loop {
+            match self.model().decisions.get(txid) {
+                Some(d) if *d == commit => return Ok(()),
+                Some(_) => return Err(Error::invalid(format!("transaction {txid} was decided otherwise"))),
+                None => {}
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(Error::Remote(format!("no decision on transaction {txid} yet")));
+            }
+            self.wait_for_catalog_after(self.wal.last_lsn(), left.min(Duration::from_millis(200)));
+        }
+    }
+
+    /// Applies a shard entry holding transaction ops (prepare, commit,
+    /// abort) through staging; deterministic on every replica.
+    pub(super) fn apply_shard_tx(&self, shard: u32, lsn: u64, timestamp_us: u64, ops: &[Op]) -> Result<Result<u64>> {
+        let gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
+        let cache_limit = self.config.engine.consolidation_cache_entries.max(1);
+        let ts = timestamp_us / 1000;
+        let current = self.model();
+        let mut model = (*current).clone();
+        let mut effects = Vec::new();
+        let log = self.shards.log(shard)?;
+        let catalog_lsn = self.wal.last_lsn();
+        let staged: Result<()> = ops.iter().try_for_each(|op| stage(&mut model, op, &mut effects, cache_limit, ts));
+        if let Err(e) = staged {
+            log.append_record(&LogRecord {
+                lsn,
+                timestamp_us,
+                ops: Vec::new(),
+                catalog_lsn,
+                user: None,
+                users: Vec::new(),
+                depends: None,
+            })?;
+            return Ok(Err(e));
+        }
+        log.append_record(&LogRecord {
+            lsn,
+            timestamp_us,
+            ops: ops.to_vec(),
+            catalog_lsn,
+            user: None,
+            users: Vec::new(),
+            depends: None,
+        })?;
+        model.generation = current.generation + 1;
+        Effect::apply_all(effects, ts, &self.shards);
+        self.publish(model);
+        drop(gate);
+        Ok(Ok(lsn))
+    }
+
+    /// Finishes prepared transactions whose coordinator stopped (run by the
+    /// maintenance thread on every node; only shard leaders act).
+    pub(super) fn resolve_prepared(&self) {
+        if self.config.sharding.role.is_none() {
+            return;
+        }
+        let Some(remote) = self.remote.read().clone() else { return };
+        let model = self.model();
+        if model.prepared.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        for ((txid, _), p) in model.prepared.iter() {
+            let age = now.saturating_sub(p.since_ms);
+            if age < RESOLVE_AFTER_MS || !remote.serves_reads(self.name(), p.shard) {
+                continue;
+            }
+            let op = match model.decisions.get(txid) {
+                Some(true) => Op::CommitTx { txid: txid.clone(), shard: p.shard },
+                Some(false) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
+                // (Not aborted: left prepared, for someone to look at.)
+                None if decision_may_be_gone(&model.decisions, txid) => {
+                    static TOLD: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+                    let mut told = TOLD.lock();
+                    if !told.contains(txid) {
+                        told.push(txid.clone());
+                        tracing::error!(%txid, shard = p.shard, "two-phase commit: a prepared transaction is older than the decisions the catalog keeps: whether it was committed is not known, and it is left prepared");
+                    }
+                    continue;
+                }
+                None if age >= ABORT_AFTER_MS => {
+                    match remote.execute(self.name(), None, vec![Op::DecideTx { txid: txid.clone(), commit: false }]) {
+                        Ok(_) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
+                        // Committed meanwhile: commit on the next round.
+                        Err(e) => {
+                            tracing::info!(%txid, error = %e, "two-phase commit: abort not recorded");
+                            continue;
+                        }
+                    }
+                }
+                None => continue,
+            };
+            tracing::info!(%txid, shard = p.shard, ?op, "two-phase commit: finishing a prepared transaction");
+            if let Err(e) = remote.execute(self.name(), Some(p.shard), vec![op]) {
+                tracing::warn!(%txid, error = %e, "two-phase commit: cannot finish yet");
+            }
+        }
+    }
+}

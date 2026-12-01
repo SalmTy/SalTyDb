@@ -1,0 +1,24 @@
+SALTYDB CONTAINER IMAGE: WHAT IT HOLDS
+
+This image holds the SalTyDB programs (/usr/local/bin/saltydb, saltydb-port,
+saltydb-setup) on a Debian 12 ("bookworm") base system.
+
+SalTyDB
+  LICENSE.txt in this folder is the agreement SalTyDB is used under.
+  THIRD-PARTY-NOTICES.txt in this folder lists the open-source components
+  linked into the programs, with their license texts and copyright notices.
+
+The Debian base system
+  The base system is the official debian:12-slim image with the
+  ca-certificates package added. It is not part of SalTyDB and is not linked
+  into its programs. Each of its packages is distributed under its own
+  license, among them the GNU General Public License and the GNU Lesser
+  General Public License: the copyright and license of a package are in
+  /usr/share/doc/<package>/copyright in this image, and the texts of the
+  common licenses in /usr/share/common-licenses.
+
+  The source code of every Debian package in this image is available from
+  the Debian project: https://snapshot.debian.org/ holds the sources of each
+  package version (see `dpkg-query -W` in the image for the versions), and
+  `apt-get source <package>` fetches them on a Debian system with source
+  repositories enabled.

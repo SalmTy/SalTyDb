@@ -1,0 +1,4969 @@
+{
+  "description": "Rules: text, number, date and element functions at the edges of their arguments, conditions and operators, references to other cubes and hierarchies, statements for totals, text rules, compile errors and what stays in force, writes into rule cells, structure changes under rules. No statement pair of one area with different qualifiers (the reference server is set to try them separately). Captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "setup: dimension zzTieP",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieP",
+        "Hierarchies": [
+          {
+            "Name": "zzTieP",
+            "Elements": [
+              {
+                "Name": "All",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Grp",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "a",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "b",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "c",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Neg",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "All",
+                "ComponentName": "Grp",
+                "Weight": 1
+              },
+              {
+                "ParentName": "All",
+                "ComponentName": "c",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Grp",
+                "ComponentName": "a",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Grp",
+                "ComponentName": "b",
+                "Weight": 2
+              },
+              {
+                "ParentName": "Neg",
+                "ComponentName": "a",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Neg",
+                "ComponentName": "c",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieM",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieM",
+        "Hierarchies": [
+          {
+            "Name": "zzTieM",
+            "Elements": [
+              {
+                "Name": "x",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "y",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "txt",
+                "Type": "String"
+              },
+              {
+                "Name": "n1",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n2",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n3",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n4",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n5",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n6",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n7",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n8",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "n9",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "t1",
+                "Type": "String"
+              },
+              {
+                "Name": "t2",
+                "Type": "String"
+              },
+              {
+                "Name": "t3",
+                "Type": "String"
+              },
+              {
+                "Name": "t4",
+                "Type": "String"
+              },
+              {
+                "Name": "t5",
+                "Type": "String"
+              },
+              {
+                "Name": "t6",
+                "Type": "String"
+              },
+              {
+                "Name": "t7",
+                "Type": "String"
+              },
+              {
+                "Name": "t8",
+                "Type": "String"
+              },
+              {
+                "Name": "t9",
+                "Type": "String"
+              },
+              {
+                "Name": "xy",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "xy",
+                "ComponentName": "x",
+                "Weight": 1
+              },
+              {
+                "ParentName": "xy",
+                "ComponentName": "y",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieC",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieC",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieP')",
+          "Dimensions('zzTieM')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieQ",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieQ",
+        "Hierarchies": [
+          {
+            "Name": "zzTieQ",
+            "Elements": [
+              {
+                "Name": "Tot",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "a",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "b",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "q",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Tot",
+                "ComponentName": "a",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Tot",
+                "ComponentName": "b",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Tot",
+                "ComponentName": "q",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieL",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieL",
+        "Hierarchies": [
+          {
+            "Name": "zzTieL",
+            "Elements": [
+              {
+                "Name": "rate",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "lab",
+                "Type": "String"
+              }
+            ],
+            "Edges": []
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieO",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieO",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieQ')",
+          "Dimensions('zzTieL')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ref",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ref",
+        "Type": "String"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Fac",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Fac",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ali",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ali",
+        "Type": "Alias"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attributes",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieP')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ref')"
+              ]
+            }
+          ],
+          "Value": "q"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('b')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ref')"
+              ]
+            }
+          ],
+          "Value": "zz"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Fac')"
+              ]
+            }
+          ],
+          "Value": 2.5
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('All')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Fac')"
+              ]
+            }
+          ],
+          "Value": 9
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ali')"
+              ]
+            }
+          ],
+          "Value": "Alpha"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('x')"
+              ]
+            }
+          ],
+          "Value": 7
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('x')"
+              ]
+            }
+          ],
+          "Value": -2.5
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('y')"
+              ]
+            }
+          ],
+          "Value": 3
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('y')"
+              ]
+            }
+          ],
+          "Value": 4
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('txt')"
+              ]
+            }
+          ],
+          "Value": "Hello World"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('txt')"
+              ]
+            }
+          ],
+          "Value": "12,5 kg"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: other cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieO')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieQ')/Hierarchies('zzTieQ')/Elements('a')",
+                "Dimensions('zzTieL')/Hierarchies('zzTieL')/Elements('rate')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieQ')/Hierarchies('zzTieQ')/Elements('b')",
+                "Dimensions('zzTieL')/Hierarchies('zzTieL')/Elements('rate')"
+              ]
+            }
+          ],
+          "Value": 20
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieQ')/Hierarchies('zzTieQ')/Elements('q')",
+                "Dimensions('zzTieL')/Hierarchies('zzTieL')/Elements('rate')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieQ')/Hierarchies('zzTieQ')/Elements('a')",
+                "Dimensions('zzTieL')/Hierarchies('zzTieL')/Elements('lab')"
+              ]
+            }
+          ],
+          "Value": "La"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieQ')/Hierarchies('zzTieQ')/Elements('q')",
+                "Dimensions('zzTieL')/Hierarchies('zzTieL')/Elements('lab')"
+              ]
+            }
+          ],
+          "Value": "Lq"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "SUBST, SCAN and LONG over stored text: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: SCAN('World', DB('zzTieC', !zzTieP, 'txt'));\n['n2'] = N: LONG(DB('zzTieC', !zzTieP, 'txt'));\n['n3'] = N: SCAN('o', DB('zzTieC', !zzTieP, 'txt'));\n['t1'] = S: SUBST(DB('zzTieC', !zzTieP, 'txt'), 7, 99);\n['t2'] = S: SUBST(DB('zzTieC', !zzTieP, 'txt'), 1, 0);\n['t3'] = S: SUBST(DB('zzTieC', !zzTieP, 'txt'), 50, 2);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "SUBST, SCAN and LONG over stored text: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2],[zzTieM].[zzTieM].[t3]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 11
+            },
+            {
+              "Ordinal": 2,
+              "Value": 5
+            },
+            {
+              "Ordinal": 3,
+              "Value": "World"
+            },
+            {
+              "Ordinal": 4,
+              "Value": ""
+            },
+            {
+              "Ordinal": 5,
+              "Value": ""
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": 7
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": "g"
+            },
+            {
+              "Ordinal": 10,
+              "Value": ""
+            },
+            {
+              "Ordinal": 11,
+              "Value": ""
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": null
+            },
+            {
+              "Ordinal": 15,
+              "Value": ""
+            },
+            {
+              "Ordinal": 16,
+              "Value": ""
+            },
+            {
+              "Ordinal": 17,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "INSRT, DELET, FILL and TRIM over stored text: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['t1'] = S: INSRT('-', DB('zzTieC', !zzTieP, 'txt'), 1);\n['t2'] = S: IF(LONG(DB('zzTieC', !zzTieP, 'txt')) = 0, '', DELET(DB('zzTieC', !zzTieP, 'txt'), 2, 3));\n['t3'] = S: FILL(DB('zzTieC', !zzTieP, 'txt'), 15);\n['t4'] = S: TRIM(DB('zzTieC', !zzTieP, 'txt'));\n['t5'] = S: '[' | UPPER(DB('zzTieC', !zzTieP, 'txt')) | LOWER(DB('zzTieC', !zzTieP, 'txt')) | ']';"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "INSRT, DELET, FILL and TRIM over stored text: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2],[zzTieM].[zzTieM].[t3],[zzTieM].[zzTieM].[t4],[zzTieM].[zzTieM].[t5]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "-Hello World"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "Ho World"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "Hello WorldHell"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "Hello World"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "[HELLO WORLDhello world]"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "-12,5 kg"
+            },
+            {
+              "Ordinal": 6,
+              "Value": "1 kg"
+            },
+            {
+              "Ordinal": 7,
+              "Value": "12,5 kg12,5 kg1"
+            },
+            {
+              "Ordinal": 8,
+              "Value": "12,5 kg"
+            },
+            {
+              "Ordinal": 9,
+              "Value": "[12,5 KG12,5 kg]"
+            },
+            {
+              "Ordinal": 10,
+              "Value": "-"
+            },
+            {
+              "Ordinal": 11,
+              "Value": ""
+            },
+            {
+              "Ordinal": 12,
+              "Value": ""
+            },
+            {
+              "Ordinal": 13,
+              "Value": ""
+            },
+            {
+              "Ordinal": 14,
+              "Value": "[]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "CAPIT, CHAR and CODE: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: CODE(DB('zzTieC', !zzTieP, 'txt'), 1);\n['t1'] = S: CAPIT(DB('zzTieC', !zzTieP, 'txt'));\n['t2'] = S: CHAR(CODE('A', 1) + 1);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "CAPIT, CHAR and CODE: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 72
+            },
+            {
+              "Ordinal": 1,
+              "Value": "Hello World"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "B"
+            },
+            {
+              "Ordinal": 3,
+              "Value": 49
+            },
+            {
+              "Ordinal": 4,
+              "Value": "12,5 Kg"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "B"
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": ""
+            },
+            {
+              "Ordinal": 8,
+              "Value": "B"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NUMBR and STR there and back: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: NUMBR(DB('zzTieC', !zzTieP, 'txt'));\n['n2'] = N: NUMBR(STR(['x'], 10, 3));\n['t1'] = S: STR(['x'], 8, 2);\n['t2'] = S: STR(['x'], 1, 0);\n['t3'] = S: '[' | STR(0, 5, 1) | ']';"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "NUMBR and STR there and back: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2],[zzTieM].[zzTieM].[t3]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            },
+            {
+              "Ordinal": 2,
+              "Value": "    7.00"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "7"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "[  0.0]"
+            },
+            {
+              "Ordinal": 5,
+              "Value": 125
+            },
+            {
+              "Ordinal": 6,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 7,
+              "Value": "   -2.50"
+            },
+            {
+              "Ordinal": 8,
+              "Value": "-3"
+            },
+            {
+              "Ordinal": 9,
+              "Value": "[  0.0]"
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": null
+            },
+            {
+              "Ordinal": 12,
+              "Value": "    0.00"
+            },
+            {
+              "Ordinal": 13,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 14,
+              "Value": "[  0.0]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "INT, ROUND and ROUNDP of negative halves: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: INT(['x']);\n['n2'] = N: ROUND(['x']);\n['n3'] = N: ROUNDP(['x'] / 4, 1);\n['n4'] = N: ROUNDP(['x'] * 100, -2);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "INT, ROUND and ROUNDP of negative halves: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1.8
+            },
+            {
+              "Ordinal": 3,
+              "Value": 700
+            },
+            {
+              "Ordinal": 4,
+              "Value": -3
+            },
+            {
+              "Ordinal": 5,
+              "Value": -2
+            },
+            {
+              "Ordinal": 6,
+              "Value": -0.6
+            },
+            {
+              "Ordinal": 7,
+              "Value": -200
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "MOD, SIGN, ABS, MIN and MAX: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: MOD(['x'], 3);\n['n2'] = N: SIGN(['x']);\n['n3'] = N: ABS(['x']);\n['n4'] = N: MIN(['x'], ['y']);\n['n5'] = N: MAX(['x'], ['y']);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "MOD, SIGN, ABS, MIN and MAX: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[n5]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": 7
+            },
+            {
+              "Ordinal": 3,
+              "Value": 3
+            },
+            {
+              "Ordinal": 4,
+              "Value": 7
+            },
+            {
+              "Ordinal": 5,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 6,
+              "Value": -1
+            },
+            {
+              "Ordinal": 7,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 8,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": null
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "SQRT, EXP, LN, LOG and powers: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: SQRT(ABS(['x']));\n['n2'] = N: ROUNDP(EXP(['x'] / 10), 8);\n['n3'] = N: ROUNDP(LN(['y'] + 1), 8);\n['n4'] = N: ROUNDP(LOG(['y'] + 10), 8);\n['n5'] = N: ['x'] ^ 2;\n['n6'] = N: 2 ^ ['y'];\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "SQRT, EXP, LN, LOG and powers: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[n5],[zzTieM].[zzTieM].[n6]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 2.6457513110645907
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2.01375271
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1.38629436
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1.11394335
+            },
+            {
+              "Ordinal": 4,
+              "Value": 49
+            },
+            {
+              "Ordinal": 5,
+              "Value": 8
+            },
+            {
+              "Ordinal": 6,
+              "Value": 1.5811388300841898
+            },
+            {
+              "Ordinal": 7,
+              "Value": 0.77880078
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": 1
+            },
+            {
+              "Ordinal": 10,
+              "Value": 6.25
+            },
+            {
+              "Ordinal": 11,
+              "Value": 1
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": 1
+            },
+            {
+              "Ordinal": 14,
+              "Value": 1.60943791
+            },
+            {
+              "Ordinal": 15,
+              "Value": 1.14612804
+            },
+            {
+              "Ordinal": 16,
+              "Value": null
+            },
+            {
+              "Ordinal": 17,
+              "Value": 16
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "trigonometry: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ROUNDP(SIN(['x']), 8);\n['n2'] = N: ROUNDP(COS(['x']), 8);\n['n3'] = N: ROUNDP(ATAN(['x']), 8);\n['n4'] = N: ROUNDP(TAN(0.5), 8);\n['n5'] = N: ROUNDP(ASIN(0.3) + ACOS(0.3), 8);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "trigonometry: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[n5]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 0.6569866
+            },
+            {
+              "Ordinal": 1,
+              "Value": 0.75390225
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1.42889927
+            },
+            {
+              "Ordinal": 3,
+              "Value": 0.54630249
+            },
+            {
+              "Ordinal": 4,
+              "Value": 1.57079633
+            },
+            {
+              "Ordinal": 5,
+              "Value": -0.59847214
+            },
+            {
+              "Ordinal": 6,
+              "Value": -0.80114362
+            },
+            {
+              "Ordinal": 7,
+              "Value": -1.19028995
+            },
+            {
+              "Ordinal": 8,
+              "Value": 0.54630249
+            },
+            {
+              "Ordinal": 9,
+              "Value": 1.57079633
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": 1
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": 0.54630249
+            },
+            {
+              "Ordinal": 14,
+              "Value": 1.57079633
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "FV, PV and PAYMT: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ROUNDP(FV(100, 0.1, ['y'] + 1), 6);\n['n2'] = N: ROUNDP(PV(100, 0.1, ['y'] + 1), 6);\n['n3'] = N: ROUNDP(PAYMT(1000, 0.1, ['y'] + 1), 6);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "FV, PV and PAYMT: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 464.1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 316.986545
+            },
+            {
+              "Ordinal": 2,
+              "Value": 315.470804
+            },
+            {
+              "Ordinal": 3,
+              "Value": 100
+            },
+            {
+              "Ordinal": 4,
+              "Value": 90.909091
+            },
+            {
+              "Ordinal": 5,
+              "Value": 1100
+            },
+            {
+              "Ordinal": 6,
+              "Value": 610.51
+            },
+            {
+              "Ordinal": 7,
+              "Value": 379.078677
+            },
+            {
+              "Ordinal": 8,
+              "Value": 263.797481
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dates: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: DAYNO('2024-02-29');\n['n2'] = N: MONTH('2024-02-29');\n['n3'] = N: TIMVL(23435.5, 'H');\n['t1'] = S: DATE(23435, 1);\n['t2'] = S: DATES(2024, 2, 30);\n['t3'] = S: TIMST(23435.75, '\\Y/\\m/\\d \\h:\\i');\n['t4'] = S: DATE(DAYNO('2024-02-28') + 2, 1);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "dates: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2],[zzTieM].[zzTieM].[t3],[zzTieM].[zzTieM].[t4]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 23435
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2
+            },
+            {
+              "Ordinal": 2,
+              "Value": 12
+            },
+            {
+              "Ordinal": 3,
+              "Value": "2024-02-29"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "2024-02-30"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "2024/02/29 18:00"
+            },
+            {
+              "Ordinal": 6,
+              "Value": "2024-03-01"
+            },
+            {
+              "Ordinal": 7,
+              "Value": 23435
+            },
+            {
+              "Ordinal": 8,
+              "Value": 2
+            },
+            {
+              "Ordinal": 9,
+              "Value": 12
+            },
+            {
+              "Ordinal": 10,
+              "Value": "2024-02-29"
+            },
+            {
+              "Ordinal": 11,
+              "Value": "2024-02-30"
+            },
+            {
+              "Ordinal": 12,
+              "Value": "2024/02/29 18:00"
+            },
+            {
+              "Ordinal": 13,
+              "Value": "2024-03-01"
+            },
+            {
+              "Ordinal": 14,
+              "Value": 23435
+            },
+            {
+              "Ordinal": 15,
+              "Value": 2
+            },
+            {
+              "Ordinal": 16,
+              "Value": 12
+            },
+            {
+              "Ordinal": 17,
+              "Value": "2024-02-29"
+            },
+            {
+              "Ordinal": 18,
+              "Value": "2024-02-30"
+            },
+            {
+              "Ordinal": 19,
+              "Value": "2024/02/29 18:00"
+            },
+            {
+              "Ordinal": 20,
+              "Value": "2024-03-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the two divisions at zero: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ['x'] \\ ['y'];\n['n2'] = N: IF(['y'] = 0, -1, ['x'] / ['y']);\n['n3'] = N: ['y'] \\ 4;\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the two divisions at zero: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 2.3333333333333335
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2.3333333333333335
+            },
+            {
+              "Ordinal": 2,
+              "Value": 0.75
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": -1
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "precedence of operators and signs: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: 2 + ['x'] * 2;\n['n2'] = N: -['x'] ^ 2;\n['n3'] = N: (2 + ['x']) * 2;\n['n4'] = N: ['x'] - ['y'] - 1;\n['n5'] = N: 8 \\ 4 \\ 2;\n['n6'] = N: - 3 + 5;\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "precedence of operators and signs: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[n5],[zzTieM].[zzTieM].[n6]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 16
+            },
+            {
+              "Ordinal": 1,
+              "Value": 49
+            },
+            {
+              "Ordinal": 2,
+              "Value": 18
+            },
+            {
+              "Ordinal": 3,
+              "Value": 3
+            },
+            {
+              "Ordinal": 4,
+              "Value": 1
+            },
+            {
+              "Ordinal": 5,
+              "Value": 2
+            },
+            {
+              "Ordinal": 6,
+              "Value": -3
+            },
+            {
+              "Ordinal": 7,
+              "Value": 6.25
+            },
+            {
+              "Ordinal": 8,
+              "Value": -1
+            },
+            {
+              "Ordinal": 9,
+              "Value": -3.5
+            },
+            {
+              "Ordinal": 10,
+              "Value": 1
+            },
+            {
+              "Ordinal": 11,
+              "Value": 2
+            },
+            {
+              "Ordinal": 12,
+              "Value": 2
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": 4
+            },
+            {
+              "Ordinal": 15,
+              "Value": -5
+            },
+            {
+              "Ordinal": 16,
+              "Value": 1
+            },
+            {
+              "Ordinal": 17,
+              "Value": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "conditions: numbers, text, and, or, not: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: IF(['x'] > 0 & ['y'] > 0, 1, 0);\n['n2'] = N: IF(['x'] > 0 % ['y'] > 0, 1, 0);\n['n3'] = N: IF(~ (['x'] > 0), 1, 0);\n['n4'] = N: IF(['x'] >= 7, IF(['y'] <> 3, 1, 2), 3);\n['t1'] = S: IF(DB('zzTieC', !zzTieP, 'txt') @= 'HELLO WORLD', 'same', 'other');\n['t2'] = S: IF(DB('zzTieC', !zzTieP, 'txt') @<> '', 'has', 'none');\n['t3'] = S: IF(!zzTieP @> 'a', 'after', 'a');"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "conditions: numbers, text, and, or, not: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2],[zzTieM].[zzTieM].[t3]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": "same"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "has"
+            },
+            {
+              "Ordinal": 6,
+              "Value": "a"
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": 1
+            },
+            {
+              "Ordinal": 10,
+              "Value": 3
+            },
+            {
+              "Ordinal": 11,
+              "Value": "other"
+            },
+            {
+              "Ordinal": 12,
+              "Value": "has"
+            },
+            {
+              "Ordinal": 13,
+              "Value": "after"
+            },
+            {
+              "Ordinal": 14,
+              "Value": null
+            },
+            {
+              "Ordinal": 15,
+              "Value": 1
+            },
+            {
+              "Ordinal": 16,
+              "Value": 1
+            },
+            {
+              "Ordinal": 17,
+              "Value": 3
+            },
+            {
+              "Ordinal": 18,
+              "Value": "other"
+            },
+            {
+              "Ordinal": 19,
+              "Value": "none"
+            },
+            {
+              "Ordinal": 20,
+              "Value": "after"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text comparisons with less and greater: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: IF('abc' @< 'abd', 1, 0);\n['n2'] = N: IF('B' @> 'a', 1, 0);\n['n3'] = N: IF('a' @>= 'A', 1, 0);\n['n4'] = N: IF('' @< ' ', 1, 0);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "text comparisons with less and greater: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": 1
+            },
+            {
+              "Ordinal": 5,
+              "Value": 1
+            },
+            {
+              "Ordinal": 6,
+              "Value": 1
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": 1
+            },
+            {
+              "Ordinal": 9,
+              "Value": 1
+            },
+            {
+              "Ordinal": 10,
+              "Value": 1
+            },
+            {
+              "Ordinal": 11,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "element functions of the current element: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] =  DIMIX('zzTieP', !zzTieP);\n['n2'] =  ELPARN('zzTieP', !zzTieP);\n['n3'] =  ELLEV('zzTieP', !zzTieP);\n['n4'] =  ELCOMPN('zzTieP', !zzTieP);\n['n5'] =  ELISANC('zzTieP', 'All', !zzTieP);\n['n6'] =  ELWEIGHT('zzTieP', 'Grp', !zzTieP);\n['t1'] = S: ELPAR('zzTieP', !zzTieP, 1);\n['t2'] = S: DIMNM('zzTieP', DIMIX('zzTieP', !zzTieP) + 1);\n['t3'] = S: DTYPE('zzTieP', !zzTieP);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "element functions of the current element: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[n5],[zzTieM].[zzTieM].[n6],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2],[zzTieM].[zzTieM].[t3]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 2
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": ""
+            },
+            {
+              "Ordinal": 7,
+              "Value": "Grp"
+            },
+            {
+              "Ordinal": 8,
+              "Value": "C"
+            },
+            {
+              "Ordinal": 9,
+              "Value": 2
+            },
+            {
+              "Ordinal": 10,
+              "Value": 1
+            },
+            {
+              "Ordinal": 11,
+              "Value": 1
+            },
+            {
+              "Ordinal": 12,
+              "Value": 2
+            },
+            {
+              "Ordinal": 13,
+              "Value": 1
+            },
+            {
+              "Ordinal": 14,
+              "Value": null
+            },
+            {
+              "Ordinal": 15,
+              "Value": "All"
+            },
+            {
+              "Ordinal": 16,
+              "Value": "a"
+            },
+            {
+              "Ordinal": 17,
+              "Value": "C"
+            },
+            {
+              "Ordinal": 18,
+              "Value": 3
+            },
+            {
+              "Ordinal": 19,
+              "Value": 2
+            },
+            {
+              "Ordinal": 20,
+              "Value": null
+            },
+            {
+              "Ordinal": 21,
+              "Value": null
+            },
+            {
+              "Ordinal": 22,
+              "Value": 1
+            },
+            {
+              "Ordinal": 23,
+              "Value": 1
+            },
+            {
+              "Ordinal": 24,
+              "Value": "Grp"
+            },
+            {
+              "Ordinal": 25,
+              "Value": "b"
+            },
+            {
+              "Ordinal": 26,
+              "Value": "N"
+            },
+            {
+              "Ordinal": 27,
+              "Value": 4
+            },
+            {
+              "Ordinal": 28,
+              "Value": 1
+            },
+            {
+              "Ordinal": 29,
+              "Value": null
+            },
+            {
+              "Ordinal": 30,
+              "Value": null
+            },
+            {
+              "Ordinal": 31,
+              "Value": 1
+            },
+            {
+              "Ordinal": 32,
+              "Value": 2
+            },
+            {
+              "Ordinal": 33,
+              "Value": "Grp"
+            },
+            {
+              "Ordinal": 34,
+              "Value": "c"
+            },
+            {
+              "Ordinal": 35,
+              "Value": "N"
+            },
+            {
+              "Ordinal": 36,
+              "Value": 5
+            },
+            {
+              "Ordinal": 37,
+              "Value": 2
+            },
+            {
+              "Ordinal": 38,
+              "Value": null
+            },
+            {
+              "Ordinal": 39,
+              "Value": null
+            },
+            {
+              "Ordinal": 40,
+              "Value": 1
+            },
+            {
+              "Ordinal": 41,
+              "Value": null
+            },
+            {
+              "Ordinal": 42,
+              "Value": "All"
+            },
+            {
+              "Ordinal": 43,
+              "Value": "Neg"
+            },
+            {
+              "Ordinal": 44,
+              "Value": "N"
+            },
+            {
+              "Ordinal": 45,
+              "Value": 6
+            },
+            {
+              "Ordinal": 46,
+              "Value": null
+            },
+            {
+              "Ordinal": 47,
+              "Value": 1
+            },
+            {
+              "Ordinal": 48,
+              "Value": 2
+            },
+            {
+              "Ordinal": 49,
+              "Value": null
+            },
+            {
+              "Ordinal": 50,
+              "Value": null
+            },
+            {
+              "Ordinal": 51,
+              "Value": ""
+            },
+            {
+              "Ordinal": 52,
+              "Value": ""
+            },
+            {
+              "Ordinal": 53,
+              "Value": "C"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "components of the current element: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['t1'] = S: ELCOMP('zzTieP', !zzTieP, 1);\n['t2'] = S: ELCOMP('zzTieP', !zzTieP, 2);\n['t3'] = S: ELPAR('zzTieP', !zzTieP, 2);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "components of the current element: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2],[zzTieM].[zzTieM].[t3]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "Grp"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "c"
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": "a"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "b"
+            },
+            {
+              "Ordinal": 5,
+              "Value": ""
+            },
+            {
+              "Ordinal": 6,
+              "Value": ""
+            },
+            {
+              "Ordinal": 7,
+              "Value": ""
+            },
+            {
+              "Ordinal": 8,
+              "Value": "Neg"
+            },
+            {
+              "Ordinal": 9,
+              "Value": ""
+            },
+            {
+              "Ordinal": 10,
+              "Value": ""
+            },
+            {
+              "Ordinal": 11,
+              "Value": ""
+            },
+            {
+              "Ordinal": 12,
+              "Value": ""
+            },
+            {
+              "Ordinal": 13,
+              "Value": ""
+            },
+            {
+              "Ordinal": 14,
+              "Value": "Neg"
+            },
+            {
+              "Ordinal": 15,
+              "Value": "a"
+            },
+            {
+              "Ordinal": 16,
+              "Value": "c"
+            },
+            {
+              "Ordinal": 17,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "attributes of the current element and of others: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] =  ATTRN('zzTieP', !zzTieP, 'Fac');\n['n2'] =  ATTRN('zzTieP', 'All', 'Fac');\n['n3'] =  ATTRN('zzTieP', 'Alpha', 'Fac');\n['t1'] = S: ATTRS('zzTieP', !zzTieP, 'Ref');\n['t2'] = S: ATTRS('zzTieP', 'nobody', 'Ref');"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "attributes of the current element and of others: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 9
+            },
+            {
+              "Ordinal": 1,
+              "Value": 9
+            },
+            {
+              "Ordinal": 2,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 3,
+              "Value": ""
+            },
+            {
+              "Ordinal": 4,
+              "Value": ""
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": 9
+            },
+            {
+              "Ordinal": 7,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 8,
+              "Value": ""
+            },
+            {
+              "Ordinal": 9,
+              "Value": ""
+            },
+            {
+              "Ordinal": 10,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 11,
+              "Value": 9
+            },
+            {
+              "Ordinal": 12,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 13,
+              "Value": "q"
+            },
+            {
+              "Ordinal": 14,
+              "Value": ""
+            },
+            {
+              "Ordinal": 15,
+              "Value": null
+            },
+            {
+              "Ordinal": 16,
+              "Value": 9
+            },
+            {
+              "Ordinal": 17,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 18,
+              "Value": "zz"
+            },
+            {
+              "Ordinal": 19,
+              "Value": ""
+            },
+            {
+              "Ordinal": 20,
+              "Value": null
+            },
+            {
+              "Ordinal": 21,
+              "Value": 9
+            },
+            {
+              "Ordinal": 22,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 23,
+              "Value": ""
+            },
+            {
+              "Ordinal": 24,
+              "Value": ""
+            },
+            {
+              "Ordinal": 25,
+              "Value": null
+            },
+            {
+              "Ordinal": 26,
+              "Value": 9
+            },
+            {
+              "Ordinal": 27,
+              "Value": 2.5
+            },
+            {
+              "Ordinal": 28,
+              "Value": ""
+            },
+            {
+              "Ordinal": 29,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an alias that is not set: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['t1'] = S: '[' | ATTRS('zzTieP', !zzTieP, 'Ali') | ']';"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "an alias that is not set: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[t1]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[Alpha]"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "[]"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "[]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DB by a name, by an attribute, by nothing: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: DB('zzTieO', !zzTieP, 'rate');\n['n2'] = N: DB('zzTieO', ATTRS('zzTieP', !zzTieP, 'Ref'), 'rate');\n['n3'] = N: DB('zzTieO', 'Tot', 'rate');\n['n4'] = N: DB('zzTieO', '', 'rate');\n['t1'] = S: DB('zzTieO', !zzTieP, 'lab');\n['t2'] = S: DB('zzTieO', ATTRS('zzTieP', !zzTieP, 'Ref'), 'lab');"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "DB by a name, by an attribute, by nothing: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[t1],[zzTieM].[zzTieM].[t2]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": 30
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": "La"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "Lq"
+            },
+            {
+              "Ordinal": 6,
+              "Value": 20
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": 60
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": ""
+            },
+            {
+              "Ordinal": 11,
+              "Value": ""
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": 60
+            },
+            {
+              "Ordinal": 15,
+              "Value": null
+            },
+            {
+              "Ordinal": 16,
+              "Value": ""
+            },
+            {
+              "Ordinal": 17,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DB of a cube or with a name put together: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: DB('zz' | 'TieO', !zzTieP, 'ra' | 'te');\n['n2'] = N: DB('zzTieNone', !zzTieP, 'rate');\n['n3'] = N: DB('zzTieC', 'a', 'x') + ['x'];\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "DB of a cube or with a name put together: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 14
+            },
+            {
+              "Ordinal": 3,
+              "Value": 20
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4.5
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a reference with another element, with a total, with a weighted total: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ['a','x'];\n['n2'] = N: ['All','x'];\n['n3'] = N: ['Grp','x'] + 0;\n['n4'] = N: ['x'] \\ ['All','x'];\n['n5'] = N: ['xy'];\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a reference with another element, with a total, with a weighted total: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[n5]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2
+            },
+            {
+              "Ordinal": 2,
+              "Value": 2
+            },
+            {
+              "Ordinal": 3,
+              "Value": 3.5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 4
+            },
+            {
+              "Ordinal": 5,
+              "Value": 7
+            },
+            {
+              "Ordinal": 6,
+              "Value": 2
+            },
+            {
+              "Ordinal": 7,
+              "Value": 2
+            },
+            {
+              "Ordinal": 8,
+              "Value": -1.25
+            },
+            {
+              "Ordinal": 9,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 10,
+              "Value": 7
+            },
+            {
+              "Ordinal": 11,
+              "Value": 2
+            },
+            {
+              "Ordinal": 12,
+              "Value": 2
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": -4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "totals of rule leaves by weights: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ['x'] * ['y'];\n['n2'] = N: ['x'] + 1;\n['n3'] = N: IF(['x'] = 0, 0, 5);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "totals of rule leaves by weights: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 21
+            },
+            {
+              "Ordinal": 1,
+              "Value": 6
+            },
+            {
+              "Ordinal": 2,
+              "Value": 15
+            },
+            {
+              "Ordinal": 3,
+              "Value": 21
+            },
+            {
+              "Ordinal": 4,
+              "Value": 5
+            },
+            {
+              "Ordinal": 5,
+              "Value": 15
+            },
+            {
+              "Ordinal": 6,
+              "Value": 21
+            },
+            {
+              "Ordinal": 7,
+              "Value": 8
+            },
+            {
+              "Ordinal": 8,
+              "Value": 5
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": -1.5
+            },
+            {
+              "Ordinal": 11,
+              "Value": 5
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": 1
+            },
+            {
+              "Ordinal": 14,
+              "Value": null
+            },
+            {
+              "Ordinal": 15,
+              "Value": 21
+            },
+            {
+              "Ordinal": 16,
+              "Value": 7
+            },
+            {
+              "Ordinal": 17,
+              "Value": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "unqualified rules at every level: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] =  ['x'] * 2 + 1;\n['n2'] =  ['x'] \\ ['y'];\n['n3'] =  IF(ELLEV('zzTieP', !zzTieP) > 0, 100, ['x']);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "unqualified rules at every level: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 5
+            },
+            {
+              "Ordinal": 1,
+              "Value": 0.2857142857142857
+            },
+            {
+              "Ordinal": 2,
+              "Value": 100
+            },
+            {
+              "Ordinal": 3,
+              "Value": 5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 0.6666666666666666
+            },
+            {
+              "Ordinal": 5,
+              "Value": 100
+            },
+            {
+              "Ordinal": 6,
+              "Value": 15
+            },
+            {
+              "Ordinal": 7,
+              "Value": 2.3333333333333335
+            },
+            {
+              "Ordinal": 8,
+              "Value": 7
+            },
+            {
+              "Ordinal": 9,
+              "Value": -4
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 12,
+              "Value": 1
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": null
+            },
+            {
+              "Ordinal": 15,
+              "Value": 15
+            },
+            {
+              "Ordinal": 16,
+              "Value": -7
+            },
+            {
+              "Ordinal": 17,
+              "Value": 100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "rules for totals only: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = C: ['x'] * 10;\n['n2'] = C: ELCOMPN('zzTieP', !zzTieP);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "rules for totals only: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 20
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2
+            },
+            {
+              "Ordinal": 2,
+              "Value": 20
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": 70
+            },
+            {
+              "Ordinal": 11,
+              "Value": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text rules at totals: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['t1'] = S: !zzTieP | '/' | !zzTieM;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "text rules at totals: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[t1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "All/t1"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "Grp/t1"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "a/t1"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "b/t1"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "c/t1"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "Neg/t1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ISLEAF in a text rule: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['t1'] = S: IF(ISLEAF = 1, 'leaf', 'total');"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "ISLEAF in a text rule: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[t1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "total"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "total"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "leaf"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "leaf"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "leaf"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "total"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ISLEAF in a number rule: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] =  IF(ISLEAF = 1, 5, 7);\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "ISLEAF in a number rule: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            },
+            {
+              "Ordinal": 2,
+              "Value": 5
+            },
+            {
+              "Ordinal": 3,
+              "Value": 5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 5
+            },
+            {
+              "Ordinal": 5,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ConsolidateChildren over weights: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = C: ConsolidateChildren('zzTieP');\n['n2'] = ['x'] * 3;\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "ConsolidateChildren over weights: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": 6
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 6
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 21
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": -7.5
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": 21
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ConsolidatedMin, Max, Avg and Count: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] =  ConsolidatedMin(0, '', !zzTieP, 'x');\n['n2'] =  ConsolidatedMax(0, '', !zzTieP, 'x');\n['n3'] =  ConsolidatedAvg(2, '', !zzTieP, 'x');\n['n4'] =  ConsolidatedCount(2, '', !zzTieP, 'x');\n['n5'] =  ConsolidatedMin(1, '', !zzTieP, 'x');\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "ConsolidatedMin, Max, Avg and Count: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[n4],[zzTieM].[zzTieM].[n5]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            },
+            {
+              "Ordinal": 2,
+              "Value": 2.25
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": -5
+            },
+            {
+              "Ordinal": 5,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 6,
+              "Value": 7
+            },
+            {
+              "Ordinal": 7,
+              "Value": 2.25
+            },
+            {
+              "Ordinal": 8,
+              "Value": 2
+            },
+            {
+              "Ordinal": 9,
+              "Value": -5
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": 7
+            },
+            {
+              "Ordinal": 12,
+              "Value": 7
+            },
+            {
+              "Ordinal": 13,
+              "Value": 1
+            },
+            {
+              "Ordinal": 14,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ConsolidatedMax at a leaf: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] =  ConsolidatedMax(0, '', !zzTieP, 'x');\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "ConsolidatedMax at a leaf: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a rule reading another rule: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ['x'] * 2;\n['n2'] = N: ['n1'] + 1;\n['n3'] = N: ['n2'] * ['n1'];\n['t1'] = S: STR(['n3'], 6, 1);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a rule reading another rule: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3],[zzTieM].[zzTieM].[t1]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 14
+            },
+            {
+              "Ordinal": 1,
+              "Value": 15
+            },
+            {
+              "Ordinal": 2,
+              "Value": 210
+            },
+            {
+              "Ordinal": 3,
+              "Value": " 210.0"
+            },
+            {
+              "Ordinal": 4,
+              "Value": -5
+            },
+            {
+              "Ordinal": 5,
+              "Value": -4
+            },
+            {
+              "Ordinal": 6,
+              "Value": 20
+            },
+            {
+              "Ordinal": 7,
+              "Value": "  20.0"
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": 1
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": "   0.0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an area of one element in each dimension: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['a','n1'] = 5;\n['n2','All'] = 6;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "an area of one element in each dimension: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 5
+            },
+            {
+              "Ordinal": 1,
+              "Value": 6
+            },
+            {
+              "Ordinal": 2,
+              "Value": 5
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": 5
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": 5
+            },
+            {
+              "Ordinal": 11,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an area with a set of elements: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "[{'a','c'},{'n1','n2'}] = N: 5;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "an area with a set of elements: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": 10
+            },
+            {
+              "Ordinal": 2,
+              "Value": 5
+            },
+            {
+              "Ordinal": 3,
+              "Value": 5
+            },
+            {
+              "Ordinal": 4,
+              "Value": 5
+            },
+            {
+              "Ordinal": 5,
+              "Value": 5
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": 5
+            },
+            {
+              "Ordinal": 9,
+              "Value": 5
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an area with the dimension named: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['zzTieM':'n1','zzTieP':'b'] = N: 4;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "an area with the dimension named: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 8
+            },
+            {
+              "Ordinal": 1,
+              "Value": 8
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 4
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an area that is the whole cube: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "[] = N: IF(!zzTieM @= 'n1', 9, STET);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "an area that is the whole cube: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[x]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 36
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2
+            },
+            {
+              "Ordinal": 2,
+              "Value": 27
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": 9
+            },
+            {
+              "Ordinal": 5,
+              "Value": 7
+            },
+            {
+              "Ordinal": 6,
+              "Value": 9
+            },
+            {
+              "Ordinal": 7,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 8,
+              "Value": 9
+            },
+            {
+              "Ordinal": 9,
+              "Value": null
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the first statement of an area holds: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['a','n1'] = N: 1;\n['n1'] = N: 2;\n['b','n1'] = N: 3;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the first statement of an area holds: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 5
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": -1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "CONTINUE goes to the next statement: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: IF(!zzTieP @= 'a', 1, CONTINUE);\n['n1'] = N: 2;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "CONTINUE goes to the next statement: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 7
+            },
+            {
+              "Ordinal": 1,
+              "Value": 5
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": -1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "STET shows what is stored: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['x'] = N: IF(!zzTieP @= 'a', STET, 100);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "STET shows what is stored: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[x],[zzTieM].[zzTieM].[xy]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 307
+            },
+            {
+              "Ordinal": 1,
+              "Value": 300
+            },
+            {
+              "Ordinal": 2,
+              "Value": 207
+            },
+            {
+              "Ordinal": 3,
+              "Value": 204
+            },
+            {
+              "Ordinal": 4,
+              "Value": 7
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            },
+            {
+              "Ordinal": 6,
+              "Value": 100
+            },
+            {
+              "Ordinal": 7,
+              "Value": 100
+            },
+            {
+              "Ordinal": 8,
+              "Value": 100
+            },
+            {
+              "Ordinal": 9,
+              "Value": 96
+            },
+            {
+              "Ordinal": 10,
+              "Value": -93
+            },
+            {
+              "Ordinal": 11,
+              "Value": -92
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one statement for leaves and totals: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ['x']; C: ['x'] * 1000;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "one statement for leaves and totals: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 2000
+            },
+            {
+              "Ordinal": 1,
+              "Value": 2000
+            },
+            {
+              "Ordinal": 2,
+              "Value": 7
+            },
+            {
+              "Ordinal": 3,
+              "Value": -2.5
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 7000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a rule over a total of measures: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['xy'] = ['x'] * 100;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a rule over a total of measures: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[xy]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 200
+            },
+            {
+              "Ordinal": 1,
+              "Value": 200
+            },
+            {
+              "Ordinal": 2,
+              "Value": 700
+            },
+            {
+              "Ordinal": 3,
+              "Value": -250
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 700
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "names without regard to case and spaces, an alias: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['ALPHA','N 1'] = N: 3;\n['b','n1'] = N: ['alpha','n1'] + 1;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "names without regard to case and spaces, an alias: cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 11
+            },
+            {
+              "Ordinal": 1,
+              "Value": 11
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            },
+            {
+              "Ordinal": 3,
+              "Value": 4
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "setup: second hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies",
+      "body": {
+        "Name": "Alt",
+        "Elements": [
+          {
+            "Name": "Z",
+            "Type": "Consolidated"
+          },
+          {
+            "Name": "a",
+            "Type": "Numeric"
+          },
+          {
+            "Name": "c",
+            "Type": "Numeric"
+          }
+        ],
+        "Edges": [
+          {
+            "ParentName": "Z",
+            "ComponentName": "a",
+            "Weight": 3
+          },
+          {
+            "ParentName": "Z",
+            "ComponentName": "c",
+            "Weight": 1
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "rules under a second hierarchy: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ['x'] + ['y'];\n['n2'] = N: DB('zzTieC', 'Alt:Z', 'y');\n['n3'] = N: ELWEIGHT('zzTieP:Alt', 'Z', !zzTieP);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "rules under a second hierarchy: its total",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[y]} ON 0, {[zzTieP].[Alt].[Z],[zzTieP].[Alt].[a],[zzTieP].[Alt].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 34
+            },
+            {
+              "Ordinal": 1,
+              "Value": 13
+            },
+            {
+              "Ordinal": 2,
+              "Value": 10
+            },
+            {
+              "Ordinal": 3,
+              "Value": 3
+            },
+            {
+              "Ordinal": 4,
+              "Value": 4
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a rule reads the total of the second hierarchy",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[n3]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 13
+            },
+            {
+              "Ordinal": 1,
+              "Value": 3
+            },
+            {
+              "Ordinal": 2,
+              "Value": 13
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": 13
+            },
+            {
+              "Ordinal": 5,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "writes: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: IF(['x'] > 0, 5, STET);\n['t1'] = S: IF(DB('zzTieC', !zzTieP, 'txt') @= '', STET, 'r');\n['n2'] = C: 8;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a write where the rule gives a value",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('n1')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "147"
+          }
+        }
+      }
+    },
+    {
+      "name": "a write where the rule lets through",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('n1')"
+            ]
+          }
+        ],
+        "Value": 2
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a text write where the rule gives text",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('t1')"
+            ]
+          }
+        ],
+        "Value": "w"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "285"
+          }
+        }
+      }
+    },
+    {
+      "name": "a text write where the rule lets through",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('c')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('t1')"
+            ]
+          }
+        ],
+        "Value": "w"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a write beneath a total a rule gives",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('n2')"
+            ]
+          }
+        ],
+        "Value": 3
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "cells after the writes",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2],[zzTieM].[zzTieM].[t1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 9
+            },
+            {
+              "Ordinal": 1,
+              "Value": 8
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": 9
+            },
+            {
+              "Ordinal": 4,
+              "Value": 8
+            },
+            {
+              "Ordinal": 5,
+              "Value": ""
+            },
+            {
+              "Ordinal": 6,
+              "Value": 5
+            },
+            {
+              "Ordinal": 7,
+              "Value": 3
+            },
+            {
+              "Ordinal": 8,
+              "Value": "r"
+            },
+            {
+              "Ordinal": 9,
+              "Value": 2
+            },
+            {
+              "Ordinal": 10,
+              "Value": null
+            },
+            {
+              "Ordinal": 11,
+              "Value": "r"
+            },
+            {
+              "Ordinal": 12,
+              "Value": null
+            },
+            {
+              "Ordinal": 13,
+              "Value": null
+            },
+            {
+              "Ordinal": 14,
+              "Value": "w"
+            },
+            {
+              "Ordinal": 15,
+              "Value": 5
+            },
+            {
+              "Ordinal": 16,
+              "Value": 8
+            },
+            {
+              "Ordinal": 17,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the condition of the rule changes",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('a')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('x')"
+            ]
+          }
+        ],
+        "Value": -1
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the rule lets the stored cell through",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 4
+            },
+            {
+              "Ordinal": 1,
+              "Value": 4
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an element added",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements",
+      "body": {
+        "Name": "d",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "and put under a total",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Edges",
+      "body": {
+        "ParentName": "Grp",
+        "ComponentName": "d",
+        "Weight": 4
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "structure: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: DIMIX('zzTieP', !zzTieP);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "totals of a rule follow a new element",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 44
+            },
+            {
+              "Ordinal": 1,
+              "Value": 39
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            },
+            {
+              "Ordinal": 3,
+              "Value": 4
+            },
+            {
+              "Ordinal": 4,
+              "Value": 5
+            },
+            {
+              "Ordinal": 5,
+              "Value": -2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an element deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('d')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "totals of a rule follow a deleted element",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[Grp],[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[b],[zzTieP].[zzTieP].[c],[zzTieP].[zzTieP].[Neg]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 16
+            },
+            {
+              "Ordinal": 1,
+              "Value": 11
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            },
+            {
+              "Ordinal": 3,
+              "Value": 4
+            },
+            {
+              "Ordinal": 4,
+              "Value": 5
+            },
+            {
+              "Ordinal": 5,
+              "Value": -2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a rule naming an element: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['b','n1'] = N: 4;\n['n2'] = N: 6;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the element a rule names is deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('b')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the other statements stay in force",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[n1],[zzTieM].[zzTieM].[n2]} ON 0, {[zzTieP].[zzTieP].[a],[zzTieP].[zzTieP].[All]} ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": 6
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            },
+            {
+              "Ordinal": 3,
+              "Value": 12
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: good rules: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: 1;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: text given with the request is what is checked",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {
+        "Rules": "['zzz'] = N: 1;"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: a missing semicolon: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: 1\n['n2'] = N: 2;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: a missing semicolon",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 2,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: an unknown function: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: NOSUCH(1);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: an unknown function",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: too few arguments: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: SUBST('a', 1);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: too few arguments",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: a text where a number is taken: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: ABS('a');"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: a text where a number is taken",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: an unknown element: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['zzz'] = N: 1;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: an unknown element",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: an element of two dimensions: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1','n2'] = N: 1;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: an element of two dimensions",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: an unclosed bracket: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1' = N: 1;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: an unclosed bracket",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: an unclosed parenthesis: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: (1 + 2;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: an unclosed parenthesis",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: a comment only: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "# nothing\n"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: a comment only",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "check: SKIPCHECK and FEEDERS: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "SKIPCHECK;\n['n1'] = N: 1;\nFEEDERS;\n['x'] => ['n1'];"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: SKIPCHECK and FEEDERS",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "check: the dimension of ! unknown: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: IF(!zzNo @= 'a', 1, 0);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: the dimension of ! unknown",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: DB with too few elements: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: DB('zzTieO', !zzTieP);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: DB with too few elements",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "check: the second statement is wrong: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = N: 1;\n\n['n2'] = N: 1 +;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: the second statement is wrong",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 3,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: C before N in one statement: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = C: 1; N: 2;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: C before N in one statement",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "check: an S statement on a number element: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['n1'] = S: 'a';"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "check: an S statement on a number element",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.CheckRules",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": []
+        }
+      }
+    }
+  ]
+}

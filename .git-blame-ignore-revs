@@ -1,0 +1,12 @@
+# Formatting-only commits, left out of git blame
+# (git config blame.ignoreRevsFile .git-blame-ignore-revs).
+# Format the workspace with rustfmt
+163b7a0284c140cbf3a597cfe8cae022e6647259
+# Format the workspace with rustfmt (2026-11-20)
+c827935f06a975430c1381f29c8a5cd9b18cdacc
+# Sources moved into modules of several files, unchanged (2026-11-20)
+9fedd6cb85bc6e627e2c49666fc81fc7a4996777
+1eb42ad3c3cad97142b9f1a4b7ee4aa49de882c8
+fdef12b33a84e277b2752d32d4cdd3e859068e2b
+aa3ffd3a6f6f831fec7db58faf0865978aed685c
+5e1d2660d4b15986f150bed78812ce1ae8e8cbdd

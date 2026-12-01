@@ -1,0 +1,10 @@
+{
+  "comment": "Copy to local.json (not committed) to measure queries on a model of your own: each query runs cold, then warm, in a fresh process through the profile_query test. 'dir' is a database's data directory (a copy: it is opened in place, so no server may hold it); give the query as 'mdx' or as 'mdx_file'.",
+  "queries": [
+    {
+      "name": "totals",
+      "dir": "C:/perf-models/planning/data/Planning",
+      "mdx": "SELECT {[Measure].[Measure].[Revenue]} ON 0, {[Year].[Year].[All Years]} ON 1 FROM [Summary]"
+    }
+  ]
+}

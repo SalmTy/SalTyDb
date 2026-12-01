@@ -1,0 +1,71 @@
+[package]
+name = "saltydb-server"
+description = "SalTyDB server: OData v4 REST API over the SalTyDB engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "saltydb"
+path = "src/main.rs"
+
+[features]
+# `saltydb_server::testkit`: a server started inside a test.
+test-support = []
+
+[dependencies]
+percent-encoding = "2"
+saltydb-core = { path = "../saltydb-core" }
+saltydb-ti = { path = "../saltydb-ti" }
+serde.workspace = true
+mimalloc.workspace = true
+serde_json.workspace = true
+ciborium.workspace = true
+crc32fast.workspace = true
+openraft = { version = "0.9.25", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
+argon2 = "0.5"
+# (Already built for TLS: its SHA-256 hashes application tokens.)
+ring = "0.17"
+subtle = "2"
+base64.workspace = true
+jsonwebtoken = "9"
+ureq = { workspace = true, features = ["tls"] }
+# The operating system's certificates, for the connections the server makes.
+rustls-native-certs = "0.7"
+parking_lot.workspace = true
+indexmap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+tokio.workspace = true
+axum.workspace = true
+http-body-util.workspace = true
+http-body = "1"
+# (The cluster's certificate authority and its nodes' certificates.)
+rcgen = "0.13"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+socket2 = { version = "0.6", features = ["all"] }
+itoa = "1"
+flate2 = "1"
+brotli = { version = "8", default-features = false, features = ["std"] }
+# (The float writer serde_json uses: one spelling of a number in every response.)
+zmij = "1"
+
+[dev-dependencies]
+saltydb-server = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
+tower.workspace = true
+# (With gzip, for the tests of compressed responses.)
+ureq = { workspace = true, features = ["tls", "gzip"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+
+[lints]
+workspace = true

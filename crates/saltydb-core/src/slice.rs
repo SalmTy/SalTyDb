@@ -1,0 +1,775 @@
+//! Slices: many consolidated cells of one cube computed together.
+//!
+//! A query asks for a grid of cells (its axes crossed in its context). Each
+//! consolidated cell of the grid is a weighted sum of leaves; computed one by
+//! one, every cell probes or scans the store again. A slice maps, per
+//! dimension, every leaf to the requested elements it rolls up to, then
+//! visits each contributing leaf once and adds it into every requested cell
+//! it belongs to.
+
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
+use crate::dimension::{Dimension, ElementId};
+
+/// Requested cells (each a consolidated address) and, per dimension, which
+/// requested elements each leaf rolls up to. Lookups are by element id into
+/// dense tables: a scan adds every cell it visits through them.
+pub(crate) struct Slice {
+    /// Per position, by leaf id: where the leaf's entries start in
+    /// `entries` and how many there are (none: not a leaf of the slice).
+    index: Vec<Vec<(u32, u32)>>,
+    /// Per position: (index of a requested element, weight), grouped by leaf.
+    entries: Vec<Vec<(u32, f64)>>,
+    /// Whether every weight is 1 (every requested element counts each of
+    /// its leaves once, as nearly always): a leaf's value is then added as
+    /// it is, with no multiplying position by position.
+    unit: bool,
+    /// Per position, the leaf ids, sorted.
+    ids: Vec<Vec<ElementId>>,
+    /// Requested cells by their per-position element indexes, as a dense
+    /// grid in mixed radix (`NONE`: no such cell) when it is small enough.
+    grid: Option<Vec<u32>>,
+    strides: Vec<usize>,
+    /// Requested cells by their per-position element indexes.
+    targets: FxHashMap<Box<[u32]>, usize>,
+    /// Targets that repeat an earlier one: (target, the earlier target).
+    repeats: Vec<(usize, usize)>,
+    count: usize,
+    /// Leaf combinations the targets cover, summed over targets (the cost of
+    /// computing them one by one by enumeration).
+    pub combinations: u128,
+}
+
+const NONE: u32 = u32::MAX;
+/// The largest grid of requested element combinations kept as a table.
+const GRID_LIMIT: usize = 1 << 22;
+
+impl Slice {
+    pub(crate) fn new(dims: &[Arc<Dimension>], targets: &[&[ElementId]]) -> Slice {
+        let n = dims.len();
+        let mut elements: Vec<FxHashMap<ElementId, u32>> = vec![FxHashMap::default(); n];
+        let mut by_key: FxHashMap<Box<[u32]>, usize> = FxHashMap::default();
+        let mut repeats = Vec::new();
+        let mut combinations: u128 = 0;
+        for (t, coords) in targets.iter().enumerate() {
+            let key: Box<[u32]> = coords
+                .iter()
+                .enumerate()
+                .map(|(p, &e)| {
+                    let next = elements[p].len() as u32;
+                    *elements[p].entry(e).or_insert(next)
+                })
+                .collect();
+            match by_key.get(&key) {
+                Some(&first) => repeats.push((t, first)),
+                None => {
+                    by_key.insert(key, t);
+                }
+            }
+            let c =
+                coords.iter().zip(dims).fold(1u128, |acc, (&e, d)| acc.saturating_mul(d.leaf_weights(e).len() as u128));
+            combinations = combinations.saturating_add(c);
+        }
+        let counts: Vec<u32> = elements.iter().map(|m| m.len() as u32).collect();
+        let mut index = Vec::with_capacity(n);
+        let mut entries = Vec::with_capacity(n);
+        let mut ids = Vec::with_capacity(n);
+        let mut unit = true;
+        for p in 0..n {
+            let mut by_leaf: FxHashMap<ElementId, Vec<(u32, f64)>> = FxHashMap::default();
+            for (&e, &i) in &elements[p] {
+                // (Listed once: the mark comes with the leaves.)
+                let leaves = dims[p].leaf_weights(e);
+                unit &= leaves.unit();
+                for &(leaf, w) in leaves.iter() {
+                    by_leaf.entry(leaf).or_default().push((i, w));
+                }
+            }
+            let mut sorted: Vec<ElementId> = by_leaf.keys().copied().collect();
+            sorted.sort_unstable();
+            let mut table = vec![(0u32, 0u32); sorted.last().map_or(0, |&m| m as usize + 1)];
+            let mut flat: Vec<(u32, f64)> = Vec::new();
+            for &leaf in &sorted {
+                let l = &by_leaf[&leaf];
+                table[leaf as usize] = (flat.len() as u32, l.len() as u32);
+                flat.extend_from_slice(l);
+            }
+            index.push(table);
+            entries.push(flat);
+            ids.push(sorted);
+        }
+        let mut strides = vec![1usize; n];
+        for p in (0..n.saturating_sub(1)).rev() {
+            strides[p] = strides[p + 1].saturating_mul(counts[p + 1] as usize);
+        }
+        let cells = counts.first().map_or(1, |&c| strides[0].saturating_mul(c as usize));
+        let grid = (cells <= GRID_LIMIT).then(|| {
+            let mut g = vec![NONE; cells];
+            for (key, &t) in &by_key {
+                g[key.iter().zip(&strides).map(|(&i, &s)| i as usize * s).sum::<usize>()] = t as u32;
+            }
+            g
+        });
+        Slice { index, entries, unit, ids, grid, strides, targets: by_key, repeats, count: targets.len(), combinations }
+    }
+
+    /// Per position, the leaves under any requested element (the region a
+    /// slice reads).
+    pub(crate) fn region(&self) -> Vec<rustc_hash::FxHashSet<ElementId>> {
+        self.ids.iter().map(|v| v.iter().copied().collect()).collect()
+    }
+
+    /// The leaf combinations of the region (every position's leaves
+    /// crossed).
+    pub(crate) fn region_cells(&self) -> u128 {
+        self.ids.iter().fold(1u128, |acc, v| acc.saturating_mul(v.len() as u128))
+    }
+
+    /// The region as sorted ids per position (for region scans).
+    pub(crate) fn region_sorted(&self) -> Vec<Option<Vec<ElementId>>> {
+        self.ids.iter().map(|v| Some(v.clone())).collect()
+    }
+
+    /// The entries of a leaf at a position (empty: not a leaf of the slice).
+    #[inline]
+    fn entries_of(&self, p: usize, leaf: ElementId) -> &[(u32, f64)] {
+        match self.index[p].get(leaf as usize) {
+            Some(&(start, len)) => &self.entries[p][start as usize..start as usize + len as usize],
+            None => &[],
+        }
+    }
+
+    /// An accumulator for the slice's cells.
+    pub(crate) fn sums(&self) -> Sums<'_> {
+        let n = self.ids.len();
+        Sums {
+            slice: self,
+            values: vec![crate::value::Sum::default(); self.count],
+            moved: Vec::new(),
+            key: vec![0; n],
+            lists: Vec::with_capacity(n),
+            idx: vec![0; n],
+        }
+    }
+
+    /// An accumulator that moves the cells' kept sums forward (see
+    /// [`Sums::change`]).
+    pub(crate) fn moving(&self, kept: &[crate::value::Sum]) -> Sums<'_> {
+        debug_assert_eq!(kept.len(), self.count);
+        Sums { values: kept.to_vec(), moved: vec![0.0; self.count], ..self.sums() }
+    }
+}
+
+pub(crate) struct Sums<'a> {
+    slice: &'a Slice,
+    /// Compensated (see `value::Sum`).
+    values: Vec<crate::value::Sum>,
+    /// Per cell, how much was added and taken away in all (only where kept
+    /// sums are moved forward).
+    moved: Vec<f64>,
+    key: Vec<u32>,
+    lists: Vec<&'a [(u32, f64)]>,
+    idx: Vec<usize>,
+}
+
+/// Calls `f` with every requested cell a leaf rolls up to and the leaf's
+/// value times its weights there (multiplied in turn, position by position:
+/// a term taken away later is the term that was added).
+#[inline(always)]
+fn each_target<'a>(
+    slice: &'a Slice,
+    key: &mut [u32],
+    lists: &mut Vec<&'a [(u32, f64)]>,
+    idx: &mut [usize],
+    leaf: &[ElementId],
+    value: f64,
+    mut f: impl FnMut(usize, f64),
+) {
+    let n = slice.ids.len();
+    // (A value times 1 is the value: left out, the term is the same.)
+    let unit = slice.unit;
+    lists.clear();
+    let mut single = true;
+    for (p, &e) in leaf.iter().enumerate() {
+        let l = slice.entries_of(p, e);
+        if l.is_empty() {
+            return;
+        }
+        single &= l.len() == 1;
+        lists.push(l);
+    }
+    if single {
+        // One requested element per position: one cell, if requested.
+        let mut w = value;
+        let mut code = 0usize;
+        for p in 0..n {
+            let (i, wt) = lists[p][0];
+            if !unit {
+                w *= wt;
+            }
+            code += i as usize * slice.strides[p];
+            key[p] = i;
+        }
+        let t = match &slice.grid {
+            Some(g) => g[code],
+            None => slice.targets.get(&key[..]).map_or(NONE, |&t| t as u32),
+        };
+        if t != NONE {
+            f(t as usize, w);
+        }
+        return;
+    }
+    // Every combination of the requested elements the leaf rolls up to.
+    idx.iter_mut().for_each(|i| *i = 0);
+    loop {
+        let mut w = value;
+        let mut code = 0usize;
+        for p in 0..n {
+            let (i, wt) = lists[p][idx[p]];
+            key[p] = i;
+            if !unit {
+                w *= wt;
+            }
+            code += i as usize * slice.strides[p];
+        }
+        let t = match &slice.grid {
+            Some(g) => g[code],
+            None => slice.targets.get(&key[..]).map_or(NONE, |&t| t as u32),
+        };
+        if t != NONE {
+            f(t as usize, w);
+        }
+        let mut p = n;
+        loop {
+            if p == 0 {
+                return;
+            }
+            p -= 1;
+            idx[p] += 1;
+            if idx[p] < lists[p].len() {
+                break;
+            }
+            idx[p] = 0;
+        }
+    }
+}
+
+impl<'a> Sums<'a> {
+    /// Whether a leaf lies in the slice's region.
+    #[inline]
+    pub(crate) fn covers(&self, leaf: &[ElementId]) -> bool {
+        leaf.iter().enumerate().all(|(p, &e)| !self.slice.entries_of(p, e).is_empty())
+    }
+
+    /// Adds a leaf's value into every requested cell it rolls up to.
+    #[inline]
+    pub(crate) fn add(&mut self, leaf: &[ElementId], value: f64) {
+        let Sums { slice, values, key, lists, idx, .. } = self;
+        each_target(slice, key, lists, idx, leaf, value, |t, w| values[t].add(w));
+    }
+
+    /// A leaf whose value changed, in sums made by [`Slice::moving`]: its
+    /// term as it is now is added and its term as it was is taken away,
+    /// each as a whole. (Their difference added instead rounds once more,
+    /// and what a large amount leaves behind when it goes is then not the
+    /// sum of the cells that stayed.)
+    pub(crate) fn change(&mut self, leaf: &[ElementId], new: f64, old: f64) {
+        let Sums { slice, values, moved, key, lists, idx } = self;
+        for term in [new, -old] {
+            if term != 0.0 {
+                each_target(slice, key, lists, idx, leaf, term, |t, w| {
+                    values[t].add(w);
+                    moved[t] += w.abs();
+                });
+            }
+        }
+    }
+
+    /// The cells' sums with the digits they kept (to be added to others'
+    /// or to be moved forward later).
+    pub(crate) fn finish_sums(mut self) -> Vec<crate::value::Sum> {
+        for &(t, first) in &self.slice.repeats {
+            self.values[t] = self.values[first];
+        }
+        self.values
+    }
+
+    /// The sums moved forward (see [`Slice::moving`]); `None` when one of
+    /// them is left too small next to what moved to be told from rounding
+    /// (see `Sum::settled`): the cells are then to be summed again.
+    pub(crate) fn finish_moved(self) -> Option<Vec<crate::value::Sum>> {
+        if self.values.iter().zip(&self.moved).any(|(v, m)| v.settled(*m).is_none()) {
+            return None;
+        }
+        Some(self.finish_sums().into_iter().map(crate::value::Sum::normalized).collect())
+    }
+}
+
+/// Recent numeric cell changes of a cube: (version of the write, cell, value
+/// before it), oldest first. A cached slice is brought to a newer version
+/// with the changes in between, while the log still covers them.
+pub(crate) struct RecentChanges {
+    entries: std::collections::VecDeque<(u64, Box<[ElementId]>, f64)>,
+    /// Changes after this version are all present.
+    covered_from: u64,
+    /// The version of the last write that changed a string cell (they are
+    /// not listed: a sum of numbers does not depend on them, but a rule
+    /// may read one).
+    text_at: u64,
+    /// When the changes since a version were last asked for. A cube no
+    /// kept total or slice has asked about for `UNASKED` keeps none (one
+    /// written cell by cell and never read so kept 131,072 of them, some
+    /// 10 MB, for good: memory audit 20); the next asker finds its version
+    /// not covered and works its value out whole, as after a gap.
+    asked: std::time::Instant,
+    /// Nothing has asked for `UNASKED` (looked at once a write, by its
+    /// version): changes are not kept.
+    idle: bool,
+    /// The write `idle` was last worked out for.
+    looked_at: u64,
+    /// Writes listed for a transaction's copy since anything asked.
+    unasked: usize,
+}
+
+/// How long a cube's changes are kept with nothing asking for them.
+const UNASKED: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl Default for RecentChanges {
+    fn default() -> Self {
+        RecentChanges {
+            entries: std::collections::VecDeque::new(),
+            covered_from: 0,
+            text_at: 0,
+            asked: std::time::Instant::now(),
+            idle: false,
+            looked_at: 0,
+            unasked: 0,
+        }
+    }
+}
+
+/// Changes kept per cube.
+pub(crate) const CHANGE_LOG_ENTRIES: usize = 1 << 17;
+
+impl RecentChanges {
+    pub(crate) fn record(&mut self, version: u64, coords: &[ElementId], old: f64) {
+        if version != self.looked_at {
+            self.looked_at = version;
+            if !self.idle && self.asked.elapsed() > UNASKED {
+                self.idle = true;
+                self.entries = std::collections::VecDeque::new();
+            }
+        }
+        if self.idle {
+            self.covered_from = self.covered_from.max(version);
+            return;
+        }
+        if self.entries.len() >= CHANGE_LOG_ENTRIES {
+            if let Some((v, _, _)) = self.entries.pop_front() {
+                self.covered_from = self.covered_from.max(v);
+            }
+        }
+        self.entries.push_back((version, coords.into(), old));
+    }
+
+    /// One number written to a transaction's copy at a version of its own,
+    /// listed while totals are read between the writes (a process that
+    /// writes a cell and reads a total, over and over, had the total summed
+    /// from its leaves every time: 80 µs each over 130,000 leaves). No more
+    /// are kept than one total takes, and none once nothing asks: a load
+    /// that read a total once does not go on listing its cells (`false`:
+    /// this one was not listed, and the next ones need not be).
+    pub(crate) fn record_private(&mut self, version: u64, coords: &[ElementId], old: f64) -> bool {
+        self.unasked += 1;
+        if self.unasked > crate::cube::LATEST_CHANGES {
+            self.unasked = 0;
+            self.entries = std::collections::VecDeque::new();
+            self.covered_from = version;
+            return false;
+        }
+        if self.entries.len() >= crate::cube::LATEST_CHANGES {
+            if let Some((v, _, _)) = self.entries.pop_front() {
+                self.covered_from = self.covered_from.max(v);
+            }
+        }
+        self.entries.push_back((version, coords.into(), old));
+        true
+    }
+
+    /// A string cell was written at `version`.
+    pub(crate) fn text_changed(&mut self, version: u64) {
+        self.text_at = version;
+    }
+
+    /// Whether a string cell was written after version `from`.
+    pub(crate) fn text_changed_since(&self, from: u64) -> bool {
+        self.text_at > from
+    }
+
+    /// Nothing before `version` can be reconstructed (cells replaced
+    /// wholesale).
+    pub(crate) fn reset(&mut self, version: u64) {
+        self.entries.clear();
+        self.covered_from = version;
+    }
+
+    /// The cells changed after version `from` up to `to`, with their values
+    /// at `from`; `None` when the log no longer covers them or there are
+    /// more than `limit`.
+    pub(crate) fn changed(&mut self, from: u64, to: u64, limit: usize) -> Option<FxHashMap<Box<[ElementId]>, f64>> {
+        self.asked = std::time::Instant::now();
+        self.idle = false;
+        self.unasked = 0;
+        if from < self.covered_from {
+            return None;
+        }
+        let start = self.entries.partition_point(|(v, _, _)| *v <= from);
+        let mut out: FxHashMap<Box<[ElementId]>, f64> = FxHashMap::default();
+        for (v, k, old) in self.entries.range(start..) {
+            if *v > to {
+                break;
+            }
+            if !out.contains_key(k) {
+                if out.len() >= limit {
+                    return None;
+                }
+                out.insert(k.clone(), *old);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// A computed slice: its cells' values at one version of the cube (and of
+/// the cubes its rules read), and for rules the non-zero leaf values.
+pub(crate) struct SliceEntry {
+    pub deps: Vec<u64>,
+    pub version: u64,
+    /// The cells' sums, with the digits they keep beyond their values:
+    /// brought up to date, they stay the sums of the cells that are there.
+    pub sums: Vec<crate::value::Sum>,
+    pub leaves: Option<SliceLeaves>,
+    /// Times brought up to date by differences since computed in full.
+    pub updates: u32,
+    /// The cells' tables (rule slices: the entry is brought up to date
+    /// through them, and making them for 40,000 cells takes 7 ms).
+    pub slice: Option<Arc<Slice>>,
+}
+
+impl SliceEntry {
+    /// The cells' values.
+    pub(crate) fn values(&self) -> Vec<f64> {
+        self.sums.iter().map(|s| s.value()).collect()
+    }
+}
+
+/// The non-zero leaf values of a rule slice, by the leaf's coordinates
+/// packed into one number where the slice's region allows it. (They were a
+/// boxed key each: an allocation per leaf and about 70 bytes of it, for up
+/// to a million leaves a slice and eight slices a cube.)
+pub(crate) struct SliceLeaves {
+    packing: Option<crate::rules::Packing>,
+    packed: FxHashMap<u128, f64>,
+    /// Leaves that do not fit the packing (none, for leaves of the region
+    /// the packing was made for), and every leaf when there is none.
+    boxed: FxHashMap<Box<[ElementId]>, f64>,
+}
+
+impl SliceLeaves {
+    /// For about `leaves` leaves of a region whose largest element id per
+    /// position is `top`.
+    pub(crate) fn new(top: &[ElementId], leaves: usize) -> SliceLeaves {
+        let packing = crate::rules::Packing::fitting(top);
+        let (mut packed, mut boxed) = (FxHashMap::default(), FxHashMap::default());
+        match packing {
+            Some(_) => packed.reserve(leaves),
+            None => boxed.reserve(leaves),
+        }
+        SliceLeaves { packing, packed, boxed }
+    }
+
+    #[inline]
+    fn packed_key(&self, leaf: &[ElementId]) -> Option<u128> {
+        match self.packing.as_ref()?.pack(leaf) {
+            (k, false) => Some(k),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.packed.len() + self.boxed.len()
+    }
+
+    /// Bytes held, for leaves of `arity` elements.
+    pub(crate) fn bytes(&self, arity: usize) -> usize {
+        crate::heap::map(&self.packed)
+            + crate::heap::map(&self.boxed)
+            + crate::heap::boxed::<ElementId>(self.boxed.len(), arity)
+    }
+
+    /// The leaf's value (0 for one not held).
+    #[inline]
+    pub(crate) fn get(&self, leaf: &[ElementId]) -> f64 {
+        match self.packed_key(leaf) {
+            Some(k) => self.packed.get(&k),
+            None => self.boxed.get(leaf),
+        }
+        .copied()
+        .unwrap_or(0.0)
+    }
+
+    /// Gives the leaf a value (0: it is held no more).
+    #[inline]
+    pub(crate) fn set(&mut self, leaf: &[ElementId], value: f64) {
+        match (self.packed_key(leaf), value == 0.0) {
+            (Some(k), false) => {
+                self.packed.insert(k, value);
+            }
+            (Some(k), true) => {
+                self.packed.remove(&k);
+            }
+            (None, false) => {
+                self.boxed.insert(leaf.into(), value);
+            }
+            (None, true) => {
+                self.boxed.remove(leaf);
+            }
+        }
+    }
+}
+
+/// Updating a slice re-reads at most about as many cells as it holds
+/// (beyond that, recomputing it is cheaper: measured under load, a full
+/// computation costs well over one read per cell).
+pub(crate) fn update_budget(slice_cells: usize) -> usize {
+    slice_cells.max(1024)
+}
+
+/// Slices kept per cube.
+const SLICES: usize = 8;
+/// Rule slices with more non-zero leaves than this keep no leaf values
+/// (they are recomputed instead of updated).
+pub(crate) const SLICE_LEAVES: usize = 1 << 20;
+
+/// One cached slice, locked while it is computed or brought up to date (so
+/// concurrent queries of the same cells wait for one computation instead of
+/// repeating it).
+pub(crate) type Slot = std::sync::Arc<parking_lot::Mutex<Option<SliceEntry>>>;
+
+#[derive(Default)]
+pub(crate) struct SliceCache {
+    slots: Vec<(Vec<Box<[ElementId]>>, u64, Slot)>,
+    /// Grids of totals none of whose leaves a rule gives: the structure
+    /// they were found so under, their number, their cells end to end,
+    /// and the state of the data they were last asked for at.
+    stored: Vec<(u64, usize, Vec<ElementId>, u64)>,
+}
+
+/// Grids remembered as read from the cube's own sums (see
+/// [`SliceCache::all_stored`]).
+const STORED_GRIDS: usize = 4;
+
+impl Slice {
+    /// Bytes held, for cells of `arity` elements.
+    pub(crate) fn bytes(&self, arity: usize) -> usize {
+        use crate::heap::{boxed, map, vec};
+        vec(&self.index)
+            + self.index.iter().map(vec).sum::<usize>()
+            + vec(&self.entries)
+            + self.entries.iter().map(vec).sum::<usize>()
+            + vec(&self.ids)
+            + self.ids.iter().map(vec).sum::<usize>()
+            + self.grid.as_ref().map_or(0, vec)
+            + vec(&self.strides)
+            + map(&self.targets)
+            + boxed::<u32>(self.targets.len(), arity)
+            + vec(&self.repeats)
+    }
+}
+
+impl SliceCache {
+    /// Bytes held, for cells of `arity` elements. A slot whose cells are
+    /// being worked out now is counted without them (its lock is not
+    /// waited for: see `held`).
+    pub(crate) fn bytes(&self, arity: usize) -> usize {
+        use crate::heap::{boxed, vec};
+        let mut bytes = vec(&self.slots) + vec(&self.stored);
+        for (targets, _, slot) in &self.slots {
+            bytes += vec(targets) + boxed::<ElementId>(targets.len(), arity);
+            if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.as_ref()) {
+                bytes += vec(&e.deps) + vec(&e.sums);
+                bytes += e.leaves.as_ref().map_or(0, |l| l.bytes(arity));
+                // (Shared with what holds it besides, if anything: counted
+                // here, where the budget can let it go.)
+                bytes += e.slice.as_ref().map_or(0, |s| std::mem::size_of::<Slice>() + s.bytes(arity));
+            }
+        }
+        bytes + self.stored.iter().map(|(_, _, cells, _)| vec(cells)).sum::<usize>()
+    }
+
+    /// Leaf values and totals the kept slices hold, and about the bytes
+    /// of the leaf values.
+    pub(crate) fn held(&self) -> (usize, usize, usize) {
+        let (mut leaves, mut values, mut bytes) = (0, 0, 0);
+        for (_, _, slot) in &self.slots {
+            // (Not waited for: a slot's lock is held while its cells are
+            // worked out, which may need the cache this is asked under. A
+            // slot busy now is left out of the count.)
+            if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.as_ref()) {
+                leaves += e.leaves.as_ref().map_or(0, |l| l.len());
+                bytes += e.leaves.as_ref().map_or(0, |l| l.bytes(0));
+                values += e.sums.len();
+            }
+        }
+        (leaves, values, bytes)
+    }
+
+    /// Whether these cells, as one grid, were found to be totals none of
+    /// whose leaves a rule gives (under the rules and dimensions
+    /// `structure` stands for).
+    pub(crate) fn all_stored(&self, targets: &[&[ElementId]], structure: u64) -> bool {
+        self.stored_at(targets, structure).is_some()
+    }
+
+    fn stored_at(&self, targets: &[&[ElementId]], structure: u64) -> Option<usize> {
+        self.stored.iter().position(|(s, n, flat, _)| {
+            *s == structure && *n == targets.len() && {
+                let arity = flat.len() / targets.len().max(1);
+                flat.chunks_exact(arity.max(1)).zip(targets).all(|(a, b)| a == *b)
+            }
+        })
+    }
+
+    /// As [`Self::all_stored`], and whether the grid was asked for at this
+    /// state of the data (`stamp`) before: `None` when it is not such a grid.
+    pub(crate) fn stored_again(&mut self, targets: &[&[ElementId]], structure: u64, stamp: u64) -> Option<bool> {
+        let i = self.stored_at(targets, structure)?;
+        Some(std::mem::replace(&mut self.stored[i].3, stamp) == stamp)
+    }
+
+    /// Remembers that these cells are such totals.
+    pub(crate) fn note_all_stored(&mut self, targets: &[&[ElementId]], structure: u64) {
+        if self.all_stored(targets, structure) {
+            return;
+        }
+        if self.stored.len() >= STORED_GRIDS {
+            self.stored.remove(0);
+        }
+        self.stored.push((structure, targets.len(), targets.iter().flat_map(|t| t.iter().copied()).collect(), 0));
+    }
+
+    /// A kept slice whose cells include all of these (same structure), with
+    /// its cells and, per requested cell, its index among them. Not created.
+    pub(crate) fn containing(
+        &mut self,
+        targets: &[&[ElementId]],
+        structure: u64,
+    ) -> Option<(Slot, Vec<Box<[ElementId]>>, Vec<usize>)> {
+        // Per candidate: its cells by address, each requested cell looked
+        // up once (not searched for among all the slice's cells).
+        let first = targets.first()?;
+        let (found, mapping) = self.slots.iter().enumerate().find_map(|(i, (t, s, _))| {
+            if *s != structure || t.len() < targets.len() || !t.iter().any(|a| &**a == *first) {
+                return None;
+            }
+            let at: rustc_hash::FxHashMap<&[ElementId], usize> = t.iter().enumerate().map(|(j, a)| (&**a, j)).collect();
+            let mapping: Option<Vec<usize>> = targets.iter().map(|x| at.get(x).copied()).collect();
+            Some((i, mapping?))
+        })?;
+        let slot = self.slots.remove(found);
+        let (cells, _, out) = slot.clone();
+        self.slots.push(slot);
+        Some((out, cells, mapping))
+    }
+
+    /// The slot kept for exactly these cells, if any.
+    pub(crate) fn exact(&mut self, targets: &[&[ElementId]], structure: u64) -> Option<Slot> {
+        let i = self.slots.iter().position(|(t, s, _)| {
+            *s == structure && t.len() == targets.len() && t.iter().zip(targets).all(|(a, b)| &**a == *b)
+        })?;
+        let slot = self.slots.remove(i);
+        let out = slot.2.clone();
+        self.slots.push(slot);
+        Some(out)
+    }
+
+    /// The slot for these cells (created empty when new).
+    pub(crate) fn slot(&mut self, targets: &[&[ElementId]], structure: u64) -> Slot {
+        let found = self.slots.iter().position(|(t, s, _)| {
+            *s == structure && t.len() == targets.len() && t.iter().zip(targets).all(|(a, b)| &**a == *b)
+        });
+        if let Some(i) = found {
+            // Most recently used last.
+            let slot = self.slots.remove(i);
+            let out = slot.2.clone();
+            self.slots.push(slot);
+            return out;
+        }
+        if self.slots.len() >= SLICES {
+            self.slots.remove(0);
+        }
+        let slot: Slot = Default::default();
+        self.slots.push((targets.iter().map(|t| Box::<[ElementId]>::from(*t)).collect(), structure, slot.clone()));
+        slot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Leaf values are kept and let go of by their coordinates, whether
+    /// the coordinates pack into one number or not (seven positions of
+    /// large ids do not), and an id beyond what the packing was made for
+    /// is kept all the same.
+    #[test]
+    fn leaf_values_are_kept_packed_or_not() {
+        for top in [vec![9, 500, 70_000, 3, 3], vec![u32::MAX; 7]] {
+            let mut leaves = SliceLeaves::new(&top, 4);
+            let (a, b): (Vec<ElementId>, Vec<ElementId>) = (top.iter().map(|t| t / 2).collect(), top.clone());
+            let mut beyond = top.clone();
+            beyond[0] = beyond[0].wrapping_add(1_000_000);
+            leaves.set(&a, 1.5);
+            leaves.set(&b, -2.0);
+            leaves.set(&beyond, 4.0);
+            assert_eq!((leaves.get(&a), leaves.get(&b), leaves.get(&beyond), leaves.len()), (1.5, -2.0, 4.0, 3));
+            leaves.set(&a, 3.0);
+            leaves.set(&b, 0.0);
+            leaves.set(&beyond, 0.0);
+            assert_eq!((leaves.get(&a), leaves.get(&b), leaves.get(&beyond), leaves.len()), (3.0, 0.0, 0.0, 1));
+            assert!(leaves.bytes(2) > 0);
+        }
+    }
+
+    /// What the slices hold is counted without waiting for a slot that is
+    /// being worked out: its worker may be waiting for the cache the count
+    /// is taken under (a server hung so, every request behind them).
+    #[test]
+    fn a_busy_slot_is_not_waited_for() {
+        let mut cache = SliceCache::default();
+        let target: &[ElementId] = &[1, 2];
+        let slot = cache.slot(&[target, target], 7);
+        let busy = slot.lock();
+        assert_eq!(cache.held(), (0, 0, 0));
+        drop(busy);
+    }
+
+    /// A cube nothing has asked about for a while keeps no changes; the
+    /// next asker finds its version not covered, and changes are kept from
+    /// then on (memory audit 20).
+    #[test]
+    fn changes_nobody_asks_for_are_not_kept() {
+        let mut log = RecentChanges::default();
+        log.record(1, &[1, 2], 5.0);
+        assert_eq!(log.changed(0, 1, 10).map(|c| c.len()), Some(1));
+        log.asked = std::time::Instant::now().checked_sub(UNASKED * 2).unwrap();
+        log.record(2, &[1, 2], 6.0);
+        log.record(3, &[3, 4], 7.0);
+        assert!(log.entries.is_empty() && log.entries.capacity() == 0);
+        assert!(log.changed(1, 3, 10).is_none(), "not covered");
+        log.record(4, &[1, 2], 8.0);
+        assert_eq!(log.changed(3, 4, 10).map(|c| c.len()), Some(1));
+    }
+}

@@ -1,0 +1,4489 @@
+{
+  "description": "Process functions one family at a time, at the edges of their arguments: text, numbers, rounding, trigonometry, dates, number and date formatting, undefined values, conditions, loops, variables. Each group is a process and the read of what it wrote; captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "setup: dimension zzTieK",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieK",
+        "Hierarchies": [
+          {
+            "Name": "zzTieK",
+            "Elements": [
+              {
+                "Name": "k01",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k02",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k03",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k04",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k05",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k06",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k07",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k08",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k09",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k10",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k11",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k12",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k13",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k14",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k15",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k16",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k17",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k18",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k19",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k20",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k21",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k22",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k23",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k24",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k25",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k26",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k27",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k28",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k29",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k30",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k31",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k32",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k33",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k34",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k35",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k36",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k37",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k38",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k39",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k40",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k41",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k42",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k43",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k44",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k45",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k46",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k47",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k48",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k49",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k50",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k51",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k52",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k53",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k54",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k55",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k56",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k57",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k58",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k59",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "k60",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": []
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieF",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieF",
+        "Hierarchies": [
+          {
+            "Name": "zzTieF",
+            "Elements": [
+              {
+                "Name": "r",
+                "Type": "String"
+              },
+              {
+                "Name": "n",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": []
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieR",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieR",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieK')",
+          "Dimensions('zzTieF')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "SUBST past the end, from zero, of no length: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS('[' | SUBST('abcdef', 4, 99) | ']', 'zzTieR', 'k01', 'r');\nCellPutS('[' | SUBST('abcdef', 7, 2) | ']', 'zzTieR', 'k02', 'r');\nCellPutS('[' | SUBST('abcdef', 2, 0) | ']', 'zzTieR', 'k03', 'r');\nCellPutS('[' | SUBST('', 1, 3) | ']', 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "SUBST past the end, from zero, of no length: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[def]"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "[]"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "[]"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "[]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "SUBST past the end, from zero, of no length: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "SCAN of text that is not there, empty text and case: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(SCAN('z', 'abc')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(SCAN('', 'abc')), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(SCAN('B', 'abc')), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(SCAN('bc', 'abcbc')), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(SCAN('a', '')), 'zzTieR', 'k05', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "SCAN of text that is not there, empty text and case: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "2"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "SCAN of text that is not there, empty text and case: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "INSRT at the start, past the end: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(INSRT('-', 'abc', 1), 'zzTieR', 'k01', 'r');\nCellPutS(INSRT('-', 'abc', 4), 'zzTieR', 'k02', 'r');\nCellPutS('[' | INSRT('', 'abc', 2) | ']', 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "INSRT at the start, past the end: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "-abc"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "abc-"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "[abc]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "INSRT at the start, past the end: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DELET over the end and of nothing: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS('[' | DELET('abcdef', 5, 9) | ']', 'zzTieR', 'k01', 'r');\nCellPutS('[' | DELET('abcdef', 1, 6) | ']', 'zzTieR', 'k02', 'r');\nCellPutS('[' | DELET('abcdef', 3, 0) | ']', 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DELET over the end and of nothing: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[abcd]"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "[]"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "[abcdef]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DELET over the end and of nothing: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "FILL cuts, repeats and gives nothing: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS('[' | FILL('ab', 5) | ']', 'zzTieR', 'k01', 'r');\nCellPutS('[' | FILL('abc', 2) | ']', 'zzTieR', 'k02', 'r');\nCellPutS('[' | FILL('x', 0) | ']', 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "FILL cuts, repeats and gives nothing: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[ababa]"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "[ab]"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "[]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "FILL cuts, repeats and gives nothing: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TRIM keeps the spaces inside: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS('[' | TRIM('  a  b  ') | ']', 'zzTieR', 'k01', 'r');\nCellPutS('[' | TRIM('   ') | ']', 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(LONG('  a ')), 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TRIM keeps the spaces inside: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[a  b]"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "[]"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "4"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TRIM keeps the spaces inside: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "CAPIT of words, digits and signs: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(CAPIT('hello wORLD'), 'zzTieR', 'k01', 'r');\nCellPutS(CAPIT('a-b c.d'), 'zzTieR', 'k02', 'r');\nCellPutS(CAPIT('1st item'), 'zzTieR', 'k03', 'r');\nCellPutS(CAPIT(''), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "CAPIT of words, digits and signs: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "Hello World"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "A-b C.d"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1st Item"
+            },
+            {
+              "Ordinal": 3,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "CAPIT of words, digits and signs: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "CODE and CHAR, CODEW and CHARW: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(CODE('ABC', 2)), 'zzTieR', 'k01', 'r');\nCellPutS(CHAR(65) | CHAR(122), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(CODEW('ABC', 3)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(CODEW(CHARW(945), 1)), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "CODE and CHAR, CODEW and CHARW: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "66"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "Az"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "67"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "945"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "CODE and CHAR, CODEW and CHARW: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "UPPER and LOWER leave digits and signs: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(UPPER('aB3-z_'), 'zzTieR', 'k01', 'r');\nCellPutS(LOWER('Ab3-Z_'), 'zzTieR', 'k02', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "UPPER and LOWER leave digits and signs: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "AB3-Z_"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "ab3-z_"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "UPPER and LOWER leave digits and signs: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "STR pads, rounds and widens: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS('[' | STR(3.14159, 8, 2) | ']', 'zzTieR', 'k01', 'r');\nCellPutS('[' | STR(-2.5, 6, 0) | ']', 'zzTieR', 'k02', 'r');\nCellPutS('[' | STR(12345, 3, 0) | ']', 'zzTieR', 'k03', 'r');\nCellPutS('[' | STR(0, 4, 1) | ']', 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "STR pads, rounds and widens: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "[    3.14]"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "[    -3]"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "[12345]"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "[ 0.0]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "STR pads, rounds and widens: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NUMBR of text with signs and spaces: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(NUMBR('-12.5')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(NUMBR('  7 ')), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(NUMBR('12-')), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(NUMBR('')), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(NUMBR('+4')), 'zzTieR', 'k05', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "HasMinorErrors"
+        }
+      }
+    },
+    {
+      "name": "NUMBR of text with signs and spaces: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "-12.5"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "7"
+            },
+            {
+              "Ordinal": 2,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "4"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NUMBR of text with signs and spaces: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "INT toward minus infinity or zero: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(INT(2.9)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(INT(-2.1)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(INT(-2.9)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(INT(-0.5)), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "INT toward minus infinity or zero: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "2"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "-3"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "-3"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "INT toward minus infinity or zero: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ROUND halves: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ROUND(0.5)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(ROUND(1.5)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(ROUND(2.5)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(ROUND(-0.5)), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(ROUND(-1.5)), 'zzTieR', 'k05', 'r');\nCellPutS(NumberToString(ROUND(2.4999)), 'zzTieR', 'k06', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ROUND halves: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05],[zzTieK].[zzTieK].[k06]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "2"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "3"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "-1"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "2"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ROUND halves: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ROUNDP with digits before and after the point: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ROUNDP(1234.5678, 2)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(ROUNDP(1234.5678, -2)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(ROUNDP(2.345, 2)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(ROUNDP(-2.345, 2)), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(ROUNDP(5, 0)), 'zzTieR', 'k05', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ROUNDP with digits before and after the point: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1234.57"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "1200"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "2.35"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "-2.34"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ROUNDP with digits before and after the point: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "MOD with negative and fractional arguments: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(MOD(7, 3)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(MOD(-7, 3)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(MOD(7, -3)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(MOD(7.5, 2)), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(MOD(3, 7)), 'zzTieR', 'k05', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "MOD with negative and fractional arguments: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "-1"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "1.5"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "3"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "MOD with negative and fractional arguments: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "SIGN, ABS, MIN and MAX: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(SIGN(-3.5)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(SIGN(0)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(SIGN(8)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(ABS(-4.25)), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(MIN(-1, 2)), 'zzTieR', 'k05', 'r');\nCellPutS(NumberToString(MAX(-1, 2)), 'zzTieR', 'k06', 'r');\nCellPutS(NumberToString(MIN(3, 3)), 'zzTieR', 'k07', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "SIGN, ABS, MIN and MAX: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05],[zzTieK].[zzTieK].[k06],[zzTieK].[zzTieK].[k07]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "-1"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "4.25"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "-1"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "2"
+            },
+            {
+              "Ordinal": 6,
+              "Value": "3"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "SIGN, ABS, MIN and MAX: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "EXP, LN, LOG and SQRT: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(EXP(0)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(ROUNDP(EXP(1), 6)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(LN(1)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(ROUNDP(LN(10), 6)), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(LOG(1000)), 'zzTieR', 'k05', 'r');\nCellPutS(NumberToString(LOG(0.01)), 'zzTieR', 'k06', 'r');\nCellPutS(NumberToString(ROUNDP(SQRT(2), 6)), 'zzTieR', 'k07', 'r');\nCellPutS(NumberToString(SQRT(0)), 'zzTieR', 'k08', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "EXP, LN, LOG and SQRT: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05],[zzTieK].[zzTieK].[k06],[zzTieK].[zzTieK].[k07],[zzTieK].[zzTieK].[k08]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "2.718282"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "2.302585"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "3"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "-2"
+            },
+            {
+              "Ordinal": 6,
+              "Value": "1.414214"
+            },
+            {
+              "Ordinal": 7,
+              "Value": "0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "EXP, LN, LOG and SQRT: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "SIN, COS, TAN and back: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ROUNDP(SIN(1), 9)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(ROUNDP(COS(1), 9)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(ROUNDP(TAN(1), 9)), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(ROUNDP(ASIN(0.5), 9)), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(ROUNDP(ACOS(0.5), 9)), 'zzTieR', 'k05', 'r');\nCellPutS(NumberToString(ROUNDP(ATAN(1), 9)), 'zzTieR', 'k06', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "SIN, COS, TAN and back: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05],[zzTieK].[zzTieK].[k06]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "0.841470985"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "0.540302306"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1.557407725"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "0.523598776"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "1.047197551"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "0.785398163"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "SIN, COS, TAN and back: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "PAYMT, PV and FV: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ROUNDP(PAYMT(1000, 0.05, 10), 6)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(ROUNDP(PV(100, 0.05, 10), 6)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(ROUNDP(FV(100, 0.05, 10), 6)), 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "PAYMT, PV and FV: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "129.504575"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "772.173493"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1257.789254"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "PAYMT, PV and FV: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "powers: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ROUNDP(2 ^ 0.5, 6)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(2 ^ -1), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(0 ^ 0), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString((-2) ^ 3), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "powers: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1.414214"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "0.5"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "-8"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "powers: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "powers in a row: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(2 ^ 3 ^ 2), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(2 ^ 2 ^ 3), 'zzTieR', 'k02', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "powers in a row: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "64"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "64"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "powers in a row: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToString of endless decimals: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(1 / 3), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(SQRT(2)), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(2 / 3), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(10 / 3), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToString of endless decimals: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "0.333333333"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "1.414213562"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "0.666666667"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "3.333333333"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NumberToString of endless decimals: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "precedence of the two divisions and of signs: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(8 / 4 / 2), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(8 \\ 4 * 2), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(2 + -3), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(2 * -3), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(- (2 + 3) * 2), 'zzTieR', 'k05', 'r');\nCellPutS(NumberToString(7 - -2), 'zzTieR', 'k06', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "precedence of the two divisions and of signs: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05],[zzTieK].[zzTieK].[k06]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "4"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "-1"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "-6"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "-10"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "9"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "precedence of the two divisions and of signs: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ISUND of undefined and defined numbers: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ISUND(0)), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(ISUND(1 \\ 0)), 'zzTieR', 'k02', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ISUND of undefined and defined numbers: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ISUND of undefined and defined numbers: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ISUND of UNDEF: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ISUND(UNDEF)), 'zzTieR', 'k01', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ISUND of UNDEF: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ISUND of UNDEF: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToString of large, small and whole numbers: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(1e15), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(123456789.123456789), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(-0.5), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(100), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(1e-9), 'zzTieR', 'k05', 'r');\nCellPutS(NumberToString(2 ^ 53), 'zzTieR', 'k06', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToString of large, small and whole numbers: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05],[zzTieK].[zzTieK].[k06]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1000000000000000"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "123456789.123457"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "-0.5"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "100"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "0.000000001"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "9007199254740990"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NumberToString of large, small and whole numbers: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with masks and separators: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToStringEx(1234567.891, '#,##0.00', '.', ','), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToStringEx(1234567.891, '#,##0.00', ',', '.'), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToStringEx(-12.3, '0.00', '.', ','), 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with masks and separators: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1,234,567.89"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "1.234.567,89"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "-12.30"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with masks and separators: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with a percent mask: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToStringEx(0.5, '0.0%', '.', ','), 'zzTieR', 'k01', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with a percent mask: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "50.0%"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with a percent mask: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with leading zeros: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToStringEx(7, '000', '.', ','), 'zzTieR', 'k01', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with leading zeros: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "007"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "NumberToStringEx with leading zeros: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "StringToNumber and StringToNumberEx: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(StringToNumber('12.5')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(StringToNumber('-3')), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(StringToNumberEx('1.234,5', ',', '.')), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(StringToNumberEx('1,234.5', '.', ',')), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "StringToNumber and StringToNumberEx: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "12.5"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "-3"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1234.5"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "1234.5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "StringToNumber and StringToNumberEx: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DATE of a serial, with two and four digit years: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(DATE(0), 'zzTieR', 'k01', 'r');\nCellPutS(DATE(0, 1), 'zzTieR', 'k02', 'r');\nCellPutS(DATE(21975, 1), 'zzTieR', 'k03', 'r');\nCellPutS(DATE(-1, 1), 'zzTieR', 'k04', 'r');\nCellPutS(DATE(15000.75, 1), 'zzTieR', 'k05', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DATE of a serial, with two and four digit years: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "60-01-01"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "1960-01-01"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "2020-03-01"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "1959-12-31"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "2001-01-25"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DATE of a serial, with two and four digit years: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DATES makes a date of its parts: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(DATES(2024, 2, 29), 'zzTieR', 'k01', 'r');\nCellPutS(DATES(1999, 12, 31), 'zzTieR', 'k02', 'r');\nCellPutS(DATES(2024, 1, 5), 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DATES makes a date of its parts: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "2024-02-29"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "1999-12-31"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "2024-01-05"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DATES makes a date of its parts: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DAYNO of two and four digit years: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(DAYNO('1960-01-01')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(DAYNO('2000-03-01')), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(DAYNO('60-01-02')), 'zzTieR', 'k03', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DAYNO of two and four digit years: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "14670"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DAYNO of two and four digit years: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DAYNO before 1960: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(DAYNO('1959-12-31')), 'zzTieR', 'k01', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "HasMinorErrors"
+        }
+      }
+    },
+    {
+      "name": "DAYNO before 1960: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DAYNO before 1960: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DAY, MONTH and YEAR of a date: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(DAY('2023-12-31')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(MONTH('2023-12-31')), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(YEAR('2023-12-31')), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(YEAR('59-01-01')), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(YEAR('60-01-01')), 'zzTieR', 'k05', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "DAY, MONTH and YEAR of a date: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "31"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "12"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "2023"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "59"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "60"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "DAY, MONTH and YEAR of a date: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TIMST with picture codes: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(TIMST(0, '\\Y-\\m-\\d'), 'zzTieR', 'k01', 'r');\nCellPutS(TIMST(21975.5, '\\Y-\\m-\\d \\h:\\i:\\s', 1), 'zzTieR', 'k02', 'r');\nCellPutS(TIMST(21975.25, '\\d/\\m/\\y \\H \\p'), 'zzTieR', 'k03', 'r');\nCellPutS(TIMST(21975, '\\D'), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TIMST with picture codes: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1960-01-01"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "2020-03-01 12:00:00"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "01/03/20 6 a.m."
+            },
+            {
+              "Ordinal": 3,
+              "Value": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TIMST with picture codes: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TIMST with the name of the month: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(TIMST(21975, '\\M'), 'zzTieR', 'k01', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TIMST with the name of the month: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "MAR"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TIMST with the name of the month: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TIMVL takes a time apart: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(TIMVL(21975.75, 'Y')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(TIMVL(21975.75, 'M')), 'zzTieR', 'k02', 'r');\nCellPutS(NumberToString(TIMVL(21975.75, 'D')), 'zzTieR', 'k03', 'r');\nCellPutS(NumberToString(TIMVL(21975.75, 'H')), 'zzTieR', 'k04', 'r');\nCellPutS(NumberToString(TIMVL(21975.75, 'I')), 'zzTieR', 'k05', 'r');\nCellPutS(NumberToString(TIMVL(21975.75, 'S')), 'zzTieR', 'k06', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "TIMVL takes a time apart: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04],[zzTieK].[zzTieK].[k05],[zzTieK].[zzTieK].[k06]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "2020"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "3"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "1"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "18"
+            },
+            {
+              "Ordinal": 4,
+              "Value": "0"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TIMVL takes a time apart: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ParseDate and FormatDate of literal text in a pattern: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(NumberToString(ParseDate('29 Feb 2024', 'dd MMM yyyy')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(ParseDate('20240115', 'yyyyMMdd')), 'zzTieR', 'k02', 'r');\nCellPutS(FormatDate(23436, 'EEE, d MMM yy'), 'zzTieR', 'k03', 'r');\nCellPutS(FormatDate(23436.5, 'h:mm a'), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "ParseDate and FormatDate of literal text in a pattern: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "23435"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "23390"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "Fri, 1 Mar 24"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "12:00 PM"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ParseDate and FormatDate of literal text in a pattern: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "text comparison operators: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(IF('a' @= 'A', 'y', 'n') | IF('a ' @= 'a', 'y', 'n') | IF('a' @< 'B', 'y', 'n') | IF('Z' @> 'a', 'y', 'n'), 'zzTieR', 'k01', 'r');\nCellPutS(IF('a' @<= 'a', 'y', 'n') | IF('' @= '', 'y', 'n') | IF('' @< 'a', 'y', 'n') | IF('10' @< '9', 'y', 'n'), 'zzTieR', 'k02', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "text comparison operators: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "yyyy"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "yyyy"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text comparison operators: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "not, and, or and their precedence: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(IF(1 = 1 % 1 = 2 & 1 = 3, 'y', 'n'), 'zzTieR', 'k01', 'r');\nCellPutS(IF(~(1 = 1) % 2 = 2, 'y', 'n'), 'zzTieR', 'k02', 'r');\nCellPutS(IF(~(1 = 1 % 2 = 2), 'y', 'n'), 'zzTieR', 'k03', 'r');\nCellPutS(IF((1 = 1 % 1 = 2) & 1 = 3, 'y', 'n'), 'zzTieR', 'k04', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "not, and, or and their precedence: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02],[zzTieK].[zzTieK].[k03],[zzTieK].[zzTieK].[k04]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "y"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "y"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "n"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "n"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "not, and, or and their precedence: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "nested IF as a value: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(IF(1 = 2, 'a', IF(2 = 2, 'b', 'c')), 'zzTieR', 'k01', 'r');\nCellPutS(NumberToString(IF(1 = 1, IF(1 = 2, 10, 20), 30) + 5), 'zzTieR', 'k02', 'r');\n",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "nested IF as a value: results",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01],[zzTieK].[zzTieK].[k02]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "b"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "25"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "nested IF as a value: clear",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CubeClearData('zzTieR');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "WHILE in WHILE with a break-out condition: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "i = 1; o = '';\nWHILE(i <= 4);\n j = 1;\n WHILE(j <= i);\n  IF(j = 3); j = 99; ELSE; o = o | NumberToString(j); ENDIF;\n  j = j + 1;\n END;\n o = o | ';';\n i = i + 1;\nEND;\nCellPutS(o, 'zzTieR', 'k01', 'r');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "WHILE in WHILE with a break-out condition: result",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "1;12;12;12;"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a WHILE whose condition is false at once runs no time: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "o = 'x';\nWHILE(1 = 2); o = 'y'; END;\nCellPutS(o, 'zzTieR', 'k01', 'r');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "a WHILE whose condition is false at once runs no time: result",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "x"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a variable of the Prolog is there in the Epilog: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "a = 5; b = 'keep';",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "CellPutS(b | NumberToString(a), 'zzTieR', 'k01', 'r');",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "a variable of the Prolog is there in the Epilog: result",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "keep5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a comment and a statement over lines: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "# a comment; with a sign\nx = 1 +\n  2;\n# another\nCellPutS('v' |\n NumberToString(x), 'zzTieR', 'k01', 'r');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "a comment and a statement over lines: result",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "v3"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an empty statement aborts",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "x = 1;;\nCellPutS('v', 'zzTieR', 'k01', 'r');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "Aborted"
+        }
+      }
+    },
+    {
+      "name": "parameters given, one left at its default: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "CellPutS(pS | NumberToString(pN), 'zzTieR', 'k01', 'r');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [
+            {
+              "Name": "pS",
+              "Value": "def",
+              "Prompt": "",
+              "Type": "String"
+            },
+            {
+              "Name": "pN",
+              "Value": 3,
+              "Prompt": "",
+              "Type": "Numeric"
+            }
+          ],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        },
+        "Parameters": [
+          {
+            "Name": "pN",
+            "Value": 8
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "parameters given, one left at its default: result",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "def8"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a parameter assigned in the process: run",
+      "method": "POST",
+      "path": "/api/v1/ExecuteProcessWithReturn",
+      "body": {
+        "Process": {
+          "Name": "zzTieRun",
+          "PrologProcedure": "pS = pS | '+'; CellPutS(pS, 'zzTieR', 'k01', 'r');",
+          "MetadataProcedure": "",
+          "DataProcedure": "",
+          "EpilogProcedure": "",
+          "Parameters": [
+            {
+              "Name": "pS",
+              "Value": "q",
+              "Prompt": "",
+              "Type": "String"
+            }
+          ],
+          "Variables": [],
+          "DataSource": {
+            "Type": "None"
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "a parameter assigned in the process: result",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieK].[zzTieK].[k01]} ON 0 FROM [zzTieR] WHERE ([zzTieF].[zzTieF].[r])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "q+"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an unknown function does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "x = NoSuchFunctionHere(1);"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "too few arguments do not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "x = SUBST('abc', 1);"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "too many arguments do not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "x = ABS(1, 2);"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "text where a number is taken does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "x = ABS('a');"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "IF without ENDIF does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "IF(1 = 1);\nx = 1;"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 2,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ENDIF without IF does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "x = 1;\nENDIF;"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 2,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "WHILE without END does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "WHILE(1 = 2);\nx = 1;"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 2,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an unclosed text does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "x = 'abc;"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a missing semicolon does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "x = 1\ny = 2;"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 2,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "assigning to a function name compiles",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "ABS = 1;"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "a variable name starting with a digit does not compile",
+      "method": "POST",
+      "path": "/api/v1/CompileProcess",
+      "body": {
+        "Process": {
+          "Name": "zzTieBad",
+          "PrologProcedure": "1x = 1;"
+        }
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

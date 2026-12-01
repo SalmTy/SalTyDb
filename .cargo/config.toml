@@ -1,0 +1,4 @@
+# Release binaries for Windows carry the C runtime (no Visual C++
+# redistributable needed on the customer's machine).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,1597 @@
+{
+  "description": "Dimensions, hierarchies, elements, edges and attributes",
+  "steps": [
+    {
+      "name": "no user dimensions",
+      "method": "GET",
+      "path": "/api/v1/Dimensions?$select=Name&$filter=not startswith(Name,'}')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "create Period with default hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Period",
+        "Hierarchies": [
+          {
+            "Name": "Period",
+            "Elements": [
+              {
+                "Name": "Year",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Q1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jan",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Feb"
+              },
+              {
+                "Name": "Mar"
+              },
+              {
+                "Name": "Note",
+                "Type": "String"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Year",
+                "ComponentName": "Q1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Jan"
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Feb"
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Mar",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Period",
+          "UniqueName": "[Period]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Period"
+          }
+        }
+      }
+    },
+    {
+      "name": "duplicate dimension",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "period"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "52",
+            "message": "Dimension 'period' already exists."
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid dimension name",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Bad/Name"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "54",
+            "message": "'Bad/Name' is not a valid Dimension name."
+          }
+        }
+      }
+    },
+    {
+      "name": "empty dimension definition",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {},
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "A dimension needs a Name."
+          }
+        }
+      }
+    },
+    {
+      "name": "list user dimensions",
+      "method": "GET",
+      "path": "/api/v1/Dimensions?$filter=not startswith(Name,'}')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Period",
+              "UniqueName": "[Period]",
+              "AllLeavesHierarchyName": "",
+              "Attributes": {
+                "Caption": "Period"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "get dimension (case/space insensitive)",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('PERI OD')?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Period"
+        }
+      }
+    },
+    {
+      "name": "missing dimension",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Nope')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Dimension 'Nope' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "expand hierarchies with selected element fields",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')?$select=Name&$expand=Hierarchies($select=Name,Cardinality;$expand=Elements($select=Name,Type,Level;$top=3))",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name,Hierarchies(Name,Cardinality,Elements+(Name,Type,Level)))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Period",
+          "Hierarchies": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Period",
+              "Cardinality": 6,
+              "Elements": [
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Year",
+                  "Type": "Consolidated",
+                  "Level": 2
+                },
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Q1",
+                  "Type": "Consolidated",
+                  "Level": 1
+                },
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Jan",
+                  "Type": "Numeric",
+                  "Level": 0
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "default hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/DefaultHierarchy?$select=Name,UniqueName",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('Period')/Hierarchies(Name,UniqueName)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Period",
+          "UniqueName": "[Period].[Period]"
+        }
+      }
+    },
+    {
+      "name": "hierarchy (unbalanced)",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('Period')/Hierarchies/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Period",
+          "UniqueName": "[Period].[Period]",
+          "Cardinality": 6,
+          "Structure": 2,
+          "Visible": true,
+          "Attributes": {
+            "Caption": "Period"
+          }
+        }
+      }
+    },
+    {
+      "name": "missing hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Nope')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Hierarchy 'Nope' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "element",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('Jan')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Jan",
+          "UniqueName": "[Period].[Period].[Jan]",
+          "Type": "Numeric",
+          "Level": 0,
+          "Index": 3,
+          "Attributes": {
+            "Caption": "Jan"
+          }
+        }
+      }
+    },
+    {
+      "name": "element count",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements/$count",
+      "expect": {
+        "status": 200,
+        "body": "6"
+      }
+    },
+    {
+      "name": "paged elements with count",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name,Index&$skip=2&$top=2&$count=true",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name,Index)",
+          "@odata.count": 6,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan",
+              "Index": 3
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Feb",
+              "Index": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "components of Q1",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('Q1')/Components?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Feb"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "parents of Jan",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('Jan')/Parents?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Q1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "element with expanded navigation",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('Jan')?$select=Name&$expand=Parents($select=Name),Hierarchy($select=Name)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name,Hierarchy(Name),Parents(Name))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Jan",
+          "Hierarchy": {
+            "@odata.etag": "$etag",
+            "Name": "Period"
+          },
+          "Parents": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Q1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "edges",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Edges",
+          "value": [
+            {
+              "ParentName": "Year",
+              "ComponentName": "Q1",
+              "Weight": 1
+            },
+            {
+              "ParentName": "Q1",
+              "ComponentName": "Jan",
+              "Weight": 1
+            },
+            {
+              "ParentName": "Q1",
+              "ComponentName": "Feb",
+              "Weight": 1
+            },
+            {
+              "ParentName": "Q1",
+              "ComponentName": "Mar",
+              "Weight": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "edge by key",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges(ParentName='Q1',ComponentName='Feb')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Edges/$entity",
+          "ParentName": "Q1",
+          "ComponentName": "Feb",
+          "Weight": 1
+        }
+      }
+    },
+    {
+      "name": "missing edge",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges(ParentName='Q1',ComponentName='Year')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "No such edge: an edge is named by its parent and its component."
+          }
+        }
+      }
+    },
+    {
+      "name": "attribute Days",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/ElementAttributes",
+      "body": {
+        "Name": "Days",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/ElementAttributes/$entity",
+          "Name": "Days",
+          "Type": "Numeric"
+        }
+      }
+    },
+    {
+      "name": "attribute Long Name",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/ElementAttributes",
+      "body": {
+        "Name": "Long Name",
+        "Type": "Alias"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/ElementAttributes/$entity",
+          "Name": "Long Name",
+          "Type": "Alias"
+        }
+      }
+    },
+    {
+      "name": "attribute Color",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/ElementAttributes",
+      "body": {
+        "Name": "Color",
+        "Type": "String"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/ElementAttributes/$entity",
+          "Name": "Color",
+          "Type": "String"
+        }
+      }
+    },
+    {
+      "name": "element attributes",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/ElementAttributes",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/ElementAttributes",
+          "value": [
+            {
+              "Name": "Days",
+              "Type": "Numeric"
+            },
+            {
+              "Name": "Long Name",
+              "Type": "Alias"
+            },
+            {
+              "Name": "Color",
+              "Type": "String"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "attributes cannot be defined inline",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies",
+      "body": {
+        "Name": "Inline",
+        "ElementAttributes": [
+          {
+            "Name": "X",
+            "Type": "String"
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "A hierarchy definition cannot set ElementAttributes: attributes belong to the dimension."
+          }
+        }
+      }
+    },
+    {
+      "name": "attribute control cube",
+      "method": "GET",
+      "path": "/api/v1/Cubes('}ElementAttributes_Period')?$select=Name&$expand=Dimensions($select=Name)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cubes(Name,Dimensions(Name))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "}ElementAttributes_Period",
+          "Dimensions": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Period"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "}ElementAttributes_Period"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "attribute control dimension",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('}ElementAttributes_Period')/Hierarchies('}ElementAttributes_Period')/Elements?$select=Name,Type",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('%7DElementAttributes_Period')/Hierarchies('%7DElementAttributes_Period')/Elements(Name,Type)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Days",
+              "Type": "Numeric"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Long Name",
+              "Type": "String"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Color",
+              "Type": "String"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "numeric attribute on a consolidation",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_Period')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Period')/Hierarchies('Period')/Elements('Year')",
+              "Dimensions('}ElementAttributes_Period')/Hierarchies('}ElementAttributes_Period')/Elements('Days')"
+            ]
+          }
+        ],
+        "Value": 365
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "alias value",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_Period')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Period')/Hierarchies('Period')/Elements('Jan')",
+              "Dimensions('}ElementAttributes_Period')/Hierarchies('}ElementAttributes_Period')/Elements('Long Name')"
+            ]
+          }
+        ],
+        "Value": "January"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "string attribute and numeric on a leaf",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_Period')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Period')/Hierarchies('Period')/Elements('Jan')",
+              "Dimensions('}ElementAttributes_Period')/Hierarchies('}ElementAttributes_Period')/Elements('Color')"
+            ]
+          }
+        ],
+        "Value": "Blue"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "numeric attribute on a leaf",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_Period')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Period')/Hierarchies('Period')/Elements('Jan')",
+              "Dimensions('}ElementAttributes_Period')/Hierarchies('}ElementAttributes_Period')/Elements('Days')"
+            ]
+          }
+        ],
+        "Value": "31"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "attributes cannot be patched",
+      "method": "PATCH",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('Feb')",
+      "body": {
+        "Attributes": {
+          "Days": 28
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Attribute values cannot be changed in an element PATCH: write them to the element attributes cube."
+          }
+        }
+      }
+    },
+    {
+      "name": "elements with attributes",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name,Attributes",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name,Attributes)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Year",
+              "Attributes": {
+                "Caption": "Year",
+                "Days": 365,
+                "Long Name": "Year"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Q1",
+              "Attributes": {
+                "Caption": "Q1",
+                "Long Name": "Q1"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan",
+              "Attributes": {
+                "Caption": "Jan",
+                "Days": 31,
+                "Long Name": "January",
+                "Color": "Blue"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Feb",
+              "Attributes": {
+                "Caption": "Feb",
+                "Long Name": "Feb"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar",
+              "Attributes": {
+                "Caption": "Mar",
+                "Long Name": "Mar"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Note",
+              "Attributes": {
+                "Caption": "Note",
+                "Long Name": "Note"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "element by alias",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('January')?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Jan"
+        }
+      }
+    },
+    {
+      "name": "filter by type",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name&$filter=Type eq 'Consolidated'",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "filter by type code does not match",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name&$filter=Type eq 3",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Year"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Q1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filter with functions",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name&$filter=not startswith(Name,'Q') and Type ne 'String'",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Year"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Feb"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Note"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filter is case sensitive",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name&$filter=Name eq 'jan' or contains(tolower(Name),'ar')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Year"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filter on attribute",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name&$filter=Attributes/Days gt 100",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Year"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filter with lambda",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name&$filter=Parents/any(p: p/Name eq 'Q1')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Feb"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filter count",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name&$filter=length(Name) eq 3&$count=true&$top=1",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name)",
+          "@odata.count": 3,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "filter on unknown property",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$filter=Bogus eq 1",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "The request is not valid."
+          }
+        }
+      }
+    },
+    {
+      "name": "filter syntax error",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$filter=Name in ('Jan')",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Syntax error at position 5 in $filter: Expecting end of input."
+          }
+        }
+      }
+    },
+    {
+      "name": "cycle rejected",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges",
+      "body": {
+        "ParentName": "Q1",
+        "ComponentName": "Year"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "29",
+            "message": "Adding 'Year' under 'Q1' would make a cycle."
+          }
+        }
+      }
+    },
+    {
+      "name": "duplicate edge",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges",
+      "body": {
+        "ParentName": "Q1",
+        "ComponentName": "Jan"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "24",
+            "message": "'Jan' is already a child of 'Q1'."
+          }
+        }
+      }
+    },
+    {
+      "name": "duplicate element",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements",
+      "body": {
+        "Name": "Jan",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Element 'Jan' already exists."
+          }
+        }
+      }
+    },
+    {
+      "name": "add Q2",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements",
+      "body": {
+        "Name": "Q2",
+        "Type": "Consolidated"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Q2",
+          "UniqueName": "[Period].[Period].[Q2]",
+          "Type": "Consolidated",
+          "Level": 1,
+          "Index": 7,
+          "Attributes": {
+            "Caption": "Q2",
+            "Long Name": "Q2"
+          }
+        }
+      }
+    },
+    {
+      "name": "add Apr",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements",
+      "body": {
+        "Name": "Apr",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Apr",
+          "UniqueName": "[Period].[Period].[Apr]",
+          "Type": "Numeric",
+          "Level": 0,
+          "Index": 8,
+          "Attributes": {
+            "Caption": "Apr",
+            "Long Name": "Apr"
+          }
+        }
+      }
+    },
+    {
+      "name": "edge Q2-Apr",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges",
+      "body": {
+        "ParentName": "Q2",
+        "ComponentName": "Apr",
+        "Weight": 1
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Edges/$entity",
+          "ParentName": "Q2",
+          "ComponentName": "Apr",
+          "Weight": 1
+        }
+      }
+    },
+    {
+      "name": "edge Year-Q2",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges",
+      "body": {
+        "ParentName": "Year",
+        "ComponentName": "Q2"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Edges/$entity",
+          "ParentName": "Year",
+          "ComponentName": "Q2",
+          "Weight": 1
+        }
+      }
+    },
+    {
+      "name": "patch edge weight",
+      "method": "PATCH",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges(ParentName='Year',ComponentName='Q2')",
+      "body": {
+        "Weight": 0.5
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Edges/$entity",
+          "ParentName": "Year",
+          "ComponentName": "Q2",
+          "Weight": 0.5
+        }
+      }
+    },
+    {
+      "name": "patched edge",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges(ParentName='Year',ComponentName='Q2')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Edges/$entity",
+          "ParentName": "Year",
+          "ComponentName": "Q2",
+          "Weight": 0.5
+        }
+      }
+    },
+    {
+      "name": "add Mar Detail",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements",
+      "body": {
+        "Name": "Mar Detail"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Mar Detail",
+          "UniqueName": "[Period].[Period].[Mar Detail]",
+          "Type": "Numeric",
+          "Level": 0,
+          "Index": 9,
+          "Attributes": {
+            "Caption": "Mar Detail",
+            "Long Name": "Mar Detail"
+          }
+        }
+      }
+    },
+    {
+      "name": "edge under a numeric parent",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges",
+      "body": {
+        "ParentName": "Mar",
+        "ComponentName": "Mar Detail"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Edges/$entity",
+          "ParentName": "Mar",
+          "ComponentName": "Mar Detail",
+          "Weight": 1
+        }
+      }
+    },
+    {
+      "name": "numeric parent became consolidated",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('Mar')?$select=Name,Type,Level",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name,Type,Level)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Mar",
+          "Type": "Consolidated",
+          "Level": 1
+        }
+      }
+    },
+    {
+      "name": "levels and types",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name,Type,Level,Index",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name,Type,Level,Index)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Year",
+              "Type": "Consolidated",
+              "Level": 3,
+              "Index": 1
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Q1",
+              "Type": "Consolidated",
+              "Level": 2,
+              "Index": 2
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan",
+              "Type": "Numeric",
+              "Level": 0,
+              "Index": 3
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Feb",
+              "Type": "Numeric",
+              "Level": 0,
+              "Index": 4
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar",
+              "Type": "Consolidated",
+              "Level": 1,
+              "Index": 5
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Note",
+              "Type": "String",
+              "Level": 0,
+              "Index": 6
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Q2",
+              "Type": "Consolidated",
+              "Level": 1,
+              "Index": 7
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Apr",
+              "Type": "Numeric",
+              "Level": 0,
+              "Index": 8
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar Detail",
+              "Type": "Numeric",
+              "Level": 0,
+              "Index": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "alternate hierarchy sharing leaves",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies",
+      "body": {
+        "Name": "Fiscal",
+        "Elements": [
+          {
+            "Name": "FY",
+            "Type": "Consolidated"
+          },
+          {
+            "Name": "Jan"
+          },
+          {
+            "Name": "Feb"
+          }
+        ],
+        "Edges": [
+          {
+            "ParentName": "FY",
+            "ComponentName": "Jan"
+          },
+          {
+            "ParentName": "FY",
+            "ComponentName": "Feb"
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('Period')/Hierarchies/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Fiscal",
+          "UniqueName": "[Period].[Fiscal]",
+          "Cardinality": 3,
+          "Structure": 0,
+          "Visible": true,
+          "Attributes": {
+            "Caption": "Fiscal"
+          }
+        }
+      }
+    },
+    {
+      "name": "hierarchies include Leaves",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies?$select=Name,UniqueName,Cardinality,Structure",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('Period')/Hierarchies(Name,UniqueName,Cardinality,Structure)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Period",
+              "UniqueName": "[Period].[Period]",
+              "Cardinality": 9,
+              "Structure": 2
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Fiscal",
+              "UniqueName": "[Period].[Fiscal]",
+              "Cardinality": 3,
+              "Structure": 0
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Leaves",
+              "UniqueName": "[Period].[Leaves]",
+              "Cardinality": 5,
+              "Structure": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dimension names its all-leaves hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')?$select=Name,AllLeavesHierarchyName",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name,AllLeavesHierarchyName)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Period",
+          "AllLeavesHierarchyName": "Leaves"
+        }
+      }
+    },
+    {
+      "name": "Leaves hierarchy members",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Leaves')/Elements?$select=Name,Type",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Leaves')/Elements(Name,Type)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Jan",
+              "Type": "Numeric"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Feb",
+              "Type": "Numeric"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Note",
+              "Type": "String"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Apr",
+              "Type": "Numeric"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Mar Detail",
+              "Type": "Numeric"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "leaf type conflict in a new hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies",
+      "body": {
+        "Name": "Clash",
+        "Elements": [
+          {
+            "Name": "Apr",
+            "Type": "String"
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "271",
+            "message": "Conflicting leaf types: leaf 'Apr' already exists in dimension 'Period' as Numeric."
+          }
+        }
+      }
+    },
+    {
+      "name": "conflicting hierarchy was not created",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Clash')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Hierarchy 'Clash' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "default hierarchy cannot be deleted",
+      "note": "Deliberate deviation: the reference server allows deleting the default hierarchy (leaving only Leaves); SalTyDB refuses to protect the model.",
+      "saltydbOnly": true,
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "the default hierarchy cannot be deleted"
+          }
+        }
+      }
+    },
+    {
+      "name": "delete alternate hierarchy",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Fiscal')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "hierarchies after delete",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('Period')/Hierarchies(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Period"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Leaves"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "delete element",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('Note')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "delete edge",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Edges(ParentName='Q1',ComponentName='Feb')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "delete attribute",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/ElementAttributes('Long Name')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "alias gone",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements('January')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Element 'January' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "restart": true
+    },
+    {
+      "name": "state after restart",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')?$select=Name,Cardinality&$expand=Edges",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('Period')/Hierarchies(Name,Cardinality,Edges)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Period",
+          "Cardinality": 8,
+          "Edges": [
+            {
+              "ParentName": "Year",
+              "ComponentName": "Q1",
+              "Weight": 1
+            },
+            {
+              "ParentName": "Year",
+              "ComponentName": "Q2",
+              "Weight": 0.5
+            },
+            {
+              "ParentName": "Q1",
+              "ComponentName": "Jan",
+              "Weight": 1
+            },
+            {
+              "ParentName": "Q1",
+              "ComponentName": "Mar",
+              "Weight": 1
+            },
+            {
+              "ParentName": "Mar",
+              "ComponentName": "Mar Detail",
+              "Weight": 1
+            },
+            {
+              "ParentName": "Q2",
+              "ComponentName": "Apr",
+              "Weight": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "attributes after restart",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Period')/Hierarchies('Period')/Elements?$select=Name,Attributes&$filter=Type eq 'Consolidated'",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Period')/Hierarchies('Period')/Elements(Name,Attributes)",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "delete dimension",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Period')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "control objects deleted with it",
+      "method": "GET",
+      "path": "/api/v1/Cubes('}ElementAttributes_Period')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Cube '}ElementAttributes_Period' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "no user dimensions left",
+      "method": "GET",
+      "path": "/api/v1/Dimensions/$count?$filter=not startswith(Name,'}')",
+      "expect": {
+        "status": 200,
+        "body": "0"
+      }
+    }
+  ]
+}

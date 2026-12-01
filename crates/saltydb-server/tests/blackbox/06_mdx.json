@@ -1,0 +1,2651 @@
+{
+  "description": "MDX: cellsets, axes, cells, calculated members, sets, functions, updates",
+  "steps": [
+    {
+      "name": "Region",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Region",
+        "Hierarchies": [
+          {
+            "Name": "Region",
+            "Elements": [
+              {
+                "Name": "Total",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "North"
+              },
+              {
+                "Name": "South"
+              },
+              {
+                "Name": "Other",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "West"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Total",
+                "ComponentName": "North"
+              },
+              {
+                "ParentName": "Total",
+                "ComponentName": "South"
+              },
+              {
+                "ParentName": "Total",
+                "ComponentName": "Other"
+              },
+              {
+                "ParentName": "Other",
+                "ComponentName": "West"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Region",
+          "UniqueName": "[Region]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Region"
+          }
+        }
+      }
+    },
+    {
+      "name": "Month",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Month",
+        "Hierarchies": [
+          {
+            "Name": "Month",
+            "Elements": [
+              {
+                "Name": "Q1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jan"
+              },
+              {
+                "Name": "Feb"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Jan"
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Feb"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Month",
+          "UniqueName": "[Month]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Month"
+          }
+        }
+      }
+    },
+    {
+      "name": "Measure",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Measure",
+        "Hierarchies": [
+          {
+            "Name": "Measure",
+            "Elements": [
+              {
+                "Name": "Sales"
+              },
+              {
+                "Name": "Units"
+              },
+              {
+                "Name": "Comment",
+                "Type": "String"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Measure",
+          "UniqueName": "[Measure]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Measure"
+          }
+        }
+      }
+    },
+    {
+      "name": "cube",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "Sales",
+        "Dimensions@odata.bind": [
+          "Dimensions('Region')",
+          "Dimensions('Month')",
+          "Dimensions('Measure')"
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cubes/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Sales",
+          "Rules": null,
+          "DrillthroughRules": null,
+          "LastSchemaUpdate": "$timestamp",
+          "LastDataUpdate": "$timestamp",
+          "Attributes": {
+            "Caption": "Sales"
+          }
+        }
+      }
+    },
+    {
+      "name": "load data with cube UpdateCells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Month')/Hierarchies('Month')/Elements('Jan')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ],
+            "Value": 10
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('South')",
+              "Dimensions('Month')/Hierarchies('Month')/Elements('Jan')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ],
+            "Value": "5"
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Month')/Hierarchies('Month')/Elements('Feb')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ],
+            "Value": 7
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Month')/Hierarchies('Month')/Elements('Jan')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
+            ],
+            "Value": 2
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('South')",
+              "Dimensions('Month')/Hierarchies('Month')/Elements('Jan')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
+            ],
+            "Value": 4
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('West')",
+              "Dimensions('Month')/Hierarchies('Month')/Elements('Feb')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ],
+            "Value": 1
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Month')/Hierarchies('Month')/Elements('Jan')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Comment')"
+            ],
+            "Value": "hi"
+          }
+        ]
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "invalid CubeUpdate property",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Cells": [],
+            "Value": 1
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "An update of the cells has a property it does not take."
+          }
+        }
+      }
+    },
+    {
+      "name": "ExecuteMDX returns a cellset id",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[Month].[Month].[Jan],[Month].[Month].[Feb],[Month].[Month].[Q1]} ON 0, {[Region].[Region].[North],[Region].[Region].[South],[Region].[Region].[Total]} ON 1 FROM [Sales] WHERE ([Measure].[Measure].[Sales])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets/$entity",
+          "ID": "{{cs}}"
+        }
+      }
+    },
+    {
+      "name": "axes, tuples and members",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')?$expand=Axes($expand=Hierarchies($select=Name),Tuples($expand=Members($select=Name,UniqueName,Type,Ordinal,IsPlaceholder,Weight,DisplayInfo,DisplayInfoAbove))),Cells",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Hierarchies+(Name),Tuples+(Members+(Name,UniqueName,Type,Ordinal,IsPlaceholder,Weight,DisplayInfo,DisplayInfoAbove))),Cells)/$entity",
+          "ID": "{{cs}}",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 3,
+              "Hierarchies": [
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Month"
+                }
+              ],
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jan",
+                      "UniqueName": "[Month].[Month].[Jan]",
+                      "Type": "Regular",
+                      "Ordinal": 2,
+                      "IsPlaceholder": false,
+                      "Weight": 1,
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Feb",
+                      "UniqueName": "[Month].[Month].[Feb]",
+                      "Type": "Regular",
+                      "Ordinal": 3,
+                      "IsPlaceholder": false,
+                      "Weight": 1,
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Q1",
+                      "UniqueName": "[Month].[Month].[Q1]",
+                      "Type": "Regular",
+                      "Ordinal": 1,
+                      "IsPlaceholder": false,
+                      "Weight": 0,
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 3,
+              "Hierarchies": [
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Region"
+                }
+              ],
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "North",
+                      "UniqueName": "[Region].[Region].[North]",
+                      "Type": "Regular",
+                      "Ordinal": 2,
+                      "IsPlaceholder": false,
+                      "Weight": 1,
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "South",
+                      "UniqueName": "[Region].[Region].[South]",
+                      "Type": "Regular",
+                      "Ordinal": 3,
+                      "IsPlaceholder": false,
+                      "Weight": 1,
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Total",
+                      "UniqueName": "[Region].[Region].[Total]",
+                      "Type": "Regular",
+                      "Ordinal": 1,
+                      "IsPlaceholder": false,
+                      "Weight": 0,
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Hierarchies": [
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Measure"
+                }
+              ],
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Sales",
+                      "UniqueName": "[Measure].[Measure].[Sales]",
+                      "Type": "Regular",
+                      "Ordinal": 1,
+                      "IsPlaceholder": false,
+                      "Weight": 0,
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10,
+              "FormattedValue": "10.00"
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7,
+              "FormattedValue": "7.00"
+            },
+            {
+              "Ordinal": 2,
+              "Value": 17,
+              "FormattedValue": "17.00"
+            },
+            {
+              "Ordinal": 3,
+              "Value": 5,
+              "FormattedValue": "5.00"
+            },
+            {
+              "Ordinal": 4,
+              "Value": null,
+              "FormattedValue": "0.00"
+            },
+            {
+              "Ordinal": 5,
+              "Value": 5,
+              "FormattedValue": "5.00"
+            },
+            {
+              "Ordinal": 6,
+              "Value": 15,
+              "FormattedValue": "15.00"
+            },
+            {
+              "Ordinal": 7,
+              "Value": 8,
+              "FormattedValue": "8.00"
+            },
+            {
+              "Ordinal": 8,
+              "Value": 23,
+              "FormattedValue": "23.00"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "all cell properties",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')?$expand=Cells($select=Ordinal,Status,Value,FormatString,FormattedValue,Updateable,RuleDerived,Annotated,Consolidated,NullIntersected,Language,HasPicklist,HasDrillthrough)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Status,Value,FormatString,FormattedValue,Updateable,RuleDerived,Annotated,Consolidated,NullIntersected,Language,HasPicklist,HasDrillthrough))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Status": "Data",
+              "Value": 10,
+              "FormatString": "0.00",
+              "FormattedValue": "10.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 1,
+              "Status": "Data",
+              "Value": 7,
+              "FormatString": "0.00",
+              "FormattedValue": "7.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 2,
+              "Status": "Data",
+              "Value": 17,
+              "FormatString": "0.00",
+              "FormattedValue": "17.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 3,
+              "Status": "Data",
+              "Value": 5,
+              "FormatString": "0.00",
+              "FormattedValue": "5.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 4,
+              "Status": "Null",
+              "Value": null,
+              "FormatString": "0.00",
+              "FormattedValue": "0.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": false,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 5,
+              "Status": "Data",
+              "Value": 5,
+              "FormatString": "0.00",
+              "FormattedValue": "5.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 6,
+              "Status": "Data",
+              "Value": 15,
+              "FormatString": "0.00",
+              "FormattedValue": "15.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 7,
+              "Status": "Data",
+              "Value": 8,
+              "FormatString": "0.00",
+              "FormattedValue": "8.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            },
+            {
+              "Ordinal": 8,
+              "Status": "Data",
+              "Value": 23,
+              "FormatString": "0.00",
+              "FormattedValue": "23.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Annotated": false,
+              "Consolidated": true,
+              "NullIntersected": false,
+              "Language": 1033,
+              "HasPicklist": false,
+              "HasDrillthrough": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one axis with member navigation",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)?$expand=Tuples($expand=Members($select=Name;$expand=Element($select=Name,Type),Parent($select=Name),Children($select=Name)))",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Axes(Tuples(Members+(Name,Element+(Name,Type),Parent+(Name),Children+(Name))))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "North",
+                  "Element": {
+                    "@odata.etag": "$etag",
+                    "Name": "North",
+                    "Type": "Numeric"
+                  },
+                  "Parent": {
+                    "Name": "Total"
+                  },
+                  "Children": []
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "South",
+                  "Element": {
+                    "@odata.etag": "$etag",
+                    "Name": "South",
+                    "Type": "Numeric"
+                  },
+                  "Parent": {
+                    "Name": "Total"
+                  },
+                  "Children": []
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Total",
+                  "Element": {
+                    "@odata.etag": "$etag",
+                    "Name": "Total",
+                    "Type": "Consolidated"
+                  },
+                  "Parent": null,
+                  "Children": [
+                    {
+                      "Name": "North"
+                    },
+                    {
+                      "Name": "South"
+                    },
+                    {
+                      "Name": "Other"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one cell",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells(2)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells/$entity",
+          "Ordinal": 2,
+          "Value": 17,
+          "FormattedValue": "17.00"
+        }
+      }
+    },
+    {
+      "name": "paged cells",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells?$top=2&$skip=1&$select=Ordinal,Value",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells(Ordinal,Value)",
+          "value": [
+            {
+              "Ordinal": 1,
+              "Value": 7
+            },
+            {
+              "Ordinal": 2,
+              "Value": 17
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cells without their key",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')?$expand=Cells($select=Value;$top=2)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "@odata.id": "Cellsets('{{cs}}')/Cells(0)",
+              "Value": 10
+            },
+            {
+              "@odata.id": "Cellsets('{{cs}}')/Cells(1)",
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "members without their key",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(0)?$expand=Tuples($expand=Members($select=UniqueName);$top=1)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Axes(Tuples(Members+(UniqueName)))/$entity",
+          "Ordinal": 0,
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "@odata.id": "Dimensions('Month')/Hierarchies('Month')/Members('Jan')",
+                  "UniqueName": "[Month].[Month].[Jan]"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset cube",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cube?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cubes(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Sales"
+        }
+      }
+    },
+    {
+      "name": "odata.metadata=none",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(2)?$expand=Hierarchies($select=Name)&$format=application/json;odata.metadata=none",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Axes(Hierarchies(Name))/$entity",
+          "Ordinal": 2,
+          "Cardinality": 1,
+          "Hierarchies": [
+            {
+              "Name": "Measure"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "update cells through the cellset",
+      "method": "POST",
+      "path": "/api/v1/Cellsets('{{cs}}')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Ordinal": 0,
+            "Value": 11
+          },
+          {
+            "Ordinal": 4,
+            "Value": "6"
+          }
+        ]
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "updated values in the cellset",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')?$expand=Cells($select=Ordinal,Value)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 10
+            },
+            {
+              "Ordinal": 1,
+              "Value": 7
+            },
+            {
+              "Ordinal": 2,
+              "Value": 17
+            },
+            {
+              "Ordinal": 3,
+              "Value": 5
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            },
+            {
+              "Ordinal": 5,
+              "Value": 5
+            },
+            {
+              "Ordinal": 6,
+              "Value": 15
+            },
+            {
+              "Ordinal": 7,
+              "Value": 8
+            },
+            {
+              "Ordinal": 8,
+              "Value": 23
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "consolidated cell update",
+      "method": "POST",
+      "path": "/api/v1/Cellsets('{{cs}}')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Ordinal": 8,
+            "Value": 1
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "The cell is a consolidation: write to its leaves, or spread a value over them."
+          }
+        }
+      }
+    },
+    {
+      "name": "bad ordinal",
+      "method": "POST",
+      "path": "/api/v1/Cellsets('{{cs}}')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Ordinal": 99,
+            "Value": 1
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "The value is not valid for this cell."
+          }
+        }
+      }
+    },
+    {
+      "name": "delete cellset",
+      "method": "DELETE",
+      "path": "/api/v1/Cellsets('{{cs}}')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "deleted cellset",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Cellset '{{cs}}' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "fresh query sees the updates",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value,FormattedValue)",
+      "body": {
+        "MDX": "SELECT {[Month].[Month].[Jan],[Month].[Month].[Q1]} ON 0, {[Region].[Region].[North],[Region].[Region].[Total]} ON 1 FROM [Sales] WHERE ([Measure].[Measure].[Sales])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value,FormattedValue))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 11,
+              "FormattedValue": "11.00"
+            },
+            {
+              "Ordinal": 1,
+              "Value": 18,
+              "FormattedValue": "18.00"
+            },
+            {
+              "Ordinal": 2,
+              "Value": 16,
+              "FormattedValue": "16.00"
+            },
+            {
+              "Ordinal": 3,
+              "Value": 30,
+              "FormattedValue": "30.00"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "string cells and empty cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Status,Value,FormattedValue,Consolidated)",
+      "body": {
+        "MDX": "SELECT {[Measure].[Measure].[Sales],[Measure].[Measure].[Units],[Measure].[Measure].[Comment]} ON 0, {[Region].[Region].[North],[Region].[Region].[West],[Region].[Region].[Total]} ON 1 FROM [Sales] WHERE ([Month].[Month].[Jan])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Status,Value,FormattedValue,Consolidated))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Status": "Data",
+              "Value": 11,
+              "FormattedValue": "11.00",
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 1,
+              "Status": "Data",
+              "Value": 2,
+              "FormattedValue": "2.00",
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 2,
+              "Status": "Data",
+              "Value": "hi",
+              "FormattedValue": "hi",
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 3,
+              "Status": "Null",
+              "Value": null,
+              "FormattedValue": "0.00",
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 4,
+              "Status": "Null",
+              "Value": null,
+              "FormattedValue": "0.00",
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 5,
+              "Status": "Data",
+              "Value": "",
+              "FormattedValue": "",
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 6,
+              "Status": "Data",
+              "Value": 16,
+              "FormattedValue": "16.00",
+              "Consolidated": true
+            },
+            {
+              "Ordinal": 7,
+              "Status": "Data",
+              "Value": 6,
+              "FormattedValue": "6.00",
+              "Consolidated": true
+            },
+            {
+              "Ordinal": 8,
+              "Status": "Data",
+              "Value": "",
+              "FormattedValue": "",
+              "Consolidated": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "default members on the slicer",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value)",
+      "body": {
+        "MDX": "SELECT {[Measure].[Measure].[Sales]} ON 0 FROM [Sales]"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name))),Cells(Value))/$entity",
+          "ID": "{{cs}}",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Sales"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Total"
+                    },
+                    {
+                      "Name": "Q1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "@odata.id": "Cellsets('{{cs}}')/Cells(0)",
+              "Value": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "calculated members",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,UniqueName,Type,Ordinal,Weight,Attributes;$expand=Element($select=Name)))),Cells($select=Ordinal,Status,Value,FormatString,FormattedValue,Updateable,RuleDerived,Consolidated)",
+      "body": {
+        "MDX": "WITH MEMBER [Measure].[Measure].[Avg] AS [Measure].[Measure].[Sales]/[Measure].[Measure].[Units], FORMAT_STRING='0.0' MEMBER [Measure].[Measure].[Txt] AS \"x\" SELECT {[Measure].[Measure].[Sales],[Measure].[Measure].[Avg],[Measure].[Measure].[Txt]} ON 0 FROM [Sales] WHERE ([Region].[Region].[North],[Month].[Month].[Jan])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,UniqueName,Type,Ordinal,Weight,Attributes,Element+(Name)))),Cells(Ordinal,Status,Value,FormatString,FormattedValue,Updateable,RuleDerived,Consolidated))/$entity",
+          "ID": "{{cs}}",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 3,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Sales",
+                      "UniqueName": "[Measure].[Measure].[Sales]",
+                      "Type": "Regular",
+                      "Ordinal": 1,
+                      "Weight": 0,
+                      "Attributes": {
+                        "Caption": "Sales"
+                      },
+                      "Element": {
+                        "@odata.etag": "$etag",
+                        "Name": "Sales"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Avg",
+                      "UniqueName": "[Measure].[Measure].[Avg]",
+                      "Type": "Formula",
+                      "Ordinal": 7,
+                      "Weight": 0,
+                      "Attributes": {},
+                      "Element": null
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Txt",
+                      "UniqueName": "[Measure].[Measure].[Txt]",
+                      "Type": "Formula",
+                      "Ordinal": 8,
+                      "Weight": 0,
+                      "Attributes": {},
+                      "Element": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "North",
+                      "UniqueName": "[Region].[Region].[North]",
+                      "Type": "Regular",
+                      "Ordinal": 2,
+                      "Weight": 1,
+                      "Attributes": {
+                        "Caption": "North"
+                      },
+                      "Element": {
+                        "@odata.etag": "$etag",
+                        "Name": "North"
+                      }
+                    },
+                    {
+                      "Name": "Jan",
+                      "UniqueName": "[Month].[Month].[Jan]",
+                      "Type": "Regular",
+                      "Ordinal": 2,
+                      "Weight": 1,
+                      "Attributes": {
+                        "Caption": "Jan"
+                      },
+                      "Element": {
+                        "@odata.etag": "$etag",
+                        "Name": "Jan"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Status": "Data",
+              "Value": 11,
+              "FormatString": "0.00",
+              "FormattedValue": "11.00",
+              "Updateable": 258,
+              "RuleDerived": false,
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 1,
+              "Status": "Data",
+              "Value": 5.5,
+              "FormatString": "0.0",
+              "FormattedValue": "5.5",
+              "Updateable": 268435460,
+              "RuleDerived": true,
+              "Consolidated": false
+            },
+            {
+              "Ordinal": 2,
+              "Status": "Data",
+              "Value": "x",
+              "FormatString": "0.00",
+              "FormattedValue": "x",
+              "Updateable": 268435460,
+              "RuleDerived": true,
+              "Consolidated": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "solve order",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [Measure].[Measure].[Avg] AS [Measure].[Measure].[Sales]/[Measure].[Measure].[Units] MEMBER [Measure].[Measure].[Txt] AS \"x\" MEMBER [Region].[Region].[NS] AS [Region].[Region].[North]+[Region].[Region].[South], SOLVE_ORDER=1 SELECT {[Measure].[Measure].[Sales],[Measure].[Measure].[Avg],[Measure].[Measure].[Txt]} ON 0, {[Region].[Region].[North],[Region].[Region].[NS]} ON 1 FROM [Sales] WHERE ([Month].[Month].[Jan])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 11
+            },
+            {
+              "Ordinal": 1,
+              "Value": 5.5
+            },
+            {
+              "Ordinal": 2,
+              "Value": "x"
+            },
+            {
+              "Ordinal": 3,
+              "Value": 16
+            },
+            {
+              "Ordinal": 4,
+              "Value": 6.75
+            },
+            {
+              "Ordinal": 5,
+              "Value": "xx"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "named set and NON EMPTY",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH SET [Kids] AS {[Region].[Region].[Total].Children} SELECT NON EMPTY [Kids] ON 0, NON EMPTY {[Month].[Month].[Jan],[Month].[Month].[Feb]} ON 1 FROM [Sales] WHERE ([Measure].[Measure].[Units])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name))),Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 2,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "North"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "South"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jan"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Units"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 2
+            },
+            {
+              "Ordinal": 1,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "crossjoin on rows",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[Measure].[Measure].[Sales]} ON 0, {[Region].[Region].[Total],[Region].[Region].[North]} * {[Month].[Month].[Jan],[Month].[Month].[Feb]} ON 1 FROM [Sales]"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))),Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Sales",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 4,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Total",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "Jan",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Total",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "Feb",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "North",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "Jan",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "North",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "Feb",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 16
+            },
+            {
+              "Ordinal": 1,
+              "Value": 14
+            },
+            {
+              "Ordinal": 2,
+              "Value": 11
+            },
+            {
+              "Ordinal": 3,
+              "Value": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "value-based set functions",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {Filter({[Region].[Region].[Total].Children}, [Measure].[Measure].[Sales] > 6), Order({[Region].[Region].[Total].Children}, [Measure].[Measure].[Sales], BDESC), TopCount({[Region].[Region].[North],[Region].[Region].[South],[Region].[Region].[West]}, 1, [Measure].[Measure].[Sales])} ON 0 FROM [Sales] WHERE ([Month].[Month].[Jan])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name))),Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 5,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "North"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "North"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "South"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "Other"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "North"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Jan"
+                    },
+                    {
+                      "Name": "Sales"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 11
+            },
+            {
+              "Ordinal": 1,
+              "Value": 11
+            },
+            {
+              "Ordinal": 2,
+              "Value": 5
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": 11
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "value functions",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [Measure].[Measure].[A] AS IIF([Measure].[Measure].[Sales] > 8, 'big', 'small') MEMBER [Measure].[Measure].[B] AS Sum({[Region].[Region].[Total].Children}, [Measure].[Measure].[Sales]) MEMBER [Measure].[Measure].[C] AS Count({[Region].[Region].[Total].Children}) MEMBER [Measure].[Measure].[D] AS [Region].[Region].CurrentMember.Name MEMBER [Measure].[Measure].[E] AS CoalesceEmpty([Measure].[Measure].[Units], -1) MEMBER [Measure].[Measure].[F] AS Len(UCase('abc')) SELECT {[Measure].[Measure].[A],[Measure].[Measure].[B],[Measure].[Measure].[C],[Measure].[Measure].[D],[Measure].[Measure].[E],[Measure].[Measure].[F]} ON 0 FROM [Sales] WHERE ([Region].[Region].[West],[Month].[Month].[Jan])"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "small"
+            },
+            {
+              "Ordinal": 1,
+              "Value": 16
+            },
+            {
+              "Ordinal": 2,
+              "Value": 3
+            },
+            {
+              "Ordinal": 3,
+              "Value": "West"
+            },
+            {
+              "Ordinal": 4,
+              "Value": -1
+            },
+            {
+              "Ordinal": 5,
+              "Value": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ESCAPEMDX functions (SalTyDB extension)",
+      "saltydbOnly": true,
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "WITH MEMBER [Measure].[Measure].[A] AS ESCAPEMDXLITERAL('a]b') MEMBER [Measure].[Measure].[B] AS ESCAPEMDXSTRINGLITERAL(\"it's\") MEMBER [Measure].[Measure].[C] AS StrToMember('[Region].[Region].[' + ESCAPEMDXLITERAL('North') + ']').Name SELECT {[Measure].[Measure].[A],[Measure].[Measure].[B],[Measure].[Measure].[C]} ON 0 FROM [Sales]"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "a]]b"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "it''s"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "North"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: Descendants",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Descendants([Region].[Region].[Total], 1)}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: Descendants leaves",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Descendants([Region].[Region].[Total], 2, LEAVES)}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: TM1SubsetAll",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{TM1SubsetAll([Region].[Region])}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Total"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: TM1FilterByLevel",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{TM1FilterByLevel({TM1SubsetAll([Region].[Region])}, 0)}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: TM1FilterByPattern",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{TM1FilterByPattern({TM1SubsetAll([Region].[Region])}, \"*th\")}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: TM1Sort",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{TM1Sort({TM1SubsetAll([Region].[Region])}, DESC)}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Total"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: Head, Tail, Subset",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Head({TM1SubsetAll([Region].[Region])}, 2), Tail({TM1SubsetAll([Region].[Region])}, 1), Subset({TM1SubsetAll([Region].[Region])}, 2, 1)}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Total"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: Hierarchize",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Hierarchize({[Region].[Region].[West],[Region].[Region].[Total],[Region].[Region].[North]})}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 3,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Total"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: Except and range",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Except({TM1SubsetAll([Region].[Region])}, {[Region].[Region].[Total]}), [Region].[Region].[North]:[Region].[Region].[South]}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 6,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: navigation",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{[Region].[Region].[North].NextMember, [Region].[Region].[West].Parent, [Region].[Region].[South].FirstSibling, [Region].[Region].[Total].FirstChild, [Region].[Region].[Total].LastChild}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: DrilldownMember",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{DrilldownMember({[Region].[Region].[Total]}, {[Region].[Region].[Total]})}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Total"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: Generate",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{Generate({[Region].[Region].[Total],[Region].[Region].[Other]}, {[Region].[Region].CurrentMember.Children})}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 4,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "North"
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "Other"
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "West"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: StrToSet",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "{StrToSet(\"{[Region].[Region].[South]}\")}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 1,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "South"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: display info",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove))",
+      "body": {
+        "MDX": "{[Region].[Region].[Total],[Region].[Region].[North],[Region].[Region].[South],[Region].[Region].[Other],[Region].[Region].[West]}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name,DisplayInfo,DisplayInfoAbove)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 5,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Total",
+                  "DisplayInfo": 65536,
+                  "DisplayInfoAbove": 0
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "North",
+                  "DisplayInfo": 262401,
+                  "DisplayInfoAbove": 131072
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "South",
+                  "DisplayInfo": 393473,
+                  "DisplayInfoAbove": 131072
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Other",
+                  "DisplayInfo": 196865,
+                  "DisplayInfoAbove": 0
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "West",
+                  "DisplayInfo": 514,
+                  "DisplayInfoAbove": 0
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: unknown member is skipped",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression",
+      "body": {
+        "MDX": "{[Region].[Region].[Nope]}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets/$entity",
+          "Ordinal": 1,
+          "Cardinality": 0
+        }
+      }
+    },
+    {
+      "name": "second parent for North",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Edges",
+      "body": {
+        "ParentName": "Other",
+        "ComponentName": "North",
+        "Weight": -2
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Edges/$entity",
+          "ParentName": "Other",
+          "ComponentName": "North",
+          "Weight": -2
+        }
+      }
+    },
+    {
+      "name": "set: Members walks every path",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name,UniqueName,Weight))",
+      "body": {
+        "MDX": "{[Region].[Region].Members}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name,UniqueName,Weight)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 6,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "Total",
+                  "UniqueName": "[Region].[Region].[Total]",
+                  "Weight": 0
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "North",
+                  "UniqueName": "[Region].[Region].[Total^North]",
+                  "Weight": 1
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Members": [
+                {
+                  "Name": "South",
+                  "UniqueName": "[Region].[Region].[South]",
+                  "Weight": 1
+                }
+              ]
+            },
+            {
+              "Ordinal": 3,
+              "Members": [
+                {
+                  "Name": "Other",
+                  "UniqueName": "[Region].[Region].[Other]",
+                  "Weight": 1
+                }
+              ]
+            },
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "West",
+                  "UniqueName": "[Region].[Region].[West]",
+                  "Weight": 1
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "North",
+                  "UniqueName": "[Region].[Region].[Other^North]",
+                  "Weight": -2
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "set: children of the second parent",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name,UniqueName,Weight))",
+      "body": {
+        "MDX": "{[Region].[Region].[Other].Children}"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#MemberSets(Tuples(Members+(Name,UniqueName,Weight)))/$entity",
+          "Ordinal": 1,
+          "Cardinality": 2,
+          "Tuples": [
+            {
+              "Ordinal": 0,
+              "Members": [
+                {
+                  "Name": "West",
+                  "UniqueName": "[Region].[Region].[West]",
+                  "Weight": 1
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Members": [
+                {
+                  "Name": "North",
+                  "UniqueName": "[Region].[Region].[Other^North]",
+                  "Weight": -2
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "MDX syntax error",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[North]} ON 0 FROM"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501",
+            "message": "MDX syntax error: expected an identifier at end of query"
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown member",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[Nope]} ON 0 FROM [Sales]"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501",
+            "message": "Member 'Nope' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown cube",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[Region].[Region].[North]} ON 0 FROM [Nope]"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501",
+            "message": "Cube 'Nope' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown function",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {Bogus([Region].[Region].[North])} ON 0 FROM [Sales]"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501",
+            "message": "MDX error: unknown function 'Bogus'"
+          }
+        }
+      }
+    },
+    {
+      "name": "MDX is required",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {},
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "The request needs a query in 'MDX'."
+          }
+        }
+      }
+    },
+    {
+      "name": "strict names: hierarchy required (SalTyDB)",
+      "saltydbOnly": true,
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[Region].[North]} ON 0 FROM [Sales]"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501",
+            "message": "MDX error: '[Region].[North]' must be fully qualified as [Region].[<hierarchy>].[North]"
+          }
+        }
+      }
+    }
+  ]
+}

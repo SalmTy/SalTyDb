@@ -1,0 +1,40 @@
+# A cluster of three SalTyDB nodes in containers, for tests that need a real
+# network between the nodes and real process failures (docs/testing.md):
+#
+#   docker compose -f tools/docker/compose.yaml up -d --build
+#   node tools/docker/cluster-test.mjs
+#   docker compose -f tools/docker/compose.yaml down -v
+#
+# The nodes answer on localhost:18081, :18082 and :18083. NET_ADMIN lets the
+# tests delay and drop packets inside a node (`tc`).
+name: saltydb-cluster
+x-node: &node
+  image: saltydb:test
+  # (Profile-guided as a release is; SALTYDB_PGO=0 for a plain build.)
+  # (The `nettest` stage: the server's image with `tc`, as root.)
+  build: { context: ../.., dockerfile: Dockerfile, target: nettest, args: { PGO: "${SALTYDB_PGO:-1}" } }
+  cap_add: [NET_ADMIN]
+  networks: [cluster]
+  stop_grace_period: 30s
+services:
+  node-a:
+    <<: *node
+    hostname: node-a
+    ports: ["18081:8080"]
+    volumes: ["./node-a.json:/etc/saltydb/saltydb.json:ro", "data-a:/var/lib/saltydb"]
+  node-b:
+    <<: *node
+    hostname: node-b
+    ports: ["18082:8080"]
+    volumes: ["./node-b.json:/etc/saltydb/saltydb.json:ro", "data-b:/var/lib/saltydb"]
+  node-c:
+    <<: *node
+    hostname: node-c
+    ports: ["18083:8080"]
+    volumes: ["./node-c.json:/etc/saltydb/saltydb.json:ro", "data-c:/var/lib/saltydb"]
+networks:
+  cluster: {}
+volumes:
+  data-a: {}
+  data-b: {}
+  data-c: {}

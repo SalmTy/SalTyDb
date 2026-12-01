@@ -1,0 +1,15 @@
+# One line ending in the repository and in every checkout: LF. (Without
+# this a checkout follows the machine's core.autocrlf, and files that are
+# embedded with include_str! or copied into the Linux image differ by it.)
+* text=auto eol=lf
+*.sh text eol=lf
+# What Windows tools read.
+*.ps1 text eol=crlf
+*.psd1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+# Never text.
+*.png binary
+*.ico binary
+*.zip binary
+*.gz binary

@@ -1,0 +1,989 @@
+//! The server's configuration: one JSON file with the HTTP server, the logs,
+//! fault reports, the cluster and the databases. (What a database is
+//! configured with is the engine's: `saltydb_core::config`.)
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use saltydb_core::config::*;
+use saltydb_core::{Error, NameKey, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub logging: LoggingConfig,
+    pub reporting: ReportingConfig,
+    /// The databases hosted by this server. Each one is fully isolated: its
+    /// own model, transaction log and checkpoints.
+    pub databases: Vec<DatabaseConfig>,
+    /// Multi-node deployment (see docs/design/sharding.md). Absent: a
+    /// single node owning every shard.
+    pub cluster: Option<ClusterConfig>,
+}
+
+/// Nodes of a cluster. Every node gets the same `Nodes` list and its own
+/// `NodeId`. Each database's cubes are spread over `Shards` shards; shard
+/// `s` lives on the node listing it in `Shards` (default: round robin).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// This node.
+    pub node_id: String,
+    /// Node that owns the catalog (dimensions, cube definitions, placement).
+    pub catalog_node: String,
+    /// Shared secret every peer connection must present.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret: String,
+    /// Or the file that holds it (its first line), so that the
+    /// configuration does not: read when the server starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_file: Option<PathBuf>,
+    /// Total shards per database (default: one per node).
+    #[serde(default)]
+    pub shards: u32,
+    /// Copies of every shard, each kept by a consensus group (default:
+    /// `min(3, nodes)`). The catalog is kept by every node.
+    #[serde(default)]
+    pub replicas: u32,
+    /// Build a consensus snapshot after this many log entries; the log up
+    /// to it is then purged. Default (0): by the size of the log instead,
+    /// see `snapshot_after_log_mb`.
+    #[serde(default)]
+    pub snapshot_every_entries: u64,
+    /// A group builds a consensus snapshot once its log has grown by this
+    /// much since the last one, in MB (default 64), and by at least the
+    /// size of that snapshot: a snapshot is an image of the whole shard,
+    /// so a large shard is not written out again for a few small writes.
+    #[serde(default)]
+    pub snapshot_after_log_mb: u64,
+    /// Log entries kept behind a snapshot, so briefly lagging replicas catch
+    /// up from the log instead of a snapshot.
+    #[serde(default = "default_log_keep")]
+    pub log_entries_to_keep: u64,
+    /// Address the peer protocol listens on (default: this node's
+    /// `Address` from `Nodes`).
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Replicas serve reads once they have applied the writes their node
+    /// has seen committed (default true); false sends every read to the
+    /// shard's leader.
+    #[serde(default = "default_true")]
+    pub follower_reads: bool,
+    /// How soon the nodes look for a new leader of a group once its leader
+    /// has gone silent, in milliseconds (default 250, at least 150): they
+    /// wait twice this long, then between one and two times this long more
+    /// (so that they do not all ask at once), 0.75 to 1 s by default.
+    /// Leaders send a heartbeat every 100 ms; on a network or disks that
+    /// hold a node up for longer than twice this value, raise it, or the
+    /// groups change leaders without need.
+    #[serde(default)]
+    pub election_timeout_ms: u64,
+    /// TLS between the nodes, each showing the other a certificate that
+    /// names its node id (none: plain TCP, for a network only the nodes
+    /// reach). Every node of a cluster has it or none does.
+    #[serde(default)]
+    pub tls: Option<ClusterTlsConfig>,
+    pub nodes: Vec<ClusterNode>,
+}
+
+/// A node's certificate for the connections between nodes, and the
+/// authority the cluster's certificates are signed by (see
+/// `saltydb --issue-node-certificate`). Relative paths are the
+/// configuration file's folder's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct ClusterTlsConfig {
+    /// This node's certificate (PEM), which names its `NodeId`.
+    pub certificate_file: String,
+    /// Its private key (PEM).
+    pub key_file: String,
+    /// The certificate of the authority every node's certificate is signed
+    /// by (PEM).
+    pub ca_file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct ClusterNode {
+    pub id: String,
+    /// Peer protocol address (`host:port`).
+    pub address: String,
+    #[serde(default)]
+    pub shards: Vec<u32>,
+    /// What the node fails together with (a rack, a zone, a host of VMs):
+    /// the replicas of a shard are spread over different ones where the
+    /// cluster allows. A node without one fails on its own.
+    #[serde(default)]
+    pub failure_domain: Option<String>,
+}
+
+fn default_log_keep() -> u64 {
+    1000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl ClusterConfig {
+    /// The shortest wait before a node stands for election (see the field).
+    pub fn election_timeout_ms(&self) -> u64 {
+        match self.election_timeout_ms {
+            0 => 250,
+            ms => ms.max(150),
+        }
+    }
+
+    /// Bytes of log after which a snapshot is due under the size rule.
+    pub fn snapshot_after_log_bytes(&self) -> u64 {
+        (if self.snapshot_after_log_mb > 0 { self.snapshot_after_log_mb } else { 64 }) << 20
+    }
+
+    pub fn snapshot_every_entries(&self) -> u64 {
+        if self.snapshot_every_entries > 0 {
+            self.snapshot_every_entries
+        } else {
+            10_000
+        }
+    }
+
+    pub fn shard_count(&self) -> u32 {
+        if self.shards > 0 {
+            self.shards
+        } else {
+            self.nodes.len().max(1) as u32
+        }
+    }
+
+    pub fn replica_count(&self) -> usize {
+        let n = self.nodes.len().max(1);
+        if self.replicas > 0 {
+            (self.replicas as usize).min(n)
+        } else {
+            n.min(3)
+        }
+    }
+
+    /// Nodes keeping a shard: its owner (which bootstraps the shard group)
+    /// and the next nodes in `Nodes` order, those of a failure domain the
+    /// shard is not in yet first (so losing one domain loses as few of a
+    /// shard's replicas as the cluster allows).
+    pub fn replicas(&self, shard: u32) -> Vec<&ClusterNode> {
+        let owner = self.owner(shard);
+        let start = self.nodes.iter().position(|n| n.id == owner.id).unwrap_or(0);
+        let n = self.nodes.len();
+        let wanted = self.replica_count();
+        let in_order: Vec<&ClusterNode> = (0..n).map(|k| &self.nodes[(start + k) % n]).collect();
+        let mut chosen: Vec<&ClusterNode> = Vec::with_capacity(wanted);
+        // Rounds: each takes at most one more node per domain.
+        while chosen.len() < wanted {
+            let mut used: Vec<&str> = Vec::new();
+            let before = chosen.len();
+            for node in &in_order {
+                if chosen.len() == wanted {
+                    break;
+                }
+                if chosen.iter().any(|c| c.id == node.id) {
+                    continue;
+                }
+                match node.failure_domain.as_deref() {
+                    Some(d) if used.contains(&d) => continue,
+                    Some(d) => used.push(d),
+                    None => {}
+                }
+                chosen.push(node);
+            }
+            if chosen.len() == before {
+                break;
+            }
+        }
+        chosen
+    }
+
+    /// Consensus node id (1-based position in `Nodes`).
+    pub fn raft_id(&self, node: &str) -> Option<u64> {
+        self.nodes.iter().position(|n| n.id == node).map(|i| i as u64 + 1)
+    }
+
+    /// Node owning a shard (first replica).
+    pub fn owner(&self, shard: u32) -> &ClusterNode {
+        self.nodes
+            .iter()
+            .find(|n| n.shards.contains(&shard))
+            .unwrap_or_else(|| &self.nodes[shard as usize % self.nodes.len()])
+    }
+
+    pub fn local_shards(&self) -> Vec<u32> {
+        (0..self.shard_count()).filter(|s| self.replicas(*s).iter().any(|n| n.id == self.node_id)).collect()
+    }
+
+    pub fn is_catalog(&self) -> bool {
+        self.node_id == self.catalog_node
+    }
+
+    pub fn node(&self, id: &str) -> Option<&ClusterNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.nodes.is_empty() {
+            return Err(Error::Config("Cluster.Nodes must list at least one node".into()));
+        }
+        let mut ids = HashSet::new();
+        for n in &self.nodes {
+            if !ids.insert(n.id.clone()) {
+                return Err(Error::Config(format!("duplicate cluster node id {:?}", n.id)));
+            }
+            if let Some(s) = n.shards.iter().find(|s| **s >= self.shard_count()) {
+                return Err(Error::Config(format!(
+                    "node {:?} lists shard {s} but Cluster.Shards is {}",
+                    n.id,
+                    self.shard_count()
+                )));
+            }
+        }
+        for (what, id) in [("NodeId", &self.node_id), ("CatalogNode", &self.catalog_node)] {
+            if !ids.contains(id) {
+                return Err(Error::Config(format!("Cluster.{what} {id:?} is not in Cluster.Nodes")));
+            }
+        }
+        match (&self.secret_file, self.secret.is_empty()) {
+            (Some(_), false) => return Err(Error::Config("Cluster takes Secret or SecretFile, not both".into())),
+            // (Read, and its length looked at, when the server starts.)
+            (Some(_), true) => {}
+            (None, _) if self.secret.len() < 8 => {
+                return Err(Error::Config("Cluster.Secret must be at least 8 characters".into()));
+            }
+            (None, _) => {}
+        }
+        Ok(())
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            server: ServerConfig::default(),
+            logging: LoggingConfig::default(),
+            reporting: ReportingConfig::default(),
+            databases: vec![DatabaseConfig::default()],
+            cluster: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct ServerConfig {
+    pub bind_address: String,
+    pub port: u16,
+    /// Start with a database without security on an address other machines
+    /// reach (refused otherwise: every request to it is an administrator's).
+    pub allow_unauthenticated_access: bool,
+    /// Number of async worker threads; 0 = one per logical CPU.
+    pub worker_threads: usize,
+    /// Most threads requests run on at once (a request holds one while it
+    /// runs and while it waits for its turn or for a lock); the requests
+    /// beyond them wait for one.
+    pub request_threads: usize,
+    /// Maximum accepted request body size in bytes.
+    pub max_request_bytes: usize,
+    /// A request whose body stops arriving for this long is answered 408
+    /// and its connection closed. 0: never.
+    pub request_body_idle_seconds: u64,
+    /// A connection whose request's head (its first line and headers) has
+    /// not arrived whole this long after it began is closed. 0: never.
+    pub request_header_seconds: u64,
+    /// How long a stopping server waits for the requests under way before
+    /// it cancels them. 0: for as long as they take.
+    pub shutdown_seconds: u64,
+    /// Most connections open at once; the ones beyond wait to be accepted.
+    /// 0: no limit.
+    pub max_connections: usize,
+    /// Database served at the unprefixed `/api/v1` path (the reference server client
+    /// compatibility). Defaults to the first configured database.
+    pub default_database: Option<String>,
+    /// Maximum number of requests in one `$batch`.
+    pub max_batch_requests: usize,
+    /// Most threads the reads of one `$batch` run on; 1: its requests run
+    /// one after another. (Changed while running through
+    /// `ActiveConfiguration`, and for one batch with `Prefer`.)
+    pub batch_parallel_reads: usize,
+    /// How long results of `Prefer: respond-async` requests are kept.
+    pub async_result_retention_seconds: u64,
+    /// Maximum number of pending or retained asynchronous requests.
+    pub max_async_jobs: usize,
+    /// Most memory the finished results of asynchronous requests of one
+    /// database hold together, in MB: past it the oldest are let go (read
+    /// afterwards, `410`). 0: no limit.
+    pub async_result_memory_mb: usize,
+    /// Most bytes, in MB, the streamed responses of one `$batch` hold
+    /// together; a part that would pass it fails. 0: no limit.
+    pub max_batch_response_mb: usize,
+    /// Most cells one cellset may have.
+    pub max_cellset_cells: usize,
+    /// Most memory, in MB, one query may hold for the sets of its axes and
+    /// its cells (estimated). 0: no limit.
+    pub query_memory_mb: usize,
+    /// Most memory, in MB, the queries running may hold together so; one
+    /// that would pass it fails. 0: no limit.
+    pub queries_memory_mb: usize,
+    /// Most memory, in MB, the caches of every cube of every database hold
+    /// together (consolidations and rule totals kept, slices, rule
+    /// kernels' cells); past it the cubes whose caches were used longest
+    /// ago give theirs up first. 0: no limit.
+    pub cache_memory_mb: usize,
+    /// Memory, in MB, the rule engine keeps the sets of non-zero cells it
+    /// has listed in (every cube of every database together).
+    pub rule_set_cache_mb: usize,
+    /// Memory, in MB, it keeps the sets of single rule statements in.
+    pub statement_set_cache_mb: usize,
+    /// Most requests one user runs at once in a database with security;
+    /// the user's others wait for one of them to end. 0: no limit.
+    pub max_requests_per_user: usize,
+    /// Origins (`https://tools.example.com`) whose pages may send requests
+    /// that change something, beside the server's own. A browser names the
+    /// page a request comes from (`Origin`); one from another site is
+    /// refused (see docs/security.md).
+    pub allowed_origins: Vec<String>,
+    /// How long cellsets created by `ExecuteMDX` are kept.
+    pub cellset_retention_seconds: u64,
+    /// Maximum number of stored cellsets per database (oldest are evicted).
+    pub max_cellsets: usize,
+    /// Most memory the stored cellsets of one database take together, in
+    /// MB (the oldest are evicted; the newest is kept whatever its size).
+    /// 0: no limit.
+    pub cellset_memory_mb: usize,
+    /// Responses of a kilobyte or more are sent compressed to clients that
+    /// accept it (`Accept-Encoding`); false sends every response as it is.
+    pub compress_responses: bool,
+    /// How hard brotli compresses (0 to 11), for clients that take it:
+    /// 1, the default, is 15% smaller than gzip at 1.6 times its time; 5
+    /// is 60% smaller at nine times (for slow links).
+    pub brotli_quality: u32,
+    /// Reads first: requests that change data run only on the cores
+    /// running reads leave free (at least one at a time).
+    pub read_priority: bool,
+    /// HTTPS: the certificate and key to serve with (plain HTTP without).
+    pub tls: Option<TlsConfig>,
+}
+
+/// The server's certificate chain and private key, as PEM files.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct TlsConfig {
+    /// The certificate, followed by its intermediates if any.
+    pub certificate_file: String,
+    /// The private key (PKCS#8, PKCS#1 or SEC1).
+    pub key_file: String,
+    /// The oldest TLS version a client may use: `1.2` (with 1.3; the
+    /// default) or `1.3` (alone).
+    pub min_version: TlsVersion,
+}
+
+/// A TLS version (`Server.Tls.MinVersion`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TlsVersion {
+    #[default]
+    #[serde(rename = "1.2")]
+    V12,
+    #[serde(rename = "1.3")]
+    V13,
+}
+
+impl ServerConfig {
+    /// Whether only this machine reaches the address the server listens on.
+    pub fn binds_loopback(&self) -> bool {
+        let address = self.bind_address.trim();
+        let address = address.strip_prefix('[').and_then(|a| a.strip_suffix(']')).unwrap_or(address);
+        address.eq_ignore_ascii_case("localhost")
+            || address.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            bind_address: "127.0.0.1".into(),
+            port: 8080,
+            allow_unauthenticated_access: false,
+            worker_threads: 0,
+            request_threads: 2048,
+            max_request_bytes: 64 * 1024 * 1024,
+            request_body_idle_seconds: 60,
+            request_header_seconds: 30,
+            shutdown_seconds: 30,
+            max_connections: 10_000,
+            default_database: None,
+            max_batch_requests: 1000,
+            batch_parallel_reads: 8,
+            async_result_retention_seconds: 3600,
+            max_async_jobs: 10_000,
+            async_result_memory_mb: 1024,
+            max_batch_response_mb: 1024,
+            max_cellset_cells: 20_000_000,
+            query_memory_mb: 4096,
+            queries_memory_mb: 16384,
+            max_requests_per_user: 64,
+            cache_memory_mb: 4096,
+            rule_set_cache_mb: 256,
+            statement_set_cache_mb: 128,
+            allowed_origins: Vec::new(),
+            cellset_retention_seconds: 1200,
+            max_cellsets: 10_000,
+            cellset_memory_mb: 1024,
+            compress_responses: true,
+            brotli_quality: 1,
+            read_priority: true,
+            tls: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Directory for the server event log (NDJSON, rotated daily).
+    pub directory: PathBuf,
+    /// `tracing` filter directive, e.g. `info` or `saltydb_core=debug,info`.
+    pub level: String,
+    /// Also log human-readable lines to stdout.
+    pub console: bool,
+    /// Daily event log files kept; older ones are deleted when a new day's
+    /// file is begun. 0: all are kept.
+    pub keep_days: u32,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        LoggingConfig { directory: PathBuf::from("logs"), level: "info".into(), console: true, keep_days: 90 }
+    }
+}
+
+/// Fault reports (see docs/fault-reports.md): what the server writes down
+/// about a panic, a run that ended without being stopped, an error it
+/// logged or a stall, and where it sends that. Reports are always written
+/// to disk first; nothing leaves the machine unless `Email` or `Webhook`
+/// is set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct ReportingConfig {
+    /// Write reports at all.
+    pub enabled: bool,
+    /// Where they are kept. Default: `reports` under the log directory.
+    pub directory: Option<PathBuf>,
+    /// A name for this installation, shown in every report.
+    pub deployment: String,
+    /// Report what the server logs as an error (once an hour per message).
+    pub errors: bool,
+    /// Report when requests are not being taken for this long. 0: never.
+    pub stall_seconds: u64,
+    /// Most reports of errors and stalls written in an hour (the rest are
+    /// counted in the next one). Panics and unclean ends always are.
+    pub max_per_hour: u32,
+    /// Reports older than this are deleted, delivered or not.
+    pub keep_days: u32,
+    /// List the requests running at the time, with the users' names and
+    /// the resources asked for (never a request's body or a cell's value).
+    pub include_requests: bool,
+    /// Keep what processes write with `LogOutput` among a report's recent
+    /// events (text of the model's own making, which may hold its data).
+    pub include_process_output: bool,
+    /// Name users by a stand-in in a report (`user-3fa9c1d2e0`, the same
+    /// for the same user of this installation in every report): where
+    /// reports go to someone who should not learn who the users are.
+    pub pseudonymize: bool,
+    pub email: Option<EmailConfig>,
+    pub webhook: Option<WebhookConfig>,
+}
+
+impl Default for ReportingConfig {
+    fn default() -> Self {
+        ReportingConfig {
+            enabled: true,
+            directory: None,
+            deployment: String::new(),
+            errors: true,
+            stall_seconds: 30,
+            max_per_hour: 6,
+            keep_days: 30,
+            include_requests: true,
+            include_process_output: false,
+            pseudonymize: false,
+            email: None,
+            webhook: None,
+        }
+    }
+}
+
+impl ReportingConfig {
+    fn validate(&self) -> Result<()> {
+        if let Some(e) = &self.email {
+            e.validate()?;
+        }
+        if let Some(w) = &self.webhook {
+            if !(w.url.starts_with("https://") || w.url.starts_with("http://")) {
+                return Err(Error::Config("Reporting.Webhook.Url must be an http:// or https:// address".into()));
+            }
+            // (A report, and whatever `Headers` signs in with, readable on
+            // the way.)
+            let host = w.url["http://".len().min(w.url.len())..].split(['/', '?', '#']).next().unwrap_or("");
+            let host = host.rsplit('@').next().unwrap_or("");
+            let host = match host.strip_prefix('[') {
+                Some(v6) => v6.split(']').next().unwrap_or(""),
+                None => host.split(':').next().unwrap_or(""),
+            };
+            if w.url.starts_with("http://") && !w.allow_unencrypted && !loopback_host(host) {
+                return Err(Error::Config(
+                    "Reporting.Webhook.Url is an http:// address on another machine: reports and Headers would be readable on the way (use https://, or set Reporting.Webhook.AllowUnencrypted)"
+                        .into(),
+                ));
+            }
+            if w.headers.iter().any(|(k, v)| k.is_empty() || k.chars().chain(v.chars()).any(char::is_control)) {
+                return Err(Error::Config("Reporting.Webhook.Headers holds a name or value that no header can".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a host name is this machine's own.
+fn loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
+/// How the connection to the mail server is protected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MailSecurity {
+    /// Plain at first, then TLS on the same connection (port 587).
+    #[default]
+    StartTls,
+    /// TLS from the first byte (port 465).
+    Tls,
+    /// No TLS: for a relay on the same machine or network only.
+    None,
+}
+
+/// Reports by email, through a mail server (SMTP) the installation may use.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct EmailConfig {
+    pub to: Vec<String>,
+    pub from: String,
+    /// The mail server's host name.
+    pub server: String,
+    pub port: u16,
+    pub security: MailSecurity,
+    /// Signs in with this name when it is not empty.
+    pub user: String,
+    pub password: String,
+    /// The password's file, instead of `Password` (read at each sending).
+    pub password_file: Option<PathBuf>,
+    /// Sign in with `User` although `Security` is `None` and the mail
+    /// server is another machine (the password is readable on the way).
+    pub allow_unencrypted: bool,
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        EmailConfig {
+            to: Vec::new(),
+            from: String::new(),
+            server: String::new(),
+            port: 587,
+            security: MailSecurity::StartTls,
+            user: String::new(),
+            password: String::new(),
+            password_file: None,
+            allow_unencrypted: false,
+        }
+    }
+}
+
+/// (The password is not for a log line.)
+impl std::fmt::Debug for EmailConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("to", &self.to)
+            .field("from", &self.from)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EmailConfig {
+    fn validate(&self) -> Result<()> {
+        // (An address goes into the conversation with the mail server as
+        // it is: none may bring a line of its own.)
+        let address = |a: &str| {
+            a.contains('@') && !a.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | ','))
+        };
+        if self.to.is_empty() || !self.to.iter().all(|a| address(a)) {
+            return Err(Error::Config("Reporting.Email.To needs one or more addresses (name@host)".into()));
+        }
+        if !address(&self.from) {
+            return Err(Error::Config("Reporting.Email.From needs an address (name@host)".into()));
+        }
+        if self.server.trim().is_empty() || self.server.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(Error::Config("Reporting.Email.Server needs the mail server's host name".into()));
+        }
+        if !self.password.is_empty() && self.password_file.is_some() {
+            return Err(Error::Config("Reporting.Email takes Password or PasswordFile, not both".into()));
+        }
+        if self.security == MailSecurity::None
+            && !self.user.is_empty()
+            && !self.allow_unencrypted
+            && !loopback_host(self.server.trim())
+        {
+            return Err(Error::Config(
+                "Reporting.Email signs in with User over a connection without TLS to another machine: the password would be readable on the way (set Security to StartTls or Tls, or Reporting.Email.AllowUnencrypted)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reports posted as JSON to an address (a chat channel's incoming
+/// webhook, a ticket system, a collector of your own).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct WebhookConfig {
+    pub url: String,
+    /// Sent with every report (an `Authorization`, say).
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Or the file that holds them, a JSON object of names and values, so
+    /// that the configuration does not: read when the server starts, and
+    /// added to `Headers`.
+    pub headers_file: Option<PathBuf>,
+    /// Post to an `http://` address on another machine (the report and
+    /// the headers are readable on the way).
+    pub allow_unencrypted: bool,
+}
+
+/// (The address and the headers may hold a secret.)
+impl std::fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookConfig").finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error::Config(format!("cannot read {}: {e}", path.display())))?;
+        Self::from_json(&text).map_err(|e| match e {
+            Error::Config(msg) => Error::Config(format!("{}: {msg}", path.display())),
+            other => other,
+        })
+    }
+
+    pub fn from_json(text: &str) -> Result<Config> {
+        let cfg: Config = serde_json::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(c) = &self.cluster {
+            c.validate()?;
+        }
+        self.reporting.validate()?;
+        if self.databases.is_empty() {
+            return Err(Error::Config("at least one entry in Databases is required".into()));
+        }
+        let mut names = HashSet::new();
+        let mut dirs = HashSet::new();
+        for db in &self.databases {
+            db.validate()?;
+            if !names.insert(NameKey::new(&db.name)) {
+                return Err(Error::Config(format!("duplicate database name {:?}", db.name)));
+            }
+            if !dirs.insert(db.storage.data_directory.clone()) {
+                return Err(Error::Config(format!(
+                    "databases must not share a data directory ({})",
+                    db.storage.data_directory.display()
+                )));
+            }
+        }
+        if let Some(def) = &self.server.default_database {
+            if !names.contains(&NameKey::new(def)) {
+                return Err(Error::Config(format!("Server.DefaultDatabase {def:?} is not configured")));
+            }
+        }
+        // Without security every request is an administrator's, and an
+        // administrator changes everything and runs commands on the server:
+        // not on an address other machines reach, unless that is asked for.
+        if !self.server.allow_unauthenticated_access && !self.server.binds_loopback() {
+            if let Some(open) = self.databases.iter().find(|db| db.security.mode == SecurityMode::None) {
+                return Err(Error::Config(format!(
+                    "database {:?} has no security (Security.Mode None) and Server.BindAddress {:?} is reached from                      other machines: anyone who reaches it would be its administrator. Give the database a                      Security.Mode, bind to 127.0.0.1, or set Server.AllowUnauthenticatedAccess to true",
+                    open.name, self.server.bind_address
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the secrets the configuration names files for
+    /// (`Cluster.SecretFile`, `Reporting.Webhook.HeadersFile`): once the
+    /// paths are resolved, before the server starts. (The mail password's
+    /// file is read when a mail is sent.)
+    pub fn read_secret_files(&mut self) -> Result<()> {
+        if let Some(c) = self.cluster.as_mut() {
+            if let Some(file) = &c.secret_file {
+                let text = std::fs::read_to_string(file)
+                    .map_err(|e| Error::Config(format!("Cluster.SecretFile: cannot read {}: {e}", file.display())))?;
+                c.secret = text.lines().next().unwrap_or_default().trim().to_string();
+                if c.secret.len() < 8 {
+                    return Err(Error::Config(format!(
+                        "Cluster.SecretFile: the secret in {} must be at least 8 characters",
+                        file.display()
+                    )));
+                }
+            }
+        }
+        if let Some(w) = self.reporting.webhook.as_mut() {
+            if let Some(file) = &w.headers_file {
+                let said =
+                    |why: String| Error::Config(format!("Reporting.Webhook.HeadersFile: {}: {why}", file.display()));
+                let text = std::fs::read_to_string(file).map_err(|e| said(format!("cannot read it: {e}")))?;
+                let headers: std::collections::BTreeMap<String, String> = serde_json::from_str(&text)
+                    .map_err(|e| said(format!("not a JSON object of names and values: {e}")))?;
+                w.headers.extend(headers);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves relative paths against the directory containing the config file.
+    pub fn resolve_paths(&mut self, base: &Path) {
+        for db in &mut self.databases {
+            if db.storage.data_directory.is_relative() {
+                db.storage.data_directory = base.join(&db.storage.data_directory);
+            }
+            if let Some(d) = db.storage.backup_directory.as_mut().filter(|d| d.is_relative()) {
+                *d = base.join(&*d);
+            }
+        }
+        if self.logging.directory.is_relative() {
+            self.logging.directory = base.join(&self.logging.directory);
+        }
+        if let Some(d) = self.reporting.directory.as_mut().filter(|d| d.is_relative()) {
+            *d = base.join(&*d);
+        }
+        if let Some(f) =
+            self.reporting.email.as_mut().and_then(|e| e.password_file.as_mut()).filter(|f| f.is_relative())
+        {
+            *f = base.join(&*f);
+        }
+        if let Some(f) =
+            self.reporting.webhook.as_mut().and_then(|w| w.headers_file.as_mut()).filter(|f| f.is_relative())
+        {
+            *f = base.join(&*f);
+        }
+        if let Some(f) = self.cluster.as_mut().and_then(|c| c.secret_file.as_mut()).filter(|f| f.is_relative()) {
+            *f = base.join(&*f);
+        }
+        if let Some(tls) = self.cluster.as_mut().and_then(|c| c.tls.as_mut()) {
+            for file in [&mut tls.certificate_file, &mut tls.key_file, &mut tls.ca_file] {
+                if Path::new(file.as_str()).is_relative() {
+                    *file = base.join(file.as_str()).to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reporting() {
+        let cfg = Config::default();
+        assert!(cfg.reporting.enabled && cfg.reporting.email.is_none() && cfg.reporting.webhook.is_none());
+        let mut cfg = Config::from_json(
+            r#"{"Reporting":{"Deployment":"North Plant","StallSeconds":0,"Directory":"faults",
+                "Email":{"To":["ops@example.org"],"From":"saltydb@example.org","Server":"mail.example.org",
+                         "User":"saltydb","PasswordFile":"mail.secret"},
+                "Webhook":{"Url":"https://hooks.example.org/x","Headers":{"Authorization":"Bearer t"}}}}"#,
+        )
+        .unwrap();
+        let email = cfg.reporting.email.clone().unwrap();
+        assert_eq!((email.port, email.security), (587, MailSecurity::StartTls));
+        // (Neither the password nor the webhook's address is for a log line.)
+        let shown = format!("{:?}", cfg.reporting);
+        assert!(!shown.contains("hooks.example.org") && !shown.contains("Bearer"), "{shown}");
+        cfg.resolve_paths(Path::new("/etc/saltydb"));
+        assert_eq!(cfg.reporting.directory, Some(Path::new("/etc/saltydb").join("faults")));
+        assert_eq!(cfg.reporting.email.unwrap().password_file, Some(Path::new("/etc/saltydb").join("mail.secret")));
+        for bad in [
+            r#"{"Reporting":{"Email":{"To":[],"From":"a@b","Server":"m"}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b
+RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b"],"From":"nobody","Server":"m"}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b"],"From":"a@b","Server":""}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b"],"From":"a@b","Server":"m","Password":"p","PasswordFile":"f"}}}"#,
+            r#"{"Reporting":{"Webhook":{"Url":"ftp://x"}}}"#,
+            // Readable on the way to another machine.
+            r#"{"Reporting":{"Webhook":{"Url":"http://hooks.example.org/x"}}}"#,
+            r#"{"Reporting":{"Webhook":{"Url":"http://localhost@hooks.example.org/x"}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b"],"From":"a@b","Server":"m","Security":"None","User":"u","Password":"p"}}}"#,
+            r#"{"Reporting":{"Emial":{}}}"#,
+        ] {
+            assert!(Config::from_json(bad).is_err(), "{bad}");
+        }
+        for good in [
+            r#"{"Reporting":{"Webhook":{"Url":"http://127.0.0.1:9000/x"}}}"#,
+            r#"{"Reporting":{"Webhook":{"Url":"http://[::1]:9000/x"}}}"#,
+            r#"{"Reporting":{"Webhook":{"Url":"http://localhost/x"}}}"#,
+            r#"{"Reporting":{"Webhook":{"Url":"http://hooks.example.org/x","AllowUnencrypted":true}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b"],"From":"a@b","Server":"m","Security":"None"}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b"],"From":"a@b","Server":"localhost","Security":"None","User":"u","Password":"p"}}}"#,
+            r#"{"Reporting":{"Email":{"To":["a@b"],"From":"a@b","Server":"m","Security":"None","User":"u","Password":"p","AllowUnencrypted":true}}}"#,
+        ] {
+            assert!(Config::from_json(good).is_ok(), "{good}");
+        }
+    }
+
+    /// Secrets kept out of the configuration: the cluster's in a file of
+    /// its own, a webhook's headers in another, read once the paths are
+    /// resolved; a secret given both ways, too short, or a file that is
+    /// not there or not what it should be, is said.
+    #[test]
+    fn secrets_are_read_from_the_files_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = |how: &str| {
+            format!(
+                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a",{how}"Nodes":[{{"Id":"a","Address":"h:1"}}]}},
+                   "Reporting":{{"Webhook":{{"Url":"https://hooks.example.test/x","Headers":{{"X-Kind":"fault"}},"HeadersFile":"hook.json"}}}},
+                   "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
+            )
+        };
+        let mut cfg = Config::from_json(&cluster(r#""SecretFile":"cluster.secret","#)).unwrap();
+        cfg.resolve_paths(dir.path());
+        assert_eq!(cfg.cluster.as_ref().unwrap().secret_file, Some(dir.path().join("cluster.secret")));
+        let missing = cfg.clone().read_secret_files().unwrap_err().to_string();
+        assert!(missing.contains("Cluster.SecretFile") && missing.contains("cluster.secret"), "{missing}");
+        std::fs::write(dir.path().join("cluster.secret"), "short\n").unwrap();
+        assert!(cfg.clone().read_secret_files().unwrap_err().to_string().contains("at least 8 characters"));
+        std::fs::write(dir.path().join("cluster.secret"), "a-secret-nobody-guesses\r\nand a note below it\n").unwrap();
+        let no_headers = cfg.clone().read_secret_files().unwrap_err().to_string();
+        assert!(no_headers.contains("Reporting.Webhook.HeadersFile"), "{no_headers}");
+        std::fs::write(dir.path().join("hook.json"), r#"["not", "an object"]"#).unwrap();
+        assert!(cfg.clone().read_secret_files().unwrap_err().to_string().contains("not a JSON object"));
+        std::fs::write(dir.path().join("hook.json"), r#"{"Authorization":"Bearer t0ken"}"#).unwrap();
+        cfg.read_secret_files().unwrap();
+        assert_eq!(cfg.cluster.as_ref().unwrap().secret, "a-secret-nobody-guesses");
+        let headers = &cfg.reporting.webhook.as_ref().unwrap().headers;
+        assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer t0ken"));
+        assert_eq!(headers.get("X-Kind").map(String::as_str), Some("fault"), "beside the ones written out");
+        // The secret is not written back with the configuration.
+        let written =
+            serde_json::to_string(&Config::from_json(&cluster(r#""SecretFile":"cluster.secret","#)).unwrap()).unwrap();
+        assert!(written.contains("SecretFile") && !written.contains("\"Secret\""), "{written}");
+        // Given both ways, or not at all.
+        let both = Config::from_json(&cluster(r#""Secret":"0123456789abcdef","SecretFile":"cluster.secret","#));
+        assert!(both.is_err_and(|e| e.to_string().contains("Secret or SecretFile, not both")));
+        assert!(Config::from_json(&cluster("")).is_err_and(|e| e.to_string().contains("at least 8 characters")));
+        assert!(Config::from_json(&cluster(r#""Secret":"0123456789abcdef","#)).is_ok());
+    }
+
+    #[test]
+    fn defaults_and_partial_override() {
+        let cfg = Config::from_json(
+            r#"{"Server":{"Port":9000},"Databases":[
+                {"Name":"Plan","Storage":{"DataDirectory":"data/plan","SyncMode":"Never"}},
+                {"Name":"Actuals","Storage":{"DataDirectory":"data/act"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.server.port, 9000);
+        assert_eq!(cfg.server.bind_address, "127.0.0.1");
+        // Without security, only where this machine alone reaches it, or
+        // where it is asked for.
+        let open = |server: &str| {
+            Config::from_json(&format!(r#"{{ "Server": {{ {server} }}, "Databases": [{{ "Name": "d" }}] }}"#))
+        };
+        for loopback in ["127.0.0.1", "127.0.0.9", "::1", "[::1]", "localhost"] {
+            assert!(open(&format!(r#""BindAddress": "{loopback}""#)).is_ok(), "{loopback}");
+        }
+        for reached in ["0.0.0.0", "::", "192.168.1.20", "db.example.com", ""] {
+            let refused = open(&format!(r#""BindAddress": "{reached}""#));
+            assert!(refused.is_err_and(|e| e.to_string().contains("AllowUnauthenticatedAccess")), "{reached}");
+            assert!(open(&format!(r#""BindAddress": "{reached}", "AllowUnauthenticatedAccess": true"#)).is_ok());
+        }
+        let secured = Config::from_json(
+            r#"{ "Server": { "BindAddress": "0.0.0.0" },
+                 "Databases": [{ "Name": "d", "Security": { "Mode": "Basic", "AdminPassword": "x" } }] }"#,
+        );
+        assert!(secured.is_ok());
+        // The configurations the image and the test cluster start with.
+        for file in ["single", "node-a", "node-b", "node-c"] {
+            let path = format!("{}/../../tools/docker/{file}.json", env!("CARGO_MANIFEST_DIR"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(Config::from_json(&text).is_ok(), "{path}");
+        }
+        assert_eq!(cfg.databases.len(), 2);
+        assert_eq!(cfg.databases[0].storage.sync_mode, SyncMode::Never);
+        assert_eq!(cfg.databases[1].storage.sync_mode, SyncMode::Always);
+    }
+
+    /// A shard's replicas go to different failure domains first.
+    #[test]
+    fn replicas_spread_over_failure_domains() {
+        let cluster = |nodes: &str, replicas: u32| -> ClusterConfig {
+            let cfg = Config::from_json(&format!(
+                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Replicas":{replicas},"Nodes":[{nodes}]}},
+                    "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
+            ))
+            .unwrap();
+            cfg.cluster.unwrap()
+        };
+        let ids =
+            |c: &ClusterConfig, shard: u32| -> Vec<String> { c.replicas(shard).iter().map(|n| n.id.clone()).collect() };
+        let node = |id: &str, domain: Option<&str>| match domain {
+            Some(d) => format!(r#"{{"Id":"{id}","Address":"h:1","FailureDomain":"{d}"}}"#),
+            None => format!(r#"{{"Id":"{id}","Address":"h:1"}}"#),
+        };
+        // Two racks of two and a single node: three replicas, three domains.
+        let nodes = [
+            node("a", Some("r1")),
+            node("b", Some("r1")),
+            node("c", Some("r2")),
+            node("d", Some("r2")),
+            node("e", None),
+        ]
+        .join(",");
+        let c = cluster(&nodes, 3);
+        assert_eq!(ids(&c, 0), ["a", "c", "e"]);
+        assert_eq!(ids(&c, 1), ["b", "c", "e"]);
+        assert_eq!(ids(&c, 2), ["c", "e", "a"]);
+        assert_eq!(ids(&c, 4), ["e", "a", "c"]);
+        // More replicas than domains: a domain takes a second one last.
+        assert_eq!(ids(&cluster(&nodes, 4), 0), ["a", "c", "e", "b"]);
+        assert_eq!(ids(&cluster(&nodes, 5), 3), ["d", "e", "a", "b", "c"]);
+        // Without domains: the owner and the next nodes, as before.
+        let plain = [node("a", None), node("b", None), node("c", None), node("d", None)].join(",");
+        let c = cluster(&plain, 3);
+        assert_eq!(ids(&c, 1), ["b", "c", "d"]);
+        assert_eq!(ids(&c, 3), ["d", "a", "b"]);
+    }
+
+    #[test]
+    fn invalid_configs_rejected() {
+        assert!(Config::from_json(r#"{"Server":{"Prot":9000}}"#).is_err());
+        let dup = r#"{"Databases":[{"Name":"A","Storage":{"DataDirectory":"x"}},{"Name":"a","Storage":{"DataDirectory":"y"}}]}"#;
+        assert!(Config::from_json(dup).is_err());
+        let shared = r#"{"Databases":[{"Name":"A","Storage":{"DataDirectory":"x"}},{"Name":"B","Storage":{"DataDirectory":"x"}}]}"#;
+        assert!(Config::from_json(shared).is_err());
+        assert!(Config::from_json(r#"{"Databases":[{"Name":"bad name"}]}"#).is_err());
+        assert!(Config::from_json(r#"{"Databases":[]}"#).is_err());
+        assert!(Config::from_json(r#"{"Server":{"DefaultDatabase":"Nope"}}"#).is_err());
+    }
+}

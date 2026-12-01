@@ -1,0 +1,1233 @@
+//! A transaction: the model it sees, the cubes it owns, its commit and
+//! rollback, and what it logs of its changes.
+
+use super::*;
+
+/// Generations handed to transaction-private model snapshots. They live in
+/// their own range so they never collide with committed generations in the
+/// per-cube consolidation caches.
+pub(super) static SCRATCH_GENERATION: AtomicU64 = AtomicU64::new(1 << 63);
+
+/// Transaction ids (cube ownership); 0 means "no owner".
+pub(super) static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
+
+/// A multi-step transaction; see [`Database::begin`].
+pub struct Transaction<'a> {
+    pub(super) db: &'a Database,
+    pub(super) id: u64,
+    /// Cubes this transaction owns until it ends.
+    pub(super) owned: Vec<Arc<Cube>>,
+    /// Cubes owned at the leader of their shard on another node.
+    pub(super) owned_remote: Vec<Arc<Cube>>,
+    /// Named locks held (see [`Self::lock_name`]).
+    pub(super) named: Vec<String>,
+    pub(super) base_generation: u64,
+    /// `Database::sandbox_writes` when the transaction began.
+    pub(super) sandbox_writes: u64,
+    pub(super) model: Model,
+    /// What the staged operations do to the cells, once the transaction
+    /// has staged something other than cell writes (`keep_effects`). A
+    /// transaction of cell writes only keeps none: they are worked out
+    /// from its operations again, in parts, when it commits, so a load
+    /// holds each cell written once less.
+    pub(super) effects: Vec<Effect>,
+    pub(super) keep_effects: bool,
+    pub(super) ops: Vec<Op>,
+    /// Cubes whose plain cell writes are held only as the cells written,
+    /// in the transaction's private overlay of the cube: no operation is
+    /// kept per write, and the log record and the cells applied are taken
+    /// from the overlay when the transaction commits. A process loading a
+    /// cube holds each cell it writes once, however often it writes it. For
+    /// transactions of cell writes only (see `materialize`), and not for
+    /// a cube the transaction also increments (see `kept`).
+    pub(super) streamed: std::collections::HashSet<NameKey>,
+    /// Cubes whose cell writes are kept as operations: an increment is
+    /// added to what the cell holds when it lands, so its order among the
+    /// writes of its cube has to stay.
+    pub(super) kept: std::collections::HashSet<NameKey>,
+    /// Cubes the transaction has only incremented: the sum of the
+    /// increments per cell (increments to different cells, and to the same
+    /// cell, land the same in any order), where an operation per increment
+    /// was kept. A plain write to such a cube turns the sums into one
+    /// operation ahead of it, and the cube's writes are kept in order from
+    /// there (see `kept`). A load that accumulates holds a sum per cell.
+    pub(super) adding: HashMap<NameKey, crate::store::Overlay>,
+    /// The cube the last single cell was written to (see `write_one`).
+    pub(super) last: Option<LastWrite>,
+    /// Cubes cleared while the transaction held cell writes only: what it
+    /// had written to them is dropped, their private copies show them
+    /// empty, and the clear is logged and applied ahead of everything else
+    /// when the transaction commits, so a process that clears a cube and
+    /// loads it holds each cell once, as a plain load does. (Staged as an
+    /// operation instead once the transaction changes the model.)
+    pub(super) cleared: Vec<Arc<Cube>>,
+    pub(super) now: u64,
+    /// Private copies of the cubes this transaction wrote, holding its
+    /// uncommitted cells (keyed by cube; the original cube identifies which
+    /// cube object the copy belongs to).
+    pub(super) private: HashMap<NameKey, (Arc<Cube>, Arc<Cube>)>,
+    /// The model readers of this transaction see (cached until the next
+    /// model change).
+    pub(super) read_model: parking_lot::Mutex<Option<Arc<Model>>>,
+    /// Whether a model change (anything but cell writes) is staged: known
+    /// without walking the staged operations on every read.
+    pub(super) staged_model: bool,
+    /// The cubes asked for by name (`lock_cube`) and owned here: with the
+    /// named locks, what a transaction that commits and goes on keeps.
+    pub(super) locked: Vec<NameKey>,
+    /// The transaction that goes on where this one commits (see
+    /// `commit_and_continue`): it takes over the named locks and the cubes
+    /// asked for by name when this one ends.
+    pub(super) heir: Option<u64>,
+}
+
+impl<'a> Transaction<'a> {
+    /// Where the waits of the database's transactions are written down.
+    pub fn waits(&self) -> &'a crate::deadlock::Waits {
+        &self.db.waits
+    }
+}
+
+impl Transaction<'_> {
+    /// The database the transaction belongs to.
+    pub fn database(&self) -> &Database {
+        self.db
+    }
+
+    /// Snapshot of the model including this transaction's changes so far,
+    /// staged cell writes included.
+    pub fn model(&self) -> Arc<Model> {
+        let mut cached = self.read_model.lock();
+        if let Some(m) = cached.as_ref() {
+            return m.clone();
+        }
+        let mut m = self.model.clone();
+        m.generation = SCRATCH_GENERATION.fetch_add(1, Ordering::Relaxed);
+        for (key, (original, copy)) in &self.private {
+            if let Some(c) = m.cubes.get_mut(key) {
+                if Arc::ptr_eq(c, original) {
+                    *c = copy.clone();
+                }
+            }
+        }
+        let m = Arc::new(m);
+        *cached = Some(m.clone());
+        m
+    }
+
+    /// Reads a cell as this transaction sees it: from its private copy of a
+    /// cube it has written, otherwise as the database serves reads (on a
+    /// cluster: from this node once it has applied what this node saw
+    /// committed, else from the leader of the cube's shard).
+    pub fn read_cell(&self, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
+        let model = self.model();
+        // Staged model changes (elements, hierarchies) exist here only.
+        if self.staged_model || crate::name::with_key(cube.name(), |k| self.private.contains_key(k)) {
+            return model.read_cell(cube, coords);
+        }
+        let cube = model.cube(cube.name())?;
+        // Read where it is when its cells are here (a process reading cell
+        // by cell comes through for every cell: no lists of one).
+        if self.db.remote.read().is_none() || self.db.serves_reads(cube) {
+            return model.read_cell(cube, coords);
+        }
+        Ok(self.db.read_cells(&model, cube, vec![coords.to_vec()])?.pop().unwrap_or(CellValue::Number(0.0)))
+    }
+
+    /// Takes ownership of a cube before reading it for a later write (a
+    /// read-modify-write such as an increment), so no other writer changes
+    /// it in between.
+    pub fn lock_cube(&mut self, cube: &str) -> Result<()> {
+        let c = self.model.cube(cube)?.clone();
+        self.own(&c)?;
+        let key = NameKey::new(c.name());
+        if !self.locked.contains(&key) && self.owned.iter().any(|o| NameKey::new(o.name()) == key) {
+            self.locked.push(key);
+        }
+        Ok(())
+    }
+
+    /// The transaction's number (in the waits written down for deadlocks).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Takes a named lock of this node until the transaction ends (the
+    /// `Synchronized` of processes with a name that is not a cube's).
+    pub fn lock_name(&mut self, name: &str) -> Result<()> {
+        let key = name.to_lowercase();
+        if self.named.contains(&key) {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
+        let (locks, released) = &self.db.named_locks;
+        let mut held = locks.lock();
+        let mut waiting = None;
+        loop {
+            match held.get(&key) {
+                None => break,
+                Some(&h) if h == self.id => return Ok(()),
+                Some(&h) => self.db.waits.wait(self.id, || format!("lock '{name}'"), h, &mut waiting)?,
+            }
+            crate::cancel::check()?;
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::LockTimeout(name.to_string()));
+            }
+            released.wait_for(&mut held, (deadline - now).min(Duration::from_millis(100)));
+        }
+        held.insert(key.clone(), self.id);
+        self.named.push(key);
+        Ok(())
+    }
+
+    /// Makes this transaction the owner of a cube: at the leader of the
+    /// cube's shard when that is another node (the owner there holds every
+    /// node's writers off, and this node's reads of the cube first catch up
+    /// with what the leader had applied), here otherwise.
+    pub(super) fn own(&mut self, c: &Arc<Cube>) -> Result<()> {
+        if c.attribute_dimension().is_some()
+            || self.owned.iter().chain(&self.owned_remote).any(|o| NameKey::new(o.name()) == NameKey::new(c.name()))
+        {
+            return Ok(());
+        }
+        // Owners are recorded on the committed cube (the staged model may
+        // hold a copy); a cube new to this transaction is nobody else's.
+        let committed = self.db.model().cube(c.name()).ok().cloned();
+        let c = committed.as_ref().unwrap_or(c);
+        let wait = Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
+        let remote = self.db.remote.read().clone();
+        match remote {
+            Some(r)
+                if committed.is_some() && !c.name().starts_with('}') && !r.serves_reads(self.db.name(), c.shard()) =>
+            {
+                let lease = Duration::from_secs(self.db.config.engine.lock_lease_seconds.max(1));
+                let lsn = r.lock_cube(self.db.name(), c.shard(), c.name(), self.id, wait, lease)?;
+                self.owned_remote.push(c.clone());
+                // Renewed from here on, for as long as the transaction lives.
+                self.db.owned_elsewhere.lock().push((self.id, c.name().to_string(), c.shard()));
+                self.db.shards.saw(c.shard(), lsn);
+                // This node's copy of the shard catches up with what the
+                // leader had applied when it granted the lock; other writers
+                // of the cube are held off from here on, so the copy then
+                // stays current for the cube while it is owned.
+                let deadline = std::time::Instant::now() + wait;
+                while self.db.shards.is_local(c.shard()) && self.db.visible_lsn(c.shard()) < lsn {
+                    crate::cancel::check()?;
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::LockTimeout(c.name().to_string()));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            _ => {
+                c.acquire_owner_watched(self.id, wait, None, Some(&self.db.waits))?;
+                self.owned.push(c.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages operations. If any of them fails, none of them is staged and
+    /// the transaction stays usable.
+    /// Writes one cell (`add`: increments it), as `execute` does with one
+    /// `WriteCells` or `IncrementCells` of that cell. A process writing
+    /// cell by cell comes here for every cell: once a cube's writes are
+    /// held as the cells written (or its increments as sums), the next
+    /// number for a numeric cell of the same cube goes straight there
+    /// (688 ns a cell through `execute`: the operation and its lists, the
+    /// cube and its dimensions looked up by name again, three keys made
+    /// of the cube's name).
+    pub fn write_one(&mut self, cube: &str, coords: Vec<ElementId>, value: CellValue, add: bool) -> Result<()> {
+        if let (Some(last), CellValue::Number(n)) = (&self.last, &value) {
+            let fits = last.adds == add
+                && last.name == cube
+                && n.is_finite()
+                && coords.len() == last.dims.len()
+                && last
+                    .dims
+                    .iter()
+                    .zip(&coords)
+                    .all(|(d, c)| d.element(*c).is_some() && d.element_type(*c) == ElementType::Numeric);
+            if fits {
+                if add {
+                    match self.adding.get_mut(&last.key) {
+                        Some(sums) => sums.add_number(&coords, *n),
+                        None => unreachable!("the cube's sums are held while it is remembered"),
+                    }
+                }
+                last.copy.apply_private_number(&coords, *n, add, self.now);
+                return Ok(());
+            }
+        }
+        let cells = vec![CellWrite { coords, value }];
+        let op = if add {
+            Op::IncrementCells { cube: cube.to_string(), cells }
+        } else {
+            Op::WriteCells { cube: cube.to_string(), cells }
+        };
+        self.execute(vec![op])?;
+        // Held as cells (or sums) now: the next write may go straight there.
+        if !self.keep_effects && !cube.starts_with('}') && !self.model.has_locks() {
+            let key = NameKey::new(cube);
+            let held = if add { self.adding.contains_key(&key) } else { self.streamed.contains(&key) };
+            if let Some((original, copy)) = self.private.get(&key).filter(|_| held) {
+                if let Ok(dims) = self.model.cube_dims(original) {
+                    self.last = Some(LastWrite {
+                        name: cube.to_string(),
+                        key,
+                        copy: copy.clone(),
+                        dims: dims.to_vec(),
+                        adds: add,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn execute(&mut self, ops: Vec<Op>) -> Result<()> {
+        // (Whatever is staged here may change how the next cell is held.)
+        self.last = None;
+        let cache_limit = self.db.config.engine.consolidation_cache_entries.max(1);
+        let ops = self.db.place_new_cubes(&self.model, ops);
+        let plain_clears = !self.keep_effects
+            && !self.staged_model
+            && !ops.is_empty()
+            && ops
+                .iter()
+                .all(|o| matches!(o, Op::ClearCube { cube } if !is_attribute_object(cube) && !cube.starts_with('}')));
+        if plain_clears {
+            // Checked first (none is staged if one fails), then taken.
+            let mut cubes = Vec::with_capacity(ops.len());
+            for op in &ops {
+                let Op::ClearCube { cube } = op else { unreachable!("checked above") };
+                let c = self.model.cube(cube)?.clone();
+                self.own(&c)?;
+                stage(&mut self.model, op, &mut Vec::new(), cache_limit, self.now)?;
+                cubes.push(c);
+            }
+            for c in cubes {
+                let key = NameKey::new(c.name());
+                self.streamed.remove(&key);
+                self.adding.remove(&key);
+                self.kept.remove(&key);
+                self.ops.retain(|o| !o.cell_writes().is_some_and(|(name, _)| NameKey::new(name) == key));
+                self.private.insert(key, (c.clone(), Arc::new(Cube::private_cleared(&c))));
+                if !self.cleared.iter().any(|x| Arc::ptr_eq(x, &c)) {
+                    self.cleared.push(c);
+                }
+            }
+            *self.read_model.lock() = None;
+            return Ok(());
+        }
+        // Own the cubes written before staging, so their private copies
+        // start from a state no other writer changes afterwards.
+        for op in &ops {
+            // Increments are relative: they need no ownership.
+            let written = match op {
+                Op::ClearCube { cube } => Some(cube.as_str()),
+                _ => op.cell_writes().filter(|_| !op.adds()).map(|(cube, _)| cube),
+            };
+            if let Some(cube) = written {
+                if let Ok(c) = self.model.cube(cube).cloned() {
+                    self.own(&c)?;
+                }
+            }
+        }
+        let mut effects = Vec::new();
+        // Cell writes leave the model unchanged: validate them in place.
+        let cells_only = ops.iter().all(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube)));
+        if !cells_only {
+            self.materialize(None);
+            self.explicit_clears();
+        }
+        // Per cube written here: whether it is incremented, and written plainly.
+        // (Plain writes with no sums held need none of this: a process
+        // writing cell by cell comes through here for every cell.)
+        let mut kinds: smallvec::SmallVec<[(NameKey, bool, bool); 2]> = smallvec::SmallVec::new();
+        let relevant = !self.adding.is_empty() || ops.iter().any(|o| o.adds());
+        for op in ops.iter().filter(|_| relevant) {
+            let Some((cube, _)) = op.cell_writes() else { continue };
+            let key = NameKey::new(cube);
+            let at = match kinds.iter().position(|(k, ..)| *k == key) {
+                Some(at) => at,
+                None => {
+                    kinds.push((key, false, false));
+                    kinds.len() - 1
+                }
+            };
+            if op.adds() {
+                kinds[at].1 = true;
+            } else {
+                kinds[at].2 = true;
+            }
+        }
+        for (key, adds, writes) in kinds {
+            // Increments are summed (see `adding`) while they are all the
+            // transaction does to a cube of the model's cells; with plain
+            // writes to it, both are kept as operations, in their order.
+            let summed = adds
+                && !writes
+                && cells_only
+                && !self.keep_effects
+                && !self.kept.contains(&key)
+                && !self.streamed.contains(&key)
+                && !key.as_str().starts_with('}');
+            if (adds && !summed) || (writes && self.adding.contains_key(&key)) {
+                self.materialize(Some(&key));
+                self.kept.insert(key);
+            }
+        }
+        if cells_only {
+            for op in &ops {
+                stage(&mut self.model, op, &mut effects, cache_limit, self.now)?;
+            }
+        } else {
+            if !self.keep_effects {
+                // The first change other than a cell write: from here on
+                // the effects are kept, those of the cells written so far
+                // included.
+                let mut so_far = Vec::new();
+                for op in &self.ops {
+                    if let Op::ClearCube { cube } = op {
+                        so_far.push(Effect::Clear { cube: self.model.cube(cube)?.clone() });
+                    }
+                    if let Some((cube, cells)) = op.cell_writes() {
+                        let (written, writes) = validate_writes(&self.model, cube, cells, op.adds())?;
+                        so_far.push(cell_effect(written, writes, op.adds()));
+                    }
+                }
+                self.effects = so_far;
+                self.keep_effects = true;
+            }
+            let mut scratch = self.model.clone();
+            for op in &ops {
+                stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
+            }
+            self.model = scratch;
+            *self.read_model.lock() = None;
+        }
+        Effect::gather_purges(&mut effects);
+        self.apply_private(&effects);
+        self.staged_model |= ops.iter().any(|o| o.cell_writes().is_none());
+        // A cell write joins the one staged before it when both are of the
+        // same kind for the same cube: a process writing cell by cell
+        // keeps one operation and one effect per run of writes to a cube,
+        // not one of each (with their allocations) per cell.
+        for effect in effects.into_iter().filter(|_| self.keep_effects) {
+            match (self.effects.last_mut(), effect) {
+                (Some(Effect::Writes { cube: last, writes: into }), Effect::Writes { cube, writes })
+                    if Arc::ptr_eq(last, &cube) =>
+                {
+                    into.extend(writes)
+                }
+                (Some(Effect::Increments { cube: last, writes: into }), Effect::Increments { cube, writes })
+                    if Arc::ptr_eq(last, &cube) =>
+                {
+                    into.extend(writes)
+                }
+                (_, effect) => self.effects.push(effect),
+            }
+        }
+        for op in ops {
+            // Increments alone: summed per cell.
+            if let Op::IncrementCells { cube, cells } = &op {
+                let key = NameKey::new(cube);
+                let plain = !self.keep_effects && !is_attribute_object(cube) && !cube.starts_with('}');
+                if plain
+                    && !self.kept.contains(&key)
+                    && !self.streamed.contains(&key)
+                    && self.private.contains_key(&key)
+                {
+                    let sums = self.adding.entry(key).or_default();
+                    for cell in cells {
+                        // (As validated when staged: a number, or one as text.)
+                        let n = match &cell.value {
+                            CellValue::Number(n) => *n,
+                            CellValue::String(s) => s.trim().parse().unwrap_or(0.0),
+                        };
+                        sums.add_number(&cell.coords, n);
+                    }
+                    continue;
+                }
+            }
+            // Plain writes to a cube of the transaction's own: the private
+            // overlay holds them.
+            if let Op::WriteCells { cube, .. } = &op {
+                let key = NameKey::new(cube);
+                let plain = !self.keep_effects && !is_attribute_object(cube) && !cube.starts_with('}');
+                if plain && !self.kept.contains(&key) && self.private.contains_key(&key) {
+                    self.streamed.insert(key);
+                    continue;
+                }
+            }
+            match (self.ops.last_mut(), op) {
+                (Some(Op::WriteCells { cube: last, cells: into }), Op::WriteCells { cube, cells }) if *last == cube => {
+                    into.extend(cells)
+                }
+                (Some(Op::IncrementCells { cube: last, cells: into }), Op::IncrementCells { cube, cells })
+                    if *last == cube =>
+                {
+                    into.extend(cells)
+                }
+                (_, op) => self.ops.push(op),
+            }
+        }
+        Ok(())
+    }
+
+    /// Turns the cell writes held only in private overlays into operations
+    /// again (of one cube, or of all): before anything that needs the
+    /// writes in their order among the other operations.
+    pub(super) fn materialize(&mut self, cube: Option<&NameKey>) {
+        let keys: Vec<NameKey> = match cube {
+            Some(k) => self.streamed.take(k).into_iter().collect(),
+            None => self.streamed.drain().collect(),
+        };
+        for key in keys {
+            if let Some((original, copy)) = self.private.get(&key) {
+                // First: nothing else of this cube has been kept so far.
+                self.ops.insert(0, Op::WriteCells { cube: original.name().to_string(), cells: copy.overlay_writes() });
+            }
+        }
+        // The sums of increments likewise, after what is kept so far (a
+        // write to their cube that follows is kept after them).
+        let summed: Vec<NameKey> = match cube {
+            Some(k) => self.adding.contains_key(k).then(|| k.clone()).into_iter().collect(),
+            None => self.adding.keys().cloned().collect(),
+        };
+        for key in summed {
+            let Some(sums) = self.adding.remove(&key) else { continue };
+            if let Some((original, _)) = self.private.get(&key) {
+                let cells = sums
+                    .numbers()
+                    .map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) })
+                    .collect();
+                self.ops.push(Op::IncrementCells { cube: original.name().to_string(), cells });
+            }
+        }
+    }
+
+    /// Turns the clears held aside (see `cleared`) into operations, ahead
+    /// of everything staged (what the transaction had written to those
+    /// cubes before was dropped when they were cleared). After
+    /// `materialize`, which puts overlays first as well.
+    pub(super) fn explicit_clears(&mut self) {
+        for c in std::mem::take(&mut self.cleared).into_iter().rev() {
+            self.ops.insert(0, Op::ClearCube { cube: c.name().to_string() });
+        }
+    }
+
+    /// Applies staged cell effects to this transaction's private cube
+    /// copies, so its own reads see them.
+    pub(super) fn apply_private(&mut self, effects: &[Effect]) {
+        for e in effects {
+            if let Effect::Clear { cube } = e {
+                // The transaction reads the cube empty from here on (its
+                // own writes so far are cleared with the rest).
+                self.private.insert(NameKey::new(cube.name()), (cube.clone(), Arc::new(Cube::private_cleared(cube))));
+                *self.read_model.lock() = None;
+                continue;
+            }
+            let (cube, apply): (&Arc<Cube>, &dyn Fn(&Cube)) = match e {
+                Effect::Writes { cube, writes } => (cube, &|c: &Cube| c.apply_writes(writes, self.now)),
+                Effect::Increments { cube, writes } => (cube, &|c: &Cube| c.apply_increments(writes, self.now)),
+                Effect::Purge { cube, pos, dead } => (cube, &|c: &Cube| c.purge(*pos, dead)),
+                Effect::Clear { .. } => unreachable!("handled above"),
+            };
+            let key = NameKey::new(cube.name());
+            let stale = self.private.get(&key).is_none_or(|(original, _)| !Arc::ptr_eq(original, cube));
+            if stale {
+                if matches!(e, Effect::Purge { .. }) {
+                    continue;
+                }
+                self.private.insert(key.clone(), (cube.clone(), Arc::new(Cube::private_copy(cube))));
+                *self.read_model.lock() = None;
+            }
+            if let Some((_, copy)) = self.private.get(&key) {
+                apply(copy);
+            }
+        }
+    }
+
+    /// Commits what is staged, as `commit` does, and goes on as a new
+    /// transaction: the cubes and names it held are let go, and what it
+    /// wrote stays whatever comes after. (If the commit fails, nothing of
+    /// it stays, and the transaction is new all the same.)
+    ///
+    /// What was asked for by name stays held without a gap: the named locks
+    /// (`lock_name`) and the cubes locked by name (`lock_cube`) pass to the
+    /// new transaction when this one ends, so work that takes turns under
+    /// such a lock still does after a commit in its middle. The cubes
+    /// owned only because they were written are let go.
+    pub fn commit_and_continue(&mut self) -> Result<u64> {
+        // The number of the transaction that goes on is known before this
+        // one ends (it is whom the locks pass to); the transaction itself
+        // is begun after, on the model as the commit leaves it.
+        let stand_in = self.db.begin();
+        let id = stand_in.id;
+        self.heir = Some(id);
+        let (named, locked) = (self.named.clone(), self.locked.clone());
+        let kept: Vec<Arc<Cube>> =
+            self.owned.iter().filter(|c| locked.contains(&NameKey::new(c.name()))).cloned().collect();
+        let done = std::mem::replace(self, stand_in).commit();
+        let mut next = self.db.begin();
+        next.id = id;
+        next.named = named;
+        let wait = Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
+        for held in kept {
+            // (A cube the commit made anew, with a dimension of its own
+            // changed, is asked for again: nobody else has had it yet.)
+            let now = next.model.cube(held.name()).ok().cloned();
+            let cube = match now {
+                Some(now) if !Arc::ptr_eq(&now, &held) => {
+                    held.release_owner(id);
+                    if now.acquire_owner_watched(id, wait, None, Some(&self.db.waits)).is_err() {
+                        continue;
+                    }
+                    now
+                }
+                Some(_) => held,
+                None => {
+                    held.release_owner(id);
+                    continue;
+                }
+            };
+            next.locked.push(NameKey::new(cube.name()));
+            next.owned.push(cube);
+        }
+        // (The stand-in holds nothing: it ends here.)
+        *self = next;
+        done
+    }
+
+    /// Logs all staged operations as one catalog record and publishes them.
+    pub fn commit(mut self) -> Result<u64> {
+        if self.ops.is_empty() && self.streamed.is_empty() && self.adding.is_empty() && self.cleared.is_empty() {
+            return Ok(self.db.wal.last_lsn());
+        }
+        self.db.refuse_if_broken()?;
+        // Dimensions with sort settings are sorted once their structure changed.
+        let sorts = sort_ops(&self.model, &self.ops);
+        if !sorts.is_empty() {
+            self.execute(sorts)?;
+        }
+        let db = self.db;
+        let sandbox_writes_only = !self.ops.is_empty()
+            && self.streamed.is_empty()
+            && self.adding.is_empty()
+            && self.cleared.is_empty()
+            && self.ops.iter().all(|o| matches!(o, Op::SandboxWrite { .. }));
+        if db.config.sharding.role.is_none() && sandbox_writes_only {
+            // Writes into sandboxes only: into them in place, checked
+            // again against the model as it is.
+            return db.execute_sandbox_writes(std::mem::take(&mut self.ops));
+        }
+        if db.config.sharding.role.is_some() {
+            // On a cluster the staged changes commit through consensus (and
+            // are applied by every node's state machine).
+            self.materialize(None);
+            self.explicit_clears();
+            let ops = std::mem::take(&mut self.ops);
+            let model = std::mem::take(&mut self.model);
+            return db.commit_staged_on_cluster(&model, ops, self.id);
+        }
+        // Only cell writes and no model change since the transaction began:
+        // the model stays as it is, so model changes are only held off
+        // (shared gate) while the cells are logged and applied.
+        // (`}ClientProperties` writes also change users: they commit as model changes.)
+        let cells_only = self.ops.iter().all(|o| {
+            o.cell_writes().is_some_and(|(cube, _)| {
+                !is_attribute_object(cube) && NameKey::new(cube) != NameKey::new(crate::security::CLIENT_PROPERTIES)
+            })
+        });
+        if cells_only {
+            let gate = crate::cancel::read(&db.gate, || "the database's model changes to end".into());
+            db.refuse_if_broken()?;
+            if self.cells_stand_in(&db.model()) {
+                let effects = std::mem::take(&mut self.effects);
+                // The writes held in private overlays, taken out of them.
+                let streamed: Vec<(Arc<Cube>, crate::store::Overlay)> = self
+                    .streamed
+                    .drain()
+                    .filter_map(|key| {
+                        self.private.get(&key).map(|(original, copy)| (original.clone(), copy.take_overlay()))
+                    })
+                    .collect();
+                let mut written: Vec<Arc<Cube>> = if self.keep_effects {
+                    effects.iter().map(|e| e.cube().clone()).collect()
+                } else {
+                    self.ops
+                        .iter()
+                        .filter_map(|o| o.cell_writes().and_then(|(cube, _)| self.model.cube(cube).ok().cloned()))
+                        .collect()
+                };
+                // The sums of increments, with the cubes they are for.
+                let added: Vec<(Arc<Cube>, crate::store::Overlay)> = std::mem::take(&mut self.adding)
+                    .into_iter()
+                    .filter_map(|(key, sums)| self.private.get(&key).map(|(original, _)| (original.clone(), sums)))
+                    .collect();
+                written.extend(streamed.iter().map(|(cube, _)| cube.clone()));
+                written.extend(added.iter().map(|(cube, _)| cube.clone()));
+                // Cleared cubes: emptied ahead of the cells, in the log and here.
+                let cleared = std::mem::take(&mut self.cleared);
+                let clears: Vec<Op> = cleared.iter().map(|c| Op::ClearCube { cube: c.name().to_string() }).collect();
+                written.extend(cleared.iter().cloned());
+                written.sort_by_key(|c| NameKey::new(c.name()));
+                written.dedup_by(|a, b| Arc::ptr_eq(a, b));
+                // Logged and applied under the written cubes' commit locks:
+                // snapshots see all of the transaction or none of it.
+                let paused: Vec<_> = written
+                    .iter()
+                    .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
+                    .collect();
+                let cells: usize = streamed.iter().chain(&added).map(|(_, cells)| cells.len()).sum();
+                let lsn = if cells >= SPILL_CELLS.load(Ordering::Relaxed).max(1) {
+                    // Too many for one record (a record holds 1 GB): into a
+                    // file of their own first, which the record then names.
+                    let name = format!("cells-{:016x}.{SPILL_EXTENSION}", self.id);
+                    let path = db.config.storage.data_directory.join(&name);
+                    let spilled = (|| -> Result<()> {
+                        let mut out = crate::wal::FrameWriter::create(&path)?;
+                        let both = streamed.iter().map(|s| (s, false)).chain(added.iter().map(|s| (s, true)));
+                        for ((cube, written), adds) in both {
+                            let numbers = written
+                                .numbers()
+                                .map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
+                            let texts = written.texts().map(|(k, s)| CellWrite {
+                                coords: k.to_vec(),
+                                value: CellValue::String(s.to_string()),
+                            });
+                            let mut all = numbers.chain(texts);
+                            loop {
+                                let part: Vec<CellWrite> = all.by_ref().take(SPILL_FRAME_CELLS).collect();
+                                if part.is_empty() {
+                                    break;
+                                }
+                                let cube = cube.name().to_string();
+                                out.push(&[if adds {
+                                    Op::IncrementCells { cube, cells: part }
+                                } else {
+                                    Op::WriteCells { cube, cells: part }
+                                }])?;
+                            }
+                        }
+                        debug_assert_eq!(out.path(), path);
+                        out.finish(db.config.storage.sync_mode != SyncMode::Never)
+                    })();
+                    self.ops.insert(0, Op::SpilledCells { file: name, cells: cells as u64 });
+                    for op in clears.iter().rev() {
+                        self.ops.insert(0, op.clone());
+                    }
+                    match spilled.and_then(|()| db.wal.append_deferred(&self.ops, 0)) {
+                        Ok(lsn) => {
+                            db.spills.lock().push((lsn, path));
+                            lsn
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&path);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let overlays: Vec<(&str, &crate::store::Overlay)> =
+                        streamed.iter().map(|(cube, cells)| (cube.name(), cells)).collect();
+                    let adds: Vec<(&str, &crate::store::Overlay)> =
+                        added.iter().map(|(cube, cells)| (cube.name(), cells)).collect();
+                    db.wal.append_deferred_from(
+                        &crate::ops::TxOps { clears: &clears, overlays: &overlays, adds: &adds, ops: &self.ops },
+                        0,
+                    )?
+                };
+                let now = self.now;
+                for cube in cleared {
+                    Effect::Clear { cube }.apply(now, &db.shards);
+                }
+                // The overlays' cells first (as logged), a part at a time.
+                let both = streamed.into_iter().map(|s| (s, false)).chain(added.into_iter().map(|s| (s, true)));
+                for ((cube, cells), adds) in both {
+                    let mut cells = cells.into_cells();
+                    loop {
+                        let part: Writes = cells.by_ref().take(COMMIT_PART_CELLS).collect();
+                        if part.is_empty() {
+                            break;
+                        }
+                        cell_effect(cube.clone(), part, adds).apply(now, &db.shards);
+                    }
+                }
+                let mut failed = None;
+                if self.keep_effects {
+                    Effect::apply_all(effects, now, &db.shards);
+                } else {
+                    // Worked out from the operations, a part at a time. (They
+                    // were validated against this same model when staged.)
+                    for op in &self.ops {
+                        let Some((cube, cells)) = op.cell_writes() else { continue };
+                        for part in cells.chunks(COMMIT_PART_CELLS) {
+                            match validate_writes(&self.model, cube, part, op.adds()) {
+                                Ok((written, writes)) => cell_effect(written, writes, op.adds()).apply(now, &db.shards),
+                                // The log holds cells the memory does not: the
+                                // database takes no more writes until a restart
+                                // replays its log (architecture A12).
+                                Err(e) => {
+                                    failed = Some(db.break_down(&format!(
+                                        "cells of cube '{cube}' staged and logged at {lsn} could not be applied: {e}"
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(paused);
+                if cells >= SETTLE_CELLS {
+                    written.iter().for_each(|c| c.settle());
+                }
+                drop(gate);
+                db.notify_catalog();
+                // On disk before it is acknowledged, with the locks released.
+                db.wal.wait_durable(lsn)?;
+                return match failed {
+                    Some(e) => Err(e),
+                    None => Ok(lsn),
+                };
+            }
+        }
+        // (From here the writes are staged again from the operations.)
+        RESTAGED.fetch_add(1, Ordering::Relaxed);
+        self.materialize(None);
+        self.explicit_clears();
+        let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
+        let restage = |current: &Model, ops: &[Op], now: u64| -> Result<(Model, Vec<Effect>)> {
+            let mut model = current.clone();
+            let mut effects = Vec::new();
+            for op in ops {
+                stage(&mut model, op, &mut effects, cache_limit, now)?;
+            }
+            Ok((model, effects))
+        };
+        // Other model changes were committed meanwhile: this transaction's
+        // operations are applied again on top of them, before the gate is
+        // taken. (Under it, the copy of the model and the staging of a large
+        // dimension edit held off every writer of the database for as long
+        // as they took: architecture A10. The gate is held for the log
+        // record, the cells and the swap.)
+        // What was written into sandboxes is written into them in place,
+        // outside model changes: operations that copied a sandbox's contents
+        // when they were staged are staged again if a sandbox was written
+        // since (the count is read before the copy is made).
+        let copies = self.ops.iter().any(super::stage::copies_sandbox_contents);
+        let mut ahead: Option<(u64, u64, Model, Vec<Effect>)> = None;
+        {
+            let writes = db.sandbox_writes();
+            let current = db.model();
+            let stale = copies && writes != self.sandbox_writes;
+            if !(current.generation == self.base_generation && self.keep_effects) || stale {
+                let (model, effects) = restage(&current, &self.ops, self.now)?;
+                ahead = Some((current.generation, writes, model, effects));
+            }
+        }
+        let gate = crate::cancel::write(&db.gate, || "the database's writers to end".into());
+        db.refuse_if_broken()?;
+        let current = db.model();
+        // (Under the gate, no sandbox is written.)
+        let writes = db.sandbox_writes();
+        let fresh = |staged_at: u64| !copies || staged_at == writes;
+        let (mut model, effects) = match ahead {
+            Some((generation, at, model, effects)) if generation == current.generation && fresh(at) => (model, effects),
+            None if current.generation == self.base_generation && self.keep_effects && fresh(self.sandbox_writes) => {
+                (std::mem::take(&mut self.model), std::mem::take(&mut self.effects))
+            }
+            // (The model moved again while that was done: under the gate,
+            // where it moves no more.)
+            _ => restage(&current, &self.ops, self.now)?,
+        };
+        // Written here, under the gate; made durable after the gate is
+        // released, so the writers held off by a model change wait for its
+        // record to be written, not for the disk. (Shard records are tagged
+        // with catalog LSNs: a cell write waits for the catalog record it is
+        // tagged with before it is logged.)
+        let lsn = db.wal.append_deferred(&self.ops, 0)?;
+        model.generation = current.generation + 1;
+        let now = self.now;
+        // Applied under the written cubes' commit locks (in name order), so a
+        // query reading them with writers paused sees all or nothing. The
+        // locks are taken under the gate alone, the model published, and the
+        // cells applied with the gate shared: writers of other cubes go on
+        // with the new model meanwhile, and those of these cubes (and the
+        // queries reading them) wait for the locks. (The gate was held alone
+        // for the cells too, and a process that changed a dimension and
+        // wrote a million cells held off every writer of the database while
+        // they went in: architecture A10.)
+        let mut written: Vec<Arc<Cube>> = effects.iter().map(|e| e.cube().clone()).collect();
+        written.sort_by_key(|c| NameKey::new(c.name()));
+        written.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let paused: Vec<_> = written
+            .iter()
+            .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
+            .collect();
+        db.publish(model);
+        // (Shared until the cells are in: a checkpoint, which takes the gate
+        // alone, finds them all.)
+        let gate = parking_lot::RwLockWriteGuard::downgrade(gate);
+        Effect::apply_all(effects, now, &db.shards);
+        drop(paused);
+        drop(gate);
+        db.notify_catalog();
+        db.wal.wait_durable(lsn)?;
+        if db.config.engine.audit_log {
+            let user = crate::audit::actor();
+            let entries: Vec<crate::audit::AuditEntry> = grouped_ops(&self.ops)
+                .into_iter()
+                .map(|(object_type, object_name, description)| crate::audit::AuditEntry {
+                    id: 0,
+                    time: now,
+                    user: user.clone(),
+                    description,
+                    object_type: object_type.to_string(),
+                    object_name,
+                    hash: String::new(),
+                })
+                .collect();
+            db.audit.append(entries);
+        }
+        Ok(lsn)
+    }
+}
+
+/// Commits that staged their operations again as a model change does
+/// (counted for the tests).
+pub(super) static RESTAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Transaction<'_> {
+    /// Whether the cells this transaction wrote stand in `current` as they
+    /// were staged: the model is the one it began with, or it has changed
+    /// only in what these cells do not depend on. Their cubes, those cubes'
+    /// dimensions and rules are the same objects, and the locks and
+    /// reservations are the same. (A cell write committed as a model change
+    /// whenever any model change had been committed since it began: a
+    /// subset saved or a dimension of another cube edited during a load had
+    /// the load staged again, whole, and committed with every writer of the
+    /// database held off: architecture A10.)
+    fn cells_stand_in(&self, current: &Model) -> bool {
+        if current.generation == self.base_generation {
+            return true;
+        }
+        let mine = &self.model;
+        if !mine.locks.keys().eq(current.locks.keys()) || mine.reservations.len() != current.reservations.len() {
+            return false;
+        }
+        let same = |cube: &Arc<Cube>| {
+            current.cube(cube.name()).is_ok_and(|now| Arc::ptr_eq(now, cube))
+                && mine.cube(cube.name()).is_ok_and(|then| Arc::ptr_eq(then, cube))
+                && cube.dimensions().iter().all(|d| match (mine.dimension(d), current.dimension(d)) {
+                    (Ok(then), Ok(now)) => Arc::ptr_eq(then, now),
+                    _ => false,
+                })
+                && match (mine.cube_rules(cube), current.cube_rules(cube)) {
+                    (Some(then), Some(now)) => Arc::ptr_eq(then, now),
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
+        self.private.values().all(|(original, _)| same(original))
+            && self.cleared.iter().all(same)
+            && self.ops.iter().all(|o| match o.cell_writes() {
+                Some((cube, _)) => mine.cube(cube).is_ok_and(same),
+                None => true,
+            })
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        for c in self.owned.drain(..) {
+            match self.heir {
+                Some(heir) if self.locked.contains(&NameKey::new(c.name())) => c.transfer_owner(self.id, heir),
+                _ => c.release_owner(self.id),
+            }
+        }
+        if !self.named.is_empty() {
+            let (locks, released) = &self.db.named_locks;
+            let mut held = locks.lock();
+            for n in self.named.drain(..) {
+                if held.get(&n) == Some(&self.id) {
+                    match self.heir {
+                        Some(heir) => held.insert(n, heir),
+                        None => held.remove(&n),
+                    };
+                }
+            }
+            released.notify_all();
+        }
+        if !self.owned_remote.is_empty() {
+            self.db.owned_elsewhere.lock().retain(|(tx, _, _)| *tx != self.id);
+            if let Some(r) = self.db.remote.read().clone() {
+                for c in self.owned_remote.drain(..) {
+                    // A node that cannot be reached lets the lease lapse.
+                    let _ = r.unlock_cube(self.db.name(), c.shard(), c.name(), self.id);
+                }
+            }
+        }
+    }
+}
+
+/// A change's description with what it names (in quotes) left out: changes
+/// of one kind to one object read the same.
+fn kind_of(description: &str) -> String {
+    let mut out = String::with_capacity(description.len());
+    let mut quoted = false;
+    for ch in description.chars() {
+        if ch == '\'' {
+            quoted = !quoted;
+            out.push(ch);
+        } else if !quoted {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// A transaction's audit entries, the changes of one kind to one object as
+/// one entry: "Element 'a' added, and 199 more of the same kind". (A
+/// process building a dimension of 100,000 elements wrote 200,000 entries,
+/// each written out and hashed: 3.4 times the time the build took without
+/// the log.)
+#[cfg(test)]
+fn grouped(entries: impl Iterator<Item = (&'static str, String, String)>) -> Vec<(&'static str, String, String)> {
+    let mut groups = Groups::default();
+    for entry in entries {
+        groups.add(entry);
+    }
+    groups.entries()
+}
+
+/// The audit entries of a transaction's operations, grouped (see
+/// `grouped`). The operations a large build is made of (elements, edges,
+/// attributes of a dimension) are counted by their kind and dimension
+/// without being written out: only the first of each group is. (Written
+/// out each, a dimension of 200,000 elements took a quarter longer to
+/// build.)
+fn grouped_ops(ops: &[Op]) -> Vec<(&'static str, String, String)> {
+    let mut groups = Groups::default();
+    // The group of a kind of operation on a dimension, once known.
+    let mut known: std::collections::HashMap<(u8, &str), usize> = std::collections::HashMap::new();
+    for op in ops {
+        let quick = match op {
+            Op::AddElement { dimension, .. } => Some((0, dimension.as_str())),
+            Op::DeleteElement { dimension, .. } | Op::DetachElement { dimension, .. } => Some((1, dimension.as_str())),
+            Op::AddEdge { dimension, .. } => Some((2, dimension.as_str())),
+            Op::DeleteEdge { dimension, .. } => Some((3, dimension.as_str())),
+            Op::AddAttribute { dimension, .. } => Some((4, dimension.as_str())),
+            Op::DeleteAttribute { dimension, .. } => Some((5, dimension.as_str())),
+            _ => None,
+        };
+        if let Some(&group) = quick.and_then(|q| known.get(&q)) {
+            groups.out[group].4 += 1;
+            continue;
+        }
+        let Some(entry) = audit_of(op) else { continue };
+        let group = groups.add(entry);
+        if let Some(q) = quick {
+            known.insert(q, group);
+        }
+    }
+    groups.entries()
+}
+
+/// Audit entries by object and kind, wherever they come in the transaction
+/// (a dimension built adds an element, then its edge, then the next
+/// element), in the order each group was first seen.
+#[derive(Default)]
+struct Groups {
+    out: Vec<(&'static str, String, String, String, usize)>,
+    at: std::collections::HashMap<(&'static str, String, String), usize>,
+}
+
+impl Groups {
+    /// Counts an entry in its group, which is returned.
+    fn add(&mut self, (object_type, object_name, description): (&'static str, String, String)) -> usize {
+        let kind = kind_of(&description);
+        match self.at.entry((object_type, object_name.clone(), kind.clone())) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                self.out[*e.get()].4 += 1;
+                *e.get()
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(self.out.len());
+                self.out.push((object_type, object_name, description, kind, 1));
+                self.out.len() - 1
+            }
+        }
+    }
+
+    fn entries(self) -> Vec<(&'static str, String, String)> {
+        self.out
+            .into_iter()
+            .map(|(t, n, d, _, count)| match count {
+                1 => (t, n, d),
+                _ => (t, n, format!("{d}, and {} more of the same kind", count - 1)),
+            })
+            .collect()
+    }
+}
+
+/// What the audit log says of a model change: the object's type, its name
+/// and what was done.
+pub(super) fn audit_of(op: &Op) -> Option<(&'static str, String, String)> {
+    Some(match op {
+        Op::CreateDimension { name } | Op::CreateEmptyDimension { name } => {
+            ("Dimension", name.clone(), "Dimension created".into())
+        }
+        Op::DeleteDimension { name } => ("Dimension", name.clone(), "Dimension deleted".into()),
+        Op::CreateHierarchy { dimension, name } => {
+            ("Hierarchy", format!("{dimension}:{name}"), "Hierarchy created".into())
+        }
+        Op::DeleteHierarchy { dimension, name } => {
+            ("Hierarchy", format!("{dimension}:{name}"), "Hierarchy deleted".into())
+        }
+        Op::AddElement { dimension, name, .. } => ("Dimension", dimension.clone(), format!("Element '{name}' added")),
+        Op::DeleteElement { dimension, name, .. } | Op::DetachElement { dimension, name, .. } => {
+            ("Dimension", dimension.clone(), format!("Element '{name}' deleted"))
+        }
+        Op::AddEdge { dimension, parent, child, .. } => {
+            ("Dimension", dimension.clone(), format!("'{child}' added to '{parent}'"))
+        }
+        Op::DeleteEdge { dimension, parent, child, .. } => {
+            ("Dimension", dimension.clone(), format!("'{child}' removed from '{parent}'"))
+        }
+        Op::AddAttribute { dimension, name, .. } => {
+            ("Dimension", dimension.clone(), format!("Attribute '{name}' added"))
+        }
+        Op::DeleteAttribute { dimension, name } => {
+            ("Dimension", dimension.clone(), format!("Attribute '{name}' deleted"))
+        }
+        Op::CreateSubset { dimension, hierarchy, name, .. } => {
+            ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset saved".into())
+        }
+        Op::DeleteSubset { dimension, hierarchy, name } => {
+            ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset deleted".into())
+        }
+        Op::CreateCube { name, .. } => ("Cube", name.clone(), "Cube created".into()),
+        Op::DeleteCube { name } => ("Cube", name.clone(), "Cube deleted".into()),
+        Op::SetRules { cube, rules } => {
+            ("Cube", cube.clone(), if rules.is_some() { "Rules saved".into() } else { "Rules deleted".into() })
+        }
+        Op::CreateView { cube, view } => ("View", format!("{cube}:{}", view.name), "View saved".into()),
+        Op::DeleteView { cube, name } => ("View", format!("{cube}:{name}"), "View deleted".into()),
+        Op::SetProcess { process } => ("Process", process.name.clone(), "Process saved".into()),
+        Op::DeleteProcess { name } => ("Process", name.clone(), "Process deleted".into()),
+        Op::SetChore { chore } => ("Chore", chore.name.clone(), "Chore saved".into()),
+        Op::DeleteChore { name } => ("Chore", name.clone(), "Chore deleted".into()),
+        Op::CreateUser { name, .. } => ("User", name.clone(), "User created".into()),
+        Op::UpdateUser { name, password_hash, .. } => (
+            "User",
+            name.clone(),
+            if password_hash.is_some() { "Password changed".into() } else { "User changed".into() },
+        ),
+        Op::DeleteUser { name } => ("User", name.clone(), "User deleted".into()),
+        Op::CreateApiToken { user, token } => {
+            ("User", user.clone(), format!("Application token '{}' created", token.name))
+        }
+        Op::DeleteApiToken { user, id } => ("User", user.clone(), format!("Application token {id} revoked")),
+        Op::SetUserGroups { user, groups } => ("User", user.clone(), format!("Groups set to {}", groups.join(", "))),
+        Op::CreateGroup { name } => ("Group", name.clone(), "Group created".into()),
+        Op::DeleteGroup { name } => ("Group", name.clone(), "Group deleted".into()),
+        _ => return None,
+    })
+}
+
+/// A cell change as a write-ahead log record holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoggedChange {
+    /// The shard's log it is in (`None`: the catalog log).
+    pub shard: Option<u32>,
+    pub lsn: u64,
+    /// When it was committed (microseconds since the Unix epoch).
+    pub time_us: u64,
+    pub cube: String,
+    pub tuple: Vec<String>,
+    /// The value written, or the amount added (`increment`).
+    pub value: CellValue,
+    pub increment: bool,
+    /// Who made the change, when the log knows (see `LogRecord::user`).
+    pub user: Option<String>,
+}
+
+/// Cells per frame of a file of spilled cells.
+pub(super) const SPILL_FRAME_CELLS: usize = 1 << 18;
+
+/// Cells per part in which a transaction of cell writes applies them when
+/// it commits.
+pub(super) const COMMIT_PART_CELLS: usize = 1 << 16;
+
+/// A transaction that wrote this many cells was a load: the cubes it wrote
+/// are tidied when it commits (see [`Cube::settle`]).
+pub(super) const SETTLE_CELLS: usize = 1 << 14;
+
+#[cfg(test)]
+mod audit_grouping_tests {
+    use super::*;
+
+    /// A transaction's changes of one kind to one object are one audit
+    /// entry, however they interleave; other changes keep their own.
+    #[test]
+    fn like_changes_are_one_entry() {
+        let e = |t: &'static str, n: &str, d: &str| (t, n.to_string(), d.to_string());
+        let got = grouped(
+            vec![
+                e("Dimension", "Quay", "Element 'a' added"),
+                e("Dimension", "Quay", "Edge 'T' -> 'a' added"),
+                e("Dimension", "Quay", "Element 'b' added"),
+                e("Dimension", "Quay", "Edge 'T' -> 'b' added"),
+                e("Dimension", "Dock", "Element 'c' added"),
+                e("Cube", "Ledger", "Cube created"),
+            ]
+            .into_iter(),
+        );
+        let descriptions: Vec<&str> = got.iter().map(|(_, _, d)| d.as_str()).collect();
+        assert_eq!(
+            descriptions,
+            [
+                "Element 'a' added, and 1 more of the same kind",
+                "Edge 'T' -> 'a' added, and 1 more of the same kind",
+                "Element 'c' added",
+                "Cube created",
+            ]
+        );
+    }
+
+    /// Counting a build's operations by kind gives what writing each out
+    /// and grouping the entries gives.
+    #[test]
+    fn operations_are_grouped_as_their_entries_are() {
+        let element = |dimension: &str, name: &str| Op::AddElement {
+            dimension: dimension.into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: crate::ElementType::Numeric,
+        };
+        let edge = |dimension: &str, child: &str| Op::AddEdge {
+            dimension: dimension.into(),
+            hierarchy: String::new(),
+            parent: "T".into(),
+            child: child.into(),
+            weight: 1.0,
+        };
+        let ops = vec![
+            Op::CreateDimension { name: "Quay".into() },
+            element("Quay", "a"),
+            edge("Quay", "a"),
+            Op::CreateDimension { name: "Dock".into() },
+            element("Dock", "c"),
+            element("Quay", "b"),
+            edge("Quay", "b"),
+            Op::CreateCube { name: "Ledger".into(), dimensions: vec!["Quay".into(), "Dock".into()] },
+            edge("Dock", "c"),
+            element("Quay", "d"),
+        ];
+        let counted = grouped_ops(&ops);
+        assert_eq!(counted, grouped(ops.iter().filter_map(audit_of)));
+        assert!(counted.iter().any(|(_, n, d)| n == "Quay" && d == "Element 'a' added, and 2 more of the same kind"));
+    }
+}

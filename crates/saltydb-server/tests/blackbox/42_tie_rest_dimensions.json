@@ -1,0 +1,3174 @@
+{
+  "description": "Dimensions through REST: hierarchies, elements, edges, levels, attributes and members created, changed and deleted at the edges, with a cube in use; what each change does to cells, totals and other hierarchies. Captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "setup: dimension zzTieA",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieA",
+        "Hierarchies": [
+          {
+            "Name": "zzTieA",
+            "Elements": [
+              {
+                "Name": "Tot",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "S1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "S2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "a",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "b",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "c",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "t",
+                "Type": "String"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Tot",
+                "ComponentName": "S1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Tot",
+                "ComponentName": "S2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "S1",
+                "ComponentName": "a",
+                "Weight": 1
+              },
+              {
+                "ParentName": "S1",
+                "ComponentName": "b",
+                "Weight": 1
+              },
+              {
+                "ParentName": "S2",
+                "ComponentName": "c",
+                "Weight": 3
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieM",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieM",
+        "Hierarchies": [
+          {
+            "Name": "zzTieM",
+            "Elements": [
+              {
+                "Name": "v",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "w",
+                "Type": "String"
+              }
+            ],
+            "Edges": []
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieC",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieC",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieA')",
+          "Dimensions('zzTieM')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+              ]
+            }
+          ],
+          "Value": 4
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": "A"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('t')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('w')"
+              ]
+            }
+          ],
+          "Value": "T"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "totals at the start",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "S2"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 15
+            },
+            {
+              "Ordinal": 1,
+              "Value": 3
+            },
+            {
+              "Ordinal": 2,
+              "Value": 12
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a text element of the first dimension at a number of the last",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[zzTieA].[t]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[v])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the levels of a hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Levels?$select=Name,Number",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Levels(Number,Name)",
+          "value": [
+            {
+              "Number": 0,
+              "Name": "level000"
+            },
+            {
+              "Number": 1,
+              "Name": "level001"
+            },
+            {
+              "Number": 2,
+              "Name": "level002"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the members of a level",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Levels(1)/Members?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Members(Name)",
+          "value": [
+            {
+              "Name": "S1"
+            },
+            {
+              "Name": "S2"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an element by its name with other case and spaces",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('T O T')?$select=Name,Level,Type,Index",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name,Type,Level,Index)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Tot",
+          "Type": "Consolidated",
+          "Level": 2,
+          "Index": 1
+        }
+      }
+    },
+    {
+      "name": "an element that is not there",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('nope')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a level of an element",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')/Level",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')/Level",
+          "value": 1
+        }
+      }
+    },
+    {
+      "name": "the edges of a parent",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges?$filter=ParentName eq 'S1'&$select=ComponentName,Weight",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ComponentName,Weight)",
+          "value": [
+            {
+              "@odata.id": "Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S1',ComponentName='a')",
+              "ComponentName": "a",
+              "Weight": 1
+            },
+            {
+              "@odata.id": "Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S1',ComponentName='b')",
+              "ComponentName": "b",
+              "Weight": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the number of edges",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges/$count",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": "5"
+      }
+    },
+    {
+      "name": "the parents of a top element",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Tot')/Parents?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "the components of a leaf",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')/Components?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "the edges of an element",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')/Edges?$select=ParentName,ComponentName,Weight",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName,ComponentName,Weight)",
+          "value": [
+            {
+              "ParentName": "S1",
+              "ComponentName": "a",
+              "Weight": 1
+            },
+            {
+              "ParentName": "S1",
+              "ComponentName": "b",
+              "Weight": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a member and its children",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Members('Tot')/Children?$select=Name,UniqueName",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Members(Name,UniqueName)",
+          "value": [
+            {
+              "Name": "S1",
+              "UniqueName": "[zzTieA].[zzTieA].[S1]"
+            },
+            {
+              "Name": "S2",
+              "UniqueName": "[zzTieA].[zzTieA].[S2]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the parent of a member",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Members('S1')/Parent?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Members(Name)/$entity",
+          "Name": "Tot"
+        }
+      }
+    },
+    {
+      "name": "the roots of a hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Members?$select=Name,Type&$filter=Level/Number eq 0",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Members(Name,Type)",
+          "value": [
+            {
+              "Name": "Tot",
+              "Type": "Regular"
+            },
+            {
+              "Name": "t",
+              "Type": "Regular"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the first elements in their order",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements?$select=Name,Index&$top=3",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name,Index)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Tot",
+              "Index": 1
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "S1",
+              "Index": 2
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "S2",
+              "Index": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the elements of one level",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements?$select=Name&$filter=Level eq 0",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "a"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "b"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "c"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "t"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an element added without a type",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements",
+      "body": {
+        "Name": "n1"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements/$entity",
+          "@odata.etag": "$etag",
+          "Name": "n1",
+          "UniqueName": "[zzTieA].[zzTieA].[n1]",
+          "Type": "Numeric",
+          "Level": 0,
+          "Index": 8,
+          "Attributes": {
+            "Caption": "n1"
+          }
+        }
+      }
+    },
+    {
+      "name": "an element added with a type that is not one",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements",
+      "body": {
+        "Name": "n2",
+        "Type": "Bogus"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an element added without a name",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements",
+      "body": {
+        "Type": "Numeric"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an element added with an empty name",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements",
+      "body": {
+        "Name": "",
+        "Type": "Numeric"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248"
+          }
+        }
+      }
+    },
+    {
+      "name": "an element added whose name differs by case only",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements",
+      "body": {
+        "Name": "A",
+        "Type": "Numeric"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an element with signs in its name",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements",
+      "body": {
+        "Name": "x'y /z&%",
+        "Type": "Numeric"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements/$entity",
+          "@odata.etag": "$etag",
+          "Name": "x'y /z&%",
+          "UniqueName": "[zzTieA].[zzTieA].[x'y /z&%]",
+          "Type": "Numeric",
+          "Level": 0,
+          "Index": 9,
+          "Attributes": {
+            "Caption": "x'y /z&%"
+          }
+        }
+      }
+    },
+    {
+      "name": "the element with signs read by its key",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('x''y %2Fz%26%25')?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "x'y /z&%"
+        }
+      }
+    },
+    {
+      "name": "the element with signs deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('x''y %2Fz%26%25')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "an element deleted that is not there",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('nope')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an edge with a weight of zero",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "S2",
+        "ComponentName": "b",
+        "Weight": 0
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges/$entity",
+          "ParentName": "S2",
+          "ComponentName": "b",
+          "Weight": 0
+        }
+      }
+    },
+    {
+      "name": "a child of weight zero adds nothing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 7,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "S2"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "n1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 15
+            },
+            {
+              "Ordinal": 1,
+              "Value": 3
+            },
+            {
+              "Ordinal": 2,
+              "Value": 12
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an edge without a weight",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "S2",
+        "ComponentName": "a"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges/$entity",
+          "ParentName": "S2",
+          "ComponentName": "a",
+          "Weight": 1
+        }
+      }
+    },
+    {
+      "name": "its weight",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S2',ComponentName='a')?$select=Weight",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(Weight)/$entity",
+          "@odata.id": "Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S2',ComponentName='a')",
+          "Weight": 1
+        }
+      }
+    },
+    {
+      "name": "totals with a shared child",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 7,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "S2"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "n1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 16
+            },
+            {
+              "Ordinal": 1,
+              "Value": 3
+            },
+            {
+              "Ordinal": 2,
+              "Value": 13
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an edge to an element that is not there",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "S2",
+        "ComponentName": "nope",
+        "Weight": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an edge from an element that is not there",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "nope",
+        "ComponentName": "a",
+        "Weight": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an edge to the parent itself",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "S2",
+        "ComponentName": "S2",
+        "Weight": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "29"
+          }
+        }
+      }
+    },
+    {
+      "name": "an edge that closes a circle over two levels",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "S1",
+        "ComponentName": "Tot",
+        "Weight": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "29"
+          }
+        }
+      }
+    },
+    {
+      "name": "the total and its children",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S2')?$select=Name,Type,Level&$expand=Components($select=Name)",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name,Type,Level,Components(Name))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "S2",
+          "Type": "Consolidated",
+          "Level": 1,
+          "Components": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "c"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "b"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a weight changed to a negative fraction",
+      "method": "PATCH",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S2',ComponentName='c')",
+      "body": {
+        "Weight": -0.5
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges/$entity",
+          "ParentName": "S2",
+          "ComponentName": "c",
+          "Weight": -0.5
+        }
+      }
+    },
+    {
+      "name": "totals with the new weight",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 7,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "S2"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "n1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 2
+            },
+            {
+              "Ordinal": 1,
+              "Value": 3
+            },
+            {
+              "Ordinal": 2,
+              "Value": -1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a weight that is text",
+      "method": "PATCH",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S2',ComponentName='c')",
+      "body": {
+        "Weight": "x"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an edge deleted that is not there",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S1',ComponentName='c')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "the last child of a total taken out",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S1',ComponentName='a')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "and the other",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='S1',ComponentName='b')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a total without children",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')?$select=Name,Type,Level",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name,Type,Level)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "S1",
+          "Type": "Consolidated",
+          "Level": 1
+        }
+      }
+    },
+    {
+      "name": "totals with an empty part",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 7,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "S2"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "n1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": -1
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": -1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 1
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": 4
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a write to a total without children",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S1')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 5
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "148"
+          }
+        }
+      }
+    },
+    {
+      "name": "a total in the middle deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('S2')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "totals after it",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "n1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 2
+            },
+            {
+              "Ordinal": 4,
+              "Value": 4
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a child under a leaf that holds a value",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "b",
+        "ComponentName": "c",
+        "Weight": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges/$entity",
+          "ParentName": "b",
+          "ComponentName": "c",
+          "Weight": 1
+        }
+      }
+    },
+    {
+      "name": "the value of the leaf that became a total",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "n1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 4
+            },
+            {
+              "Ordinal": 4,
+              "Value": 4
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the child taken out again",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges(ParentName='b',ComponentName='c')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "what the element is now",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')?$select=Name,Type,Level",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name,Type,Level)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "b",
+          "Type": "Consolidated",
+          "Level": 1
+        }
+      }
+    },
+    {
+      "name": "a write to it",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 9
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "148"
+          }
+        }
+      }
+    },
+    {
+      "name": "a hierarchy with the name of another",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies",
+      "body": {
+        "Name": "ZZTIEA",
+        "Elements": [
+          {
+            "Name": "a",
+            "Type": "Numeric"
+          }
+        ],
+        "Edges": []
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a hierarchy without elements",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies",
+      "body": {
+        "Name": "Bare"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('zzTieA')/Hierarchies/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Bare",
+          "UniqueName": "[zzTieA].[Bare]",
+          "Cardinality": 0,
+          "Structure": 0,
+          "Visible": true,
+          "Attributes": {
+            "Caption": "Bare"
+          }
+        }
+      }
+    },
+    {
+      "name": "the hierarchies and their counts",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies?$select=Name,Cardinality,Structure,Visible",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('zzTieA')/Hierarchies(Name,Cardinality,Structure,Visible)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieA",
+              "Cardinality": 7,
+              "Structure": 2,
+              "Visible": true
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Bare",
+              "Cardinality": 0,
+              "Structure": 0,
+              "Visible": true
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Leaves",
+              "Cardinality": 4,
+              "Structure": 0,
+              "Visible": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a hierarchy with elements and edges",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies",
+      "body": {
+        "Name": "Alt",
+        "Elements": [
+          {
+            "Name": "X",
+            "Type": "Consolidated"
+          },
+          {
+            "Name": "Y",
+            "Type": "Consolidated"
+          },
+          {
+            "Name": "a",
+            "Type": "Numeric"
+          },
+          {
+            "Name": "c",
+            "Type": "Numeric"
+          },
+          {
+            "Name": "new",
+            "Type": "Numeric"
+          }
+        ],
+        "Edges": [
+          {
+            "ParentName": "X",
+            "ComponentName": "Y",
+            "Weight": 1
+          },
+          {
+            "ParentName": "Y",
+            "ComponentName": "a",
+            "Weight": 1
+          },
+          {
+            "ParentName": "Y",
+            "ComponentName": "c",
+            "Weight": 2
+          },
+          {
+            "ParentName": "X",
+            "ComponentName": "new",
+            "Weight": 1
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('zzTieA')/Hierarchies/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Alt",
+          "UniqueName": "[zzTieA].[Alt]",
+          "Cardinality": 5,
+          "Structure": 2,
+          "Visible": true,
+          "Attributes": {
+            "Caption": "Alt"
+          }
+        }
+      }
+    },
+    {
+      "name": "its members by path",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Alt')/Members?$select=Name,UniqueName,Weight",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('Alt')/Members(Name,UniqueName,Weight)",
+          "value": [
+            {
+              "Name": "X",
+              "UniqueName": "[zzTieA].[Alt].[X]",
+              "Weight": 0
+            },
+            {
+              "Name": "Y",
+              "UniqueName": "[zzTieA].[Alt].[Y]",
+              "Weight": 1
+            },
+            {
+              "Name": "a",
+              "UniqueName": "[zzTieA].[Alt].[a]",
+              "Weight": 1
+            },
+            {
+              "Name": "c",
+              "UniqueName": "[zzTieA].[Alt].[c]",
+              "Weight": 2
+            },
+            {
+              "Name": "new",
+              "UniqueName": "[zzTieA].[Alt].[new]",
+              "Weight": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the default member of a hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Alt')/DefaultMember?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('Alt')/Members(Name)/$entity",
+          "Name": "X"
+        }
+      }
+    },
+    {
+      "name": "the new leaf is not in the first hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('new')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "the new leaf is in Leaves",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Leaves')/Elements('new')?$select=Name,Type,Level",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('Leaves')/Elements(Name,Type,Level)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "new",
+          "Type": "Numeric",
+          "Level": 0
+        }
+      }
+    },
+    {
+      "name": "the order of Leaves",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Leaves')/Elements?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('Leaves')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "a"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "c"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "t"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "n1"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "new"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "totals of the second hierarchy",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[Alt].Members} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[v])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 9
+            },
+            {
+              "Ordinal": 1,
+              "Value": 9
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": 4
+            },
+            {
+              "Ordinal": 4,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a write through the second hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('Alt')/Elements('new')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 100
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a write through Leaves",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('Leaves')/Elements('c')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('v')"
+            ]
+          }
+        ],
+        "Value": 6
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "what both hierarchies show",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[Alt].[X],[zzTieA].[Alt].[Y],[zzTieA].[Alt].[new],[zzTieA].[Alt].[c]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[v])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 113
+            },
+            {
+              "Ordinal": 1,
+              "Value": 13
+            },
+            {
+              "Ordinal": 2,
+              "Value": 100
+            },
+            {
+              "Ordinal": 3,
+              "Value": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "what the first hierarchy shows",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($filter=Ordinal eq 1;$expand=Tuples($expand=Members($select=Name))),Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[v]} ON 0, Except({TM1SubsetAll([zzTieA].[zzTieA])}, {[zzTieA].[zzTieA].[t]}) ON 1 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 1,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "Tot"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "S1"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "a"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "b"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "c"
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "n1"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": 1
+            },
+            {
+              "Ordinal": 3,
+              "Value": null
+            },
+            {
+              "Ordinal": 4,
+              "Value": 6
+            },
+            {
+              "Ordinal": 5,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a leaf deleted from the second hierarchy",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Alt')/Elements('c')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "it stays in the first",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "c"
+        }
+      }
+    },
+    {
+      "name": "a leaf deleted from the first hierarchy",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('a')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "and stays in the second",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Alt')/Elements('a')?$select=Name,Type",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('Alt')/Elements(Name,Type)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "a",
+          "Type": "Numeric"
+        }
+      }
+    },
+    {
+      "name": "its value is kept",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[Alt].[a],[zzTieA].[Alt].[Y]} ON 0 FROM [zzTieC] WHERE ([zzTieM].[zzTieM].[v])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 1
+            },
+            {
+              "Ordinal": 1,
+              "Value": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a leaf deleted from Leaves",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Leaves')/Elements('new')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the second hierarchy without it",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Alt')/Elements?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('Alt')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "X"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Y"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the hierarchies in order",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('zzTieA')/Hierarchies(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieA"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Bare"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Leaves"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Alt"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a hierarchy deleted that is not there",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Nope')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "the second hierarchy deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('Alt')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a query of the deleted hierarchy",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieA].[Alt].[X]} ON 0 FROM [zzTieC]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "501"
+          }
+        }
+      }
+    },
+    {
+      "name": "an attribute of each type",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes",
+      "body": {
+        "Name": "Str",
+        "Type": "String"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes/$entity",
+          "Name": "Str",
+          "Type": "String"
+        }
+      }
+    },
+    {
+      "name": "an attribute twice",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes",
+      "body": {
+        "Name": "STR",
+        "Type": "String"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an attribute of a type that is not one",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes",
+      "body": {
+        "Name": "Bad",
+        "Type": "Date"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a numeric attribute",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes",
+      "body": {
+        "Name": "Num",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "an alias attribute",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes",
+      "body": {
+        "Name": "Ali",
+        "Type": "Alias"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "a text attribute written",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Str')"
+            ]
+          }
+        ],
+        "Value": "green"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "a number into a text attribute",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Str')"
+            ]
+          }
+        ],
+        "Value": 12
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "text into a numeric attribute",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Num')"
+            ]
+          }
+        ],
+        "Value": "abc"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143"
+          }
+        }
+      }
+    },
+    {
+      "name": "a number written as text into a numeric attribute",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Num')"
+            ]
+          }
+        ],
+        "Value": "7.5"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "an alias",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Ali')"
+            ]
+          }
+        ],
+        "Value": "Bee"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the same alias for another element",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Ali')"
+            ]
+          }
+        ],
+        "Value": "Bee"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "285"
+          }
+        }
+      }
+    },
+    {
+      "name": "an alias with the name of another element",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Ali')"
+            ]
+          }
+        ],
+        "Value": "b"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "285"
+          }
+        }
+      }
+    },
+    {
+      "name": "an alias with its own element's name",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('c')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Ali')"
+            ]
+          }
+        ],
+        "Value": "c"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "elements with their attributes",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements?$select=Name,Attributes",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name,Attributes)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Tot",
+              "Attributes": {
+                "Caption": "Tot",
+                "Ali": "Tot"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "S1",
+              "Attributes": {
+                "Caption": "S1",
+                "Ali": "S1"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "b",
+              "Attributes": {
+                "Caption": "b",
+                "Str": "green",
+                "Num": 7.5,
+                "Ali": "Bee"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "c",
+              "Attributes": {
+                "Caption": "c",
+                "Str": "12",
+                "Ali": "c"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "t",
+              "Attributes": {
+                "Caption": "t",
+                "Ali": "t"
+              }
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "n1",
+              "Attributes": {
+                "Caption": "n1",
+                "Ali": "n1"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one attribute value",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')/Attributes/Str",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')/Attributes/Str",
+          "value": "green"
+        }
+      }
+    },
+    {
+      "name": "an element by its alias",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('bee')?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "b"
+        }
+      }
+    },
+    {
+      "name": "filtered by an attribute that is text",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements?$select=Name&$filter=Attributes/Str eq 'green'",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "b"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ordered by an attribute",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements?$select=Name&$orderby=Attributes/Num desc,Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements(Name)",
+          "@odata.count": 6,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "b"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "S1"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Tot"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "c"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "n1"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "t"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an alias changed",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieA')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('b')",
+              "Dimensions('}ElementAttributes_zzTieA')/Hierarchies('}ElementAttributes_zzTieA')/Elements('Ali')"
+            ]
+          }
+        ],
+        "Value": "Bumble"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the old alias names nothing",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Bee')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "the alias attribute deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes('Ali')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "its alias names nothing",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Elements('Bumble')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "an attribute deleted that is not there",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/ElementAttributes('Nope')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a dimension in use",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('zzTieA')",
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "31"
+          }
+        }
+      }
+    },
+    {
+      "name": "a dimension with an edge to what is not an element",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieX",
+        "Hierarchies": [
+          {
+            "Name": "zzTieX",
+            "Elements": [
+              {
+                "Name": "q",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "q",
+                "ComponentName": "ghost",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "it was not made",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieX')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a dimension with an element twice",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieX",
+        "Hierarchies": [
+          {
+            "Name": "zzTieX",
+            "Elements": [
+              {
+                "Name": "q"
+              },
+              {
+                "Name": "Q"
+              }
+            ]
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a dimension with two hierarchies, the own one second",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieX",
+        "Hierarchies": [
+          {
+            "Name": "H2",
+            "Elements": [
+              {
+                "Name": "q",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": []
+          },
+          {
+            "Name": "zzTieX",
+            "Elements": [
+              {
+                "Name": "q",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "r",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": []
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTieX",
+          "UniqueName": "[zzTieX]",
+          "AllLeavesHierarchyName": "Leaves",
+          "Attributes": {
+            "Caption": "zzTieX"
+          }
+        }
+      }
+    },
+    {
+      "name": "its default hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieX')?$select=Name&$expand=DefaultHierarchy($select=Name),Hierarchies($select=Name)",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name,Hierarchies(Name),DefaultHierarchy(Name))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTieX",
+          "Hierarchies": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieX"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "H2"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Leaves"
+            }
+          ],
+          "DefaultHierarchy": {
+            "@odata.etag": "$etag",
+            "Name": "zzTieX"
+          }
+        }
+      }
+    },
+    {
+      "name": "a text element under a total",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieA')/Hierarchies('zzTieA')/Edges",
+      "body": {
+        "ParentName": "S1",
+        "ComponentName": "t",
+        "Weight": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "26"
+          }
+        }
+      }
+    },
+    {
+      "name": "a cube over one dimension twice",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieTwice",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieX')",
+          "Dimensions('zzTieX')"
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "11"
+          }
+        }
+      }
+    },
+    {
+      "name": "a cube of one dimension",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieOne",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieX')"
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "14"
+          }
+        }
+      }
+    },
+    {
+      "name": "a cube twice",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "ZZTIEC",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieA')",
+          "Dimensions('zzTieM')"
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a cube with the name of a dimension",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieX",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieA')",
+          "Dimensions('zzTieX')"
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cubes/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTieX",
+          "Rules": null,
+          "DrillthroughRules": null,
+          "LastSchemaUpdate": "$timestamp",
+          "LastDataUpdate": "$timestamp",
+          "Attributes": {
+            "Caption": "zzTieX"
+          }
+        }
+      }
+    },
+    {
+      "name": "that cube deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Cubes('zzTieX')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "its dimension stays",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieX')?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTieX"
+        }
+      }
+    },
+    {
+      "name": "a cube deleted that is not there",
+      "method": "DELETE",
+      "path": "/api/v1/Cubes('zzTieNope')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    }
+  ]
+}

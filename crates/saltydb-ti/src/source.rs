@@ -1,0 +1,962 @@
+//! Data sources of the Metadata and Data procedures: delimited or
+//! fixed-width text files, cube views and dimension subsets.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::parse::Program;
+use super::process::{DataSource, Process, VarKind};
+use super::run::{axis_members, Env, Val};
+use saltydb_core::cube::Cube;
+use saltydb_core::dimension::{ElementId, ElementType};
+use saltydb_core::mdx::eval::MAX_SET_TUPLES;
+use saltydb_core::model::Model;
+use saltydb_core::value::CellValue;
+use saltydb_core::view::ViewExtract;
+
+/// One record of a data source.
+pub(crate) struct Record {
+    /// Line (files) or record number.
+    pub line: usize,
+    /// Field values by position (the error log shows them as text).
+    pub values: Vec<Field>,
+}
+
+impl Field {
+    /// The field as the error log shows it.
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Field::Text(t) => t.as_str().into(),
+            Field::Number(n) => super::run::format_number(*n).into(),
+        }
+    }
+}
+
+pub(crate) enum Field {
+    /// Text that numeric variables convert with the file's separators.
+    Text(String),
+    Number(f64),
+}
+
+/// Sets the implicit data source variables from the definition.
+pub(crate) fn init_variables(vars: &mut [Val], program: &Program, ds: &DataSource) {
+    let mut set = |name: &str, v: Val| {
+        if let Some(i) = program.slot(name) {
+            vars[i] = v;
+        }
+    };
+    let text = |k: &str, default: &str| ds.text(k).unwrap_or_else(|| default.to_string());
+    set("DatasourceType", Val::Str(if ds.is_none() { "NULL".into() } else { ds.kind.clone() }));
+    set("DatasourceNameForServer", Val::Str(text("dataSourceNameForServer", "")));
+    set("DatasourceNameForClient", Val::Str(text("dataSourceNameForClient", "")));
+    set("DatasourceASCIIDelimiter", Val::Str(text("asciiDelimiterChar", ",")));
+    set("DatasourceASCIIQuoteCharacter", Val::Str(text("asciiQuoteCharacter", "\"")));
+    set("DatasourceASCIIDecimalSeparator", Val::Str(text("asciiDecimalSeparator", ".")));
+    set("DatasourceASCIIThousandSeparator", Val::Str(text("asciiThousandSeparator", ",")));
+    set("DatasourceASCIIHeaderRecords", Val::Num(ds.number("asciiHeaderRecords").unwrap_or(0.0)));
+    set("DatasourceCubeview", Val::Str(text("view", "")));
+    set("DatasourceDimensionSubset", Val::Str(text("subset", "")));
+    set("DatasourceUsername", Val::Str(text("userName", "")));
+    set("DatasourcePassword", Val::Str(text("password", "")));
+    set("DatasourceQuery", Val::Str(text("query", "")));
+    set("MinorErrorLogMax", Val::Num(1000.0));
+}
+
+fn var_text(vars: &[Val], program: &Program, name: &str) -> String {
+    program
+        .slot(name)
+        .map(|i| match &vars[i] {
+            Val::Str(s) => s.clone(),
+            Val::Num(n) => super::run::format_number(*n),
+        })
+        .unwrap_or_default()
+}
+
+fn var_num(vars: &[Val], program: &Program, name: &str) -> f64 {
+    program.slot(name).map_or(0.0, |i| match &vars[i] {
+        Val::Num(n) => *n,
+        Val::Str(s) => s.trim().parse().unwrap_or(0.0),
+    })
+}
+
+type Records = Box<dyn Iterator<Item = Result<Record, String>>>;
+
+/// Opens the data source, using the data source variables as the Prolog
+/// left them.
+pub(crate) fn open(
+    model: &Model,
+    process: &Process,
+    vars: &[Val],
+    program: &Program,
+    env: &Env,
+) -> Result<Records, String> {
+    // The type the Prolog left in DatasourceType (the definition's when
+    // the process never names the variable).
+    let kind = match program.slot("DatasourceType") {
+        Some(_) => var_text(vars, program, "DatasourceType"),
+        None => process.data_source.kind.clone(),
+    }
+    .to_ascii_uppercase();
+    let name = var_text(vars, program, "DatasourceNameForServer");
+    match kind.as_str() {
+        "ASCII" | "CHARACTERDELIMITED" => {
+            let path = env.resolve(&name).map_err(|_| format!("Unable to open data source \"{name}\"."))?;
+            // Read a line at a time: the process holds one record of the
+            // file, whatever its size.
+            let file = std::fs::File::open(&path)
+                .map_err(|_| format!("Unable to open data source \"{}\".", path.display()))?;
+            let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
+            let delimiter = var_text(vars, program, "DatasourceASCIIDelimiter");
+            let quote = var_text(vars, program, "DatasourceASCIIQuoteCharacter");
+            let headers = var_num(vars, program, "DatasourceASCIIHeaderRecords").max(0.0) as usize;
+            let fixed =
+                process.data_source.text("asciiDelimiterType").is_some_and(|t| t.eq_ignore_ascii_case("FixedWidth"));
+            let widths = fixed_columns(
+                &process
+                    .variables
+                    .iter()
+                    .map(|v| (v.start_byte.max(0) as usize, v.end_byte.max(0) as usize))
+                    .collect::<Vec<_>>(),
+            );
+            let (mut buf, mut line, mut done) = (Vec::new(), 0usize, false);
+            Ok(Box::new(std::iter::from_fn(move || {
+                use std::io::BufRead;
+                while !done {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf) {
+                        // (A trailing newline does not make an empty record.)
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(format!("Unable to read data source: {e}")));
+                        }
+                    }
+                    line += 1;
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                    }
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                    // (An empty line is no record.)
+                    if line <= headers || buf.is_empty() {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let l = if line == 1 { text.strip_prefix('\u{feff}').unwrap_or(&text) } else { &text };
+                    let fields = if fixed { split_fixed(l, &widths) } else { split_delimited(l, &delimiter, &quote) };
+                    return Some(Ok(Record { line, values: fields.into_iter().map(Field::Text).collect() }));
+                }
+                done = true;
+                None
+            })))
+        }
+        // Type names as migrated process definitions carry them.
+        "TM1CUBEVIEW" | "VIEW" => {
+            let cube = model.cube(&name).map_err(|_| format!("Cube \"{name}\" Not Found"))?.clone();
+            let view = var_text(vars, program, "DatasourceCubeview");
+            if let Ok(v) = model.view(&cube, &view) {
+                if let saltydb_core::view::ViewKind::Mdx { mdx } = &v.kind {
+                    return Ok(Box::new(mdx_view_records(model, mdx)?.into_iter().map(Ok)));
+                }
+            }
+            // (What it gives and leaves out is the view's own setting.)
+            let cells = view_cells(model, &cube, &view, None)?;
+            let dims = model.cube_dimensions(&cube).map_err(|e| e.to_string())?.to_vec();
+            // A record's names are built when it is its turn.
+            Ok(Box::new(cells.into_iter().enumerate().map(move |(i, (coords, value))| {
+                let mut values: Vec<Field> =
+                    dims.iter().zip(&coords).map(|(d, id)| Field::Text(d.element_name(*id).to_string())).collect();
+                values.push(match value {
+                    CellValue::Number(n) => Field::Number(n),
+                    CellValue::String(s) => Field::Text(s),
+                });
+                Ok(Record { line: i + 1, values })
+            })))
+        }
+        "TM1DIMENSIONSUBSET" | "SUBSET" => {
+            let subset = var_text(vars, program, "DatasourceDimensionSubset");
+            let d = model.dimension(&name).map_err(|_| format!("Dimension \"{name}\" Not Found"))?;
+            let h = d.default_hierarchy().ok_or("dimension has no hierarchy")?;
+            let members: Vec<String> = if subset.is_empty() || subset.eq_ignore_ascii_case("All") {
+                h.members().map(|e| d.element_name(e).to_string()).collect()
+            } else {
+                let axis = saltydb_core::view::ViewAxis {
+                    dimension: d.name().to_string(),
+                    hierarchy: h.name().to_string(),
+                    subset: saltydb_core::view::SubsetRef::Named(subset.clone()),
+                };
+                if h.subset(&subset).is_none() {
+                    return Err(format!("Subset \"{subset}\" not found"));
+                }
+                axis_members(model, &axis)
+            };
+            Ok(Box::new(
+                members.into_iter().enumerate().map(|(i, m)| Ok(Record { line: i + 1, values: vec![Field::Text(m)] })),
+            ))
+        }
+        "ODBC" => {
+            let user = var_text(vars, program, "DatasourceUsername");
+            let password = var_text(vars, program, "DatasourcePassword");
+            let query = var_text(vars, program, "DatasourceQuery");
+            let conn = super::odbc::Connection::open(&name, &user, &password)
+                .map_err(|_| format!("Unable to open data source \"{name}\"."))?;
+            let rows = conn.query(&query).map_err(|_| format!("Error executing SQL query: \"{query}\""))?;
+            Ok(Box::new(rows.enumerate().map(|(i, row)| {
+                let row = row?;
+                let values: Vec<Field> = row
+                    .into_iter()
+                    .map(|v| match v {
+                        super::odbc::Value::Null => Field::Text(String::new()),
+                        super::odbc::Value::Number(n) => Field::Number(n),
+                        super::odbc::Value::Text(t) => Field::Text(t),
+                    })
+                    .collect();
+                Ok(Record { line: i + 1, values })
+            })))
+        }
+        "NULL" | "NONE" | "" => Ok(Box::new(std::iter::empty())),
+        other => Err(format!("{other} data sources are not supported yet")),
+    }
+}
+
+/// Splits a delimited line; quoted fields may contain the delimiter, and a
+/// doubled quote stands for one.
+fn split_delimited(line: &str, delimiter: &str, quote: &str) -> Vec<String> {
+    let delim = delimiter.chars().next().unwrap_or(',');
+    let q = quote.chars().next();
+    if q.is_none_or(|q| !line.contains(q)) {
+        return line.split(delim).map(str::to_string).collect();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if Some(c) == q {
+            if quoted && chars.peek() == q.as_ref() {
+                cur.push(c);
+                chars.next();
+            } else {
+                quoted = !quoted;
+            }
+        } else if c == delim && !quoted {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// The columns of a fixed-width file, as the reference server reads them
+/// from its variables' bytes: the fields in the order of their first byte,
+/// and the bytes between two fields that no variable has a column of their
+/// own (a variable's position counts them: one at position 3 after fields
+/// of bytes 1-2 and 3-5 reads byte 6, not its own 7). (A range that starts
+/// at 0, or ends before it starts, is none.)
+fn fixed_columns(fields: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = fields.iter().copied().filter(|&(s, e)| s > 0 && e >= s).collect();
+    ranges.sort_unstable();
+    ranges.dedup();
+    let mut out = Vec::with_capacity(ranges.len() * 2);
+    let mut next = 1usize;
+    for (start, end) in ranges {
+        if start < next {
+            // (Overlapping another field: read as it is given.)
+            out.push((start, end));
+            next = next.max(end + 1);
+            continue;
+        }
+        if start > next {
+            out.push((next, start - 1));
+        }
+        out.push((start, end));
+        next = end + 1;
+    }
+    out
+}
+
+/// Splits a fixed-width line by its columns' bytes: counted from 1, the
+/// last one included, spaces and all.
+fn split_fixed(line: &str, widths: &[(usize, usize)]) -> Vec<String> {
+    let b = line.as_bytes();
+    widths
+        .iter()
+        .map(|&(start, end)| {
+            let field = start.checked_sub(1).and_then(|from| b.get(from..end.min(b.len()))).unwrap_or_default();
+            String::from_utf8_lossy(field).into_owned()
+        })
+        .collect()
+}
+
+/// Assigns a record's fields to the data source variables.
+/// Where a process's data source variables and the two separator variables
+/// live: looked up once per data source, not per record.
+pub(crate) struct Slots {
+    variables: Vec<Option<usize>>,
+    decimal: Option<usize>,
+    thousand: Option<usize>,
+    /// A view's records: `NValue`, `SValue` and `Value_Is_String`.
+    value: Option<(Option<usize>, Option<usize>, Option<usize>)>,
+    /// Whether the process can read `SValue`: a number is put into words
+    /// for it, a third of what a record cost, only then.
+    text_read: bool,
+}
+
+pub(crate) fn slots(program: &Program, process: &Process) -> Slots {
+    Slots {
+        variables: process.variables.iter().map(|v| program.slot(&v.name)).collect(),
+        decimal: program.slot("DatasourceASCIIDecimalSeparator"),
+        thousand: program.slot("DatasourceASCIIThousandSeparator"),
+        text_read: crate::parse::Procedure::ALL.iter().any(|p| {
+            let text = p.source(process).to_ascii_lowercase();
+            text.contains("svalue") || text.contains("expand")
+        }),
+        value: matches!(process.data_source.kind.to_ascii_uppercase().as_str(), "TM1CUBEVIEW" | "VIEW")
+            .then(|| (program.slot("NValue"), program.slot("SValue"), program.slot("Value_Is_String"))),
+    }
+}
+
+pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, values: &[Field]) -> Result<(), String> {
+    let separator = |slot: Option<usize>| match slot.map(|i| &vars[i]) {
+        Some(Val::Str(s)) => s.clone(),
+        Some(Val::Num(n)) => super::run::format_number(*n),
+        None => String::new(),
+    };
+    let (decimal, thousand) = (separator(slots.decimal), separator(slots.thousand));
+    // A view's cell value (the last field) in the variables for either kind.
+    if let (Some((n, s, is)), Some(last)) = (slots.value, values.last()) {
+        let string_cell = matches!(last, Field::Text(_));
+        let (num, text) = match last {
+            Field::Number(x) if slots.text_read => (*x, super::run::format_number(*x)),
+            Field::Number(x) => (*x, String::new()),
+            Field::Text(t) => (0.0, t.clone()),
+        };
+        for (slot, val) in [(n, Val::Num(num)), (s, Val::Str(text)), (is, Val::Num(f64::from(u8::from(string_cell))))] {
+            if let Some(i) = slot {
+                vars[i] = val;
+            }
+        }
+    }
+    for (v, slot) in process.variables.iter().zip(&slots.variables) {
+        let Some(slot) = *slot else { continue };
+        let pos = if v.position > 0 { v.position as usize } else { 0 };
+        let field = pos.checked_sub(1).and_then(|i| values.get(i));
+        vars[slot] = match (v.kind, field) {
+            (VarKind::String, Some(Field::Text(t))) => Val::Str(t.clone()),
+            (VarKind::String, Some(Field::Number(n))) => Val::Str(super::run::format_number(*n)),
+            (VarKind::String, None) => Val::Str(String::new()),
+            (VarKind::Numeric, Some(Field::Number(n))) => Val::Num(*n),
+            (VarKind::Numeric, None) => Val::Num(0.0),
+            (VarKind::Numeric, Some(Field::Text(t))) => {
+                // Copied only when a separator has to go or to change.
+                let mut s = std::borrow::Cow::Borrowed(t.trim());
+                if !thousand.is_empty() && thousand != decimal && s.contains(thousand.as_str()) {
+                    s = s.replace(&thousand, "").into();
+                }
+                if !decimal.is_empty() && decimal != "." && s.contains(decimal.as_str()) {
+                    s = s.replace(&decimal, ".").into();
+                }
+                if s.is_empty() {
+                    Val::Num(0.0)
+                } else {
+                    match s.parse::<f64>() {
+                        Ok(n) => Val::Num(n),
+                        Err(_) => {
+                            return Err(format!("Cannot convert field number {pos}, value {t} to a real number."))
+                        }
+                    }
+                }
+            }
+        };
+    }
+    Ok(())
+}
+
+/// Records of an MDX view used as a data source, like the reference server's:
+/// one per cell of its cellset, in cellset order (the first axis varying
+/// fastest); fields are the members of the cell's tuple, axis by axis (the
+/// slicer's last), then the value. Zero and consolidated cells are
+/// included (`NON EMPTY` in the query removes empty ones); the view
+/// extract settings do not apply.
+fn mdx_view_records(model: &Model, mdx: &str) -> Result<Vec<Record>, String> {
+    let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
+    let r = saltydb_core::mdx::execute(
+        model,
+        &q,
+        saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() },
+        &saltydb_core::mdx::AllowAll,
+    )
+    .map_err(|e| e.to_string())?;
+    // The query's axes, then the slicer axis when there is one.
+    let (query_axes, slicer) = r.axes.split_at(q.axes.len().min(r.axes.len()));
+    let slicer: Vec<saltydb_core::mdx::TupleMember<'_>> =
+        slicer.iter().filter_map(|a| a.tuples.first()).flat_map(|t| t.iter()).collect();
+    let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len()).collect();
+    let mut out = Vec::with_capacity(r.cells.len());
+    for n in 0..r.cells.len() {
+        let mut fields: Vec<String> = Vec::new();
+        let mut rest = n;
+        for (a, size) in query_axes.iter().zip(&sizes) {
+            let i = rest % size.max(&1);
+            rest /= size.max(&1);
+            if let Some(t) = a.tuples.get(i) {
+                fields.extend(t.iter().map(|m| m.name.to_string()));
+            }
+        }
+        fields.extend(slicer.iter().map(|m| m.name.to_string()));
+        let mut values: Vec<Field> = fields.into_iter().map(Field::Text).collect();
+        // (The value alone: no cell is put together for it.)
+        values.push(match r.cells.value(n) {
+            Some(CellValue::String(t)) => Field::Text(t),
+            Some(CellValue::Number(x)) => Field::Number(x),
+            None => Field::Number(0.0),
+        });
+        out.push(Record { line: n + 1, values });
+    }
+    Ok(out)
+}
+
+/// The leaf cells of an MDX view that hold a value no rule gives
+/// (`ViewZeroOut`).
+pub(crate) fn mdx_view_leaves(
+    model: &Model,
+    cube: &Cube,
+    mdx: &str,
+) -> Result<Vec<(Vec<ElementId>, CellValue)>, String> {
+    let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
+    let opts = saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() };
+    let r = saltydb_core::mdx::execute(model, &q, opts, &saltydb_core::mdx::AllowAll).map_err(|e| e.to_string())?;
+    let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
+    let (query_axes, slicer) = r.axes.split_at(q.axes.len().min(r.axes.len()));
+    let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len().max(1)).collect();
+    let mut out = Vec::new();
+    'cells: for n in 0..r.cells.len() {
+        let empty = match r.cells.value(n) {
+            Some(CellValue::Number(x)) => x == 0.0,
+            Some(CellValue::String(t)) => t.is_empty(),
+            None => true,
+        };
+        if empty {
+            continue;
+        }
+        let mut coords: Vec<Option<ElementId>> = vec![None; dims.len()];
+        let mut rest = n;
+        let mut places = Vec::with_capacity(r.axes.len());
+        for size in &sizes {
+            places.push(rest % size);
+            rest /= size;
+        }
+        places.resize(r.axes.len(), 0);
+        for (a, i) in query_axes.iter().chain(slicer).zip(places) {
+            for m in a.tuples.get(i).into_iter().flat_map(|t| t.iter().collect::<Vec<_>>()) {
+                let Some(at) = dims.iter().position(|d| saltydb_core::name::names_equal(d.name(), m.dimension.name()))
+                else {
+                    continue;
+                };
+                // (A calculated member is no element.)
+                let Ok(id) = dims[at].lookup(&m.hierarchy, &m.name) else { continue 'cells };
+                coords[at] = Some(id);
+            }
+        }
+        let Some(coords) = coords.into_iter().collect::<Option<Vec<ElementId>>>() else { continue };
+        if coords.iter().zip(dims.iter()).any(|(e, d)| d.element_type(*e) == ElementType::Consolidated)
+            || model.rule_applies(cube, &coords).map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        out.extend(r.cells.value(n).map(|v| (coords, v)));
+    }
+    Ok(out)
+}
+
+/// The cells a view extracts, in the view's order.
+pub(crate) enum ViewCells {
+    Listed(Vec<(Vec<ElementId>, CellValue)>),
+    /// Stored cells by their place in the view (the place of a cell among
+    /// all combinations of the view's members, which names its
+    /// coordinates): 16 bytes a numeric cell, where a cell listed with its
+    /// coordinates took 117. A source of a hundred million cells is held
+    /// while its process runs.
+    Placed {
+        members: Vec<Vec<ElementId>>,
+        numbers: Vec<(u64, f64)>,
+        texts: Vec<(u64, String)>,
+    },
+}
+
+/// The coordinates of a place in a view of these members.
+fn coords_at(members: &[Vec<ElementId>], mut place: u64, coords: &mut [ElementId]) {
+    for (c, m) in coords.iter_mut().zip(members).rev() {
+        *c = m[(place % m.len() as u64) as usize];
+        place /= m.len() as u64;
+    }
+}
+
+pub(crate) struct ViewCellIter {
+    listed: std::vec::IntoIter<(Vec<ElementId>, CellValue)>,
+    members: Vec<Vec<ElementId>>,
+    numbers: std::iter::Peekable<std::vec::IntoIter<(u64, f64)>>,
+    texts: std::iter::Peekable<std::vec::IntoIter<(u64, String)>>,
+}
+
+impl Iterator for ViewCellIter {
+    type Item = (Vec<ElementId>, CellValue);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(cell) = self.listed.next() {
+            return Some(cell);
+        }
+        // Numbers and strings, each in the view's order, in turn.
+        let number = match (self.numbers.peek(), self.texts.peek()) {
+            (Some((n, _)), Some((t, _))) => n < t,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return None,
+        };
+        let (place, value) = if number {
+            let (place, n) = self.numbers.next()?;
+            (place, CellValue::Number(n))
+        } else {
+            let (place, s) = self.texts.next()?;
+            (place, CellValue::String(s))
+        };
+        let mut coords = vec![0; self.members.len()];
+        coords_at(&self.members, place, &mut coords);
+        Some((coords, value))
+    }
+}
+
+impl IntoIterator for ViewCells {
+    type Item = (Vec<ElementId>, CellValue);
+    type IntoIter = ViewCellIter;
+
+    fn into_iter(self) -> ViewCellIter {
+        let (listed, members, numbers, texts) = match self {
+            ViewCells::Listed(cells) => (cells, Vec::new(), Vec::new(), Vec::new()),
+            ViewCells::Placed { members, numbers, texts } => (Vec::new(), members, numbers, texts),
+        };
+        ViewCellIter {
+            listed: listed.into_iter(),
+            members,
+            numbers: numbers.into_iter().peekable(),
+            texts: texts.into_iter().peekable(),
+        }
+    }
+}
+
+/// Cells of a view read in one block.
+const EXTRACT_BLOCK: usize = 1 << 16;
+
+/// The cells a view extracts: every combination of its subsets' members
+/// (all members for dimensions it does not mention), in cube dimension
+/// order with the last dimension varying fastest. `ex`: what to leave out
+/// (the view's own settings when `None`).
+///
+/// What is left out decides how the cells are found. Empty and
+/// consolidated cells left out (the settings a view starts with): the
+/// cells that can hold a value are listed, from the stored cells and from
+/// what the rules for leaves can give, and only those are read; the view's
+/// combinations are never walked (a view of every element of a cube's
+/// dimensions has more combinations than can be walked, and nearly all
+/// are empty). Otherwise the combinations are walked, the leaves alone
+/// when consolidated cells are left out.
+///
+/// With consolidated cells left out, a consolidated coordinate still gives
+/// the string stored at it (not an empty one), unless the view says to
+/// leave those out too.
+pub(crate) fn view_cells(
+    model: &Model,
+    cube: &Arc<Cube>,
+    view: &str,
+    ex: Option<ViewExtract>,
+) -> Result<ViewCells, String> {
+    use saltydb_core::view::ViewKind;
+    let v = model.view(cube, view).map_err(|_| format!("View \"{view}\" not found"))?;
+    let ViewKind::Native(nv) = &v.kind else {
+        return Err("MDX views are not supported as data sources yet".into());
+    };
+    let ex = ex.unwrap_or(nv.extract);
+    let dims = model.cube_dimensions(cube).map_err(|e| e.to_string())?;
+    let entries: Vec<&saltydb_core::view::ViewAxis> =
+        nv.columns.iter().chain(&nv.rows).chain(nv.titles.iter().map(|t| &t.axis)).collect();
+    let mut members: Vec<Vec<ElementId>> = Vec::with_capacity(dims.len());
+    for d in &dims {
+        let h = d.default_hierarchy().ok_or("dimension has no hierarchy")?;
+        // (In the order of the elements, each once, whatever the order of
+        // the subset: as on the reference server.)
+        let mut list: Vec<ElementId> = match entries.iter().find(|e| e.dimension.eq_ignore_ascii_case(d.name())) {
+            Some(e) => axis_members(model, e).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect(),
+            None => h.members().collect(),
+        };
+        list.sort_by_cached_key(|e| h.index_of(*e));
+        list.dedup();
+        members.push(list);
+    }
+    let n = dims.len();
+    let has_rules = model.cube_rules(cube).is_some();
+    let order = Order::new(&members);
+    if !(ex.skip_zeroes && ex.skip_calcs) {
+        return walk(model, cube, &dims, &members, &order, ex, has_rules);
+    }
+    let mut found = Found::new(order.fits);
+    if !has_rules || ex.skip_rule_values {
+        // Only stored cells can hold a value: taken with their values in
+        // one pass, put in the view's order by their places, and read no
+        // second time (a rule can only take a stored cell out of the
+        // extract here, which asking whether one applies tells).
+        // (The numbers of the view's region only, found by the key ranges
+        // its members allow: a view of one month of a cube of ten years
+        // visited the ten years. A position asking for most of its
+        // dimension is left open; what is outside is dropped by its place.)
+        let region: Vec<Option<Vec<ElementId>>> = members
+            .iter()
+            .zip(dims.iter())
+            .map(|(m, d)| {
+                (m.len() * 2 < d.id_capacity()).then(|| {
+                    let mut ids = m.clone();
+                    ids.sort_unstable();
+                    ids
+                })
+            })
+            .collect();
+        cube.with_store(|s| {
+            s.for_each_number_in(&region, |k, v| {
+                if v != 0.0 {
+                    found.number(&order, k, v);
+                }
+            });
+            s.for_each_text(|k, v| {
+                if !v.is_empty() {
+                    found.text(&order, k, v);
+                }
+            });
+        });
+        let mut coords = vec![0 as ElementId; n];
+        let mut failed: Option<String> = None;
+        found.retain(&members, &mut coords, |coords, text| {
+            if failed.is_some() {
+                return false;
+            }
+            if consolidated(&dims, coords) && !(text && !ex.skip_consolidated_strings) {
+                return false;
+            }
+            match model.rule_applies(cube, coords) {
+                _ if !has_rules => true,
+                Ok(rule) => !rule,
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    false
+                }
+            }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        return Ok(found.cells(members));
+    }
+    // Rules give cells too: the leaves that can hold a value are listed
+    // (stored numbers, and what the statements for leaves can give from
+    // the cells they read), and read in blocks. (Every combination of the
+    // view's members was read, one cell at a time, the consolidated ones
+    // computed to be left out: a view of all elements of a cube with rules
+    // was refused past 20 million combinations.)
+    let region: Vec<rustc_hash::FxHashSet<ElementId>> =
+        members.iter().zip(dims.iter()).map(|(m, d)| leaves_of(m, d).into_iter().collect()).collect();
+    let mut read = |keys: &[ElementId]| -> saltydb_core::error::Result<()> {
+        for block in keys.chunks(EXTRACT_BLOCK * n.max(1)) {
+            saltydb_core::cancel::check()?;
+            let refs: Vec<&[ElementId]> = block.chunks_exact(n.max(1)).collect();
+            for (k, value) in refs.iter().zip(model.read_many(cube, &refs)?) {
+                match value {
+                    CellValue::Number(x) if x != 0.0 => found.number(&order, k, x),
+                    CellValue::String(s) if !s.is_empty() => found.text(&order, k, &s),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    };
+    if !saltydb_core::rules::nonempty_leaves(model, cube, &region, &mut read).map_err(|e| e.to_string())? {
+        // (Not to be listed: a statement gives values whatever the data.)
+        return walk(model, cube, &dims, &members, &order, ex, has_rules);
+    }
+    // Stored strings: at leaves (the list holds numbers and what rules
+    // give), and at consolidated coordinates.
+    let mut stored: Vec<ElementId> = Vec::new();
+    cube.with_store(|s| {
+        s.for_each_text(|k, v| {
+            let wanted = !consolidated(&dims, k) || !ex.skip_consolidated_strings;
+            if !v.is_empty() && k.len() == n && wanted && order.index(k).is_some() {
+                stored.extend_from_slice(k);
+            }
+        })
+    });
+    read(&stored).map_err(|e| e.to_string())?;
+    Ok(found.cells(members))
+}
+
+fn consolidated(dims: &[Arc<saltydb_core::dimension::Dimension>], coords: &[ElementId]) -> bool {
+    coords.iter().zip(dims).any(|(e, d)| d.element_type(*e) == ElementType::Consolidated)
+}
+
+fn leaves_of(members: &[ElementId], d: &saltydb_core::dimension::Dimension) -> Vec<ElementId> {
+    members.iter().copied().filter(|e| d.element_type(*e) != ElementType::Consolidated).collect()
+}
+
+/// Where a cell stands among the combinations of a view's members.
+struct Order {
+    pos: Vec<HashMap<ElementId, usize>>,
+    sizes: Vec<u64>,
+    /// Whether the number of combinations fits one number (a view of every
+    /// element of a dozen large dimensions does not).
+    fits: bool,
+}
+
+impl Order {
+    fn new(members: &[Vec<ElementId>]) -> Order {
+        Order {
+            pos: members.iter().map(|m| m.iter().enumerate().map(|(i, e)| (*e, i)).collect()).collect(),
+            sizes: members.iter().map(|m| m.len() as u64).collect(),
+            fits: members.iter().try_fold(1u64, |all, m| all.checked_mul(m.len() as u64)).is_some(),
+        }
+    }
+
+    /// The cell's member indexes, or `None` for a cell outside the view.
+    fn index(&self, k: &[ElementId]) -> Option<Vec<u32>> {
+        if k.len() != self.pos.len() {
+            return None;
+        }
+        k.iter().zip(&self.pos).map(|(e, p)| p.get(e).map(|i| *i as u32)).collect()
+    }
+
+    /// The cell's place as one number (only where `fits`).
+    fn place(&self, k: &[ElementId]) -> Option<u64> {
+        if k.len() != self.pos.len() {
+            return None;
+        }
+        let mut place = 0u64;
+        for ((e, p), size) in k.iter().zip(&self.pos).zip(&self.sizes) {
+            place = place * size + *p.get(e)? as u64;
+        }
+        Some(place)
+    }
+}
+
+/// The cells found for a view, to be put in its order: by place, 16 bytes
+/// a number, or, where places do not fit a number, by member indexes.
+struct Found {
+    fits: bool,
+    numbers: Vec<(u64, f64)>,
+    texts: Vec<(u64, String)>,
+    wide: Vec<(Vec<u32>, Vec<ElementId>, CellValue)>,
+}
+
+impl Found {
+    fn new(fits: bool) -> Found {
+        Found { fits, numbers: Vec::new(), texts: Vec::new(), wide: Vec::new() }
+    }
+
+    fn number(&mut self, order: &Order, k: &[ElementId], v: f64) {
+        if self.fits {
+            self.numbers.extend(order.place(k).map(|p| (p, v)));
+        } else if let Some(i) = order.index(k) {
+            self.wide.push((i, k.to_vec(), CellValue::Number(v)));
+        }
+    }
+
+    fn text(&mut self, order: &Order, k: &[ElementId], v: &str) {
+        if self.fits {
+            self.texts.extend(order.place(k).map(|p| (p, v.to_string())));
+        } else if let Some(i) = order.index(k) {
+            self.wide.push((i, k.to_vec(), CellValue::String(v.to_string())));
+        }
+    }
+
+    /// Keeps the cells `keep` passes (their coordinates, and whether it is
+    /// a string).
+    fn retain(
+        &mut self,
+        members: &[Vec<ElementId>],
+        coords: &mut [ElementId],
+        mut keep: impl FnMut(&[ElementId], bool) -> bool,
+    ) {
+        self.numbers.retain(|(place, _)| {
+            coords_at(members, *place, coords);
+            keep(coords, false)
+        });
+        self.texts.retain(|(place, _)| {
+            coords_at(members, *place, coords);
+            keep(coords, true)
+        });
+        self.wide.retain(|(_, k, v)| keep(k, matches!(v, CellValue::String(_))));
+    }
+
+    /// The cells in the view's order, each once.
+    fn cells(mut self, members: Vec<Vec<ElementId>>) -> ViewCells {
+        if !self.fits {
+            self.wide.sort_by(|a, b| a.0.cmp(&b.0));
+            self.wide.dedup_by(|a, b| a.0 == b.0);
+            return ViewCells::Listed(self.wide.into_iter().map(|(_, k, v)| (k, v)).collect());
+        }
+        self.numbers.sort_unstable_by_key(|(place, _)| *place);
+        self.numbers.dedup_by_key(|(place, _)| *place);
+        self.texts.sort_by_key(|(place, _)| *place);
+        self.texts.dedup_by_key(|(place, _)| *place);
+        self.numbers.shrink_to_fit();
+        ViewCells::Placed { members, numbers: self.numbers, texts: self.texts }
+    }
+}
+
+/// The cells of a view by walking the combinations of its members (see
+/// `view_cells`), read in blocks: the leaves alone when consolidated cells
+/// are left out (every combination was read, the totals computed and then
+/// left out), with the strings stored at consolidated coordinates.
+fn walk(
+    model: &Model,
+    cube: &Arc<Cube>,
+    dims: &[Arc<saltydb_core::dimension::Dimension>],
+    members: &[Vec<ElementId>],
+    order: &Order,
+    ex: ViewExtract,
+    has_rules: bool,
+) -> Result<ViewCells, String> {
+    let walked: Vec<Vec<ElementId>> =
+        if ex.skip_calcs { members.iter().zip(dims).map(|(m, d)| leaves_of(m, d)).collect() } else { members.to_vec() };
+    let total = walked.iter().try_fold(1usize, |acc, m| acc.checked_mul(m.len()));
+    if total.is_none_or(|t| t > MAX_SET_TUPLES) {
+        return Err(format!("the view has more than {MAX_SET_TUPLES} cells to walk"));
+    }
+    let empty = |value: &CellValue| match value {
+        CellValue::Number(n) => *n == 0.0,
+        CellValue::String(s) => s.is_empty(),
+    };
+    let mut out: Vec<(Vec<ElementId>, CellValue)> = Vec::new();
+    if !walked.iter().any(Vec::is_empty) {
+        let mut idx = vec![0usize; walked.len()];
+        let mut block: Vec<Vec<ElementId>> = Vec::with_capacity(EXTRACT_BLOCK.min(total.unwrap_or(0)));
+        let mut done = false;
+        while !done {
+            saltydb_core::cancel::check().map_err(|e| e.to_string())?;
+            while !done && block.len() < EXTRACT_BLOCK {
+                block.push(idx.iter().zip(&walked).map(|(i, m)| m[*i]).collect());
+                let mut k = walked.len();
+                loop {
+                    if k == 0 {
+                        done = true;
+                        break;
+                    }
+                    k -= 1;
+                    idx[k] += 1;
+                    if idx[k] < walked[k].len() {
+                        break;
+                    }
+                    idx[k] = 0;
+                }
+            }
+            if ex.skip_rule_values && has_rules {
+                // Without what rules give: a cell a rule gives is left
+                // out, and a total is the sum of what is stored beneath it
+                // (as on the reference server; it was read with the rule
+                // values the extract leaves out).
+                for coords in block.drain(..) {
+                    if model.rule_applies(cube, &coords).map_err(|e| e.to_string())? {
+                        continue;
+                    }
+                    let value = model.read_cell_plain(cube, &coords).map_err(|e| e.to_string())?;
+                    if !(ex.skip_zeroes && empty(&value)) {
+                        out.push((coords, value));
+                    }
+                }
+            } else {
+                let refs: Vec<&[ElementId]> = block.iter().map(Vec::as_slice).collect();
+                let values = model.read_many(cube, &refs).map_err(|e| e.to_string())?;
+                for (coords, value) in block.drain(..).zip(values) {
+                    if !(ex.skip_zeroes && empty(&value)) {
+                        out.push((coords, value));
+                    }
+                }
+            }
+            if ex.skip_consolidated_strings && !ex.skip_calcs {
+                out.retain(|(coords, value)| !(matches!(value, CellValue::String(_)) && consolidated(dims, coords)));
+            }
+        }
+    }
+    // The strings stored at consolidated coordinates, in their places (as
+    // the model reads them: a rule may lie over one).
+    if ex.skip_calcs && !ex.skip_consolidated_strings {
+        let mut at_totals: Vec<Vec<ElementId>> = Vec::new();
+        cube.with_store(|s| {
+            s.for_each_text(|k, v| {
+                if !v.is_empty() && consolidated(dims, k) && order.index(k).is_some() {
+                    at_totals.push(k.to_vec());
+                }
+            })
+        });
+        if !at_totals.is_empty() {
+            let mut indexed: Vec<(Vec<u32>, (Vec<ElementId>, CellValue))> =
+                out.into_iter().filter_map(|c| order.index(&c.0).map(|i| (i, c))).collect();
+            for k in at_totals {
+                let (value, rule) = model.read_cell_ex(cube, &k).map_err(|e| e.to_string())?;
+                if matches!(&value, CellValue::String(s) if !s.is_empty()) && !(ex.skip_rule_values && rule) {
+                    if let Some(i) = order.index(&k) {
+                        indexed.push((i, (k, value)));
+                    }
+                }
+            }
+            indexed.sort_by(|a, b| a.0.cmp(&b.0));
+            out = indexed.into_iter().map(|(_, c)| c).collect();
+        }
+    }
+    Ok(ViewCells::Listed(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cells held by their place in a view come out in the view's order,
+    /// numbers and strings in turn, each with the coordinates its place
+    /// names (the last dimension turning fastest).
+    #[test]
+    fn placed_cells_come_out_in_the_views_order() {
+        let members = vec![vec![7, 3], vec![10, 20, 30], vec![5, 6]];
+        // Places: ((first * 3) + second) * 2 + third.
+        let cells = ViewCells::Placed {
+            members,
+            numbers: vec![(0, 1.5), (3, 2.5), (11, 3.5)],
+            texts: vec![(1, "a".into()), (6, "b".into())],
+        };
+        let got: Vec<(Vec<ElementId>, CellValue)> = cells.into_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                (vec![7, 10, 5], CellValue::Number(1.5)),
+                (vec![7, 10, 6], CellValue::String("a".into())),
+                (vec![7, 20, 6], CellValue::Number(2.5)),
+                (vec![3, 10, 5], CellValue::String("b".into())),
+                (vec![3, 30, 6], CellValue::Number(3.5)),
+            ]
+        );
+        let listed = ViewCells::Listed(vec![(vec![1, 2], CellValue::Number(4.0))]);
+        assert_eq!(listed.into_iter().count(), 1);
+    }
+
+    #[test]
+    fn delimited_fields() {
+        assert_eq!(split_delimited("a2,\"7\",y y", ",", "\""), ["a2", "7", "y y"]);
+        assert_eq!(split_delimited("a2;\"x;y\"", ";", "\""), ["a2", "x;y"]);
+        assert_eq!(split_delimited("\"say \"\"hi\"\"\",b", ",", "\""), ["say \"hi\"", "b"]);
+        assert_eq!(split_fixed("abc  12", &[(1, 3), (6, 7)]), ["abc", "12"]);
+        // Spaces are the field's; past the line's end, nothing.
+        assert_eq!(split_fixed(" b  e", &[(1, 3), (4, 5), (5, 9)]), [" b ", " e", "e"]);
+        // The bytes between two fields are a column (the reference server's).
+        let columns = fixed_columns(&[(1, 2), (3, 5), (7, 7)]);
+        assert_eq!(columns, [(1, 2), (3, 5), (6, 6), (7, 7)]);
+        assert_eq!(split_fixed("AB123 x", &columns), ["AB", "123", " ", "x"]);
+        assert_eq!(fixed_columns(&[(4, 5), (0, 2), (3, 2), (1, 3)]), [(1, 3), (4, 5)]);
+    }
+}

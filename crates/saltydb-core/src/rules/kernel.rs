@@ -1,0 +1,1395 @@
+//! The kernels: rule expressions evaluated over blocks of leaves from
+//! tables made once per block, with the cells they keep.
+
+use super::*;
+
+/// Rounds a block of leaves is evaluated in (see `leaf_values`): all but
+/// the last ask for the large totals they read instead of reading them. A
+/// cell stops at the first total it has to ask for, so a chain of totals
+/// read through totals (a cash cycle over day metrics over quarter-end
+/// months over ledger totals) needs a round per link; a round that asks for
+/// nothing ends the loop. (Three rounds left 6,900 totals of such a grid to
+/// be read one by one in the last: 1.26 s, now 0.19.)
+pub(super) const KERNEL_FETCH_ROUNDS: usize = 8;
+/// Totals given by a statement that send a block to the kernels however
+/// small it is (see `read_many_inner`).
+pub(super) const KERNEL_MIN_GIVEN: usize = 16;
+/// Large totals a kernel reads by itself before it asks for the rest
+/// together (a pool read by every leaf is one total, not worth a round).
+pub(super) const KERNEL_FETCH_AFTER: u32 = 4;
+
+/// Values of sub-expressions over dimension elements a kernel keeps.
+pub(super) const KERNEL_FOREIGN_VALUES: usize = 1 << 18;
+
+/// Leaves evaluated at a time.
+pub(super) const KERNEL_BLOCK: usize = 1 << 18;
+
+/// Rule cells a kernel follows through other rule cells before it gives up
+/// (a rule that leads back to itself). Its stack grows on the heap.
+pub(super) const KERNEL_DEPTH: u32 = 16_384;
+/// Rule cells a kernel remembers per generation (see `MEMO_CELLS`).
+pub(super) const KERNEL_MEMO_CELLS: usize = 1 << 20;
+/// Largest dimension a kernel keeps per-element tables for.
+pub(super) const KERNEL_TABLE_ELEMENTS: usize = 1 << 22;
+
+/// A per-element value not worked out yet, and one that is not a number
+/// (NaN payloads no computation produces).
+pub(super) const VALUE_UNSET: u64 = 0x7FF8_0000_0000_0001;
+pub(super) const VALUE_NONE: u64 = 0x7FF8_0000_0000_0002;
+/// A total whose statements fall through: the sum of its leaves.
+pub(super) const VALUE_SUM: u64 = 0x7FF8_0000_0000_0003;
+/// A per-element target not worked out yet, and one that names no element.
+pub(super) const TARGET_UNSET: u32 = u32::MAX - 1;
+pub(super) const TARGET_NONE: u32 = u32::MAX;
+
+/// A per-element expression and its values by element, filled on first use.
+pub(super) struct ValueTable<'a> {
+    pub(super) pos: usize,
+    pub(super) expr: &'a CExpr,
+    pub(super) slots: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU64>>,
+}
+
+/// One argument of a `DB` reference a kernel can follow.
+pub(super) enum DbArgPlan<'a> {
+    /// `!dim` of a position of the reading cube over the same dimension.
+    Keep(usize),
+    /// A leaf named literally.
+    Fixed(ElementId),
+    /// A per-element expression: the element it names, by element.
+    Table(u64, std::sync::OnceLock<Vec<std::sync::atomic::AtomicU32>>),
+    /// `IF(condition, a, b)`: the condition evaluated per cell picks one
+    /// (`DB('Price List', !Year, IF(closed, 'Actual', !Version), ...)`).
+    Choose(&'a CExpr, Box<DbArgPlan<'a>>, Box<DbArgPlan<'a>>),
+}
+
+/// A `DB` reference a kernel can follow: the cube (an index into the
+/// kernel set) and its arguments.
+pub(super) struct DbPlan<'a> {
+    pub(super) target: usize,
+    pub(super) args: Vec<DbArgPlan<'a>>,
+}
+
+/// A cube the rules lead to, with its cells held for the kernels.
+pub(super) struct KernelSource {
+    pub(super) cube: Arc<Cube>,
+    pub(super) compiled: Option<Arc<std::result::Result<Compiled, RuleError>>>,
+    pub(super) dims: Vec<Arc<Dimension>>,
+    pub(super) detached: crate::store::DetachedView,
+    /// Cells as they were (see `KernelSet::new`).
+    pub(super) before: Option<Arc<crate::store::Overlay>>,
+}
+
+/// Most other cubes kernels follow `DB` references into.
+pub(super) const KERNEL_SOURCES: usize = 16;
+
+/// The cubes a cube's rules lead to (local, with rules that compile or
+/// none), with their cells as this thread reads them.
+pub(super) fn kernel_sources(model: &Model, cube: &Cube, compiled: &Compiled) -> Vec<KernelSource> {
+    if !reads_here(model, cube, Some(compiled)) {
+        return Vec::new();
+    }
+    let Some(reach) = reach(model, cube, compiled) else { return Vec::new() };
+    if reach.cubes.len() > KERNEL_SOURCES {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in &reach.cubes {
+        let Ok(other) = model.cube(name) else { continue };
+        if std::ptr::eq(&**other, cube) || other.attribute_dimension().is_some() {
+            continue;
+        }
+        let Ok(dims) = model.cube_dims(other) else { continue };
+        let compiled = model.cube_rules(other).map(|r| r.compiled(model, other)).filter(|c| c.is_ok());
+        out.push(KernelSource {
+            cube: other.clone(),
+            compiled,
+            dims: dims.to_vec(),
+            detached: other.detached_view(),
+            before: None,
+        });
+    }
+    out
+}
+
+/// What the kernels of one consolidation share for one cube: its cells,
+/// what its rules' dimension functions give per element (worked out once,
+/// by whichever thread needs it first), and the `DB` references they can
+/// follow.
+pub(super) struct KernelTables<'a> {
+    pub(super) model: &'a Model,
+    pub(super) cube: &'a Cube,
+    /// None: the cube has no (compiling) rules.
+    pub(super) compiled: Option<&'a Compiled>,
+    pub(super) dims: &'a [Arc<Dimension>],
+    pub(super) detached: &'a crate::store::DetachedView,
+    /// Cells as they were, written over the view (to evaluate leaves as of
+    /// an earlier version).
+    pub(super) before: Option<&'a Arc<crate::store::Overlay>>,
+    pub(super) values: FxHashMap<u64, ValueTable<'a>>,
+    /// `DB` references a kernel can follow, by node address.
+    pub(super) db: FxHashMap<usize, DbPlan<'a>>,
+    /// Sub-expressions a kernel leaves to the general evaluation, by node
+    /// address: text and functions over dimension elements (`false`), or
+    /// over text cells too (`true`). See [`KernelTables::foreign`].
+    pub(super) foreign: FxHashMap<usize, bool>,
+    /// Every cube is read here (no router to other nodes): cells may be
+    /// left to the general evaluation, which the kernels' threads run
+    /// without the router.
+    pub(super) local: bool,
+    /// Totals of this cube too large for a kernel to walk that leaves
+    /// asked for, and those read for them since (see `KernelSet::fetch`).
+    pub(super) wanted: parking_lot::Mutex<FxHashSet<Box<[ElementId]>>>,
+    pub(super) fetched: parking_lot::RwLock<FxHashMap<Box<[ElementId]>, f64>>,
+    /// Totals of this cube's stored cells the kernels walked (a cube
+    /// without rules, as a lookup cube is): a kernel is made for every part
+    /// of a block, and each summed the totals its leaves read again. (Not
+    /// those of a cube with rules: which kernel works a total out would
+    /// then show in the work counted.)
+    pub(super) summed: parking_lot::RwLock<FxHashMap<Box<[ElementId]>, f64>>,
+    /// What the kernels' cells are kept with the cube under (see
+    /// `KeptCells`), worked out here, on the thread that reads at the
+    /// snapshot: the kernels of large blocks run on threads of their own,
+    /// which have none, and kept nothing.
+    pub(super) kept: Option<(u64, u64, u64)>,
+    /// Whether the kernels add the cells they worked out to those kept
+    /// with the cube when they are done (see `KernelSet::giving`).
+    pub(super) give: std::sync::atomic::AtomicBool,
+    /// How the address of a cell of more than six positions packs into
+    /// 128 bits, where the ids of the cube's dimensions fit (see
+    /// `memo_key`).
+    pub(super) packing: Option<keyset::Packing>,
+}
+
+/// The tables of a cube and of every cube its rules lead to (index 0: the
+/// cube itself).
+pub(super) struct KernelSet<'a> {
+    pub(super) tables: Vec<KernelTables<'a>>,
+}
+
+impl<'a> KernelSet<'a> {
+    pub(super) fn new(
+        model: &'a Model,
+        cube: &'a Cube,
+        compiled: &'a Compiled,
+        dims: &'a [Arc<Dimension>],
+        detached: &'a crate::store::DetachedView,
+        sources: &'a [KernelSource],
+        before: Option<&'a Arc<crate::store::Overlay>>,
+    ) -> Self {
+        // With `before` (the cube's cells as they were), the sources' cells
+        // as they were too.
+        let mut tables = vec![KernelTables::new(model, cube, Some(compiled), dims, detached, before)];
+        for s in sources {
+            let compiled = s.compiled.as_deref().and_then(|c| c.as_ref().ok());
+            let was = before.and(s.before.as_ref());
+            tables.push(KernelTables::new(model, &s.cube, compiled, &s.dims, &s.detached, was));
+        }
+        let names: Vec<(NameKey, usize)> =
+            tables.iter().enumerate().map(|(i, t)| (NameKey::new(t.cube.name()), i)).collect();
+        let all_dims: Vec<&'a [Arc<Dimension>]> = tables.iter().map(|t| t.dims).collect();
+        for t in tables.iter_mut() {
+            if let Some(c) = t.compiled {
+                for st in &c.statements {
+                    t.index(&st.expr, &names, &all_dims);
+                }
+            }
+        }
+        KernelSet { tables }
+    }
+
+    /// Kernels evaluating this many leaves or more read the cells kept
+    /// with the cube but do not add theirs: what one slice works out is kept
+    /// as the slice, and pouring each thread's remembered cells into the
+    /// shared maps (a running balance's 2.85M leaves on 11 threads: 121
+    /// kernels, up to a million cells each) took 0.43 s of 2.0.
+    pub(super) fn giving(self, leaves: usize) -> Self {
+        if leaves >= KEEP_GIVEN_BELOW {
+            for t in &self.tables {
+                t.give.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self
+    }
+
+    /// Reads the totals the kernels asked for, those of a cube together:
+    /// one pass over the leaves under all of them. (A ledger taking each
+    /// month's sales of each company from a sales cube read 1,500 totals
+    /// one at a time, each listing and evaluating its own few hundred
+    /// leaves: 3.2 s where one pass over all of them takes a fraction.)
+    /// Whether any was read.
+    pub(super) fn fetch(&self) -> bool {
+        let mut any = false;
+        for t in &self.tables {
+            let mut wanted: Vec<Box<[ElementId]>> = std::mem::take(&mut *t.wanted.lock()).into_iter().collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            wanted.sort_unstable_by(|a, b| keyset::key_cmp(a, b));
+            let cells: Vec<&[ElementId]> = wanted.iter().map(|c| &**c).collect();
+            // (An error is left to the read of the one cell it is in.)
+            let Ok(values) = t.model.read_many(t.cube, &cells) else { continue };
+            let mut fetched = t.fetched.write();
+            for (c, v) in wanted.iter().zip(values) {
+                if let CellValue::Number(v) = v {
+                    fetched.insert(c.clone(), v);
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+}
+
+impl<'a> KernelTables<'a> {
+    pub(super) fn new(
+        model: &'a Model,
+        cube: &'a Cube,
+        compiled: Option<&'a Compiled>,
+        dims: &'a [Arc<Dimension>],
+        detached: &'a crate::store::DetachedView,
+        before: Option<&'a Arc<crate::store::Overlay>>,
+    ) -> Self {
+        KernelTables {
+            model,
+            cube,
+            compiled,
+            dims,
+            detached,
+            before,
+            values: FxHashMap::default(),
+            db: FxHashMap::default(),
+            foreign: FxHashMap::default(),
+            local: reads_here(model, cube, compiled),
+            wanted: Default::default(),
+            fetched: Default::default(),
+            summed: Default::default(),
+            kept: None,
+            give: std::sync::atomic::AtomicBool::new(true),
+            packing: (dims.len() > 6)
+                .then(|| {
+                    let bits: Vec<u8> = dims
+                        .iter()
+                        .map(|d| (usize::BITS - d.id_capacity().saturating_sub(1).leading_zeros()).clamp(1, 32) as u8)
+                        .collect();
+                    keyset::Packing::new(dims.len(), Some(&bits))
+                })
+                .flatten(),
+        }
+        .with_kept()
+    }
+
+    pub(super) fn with_kept(mut self) -> Self {
+        // (Cells as they are, of a snapshot, with nothing written over
+        // them, and every cube here.)
+        self.kept = (|| {
+            let compiled = self.compiled?;
+            let snapshot = self.cube.snapshot_version()?;
+            if self.before.is_some() || !self.local || self.detached.has_overlay() {
+                return None;
+            }
+            let stamp = dependency_stamp(self.model, self.cube, compiled);
+            cacheable(stamp).then(|| (snapshot, stamp, rules_structure(self.model, self.cube, compiled)))
+        })();
+        self
+    }
+
+    /// Whether the general evaluation can stand in for a kernel on a
+    /// sub-expression: it reads dimension elements (text, functions, dates
+    /// put together from elements) and at most text cells, never a number a
+    /// kernel would follow. `Some(true)` when it reads text cells.
+    pub(super) fn foreign(&self, e: &CExpr) -> Option<bool> {
+        match e {
+            CExpr::Num(_) | CExpr::Str(_) | CExpr::DimElem(_) | CExpr::PerElement(..) => Some(false),
+            CExpr::Neg(x) | CExpr::Not(x) => self.foreign(x),
+            CExpr::Bin(_, a, b) => Some(self.foreign(a)? | self.foreign(b)?),
+            // (ISLEAF looks at the whole cell, an attribute rules give at
+            // cells of any cube.)
+            CExpr::Call(f, _) if !f.of_elements() => None,
+            CExpr::Call(_, args) => args.iter().try_fold(false, |cells, a| Some(cells | self.foreign(a)?)),
+            CExpr::Cell(subst, _) => self.to_text(subst).then_some(true),
+            CExpr::Db(c, args) => {
+                let CExpr::Str(n) = &**c else { return None };
+                let cube = self.model.cube(n).ok()?;
+                let dims = self.model.cube_dims(cube).ok()?;
+                if dims.len() != args.len() {
+                    return None;
+                }
+                // (Numbers too: a period number read through the attributes
+                // of an attribute, `NUMBR(DB('}ElementAttributes_Period',
+                // DB(..), 'Number'))`, sent every cell of a total to the
+                // general evaluation.)
+                for a in args {
+                    self.foreign(a)?;
+                }
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a reference to a cell is to one of text.
+    fn to_text(&self, subst: &[(usize, ElementId)]) -> bool {
+        subst.iter().any(|(p, id)| *p + 1 == self.dims.len() && self.dims[*p].element_type(*id) == ElementType::String)
+    }
+
+    pub(super) fn index(&mut self, e: &'a CExpr, names: &[(NameKey, usize)], all_dims: &[&'a [Arc<Dimension>]]) {
+        // What the kernels do not evaluate themselves (see `Kernel::expr`).
+        let asked = match e {
+            CExpr::Bin(Op::Concat | Op::SEq | Op::SNe | Op::SLt | Op::SGt | Op::SLe | Op::SGe, ..) | CExpr::Db(..) => {
+                true
+            }
+            CExpr::Cell(subst, _) => self.to_text(subst),
+            CExpr::Call(f, args) => {
+                f != "IF"
+                    && !crate::scalar::signature(f.as_str()).is_some_and(|(takes, gives)| {
+                        gives == crate::scalar::Returns::Num
+                            && args.len() <= takes.len().min(2)
+                            && takes.iter().all(|t| *t == crate::scalar::Returns::Num)
+                    })
+            }
+            _ => false,
+        };
+        if asked {
+            if let Some(cells) = self.foreign(e) {
+                self.foreign.insert(std::ptr::from_ref(e) as usize, cells);
+            }
+        }
+        match e {
+            CExpr::PerElement(id, pos, inner) => {
+                self.values.entry(*id).or_insert_with(|| ValueTable {
+                    pos: *pos,
+                    expr: inner,
+                    slots: Default::default(),
+                });
+            }
+            CExpr::Db(c, args) => {
+                let target = match &**c {
+                    CExpr::Str(n) => names.iter().find(|(k, _)| *k == NameKey::new(n)).map(|(_, i)| *i),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    let tdims = all_dims[target];
+                    if args.len() == tdims.len() {
+                        let dims = self.dims;
+                        fn arg<'a>(
+                            a: &'a CExpr,
+                            dims: &[Arc<Dimension>],
+                            tdim: &Arc<Dimension>,
+                            last: bool,
+                        ) -> Option<DbArgPlan<'a>> {
+                            match a {
+                                CExpr::DimElem(p) if Arc::ptr_eq(&dims[*p], tdim) => Some(DbArgPlan::Keep(*p)),
+                                // A leaf or a consolidation (summed from its leaves).
+                                CExpr::Str(n) => lookup(tdim, n)
+                                    .filter(|id| !last || tdim.element_type(*id) != ElementType::String)
+                                    .map(DbArgPlan::Fixed),
+                                CExpr::PerElement(id, ..) => Some(DbArgPlan::Table(*id, Default::default())),
+                                CExpr::Call(f, xs) if f == "IF" && xs.len() == 3 => Some(DbArgPlan::Choose(
+                                    &xs[0],
+                                    Box::new(arg(&xs[1], dims, tdim, last)?),
+                                    Box::new(arg(&xs[2], dims, tdim, last)?),
+                                )),
+                                _ => None,
+                            }
+                        }
+                        let plan: Option<Vec<DbArgPlan<'a>>> = args
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| arg(a, dims, &tdims[i], i + 1 == tdims.len()))
+                            .collect();
+                        if let Some(args) = plan {
+                            self.db.insert(std::ptr::from_ref(e) as usize, DbPlan { target, args });
+                        }
+                    }
+                }
+                self.index(c, names, all_dims);
+                for a in args {
+                    self.index(a, names, all_dims);
+                }
+            }
+            CExpr::Neg(x) | CExpr::Not(x) => self.index(x, names, all_dims),
+            CExpr::Bin(_, a, b) => {
+                self.index(a, names, all_dims);
+                self.index(b, names, all_dims);
+            }
+            CExpr::Call(_, args) => {
+                for a in args {
+                    self.index(a, names, all_dims);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The address a rule cell is remembered under. Beyond six positions
+    /// it is packed where it fits: an address apiece on the heap was 100
+    /// bytes a cell and more, and the kernels of a running balance over
+    /// twelve dimensions held 1.2 GB of them between them.
+    #[inline]
+    pub(super) fn memo_key(&self, coords: &[ElementId]) -> MemoKey {
+        if coords.len() > 6 {
+            if let Some(p) = &self.packing {
+                let (k, over) = p.pack(coords);
+                if !over {
+                    return MemoKey::Packed(k as u64, (k >> 64) as u64);
+                }
+            }
+        }
+        MemoKey::of(coords)
+    }
+
+    pub(super) fn eval(&self, expr: &CExpr, coords: &[ElementId]) -> Option<RV> {
+        let compiled = self.compiled?;
+        let ctx =
+            Ctx { model: self.model, cube: self.cube, compiled, dims: self.dims, coords, leaf: false, totals: None };
+        eval(&ctx, expr).ok()
+    }
+
+    /// The numeric value of a per-element expression at a cell (`None`: it
+    /// is not a number there, or has no table).
+    pub(super) fn value(&self, id: u64, coords: &[ElementId]) -> Option<f64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let t = self.values.get(&id)?;
+        let size = self.dims[t.pos].id_capacity();
+        if size > KERNEL_TABLE_ELEMENTS {
+            return None;
+        }
+        let slots = t.slots.get_or_init(|| (0..size).map(|_| AtomicU64::new(VALUE_UNSET)).collect());
+        let slot = slots.get(coords[t.pos] as usize)?;
+        let mut bits = slot.load(Ordering::Relaxed);
+        if bits == VALUE_UNSET {
+            bits = match self.eval(t.expr, coords) {
+                Some(RV::Num(n)) if n.is_nan() => f64::NAN.to_bits(),
+                Some(RV::Num(n)) => n.to_bits(),
+                _ => VALUE_NONE,
+            };
+            slot.store(bits, Ordering::Relaxed);
+        }
+        (bits != VALUE_NONE).then(|| f64::from_bits(bits))
+    }
+
+    /// The element of `dim` a per-element `DB` argument names at a cell:
+    /// `Some(None)` when it names none, `None` without a table.
+    pub(super) fn target(
+        &self,
+        dim: &Dimension,
+        id: u64,
+        slots: &std::sync::OnceLock<Vec<std::sync::atomic::AtomicU32>>,
+        coords: &[ElementId],
+    ) -> Option<Option<ElementId>> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let t = self.values.get(&id)?;
+        let size = self.dims[t.pos].id_capacity();
+        if size > KERNEL_TABLE_ELEMENTS {
+            return None;
+        }
+        let slots = slots.get_or_init(|| (0..size).map(|_| AtomicU32::new(TARGET_UNSET)).collect());
+        let slot = slots.get(coords[t.pos] as usize)?;
+        let mut found = slot.load(Ordering::Relaxed);
+        if found == TARGET_UNSET {
+            found = lookup(dim, &self.eval(t.expr, coords)?.text()).unwrap_or(TARGET_NONE);
+            slot.store(found, Ordering::Relaxed);
+        }
+        Some((found != TARGET_NONE).then_some(found))
+    }
+}
+
+/// A cell address on the stack (up to 32 dimensions).
+pub(super) struct KeyBuf {
+    pub(super) stack: [ElementId; 32],
+    pub(super) heap: Vec<ElementId>,
+    pub(super) len: usize,
+}
+
+/// A remembered rule cell's address: inline up to six positions, packed
+/// into 128 bits where the cube's ids fit (see `KernelTables::memo_key`).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum MemoKey {
+    Small([ElementId; 6], u8),
+    Packed(u64, u64),
+    Large(Box<[ElementId]>),
+}
+
+impl MemoKey {
+    #[inline]
+    pub(super) fn of(coords: &[ElementId]) -> MemoKey {
+        if coords.len() <= 6 {
+            let mut k = [0; 6];
+            k[..coords.len()].copy_from_slice(coords);
+            MemoKey::Small(k, coords.len() as u8)
+        } else {
+            MemoKey::Large(coords.into())
+        }
+    }
+}
+
+impl KeyBuf {
+    /// A key of `len` positions to fill in.
+    pub(super) fn zeroed(len: usize) -> KeyBuf {
+        let mut b = KeyBuf { stack: [0; 32], heap: Vec::new(), len };
+        if len > b.stack.len() {
+            b.heap = vec![0; len];
+        }
+        b
+    }
+
+    pub(super) fn new(coords: &[ElementId]) -> KeyBuf {
+        let mut b = KeyBuf { stack: [0; 32], heap: Vec::new(), len: coords.len() };
+        if coords.len() <= b.stack.len() {
+            b.stack[..coords.len()].copy_from_slice(coords);
+        } else {
+            b.heap = coords.to_vec();
+        }
+        b
+    }
+
+    pub(super) fn key(&mut self) -> &mut [ElementId] {
+        if self.heap.is_empty() {
+            &mut self.stack[..self.len]
+        } else {
+            &mut self.heap
+        }
+    }
+}
+
+/// One thread's kernels: one per cube of a kernel set (index 0: the cube
+/// being consolidated).
+pub(super) struct Kernels<'a> {
+    pub(super) kernels: Vec<Kernel<'a>>,
+    /// Large totals are asked for (`KernelTables::wanted`) instead of read
+    /// once a kernel has read a few, and the leaf answers `None` with
+    /// `deferred` set.
+    pub(super) defer: bool,
+    pub(super) deferred: Cell<bool>,
+    /// Totals of more than `SLICE_TOTAL_CELLS` leaves are read with the
+    /// others asked for (a grid's totals that statements give), not walked.
+    pub(super) slice_totals: bool,
+}
+
+impl<'a> Kernels<'a> {
+    pub(super) fn new(set: &'a KernelSet<'a>) -> Self {
+        Kernels::deferring(set, false)
+    }
+
+    pub(super) fn deferring(set: &'a KernelSet<'a>, defer: bool) -> Self {
+        Kernels {
+            kernels: set.tables.iter().map(Kernel::new).collect(),
+            defer,
+            deferred: Cell::new(false),
+            slice_totals: false,
+        }
+    }
+
+    /// The value of a numeric leaf cell of the cube being consolidated.
+    pub(super) fn leaf(&self, coords: &[ElementId], depth: u32) -> Option<f64> {
+        self.kernels[0].leaf(self, coords, depth)
+    }
+}
+
+/// Evaluates rule leaves of one cube against one view of its cells, on one
+/// thread: arithmetic, conditions and numeric functions over cell
+/// references read straight from the view (no lock, classification or
+/// model lookups per referenced cell), dimension functions from per-element
+/// tables, and `DB` references to the same cube and to the cubes the rules
+/// lead to (each with a kernel of its own). Rule cells that read other rule
+/// cells are remembered, so a balance rolled forward is worked out once per
+/// period. Anything else (strings, CONTINUE/STET, cubes out of reach)
+/// answers `None`, and the caller reads the cell the usual way.
+pub(super) struct Kernel<'a> {
+    pub(super) tables: &'a KernelTables<'a>,
+    pub(super) compiled: Option<&'a Compiled>,
+    pub(super) dims: &'a [Arc<Dimension>],
+    pub(super) view: crate::store::StoreView<'a>,
+    /// Rule cells remembered (current and previous generation).
+    pub(super) memo: std::cell::RefCell<[FxHashMap<MemoKey, f64>; 2]>,
+    pub(super) memo_len: Cell<usize>,
+    /// Rule cells evaluated (a clock: a cell that read others is remembered).
+    pub(super) reads: Cell<u64>,
+    /// A rule led back to itself: nothing more is evaluated here.
+    pub(super) gave_up: Cell<bool>,
+    /// Consolidated cells summed so far (a rule reading a total reads the
+    /// same total for every leaf).
+    pub(super) sums: std::cell::RefCell<FxHashMap<Box<[ElementId]>, f64>>,
+    /// Where each stored-cell reference of the rules last found its cell:
+    /// leaves are evaluated in key order, so the next one is near.
+    pub(super) cursors: std::cell::RefCell<FxHashMap<usize, crate::store::ReadCursor>>,
+    /// Which cursor stored leaves are read through now (the leaves under a
+    /// total are read in a run of their own, apart from the leaves being
+    /// evaluated).
+    pub(super) leaf_cursor: Cell<usize>,
+    /// A statement of a consolidated cell is being evaluated: the cells it
+    /// refers to are consolidated too, where the cell is.
+    pub(super) at_total: Cell<bool>,
+    /// What the cells remembered are left with the cube under, for its
+    /// next kernel (see `KeptCells`); `None`: they are not kept.
+    pub(super) kept: Option<(u64, u64, u64)>,
+    /// What earlier kernels of the cube left, and how often it answered.
+    pub(super) shared: Option<Arc<KeptCells>>,
+    pub(super) kept_hits: Cell<u64>,
+    /// Large totals read one by one (see `KERNEL_FETCH_AFTER`).
+    pub(super) large_read: Cell<u32>,
+    /// What the sub-expressions left to the general evaluation gave, when
+    /// they read dimension elements only: by node and the elements of the
+    /// (up to four) positions they read (see `Kernel::foreign`).
+    pub(super) foreign_values: std::cell::RefCell<FxHashMap<(usize, u128), f64>>,
+    /// The positions such a node reads (`None`: more than four, not kept).
+    pub(super) foreign_positions: std::cell::RefCell<FxHashMap<usize, Option<Box<[usize]>>>>,
+}
+
+/// The rule cells and totals the kernels of a cube remembered, left with
+/// the cube (`Cube::with_kernel_cells`) for the next ones, with the
+/// snapshot read, what its rules read and their structure: a query asking
+/// for a balance rolled forward year by year consolidates each year on its
+/// own, and each kernel worked the years before it out again (14
+/// consolidations of a depreciation schedule took 3 s where all of them at
+/// once take 0.3 s). Only for cubes read at a snapshot: their cells cannot
+/// change under the key. Every kernel adds what it worked out, and every
+/// later one reads all of it (the threads of a consolidation each worked
+/// out their part, and only the last one's was kept: a schedule by year
+/// after its total took 0.46 s, the source 0.05).
+pub(super) struct KeptCells {
+    pub(super) key: (u64, u64, u64),
+    pub(super) memo: Shards<MemoKey>,
+    pub(super) sums: Shards<Box<[ElementId]>>,
+    pub(super) len: std::sync::atomic::AtomicUsize,
+}
+
+/// The cells rule kernels left with a cube (see `Cube::with_kernel_cells`):
+/// the bytes they hold, for cells of `arity` elements. (An address
+/// of more than six elements that does not pack is a key on the heap of its
+/// own: those are counted, one shard at a time.)
+pub(crate) fn kept_cells_bytes(slot: &Option<Box<dyn std::any::Any + Send>>, arity: usize) -> usize {
+    use crate::heap::{boxed, map};
+    slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).map_or(0, |k| {
+        let memo: usize = k
+            .memo
+            .0
+            .iter()
+            .map(|m| {
+                let m = m.read();
+                let large = match arity > 6 {
+                    true => m.keys().filter(|key| matches!(key, MemoKey::Large(_))).count(),
+                    false => 0,
+                };
+                map(&m) + boxed::<ElementId>(large, arity)
+            })
+            .sum();
+        let sums: usize = k
+            .sums
+            .0
+            .iter()
+            .map(|m| {
+                let m = m.read();
+                map(&m) + boxed::<ElementId>(m.len(), arity)
+            })
+            .sum();
+        std::mem::size_of::<KeptCells>() + memo + sums
+    })
+}
+
+/// A map read and added to by several threads, in parts by hash.
+pub(super) struct Shards<K>(pub(super) [RwLock<FxHashMap<K, f64>>; KEPT_SHARDS]);
+
+pub(super) const KEPT_SHARDS: usize = 16;
+
+impl<K: std::hash::Hash + Eq> Shards<K> {
+    pub(super) fn new() -> Self {
+        Shards(std::array::from_fn(|_| RwLock::new(FxHashMap::default())))
+    }
+
+    pub(super) fn shard<Q: std::hash::Hash + ?Sized>(k: &Q) -> usize {
+        let mut h = rustc_hash::FxHasher::default();
+        k.hash(&mut h);
+        (std::hash::Hasher::finish(&h) >> 59) as usize % KEPT_SHARDS
+    }
+
+    pub(super) fn get<Q: std::hash::Hash + Eq + ?Sized>(&self, k: &Q) -> Option<f64>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.0[Self::shard(k)].read().get(k).copied()
+    }
+
+    pub(super) fn extend(&self, items: impl IntoIterator<Item = (K, f64)>) {
+        let mut parts: [Vec<(K, f64)>; KEPT_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for (k, v) in items {
+            parts[Self::shard(&k)].push((k, v));
+        }
+        for (shard, part) in self.0.iter().zip(parts) {
+            if !part.is_empty() {
+                shard.write().extend(part);
+            }
+        }
+    }
+}
+
+impl KeptCells {
+    pub(super) fn new(key: (u64, u64, u64)) -> Self {
+        KeptCells { key, memo: Shards::new(), sums: Shards::new(), len: Default::default() }
+    }
+}
+
+/// See `KernelSet::giving`.
+pub(super) const KEEP_GIVEN_BELOW: usize = 1 << 18;
+
+/// Cells kept with a cube; past this many they are started afresh.
+pub(super) const KEPT_CELLS: usize = 2 * KERNEL_MEMO_CELLS;
+
+impl Drop for Kernel<'_> {
+    fn drop(&mut self) {
+        if self.kept_hits.get() > 0 {
+            stats::bump(|s| s.kernel_kept_hits += self.kept_hits.get());
+        }
+        let Some(key) = self.kept else { return };
+        if !self.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if self.gave_up.get() || self.memo_len.get() == 0 && self.sums.borrow().is_empty() {
+            return;
+        }
+        let [memo, older] = std::mem::take(&mut *self.memo.borrow_mut());
+        let sums = std::mem::take(&mut *self.sums.borrow_mut());
+        let n = memo.len() + older.len() + sums.len();
+        // The cells of this snapshot (others are let go: started afresh).
+        let shared = self.tables.cube.with_kernel_cells(|slot| {
+            let current = slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).filter(|c| c.key == key);
+            match current {
+                Some(c) if c.len.load(std::sync::atomic::Ordering::Relaxed) + n <= KEPT_CELLS => c.clone(),
+                _ => {
+                    let c = Arc::new(KeptCells::new(key));
+                    *slot = Some(Box::new(c.clone()));
+                    c
+                }
+            }
+        });
+        shared.len.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        shared.memo.extend(memo.into_iter().chain(older));
+        shared.sums.extend(sums);
+    }
+}
+
+/// What a statement gives a cell (see `Kernel::statement`).
+pub(super) enum Flow {
+    Value(f64),
+    /// `CONTINUE`: the next statement is asked.
+    Continue,
+    /// `STET`: the cell is as without rules.
+    Stet,
+}
+
+/// Sets a flag back when dropped.
+pub(super) struct Reset<'c, T: Copy>(pub(super) &'c Cell<T>, pub(super) T);
+
+impl<T: Copy> Drop for Reset<'_, T> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+/// Most leaves a kernel sums for one consolidated cell a rule reads.
+pub(super) const KERNEL_SUM_CELLS: u128 = 1 << 16;
+/// Leaf combinations from which a total of stored cells is read by a scan
+/// of its stretch of the store (where that is shorter than the walk).
+const HELD_SUM_CELLS: u128 = 64;
+/// See `Kernels::slice_totals`.
+pub(super) const SLICE_TOTAL_CELLS: u128 = 64;
+
+impl<'a> Kernel<'a> {
+    pub(super) fn new(tables: &'a KernelTables<'a>) -> Self {
+        let kept = tables.kept;
+        let shared: Option<Arc<KeptCells>> = kept.and_then(|key| {
+            tables.cube.with_kernel_cells(|slot| {
+                slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).filter(|c| c.key == key).cloned()
+            })
+        });
+        let (memo, memo_len, sums): ([FxHashMap<MemoKey, f64>; 2], usize, FxHashMap<Box<[ElementId]>, f64>) =
+            Default::default();
+        // (The clock starts past 0 when cells are remembered: they are looked up.)
+        let reads = u64::from(shared.is_some());
+        Kernel {
+            kept,
+            shared,
+            kept_hits: Cell::new(0),
+            tables,
+            compiled: tables.compiled,
+            dims: tables.dims,
+            view: match tables.before {
+                Some(cells) => tables.detached.view_with(cells),
+                None => tables.detached.view(),
+            },
+            memo: std::cell::RefCell::new(memo),
+            memo_len: Cell::new(memo_len),
+            reads: Cell::new(reads),
+            gave_up: Cell::new(false),
+            sums: std::cell::RefCell::new(sums),
+            cursors: Default::default(),
+            leaf_cursor: Cell::new(0),
+            at_total: Cell::new(false),
+            large_read: Cell::new(0),
+            foreign_values: Default::default(),
+            foreign_positions: Default::default(),
+        }
+    }
+
+    /// What the statements for a consolidated cell give, in turn: one gives
+    /// its value (`Some(Some(v))`), or (`CONTINUE` past the last, `STET`,
+    /// no statement) it is the sum of its leaves (`Some(None)`: a local
+    /// currency amount that is 0 above the entities and continues below
+    /// them). `None`: not for a kernel.
+    pub(super) fn given(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> Option<Option<f64>> {
+        let Some(c) = self.compiled.filter(|c| statement_for(c, coords, CellKind::ConsolidatedNumeric).is_some())
+        else {
+            return Some(None);
+        };
+        if self.gave_up.get() {
+            return None;
+        }
+        if depth > KERNEL_DEPTH {
+            self.gave_up.set(true);
+            return None;
+        }
+        let given = {
+            let _total = Reset(&self.at_total, self.at_total.replace(true));
+            let mut given = None;
+            for s in c.matching(coords) {
+                if !qualifier_applies(&s.qualifier, CellKind::ConsolidatedNumeric) {
+                    continue;
+                }
+                match crate::with_stack_of(256 * 1024, 4 * 1024 * 1024, || self.statement(all, &s.expr, coords, depth))?
+                {
+                    Flow::Value(v) => {
+                        given = Some(v);
+                        break;
+                    }
+                    Flow::Continue => continue,
+                    Flow::Stet => break,
+                }
+            }
+            given
+        };
+        if let Some(v) = given {
+            self.sums.borrow_mut().insert(coords.into(), v);
+        }
+        Some(given)
+    }
+
+    /// The value of a consolidated cell: its leaves (rules included) with
+    /// their weights, summed once per cell.
+    pub(super) fn consolidated(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> Option<f64> {
+        if let Some(v) = self.sums.borrow().get(coords).copied().or_else(|| self.shared_hit(|s| s.sums.get(coords))) {
+            return Some(v);
+        }
+        if let Some(v) = self.given(all, coords, depth)? {
+            return Some(v);
+        }
+        let _leaves = Reset(&self.at_total, self.at_total.replace(false));
+        let weights: Vec<crate::dimension::LeafWeights> =
+            self.dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
+        let cells = weights.iter().fold(1u128, |a, w| a.saturating_mul(w.len() as u128));
+        if cells > KERNEL_SUM_CELLS || (all.slice_totals && cells > SLICE_TOTAL_CELLS) {
+            // Too many leaves to walk one by one (a ledger line reading the
+            // sales of every product and customer: 8.4M of them, a few
+            // thousand stored): the cell is consolidated as any read of it
+            // is, from the cells that can be non-zero. Not as the cells
+            // were, and not with cubes on other nodes.
+            if self.tables.before.is_some() || !self.tables.local {
+                return None;
+            }
+            if let Some(v) = self.tables.fetched.read().get(coords).copied() {
+                self.sums.borrow_mut().insert(coords.into(), v);
+                return Some(v);
+            }
+            if all.defer && self.compiled.is_some() && self.large_read.get() >= KERNEL_FETCH_AFTER {
+                self.tables.wanted.lock().insert(coords.into());
+                all.deferred.set(true);
+                return None;
+            }
+            self.large_read.set(self.large_read.get() + 1);
+            let CellValue::Number(v) = read_cell(self.tables.model, self.tables.cube, coords).ok()? else {
+                return None;
+            };
+            self.sums.borrow_mut().insert(coords.into(), v);
+            return Some(v);
+        }
+        if self.compiled.is_none() {
+            if let Some(v) = self.tables.summed.read().get(coords).copied() {
+                self.sums.borrow_mut().insert(coords.into(), v);
+                return Some(v);
+            }
+        }
+        let mut sum = crate::value::Sum::default();
+        let outer = self.leaf_cursor.replace(1);
+        struct Restore<'c>(&'c Cell<usize>, usize);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(&self.leaf_cursor, outer);
+        if cells > 0 {
+            // Stored cells alone, lying in a stretch of the store shorter
+            // than the walk: one scan of the stretch puts them in a table
+            // the walk then reads, in place of a search of the runs for
+            // every combination (most of which hold nothing).
+            let held: Option<Vec<f64>> = (self.compiled.is_none() && cells >= HELD_SUM_CELLS)
+                .then(|| {
+                    let region: Vec<Option<Vec<ElementId>>> = weights
+                        .iter()
+                        .zip(self.dims)
+                        .map(|(w, d)| (w.len() * 2 < d.id_capacity()).then(|| w.iter().map(|(e, _)| *e).collect()))
+                        .collect();
+                    ((crate::cube::spanned(&self.view, &region) as u128) < cells).then(|| {
+                        let mut table = vec![0.0; cells as usize];
+                        self.view.for_each_number_in(&region, |k, v| {
+                            let (mut at, mut stride) = (0usize, 1usize);
+                            for (w, e) in weights.iter().zip(k) {
+                                let Ok(i) = w.binary_search_by_key(e, |(id, _)| *id) else { return };
+                                at += i * stride;
+                                stride *= w.len();
+                            }
+                            table[at] = v;
+                        });
+                        table
+                    })
+                })
+                .flatten();
+            let mut at = 0usize;
+            let mut idx = vec![0usize; coords.len()];
+            let mut leaf = vec![0 as ElementId; coords.len()];
+            'cells: loop {
+                let mut w = 1.0;
+                for (p, i) in idx.iter().enumerate() {
+                    let (e, x) = weights[p][*i];
+                    leaf[p] = e;
+                    w *= x;
+                }
+                let v = match &held {
+                    Some(table) => table[at],
+                    None => self.leaf(all, &leaf, depth)?,
+                };
+                at += 1;
+                sum.add(w * v);
+                for d in 0..coords.len() {
+                    idx[d] += 1;
+                    if idx[d] < weights[d].len() {
+                        continue 'cells;
+                    }
+                    idx[d] = 0;
+                }
+                break;
+            }
+        }
+        let sum = sum.value();
+        self.sums.borrow_mut().insert(coords.into(), sum);
+        if self.compiled.is_none() {
+            self.tables.summed.write().insert(coords.into(), sum);
+        }
+        Some(sum)
+    }
+
+    /// A value earlier kernels of the cube left (counted).
+    pub(super) fn shared_hit(&self, f: impl FnOnce(&KeptCells) -> Option<f64>) -> Option<f64> {
+        let v = self.shared.as_deref().and_then(f);
+        if v.is_some() {
+            self.kept_hits.set(self.kept_hits.get() + 1);
+        }
+        v
+    }
+
+    /// The value of a numeric leaf cell.
+    pub(super) fn leaf(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> Option<f64> {
+        // The statements of the cell, found once: the first here, the rest
+        // only when it passes the cell on.
+        let mut matching =
+            self.compiled.map(|c| c.matching(coords).filter(|s| qualifier_applies(&s.qualifier, CellKind::Numeric)));
+        let Some(s) = matching.as_mut().and_then(Iterator::next) else {
+            // A stored cell: leaves come in key order, so near the last one.
+            let mut cursors = self.cursors.borrow_mut();
+            return Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords));
+        };
+        if self.gave_up.get() {
+            return None;
+        }
+        if depth > KERNEL_DEPTH {
+            self.gave_up.set(true);
+            return None;
+        }
+        // (A leaf of a statement over stored cells alone is never
+        // remembered: looking for it packed its key and asked two maps and
+        // the shared one, under its lock, to find nothing.)
+        if self.reads.get() > 0 && !s.settled {
+            let memo = self.memo.borrow();
+            let key = self.tables.memo_key(coords);
+            if let Some(v) = memo[0]
+                .get(&key)
+                .or_else(|| memo[1].get(&key))
+                .copied()
+                .or_else(|| self.shared_hit(|s| s.memo.get(&key)))
+            {
+                return Some(v);
+            }
+        }
+        let before = self.reads.get() + 1;
+        self.reads.set(before);
+        // Chains of rule cells are followed on a stack that grows on the heap.
+        let _leaf = Reset(&self.at_total, self.at_total.replace(false));
+        // (The statement being evaluated, for the trace.)
+        let failed = Cell::new(s.line);
+        let v = crate::with_stack_of(256 * 1024, 4 * 1024 * 1024, || {
+            // The statements of the cell in turn, as the general evaluation
+            // takes them: `CONTINUE` goes on to the next, and past the last
+            // (or at `STET`) the cell is as stored.
+            for s in std::iter::once(s).chain(matching.into_iter().flatten()) {
+                failed.set(s.line);
+                match self.statement(all, &s.expr, coords, depth)? {
+                    Flow::Value(v) => return Some(v),
+                    Flow::Continue => continue,
+                    Flow::Stet => break,
+                }
+            }
+            let mut cursors = self.cursors.borrow_mut();
+            Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords))
+        });
+        if v.is_none() && stats::tracing() && !all.deferred.get() {
+            // (The first few: which statements send their leaves to the
+            // general evaluation.)
+            static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                eprintln!(
+                    "[rules] no kernel for line {} of {} at {coords:?} (depth {depth}, gave up {})",
+                    failed.get(),
+                    self.tables.cube.name(),
+                    self.gave_up.get()
+                );
+            }
+        }
+        let v = v?;
+        if self.reads.get() > before {
+            let mut memo = self.memo.borrow_mut();
+            if self.memo_len.get() >= KERNEL_MEMO_CELLS {
+                memo.swap(0, 1);
+                memo[0].clear();
+                self.memo_len.set(0);
+            }
+            memo[0].insert(self.tables.memo_key(coords), v);
+            self.memo_len.set(self.memo_len.get() + 1);
+        }
+        Some(v)
+    }
+
+    /// What a statement gives a cell, as in the general evaluation: a
+    /// value, or `STET` or `CONTINUE` as its result (or as the branch an
+    /// `IF` takes).
+    /// The first of the named positions whose element has children at the
+    /// cell, with them (`ConsolidateChildren`).
+    pub(super) fn children_of(&self, ps: &[usize], coords: &[ElementId]) -> Option<(usize, &[(ElementId, f64)])> {
+        ps.iter().find_map(|&p| {
+            let (d, e) = (&self.dims[p], coords[p]);
+            if d.element_type(e).is_leaf() {
+                return None;
+            }
+            d.owning_hierarchy(e).map(|h| (p, h.children(e)))
+        })
+    }
+
+    pub(super) fn statement(&self, all: &Kernels<'a>, e: &CExpr, coords: &[ElementId], depth: u32) -> Option<Flow> {
+        match e {
+            CExpr::Stet => Some(Flow::Stet),
+            CExpr::Continue => Some(Flow::Continue),
+            // No named dimension with children here: as without the rule.
+            CExpr::ConsolidateChildren(ps) if self.children_of(ps, coords).is_none() => Some(Flow::Stet),
+            CExpr::Call(f, args)
+                if f == "IF" && args.len() == 3 && (stet_branch(&args[1]) || stet_branch(&args[2])) =>
+            {
+                let branch = if self.expr(all, &args[0], coords, depth)? != 0.0 { &args[1] } else { &args[2] };
+                self.statement(all, branch, coords, depth)
+            }
+            _ => self.expr(all, e, coords, depth).map(Flow::Value),
+        }
+    }
+
+    /// A sub-expression the kernels do not evaluate, by the general
+    /// evaluation when it only reads dimension elements and text cells
+    /// (`KernelTables::foreign`): a date compared with one put together
+    /// from the year and the period, a status cell compared with a text.
+    /// Not text cells when the cells are read as they were: the general
+    /// evaluation reads them as they are.
+    pub(super) fn foreign(&self, e: &CExpr, coords: &[ElementId]) -> Option<f64> {
+        let cells = *self.tables.foreign.get(&(std::ptr::from_ref(e) as usize))?;
+        if cells && (self.tables.before.is_some() || !self.tables.local) {
+            return None;
+        }
+        if cells {
+            // (Counted as a read: the rule cell asking is remembered, as one
+            // that read other rule cells is. A capex line's useful life,
+            // found through its asset class, is asked for by every month
+            // of its depreciation.)
+            self.reads.set(self.reads.get() + 1);
+        }
+        // Over dimension elements only: worked out once per combination of
+        // the elements it reads. (A hire date compared with the last day of
+        // each month, `DAYNO(!Year | '-' | ATTRS('Period', !Period, 'MM') |
+        // ..)`, put the text together and read it as a date for every
+        // employee of every month: 84 dates asked for 150,000 times.)
+        // Cells of other cubes (or of this one) read at elements chosen by
+        // the cell's own elements alone (a version's forecast start in a
+        // lookup cube, compared with a text) are the same for every cell
+        // sharing those elements while one evaluation lasts: worked out once
+        // per combination too. (A cash-cycle grid asked each metric's
+        // lookups again for every cell: 1.3 s for 2,345 cells.)
+        let node = std::ptr::from_ref(e) as usize;
+        let at = {
+            let mut all = self.foreign_positions.borrow_mut();
+            let positions = all.entry(node).or_insert_with(|| {
+                let mut positions = Vec::new();
+                // (No positions: the same for every cell.)
+                (lookup_only(e, &mut positions) && positions.len() <= 4).then(|| {
+                    positions.sort_unstable();
+                    positions.dedup();
+                    positions.into_boxed_slice()
+                })
+            });
+            positions.as_ref().map(|ps| (node, ps.iter().fold(0u128, |t, p| (t << 32) | u128::from(coords[*p]))))
+        };
+        if let Some(v) = at.and_then(|at| self.foreign_values.borrow().get(&at).copied()) {
+            return Some(v);
+        }
+        let v = match self.tables.eval(e, coords)? {
+            RV::Num(n) => n,
+            _ => return None,
+        };
+        if let Some(at) = at {
+            let mut values = self.foreign_values.borrow_mut();
+            if values.len() >= KERNEL_FOREIGN_VALUES {
+                values.clear();
+            }
+            values.insert(at, v);
+        }
+        Some(v)
+    }
+
+    pub(super) fn expr(&self, all: &Kernels<'a>, e: &CExpr, coords: &[ElementId], depth: u32) -> Option<f64> {
+        // Operators in a row are as deep as the row is long, a ladder of
+        // conditions as deep as it has steps.
+        if matches!(e, CExpr::Bin(..) | CExpr::Call(..)) {
+            return crate::with_stack(|| self.expr_node(all, e, coords, depth));
+        }
+        self.expr_node(all, e, coords, depth)
+    }
+
+    pub(super) fn expr_node(&self, all: &Kernels<'a>, e: &CExpr, coords: &[ElementId], depth: u32) -> Option<f64> {
+        Some(match e {
+            CExpr::Num(n) => *n,
+            CExpr::Cell(subst, how) => {
+                let mut buf = KeyBuf::new(coords);
+                let k = buf.key();
+                for (p, id) in subst {
+                    k[*p] = *id;
+                }
+                if self.at_total.get() {
+                    if !how.whole && subst.iter().any(|(p, id)| self.dims[*p].meets(coords[*p], *id)) {
+                        return None;
+                    }
+                    // In a statement of a consolidated cell: the cell
+                    // referred to is consolidated wherever this one is.
+                    if self.tables.to_text(subst) {
+                        return self.foreign(e, coords);
+                    }
+                    if k.iter().zip(self.dims).any(|(e, d)| d.element_type(*e) == ElementType::Consolidated) {
+                        self.consolidated(all, k, depth + 1)?
+                    } else {
+                        self.leaf(all, k, depth + 1)?
+                    }
+                } else if how.plain {
+                    let mut cursors = self.cursors.borrow_mut();
+                    let cur = cursors.entry(std::ptr::from_ref(e) as usize).or_default();
+                    self.view.get_number_near(cur, k)
+                } else if subst.iter().all(|(p, id)| leaf_number(self.dims, *p, *id)) {
+                    self.leaf(all, k, depth + 1)?
+                } else if self.tables.to_text(subst) {
+                    return self.foreign(e, coords);
+                } else {
+                    // A consolidated element: its leaves summed.
+                    self.consolidated(all, k, depth + 1)?
+                }
+            }
+            CExpr::PerElement(id, ..) => self.tables.value(*id, coords)?,
+            // The children along the first named dimension that has them,
+            // each as any cell of the cube (its own statements first).
+            CExpr::ConsolidateChildren(ps) => {
+                let (p, kids) = self.children_of(ps, coords)?;
+                let mut buf = KeyBuf::new(coords);
+                let k = buf.key();
+                let mut sum = Some(crate::value::Sum::default());
+                for &(child, w) in kids {
+                    k[p] = child;
+                    let v = if k.iter().zip(self.dims).any(|(e, d)| d.element_type(*e) == ElementType::Consolidated) {
+                        self.consolidated(all, k, depth + 1)
+                    } else {
+                        self.leaf(all, k, depth + 1)
+                    };
+                    match (v, &mut sum) {
+                        (Some(v), Some(s)) => s.add(w * v),
+                        // Totals still to be fetched: the other children
+                        // ask for theirs in the same round.
+                        (None, _) if all.deferred.get() => sum = None,
+                        (None, _) => return None,
+                        (Some(_), None) => {}
+                    }
+                }
+                sum?.value()
+            }
+            CExpr::Db(..) => {
+                let Some(plan) = self.tables.db.get(&(std::ptr::from_ref(e) as usize)) else {
+                    return self.foreign(e, coords);
+                };
+                let other = &all.kernels[plan.target];
+                let mut buf = KeyBuf::zeroed(plan.args.len());
+                let k = buf.key();
+                for (i, a) in plan.args.iter().enumerate() {
+                    let mut a = a;
+                    while let DbArgPlan::Choose(cond, yes, no) = a {
+                        a = if self.expr(all, cond, coords, depth)? != 0.0 { yes } else { no };
+                    }
+                    k[i] = match a {
+                        DbArgPlan::Keep(p) => coords[*p],
+                        DbArgPlan::Fixed(id) => *id,
+                        // (A consolidation it names is summed below, as one named literally.)
+                        DbArgPlan::Table(id, slots) => match self.tables.target(&other.dims[i], *id, slots, coords)? {
+                            Some(t) => t,
+                            // An unknown element reads as empty.
+                            None => return Some(0.0),
+                        },
+                        DbArgPlan::Choose(..) => unreachable!("chosen above"),
+                    };
+                }
+                match Cube::classify(other.dims, k) {
+                    CellKind::ConsolidatedNumeric => other.consolidated(all, k, depth + 1)?,
+                    CellKind::Numeric => other.leaf(all, k, depth + 1)?,
+                    CellKind::String => return None,
+                }
+            }
+            CExpr::Neg(x) => -self.expr(all, x, coords, depth)?,
+            CExpr::Not(x) => f64::from(u8::from(self.expr(all, x, coords, depth)? == 0.0)),
+            CExpr::Call(f, args) if f.kind == FuncKind::If && args.len() == 3 => {
+                let branch = if self.expr(all, &args[0], coords, depth)? != 0.0 { &args[1] } else { &args[2] };
+                self.expr(all, branch, coords, depth)?
+            }
+            // Numeric functions of numbers (found when the rules were
+            // compiled).
+            CExpr::Call(f, args) => {
+                let Some((call, _)) = f.numeric.filter(|&(_, takes)| args.len() <= takes as usize) else {
+                    return self.foreign(e, coords);
+                };
+                let a = match args.first() {
+                    Some(x) => self.expr(all, x, coords, depth)?,
+                    None => 0.0,
+                };
+                let b = match args.get(1) {
+                    Some(x) => self.expr(all, x, coords, depth)?,
+                    None => 0.0,
+                };
+                call(a, b)
+            }
+            CExpr::Bin(Op::Concat | Op::SEq | Op::SNe | Op::SLt | Op::SGt | Op::SLe | Op::SGe, ..) => {
+                return self.foreign(e, coords)
+            }
+            CExpr::Bin(op, a, b) => {
+                let l = self.expr(all, a, coords, depth);
+                // Totals still to be fetched on the left: the right asks for
+                // its own in the same round (one round per total read, a
+                // margin of a dozen totals ran out of rounds).
+                if l.is_none() && all.deferred.get() {
+                    let _ = self.expr(all, b, coords, depth);
+                }
+                let (l, r) = (l?, self.expr(all, b, coords, depth)?);
+                let truth = |b: bool| f64::from(u8::from(b));
+                match op {
+                    Op::Pow => l.powf(r),
+                    Op::And => truth(l != 0.0 && r != 0.0),
+                    Op::Or => truth(l != 0.0 || r != 0.0),
+                    Op::Eq => truth(l == r),
+                    Op::Ne => truth(l != r),
+                    Op::Lt => truth(l < r),
+                    Op::Gt => truth(l > r),
+                    Op::Le => truth(l <= r),
+                    Op::Ge => truth(l >= r),
+                    Op::Add => l + r,
+                    Op::Sub => l - r,
+                    Op::Mul => l * r,
+                    Op::Div => divide(l, r),
+                    Op::SafeDiv => {
+                        if r == 0.0 {
+                            0.0
+                        } else {
+                            l / r
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Whether an expression is `STET` or `CONTINUE`, or an `IF` with one down
+/// a branch (what `Kernel::statement` handles).
+pub(super) fn stet_branch(e: &CExpr) -> bool {
+    match e {
+        CExpr::Stet | CExpr::Continue => true,
+        CExpr::Call(f, args) if f == "IF" && args.len() == 3 => stet_branch(&args[1]) || stet_branch(&args[2]),
+        _ => false,
+    }
+}
+
+/// Dimension names given literally as the first argument of element and
+/// attribute functions; `None` when one of them is computed.
+pub(super) fn dimensions_named(text: &str) -> Option<Vec<String>> {
+    const FUNCTIONS: &[&str] = &[
+        "ATTRS",
+        "ATTRN",
+        "ELPAR",
+        "ELPARN",
+        "ELCOMP",
+        "ELCOMPN",
+        "ELLEV",
+        "ELISANC",
+        "ELISPAR",
+        "ELISCOMP",
+        "ELWEIGHT",
+        "DIMIX",
+        "DIMNM",
+        "DIMSIZ",
+        "DTYPE",
+        "CONSOLIDATECHILDREN",
+        "DNEXT",
+        "DNLEV",
+    ];
+    let upper = text.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let mut out = Vec::new();
+    for f in FUNCTIONS {
+        let mut from = 0;
+        while let Some(i) = upper[from..].find(f) {
+            let start = from + i;
+            from = start + f.len();
+            let before_ok = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let rest = upper[from..].trim_start();
+            if !before_ok || !rest.starts_with('(') {
+                continue;
+            }
+            let arg = rest[1..].trim_start();
+            if !arg.starts_with('\'') {
+                return None;
+            }
+            // The literal, as written (original case).
+            let offset = text.len() - arg.len() + 1;
+            let end = text[offset..].find('\'')?;
+            let name = &text[offset..offset + end];
+            // 'Dim:Hierarchy' names the dimension before the colon.
+            out.push(name.split(':').next().unwrap_or(name).trim().to_string());
+        }
+    }
+    Some(out)
+}

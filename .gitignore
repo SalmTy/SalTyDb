@@ -1,0 +1,11 @@
+/target
+/data
+/logs
+*.tmp
+dist/
+release/
+/mdx_test_cases_temp
+/rule_test_cases_temp
+/tools/perf/results/
+/tools/perf/local.json
+/migrate/

@@ -1,0 +1,1236 @@
+{
+  "description": "Response headers, hierarchy-less dimensions, $orderby, JSON $batch and asynchronous requests",
+  "steps": [
+    {
+      "name": "create returns ETag and Location",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Region",
+        "Hierarchies": [
+          {
+            "Name": "Region",
+            "Elements": [
+              {
+                "Name": "Total",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "north"
+              },
+              {
+                "Name": "South"
+              },
+              {
+                "Name": "East"
+              },
+              {
+                "Name": "10"
+              },
+              {
+                "Name": "9"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Total",
+                "ComponentName": "north"
+              },
+              {
+                "ParentName": "Total",
+                "ComponentName": "South"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "headers": {
+          "Location": "Dimensions('Region')",
+          "ETag": "$etag"
+        },
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Region",
+          "UniqueName": "[Region]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Region"
+          }
+        }
+      }
+    },
+    {
+      "name": "entity GET returns ETag",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Region')?$select=Name",
+      "expect": {
+        "status": 200,
+        "headers": {
+          "ETag": "$etag"
+        },
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Region"
+        }
+      }
+    },
+    {
+      "name": "nested create Location is relative",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements",
+      "body": {
+        "Name": "West"
+      },
+      "expect": {
+        "status": 201,
+        "headers": {
+          "Location": "../../Dimensions('Region')/Hierarchies('Region')/Elements('West')"
+        },
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements/$entity",
+          "@odata.etag": "$etag",
+          "Name": "West",
+          "UniqueName": "[Region].[Region].[West]",
+          "Type": "Numeric",
+          "Level": 0,
+          "Index": 7,
+          "Attributes": {
+            "Caption": "West"
+          }
+        }
+      }
+    },
+    {
+      "name": "dimension without hierarchies",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Bare"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Bare",
+          "UniqueName": "[Bare]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Bare"
+          }
+        }
+      }
+    },
+    {
+      "name": "it has no hierarchy",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Bare')?$select=Name&$expand=Hierarchies($select=Name),DefaultHierarchy($select=Name)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name,Hierarchies(Name),DefaultHierarchy(Name))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Bare",
+          "Hierarchies": [],
+          "DefaultHierarchy": null
+        }
+      }
+    },
+    {
+      "name": "no default hierarchy to navigate to",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Bare')/Hierarchies('Bare')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Hierarchy 'Bare' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "create its default hierarchy",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('Bare')/Hierarchies",
+      "body": {
+        "Name": "Bare"
+      },
+      "expect": {
+        "status": 201,
+        "headers": {
+          "Location": "../Dimensions('Bare')/Hierarchies('Bare')"
+        },
+        "body": {
+          "@odata.context": "../$metadata#Dimensions('Bare')/Hierarchies/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Bare",
+          "UniqueName": "[Bare].[Bare]",
+          "Cardinality": 0,
+          "Structure": 0,
+          "Visible": true,
+          "Attributes": {
+            "Caption": "Bare"
+          }
+        }
+      }
+    },
+    {
+      "name": "now it is the default",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Bare')?$select=Name&$expand=DefaultHierarchy($select=Name)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name,DefaultHierarchy(Name))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Bare",
+          "DefaultHierarchy": {
+            "@odata.etag": "$etag",
+            "Name": "Bare"
+          }
+        }
+      }
+    },
+    {
+      "name": "orderby name",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements?$select=Name&$orderby=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name)",
+          "@odata.count": 7,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "10"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "9"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "East"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "South"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Total"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "West"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "north"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "orderby name desc",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements?$select=Name&$orderby=Name desc",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name)",
+          "@odata.count": 7,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "north"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "West"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Total"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "South"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "East"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "9"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "10"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "orderby two keys",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements?$select=Name,Level&$orderby=Level desc,Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name,Level)",
+          "@odata.count": 7,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Total",
+              "Level": 1
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "10",
+              "Level": 0
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "9",
+              "Level": 0
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "East",
+              "Level": 0
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "South",
+              "Level": 0
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "West",
+              "Level": 0
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "north",
+              "Level": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "orderby with paging",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements?$select=Name&$orderby=Name&$skip=1&$top=2",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name)",
+          "@odata.count": 7,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "9"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "East"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "orderby unknown property",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements?$orderby=Bogus",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "The request is not valid."
+          }
+        }
+      }
+    },
+    {
+      "name": "batch",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "Dimensions('Region')/Hierarchies('Region')/Elements?$select=Name&$top=2"
+          },
+          {
+            "id": "2",
+            "method": "GET",
+            "url": "Dimensions('Nope')"
+          },
+          {
+            "id": "3",
+            "method": "POST",
+            "url": "Dimensions",
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "Name": "FromBatch"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name)",
+                "value": [
+                  {
+                    "@odata.etag": "$etag",
+                    "Name": "Total"
+                  },
+                  {
+                    "@odata.etag": "$etag",
+                    "Name": "north"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "2",
+              "status": 404,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "278",
+                  "message": "Dimension 'Nope' does not exist."
+                }
+              }
+            },
+            {
+              "id": "3",
+              "status": 201,
+              "headers": {
+                "etag": "$etag",
+                "location": "Dimensions('FromBatch')"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions/$entity",
+                "@odata.etag": "$etag",
+                "Name": "FromBatch",
+                "UniqueName": "[FromBatch]",
+                "AllLeavesHierarchyName": "",
+                "Attributes": {
+                  "Caption": "FromBatch"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch runs in order",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "a",
+            "method": "POST",
+            "url": "Dimensions('Region')/Hierarchies('Region')/Elements",
+            "body": {
+              "Name": "x"
+            }
+          },
+          {
+            "id": "b",
+            "method": "GET",
+            "url": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements?$select=Name&$filter=Name eq 'x'"
+          },
+          {
+            "id": "c",
+            "method": "DELETE",
+            "url": "Dimensions('Region')/Hierarchies('Region')/Elements('x')"
+          },
+          {
+            "id": "d",
+            "method": "GET",
+            "url": "Dimensions('Region')/Hierarchies('Region')/Elements/$count"
+          },
+          {
+            "id": "e",
+            "method": "PATCH",
+            "url": "Dimensions('Region')/Hierarchies('Region')/Edges(ParentName='Total',ComponentName='South')",
+            "body": {
+              "Weight": 2
+            }
+          }
+        ]
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "a",
+              "status": 201,
+              "headers": {
+                "etag": "$etag",
+                "location": "../../Dimensions('Region')/Hierarchies('Region')/Elements('x')"
+              },
+              "body": {
+                "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements/$entity",
+                "@odata.etag": "$etag",
+                "Name": "x",
+                "UniqueName": "[Region].[Region].[x]",
+                "Type": "Numeric",
+                "Level": 0,
+                "Index": 8,
+                "Attributes": {
+                  "Caption": "x"
+                }
+              }
+            },
+            {
+              "id": "b",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name)",
+                "value": [
+                  {
+                    "@odata.etag": "$etag",
+                    "Name": "x"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "c",
+              "status": 204,
+              "headers": {
+                "content-type": "text/plain"
+              }
+            },
+            {
+              "id": "d",
+              "status": 200,
+              "headers": {
+                "content-type": "text/plain; charset=utf-8"
+              },
+              "body": "7"
+            },
+            {
+              "id": "e",
+              "status": 200,
+              "body": {
+                "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Edges/$entity",
+                "ParentName": "Total",
+                "ComponentName": "South",
+                "Weight": 2
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch with a full URL",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "a",
+            "method": "GET",
+            "url": "http://localhost/api/v1/Dimensions('Region')"
+          }
+        ]
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "a",
+              "status": 404,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "278",
+                  "message": "'http' is not a resource of this service."
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch without requests",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "nope": 1
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "A $batch request needs a 'requests' list."
+          }
+        }
+      }
+    },
+    {
+      "name": "batch request without id",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "method": "GET",
+            "url": "Dimensions"
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Each request of a $batch needs an id, a method and a url."
+          }
+        }
+      }
+    },
+    {
+      "name": "batch with unknown method",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "a",
+            "method": "FOO",
+            "url": "Dimensions"
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "The method of a request in a $batch is DELETE, GET, PATCH, POST or PUT."
+          }
+        }
+      }
+    },
+    {
+      "name": "batch with invalid JSON",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": "{not",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248",
+            "message": "Invalid JSON: key must be a string at line 1 column 2"
+          }
+        }
+      }
+    },
+    {
+      "name": "multipart batch is not supported",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "headers": {
+        "Content-Type": "multipart/mixed; boundary=b1"
+      },
+      "body": "--b1\r\nContent-Type: application/http\r\n\r\nGET Dimensions HTTP/1.1\r\n\r\n\r\n--b1--\r\n",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "A $batch request is sent as JSON (application/json)."
+          }
+        }
+      }
+    },
+    {
+      "name": "atomicity group commits together",
+      "saltydbOnly": true,
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "d",
+            "atomicityGroup": "g1",
+            "method": "POST",
+            "url": "Dimensions",
+            "body": {
+              "Name": "Atomic",
+              "Hierarchies": [
+                {
+                  "Name": "Atomic"
+                }
+              ]
+            }
+          },
+          {
+            "id": "e",
+            "atomicityGroup": "g1",
+            "method": "POST",
+            "url": "Dimensions('Atomic')/Hierarchies('Atomic')/Elements",
+            "body": {
+              "Name": "a"
+            }
+          },
+          {
+            "id": "f",
+            "dependsOn": [
+              "g1"
+            ],
+            "method": "GET",
+            "url": "$d/Hierarchies('Atomic')/Elements?$select=Name"
+          }
+        ]
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "d",
+              "atomicityGroup": "g1",
+              "status": 201,
+              "headers": {
+                "etag": "$etag",
+                "location": "Dimensions('Atomic')"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions/$entity",
+                "@odata.etag": "$etag",
+                "Name": "Atomic",
+                "UniqueName": "[Atomic]",
+                "AllLeavesHierarchyName": "",
+                "Attributes": {
+                  "Caption": "Atomic"
+                }
+              }
+            },
+            {
+              "id": "e",
+              "atomicityGroup": "g1",
+              "status": 201,
+              "headers": {
+                "etag": "$etag",
+                "location": "../../Dimensions('Atomic')/Hierarchies('Atomic')/Elements('a')"
+              },
+              "body": {
+                "@odata.context": "../../$metadata#Dimensions('Atomic')/Hierarchies('Atomic')/Elements/$entity",
+                "@odata.etag": "$etag",
+                "Name": "a",
+                "UniqueName": "[Atomic].[Atomic].[a]",
+                "Type": "Numeric",
+                "Level": 0,
+                "Index": 1,
+                "Attributes": {
+                  "Caption": "a"
+                }
+              }
+            },
+            {
+              "id": "f",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "../../$metadata#Dimensions('Atomic')/Hierarchies('Atomic')/Elements(Name)",
+                "value": [
+                  {
+                    "@odata.etag": "$etag",
+                    "Name": "a"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "failed atomicity group is rolled back",
+      "saltydbOnly": true,
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "a",
+            "atomicityGroup": "g2",
+            "method": "POST",
+            "url": "Dimensions",
+            "body": {
+              "Name": "Rolled"
+            }
+          },
+          {
+            "id": "b",
+            "atomicityGroup": "g2",
+            "method": "POST",
+            "url": "Dimensions",
+            "body": {
+              "Name": "Bad/Name"
+            }
+          },
+          {
+            "id": "c",
+            "dependsOn": [
+              "b"
+            ],
+            "method": "GET",
+            "url": "Dimensions('Rolled')"
+          },
+          {
+            "id": "d",
+            "method": "GET",
+            "url": "Dimensions('Rolled')"
+          }
+        ]
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "a",
+              "atomicityGroup": "g2",
+              "status": 424,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "424",
+                  "message": "Not run: request 'b' of atomicity group 'g2' failed."
+                }
+              }
+            },
+            {
+              "id": "b",
+              "atomicityGroup": "g2",
+              "status": 400,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "54",
+                  "message": "'Bad/Name' is not a valid Dimension name."
+                }
+              }
+            },
+            {
+              "id": "c",
+              "status": 424,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "424",
+                  "message": "Not run: request 'b', which this one depends on, failed."
+                }
+              }
+            },
+            {
+              "id": "d",
+              "status": 404,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "278",
+                  "message": "Dimension 'Rolled' does not exist."
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dependencies must point backwards",
+      "saltydbOnly": true,
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "a",
+            "dependsOn": [
+              "b"
+            ],
+            "method": "GET",
+            "url": "Dimensions"
+          },
+          {
+            "id": "b",
+            "method": "GET",
+            "url": "Dimensions"
+          }
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "request 'a' depends on 'b', which is not an earlier request or atomicity group"
+          }
+        }
+      }
+    },
+    {
+      "name": "async request is accepted",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements?$select=Name&$top=2",
+      "headers": {
+        "Prefer": "respond-async"
+      },
+      "capture": {
+        "job": "header:Location"
+      },
+      "expect": {
+        "status": 202,
+        "headers": {
+          "Location": "$any",
+          "Preference-Applied": "respond-async"
+        }
+      }
+    },
+    {
+      "name": "async result",
+      "method": "GET",
+      "path": "{{job}}",
+      "poll": true,
+      "expect": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/http"
+        },
+        "body": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8",
+            "etag": "$etag"
+          },
+          "body": {
+            "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name)",
+            "value": [
+              {
+                "@odata.etag": "$etag",
+                "Name": "Total"
+              },
+              {
+                "@odata.etag": "$etag",
+                "Name": "north"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "async result can be read again",
+      "method": "GET",
+      "path": "{{job}}",
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8",
+            "etag": "$etag"
+          },
+          "body": {
+            "@odata.context": "../../$metadata#Dimensions('Region')/Hierarchies('Region')/Elements(Name)",
+            "value": [
+              {
+                "@odata.etag": "$etag",
+                "Name": "Total"
+              },
+              {
+                "@odata.etag": "$etag",
+                "Name": "north"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "async result deleted",
+      "method": "DELETE",
+      "path": "{{job}}",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "deleted async result is gone",
+      "method": "GET",
+      "path": "{{job}}",
+      "expect": {
+        "status": 410,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "The asynchronous result is no longer available."
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown async result",
+      "method": "GET",
+      "path": "/api/v1/_async('nope')",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Resource '/api/v1/_async('nope')' not found"
+          }
+        }
+      }
+    },
+    {
+      "name": "async error",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Nope')",
+      "headers": {
+        "Prefer": "respond-async"
+      },
+      "capture": {
+        "job": "header:Location"
+      },
+      "expect": {
+        "status": 202
+      }
+    },
+    {
+      "name": "async error result",
+      "method": "GET",
+      "path": "{{job}}",
+      "poll": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": 404,
+          "headers": {
+            "content-type": "application/json; charset=utf-8"
+          },
+          "body": {
+            "error": {
+              "code": "278",
+              "message": "Dimension 'Nope' does not exist."
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "async create",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "headers": {
+        "Prefer": "respond-async"
+      },
+      "body": {
+        "Name": "FromAsync"
+      },
+      "capture": {
+        "job": "header:Location"
+      },
+      "expect": {
+        "status": 202
+      }
+    },
+    {
+      "name": "async create result",
+      "method": "GET",
+      "path": "{{job}}",
+      "poll": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": 201,
+          "headers": {
+            "content-type": "application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8",
+            "etag": "$etag",
+            "location": "Dimensions('FromAsync')"
+          },
+          "body": {
+            "@odata.context": "$metadata#Dimensions/$entity",
+            "@odata.etag": "$etag",
+            "Name": "FromAsync",
+            "UniqueName": "[FromAsync]",
+            "AllLeavesHierarchyName": "",
+            "Attributes": {
+              "Caption": "FromAsync"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "async delete",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('FromAsync')",
+      "headers": {
+        "Prefer": "respond-async"
+      },
+      "capture": {
+        "job": "header:Location"
+      },
+      "expect": {
+        "status": 202
+      }
+    },
+    {
+      "name": "async delete result",
+      "method": "GET",
+      "path": "{{job}}",
+      "poll": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": 204,
+          "headers": {
+            "content-type": "text/plain"
+          },
+          "body": null
+        }
+      }
+    },
+    {
+      "name": "async batch",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "headers": {
+        "Prefer": "respond-async"
+      },
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "Dimensions('Nope')"
+          }
+        ]
+      },
+      "capture": {
+        "job": "header:Location"
+      },
+      "expect": {
+        "status": 202
+      }
+    },
+    {
+      "name": "async batch result",
+      "method": "GET",
+      "path": "{{job}}",
+      "poll": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"
+          },
+          "body": {
+            "responses": [
+              {
+                "id": "1",
+                "status": 404,
+                "headers": {
+                  "content-type": "application/json; charset=utf-8"
+                },
+                "body": {
+                  "error": {
+                    "code": "278",
+                    "message": "Dimension 'Nope' does not exist."
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "user dimensions at the end",
+      "method": "GET",
+      "path": "/api/v1/Dimensions?$select=Name&$filter=not startswith(Name,'}') and Name ne 'Atomic'&$orderby=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Bare"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "FromBatch"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Region"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,186 @@
+# Queries on the made-up ledger of aggregate_totals.rs, each with the reference server's answer:
+# the columns, then each row with its cells (tab separated; nothing: an empty cell; "...": text).
+
+# the stored and rule cells themselves: three months, their quarter, the year (Sailed, k1)
+MDX	SELECT {[Spell].[Spell].[s01], [Spell].[Spell].[s02], [Spell].[Spell].[s03], [Spell].[Spell].[Spell Q1], [Spell].[Spell].[Spell Q4], [Spell].[Spell].[s12], [Spell].[Spell].[Whole Spell]} ON 0, {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Cargo Days], [Reckon].[Reckon].[Leftover], [Reckon].[Reckon].[Leftover %], [Reckon].[Reckon].[Trade Funds], [Reckon].[Reckon].[Day Ratios]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Slip].[Slip].[k1])
+COLS	s01	s02	s03	Spell Q1	Spell Q4	s12	Whole Spell
+ROW	Vended	1104	1168	1232	3504	1584	592	7984
+ROW	Owed	633	681		1314	603	249	8163
+ROW	Owed Days	51.60326086956521	26.9762323943662			14.147727272727272	14.147727272727272	14.147727272727272
+ROW	Cargo Days	308.47058823529414	17.345454545454544	14.033898305084746	14.033898305084746	20.71508379888268	20.71508379888268	20.71508379888268
+ROW	Leftover	849	873	897	2619	-1101	-343	1419
+ROW	Leftover %	0.7690217391304348	0.747431506849315	0.7280844155844156	0.747431506849315	-0.6950757575757576	-0.5793918918918919	0.1777304609218437
+ROW	Trade Funds	1507	787	138	2432	2361	867	12465
+ROW	Day Ratios	360.07384910485933	44.321686939820744	14.033898305084746	418.4294343497648	120.05960063913994	34.862811071609954	1193.4287564250144
+END
+
+# Aggregate and Sum over the three months of a quarter, beside the quarter
+MDX	WITH MEMBER [Spell].[Spell].[Agg] AS Aggregate({[Spell].[Spell].[s01], [Spell].[Spell].[s02], [Spell].[Spell].[s03]}) MEMBER [Spell].[Spell].[Sum] AS Sum({[Spell].[Spell].[s01], [Spell].[Spell].[s02], [Spell].[Spell].[s03]}) SELECT {[Spell].[Spell].[Spell Q1], [Spell].[Spell].[Agg], [Spell].[Spell].[Sum]} ON 0, {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Cargo Days], [Reckon].[Reckon].[Leftover], [Reckon].[Reckon].[Leftover %], [Reckon].[Reckon].[Trade Funds], [Reckon].[Reckon].[Day Ratios]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Slip].[Slip].[k1])
+COLS	Spell Q1	Agg	Sum
+ROW	Vended	3504	3504	3504
+ROW	Owed	1314	1314	1314
+ROW	Owed Days		33.75	78.57949326393141
+ROW	Cargo Days	14.033898305084746	113.69491525423729	339.84994108583345
+ROW	Leftover	2619	2619	2619
+ROW	Leftover %	0.747431506849315	0.747431506849315	2.2445376615641655
+ROW	Trade Funds	2432	2432	2432
+ROW	Day Ratios	418.4294343497648	418.4294343497648	418.4294343497648
+END
+
+# Aggregate and Sum over two quarters, and over all four beside the year
+MDX	WITH MEMBER [Spell].[Spell].[Agg2] AS Aggregate({[Spell].[Spell].[Spell Q1], [Spell].[Spell].[Spell Q2]}) MEMBER [Spell].[Spell].[Sum2] AS Sum({[Spell].[Spell].[Spell Q1], [Spell].[Spell].[Spell Q2]}) MEMBER [Spell].[Spell].[Agg4] AS Aggregate({[Spell].[Spell].[Whole Spell].Children}) MEMBER [Spell].[Spell].[Sum4] AS Sum({[Spell].[Spell].[Whole Spell].Children}) SELECT {[Spell].[Spell].[Agg2], [Spell].[Spell].[Sum2], [Spell].[Spell].[Agg4], [Spell].[Spell].[Sum4], [Spell].[Spell].[Whole Spell]} ON 0, {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Cargo Days], [Reckon].[Reckon].[Leftover], [Reckon].[Reckon].[Leftover %], [Reckon].[Reckon].[Day Ratios]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Slip].[Slip].[k1])
+COLS	Agg2	Sum2	Agg4	Sum4	Whole Spell
+ROW	Vended	5392	5392	7984	7984	7984
+ROW	Owed Days	63.243694362017806	41.61546610169491	92.01778557114228	172.28105051727934	14.147727272727272
+ROW	Cargo Days	65.46835443037975	28.215716486902927	58.97638994668698	80.04338306724256	20.71508379888268
+ROW	Leftover	3022	3022	1419	1419	1419
+ROW	Leftover %	0.560459940652819	0.9608848966798235	0.1777304609218437	-0.23220673391180713	0.1777304609218437
+ROW	Day Ratios	548.2482446730853	548.2482446730853	1193.4287564250146	1193.4287564250146	1193.4287564250144
+END
+
+# Aggregate and Sum over slips, beside their total (one month, then a quarter)
+MDX	WITH MEMBER [Slip].[Slip].[Agg] AS Aggregate({[Slip].[Slip].[k1], [Slip].[Slip].[k2]}) MEMBER [Slip].[Slip].[Sum] AS Sum({[Slip].[Slip].[k1], [Slip].[Slip].[k2]}) SELECT {[Slip].[Slip].[k1], [Slip].[Slip].[k2], [Slip].[Slip].[Leeward], [Slip].[Slip].[Agg], [Slip].[Slip].[Sum]} * {[Spell].[Spell].[s03], [Spell].[Spell].[Spell Q1]} ON 0, {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Cargo Days], [Reckon].[Reckon].[Leftover %]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed])
+COLS	k1|s03	k1|Spell Q1	k2|s03	k2|Spell Q1	Leeward|s03	Leeward|Spell Q1	Agg|s03	Agg|Spell Q1	Sum|s03	Sum|Spell Q1
+ROW	Vended	1232	3504	1440	2752	2672	6256	2672	6256	2672	6256
+ROW	Owed Days			28.942587209302324	28.942587209302324	12.731777493606138	12.731777493606138	12.731777493606138	12.731777493606138	28.942587209302324	28.942587209302324
+ROW	Cargo Days	14.033898305084746	14.033898305084746	60	60	41.166666666666664	41.166666666666664	41.166666666666664	41.166666666666664	74.03389830508475	74.03389830508475
+ROW	Leftover %	0.7280844155844156	0.747431506849315	0.6770833333333334	0.5367005813953488	0.7005988023952096	0.6547314578005116	0.7005988023952096	0.6547314578005116	1.405167748917749	1.2841320882446638
+END
+
+# Aggregate over versions (the rule continues at the versions' total) beside the total
+MDX	WITH MEMBER [Moor].[Moor].[Agg] AS Aggregate({[Moor].[Moor].[Sailed], [Moor].[Moor].[Charted]}) MEMBER [Moor].[Moor].[Sum] AS Sum({[Moor].[Moor].[Sailed], [Moor].[Moor].[Charted]}) SELECT {[Moor].[Moor].[Sailed], [Moor].[Moor].[Charted], [Moor].[Moor].[Every Moor], [Moor].[Moor].[Agg], [Moor].[Moor].[Sum]} ON 0, {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Cargo Days], [Reckon].[Reckon].[Leftover %]} ON 1 FROM [Quay Ledger] WHERE ([Spell].[Spell].[s03], [Slip].[Slip].[k1])
+COLS	Sailed	Charted	Every Moor	Agg	Sum
+ROW	Vended	1232	1168	2400	2400	2400
+ROW	Owed Days		10.679347826086957	10.679347826086957	5.189260563380282	10.679347826086957
+ROW	Cargo Days	14.033898305084746	28.122538293216632	42.156436598301376	24.189274447949526	42.156436598301376
+ROW	Leftover %	0.7280844155844156	0.747431506849315	0.7375	0.7375	1.4755159224337306
+END
+
+# one member; an empty set; a set with a member twice; a member and its parent; weights (Net Slips = Leeward - Windward)
+MDX	WITH MEMBER [Slip].[Slip].[One] AS Aggregate({[Slip].[Slip].[Leeward]}) MEMBER [Slip].[Slip].[None] AS Aggregate({}) MEMBER [Slip].[Slip].[Twice] AS Aggregate({[Slip].[Slip].[k1], [Slip].[Slip].[k1]}) MEMBER [Slip].[Slip].[Both] AS Aggregate({[Slip].[Slip].[k1], [Slip].[Slip].[Leeward]}) MEMBER [Slip].[Slip].[Halves] AS Aggregate({[Slip].[Slip].[Leeward], [Slip].[Slip].[Windward]}) SELECT {[Slip].[Slip].[k1], [Slip].[Slip].[Leeward], [Slip].[Slip].[One], [Slip].[Slip].[None], [Slip].[Slip].[Twice], [Slip].[Slip].[Both], [Slip].[Slip].[Halves], [Slip].[Slip].[All Slips], [Slip].[Slip].[Net Slips]} ON 0, {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Leftover %]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Spell].[Spell].[s03])
+COLS	k1	Leeward	One	None	Twice	Both	Halves	All Slips	Net Slips
+ROW	Vended	1232	2672	2672		1232	3904	5792	5792	-448
+ROW	Owed Days		12.731777493606138	12.731777493606138			8.160860655737705	15.848313053097346	15.848313053097346	35.82479508196721
+ROW	Leftover %	0.7280844155844156	0.7005988023952096	0.7005988023952096		0.7280844155844156	0.7092725409836066	0.7781422651933702	0.7781422651933702	1.703125
+END
+
+# probes at real members: leaf month, quarter, year (Sailed, k1)
+MDX	SELECT {[Spell].[Spell].[s01], [Spell].[Spell].[Spell Q1], [Spell].[Spell].[Whole Spell]} ON 0, {[Reckon].[Reckon].[pN], [Reckon].[Reckon].[pC], [Reckon].[Reckon].[pNC], [Reckon].[Reckon].[pAny], [Reckon].[Reckon].[pLev], [Reckon].[Reckon].[pKids], [Reckon].[Reckon].[pArea], [Reckon].[Reckon].[pIx], [Reckon].[Reckon].[pAnc], [Reckon].[Reckon].[pOwn], [Reckon].[Reckon].[pName], [Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Outlay]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Slip].[Slip].[k1])
+COLS	s01	Spell Q1	Whole Spell
+ROW	pN	7	21	84
+ROW	pC		9	9
+ROW	pNC	1	100	100
+ROW	pAny	5	5	5
+ROW	pLev		1010	1020
+ROW	pKids		1030	1040
+ROW	pArea	3	3	3
+ROW	pIx		1011301	1011701
+ROW	pAnc		1011	1010
+ROW	pOwn		885003504	6565007984
+ROW	pName	"Sailed/s01/k1"	"Sailed/Spell Q1/k1"	"Sailed/Whole Spell/k1"
+ROW	Vended	1104	3504	7984
+ROW	Outlay	255	885	6565
+END
+
+# probes at Aggregate/Sum over three months, over two quarters (Sailed, k1)
+MDX	WITH MEMBER [Spell].[Spell].[AggM] AS Aggregate({[Spell].[Spell].[s01], [Spell].[Spell].[s02], [Spell].[Spell].[s03]}) MEMBER [Spell].[Spell].[SumM] AS Sum({[Spell].[Spell].[s01], [Spell].[Spell].[s02], [Spell].[Spell].[s03]}) MEMBER [Spell].[Spell].[AggQ] AS Aggregate({[Spell].[Spell].[Spell Q1], [Spell].[Spell].[Spell Q2]}) MEMBER [Spell].[Spell].[SumQ] AS Sum({[Spell].[Spell].[Spell Q1], [Spell].[Spell].[Spell Q2]}) MEMBER [Spell].[Spell].[AggX] AS Aggregate({[Spell].[Spell].[Spell Q1], [Spell].[Spell].[s04]}) SELECT {[Spell].[Spell].[AggM], [Spell].[Spell].[SumM], [Spell].[Spell].[AggQ], [Spell].[Spell].[SumQ], [Spell].[Spell].[AggX]} ON 0, {[Reckon].[Reckon].[pN], [Reckon].[Reckon].[pC], [Reckon].[Reckon].[pNC], [Reckon].[Reckon].[pAny], [Reckon].[Reckon].[pLev], [Reckon].[Reckon].[pKids], [Reckon].[Reckon].[pArea], [Reckon].[Reckon].[pIx], [Reckon].[Reckon].[pAnc], [Reckon].[Reckon].[pOwn], [Reckon].[Reckon].[pName], [Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Outlay]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Slip].[Slip].[k1])
+COLS	AggM	SumM	AggQ	SumQ	AggX
+ROW	pN	21	21	42	42	28
+ROW	pC	9		9	18	9
+ROW	pNC	100	3	100	200	100
+ROW	pAny	5	15	5	10	5
+ROW	pLev	1000		1000	2020	1000
+ROW	pKids	1000		1000	2060	1000
+ROW	pArea	3	9	3	6	3
+ROW	pIx	1010001		1010001	2022702	1010001
+ROW	pAnc	1010		1010	2022	1010
+ROW	pOwn	885003504		2370005392	2370005392	1260005184
+ROW	pName	"Sailed//k1"		"Sailed//k1"		"Sailed//k1"
+ROW	Vended	3504	3504	5392	5392	5184
+ROW	Outlay	885	885	2370	2370	1260
+END
+
+# probes at Aggregate over slips (area-restricted rule pArea: k1,k2 = 3; Leeward C: 30)
+MDX	WITH MEMBER [Slip].[Slip].[Agg12] AS Aggregate({[Slip].[Slip].[k1], [Slip].[Slip].[k2]}) MEMBER [Slip].[Slip].[Sum12] AS Sum({[Slip].[Slip].[k1], [Slip].[Slip].[k2]}) MEMBER [Slip].[Slip].[Agg13] AS Aggregate({[Slip].[Slip].[k1], [Slip].[Slip].[k3]}) MEMBER [Slip].[Slip].[AggLW] AS Aggregate({[Slip].[Slip].[Leeward], [Slip].[Slip].[Windward]}) SELECT {[Slip].[Slip].[k1], [Slip].[Slip].[k3], [Slip].[Slip].[Leeward], [Slip].[Slip].[Agg12], [Slip].[Slip].[Sum12], [Slip].[Slip].[Agg13], [Slip].[Slip].[AggLW], [Slip].[Slip].[All Slips]} ON 0, {[Reckon].[Reckon].[pN], [Reckon].[Reckon].[pC], [Reckon].[Reckon].[pNC], [Reckon].[Reckon].[pAny], [Reckon].[Reckon].[pLev], [Reckon].[Reckon].[pArea], [Reckon].[Reckon].[pIx], [Reckon].[Reckon].[pAnc], [Reckon].[Reckon].[pName], [Reckon].[Reckon].[Vended]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Spell].[Spell].[s03])
+COLS	k1	k3	Leeward	Agg12	Sum12	Agg13	AggLW	All Slips
+ROW	pN	7	7	14	14	14	14	28	28
+ROW	pC			9	9		9	9	9
+ROW	pNC	1	1	100	100	2	100	100	100
+ROW	pAny	5	5	5	5	10	5	5	5
+ROW	pLev			1001	1000		1000	1000	1002
+ROW	pArea	3		30	6	6	3	6	6
+ROW	pIx			1010305	1010300		1010300	1010300	1010307
+ROW	pAnc			1011	1001		1001	1001	1001
+ROW	pName	"Sailed/s03/k1"	"Sailed/s03/k3"	"Sailed/s03/Leeward"	"Sailed/s03/"		"Sailed/s03/"	"Sailed/s03/"	"Sailed/s03/All Slips"
+ROW	Vended	1232	1648	2672	2672	2672	2880	5792	5792
+END
+
+# Aggregate over the measure dimension itself, and over a set holding a consolidation with weights
+MDX	WITH MEMBER [Reckon].[Reckon].[AggR] AS Aggregate({[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Outlay]}) MEMBER [Reckon].[Reckon].[AggRule] AS Aggregate({[Reckon].[Reckon].[Leftover], [Reckon].[Reckon].[Leftover %]}) MEMBER [Reckon].[Reckon].[SumRule] AS Sum({[Reckon].[Reckon].[Leftover], [Reckon].[Reckon].[Leftover %]}) MEMBER [Reckon].[Reckon].[AggDays] AS Aggregate({[Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Cargo Days]}) SELECT {[Spell].[Spell].[s03], [Spell].[Spell].[Spell Q1]} ON 0, {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Outlay], [Reckon].[Reckon].[AggR], [Reckon].[Reckon].[Leftover], [Reckon].[Reckon].[Leftover %], [Reckon].[Reckon].[AggRule], [Reckon].[Reckon].[SumRule], [Reckon].[Reckon].[AggDays], [Reckon].[Reckon].[Day Ratios]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Slip].[Slip].[k1])
+COLS	s03	Spell Q1
+ROW	Vended	1232	3504
+ROW	Outlay	335	885
+ROW	AggR	1567	4389
+ROW	Leftover	897	2619
+ROW	Leftover %	0.7280844155844156	0.747431506849315
+ROW	AggRule	897.7280844155844	2621.244537661564
+ROW	SumRule	897.7280844155844	2619.7474315068494
+ROW	AggDays	14.033898305084746	418.4294343497648
+ROW	Day Ratios	14.033898305084746	418.4294343497648
+END
+
+# the same rows without NON EMPTY, to see the values
+MDX	WITH MEMBER [Slip].[Slip].[AggL] AS Aggregate({[Slip].[Slip].[k1], [Slip].[Slip].[k2]}) MEMBER [Slip].[Slip].[AggW] AS Aggregate({[Slip].[Slip].[k3], [Slip].[Slip].[k4]}) MEMBER [Slip].[Slip].[Agg4] AS Aggregate({[Slip].[Slip].[k4]}) MEMBER [Slip].[Slip].[AggNone] AS Aggregate({}) SELECT {[Spell].[Spell].[s08], [Spell].[Spell].[s10], [Spell].[Spell].[Spell Q4], [Spell].[Spell].[Whole Spell]} ON 0, {[Slip].[Slip].[AggL], [Slip].[Slip].[AggW], [Slip].[Slip].[Agg4], [Slip].[Slip].[AggNone], [Slip].[Slip].[k4]} * {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Leftover %], [Reckon].[Reckon].[Idle]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Charted])
+COLS	s08	s10	Spell Q4	Whole Spell
+ROW	AggL|Vended	3184			21568
+ROW	AggL|Owed Days	19.61387434554974			
+ROW	AggL|Leftover %	0.8037060301507538			0.6179525222551929
+ROW	AggL|Idle				
+ROW	AggW|Vended	1520			10368
+ROW	AggW|Owed Days	19.471153846153847			
+ROW	AggW|Leftover %	0.6611842105263158			0.6103395061728395
+ROW	AggW|Idle				
+ROW	Agg4|Vended				
+ROW	Agg4|Owed Days				
+ROW	Agg4|Leftover %				
+ROW	Agg4|Idle				
+ROW	AggNone|Vended				
+ROW	AggNone|Owed Days				
+ROW	AggNone|Leftover %				
+ROW	AggNone|Idle				
+ROW	k4|Vended				
+ROW	k4|Owed Days				
+ROW	k4|Leftover %				
+ROW	k4|Idle				
+END
+
+# two Aggregate members in different dimensions crossing
+MDX	WITH MEMBER [Spell].[Spell].[AggM] AS Aggregate({[Spell].[Spell].[s01], [Spell].[Spell].[s02], [Spell].[Spell].[s03]}) MEMBER [Slip].[Slip].[AggS] AS Aggregate({[Slip].[Slip].[k1], [Slip].[Slip].[k2]}) SELECT NON EMPTY {[Spell].[Spell].[AggM], [Spell].[Spell].[Spell Q1]} * {[Slip].[Slip].[AggS], [Slip].[Slip].[Leeward]} ON 0, NON EMPTY {[Reckon].[Reckon].[Vended], [Reckon].[Reckon].[Owed Days], [Reckon].[Reckon].[Cargo Days], [Reckon].[Reckon].[Leftover %], [Reckon].[Reckon].[pLev], [Reckon].[Reckon].[pName], [Reckon].[Reckon].[Idle]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed])
+COLS	AggM|AggS	AggM|Leeward	Spell Q1|AggS	Spell Q1|Leeward
+ROW	Vended	6256	6256	6256	6256
+ROW	Owed Days	50.88395140664962	50.88395140664962	12.731777493606138	12.731777493606138
+ROW	Cargo Days	148.83333333333334	148.83333333333334	41.166666666666664	41.166666666666664
+ROW	Leftover %	0.6547314578005116	0.6547314578005116	0.6547314578005116	0.6547314578005116
+ROW	pLev	1000	1001	1010	1011
+ROW	pName	"Sailed//"	"Sailed//Leeward"	"Sailed/Spell Q1/"	"Sailed/Spell Q1/Leeward"
+END
+
+# a rule that reads another cube at the current members, and one that sums its children, at totals
+MDX	WITH MEMBER [Spell].[Spell].[AggM] AS Aggregate({[Spell].[Spell].[s01], [Spell].[Spell].[s02], [Spell].[Spell].[s03]}) MEMBER [Spell].[Spell].[AggQ] AS Aggregate({[Spell].[Spell].[Spell Q1], [Spell].[Spell].[Spell Q2]}) MEMBER [Spell].[Spell].[One] AS Aggregate({[Spell].[Spell].[Spell Q1]}) SELECT {[Spell].[Spell].[s01], [Spell].[Spell].[Spell Q1], [Spell].[Spell].[AggM], [Spell].[Spell].[AggQ], [Spell].[Spell].[One]} ON 0, {[Reckon].[Reckon].[pFar], [Reckon].[Reckon].[pFarQ], [Reckon].[Reckon].[pKidSum], [Reckon].[Reckon].[pLev], [Reckon].[Reckon].[pName], [Reckon].[Reckon].[Owed Days]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[Sailed], [Slip].[Slip].[k1])
+COLS	s01	Spell Q1	AggM	AggQ	One
+ROW	pFar		6	6	21	6
+ROW	pFarQ		6000	6000	21000	6000
+ROW	pKidSum					
+ROW	pLev		1010	1000	1000	1010
+ROW	pName	"Sailed/s01/k1"	"Sailed/Spell Q1/k1"	"Sailed//k1"	"Sailed//k1"	"Sailed/Spell Q1/k1"
+ROW	Owed Days	51.60326086956521		33.75	63.243694362017806	
+END
+
+# the same with the versions aggregated
+MDX	WITH MEMBER [Moor].[Moor].[AggV] AS Aggregate({[Moor].[Moor].[Sailed], [Moor].[Moor].[Charted]}) SELECT {[Spell].[Spell].[s01], [Spell].[Spell].[Spell Q1]} ON 0, {[Reckon].[Reckon].[pFar], [Reckon].[Reckon].[pFarQ], [Reckon].[Reckon].[pKidSum], [Reckon].[Reckon].[pName]} ON 1 FROM [Quay Ledger] WHERE ([Moor].[Moor].[AggV], [Slip].[Slip].[k1])
+COLS	s01	Spell Q1
+ROW	pFar	101	606
+ROW	pFarQ	1000	6000
+ROW	pKidSum		
+ROW	pName	"/s01/k1"	"/Spell Q1/k1"
+END

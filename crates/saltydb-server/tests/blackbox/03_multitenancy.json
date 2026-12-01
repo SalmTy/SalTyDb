@@ -1,0 +1,137 @@
+{
+  "description": "Multiple databases on one server are isolated; /api/v1 is the default database",
+  "databases": [
+    "Plan",
+    "Actuals"
+  ],
+  "steps": [
+    {
+      "name": "create in Plan",
+      "method": "POST",
+      "path": "/Plan/api/v1/Dimensions",
+      "body": {
+        "Name": "Version"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Version",
+          "UniqueName": "[Version]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Version"
+          }
+        }
+      }
+    },
+    {
+      "name": "visible in Plan",
+      "method": "GET",
+      "path": "/Plan/api/v1/Dimensions?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Version"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "not visible in Actuals",
+      "method": "GET",
+      "path": "/Actuals/api/v1/Dimensions?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)",
+          "value": []
+        }
+      }
+    },
+    {
+      "name": "default database is the first one",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('Version')?$select=Name",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Version"
+        }
+      }
+    },
+    {
+      "name": "database names are case insensitive",
+      "method": "GET",
+      "path": "/actuals/api/v1/Dimensions/$count",
+      "expect": {
+        "status": 200,
+        "body": "0"
+      }
+    },
+    {
+      "name": "same name in another database",
+      "method": "POST",
+      "path": "/Actuals/api/v1/Dimensions",
+      "body": {
+        "Name": "Version"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Version",
+          "UniqueName": "[Version]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Version"
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown database",
+      "method": "GET",
+      "path": "/Budget/api/v1/Dimensions",
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "no database or resource at '/Budget/api/v1/Dimensions'"
+          }
+        }
+      }
+    },
+    {
+      "restart": true
+    },
+    {
+      "name": "Plan after restart",
+      "method": "GET",
+      "path": "/Plan/api/v1/Dimensions/$count",
+      "expect": {
+        "status": 200,
+        "body": "1"
+      }
+    },
+    {
+      "name": "Actuals after restart",
+      "method": "GET",
+      "path": "/Actuals/api/v1/Dimensions/$count",
+      "expect": {
+        "status": 200,
+        "body": "1"
+      }
+    }
+  ]
+}

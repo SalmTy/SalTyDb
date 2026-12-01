@@ -1,0 +1,523 @@
+//! Rules: text, areas, qualifiers and references in shapes the other rule
+//! tests do not have; totals over them checked against the arithmetic;
+//! structure and other cubes changing beneath them.
+
+use saltydb_core::{AttrValue, AttributeKind, Op};
+
+use crate::*;
+
+/// Cube C of A (Tot{a, b, c*-1}) and M (v, w, s, vw{v, w}) with v at
+/// a = 2, b = 3, c = 5.
+fn filled() -> Db {
+    let db = small();
+    for (a, v) in [("a", 2.0), ("b", 3.0), ("c", 5.0)] {
+        put(&db, "C", &[a, "v"], v);
+    }
+    db
+}
+
+fn row(db: &Database, m: &str) -> [f64; 4] {
+    ["a", "b", "c", "Tot"].map(|a| num(db, "C", &[a, m]))
+}
+
+/// Powers in a row group to the left: 2^3^2 is (2^3)^2 = 64 (the reference
+/// server's answer, in a process).
+#[test]
+fn powers_group_to_the_left() {
+    let db = filled();
+    rules(&db, "C", "['w'] = N: 2 ^ 3 ^ 2;");
+    assert_eq!(num(&db, "C", &["a", "w"]), 64.0);
+}
+
+/// Division and multiplication in a row group to the left:
+/// 100 / 5 * 2 / 4 = 10, and 2 - 3 - 4 + 1 = -4.
+#[test]
+fn operators_in_a_row_group_to_the_left() {
+    let db = filled();
+    rules(&db, "C", "['w'] = N: 100 / 5 * 2 / 4 + (2 - 3 - 4 + 1);");
+    assert_eq!(num(&db, "C", &["a", "w"]), 6.0);
+}
+
+/// A statement over every measure by the measure's index; the stored cells
+/// beneath are hidden and come back.
+#[test]
+fn a_statement_for_the_whole_cube() {
+    let db = filled();
+    rules(&db, "C", "[] = N: DIMIX('M', !M) * 10 + DIMIX('A', !A);");
+    // M: v 1, w 2; A: Tot 1, a 2, b 3, c 4: w at a, b, c
+    assert_eq!(row(&db, "w"), [22.0, 23.0, 24.0, 21.0]);
+    assert_eq!(num(&db, "C", &["a", "v"]), 12.0);
+    db.execute(vec![Op::SetRules { cube: "C".into(), rules: None }]).unwrap();
+    assert_eq!(row(&db, "v"), [2.0, 3.0, 5.0, 0.0]);
+}
+
+/// An area of one element in the first dimension, over every measure of
+/// numbers.
+#[test]
+fn an_area_of_one_element_over_every_measure() {
+    let db = filled();
+    rules(&db, "C", "['b'] = N: 7;");
+    assert_eq!((num(&db, "C", &["b", "v"]), num(&db, "C", &["b", "w"])), (7.0, 7.0));
+    assert_eq!(text(&db, "C", &["b", "s"]), "");
+    // 2 + 7 - 5
+    assert_eq!(row(&db, "v")[3], 4.0);
+}
+
+/// A rule at one total only; the total above it is the sum of its leaves.
+#[test]
+fn a_rule_at_a_lower_total_does_not_change_the_upper() {
+    let db = open();
+    dim(&db, "Z", "T:C S:C x y", "T>S T>y S>x");
+    dim(&db, "M", "v", "");
+    cube(&db, "K", &["Z", "M"]);
+    put(&db, "K", &["x", "v"], 1.0);
+    put(&db, "K", &["y", "v"], 10.0);
+    rules(&db, "K", "['S','v'] = 500;");
+    assert_eq!((num(&db, "K", &["S", "v"]), num(&db, "K", &["T", "v"])), (500.0, 11.0));
+}
+
+/// An error cell at one leaf makes the total an error and clears when the
+/// divisor is there.
+#[test]
+fn an_error_cell_comes_and_goes() {
+    let db = filled();
+    rules(&db, "C", "['w'] = N: 10 / ['v'];");
+    assert_eq!(row(&db, "w")[0], 5.0);
+    put(&db, "C", &["b", "v"], 0.0);
+    assert!(!num(&db, "C", &["b", "w"]).is_finite());
+    assert!(!num(&db, "C", &["Tot", "w"]).is_finite());
+    put(&db, "C", &["b", "v"], 4.0);
+    // 5 + 2.5 - 2
+    assert_eq!(row(&db, "w"), [5.0, 2.5, 2.0, 5.5]);
+}
+
+/// Text rules put text, names, numbers and attributes together, at leaves
+/// and totals.
+#[test]
+fn text_rules_put_text_together() {
+    let db = filled();
+    db.execute(vec![
+        Op::AddAttribute { dimension: "A".into(), name: "Col".into(), kind: AttributeKind::String },
+        Op::SetAttribute {
+            dimension: "A".into(),
+            hierarchy: String::new(),
+            element: "a".into(),
+            attribute: "Col".into(),
+            value: Some(AttrValue::Text("red".into())),
+        },
+    ])
+    .unwrap();
+    rules(&db, "C", "['s'] = S: UPPER(!A) | ':' | TRIM(STR(['v'], 8, 1)) | ':' | ATTRS('A', !A, 'Col');");
+    assert_eq!(text(&db, "C", &["a", "s"]), "A:2.0:red");
+    assert_eq!(text(&db, "C", &["Tot", "s"]), "TOT:0.0:");
+}
+
+/// A number rule reads text of its own cube and of another. (Text with an
+/// `e` after the digits is no number: the reference server says so too.)
+#[test]
+fn numbers_read_from_text() {
+    let db = filled();
+    cube(&db, "D", &["A", "M"]);
+    put_s(&db, "D", &["a", "s"], "40 bags");
+    put_s(&db, "C", &["b", "s"], "-2.5");
+    rules(&db, "C", "['w'] = N: NUMBR(DB('D', !A, 's')) + NUMBR(DB('C', !A, 's'));");
+    assert_eq!(row(&db, "w"), [40.0, -2.5, 0.0, 37.5]);
+}
+
+/// Conditions on text, length and position.
+#[test]
+fn conditions_on_text() {
+    let db = filled();
+    put_s(&db, "C", &["a", "s"], "Priority: high");
+    put_s(&db, "C", &["b", "s"], "low");
+    rules(&db, "C", "['w'] = N: IF(SCAN('high', DB('C', !A, 's')) > 0, 1, IF(LONG(DB('C', !A, 's')) = 3, 2, 3));");
+    assert_eq!(row(&db, "w"), [1.0, 2.0, 3.0, 0.0]);
+}
+
+/// A cube of rates by two keys, one of them an attribute of the reading
+/// cube's element.
+#[test]
+fn a_lookup_by_two_keys() {
+    let db = filled();
+    dim(&db, "Cur", "X Y", "");
+    cube(&db, "Rate", &["Cur", "M"]);
+    put(&db, "Rate", &["X", "v"], 10.0);
+    put(&db, "Rate", &["Y", "v"], 100.0);
+    db.execute(vec![Op::AddAttribute { dimension: "A".into(), name: "Cur".into(), kind: AttributeKind::String }])
+        .unwrap();
+    for (e, c) in [("a", "X"), ("b", "Y")] {
+        db.execute(vec![Op::SetAttribute {
+            dimension: "A".into(),
+            hierarchy: String::new(),
+            element: e.into(),
+            attribute: "Cur".into(),
+            value: Some(AttrValue::Text(c.into())),
+        }])
+        .unwrap();
+    }
+    rules(&db, "C", "['w'] = N: ['v'] * DB('Rate', ATTRS('A', !A, 'Cur'), 'v');");
+    // 2 x 10, 3 x 100, none; 20 + 300
+    assert_eq!(row(&db, "w"), [20.0, 300.0, 0.0, 320.0]);
+    // The attribute changes, then the rate.
+    db.execute(vec![Op::SetAttribute {
+        dimension: "A".into(),
+        hierarchy: String::new(),
+        element: "b".into(),
+        attribute: "Cur".into(),
+        value: Some(AttrValue::Text("X".into())),
+    }])
+    .unwrap();
+    assert_eq!(row(&db, "w")[3], 50.0);
+    put(&db, "Rate", &["X", "v"], 1.0);
+    assert_eq!(row(&db, "w")[3], 5.0);
+}
+
+/// The middle cube of the chain is deleted and made again without rules:
+/// the third reads the new one.
+#[test]
+fn a_cube_a_rule_reads_goes_and_comes_back() {
+    let db = filled();
+    cube(&db, "D", &["A", "M"]);
+    put(&db, "D", &["a", "v"], 6.0);
+    rules(&db, "C", "['w'] = N: DB('D', !A, 'v');");
+    assert_eq!(row(&db, "w")[3], 6.0);
+    db.execute(vec![Op::DeleteCube { name: "D".into() }]).unwrap();
+    assert_eq!(row(&db, "w")[3], 0.0);
+    cube(&db, "D", &["A", "M"]);
+    put(&db, "D", &["b", "v"], 9.0);
+    assert_eq!(row(&db, "w"), [0.0, 9.0, 0.0, 9.0]);
+}
+
+/// Rules replaced by others take effect at once, also in totals read before.
+#[test]
+fn replaced_rules_take_effect_at_once() {
+    let db = filled();
+    for (f, total) in [("['v'] * 2", 0.0), ("['v'] + 1", 1.0), ("5", 5.0), ("-['v']", 0.0)] {
+        rules(&db, "C", &format!("['w'] = N: {f};"));
+        assert_eq!(row(&db, "w")[3], total, "{f}");
+    }
+}
+
+/// An element a rule names, in an area or a reference, is deleted: the
+/// rules no longer compile and none is in force, until the element is
+/// there again (checked on the reference server: an area, a list, a
+/// reference). One named in a DB or compared as text leaves them in force.
+#[test]
+fn rules_naming_a_deleted_element_are_off() {
+    for rule in ["['b','w'] = N: 4;", "[{'b','c'},'w'] = N: 4;", "['w'] = N: ['b','v'] + 1;"] {
+        let db = filled();
+        rules(&db, "C", &format!("{rule}\n['w'] = N: 6;"));
+        assert_ne!(num(&db, "C", &["c", "w"]), 0.0, "{rule}");
+        db.execute(vec![delete("A", "", "b")]).unwrap();
+        assert_eq!((num(&db, "C", &["a", "w"]), num(&db, "C", &["c", "w"])), (0.0, 0.0), "{rule}");
+        db.execute(vec![add("A", "", "b", ElementType::Numeric)]).unwrap();
+        assert_ne!(num(&db, "C", &["c", "w"]), 0.0, "{rule}");
+    }
+    for rule in ["['w'] = N: DB('C','b','v') + 1;", "['w'] = N: IF(!A @= 'b', 2, 1);"] {
+        let db = filled();
+        rules(&db, "C", rule);
+        db.execute(vec![delete("A", "", "b")]).unwrap();
+        assert_eq!(num(&db, "C", &["a", "w"]), 1.0, "{rule}");
+    }
+}
+
+/// A weight of the hierarchy read by a rule and changed later.
+#[test]
+fn a_rule_reads_a_weight_that_changes() {
+    let db = filled();
+    rules(&db, "C", "['w'] = N: ELWEIGHT('A', 'Tot', !A) * 100;");
+    assert_eq!(row(&db, "w"), [100.0, 100.0, -100.0, 300.0]);
+    db.execute(vec![Op::UpdateEdge {
+        dimension: "A".into(),
+        hierarchy: "A".into(),
+        parent: "Tot".into(),
+        child: "a".into(),
+        weight: 2.0,
+    }])
+    .unwrap();
+    // 200 x 2 + 100 + 100
+    assert_eq!(row(&db, "w"), [200.0, 100.0, -100.0, 600.0]);
+}
+
+/// A rule over a wide total by the reading cube's own dimension left out:
+/// each leaf reads the whole total.
+#[test]
+fn every_leaf_reads_the_same_total() {
+    let db = filled();
+    put(&db, "C", &["c", "v"], 1.0);
+    rules(&db, "C", "['w'] = N: ['Tot','v'];");
+    // 4 at each; 4 + 4 - 4
+    assert_eq!(row(&db, "w"), [4.0; 4]);
+}
+
+/// A four-dimensional cube: a rule that drops two dimensions of the cube it
+/// reads by fixed elements, summed over all of them, against the plain sum.
+#[test]
+fn a_total_in_four_dimensions_against_the_arithmetic() {
+    let db = open();
+    dim(&db, "P", "T:C p1 p2 p3", "T>p1 T>p2*2 T>p3*-1");
+    dim(&db, "Q", "T:C q1 q2", "T>q1 T>q2*0.5");
+    dim(&db, "R", "T:C r1 r2", "T>r1 T>r2");
+    dim(&db, "M", "v w", "");
+    cube(&db, "K", &["P", "Q", "R", "M"]);
+    cube(&db, "F", &["P", "M"]);
+    rules(&db, "K", "['w'] = N: IF(['v'] > 3, ['v'] * DB('F', !P, 'v'), 0 - ['v']);");
+    let (wp, wq) = ([1.0, 2.0, -1.0], [1.0, 0.5]);
+    let mut want = 0.0;
+    for p in 0..3usize {
+        put(&db, "F", &[&format!("p{}", p + 1), "v"], p as f64 + 0.5);
+        for q in 0..2usize {
+            for r in 0..2usize {
+                let v = (p * 4 + q * 2 + r) as f64;
+                put(&db, "K", &[&format!("p{}", p + 1), &format!("q{}", q + 1), &format!("r{}", r + 1), "v"], v);
+                let w = if v > 3.0 { v * (p as f64 + 0.5) } else { -v };
+                want += wp[p] * wq[q] * w;
+            }
+        }
+    }
+    close(num(&db, "K", &["T", "T", "T", "w"]), want);
+}
+
+/// A balance carried forward over a year by the month before, its total a
+/// closing balance given by a rule.
+#[test]
+fn a_balance_over_a_year() {
+    let db = open();
+    let months: Vec<String> = (1..=12).map(|i| format!("m{i:02}")).collect();
+    dim(
+        &db,
+        "Mo",
+        &format!("Y:C {}", months.join(" ")),
+        &months.iter().map(|m| format!("Y>{m}")).collect::<Vec<_>>().join(" "),
+    );
+    dim(&db, "L", "open in out close", "");
+    cube(&db, "B", &["Mo", "L"]);
+    rules(
+        &db,
+        "B",
+        "['open'] = N: IF(DIMIX('Mo', !Mo) = 2, 0, DB('B', DIMNM('Mo', DIMIX('Mo', !Mo) - 1), 'close')); C: DB('B', ELCOMP('Mo', !Mo, 1), 'open');\n\
+         ['close'] = N: ['open'] + ['in'] - ['out']; C: DB('B', ELCOMP('Mo', !Mo, ELCOMPN('Mo', !Mo)), 'close');",
+    );
+    for (i, m) in months.iter().enumerate() {
+        put(&db, "B", &[m, "in"], 10.0 * (i + 1) as f64);
+        put(&db, "B", &[m, "out"], 5.0);
+    }
+    // in: 10 x (1 + ... + 12) = 780; out: 60
+    assert_eq!(num(&db, "B", &["m12", "close"]), 720.0);
+    assert_eq!(num(&db, "B", &["Y", "close"]), 720.0);
+    assert_eq!(num(&db, "B", &["Y", "open"]), 0.0);
+    assert_eq!(num(&db, "B", &["Y", "in"]), 780.0);
+    put(&db, "B", &["m01", "in"], 1010.0);
+    assert_eq!(num(&db, "B", &["Y", "close"]), 1720.0);
+}
+
+/// `UNDEFVALS`, `SKIPCHECK` and a feeders section change no value.
+#[test]
+fn switches_and_feeders_change_no_value() {
+    let db = filled();
+    for text in [
+        "['w'] = N: ['v'] * 2;",
+        "SKIPCHECK;\n['w'] = N: ['v'] * 2;\nFEEDERS;\n['v'] => ['w'];",
+        "FEEDSTRINGS;\nSKIPCHECK;\n['w'] = N: ['v'] * 2;",
+        "UNDEFVALS;\n['w'] = N: ['v'] * 2;",
+    ] {
+        rules(&db, "C", text);
+        assert_eq!(row(&db, "w"), [4.0, 6.0, 10.0, 0.0], "{text}");
+    }
+}
+
+/// A wrong number of arguments of a function does not compile.
+#[test]
+fn function_arguments_are_counted() {
+    let db = filled();
+    let m = db.model();
+    for text in ["['w'] = N: LONG(SUBST('abc', 1));", "['w'] = N: ABS('a');"] {
+        assert!(!saltydb_core::rules::check(text, &m, m.cube("C").unwrap()).is_empty(), "{text}");
+    }
+}
+
+/// ISLEAF in a text rule tells leaves from totals.
+#[test]
+fn isleaf_in_a_text_rule() {
+    let db = filled();
+    rules(&db, "C", "['s'] = S: IF(ISLEAF = 1, 'leaf', 'total');");
+    assert_eq!(text(&db, "C", &["a", "s"]), "leaf");
+    assert_eq!(text(&db, "C", &["Tot", "s"]), "total");
+}
+
+/// A cell whose text element is not in the last dimension is a number where
+/// the last dimension's element is one (the reference server's reading).
+#[test]
+fn the_last_dimension_decides_the_kind_of_a_cell() {
+    let db = open();
+    dim(&db, "Z", "n t:S", "");
+    dim(&db, "M", "v", "");
+    cube(&db, "K", &["Z", "M"]);
+    assert!(matches!(cell(&db, "K", &["t", "v"]), CellValue::Number(_)));
+}
+
+/// ... read, written, totalled, looked up from another cube and given by
+/// rules as any number, beside the cells of the last dimension's text.
+#[test]
+fn a_text_element_before_the_last_dimension_is_a_leaf() {
+    let db = open();
+    dim(&db, "Z", "Tot:C n t:S", "Tot>n");
+    dim(&db, "M", "Tm:C v s:S", "Tm>v");
+    dim(&db, "M2", "v", "");
+    cube(&db, "K", &["Z", "M"]);
+    cube(&db, "L", &["M", "Z"]);
+    cube(&db, "O", &["Z", "M2"]);
+    put(&db, "K", &["t", "v"], 7.0);
+    put(&db, "K", &["n", "v"], 5.0);
+    put_s(&db, "K", &["t", "s"], "txt");
+    put_s(&db, "K", &["Tot", "s"], "tot");
+    put_s(&db, "L", &["v", "t"], "q");
+    assert_eq!(num(&db, "K", &["t", "Tm"]), 7.0);
+    assert_eq!(num(&db, "K", &["Tot", "Tm"]), 5.0);
+    assert_eq!((text(&db, "K", &["t", "s"]), text(&db, "K", &["Tot", "s"])), ("txt".into(), "tot".into()));
+    assert_eq!(text(&db, "L", &["v", "t"]), "q");
+    refused(db.execute(vec![Op::WriteCells {
+        cube: "K".into(),
+        cells: vec![saltydb_core::CellWrite {
+            coords: ids(&db, "K", &["t", "v"]),
+            value: CellValue::String("x".into()),
+        }],
+    }]));
+    rules(&db, "K", "['t', 'v'] = N: ['n', 'v'] * 2; ['n', 's'] = S: STR(DB('K', 't', 'v'), 5, 1);");
+    rules(&db, "O", "['v'] = N: DB('K', !Z, 'Tm') + 1;");
+    assert_eq!(num(&db, "K", &["t", "Tm"]), 10.0);
+    assert_eq!(text(&db, "K", &["n", "s"]), " 10.0");
+    assert_eq!(num(&db, "O", &["t", "v"]), 11.0);
+    assert_eq!(num(&db, "O", &["n", "v"]), 6.0);
+    run_ok(&db, "CellPutN(3, 'L', 'v', 'n'); CellPutS('z', 'L', 's', 't');");
+    assert_eq!(text(&db, "L", &["s", "t"]), "z");
+    assert_eq!(
+        values(
+            &db,
+            "SELECT NON EMPTY {[M].[M].[Tm], [M].[M].[s]} ON 0, NON EMPTY {[Z].[Z].[n], [Z].[Z].[t]} ON 1 FROM [K]"
+        ),
+        values(&db, "SELECT {[M].[M].[Tm], [M].[M].[s]} ON 0, {[Z].[Z].[n], [Z].[Z].[t]} ON 1 FROM [K]")
+    );
+}
+
+/// Grids large enough for the kernels read what cells read one by one.
+#[test]
+fn text_elements_before_the_last_dimension_in_a_large_grid() {
+    let db = open();
+    let mut names = String::from("T:C");
+    let mut edges = String::new();
+    for i in 0..600 {
+        names.push_str(&format!(" n{i}"));
+        edges.push_str(&format!("T>n{i} "));
+    }
+    for i in 0..600 {
+        names.push_str(&format!(" t{i}:S"));
+    }
+    dim(&db, "Z", &names, edges.trim_end());
+    dim(&db, "M", "v w x", "");
+    cube(&db, "K", &["Z", "M"]);
+    dim(&db, "Y", "Ty:C y1 y2", "Ty>y1 Ty>y2*-1");
+    cube(&db, "R", &["Z", "Y", "M"]);
+    for i in (0..600).step_by(3) {
+        put(&db, "K", &[&format!("t{i}"), "v"], f64::from(i));
+        put(&db, "R", &[&format!("t{i}"), "y1", "v"], f64::from(i));
+    }
+    rules(&db, "R", "['w'] = N: ['v'] * 2; ['x'] = N: DB('K', !Z, 'v') + ['w'];");
+    let q = "SELECT {[M].[M].[v], [M].[M].[w], [M].[M].[x]} ON 0, {[Z].[Z].Members} ON 1 FROM [R] WHERE ([Y].[Y].[Ty])";
+    let grid = query(&db, q);
+    let model = db.model();
+    let c = model.cube("R").unwrap();
+    for i in 0..grid.cells.len() {
+        let k = grid.cells.coords(i).unwrap().to_vec();
+        let one = model.read_cell(c, &k).unwrap().as_number().unwrap();
+        assert_eq!(grid.cells.value(i).unwrap().as_number().unwrap_or(0.0), one, "{i}");
+    }
+    assert_eq!(num(&db, "R", &["t3", "Ty", "x"]), 6.0);
+    assert_eq!(num(&db, "R", &["t3", "y1", "x"]), 9.0);
+}
+
+/// A number of another cube read where a text is asked for gives none, joined
+/// to a text or as all a statement says, as on the reference server.
+#[test]
+fn a_number_of_another_cube_is_no_text() {
+    let db = small();
+    cube(&db, "D", &["A", "M"]);
+    put(&db, "D", &["a", "v"], 10.0);
+    put_s(&db, "D", &["a", "s"], "x");
+    for (e, expected) in [
+        ("DB('D', 'a', 'v')", ""),
+        ("'[' | DB('D', 'a', 'v') | ']'", "[]"),
+        ("STR(DB('D', 'a', 'v'), 4, 1)", "10.0"),
+        ("DB('D', 'a', 's')", "x"),
+    ] {
+        rules(&db, "C", &format!("['a', 's'] = S: {e};"));
+        assert_eq!(text(&db, "C", &["a", "s"]), expected, "{e}");
+    }
+}
+
+/// The areas a cube's rules give a value whatever the cell: not where a
+/// statement before may keep what is stored, or decides for the other kind.
+#[test]
+fn areas_calculated_whatever_the_cell() {
+    let db = filled();
+    let m = db.model();
+    let cube = m.cube("C").unwrap();
+    let areas = |text: &str| -> Vec<String> {
+        let dims = m.cube_dimensions(cube).unwrap();
+        saltydb_core::rules::calculated_areas(text, &m, cube)
+            .iter()
+            .map(|a| {
+                let at = a
+                    .area
+                    .iter()
+                    .map(|(p, ids)| ids.iter().map(|id| dims[*p].element_name(*id)).collect::<Vec<_>>().join("+"));
+                format!("{}{}", if a.strings { "S " } else { "" }, at.collect::<Vec<_>>().join(","))
+            })
+            .collect()
+    };
+    let none = Vec::<String>::new();
+    assert_eq!(areas("['w'] = N: ['v'] * 2;"), ["w"]);
+    assert_eq!(
+        areas(
+            "['w'] = ['v'] * 2;
+[{'a', 'Tot'}] = N: 1;"
+        ),
+        ["w", "a"]
+    );
+    assert_eq!(areas("[] = N: 1;"), [""]);
+    assert_eq!(areas("['w'] = N: IF(!A @= 'a', STET, 1);"), none);
+    assert_eq!(areas("['w'] = N: IF(!A @= 'a', CONTINUE, 1);"), none);
+    // After a CONTINUE it is this statement's; after a STET it may be stored.
+    assert_eq!(
+        areas(
+            "['a'] = N: CONTINUE;
+['w'] = N: 1;"
+        ),
+        ["w"]
+    );
+    assert_eq!(
+        areas(
+            "['a'] = N: STET;
+['w'] = N: 1;"
+        ),
+        none
+    );
+    assert_eq!(
+        areas(
+            "['a', 'v'] = N: STET;
+['w'] = N: 1;"
+        ),
+        ["w"]
+    );
+    // A statement for totals decides nothing for leaves.
+    assert_eq!(
+        areas(
+            "['w'] = C: 2;
+['w'] = N: 1;"
+        ),
+        ["w"]
+    );
+    assert_eq!(areas("['w'] = N: 1; C: 2;"), ["w"]);
+    assert_eq!(areas("['s', 'a'] = S: 'x';"), ["S s,a"]);
+    assert_eq!(areas("['w'] = N: nothing of a rule"), none);
+}

@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = ["crates/saltydb-store", "crates/saltydb-core", "crates/saltydb-ti", "crates/saltydb-server", "crates/saltydb-train"]
+
+# Clippy lints the code base answers no to, everywhere (the rest are kept).
+[workspace.lints.clippy]
+# Kernels index several parallel arrays by one position (`key[p]`,
+# `strides[p]`, `lists[p]`): an index loop says so more plainly than zips.
+needless_range_loop = "allow"
+# Nested generic types are written where they are used; an alias per site
+# would only move them.
+type_complexity = "allow"
+# Hot kernels (scans, the cluster's request forwarding) take their inputs as
+# arguments rather than a struct built per call.
+too_many_arguments = "allow"
+
+[workspace.package]
+version = "0.9.0-beta.14"
+edition = "2021"
+# The toolchain the workspace is built and tested with (the CI and the
+# image use it): the only one it is known to build with. (1.82 stood here
+# and no job built with it; the locked dependencies need 1.85 at least.)
+rust-version = "1.99"
+# The GNU Affero General Public License, version 3 only, or a commercial
+# licence from the copyright holder (COMMERCIAL-LICENSE.md).
+license = "AGPL-3.0-only OR LicenseRef-SalTyDB-Commercial"
+authors = ["Tyler Salminen"]
+publish = false
+
+# All third-party dependencies carry permissive licenses (MIT and Apache-2.0
+# for most; the others are listed in deny.toml) so they can be used in a
+# commercially sold product. Run `cargo deny check licenses` before adding
+# new ones.
+[workspace.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ciborium = "0.2"
+parking_lot = "0.12"
+thiserror = "2"
+crc32fast = "1.4"
+rustc-hash = "2"
+indexmap = { version = "2", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+tracing-appender = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util"] }
+axum = "0.8"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+# (One HTTP client and one version of it for the programs that call out;
+# each names the TLS it needs.)
+ureq = { version = "2", default-features = false }
+base64 = "0.22"
+
+[profile.release]
+# For speed, not size (3 is what a release build defaults to: said here so
+# that it is not left to the default).
+opt-level = 3
+# Thin, not fat: measured on the engine's benchmarks (a million-cell grid,
+# rule consolidations, process loops), fat was within the noise of thin
+# (-6% to +13% from run to run, either way) and took 2.3 times as long to
+# build (4 min 38 s against about 2 min for one test binary). With one
+# code generation unit per crate, thin already inlines across the crates.
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+# Line tables only: the names and lines a fault report's stack shows (see
+# docs/fault-reports.md). They change nothing in the code that runs. On
+# Windows they are in the .pdb beside each program, which the packages
+# carry for the server; on Linux they are in the program itself.
+debug = "line-tables-only"

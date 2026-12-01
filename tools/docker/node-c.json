@@ -1,0 +1,14 @@
+{
+  "Server": { "BindAddress": "0.0.0.0", "Port": 8080, "AllowUnauthenticatedAccess": true },
+  "Logging": { "Directory": "/var/lib/saltydb/logs", "Level": "info", "Console": true },
+  "Databases": [
+    { "Name": "SalTyDB", "Storage": { "DataDirectory": "/var/lib/saltydb/data" } }
+  ],
+  "Cluster": {
+    "NodeId": "c", "CatalogNode": "a", "Secret": "docker-test-cluster",
+    "Listen": "0.0.0.0:7101",
+    "Nodes": [ { "Id": "a", "Address": "node-a:7101" },
+               { "Id": "b", "Address": "node-b:7101" },
+               { "Id": "c", "Address": "node-c:7101" } ]
+  }
+}

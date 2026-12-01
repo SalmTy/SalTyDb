@@ -1,0 +1,677 @@
+WITH
+
+
+SET [s5v68syx0ks8] AS {
+	[Scale].[Scale].[Keel]
+}
+SET [svpqnma1q5l8] AS {
+	[Coin].[Coin].[All Coins]
+}
+SET [s89kdg44v6r8] AS {
+	[Gauge].[Gauge].[NetOutside^NetAdj]
+}
+SET [sv0s08im6qa9] AS {
+	(
+		[Wharf].[Wharf].[ALL WHARVES],
+		[Berth].[Berth].[Pier 9],
+		{
+			Intersect(
+				{
+					[Scale].[Scale].[Keel]
+				},
+				[s5v68syx0ks8]
+			),
+			[s5v68syx0ks8]
+
+		}
+		.Item(
+			0
+		).Item(
+			0
+		),
+		{
+			Intersect(
+				{
+					[Gauge].[Gauge].[NetAdj]
+				},
+				[s89kdg44v6r8]
+			),
+			[s89kdg44v6r8]
+
+		}
+		.Item(
+			0
+		).Item(
+			0
+		),
+		{
+			Intersect(
+				{
+					[Coin].[Coin].[All Coins]
+				},
+				[svpqnma1q5l8]
+			),
+			[svpqnma1q5l8]
+
+		}
+		.Item(
+			0
+		).Item(
+			0
+		)
+	)
+}
+SET [sz8da1sxqpx8] AS {
+	[Tally].[Tally].[Board Views^Pass View^Takings],
+	[Tally].[Tally].[Board Views^Pass View^Parts],
+	[Tally].[Tally].[Board Views^Price View^Parts %],
+	[Tally].[Tally].[Board Views^Pass View^Scrap and Freight],
+	[Tally].[Tally].[Board Views^Pass View^Scrap and Freight^Scrap],
+	[Tally].[Tally].[Scrap % of Parts],
+	[Tally].[Tally].[Board Views^Pass View^Parts Margin^Parts Cost],
+	[Tally].[Tally].[Board Views^Pass View^Parts Margin],
+	[Tally].[Tally].[Board Views^Pass View^Margin %],
+	[Tally].[Tally].[Board Views^Pass View^Yard Cost],
+	[Tally].[Tally].[Board Views^Pass View^Yard Cost^Labour],
+	[Tally].[Tally].[Board Views^Pass View^Yard Result],
+	[Tally].[Tally].[546716f9a56fb62e38197bd95428c1af],
+	[Tally].[Tally].[Board Views^Price View^Price Gap],
+	[Tally].[Tally].[56777988fe09b49d24793c6344465e28],
+	[Tally].[Tally].[Board Views^Cash View^Working Funds],
+	[Tally].[Tally].[Board Views^Cash View^Working Funds^Stock],
+	[Tally].[Tally].[2dd73a1d85e70200c21956996a07c5af],
+	[Tally].[Tally].[Staff % of Margin],
+	[Tally].[Tally].[ea4219914cd70a90da99ca98020a355a],
+	[Tally].[Tally].[Heads],
+	[Tally].[Tally].[Line Heads],
+	[Tally].[Tally].[35995c2d513c64eeaf7920194a8979e2],
+	[Tally].[Tally].[Desk Heads]
+}
+SET [sj3dfwsg8sa9] AS {
+	[Tide].[Tide].[560db4e29cb2cafe5069f22a7abc604d],
+	[Tide].[Tide].[Working Outlook],
+	[Tide].[Tide].[bc858e07bc9e20ddd04918f5c22c9e52],
+	[Tide].[Tide].[6a6cfe3cc1163ccf9a59132040d27937],
+	[Tide].[Tide].[0f5aa0669791c5cd0f29729cf6deb15c],
+	[Tide].[Tide].[32fdc039bde0da5da18932e6b20ab82c],
+	[Tide].[Tide].[6249cd080865f5d0f8e9685ae6a44a05],
+	[Tide].[Tide].[b4506bdba69f275fa8694509dbc89e85],
+	[Tide].[Tide].[61ea77eedd2db32fa4691c4f435747bf],
+	[Tide].[Tide].[7dbe7090526cb0cd06c9419912ea522c],
+	[Tide].[Tide].[2fbb8cbc04f93f1e1ac9a4e33f9db0ba],
+	[Tide].[Tide].[d939b69cf5c261202c59015a526a907d]
+}
+SET [sodt610qobf9] AS {
+	[Watch].[Watch].[All Watches^Yr B]
+}
+SET [s4jwxtxt2nr] AS {
+	[Tide].[Tide].[1d228d1c5c10867da3a97a4deb5c3ee2]
+}
+SET [s3m9l5yaecb] AS {
+	[Watch].[Watch].[f74359cca3b3288ea4e9f5a599e675a0]
+}
+SET [sv9m3r671898] AS {
+	[Tide].[Tide].[Working Outlook]
+}
+SET [srfabc5chhn9] AS {
+	[Watch].[Watch].[All Watches^Yr A],
+	[Watch].[Watch].[All Watches^Yr B],
+	[Watch].[Watch].[4896c51f6583e99d0a49345e4b5246c5],
+	[Watch].[Watch].[90afcef7bcbeb80f58a9437c245864a7],
+	[Watch].[Watch].[3e1f98c1eeaa661ddc098baeee60f048],
+	[Watch].[Watch].[4a8ae2efe6d2048ecb4980d2fc73fd84],
+	[Watch].[Watch].[7d1fd3a4555118307769842189d985a9],
+	[Watch].[Watch].[e99678d562a331fd5fe968e891abbdf7],
+	[Watch].[Watch].[0cd2a29454ad8990ac19f7e2b31a7fcf],
+	[Watch].[Watch].[52c1d16107e76c20df59f356ba4079c3],
+	[Watch].[Watch].[597d638eafc45d3dfd792ee97e121328],
+	[Watch].[Watch].[26dfe5d473556aada369a09cf59f1e80]
+}
+SET [slg8xyvqqdt8] AS {
+	[Tide].[Tide].[Booked Sets^Two Years]
+}
+SET [szkkyu5e7b98] AS {
+	[Watch].[Watch].[All Watches^Yr A^A Q2],
+	[Watch].[Watch].[All Watches^Yr A^A Q3],
+	[Watch].[Watch].[All Watches^Yr A^A Q4],
+	[Watch].[Watch].[All Watches^Yr B^B Q1]
+}
+SET [smjwtiyvb1s] AS {
+	Tm1SubsetToSet(
+		[Watch].[Watch],
+		"Outlook Quarters",
+		"public"
+	)
+}
+SET [skivj1g5jek8] AS {
+	[Tide].[Tide].[778b723a95f4ef30aaf963fbbdcddde8]
+}
+SET [sy5ea1no87j9] AS {
+	[Watch].[Watch].[All Watches^Yr B^B Q1],
+	[Watch].[Watch].[All Watches^Yr B^B Q2],
+	[Watch].[Watch].[All Watches^Yr B^B Q3],
+	[Watch].[Watch].[All Watches^Yr B^B Q4]
+}
+SET [s1cipqrll189] AS {
+	[Tide].[Tide].[11bb0ed441077b1e64792a3349083196],
+	[Tide].[Tide].[5f1a403de21c4c2f7ca9e2972035f235]
+}
+SET [ss3y2ccmg7r] AS {
+	[Tide].[Tide].[Outlooks^Spring Lock]
+}
+SET [scnus2jy09v8] AS {
+	Generate(
+		Generate(
+			Generate(
+				Except(
+					Generate(
+						Generate(
+							{
+								[Watch].[Watch].[All Watches^Yr A^A Q1],
+								[Watch].[Watch].[All Watches^Yr A^A Q2],
+								[Watch].[Watch].[All Watches^Yr A^A Q3],
+								[Watch].[Watch].[All Watches^Yr A^A Q4]
+							},
+							StrToSet(
+								CASE WHEN [Watch].[Watch].CurrentMember.Properties(
+									"MEMBER_UNIQUE_NAME"
+								)="[Watch].[4896c51f6583e99d0a49345e4b5246c5]"  THEN "{[Watch].[Watch].[4896c51f6583e99d0a49345e4b5246c5], [Watch].[Watch].[a432b5f73948b3de153968d75f8d2dbb]}" ELSE "{[Watch].[Watch].CURRENTMEMBER}" END
+							),
+							ALL
+						),
+						StrToSet(
+							CASE WHEN [Watch].[Watch].CurrentMember.Properties(
+								"MEMBER_UNIQUE_NAME"
+							)="[Watch].[a432b5f73948b3de153968d75f8d2dbb]"  THEN "{[Watch].[Watch].[a432b5f73948b3de153968d75f8d2dbb], [Watch].[Watch].[d11a60896b9329ffd9b9ec92f4a5bf77]}" ELSE "{[Watch].[Watch].CURRENTMEMBER}" END
+						),
+						ALL
+					),
+					{
+						[Watch].[Watch].[a432b5f73948b3de153968d75f8d2dbb],
+						[Watch].[Watch].[d11a60896b9329ffd9b9ec92f4a5bf77]
+					} 
+				),
+				StrToSet(
+					CASE WHEN [Watch].[Watch].CurrentMember.Properties(
+						"MEMBER_UNIQUE_NAME"
+					)="[Watch].[4896c51f6583e99d0a49345e4b5246c5]"  THEN "{[Watch].[Watch].[4896c51f6583e99d0a49345e4b5246c5], [Watch].[Watch].[7d1fd3a4555118307769842189d985a9]}" ELSE "{[Watch].[Watch].CURRENTMEMBER}" END
+				),
+				ALL
+			),
+			StrToSet(
+				CASE WHEN [Watch].[Watch].CurrentMember.Properties(
+					"MEMBER_UNIQUE_NAME"
+				)="[Watch].[7d1fd3a4555118307769842189d985a9]"  THEN "{[Watch].[Watch].[7d1fd3a4555118307769842189d985a9], [Watch].[Watch].[e99678d562a331fd5fe968e891abbdf7],[Watch].[Watch].[52c1d16107e76c20df59f356ba4079c3]}" ELSE "{[Watch].[Watch].CURRENTMEMBER}" END
+			),
+			ALL
+		),
+		StrToSet(
+			CASE WHEN [Watch].[Watch].CurrentMember.Properties(
+				"MEMBER_UNIQUE_NAME"
+			)="[Watch].[e99678d562a331fd5fe968e891abbdf7]"  THEN "{[Watch].[Watch].[e99678d562a331fd5fe968e891abbdf7], [Watch].[Watch].[0cd2a29454ad8990ac19f7e2b31a7fcf]}"
+			WHEN [Watch].[Watch].CurrentMember.Properties(
+				"MEMBER_UNIQUE_NAME"
+			)="[Watch].[52c1d16107e76c20df59f356ba4079c3]"  THEN "{[Watch].[Watch].[52c1d16107e76c20df59f356ba4079c3], [Watch].[Watch].[597d638eafc45d3dfd792ee97e121328]}"
+			WHEN [Watch].[Watch].CurrentMember.Properties(
+				"MEMBER_UNIQUE_NAME"
+			)="[Watch].[All Watches^Yr B]"  THEN "{[Watch].[Watch].[All Watches^Yr B], [Watch].[Watch].[3e1f98c1eeaa661ddc098baeee60f048]}" ELSE "{[Watch].[Watch].CURRENTMEMBER}" END
+		),
+		ALL
+	)
+}
+SET [sfdptiffei9] AS {
+	[Tide].[Tide].[29b909cda0d20d1f58296e5d977d00d7],
+	[Tide].[Tide].[a2fe80b70e69ae0dca49a2b7a8ab1239]
+}
+SET [s7lqcm97vbl8] AS {
+	[Tide].[Tide].[186935ec4e48195e523990edf82144ba]
+}
+SET [s7vv3mlu8he9] AS {
+	[Watch].[Watch].[01409c470077aa1da1795c87fe6efa39]
+}
+SET [sfagp07l4th] AS {
+	[Tide].[Tide].[Working Outlook],
+	[Tide].[Tide].[af4bb3ee4c2bde400e6947f1a210ac43],
+	[Tide].[Tide].[47da3113cb3f3170a649de414be61252],
+	[Tide].[Tide].[38a95ed84a43d96f2ec9599ac65b5ffd]
+}
+MEMBER [Tally].[Tally].[546716f9a56fb62e38197bd95428c1af] AS null,
+SOLVE_ORDER=5
+MEMBER [Tally].[Tally].[56777988fe09b49d24793c6344465e28] AS null,
+SOLVE_ORDER=5
+MEMBER [Tally].[Tally].[2dd73a1d85e70200c21956996a07c5af] AS null,
+SOLVE_ORDER=5
+MEMBER [Tally].[Tally].[ea4219914cd70a90da99ca98020a355a] AS null,
+SOLVE_ORDER=5
+MEMBER [Tally].[Tally].[35995c2d513c64eeaf7920194a8979e2] AS null,
+SOLVE_ORDER=5
+MEMBER [Tide].[Tide].[6a6cfe3cc1163ccf9a59132040d27937] AS (
+	[Tide].[Tide].[Working Outlook] - [Tide].[Tide].[560db4e29cb2cafe5069f22a7abc604d]
+) / [Tide].[Tide].[560db4e29cb2cafe5069f22a7abc604d],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[bc858e07bc9e20ddd04918f5c22c9e52] AS 
+[Tide].[Tide].[Working Outlook] - 
+[Tide].[Tide].[560db4e29cb2cafe5069f22a7abc604d],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[2fbb8cbc04f93f1e1ac9a4e33f9db0ba] AS 
+CASE 
+WHEN [Tide].[Tide].[7155dda15afbc09fdd09b47b1d43b008] = 'STRTOMEMBER: Error in value expression: "" (rte 340)' 
+THEN 0 
+ELSE [Tide].[Tide].[7155dda15afbc09fdd09b47b1d43b008] 
+END,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[7dbe7090526cb0cd06c9419912ea522c] AS [Tide].[Tide].[Working Outlook] / [Tide].[Tide].[2fbb8cbc04f93f1e1ac9a4e33f9db0ba],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[32fdc039bde0da5da18932e6b20ab82c] AS CASE
+WHEN [TALLY].[TALLY].CurrentMember.Properties(
+	"Favour"
+) = "1" THEN
+[Tide].[Tide].[bc858e07bc9e20ddd04918f5c22c9e52]
+ELSE
+(
+	[Tide].[Tide].[bc858e07bc9e20ddd04918f5c22c9e52]
+) * -1
+END,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[b4506bdba69f275fa8694509dbc89e85] AS 
+CASE 
+WHEN [Tide].[Tide].[1d7fe3494ae9513f75398624e38f7ec0] = 'STRTOMEMBER: Error in value expression: "" (rte 340)' 
+THEN 0 
+ELSE [Tide].[Tide].[1d7fe3494ae9513f75398624e38f7ec0] 
+END,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[61ea77eedd2db32fa4691c4f435747bf] AS [Tide].[Tide].[Outlooks^Spring Lock] / [Tide].[Tide].[b4506bdba69f275fa8694509dbc89e85],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[29b909cda0d20d1f58296e5d977d00d7] AS 
+[Tide].[Tide].[Working Outlook] - 
+[Tide].[Tide].[Outlooks^Spring Lock],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[d939b69cf5c261202c59015a526a907d] AS 
+[Tide].[Tide].[7dbe7090526cb0cd06c9419912ea522c] - 
+[Tide].[Tide].[61ea77eedd2db32fa4691c4f435747bf],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[0f5aa0669791c5cd0f29729cf6deb15c] AS 
+[Tide].[Tide].[d939b69cf5c261202c59015a526a907d] * 
+[Tide].[Tide].[2fbb8cbc04f93f1e1ac9a4e33f9db0ba],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[6249cd080865f5d0f8e9685ae6a44a05] AS CASE
+WHEN [TALLY].[TALLY].CurrentMember.Properties(
+	"Favour"
+) = "1" THEN
+[Tide].[Tide].[0f5aa0669791c5cd0f29729cf6deb15c]
+ELSE
+(
+	[Tide].[Tide].[0f5aa0669791c5cd0f29729cf6deb15c]
+) * -1
+END,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[560db4e29cb2cafe5069f22a7abc604d] AS [Tide].[Tide].[Outlooks^Spring Lock] + 0,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[1d228d1c5c10867da3a97a4deb5c3ee2] AS null,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[186935ec4e48195e523990edf82144ba] AS null,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[778b723a95f4ef30aaf963fbbdcddde8] AS Sum(
+	{
+		Tm1SubsetToSet(
+			[Tide].[Tide],
+			"Current Lock",
+			"public"
+		)
+	}
+),
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[11bb0ed441077b1e64792a3349083196] AS [Tide].[Tide].[Working Outlook] - 
+[Tide].[Tide].[778b723a95f4ef30aaf963fbbdcddde8],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[5f1a403de21c4c2f7ca9e2972035f235] AS CASE
+WHEN [TALLY].[TALLY].CurrentMember.Properties(
+	"Favour"
+) = "1" THEN
+[Tide].[Tide].[11bb0ed441077b1e64792a3349083196]
+ELSE
+(
+	[Tide].[Tide].[11bb0ed441077b1e64792a3349083196]
+) * -1
+END,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[a2fe80b70e69ae0dca49a2b7a8ab1239] AS CASE
+WHEN [TALLY].[TALLY].CurrentMember.Properties(
+	"Favour"
+) = "1" THEN
+[Tide].[Tide].[29b909cda0d20d1f58296e5d977d00d7]
+ELSE
+(
+	[Tide].[Tide].[29b909cda0d20d1f58296e5d977d00d7]
+) * -1
+END,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[af4bb3ee4c2bde400e6947f1a210ac43] AS [Tide].[Tide].[Booked Sets^Two Years] + 0,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[47da3113cb3f3170a649de414be61252] AS 
+[Tide].[Tide].[Working Outlook] - 
+[Tide].[Tide].[af4bb3ee4c2bde400e6947f1a210ac43],
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[38a95ed84a43d96f2ec9599ac65b5ffd] AS CASE
+WHEN [TALLY].[TALLY].CurrentMember.Properties(
+	"Favour"
+) = "1" THEN
+[Tide].[Tide].[47da3113cb3f3170a649de414be61252]
+ELSE
+(
+	[Tide].[Tide].[47da3113cb3f3170a649de414be61252]
+) * -1
+END,
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[7155dda15afbc09fdd09b47b1d43b008] AS [Harbor Ledger].(
+	[Watch].[Watch].CurrentMember,
+	[Tide].[Tide].[Working Outlook],
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		2
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		4
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		0
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		1
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		3
+	),
+	[Tally].[Tally].[Takings]
+),
+SOLVE_ORDER=6
+MEMBER [Tide].[Tide].[1d7fe3494ae9513f75398624e38f7ec0] AS [Harbor Ledger].(
+	[Watch].[Watch].CurrentMember,
+	[Tide].[Tide].[560db4e29cb2cafe5069f22a7abc604d],
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		2
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		4
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		0
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		1
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		3
+	),
+	[Tally].[Tally].[Takings]
+),
+SOLVE_ORDER=6
+MEMBER [Watch].[Watch].[f74359cca3b3288ea4e9f5a599e675a0] AS null,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[01409c470077aa1da1795c87fe6efa39] AS null,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[4896c51f6583e99d0a49345e4b5246c5] AS 
+[Watch].[Watch].[All Watches^Yr B] - 
+[Watch].[Watch].[All Watches^Yr A],
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[3e1f98c1eeaa661ddc098baeee60f048] AS [Watch].[Watch].[597d638eafc45d3dfd792ee97e121328] * 
+[Watch].[Watch].[e99678d562a331fd5fe968e891abbdf7],
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[90afcef7bcbeb80f58a9437c245864a7] AS (
+	[Watch].[Watch].[All Watches^Yr B] - [Watch].[Watch].[All Watches^Yr A]
+) / [Watch].[Watch].[All Watches^Yr A],
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[26dfe5d473556aada369a09cf59f1e80] AS CASE
+WHEN [TALLY].[TALLY].CurrentMember.Properties(
+	"Favour"
+) = "1" THEN
+[Watch].[Watch].[4896c51f6583e99d0a49345e4b5246c5]
+ELSE
+(
+	[Watch].[Watch].[4896c51f6583e99d0a49345e4b5246c5]
+) * -1
+END,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[a432b5f73948b3de153968d75f8d2dbb] AS 
+CASE 
+WHEN [Watch].[Watch].[4424d48eeeeccceea6794ad64195498c] = 'STRTOMEMBER: Error in value expression: "" (rte 340)' 
+THEN 0 
+ELSE [Watch].[Watch].[4424d48eeeeccceea6794ad64195498c] 
+END,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[7d1fd3a4555118307769842189d985a9] AS 
+CASE 
+WHEN [Watch].[Watch].[b4397bad4866fece7cc94b9ef7718c08] = 'STRTOMEMBER: Error in value expression: "" (rte 340)' 
+THEN 0 
+ELSE [Watch].[Watch].[b4397bad4866fece7cc94b9ef7718c08] 
+END,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[d11a60896b9329ffd9b9ec92f4a5bf77] AS 
+CASE 
+WHEN [Watch].[Watch].[45489d2190bd8d7de4b9b37060443a0e] = 'STRTOMEMBER: Error in value expression: "" (rte 340)' 
+THEN 0 
+ELSE [Watch].[Watch].[45489d2190bd8d7de4b9b37060443a0e] 
+END,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[e99678d562a331fd5fe968e891abbdf7] AS 
+CASE 
+WHEN [Watch].[Watch].[72b19f047a84fbed04e907e0cc1b7d83] = 'STRTOMEMBER: Error in value expression: "" (rte 340)' 
+THEN 0 
+ELSE [Watch].[Watch].[72b19f047a84fbed04e907e0cc1b7d83] 
+END,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[52c1d16107e76c20df59f356ba4079c3] AS [Watch].[Watch].[All Watches^Yr A] / [Watch].[Watch].[7d1fd3a4555118307769842189d985a9],
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[0cd2a29454ad8990ac19f7e2b31a7fcf] AS [Watch].[Watch].[All Watches^Yr B] / [Watch].[Watch].[e99678d562a331fd5fe968e891abbdf7],
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[597d638eafc45d3dfd792ee97e121328] AS 
+[Watch].[Watch].[0cd2a29454ad8990ac19f7e2b31a7fcf] - 
+[Watch].[Watch].[52c1d16107e76c20df59f356ba4079c3],
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[4a8ae2efe6d2048ecb4980d2fc73fd84] AS CASE
+WHEN [TALLY].[TALLY].CurrentMember.Properties(
+	"Favour"
+) = "1" THEN
+[Watch].[Watch].[3e1f98c1eeaa661ddc098baeee60f048]
+ELSE
+(
+	[Watch].[Watch].[3e1f98c1eeaa661ddc098baeee60f048]
+) * -1
+END,
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[4424d48eeeeccceea6794ad64195498c] AS [Harbor Ledger].(
+	[Tide].[Tide].CurrentMember,
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		2
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		4
+	),
+	[Watch].[Watch].[Yr A],
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		0
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		1
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		3
+	),
+	[Tally].[Tally].[Takings]
+),
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[b4397bad4866fece7cc94b9ef7718c08] AS [Harbor Ledger].(
+	[Tide].[Tide].CurrentMember,
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		2
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		4
+	),
+	[Watch].[Watch].[Yr A],
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		0
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		1
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		3
+	),
+	[Tally].[Tally].[Takings]
+),
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[45489d2190bd8d7de4b9b37060443a0e] AS [Harbor Ledger].(
+	[Tide].[Tide].CurrentMember,
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		2
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		4
+	),
+	[Watch].[Watch].[Yr B],
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		0
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		1
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		3
+	),
+	[Tally].[Tally].[Takings]
+),
+SOLVE_ORDER=7
+MEMBER [Watch].[Watch].[72b19f047a84fbed04e907e0cc1b7d83] AS [Harbor Ledger].(
+	[Tide].[Tide].CurrentMember,
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		2
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		4
+	),
+	[Watch].[Watch].[Yr B],
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		0
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		1
+	),
+	[sv0s08im6qa9].Item(
+		0
+	).Item(
+		3
+	),
+	[Tally].[Tally].[Takings]
+),
+SOLVE_ORDER=7 
+SELECT
+({
+	{
+		[sj3dfwsg8sa9] * [sodt610qobf9]
+	},
+	{
+		[s4jwxtxt2nr] * [s3m9l5yaecb]
+	},
+	{
+		[sv9m3r671898] * [srfabc5chhn9]
+	},
+	{
+		[s4jwxtxt2nr] * [s3m9l5yaecb]
+	},
+	{
+		[slg8xyvqqdt8] * [szkkyu5e7b98]
+	},
+	{
+		[sv9m3r671898] * [smjwtiyvb1s]
+	},
+	{
+		[skivj1g5jek8] * [sy5ea1no87j9]
+	},
+	{
+		[s1cipqrll189] * [sy5ea1no87j9]
+	},
+	{
+		[ss3y2ccmg7r] * [scnus2jy09v8]
+	},
+	{
+		[sfdptiffei9] * [sy5ea1no87j9]
+	},
+	{
+		[s7lqcm97vbl8] * [s7vv3mlu8he9]
+	},
+	{
+		[sfagp07l4th] * [sodt610qobf9]
+	}
+}) Dimension Properties [Watch].[Watch].[Watch Label],
+MEMBER_NAME ON 0,
+{
+	{
+		[sz8da1sxqpx8]
+	}
+} Dimension Properties [Tally].[Tally].[Code Label],
+MEMBER_NAME ON 1 
+FROM
+[Harbor Ledger] 
+WHERE
+[sv0s08im6qa9].Item(
+	0
+) Dimension Properties [Berth].[Berth].[Berth Label],
+MEMBER_NAME

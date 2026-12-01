@@ -1,0 +1,635 @@
+{
+  "description": "Cubes, leaf writes, consolidated and string reads",
+  "steps": [
+    {
+      "name": "Region",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Region",
+        "Hierarchies": [
+          {
+            "Name": "Region",
+            "Elements": [
+              {
+                "Name": "Total",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "North"
+              },
+              {
+                "Name": "South"
+              },
+              {
+                "Name": "West"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Total",
+                "ComponentName": "North"
+              },
+              {
+                "ParentName": "Total",
+                "ComponentName": "South"
+              },
+              {
+                "ParentName": "Total",
+                "ComponentName": "West",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Region",
+          "UniqueName": "[Region]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Region"
+          }
+        }
+      }
+    },
+    {
+      "name": "Measure",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "Measure",
+        "Hierarchies": [
+          {
+            "Name": "Measure",
+            "Elements": [
+              {
+                "Name": "Sales"
+              },
+              {
+                "Name": "Cost"
+              },
+              {
+                "Name": "Margin",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Comment",
+                "Type": "String"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Margin",
+                "ComponentName": "Sales"
+              },
+              {
+                "ParentName": "Margin",
+                "ComponentName": "Cost",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Dimensions/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Measure",
+          "UniqueName": "[Measure]",
+          "AllLeavesHierarchyName": "",
+          "Attributes": {
+            "Caption": "Measure"
+          }
+        }
+      }
+    },
+    {
+      "name": "create cube",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "Sales",
+        "Dimensions@odata.bind": [
+          "Dimensions('Region')",
+          "Dimensions('Measure')"
+        ]
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cubes/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Sales",
+          "Rules": null,
+          "DrillthroughRules": null,
+          "LastSchemaUpdate": "$timestamp",
+          "LastDataUpdate": "$timestamp",
+          "Attributes": {
+            "Caption": "Sales"
+          }
+        }
+      }
+    },
+    {
+      "name": "cube needs existing dimensions",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "Bad",
+        "Dimensions@odata.bind": [
+          "Dimensions('Region')",
+          "Dimensions('Missing')"
+        ]
+      },
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Dimension 'Missing' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid cube name",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "Bad:Name",
+        "Dimensions@odata.bind": [
+          "Dimensions('Region')",
+          "Dimensions('Measure')"
+        ]
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "54",
+            "message": "'Bad:Name' is not a valid Cube name."
+          }
+        }
+      }
+    },
+    {
+      "name": "list user cubes with dimensions",
+      "method": "GET",
+      "path": "/api/v1/Cubes?$select=Name&$filter=not startswith(Name,'}')&$expand=Dimensions($select=Name)",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cubes(Name,Dimensions(Name))",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Sales",
+              "Dimensions": [
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Region"
+                },
+                {
+                  "@odata.etag": "$etag",
+                  "Name": "Measure"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cube",
+      "method": "GET",
+      "path": "/api/v1/Cubes('Sales')",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cubes/$entity",
+          "@odata.etag": "$etag",
+          "Name": "Sales",
+          "Rules": null,
+          "DrillthroughRules": null,
+          "LastSchemaUpdate": "$timestamp",
+          "LastDataUpdate": "$timestamp",
+          "Attributes": {
+            "Caption": "Sales"
+          }
+        }
+      }
+    },
+    {
+      "name": "cube dimensions",
+      "method": "GET",
+      "path": "/api/v1/Cubes('Sales')/Dimensions?$select=Name,UniqueName",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Dimensions(Name,UniqueName)",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "Region",
+              "UniqueName": "[Region]"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "Measure",
+              "UniqueName": "[Measure]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "one value into two cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ]
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')",
+              "Dimensions('Region')/Hierarchies('Region')/Elements('South')"
+            ]
+          }
+        ],
+        "Value": "100"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "North Cost",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Cost')"
+            ]
+          }
+        ],
+        "Value": 40
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "West Sales",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('West')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ]
+          }
+        ],
+        "Value": 30.25
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "string cell",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Comment')"
+            ]
+          }
+        ],
+        "Value": "good quarter"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "string cell at a consolidation",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('Total')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Comment')"
+            ]
+          }
+        ],
+        "Value": "all regions"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "read leaves, consolidations and strings",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {([Region].[Region].[North], [Measure].[Measure].[Sales]), ([Region].[Region].[Total], [Measure].[Measure].[Sales]), ([Region].[Region].[North], [Measure].[Measure].[Margin]), ([Region].[Region].[Total], [Measure].[Measure].[Margin]), ([Region].[Region].[North], [Measure].[Measure].[Comment]), ([Region].[Region].[Total], [Measure].[Measure].[Comment]), ([Region].[Region].[South], [Measure].[Measure].[Comment]), ([Region].[Region].[West], [Measure].[Measure].[Cost])} ON 0 FROM [Sales]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 69.75
+            },
+            {
+              "Ordinal": 2,
+              "Value": 60
+            },
+            {
+              "Ordinal": 3,
+              "Value": 29.75
+            },
+            {
+              "Ordinal": 4,
+              "Value": "good quarter"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "all regions"
+            },
+            {
+              "Ordinal": 6,
+              "Value": ""
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            }
+          ]
+        }
+      },
+      "capture": {
+        "cs": "body:ID"
+      }
+    },
+    {
+      "name": "consolidated numeric cell cannot be written",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('Total')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "148",
+            "message": "The cell is a consolidation and cannot be written: (Total, Sales) in cube 'Sales'."
+          }
+        }
+      }
+    },
+    {
+      "name": "non-numeric value in numeric cell",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ]
+          }
+        ],
+        "Value": "lots"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "143",
+            "message": "The values could not be spread over the cells."
+          }
+        }
+      }
+    },
+    {
+      "name": "update is atomic",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('South')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Cost')"
+            ]
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('Nowhere')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Cost')"
+            ]
+          }
+        ],
+        "Value": 5
+      },
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278",
+            "message": "Element 'Nowhere' does not exist."
+          }
+        }
+      }
+    },
+    {
+      "name": "wrong number of dimensions",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('North')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "500",
+            "message": "The cell names 1 elements; the cube has 2 dimensions."
+          }
+        }
+      }
+    },
+    {
+      "name": "zero clears a cell",
+      "method": "POST",
+      "path": "/api/v1/Cubes('Sales')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('Region')/Hierarchies('Region')/Elements('South')",
+              "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+            ]
+          }
+        ],
+        "Value": 0
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "restart": true
+    },
+    {
+      "name": "values survive restart",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {([Region].[Region].[Total], [Measure].[Measure].[Sales]), ([Region].[Region].[South], [Measure].[Measure].[Cost]), ([Region].[Region].[North], [Measure].[Measure].[Comment]), ([Region].[Region].[Total], [Measure].[Measure].[Comment])} ON 0 FROM [Sales]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 69.75
+            },
+            {
+              "Ordinal": 1,
+              "Value": null
+            },
+            {
+              "Ordinal": 2,
+              "Value": "good quarter"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "all regions"
+            }
+          ]
+        }
+      },
+      "capture": {
+        "cs": "body:ID"
+      }
+    },
+    {
+      "name": "deleting a leaf purges its cells",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Region')/Hierarchies('Region')/Elements('West')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "total after purge",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {([Region].[Region].[Total], [Measure].[Measure].[Sales]), ([Region].[Region].[Total], [Measure].[Measure].[Margin])} ON 0 FROM [Sales]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 60
+            }
+          ]
+        }
+      },
+      "capture": {
+        "cs": "body:ID"
+      }
+    },
+    {
+      "name": "dimension in use",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Region')",
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "31",
+            "message": "Dimension 'Region' is used by a cube: it cannot be deleted."
+          }
+        }
+      }
+    },
+    {
+      "name": "delete cube",
+      "method": "DELETE",
+      "path": "/api/v1/Cubes('Sales')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "now dimension can go",
+      "method": "DELETE",
+      "path": "/api/v1/Dimensions('Region')",
+      "expect": {
+        "status": 204
+      }
+    }
+  ]
+}

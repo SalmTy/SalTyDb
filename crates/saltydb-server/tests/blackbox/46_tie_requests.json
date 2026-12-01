@@ -1,0 +1,3208 @@
+{
+  "description": "Cellsets read in parts, with members, properties and formats; what a cellset shows after its cube changes; several requests in one batch; asynchronous requests; processes through REST (definitions, parameters, defaults, variables, compile, error logs); sandboxes seen by rules, totals, views and processes; picklists; attributes as a cube. Captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "setup: dimension zzTieP",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieP",
+        "Hierarchies": [
+          {
+            "Name": "zzTieP",
+            "Elements": [
+              {
+                "Name": "All",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Fruit",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "apple",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "pear",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "fig",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Veg",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "leek",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "loose",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Mix",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Empty",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "All",
+                "ComponentName": "Fruit",
+                "Weight": 1
+              },
+              {
+                "ParentName": "All",
+                "ComponentName": "Veg",
+                "Weight": 1
+              },
+              {
+                "ParentName": "All",
+                "ComponentName": "loose",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "apple",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "pear",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Fruit",
+                "ComponentName": "fig",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Veg",
+                "ComponentName": "leek",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Mix",
+                "ComponentName": "apple",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Mix",
+                "ComponentName": "leek",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieT",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieT",
+        "Hierarchies": [
+          {
+            "Name": "zzTieT",
+            "Elements": [
+              {
+                "Name": "Year",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "H1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Q1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jan",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Feb",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Mar",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Q2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Apr",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "May",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "Jun",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "H2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Q3",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Jul",
+                "Type": "Numeric"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "Year",
+                "ComponentName": "H1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Year",
+                "ComponentName": "H2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H1",
+                "ComponentName": "Q1",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H1",
+                "ComponentName": "Q2",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Jan",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Feb",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q1",
+                "ComponentName": "Mar",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "Apr",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "May",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q2",
+                "ComponentName": "Jun",
+                "Weight": 1
+              },
+              {
+                "ParentName": "H2",
+                "ComponentName": "Q3",
+                "Weight": 1
+              },
+              {
+                "ParentName": "Q3",
+                "ComponentName": "Jul",
+                "Weight": 1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: dimension zzTieM",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zzTieM",
+        "Hierarchies": [
+          {
+            "Name": "zzTieM",
+            "Elements": [
+              {
+                "Name": "qty",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "amt",
+                "Type": "Numeric"
+              },
+              {
+                "Name": "note",
+                "Type": "String"
+              },
+              {
+                "Name": "net",
+                "Type": "Consolidated"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "net",
+                "ComponentName": "amt",
+                "Weight": 1
+              },
+              {
+                "ParentName": "net",
+                "ComponentName": "qty",
+                "Weight": -1
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: cube zzTieC",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zzTieC",
+        "Dimensions@odata.bind": [
+          "Dimensions('zzTieP')",
+          "Dimensions('zzTieT')",
+          "Dimensions('zzTieM')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Col",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Col",
+        "Type": "String"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ord",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ord",
+        "Type": "Numeric"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attribute zzTieP.Ali",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/ElementAttributes",
+      "body": {
+        "Name": "Ali",
+        "Type": "Alias"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: attributes",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieP')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "red"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "green"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "green"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('Fruit')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Col')"
+              ]
+            }
+          ],
+          "Value": "mixed"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 3
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ord')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ali')"
+              ]
+            }
+          ],
+          "Value": "Pomme"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('}ElementAttributes_zzTieP')/Hierarchies('}ElementAttributes_zzTieP')/Elements('Ali')"
+              ]
+            }
+          ],
+          "Value": "Lauch"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: cells",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 20
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Apr')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 5
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 10
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Mar')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 7
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('May')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": -4
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 1
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 8
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('loose')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+              ]
+            }
+          ],
+          "Value": 2
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 100
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 50
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 30
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+              ]
+            }
+          ],
+          "Value": 64
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "first"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('leek')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jul')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "last"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('All')",
+                "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Year')",
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+              ]
+            }
+          ],
+          "Value": "all"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: cellset",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty],[zzTieM].[zzTieM].[note]} ON 0, {[zzTieP].[zzTieP].[All],[zzTieP].[zzTieP].[apple],[zzTieP].[zzTieP].[fig]} * {[zzTieT].[zzTieT].[Jan],[zzTieT].[zzTieT].[Year]} ON 1 FROM [zzTieC]"
+      },
+      "capture": {
+        "cs": "body:ID"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "cellset: its axes counted",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes/$count",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": "2"
+      }
+    },
+    {
+      "name": "cellset: an axis that is not there",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(9)",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "cellset: a tuple of an axis",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples(3)?$expand=Members($select=Name)",
+      "tie": true,
+      "knownGap": "The context of a tuple names no cellset",
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Cellsets('{{cs}}')/Axes(1)/Tuples(Members(Name))/$entity",
+          "Ordinal": 3,
+          "Members": [
+            {
+              "Name": "apple"
+            },
+            {
+              "Name": "Year"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: a tuple past the end",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples(99)",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "cellset: the members of a tuple",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples(2)/Members?$select=Name,UniqueName",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Name": "apple",
+              "UniqueName": "[zzTieP].[zzTieP].[apple]"
+            },
+            {
+              "Name": "Jan",
+              "UniqueName": "[zzTieT].[zzTieT].[Jan]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: the number of tuples",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples/$count",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": "6"
+      }
+    },
+    {
+      "name": "cellset: tuples paged with a count",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples?$skip=4&$top=9&$count=true&$expand=Members($select=Name)",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Cellsets('{{cs}}')/Axes(1)/Tuples(Members(Name))",
+          "@odata.count": 6,
+          "value": [
+            {
+              "Ordinal": 4,
+              "Members": [
+                {
+                  "Name": "fig"
+                },
+                {
+                  "Name": "Jan"
+                }
+              ]
+            },
+            {
+              "Ordinal": 5,
+              "Members": [
+                {
+                  "Name": "fig"
+                },
+                {
+                  "Name": "Year"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: the hierarchies of an axis",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Hierarchies?$select=Name",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieP"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieT"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: the slicer axis",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(2)?$expand=Tuples($expand=Members($select=Name))",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "cellset: a cell by its ordinal with its members",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells(5)?$select=Value&$expand=Members($select=Name)",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells(Value,Members(Name))/$entity",
+          "@odata.id": "Cellsets('{{cs}}')/Cells(5)",
+          "Value": "first",
+          "Members": [
+            {
+              "Name": "apple"
+            },
+            {
+              "Name": "Jan"
+            },
+            {
+              "Name": "note"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: a cell past the end",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells(99)",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "cellset: cells that hold a value",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells?$select=Ordinal,Value&$filter=Value ne null",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells(Ordinal,Value)",
+          "value": [
+            {
+              "Ordinal": 0,
+              "Value": 21
+            },
+            {
+              "Ordinal": 1,
+              "Value": ""
+            },
+            {
+              "Ordinal": 2,
+              "Value": 59
+            },
+            {
+              "Ordinal": 3,
+              "Value": "all"
+            },
+            {
+              "Ordinal": 4,
+              "Value": 10
+            },
+            {
+              "Ordinal": 5,
+              "Value": "first"
+            },
+            {
+              "Ordinal": 6,
+              "Value": 35
+            },
+            {
+              "Ordinal": 7,
+              "Value": ""
+            },
+            {
+              "Ordinal": 9,
+              "Value": ""
+            },
+            {
+              "Ordinal": 10,
+              "Value": -4
+            },
+            {
+              "Ordinal": 11,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: cells above a number",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells?$select=Ordinal,Value&$filter=Value gt 20",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells(Ordinal,Value)",
+          "value": [
+            {
+              "Ordinal": 0,
+              "Value": 21
+            },
+            {
+              "Ordinal": 2,
+              "Value": 59
+            },
+            {
+              "Ordinal": 6,
+              "Value": 35
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: cells of text",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cells?$select=Ordinal,Value&$filter=Value eq 'first'",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells(Ordinal,Value)",
+          "value": [
+            {
+              "Ordinal": 5,
+              "Value": "first"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: members with their level and parent",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples(2)/Members?$select=Name&$expand=Level($select=Number),Parent($select=Name)",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Name": "apple",
+              "Level": {
+                "Number": 2
+              },
+              "Parent": {
+                "Name": "Fruit"
+              }
+            },
+            {
+              "Name": "Jan",
+              "Level": {
+                "Number": 3
+              },
+              "Parent": {
+                "Name": "Q1"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: members with two attributes",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples(2)/Members?$select=Name,Attributes/Col,Attributes/Ord",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Name": "apple",
+              "Attributes": {
+                "Col": "red",
+                "Ord": 3
+              }
+            },
+            {
+              "Name": "Jan",
+              "Attributes": {}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: the cube of the cellset",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/Cube?$select=Name&$expand=Dimensions($select=Name)",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cubes(Name,Dimensions(Name))/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTieC",
+          "Dimensions": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieP"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieT"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTieM"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: a partition of one cell",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/tm1.GetPartition(Begin=3,End=3)?$select=Ordinal,Value",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells(Ordinal,Value)",
+          "value": [
+            {
+              "Ordinal": 3,
+              "Value": "all"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: a partition whose end is before its begin",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/tm1.GetPartition(Begin=5,End=1)?$select=Ordinal,Value",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../$metadata#Cellsets('{{cs}}')/Cells(Ordinal,Value)",
+          "value": [
+            {
+              "Ordinal": 1,
+              "Value": ""
+            },
+            {
+              "Ordinal": 3,
+              "Value": "all"
+            },
+            {
+              "Ordinal": 5,
+              "Value": "first"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cellset: a partition past the end",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')/tm1.GetPartition(Begin=0,End=99)?$select=Ordinal,Value",
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a cell of the cube written",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+            ]
+          }
+        ],
+        "Value": 500
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "cellset: its cells read again are those of the query",
+      "method": "GET",
+      "path": "/api/v1/Cellsets('{{cs}}')?$expand=Cells($select=Ordinal,Value)",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Cells(Ordinal,Value))/$entity",
+          "ID": "{{cs}}",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 21
+            },
+            {
+              "Ordinal": 1,
+              "Value": ""
+            },
+            {
+              "Ordinal": 2,
+              "Value": 59
+            },
+            {
+              "Ordinal": 3,
+              "Value": "all"
+            },
+            {
+              "Ordinal": 4,
+              "Value": 10
+            },
+            {
+              "Ordinal": 5,
+              "Value": "first"
+            },
+            {
+              "Ordinal": 6,
+              "Value": 35
+            },
+            {
+              "Ordinal": 7,
+              "Value": ""
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": ""
+            },
+            {
+              "Ordinal": 10,
+              "Value": -4
+            },
+            {
+              "Ordinal": 11,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "and put back",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+            ]
+          }
+        ],
+        "Value": 10
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "the cellset deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Cellsets('{{cs}}')",
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "and deleted again",
+      "method": "DELETE",
+      "path": "/api/v1/Cellsets('{{cs}}')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a query without its text",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "a query whose text is a number",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "body": {
+        "MDX": 5
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "batch: two reads of one collection",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "Dimensions('zzTieP')?$select=Name"
+          },
+          {
+            "id": "2",
+            "method": "GET",
+            "url": "Dimensions('zzTieT')?$select=Name"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieP"
+              }
+            },
+            {
+              "id": "2",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieT"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: an error between two reads",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "Dimensions('zzTieP')?$select=Name"
+          },
+          {
+            "id": "2",
+            "method": "GET",
+            "url": "Dimensions('zzTieNo')?$select=Name"
+          },
+          {
+            "id": "3",
+            "method": "GET",
+            "url": "Cubes('zzTieC')?$select=Name"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieP"
+              }
+            },
+            {
+              "id": "2",
+              "status": 404,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "278",
+                  "message": "$any"
+                }
+              }
+            },
+            {
+              "id": "3",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Cubes(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieC"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: a write and a read that sees it",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "POST",
+            "url": "Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets",
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "Name": "zzTieBa",
+              "Expression": "{[zzTieP].[zzTieP].[fig]}"
+            }
+          },
+          {
+            "id": "2",
+            "method": "GET",
+            "url": "Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets('zzTieBa')/Elements?$select=Name"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 201,
+              "headers": {
+                "etag": "$etag",
+                "location": "../../Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets('zzTieBa')"
+              },
+              "body": {
+                "@odata.context": "../../$metadata#Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieBa",
+                "UniqueName": "[zzTieP].[zzTieP].[zzTieBa]",
+                "Expression": "{[zzTieP].[zzTieP].[fig]}",
+                "Attributes": {
+                  "Caption": "zzTieBa"
+                }
+              }
+            },
+            {
+              "id": "2",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "../../../$metadata#Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements(Name)",
+                "value": [
+                  {
+                    "@odata.etag": "$etag",
+                    "Name": "fig"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: a write, a delete and a read of what is gone",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "a",
+            "method": "DELETE",
+            "url": "Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets('zzTieBa')"
+          },
+          {
+            "id": "b",
+            "method": "GET",
+            "url": "Dimensions('zzTieP')/Hierarchies('zzTieP')/Subsets('zzTieBa')"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "a",
+              "status": 204,
+              "headers": {
+                "content-type": "text/plain"
+              }
+            },
+            {
+              "id": "b",
+              "status": 404,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "278",
+                  "message": "$any"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: two requests of one id",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "Dimensions('zzTieP')?$select=Name"
+          },
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "Dimensions('zzTieT')?$select=Name"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieP"
+              }
+            },
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieT"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: an absolute path",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "/api/v1/Dimensions('zzTieP')?$select=Name"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieP"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: no requests",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": []
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": []
+        }
+      }
+    },
+    {
+      "name": "batch: a method in small letters",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "get",
+            "url": "Dimensions('zzTieP')?$select=Name"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "etag": "$etag"
+              },
+              "body": {
+                "@odata.context": "$metadata#Dimensions(Name)/$entity",
+                "@odata.etag": "$etag",
+                "Name": "zzTieP"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: a batch in a batch",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "POST",
+            "url": "$batch",
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "requests": []
+            }
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: a request with a body that is no JSON",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "POST",
+            "url": "Dimensions('zzTieP')/Hierarchies",
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": "x"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 400,
+              "headers": {
+                "content-type": "application/json; charset=utf-8"
+              },
+              "body": {
+                "error": {
+                  "code": "248",
+                  "message": "$any"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "batch: counts and text",
+      "method": "POST",
+      "path": "/api/v1/$batch",
+      "body": {
+        "requests": [
+          {
+            "id": "1",
+            "method": "GET",
+            "url": "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements/$count"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "responses": [
+            {
+              "id": "1",
+              "status": 200,
+              "headers": {
+                "content-type": "text/plain; charset=utf-8"
+              },
+              "body": "10"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "async: a query",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "headers": {
+        "Prefer": "respond-async"
+      },
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "capture": {
+        "job": "header:Location"
+      },
+      "expect": {
+        "status": 202
+      }
+    },
+    {
+      "name": "async: the result of the query",
+      "method": "GET",
+      "path": "{{job}}",
+      "poll": true,
+      "tie": true,
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "async: a query that fails",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX",
+      "headers": {
+        "Prefer": "respond-async"
+      },
+      "body": {
+        "MDX": "SELECT"
+      },
+      "capture": {
+        "job2": "header:Location"
+      },
+      "expect": {
+        "status": 202
+      }
+    },
+    {
+      "name": "async: the result of the query that failed",
+      "method": "GET",
+      "path": "{{job2}}",
+      "poll": true,
+      "tie": true,
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "async: a preference that is none",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieP')?$select=Name",
+      "headers": {
+        "Prefer": "nothing-like-it"
+      },
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Dimensions(Name)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTieP"
+        }
+      }
+    },
+    {
+      "name": "process: a name that is taken by case",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTiePr",
+        "PrologProcedure": "x = 1;"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: the name in other case",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "ZZTIEPR"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "process: a name with a slash",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTie/a"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "54"
+          }
+        }
+      }
+    },
+    {
+      "name": "process: a parameter twice",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTiePd",
+        "Parameters": [
+          {
+            "Name": "pA",
+            "Value": "",
+            "Type": "String",
+            "Prompt": ""
+          },
+          {
+            "Name": "pa",
+            "Value": "",
+            "Type": "String",
+            "Prompt": ""
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: a parameter type that is none",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTiePt",
+        "Parameters": [
+          {
+            "Name": "pA",
+            "Value": "",
+            "Type": "Date",
+            "Prompt": ""
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: a numeric parameter with a text default",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTiePn",
+        "Parameters": [
+          {
+            "Name": "pA",
+            "Value": "abc",
+            "Type": "Numeric",
+            "Prompt": ""
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: one that does not compile is stored",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTiePc",
+        "PrologProcedure": "x = ;"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: compiled by its name",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTiePc')/tm1.Compile",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "value": [
+            {
+              "Procedure": "Prolog",
+              "LineNumber": 1,
+              "Message": "$any"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "process: run though it does not compile",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTiePc')/tm1.ExecuteWithReturn?$select=ProcessExecuteStatusCode",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "Aborted"
+        }
+      }
+    },
+    {
+      "name": "process: run by tm1.Execute though it does not compile",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTiePc')/tm1.Execute",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: process",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTieXerrs",
+        "PrologProcedure": "ProcessError;"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: tm1.Execute of a run that errs",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTieXerrs')/tm1.Execute",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: process deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Processes('zzTieXerrs')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: process",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTieXrolls",
+        "PrologProcedure": "ProcessRollback;"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: tm1.Execute of a run that rolls",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTieXrolls')/tm1.Execute",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: process deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Processes('zzTieXrolls')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: process",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTieXrejects",
+        "PrologProcedure": "ItemReject('x');"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: tm1.Execute of a run that rejects",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTieXrejects')/tm1.Execute",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: process deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Processes('zzTieXrejects')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: process",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTieXbreaks",
+        "PrologProcedure": "ProcessBreak;"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: tm1.Execute of a run that breaks",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTieXbreaks')/tm1.Execute",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: process deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Processes('zzTieXbreaks')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: process",
+      "method": "POST",
+      "path": "/api/v1/Processes",
+      "body": {
+        "Name": "zzTieXquits",
+        "PrologProcedure": "ProcessQuit;"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "process: tm1.Execute of a run that quits",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTieXquits')/tm1.Execute",
+      "body": {},
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "setup: process deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Processes('zzTieXquits')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "process: a parameter it does not have",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTiePr')/tm1.ExecuteWithReturn",
+      "body": {
+        "Parameters": [
+          {
+            "Name": "pNo",
+            "Value": "1"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "process: parameters replaced",
+      "method": "PATCH",
+      "path": "/api/v1/Processes('zzTiePr')",
+      "body": {
+        "Parameters": [
+          {
+            "Name": "pX",
+            "Value": 4,
+            "Type": "Numeric",
+            "Prompt": "how many"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "process: parameters and their prompts",
+      "method": "GET",
+      "path": "/api/v1/Processes('zzTiePr')?$select=Name,Parameters",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Processes(Name,Parameters)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTiePr",
+          "Parameters": [
+            {
+              "Name": "pX",
+              "Prompt": "how many",
+              "Value": 4,
+              "Type": "Numeric"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "process: text for a numeric parameter",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTiePr')/tm1.ExecuteWithReturn?$select=ProcessExecuteStatusCode",
+      "body": {
+        "Parameters": [
+          {
+            "Name": "pX",
+            "Value": "abc"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "process: a number as text for a numeric parameter",
+      "method": "POST",
+      "path": "/api/v1/Processes('zzTiePr')/tm1.ExecuteWithReturn?$select=ProcessExecuteStatusCode",
+      "body": {
+        "Parameters": [
+          {
+            "Name": "pX",
+            "Value": "12"
+          }
+        ]
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ProcessExecuteStatusCode": "CompletedSuccessfully"
+        }
+      }
+    },
+    {
+      "name": "process: variables of another kind",
+      "method": "PATCH",
+      "path": "/api/v1/Processes('zzTiePr')",
+      "body": {
+        "DataSource": {
+          "Type": "None"
+        },
+        "Variables": [
+          {
+            "Name": "vA",
+            "Type": "String",
+            "Position": 1,
+            "StartByte": 0,
+            "EndByte": 0
+          }
+        ],
+        "PrologProcedure": "vA = 'x';"
+      },
+      "tie": true,
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "process: variables of a process without a source",
+      "method": "GET",
+      "path": "/api/v1/Processes('zzTiePr')?$select=Name,Variables,DataSource",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Processes(Name,DataSource,Variables)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "zzTiePr",
+          "DataSource": {
+            "Type": "None"
+          },
+          "Variables": [
+            {
+              "Name": "vA",
+              "Type": "String",
+              "Position": 1,
+              "StartByte": 0,
+              "EndByte": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "process: sorted and filtered",
+      "method": "GET",
+      "path": "/api/v1/Processes?$select=Name&$filter=startswith(Name,'zzTieP')&$orderby=Name&$count=true",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "$metadata#Processes(Name)",
+          "@odata.count": 5,
+          "value": [
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTiePc"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTiePd"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTiePn"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTiePr"
+            },
+            {
+              "@odata.etag": "$etag",
+              "Name": "zzTiePt"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "process: deleted twice",
+      "method": "DELETE",
+      "path": "/api/v1/Processes('zzTiePc')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "process: deleted the second time",
+      "method": "DELETE",
+      "path": "/api/v1/Processes('zzTiePc')",
+      "tie": true,
+      "expect": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "278"
+          }
+        }
+      }
+    },
+    {
+      "name": "sandbox: made",
+      "method": "POST",
+      "path": "/api/v1/Sandboxes",
+      "body": {
+        "Name": "zzTieSb",
+        "IncludeInSandboxDimension": false
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "sandbox: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": "['amt'] = N: ['qty'] * 3;"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "sandbox: a number",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update?!sandbox=zzTieSb",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+            ]
+          }
+        ],
+        "Value": 100
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: text",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update?!sandbox=zzTieSb",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+            ]
+          }
+        ],
+        "Value": "inside"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: a number cleared",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update?!sandbox=zzTieSb",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('pear')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+            ]
+          }
+        ],
+        "Value": 0
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: rules and totals inside",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)&!sandbox=zzTieSb",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty],[zzTieM].[zzTieM].[amt],[zzTieM].[zzTieM].[net]} ON 0, {[zzTieP].[zzTieP].[Fruit],[zzTieP].[zzTieP].[apple],[zzTieP].[zzTieP].[pear],[zzTieP].[zzTieP].[Mix]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 300
+            },
+            {
+              "Ordinal": 2,
+              "Value": 200
+            },
+            {
+              "Ordinal": 3,
+              "Value": 100
+            },
+            {
+              "Ordinal": 4,
+              "Value": 300
+            },
+            {
+              "Ordinal": 5,
+              "Value": 200
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": 99
+            },
+            {
+              "Ordinal": 10,
+              "Value": 297
+            },
+            {
+              "Ordinal": 11,
+              "Value": 198
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: rules and totals outside",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty],[zzTieM].[zzTieM].[amt],[zzTieM].[zzTieM].[net]} ON 0, {[zzTieP].[zzTieP].[Fruit],[zzTieP].[zzTieP].[apple],[zzTieP].[zzTieP].[pear],[zzTieP].[zzTieP].[Mix]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 20
+            },
+            {
+              "Ordinal": 1,
+              "Value": 60
+            },
+            {
+              "Ordinal": 2,
+              "Value": 40
+            },
+            {
+              "Ordinal": 3,
+              "Value": 10
+            },
+            {
+              "Ordinal": 4,
+              "Value": 30
+            },
+            {
+              "Ordinal": 5,
+              "Value": 20
+            },
+            {
+              "Ordinal": 6,
+              "Value": 10
+            },
+            {
+              "Ordinal": 7,
+              "Value": 30
+            },
+            {
+              "Ordinal": 8,
+              "Value": 20
+            },
+            {
+              "Ordinal": 9,
+              "Value": 9
+            },
+            {
+              "Ordinal": 10,
+              "Value": 27
+            },
+            {
+              "Ordinal": 11,
+              "Value": 18
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: NON EMPTY inside",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)&!sandbox=zzTieSb",
+      "body": {
+        "MDX": "SELECT NON EMPTY {[zzTieP].[zzTieP].[Fruit].Children} ON 0 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan],[zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: a filter by a value inside",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)&!sandbox=zzTieSb",
+      "body": {
+        "MDX": "SELECT {FILTER({[zzTieP].[zzTieP].[Fruit].Children}, [zzTieC].([zzTieT].[zzTieT].[Jan],[zzTieM].[zzTieM].[qty]) > 50)} ON 0 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan],[zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: the base written beneath it",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Feb')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+            ]
+          }
+        ],
+        "Value": 21
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: the base shows through where nothing was written",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)&!sandbox=zzTieSb",
+      "body": {
+        "MDX": "SELECT {[zzTieT].[zzTieT].[Jan],[zzTieT].[zzTieT].[Feb],[zzTieT].[zzTieT].[Q1]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 21
+            },
+            {
+              "Ordinal": 2,
+              "Value": 121
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: the base written under a changed cell",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+            ]
+          }
+        ],
+        "Value": 7
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: the changed cell stays",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)&!sandbox=zzTieSb",
+      "body": {
+        "MDX": "SELECT {[zzTieT].[zzTieT].[Jan]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: a spread inside",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update?!sandbox=zzTieSb",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('Fruit')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Mar')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')"
+            ]
+          }
+        ],
+        "Value": "R4"
+      },
+      "tie": true,
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: its cells",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)&!sandbox=zzTieSb",
+      "body": {
+        "MDX": "SELECT {[zzTieP].[zzTieP].[Fruit].Children} ON 0 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Mar],[zzTieM].[zzTieM].[qty])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": null
+            },
+            {
+              "Ordinal": 1,
+              "Value": 4
+            },
+            {
+              "Ordinal": 2,
+              "Value": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: a write to a rule cell",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update?!sandbox=zzTieSb",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')"
+            ]
+          }
+        ],
+        "Value": 1
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "147"
+          }
+        }
+      }
+    },
+    {
+      "name": "sandbox: one that is not there",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?!sandbox=zzTieNoSb",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty],[zzTieM].[zzTieM].[amt],[zzTieM].[zzTieM].[net]} ON 0, {[zzTieP].[zzTieP].[Fruit],[zzTieP].[zzTieP].[apple],[zzTieP].[zzTieP].[pear],[zzTieP].[zzTieP].[Mix]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "248"
+          }
+        }
+      }
+    },
+    {
+      "name": "sandbox: published",
+      "method": "POST",
+      "path": "/api/v1/Sandboxes('zzTieSb')/tm1.Publish",
+      "body": {},
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: the base after publishing",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[qty],[zzTieM].[zzTieM].[amt],[zzTieM].[zzTieM].[net]} ON 0, {[zzTieP].[zzTieP].[Fruit],[zzTieP].[zzTieP].[apple],[zzTieP].[zzTieP].[pear],[zzTieP].[zzTieP].[Mix]} ON 1 FROM [zzTieC] WHERE ([zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": 100
+            },
+            {
+              "Ordinal": 1,
+              "Value": 300
+            },
+            {
+              "Ordinal": 2,
+              "Value": 200
+            },
+            {
+              "Ordinal": 3,
+              "Value": 100
+            },
+            {
+              "Ordinal": 4,
+              "Value": 300
+            },
+            {
+              "Ordinal": 5,
+              "Value": 200
+            },
+            {
+              "Ordinal": 6,
+              "Value": null
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": null
+            },
+            {
+              "Ordinal": 9,
+              "Value": 99
+            },
+            {
+              "Ordinal": 10,
+              "Value": 297
+            },
+            {
+              "Ordinal": 11,
+              "Value": 198
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sandbox: deleted",
+      "method": "DELETE",
+      "path": "/api/v1/Sandboxes('zzTieSb')",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "sandbox: rules off",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('zzTieC')",
+      "body": {
+        "Rules": null
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "setup: attribute zzTieM.Picklist",
+      "method": "POST",
+      "path": "/api/v1/Dimensions('zzTieM')/Hierarchies('zzTieM')/ElementAttributes",
+      "body": {
+        "Name": "Picklist",
+        "Type": "String"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "setup: picklist",
+      "method": "POST",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieM')/tm1.Update",
+      "body": [
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')",
+                "Dimensions('}ElementAttributes_zzTieM')/Hierarchies('}ElementAttributes_zzTieM')/Elements('Picklist')"
+              ]
+            }
+          ],
+          "Value": "static:yes:no:maybe"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('qty')",
+                "Dimensions('}ElementAttributes_zzTieM')/Hierarchies('}ElementAttributes_zzTieM')/Elements('Picklist')"
+              ]
+            }
+          ],
+          "Value": "subset:zzTieT:zzTieT:none"
+        },
+        {
+          "Cells": [
+            {
+              "Tuple@odata.bind": [
+                "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('amt')",
+                "Dimensions('}ElementAttributes_zzTieM')/Hierarchies('}ElementAttributes_zzTieM')/Elements('Picklist')"
+              ]
+            }
+          ],
+          "Value": "dimension:zzTieM"
+        }
+      ],
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "picklist: a list written out",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,HasPicklist,PicklistValues)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[note]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "HasPicklist": true,
+              "PicklistValues": [
+                "yes",
+                "no",
+                "maybe"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "picklist: the elements of a dimension",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,HasPicklist,PicklistValues)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[amt]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "HasPicklist": true,
+              "PicklistValues": [
+                "qty",
+                "amt",
+                "note",
+                "net"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "picklist: none at a total",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,HasPicklist,PicklistValues)",
+      "body": {
+        "MDX": "SELECT {[zzTieM].[zzTieM].[net]} ON 0 FROM [zzTieC] WHERE ([zzTieP].[zzTieP].[apple],[zzTieT].[zzTieT].[Jan])"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "HasPicklist": false,
+              "PicklistValues": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "picklist: a value that is not in it",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zzTieC')/tm1.Update",
+      "body": {
+        "Cells": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('apple')",
+              "Dimensions('zzTieT')/Hierarchies('zzTieT')/Elements('Jan')",
+              "Dimensions('zzTieM')/Hierarchies('zzTieM')/Elements('note')"
+            ]
+          }
+        ],
+        "Value": "perhaps"
+      },
+      "tie": true,
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "285"
+          }
+        }
+      }
+    },
+    {
+      "name": "attributes as a cube",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[}ElementAttributes_zzTieP].[}ElementAttributes_zzTieP].[Col],[}ElementAttributes_zzTieP].[}ElementAttributes_zzTieP].[Ord],[}ElementAttributes_zzTieP].[}ElementAttributes_zzTieP].[Ali]} ON 0, {[zzTieP].[zzTieP].[apple],[zzTieP].[zzTieP].[fig],[zzTieP].[zzTieP].[Fruit]} ON 1 FROM [}ElementAttributes_zzTieP]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "red"
+            },
+            {
+              "Ordinal": 1,
+              "Value": 3
+            },
+            {
+              "Ordinal": 2,
+              "Value": "Pomme"
+            },
+            {
+              "Ordinal": 3,
+              "Value": ""
+            },
+            {
+              "Ordinal": 4,
+              "Value": 2
+            },
+            {
+              "Ordinal": 5,
+              "Value": ""
+            },
+            {
+              "Ordinal": 6,
+              "Value": "mixed"
+            },
+            {
+              "Ordinal": 7,
+              "Value": null
+            },
+            {
+              "Ordinal": 8,
+              "Value": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "attributes as a cube: NON EMPTY",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Cells($select=Ordinal,Value)",
+      "body": {
+        "MDX": "SELECT {[}ElementAttributes_zzTieP].[}ElementAttributes_zzTieP].[Col]} ON 0, NON EMPTY {TM1SUBSETALL([zzTieP].[zzTieP])} ON 1 FROM [}ElementAttributes_zzTieP]"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "ID": "$any",
+          "Cells": [
+            {
+              "Ordinal": 0,
+              "Value": "mixed"
+            },
+            {
+              "Ordinal": 1,
+              "Value": "red"
+            },
+            {
+              "Ordinal": 2,
+              "Value": "green"
+            },
+            {
+              "Ordinal": 3,
+              "Value": "green"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "attributes as a cube: rules",
+      "method": "PATCH",
+      "path": "/api/v1/Cubes('}ElementAttributes_zzTieP')",
+      "body": {
+        "Rules": "['Ord'] = DIMIX('zzTieP', !zzTieP) * 100;\n['Col'] = S: UPPER(!zzTieP);"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "attributes given by rules",
+      "method": "GET",
+      "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements('fig')?$select=Name,Attributes",
+      "tie": true,
+      "expect": {
+        "status": 200,
+        "body": {
+          "@odata.context": "../../$metadata#Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements(Name,Attributes)/$entity",
+          "@odata.etag": "$etag",
+          "Name": "fig",
+          "Attributes": {
+            "Caption": "fig",
+            "Col": "FIG",
+            "Ord": 2,
+            "Ali": "fig"
+          }
+        }
+      }
+    },
+    {
+      "name": "a filter by an attribute a rule gives",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+      "body": {
+        "MDX": "Filter({TM1SubsetAll([zzTieP].[zzTieP])}, [zzTieP].[zzTieP].CurrentMember.Properties(\"Ord\", TYPED) > 600)"
+      },
+      "tie": true,
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$any",
+          "Ordinal": "$any",
+          "Cardinality": 0,
+          "Tuples": []
+        }
+      }
+    }
+  ]
+}

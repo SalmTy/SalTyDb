@@ -1,0 +1,42 @@
+[package]
+name = "saltydb-core"
+description = "SalTyDB in-memory multidimensional engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+saltydb-store = { path = "../saltydb-store" }
+crossbeam-channel = "0.5"
+ryu = "1"
+smallvec = { version = "1", features = ["union"] }
+serde.workspace = true
+serde_json.workspace = true
+ciborium.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true
+# (SHA-256 for the audit log's hash chain; already in the build through rustls.)
+ring = "0.17"
+rustc-hash.workspace = true
+indexmap.workspace = true
+tracing.workspace = true
+# Grows the stack on the heap for deeply nested rule evaluation (MIT/Apache-2.0).
+stacker = "0.1"
+
+[dev-dependencies]
+# (The interpreter, for the tests of processes against the engine.)
+saltydb-ti = { path = "../saltydb-ti" }
+tempfile.workspace = true
+mimalloc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
