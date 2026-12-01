@@ -1606,7 +1606,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saltydb-core"
-version = "0.9.0-beta.14"
+version = "0.9.0-beta.15"
 dependencies = [
  "ciborium",
  "crc32fast",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "saltydb-server"
-version = "0.9.0-beta.14"
+version = "0.9.0-beta.15"
 dependencies = [
  "argon2",
  "axum",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "saltydb-store"
-version = "0.9.0-beta.14"
+version = "0.9.0-beta.15"
 dependencies = [
  "crc32fast",
  "hashbrown",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "saltydb-ti"
-version = "0.9.0-beta.14"
+version = "0.9.0-beta.15"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "saltydb-train"
-version = "0.9.0-beta.14"
+version = "0.9.0-beta.15"
 dependencies = [
  "axum",
  "mimalloc",
