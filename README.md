@@ -77,6 +77,46 @@ timings are wall-clock on a 6-core laptop and vary by 25–30% from run to run. 
 baseline (`tools/perf`) re-runs 62 measurement tests and fails a change that does more than 10%
 more work on any of 1,197 tracked counters.
 
+## TM1 and SalTyDB
+
+### No bundles to sign in
+
+On TM1 Server 11, federated sign-in through a corporate identity provider goes through Cognos
+Analytics security (CAM), and its browser front end is Planning Analytics Workspace: further
+products to license, install and run beside the database before it fits the way your
+organization already authenticates people.
+
+SalTyDB authenticates on its own, with nothing in between:
+
+| | |
+| --- | --- |
+| **Application to application** | Application tokens (`Authorization: Bearer sdb_...`), each signing in as the user it was made for, created and revoked in the audit log |
+| **Basic** | TM1-style users and groups, Argon2-hashed passwords, lockout after failed logins |
+| **Federated** | OAuth 2.0 / OpenID Connect bearer tokens from Okta, Microsoft Entra ID, Keycloak, Auth0 or any standards-compliant provider, groups mapped from the token's claims |
+| **Mixed** | Any of the above at once |
+
+Any client that speaks the REST API (Excel add-ins, reporting tools, your own scripts) connects
+directly.
+
+### Scales out, not only up
+
+A TM1 Server 11 model runs in one server process on one machine. It scales up, not out: a
+model cannot be spread across machines, and the server does not place its data or its threads
+by NUMA node, so a single socket is where it runs best and a second socket adds little.
+
+SalTyDB is built to spread out:
+
+| | |
+| --- | --- |
+| **Shards per socket** | On a multi-socket server, each shard lives on one NUMA node: its threads pinned to that node's cores, its memory local to them |
+| **Shards across machines** | A database's cubes are spread over a cluster, each shard replicated by Raft consensus over failure domains (racks, zones) |
+| **Mixed hardware** | Commodity machines and large multi-socket servers in one cluster; `saltydb.Rebalance` evens shards out by cells, `saltydb.MoveToShard` moves a cube while it stays readable |
+| **Read scaling** | Followers serve reads once they have applied what their node saw committed (read-your-writes) |
+| **Grow and shrink online** | Nodes join and leave a running cluster (`saltydb.AddNode`, `saltydb.RemoveNode`) |
+
+(NUMA placement and clusters are tested on one machine and in containers; throughput on separate
+multi-socket machines is still to be measured.)
+
 ## Beyond TM1
 
 Extensions available to every client, on top of the compatible API:
@@ -114,6 +154,29 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 Every change is written to a CRC-framed write-ahead log before it is acknowledged, and
 checkpoints are written beside the data they replace, never over it.
 
+## Migrating from TM1
+
+**SalTyDB Migrate**, available under a commercial license, takes an existing TM1 model across and
+proves it arrived intact:
+
+* **The migration tool** copies a running TM1 server's model over its REST API: users and
+  groups, dimensions and hierarchies, cubes and their data (or the data straight from the
+  server's cube files, far faster), rules, subsets, views, processes, chores and security.
+* **A cell-by-cell comparison** runs the same queries against both servers afterwards and tells
+  differences TM1 owes to missing feeders apart from real ones; rules that leaned on feeders are
+  listed to be rewritten.
+* **A migration assessment**: one page on what a model will need, made from a scratch copy,
+  without writing anything to the source.
+* **The setup wizard** installs and secures the server, migrates one or many databases, plans
+  sharding from the machines it will run on (sockets, cores, memory, failure domains), writes a
+  cluster's configurations and certificates, and registers the service.
+* **The reference test infrastructure**: the probe that replays the blackbox scenarios against a
+  TM1 server, the generators of the 41 scenarios recorded from it, and the tools that sample both
+  servers side by side, to validate SalTyDB against your own models and your own TM1 version.
+
+To ask about it, or for help migrating a model, contact Tyler Salminen through
+https://github.com/tylersalminen.
+
 ## Repository
 
 | Path | Contents |
@@ -128,9 +191,6 @@ checkpoints are written beside the data they replace, never over it.
 | `tools/release.ps1` | The release: checks, tests, profile-guided builds, and a package per target (packed by `tools/package.ps1`) |
 | `tools/perf/` | The performance baseline: runs the measurement tests and compares them with the last accepted run |
 | `tools/docker/` | Container configurations and the cluster-in-containers and chaos test harnesses |
-
-A migration tool, which copies a running TM1 model into SalTyDB and compares the two servers
-cell by cell, and a guided setup wizard are available separately under a commercial license.
 
 All third-party dependencies carry permissive licenses (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, CC0-1.0, and CDLA-Permissive-2.0 for the root certificate data: the list in `deny.toml`), checked with `cargo deny check` where cargo-deny is installed. A package carries their license texts and copyright notices in `THIRD-PARTY-NOTICES.txt` (written by `tools/notices.mjs`).
 
@@ -150,10 +210,12 @@ taken on the terms in [CONTRIBUTING.md](CONTRIBUTING.md), which keep both licens
 
 Copyright (c) 2026 Tyler Salminen.
 
-IBM, TM1, Planning Analytics and Cognos are trademarks of International Business Machines
-Corporation, registered in many jurisdictions. SalTyDB is an independent product: it is not
-affiliated with, endorsed by or sponsored by IBM, and the names are used only to say what
-SalTyDB is compatible with. Performance comparisons name no product: they were measured by the
+IBM, TM1, Planning Analytics, Planning Analytics Workspace, Cognos and Cognos Analytics are
+trademarks or registered trademarks of International Business Machines Corporation, registered
+in many jurisdictions. SalTyDB is an independent product: it is not affiliated with, endorsed by
+or sponsored by IBM, and the names are used only to say what SalTyDB is compatible with and how
+it differs. Statements about TM1 describe TM1 Server 11 (Planning Analytics Local) as publicly
+documented and as observed by the author; check them against your own version and license. Performance comparisons name no product: they were measured by the
 author on one machine and one synthetic model, and other models and machines will differ.
 
 Additional term under section 7(e) of the GNU Affero General Public License: the license does
