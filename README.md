@@ -82,9 +82,10 @@ more work on any of 1,197 tracked counters.
 ### No bundles to sign in
 
 On TM1 Server 11, federated sign-in through a corporate identity provider goes through Cognos
-Analytics security (CAM), and its browser front end is Planning Analytics Workspace: further
-products to license, install and run beside the database before it fits the way your
-organization already authenticates people.
+Analytics security (CAM). On TM1 Server 12 (Planning Analytics Engine) it goes through Planning
+Analytics Workspace, which needs a license of its own. Either way, further products have to be
+licensed, installed and run beside the database before it fits the way your organization
+already authenticates people.
 
 SalTyDB authenticates on its own, with nothing in between:
 
@@ -214,8 +215,9 @@ IBM, TM1, Planning Analytics, Planning Analytics Workspace, Cognos and Cognos An
 trademarks or registered trademarks of International Business Machines Corporation, registered
 in many jurisdictions. SalTyDB is an independent product: it is not affiliated with, endorsed by
 or sponsored by IBM, and the names are used only to say what SalTyDB is compatible with and how
-it differs. Statements about TM1 describe TM1 Server 11 (Planning Analytics Local) as publicly
-documented and as observed by the author; check them against your own version and license. Performance comparisons name no product: they were measured by the
+it differs. Statements about TM1 describe TM1 Server 11 (Planning Analytics Local) and, where named,
+TM1 Server 12 (Planning Analytics Engine), as documented and as observed by the author; check
+them against your own version and license. Performance comparisons name no product: they were measured by the
 author on one machine and one synthetic model, and other models and machines will differ.
 
 Additional term under section 7(e) of the GNU Affero General Public License: the license does
