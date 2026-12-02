@@ -3,6 +3,7 @@
 //! narrowed by predicates and widened to the cells that read them.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Leaf cells in `region` that may be non-zero: stored cells plus what the
 /// leaf statements can produce. `None` when unbounded (a region dimension
@@ -53,7 +54,7 @@ pub(super) fn nonzero_keys(
             return Ok(hit);
         }
     } else {
-        if let Some(out) = NZ_CACHE.lock().get(&key) {
+        if let Some(out) = NZ_CACHE.read().get(&key) {
             stats::bump(|s| {
                 s.nonzero_hits += 1;
                 s.ns_cache += t.elapsed().as_nanos() as u64;
@@ -65,7 +66,7 @@ pub(super) fn nonzero_keys(
         // lock, and gone through after it: the cache is the process's, and
         // a region tested element by element against 64 wide sets kept
         // every other query's sets waiting meanwhile.)
-        let wide = NZ_CACHE.lock().wide_of(&key);
+        let wide = NZ_CACHE.read().wide_of(&key);
         let wide = NzCache::around(wide, &parts, region);
         if let Some((keys, around)) = wide {
             let tests: Vec<(usize, &FxHashSet<ElementId>)> = region
@@ -79,14 +80,14 @@ pub(super) fn nonzero_keys(
                 .collect();
             let out = Some(Arc::new(keys.within(&tests)));
             stats::bump(|s| s.nonzero_within_hits += 1);
-            NZ_CACHE.lock().insert(key, out.clone());
+            NZ_CACHE.write().insert(key, out.clone());
             return Ok(out);
         }
         if IN_PROGRESS.with(|p| p.borrow().is_empty()) {
             versions = data_versions(model, cube, compiled);
             if let Some(now) = &versions {
                 if let Some(out) = updated_set(model, cube, compiled, dims, region, &key, now)? {
-                    NZ_CACHE.lock().insert(key, Some(out.clone()));
+                    NZ_CACHE.write().insert(key, Some(out.clone()));
                     return Ok(Some(out));
                 }
             }
@@ -243,7 +244,7 @@ pub(super) fn nonzero_keys(
     }
     if !used_outer {
         if let (Some(now), Some(keys)) = (&versions, &out) {
-            let mut latest = NZ_LATEST.lock();
+            let mut latest = NZ_LATEST.write();
             if latest.len() >= NZ_LATEST_ENTRIES {
                 latest.clear();
             }
@@ -256,7 +257,7 @@ pub(super) fn nonzero_keys(
                 },
             );
         }
-        let mut cache = NZ_CACHE.lock();
+        let mut cache = NZ_CACHE.write();
         if let Some(keys) = out.as_ref().filter(|_| started.elapsed() >= tuning::wide_set()) {
             cache.keep_wide(&key, parts, region, keys);
         }
@@ -282,7 +283,7 @@ pub(super) struct Latest {
 
 /// Sets kept to be brought up to date, by cube, structure, region and
 /// `dense`.
-pub(super) static NZ_LATEST: std::sync::LazyLock<parking_lot::Mutex<FxHashMap<(usize, u64, u64, bool), Latest>>> =
+pub(super) static NZ_LATEST: std::sync::LazyLock<parking_lot::RwLock<FxHashMap<(usize, u64, u64, bool), Latest>>> =
     std::sync::LazyLock::new(Default::default);
 pub(super) const NZ_LATEST_ENTRIES: usize = 1024;
 /// Most changed cells per cube a set is brought up to date from.
@@ -365,7 +366,7 @@ pub(super) fn updated_set(
 ) -> Result<Option<Arc<KeySet>>> {
     let slot = (key.cube, key.generation, key.region, key.dense);
     let Some((then, keys, mut stale)) =
-        NZ_LATEST.lock().get(&slot).and_then(|l| Some((l.versions.clone(), l.keys.upgrade()?, l.stale)))
+        NZ_LATEST.read().get(&slot).and_then(|l| Some((l.versions.clone(), l.keys.upgrade()?, l.stale)))
     else {
         return Ok(None);
     };
@@ -426,7 +427,7 @@ pub(super) fn updated_set(
         }
     };
     stats::bump(|s| s.nonzero_updates += 1);
-    NZ_LATEST.lock().insert(
+    NZ_LATEST.write().insert(
         slot,
         Latest {
             versions: now.iter().map(|(c, v)| (c.instance() as usize, *v)).collect(),
@@ -489,30 +490,46 @@ thread_local! {
     pub(super) static FRAMES_USED: std::cell::RefCell<Vec<(usize, u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub(super) static NZ_CACHE: std::sync::LazyLock<parking_lot::Mutex<NzCache>> =
+/// (A reader-writer lock: sets are looked up under the read lock.)
+pub(super) static NZ_CACHE: std::sync::LazyLock<parking_lot::RwLock<NzCache>> =
     std::sync::LazyLock::new(Default::default);
 
 /// The cells each leaf statement gave in a part of its area, by cube,
 /// rules, data, statement and the part (see `nonzero_keys_uncached`).
-pub(super) static STATEMENT_SETS: std::sync::LazyLock<parking_lot::Mutex<KeptSets>> =
+pub(super) static STATEMENT_SETS: std::sync::LazyLock<parking_lot::RwLock<KeptSets>> =
     std::sync::LazyLock::new(Default::default);
+
+/// The stamp of a set kept now, and the clock moved past it: a set asked
+/// for after this takes the clock, newer than every set kept before.
+fn stamp(clock: &mut u64) -> AtomicU64 {
+    *clock += 1;
+    let now = *clock;
+    *clock += 1;
+    AtomicU64::new(now)
+}
 
 /// Sets kept by key within a number of them and of bytes: past either, the
 /// ones asked for longest ago go. (The statement sets were let go all at
 /// once, and their bytes summed over all of them at every set kept.)
 #[derive(Default)]
 pub(super) struct KeptSets {
-    sets: FxHashMap<NzKey, (Option<Arc<KeySet>>, u64)>,
+    sets: FxHashMap<NzKey, (Option<Arc<KeySet>>, AtomicU64)>,
+    /// Moved as sets are kept (see `stamp`); a set asked for takes it.
     clock: u64,
     bytes: usize,
 }
 
 impl KeptSets {
     /// A kept set, which counts as used now.
-    pub(super) fn get(&mut self, key: &NzKey) -> Option<Option<Arc<KeySet>>> {
-        self.clock += 1;
-        let (set, used) = self.sets.get_mut(key)?;
-        *used = self.clock;
+    /// (Under the cache's read lock: the clock is not moved, the set's
+    /// stamp is set to it, and written only when it was older. Moved for
+    /// every set asked for, the clock was one more write every reader of
+    /// the process made to one place.)
+    pub(super) fn get(&self, key: &NzKey) -> Option<Option<Arc<KeySet>>> {
+        let (set, used) = self.sets.get(key)?;
+        if used.load(Ordering::Relaxed) != self.clock {
+            used.store(self.clock, Ordering::Relaxed);
+        }
         Some(set.clone())
     }
 
@@ -537,7 +554,8 @@ impl KeptSets {
         self.remove(&key);
         let more = set.as_ref().map_or(0, |k| k.bytes());
         if self.sets.len() >= most || self.bytes + more > budget {
-            let mut by_use: Vec<(u64, NzKey)> = self.sets.iter().map(|(k, (_, used))| (*used, k.clone())).collect();
+            let mut by_use: Vec<(u64, NzKey)> =
+                self.sets.iter().map(|(k, (_, used))| (used.load(Ordering::Relaxed), k.clone())).collect();
             by_use.sort_unstable_by_key(|(used, _)| *used);
             // (Room for a quarter more of either before the next sort.)
             for (_, k) in by_use {
@@ -547,9 +565,9 @@ impl KeptSets {
                 self.remove(&k);
             }
         }
-        self.clock += 1;
+        let used = stamp(&mut self.clock);
         self.bytes += more;
-        self.sets.insert(key, (set, self.clock));
+        self.sets.insert(key, (set, used));
     }
 
     fn forget(&mut self, cubes: &FxHashSet<usize>) {
@@ -584,14 +602,14 @@ pub(crate) fn forget_cubes(cubes: &FxHashSet<usize>) {
         return;
     }
     {
-        let mut cache = NZ_CACHE.lock();
+        let mut cache = NZ_CACHE.write();
         cache.sets.retain(|k, _| !cubes.contains(&k.cube));
         cache.bytes = cache.sets.values().filter_map(|(set, _)| set.as_ref()).map(|k| k.bytes()).sum();
         cache.stamps.retain(|k, _| !cubes.contains(&k.0));
         cache.wide.retain(|w| !cubes.contains(&w.key.cube));
     }
-    NZ_LATEST.lock().retain(|k, _| !cubes.contains(&k.0));
-    STATEMENT_SETS.lock().forget(cubes);
+    NZ_LATEST.write().retain(|k, _| !cubes.contains(&k.0));
+    STATEMENT_SETS.write().forget(cubes);
     OPEN_SCANS.lock().retain(|k, _| !cubes.contains(&k.0));
     super::eval::CONSOLIDATED_KEPT.each_mut(|m| m.retain(|k, _| !cubes.contains(&k.cube)));
 }
@@ -610,8 +628,8 @@ pub(super) const NZ_VERSIONS_KEPT: usize = 2;
 #[derive(Default)]
 pub(super) struct NzCache {
     /// Each set with when it was last asked for (`clock` then).
-    sets: FxHashMap<NzKey, (Option<Arc<KeySet>>, u64)>,
-    /// Counts the times a set was asked for or kept.
+    sets: FxHashMap<NzKey, (Option<Arc<KeySet>>, AtomicU64)>,
+    /// Moved as sets are kept (see `stamp`); a set asked for takes it.
     clock: u64,
     /// The bytes of the sets, kept as they come and go (summed over all of
     /// them at every insert before).
@@ -646,10 +664,15 @@ pub(super) const NZ_WIDE_SHARE: f64 = 1.0 / 64.0;
 
 impl NzCache {
     /// A kept set, which counts as used now.
-    pub(super) fn get(&mut self, key: &NzKey) -> Option<Option<Arc<KeySet>>> {
-        self.clock += 1;
-        let (set, used) = self.sets.get_mut(key)?;
-        *used = self.clock;
+    /// (Under the cache's read lock: the clock is not moved, the set's
+    /// stamp is set to it, and written only when it was older. Moved for
+    /// every set asked for, the clock was one more write every reader of
+    /// the process made to one place.)
+    pub(super) fn get(&self, key: &NzKey) -> Option<Option<Arc<KeySet>>> {
+        let (set, used) = self.sets.get(key)?;
+        if used.load(Ordering::Relaxed) != self.clock {
+            used.store(self.clock, Ordering::Relaxed);
+        }
         Some(set.clone())
     }
 
@@ -768,9 +791,9 @@ impl NzCache {
             }
         }
         self.remove(&key);
-        self.clock += 1;
+        let used = stamp(&mut self.clock);
         self.bytes += set.as_ref().map_or(0, |k| k.bytes());
-        self.sets.insert(key.clone(), (set, self.clock));
+        self.sets.insert(key.clone(), (set, used));
         // Within a budget of memory: past it, others go until a quarter of
         // it is free, those asked for longest ago first (in the order of
         // the map before, which let go of the set a query was reading for
@@ -781,7 +804,7 @@ impl NzCache {
                 .sets
                 .iter()
                 .filter(|(k, (set, _))| **k != key && set.is_some())
-                .map(|(k, (_, used))| (*used, k.clone()))
+                .map(|(k, (_, used))| (used.load(Ordering::Relaxed), k.clone()))
                 .collect();
             others.sort_unstable_by_key(|(used, _)| *used);
             for (_, k) in others {
@@ -882,7 +905,7 @@ pub(super) fn nonzero_keys_uncached(
                 ^ (std::ptr::from_ref(s) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93),
             dense: true,
         });
-        let kept = key.as_ref().filter(|k| cacheable(k.stamp)).and_then(|k| STATEMENT_SETS.lock().get(k));
+        let kept = key.as_ref().filter(|k| cacheable(k.stamp)).and_then(|k| STATEMENT_SETS.read().get(k));
         let r = match kept {
             Some(r) => {
                 stats::bump(|st| st.statement_hits += 1);
@@ -898,7 +921,7 @@ pub(super) fn nonzero_keys_uncached(
                 // of a running balance was 296 MB held beside the set.)
                 let small = r.as_ref().map_or(0, KeySet::bytes) <= tuning::statement_sets_bytes() / 4;
                 if let Some(k) = key.filter(|k| small && clean && cacheable(k.stamp)) {
-                    STATEMENT_SETS.lock().insert(
+                    STATEMENT_SETS.write().insert(
                         k,
                         r.as_ref().map(|k| Arc::new(k.clone())),
                         STATEMENT_SETS_KEPT,
@@ -2467,7 +2490,7 @@ pub(super) fn estimated_cells(
                     region_fingerprint(&region_parts(&src_region)),
                     false,
                 );
-                match NZ_LATEST.lock().get(&slot).and_then(|l| l.keys.upgrade()).map(|k| k.len()) {
+                match NZ_LATEST.read().get(&slot).and_then(|l| l.keys.upgrade()).map(|k| k.len()) {
                     Some(n) => n as u128,
                     None => scaled(free_cells(dims, support, region), density(cube, dims)),
                 }
@@ -3391,13 +3414,13 @@ pub(super) mod expand_tests {
     fn what_is_kept_about_a_dropped_cube_is_let_go() {
         let (gone, stays) = (usize::MAX - 71, usize::MAX - 72);
         let latest = || Latest { versions: Vec::new(), keys: std::sync::Weak::new(), stale: 0 };
-        NZ_LATEST.lock().insert((gone, 1, 1, true), latest());
-        NZ_LATEST.lock().insert((stays, 1, 1, true), latest());
+        NZ_LATEST.write().insert((gone, 1, 1, true), latest());
+        NZ_LATEST.write().insert((stays, 1, 1, true), latest());
         cube_dropped(gone as u64);
         forget_dropped();
-        let held = |cube: usize| NZ_LATEST.lock().contains_key(&(cube, 1, 1, true));
+        let held = |cube: usize| NZ_LATEST.read().contains_key(&(cube, 1, 1, true));
         assert!(!held(gone) && held(stays));
-        NZ_LATEST.lock().remove(&(stays, 1, 1, true));
+        NZ_LATEST.write().remove(&(stays, 1, 1, true));
     }
 
     /// The statement sets go by use too, within their number and their

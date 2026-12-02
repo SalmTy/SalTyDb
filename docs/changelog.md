@@ -1024,3 +1024,11 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   refusal sent before the body had come kept the connection open in the client's eyes while the
   server dropped it, and the client's next request on it was aborted ("an established connection
   was aborted" on Windows).
+* The rule engine's kept non-empty sets and statement sets are looked up under a shared lock: the
+  clock of their use moves as sets are kept, and a set asked for takes it, written only when it
+  changed (every lookup moved one clock of the process). The sets kept to be brought up to date
+  are read under a shared lock too. The database's model is held behind the striped reader lock,
+  and the model a change replaces is let go of after the lock. A query's memory is counted 64 KB
+  at a time, so a small query changes the process's count once as it starts holding and once as
+  it ends; near a limit only what is wanted is taken, and a query that took nothing changes
+  nothing.

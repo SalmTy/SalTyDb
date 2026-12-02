@@ -349,7 +349,9 @@ pub struct Database {
     /// Model changes (see `crate::audit`).
     audit: crate::audit::AuditLog,
     config: DatabaseConfig,
-    model: RwLock<Arc<Model>>,
+    /// (Read by every request: its readers spread over stripes, see
+    /// `ReadMostly`.)
+    model: crate::striped::ReadMostly<Arc<Model>>,
     gate: RwLock<()>,
     /// Counts the transactions that wrote into sandboxes in place: a model
     /// change staged ahead of the gate with a copy of a sandbox's contents
@@ -724,11 +726,14 @@ impl Database {
                 },
             ),
             config,
-            model: RwLock::new({
-                let model = Arc::new(model);
-                model.publish_attribute_rules();
-                model
-            }),
+            model: crate::striped::ReadMostly::new(
+                {
+                    let model = Arc::new(model);
+                    model.publish_attribute_rules();
+                    model
+                },
+                true,
+            ),
             gate: RwLock::new(()),
             sandbox_writes: AtomicU64::new(0),
             lock: Mutex::new(lock),
@@ -2624,7 +2629,18 @@ impl Database {
         model.set_engine(&self.config.engine);
         let model = Arc::new(model);
         model.publish_attribute_rules();
-        *crate::cancel::write(&self.model, || "the readers of the model".into()) = model;
+        let mut held = match self.model.try_write() {
+            Some(held) => held,
+            None => {
+                let _waiting = crate::cancel::waiting_for(|| "the readers of the model".into());
+                self.model.write()
+            }
+        };
+        // (The model it replaces is let go of after the lock: the last
+        // reference to a large one frees all of it, and every reader waited.)
+        let old = std::mem::replace(&mut *held, model);
+        drop(held);
+        drop(old);
         self.visible.store(self.wal.last_lsn(), Ordering::Release);
     }
 

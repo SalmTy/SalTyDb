@@ -294,10 +294,10 @@ pub(super) fn cells_only(e: &CExpr, refs: &mut Vec<Vec<(usize, ElementId)>>) -> 
 /// What the rule engine keeps between queries, roughly (diagnostics).
 pub fn cache_report(model: &Model) -> String {
     let (nz, nz_n) = {
-        let cache = NZ_CACHE.lock();
+        let cache = NZ_CACHE.read();
         (cache.bytes(), cache.len())
     };
-    let st: usize = STATEMENT_SETS.lock().bytes();
+    let st: usize = STATEMENT_SETS.read().bytes();
     let mut out = format!(
         "nonzero sets {nz_n}: {} MB; statement sets: {} MB; consolidated figures: {}",
         nz >> 20,

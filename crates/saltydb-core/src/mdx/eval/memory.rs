@@ -127,8 +127,17 @@ impl Gauge {
 pub(super) struct Holding {
     gauge: &'static Gauge,
     bytes: usize,
+    /// What the gauge counts for it: `bytes` and room taken ahead (see
+    /// `RESERVE_STEP`).
+    reserved: usize,
     user: Option<Arc<str>>,
 }
+
+/// A query's room is taken from the gauge this much at a time at least: a
+/// small query changes the process's count once as it starts holding and
+/// once as it ends, not at every take (one place every query of every
+/// core wrote to). Near a limit only what is wanted is taken.
+const RESERVE_STEP: usize = 64 << 10;
 
 impl Default for Holding {
     fn default() -> Self {
@@ -140,32 +149,51 @@ impl Holding {
     /// What a query of this thread's work holds (its user: the owner of
     /// the thread's cancellation token).
     fn of(gauge: &'static Gauge) -> Holding {
-        Holding { gauge, bytes: 0, user: crate::cancel::current().and_then(|t| t.owner()) }
+        Holding { gauge, bytes: 0, reserved: 0, user: crate::cancel::current().and_then(|t| t.owner()) }
     }
 
     /// Takes `bytes` more.
     pub(super) fn take(&mut self, bytes: usize) -> Result<(), Error> {
-        let before = self.gauge.held.fetch_add(bytes, Ordering::Relaxed);
-        if let Some(e) = self.gauge.refuse(self.bytes, before, bytes) {
-            self.gauge.held.fetch_sub(bytes, Ordering::Relaxed);
+        let wanted = self.bytes.saturating_add(bytes);
+        if wanted > self.reserved {
+            let need = wanted - self.reserved;
+            let step = need.max(RESERVE_STEP);
+            // (The step refused, near a limit: only what is wanted.)
+            if step == need || self.reserve(step).is_err() {
+                self.reserve(need)?;
+            }
+        }
+        self.bytes = wanted;
+        Ok(())
+    }
+
+    /// Counts `more` for this query, unless a limit would be passed.
+    fn reserve(&mut self, more: usize) -> Result<(), Error> {
+        let before = self.gauge.held.fetch_add(more, Ordering::Relaxed);
+        if let Some(e) = self.gauge.refuse(self.reserved, before, more) {
+            self.gauge.held.fetch_sub(more, Ordering::Relaxed);
             return Err(e);
         }
         if let Some(user) = &self.user {
-            if let Err(e) = self.gauge.take_for(user, bytes) {
-                self.gauge.held.fetch_sub(bytes, Ordering::Relaxed);
+            if let Err(e) = self.gauge.take_for(user, more) {
+                self.gauge.held.fetch_sub(more, Ordering::Relaxed);
                 return Err(e);
             }
         }
-        self.bytes += bytes;
+        self.reserved += more;
         Ok(())
     }
 }
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        self.gauge.held.fetch_sub(self.bytes, Ordering::Relaxed);
+        // (A query that took nothing changes nothing.)
+        if self.reserved == 0 {
+            return;
+        }
+        self.gauge.held.fetch_sub(self.reserved, Ordering::Relaxed);
         if let Some(user) = &self.user {
-            self.gauge.give_back_for(user, self.bytes);
+            self.gauge.give_back_for(user, self.reserved);
         }
     }
 }
@@ -210,6 +238,36 @@ mod tests {
         b.take(50 << 20).unwrap();
         GAUGE.check(50 << 20).unwrap();
         assert!(refused(GAUGE.check(101 << 20).unwrap_err()), "past a query's share");
+        drop(b);
+        assert_eq!(GAUGE.held(), 0);
+    }
+
+    /// Small takes are counted a step at a time (the process's count moves
+    /// once for many of them); near a limit only what is wanted is taken,
+    /// so a query is refused no sooner than it was.
+    #[test]
+    fn small_takes_are_counted_a_step_at_a_time_and_limits_stay_exact() {
+        static GAUGE: Gauge = Gauge::new();
+        let mut a = Holding::of(&GAUGE);
+        for _ in 0..100 {
+            a.take(100).unwrap();
+        }
+        assert_eq!(GAUGE.held(), RESERVE_STEP, "one step for 10,000 bytes");
+        a.take(RESERVE_STEP).unwrap();
+        assert_eq!(GAUGE.held(), 2 * RESERVE_STEP, "another step");
+        a.take(1 << 20).unwrap();
+        assert_eq!(GAUGE.held(), 10_000 + RESERVE_STEP + (1 << 20), "more than a step: what is wanted");
+        drop(a);
+        assert_eq!(GAUGE.held(), 0);
+        drop(Holding::of(&GAUGE));
+        assert_eq!(GAUGE.held(), 0, "a query that took nothing");
+        // A query's share of 100 KB: taken to the byte, a step being more.
+        GAUGE.set_limits(100 << 10, 0);
+        let mut b = Holding::of(&GAUGE);
+        b.take(70 << 10).unwrap();
+        b.take(30 << 10).unwrap();
+        assert!(matches!(b.take(1).unwrap_err(), Error::MemoryLimit(_)));
+        assert_eq!(GAUGE.held(), 100 << 10);
         drop(b);
         assert_eq!(GAUGE.held(), 0);
     }

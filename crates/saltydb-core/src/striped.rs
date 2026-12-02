@@ -184,6 +184,12 @@ impl<T> ReadMostly<T> {
         let held = self.stripes.iter().map(|s| s.0.write()).collect();
         WriteGuard { _held: held, lock: self }
     }
+
+    /// `write` without waiting: `None` when a stripe is held.
+    pub(crate) fn try_write(&self) -> Option<WriteGuard<'_, T>> {
+        let held = self.stripes.iter().map(|s| s.0.try_write()).collect::<Option<_>>()?;
+        Some(WriteGuard { _held: held, lock: self })
+    }
 }
 
 pub(crate) struct ReadGuard<'a, T> {
