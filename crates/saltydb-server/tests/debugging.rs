@@ -1202,3 +1202,37 @@ fn many_abandoned_sessions_all_time_out() {
     assert_eq!(cell(&s, "Journal", "r1"), 0.0, "every abandoned run rolled back");
     s.assert_clean(Some("Journal"));
 }
+
+/// A run that ends with no command after it (its timeout, a cancel from the
+/// thread list) still adds its error log: stored only as a command
+/// answered, such a run left none.
+#[test]
+fn a_run_ended_without_a_command_keeps_its_error_log() {
+    let s = serve_with(1, 30);
+    model(&s);
+    s.prolog("Lapses", "CellPutN(5, 'Ledger', 'r1', 'amount');\nx = 1;\n");
+    let logs = |s: &Server| s.get("Processes('Lapses')/ErrorLogs")["value"].as_array().unwrap().len();
+    let mut c = s.debug("Lapses", json!([]));
+    c.command("StepOver");
+    wait_until("the left session to time out", SETTLE, || {
+        c.refresh();
+        (c.status() == "Complete").then_some(())
+    });
+    assert_eq!(c.result(), "Aborted");
+    wait_until("the timed-out run's error log", SETTLE, || (logs(&s) == 1).then_some(()));
+    // Cancelled from the thread list.
+    let s = serve_with(600, 30);
+    model(&s);
+    s.prolog("Lapses", "CellPutN(5, 'Ledger', 'r1', 'amount');\nx = 1;\n");
+    let mut c = s.debug("Lapses", json!([]));
+    c.command("StepOver");
+    let listed = wait_until("the paused run to show as waiting", SETTLE, || {
+        s.debug_threads().into_iter().find(|t| t["State"] == "Wait")
+    });
+    let t = listed["ID"].as_u64().unwrap();
+    assert_eq!(s.call("POST", &format!("Threads({t})/tm1.CancelOperation"), json!({})).0, 204);
+    wait_until("the cancelled run's error log", SETTLE, || (logs(&s) == 1).then_some(()));
+    c.refresh();
+    assert_eq!((c.status(), c.result()), ("Complete", "Aborted"));
+    s.assert_clean(Some("Ledger"));
+}

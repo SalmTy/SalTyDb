@@ -120,7 +120,6 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                         }
                     };
                     let state = s.resume(cmd).ok_or_else(|| bad_request("The process is not paused."))?;
-                    store_logs(svc, &state);
                     Ok(Reply::json(201, context_json(&s, &state, opts, prefix)))
                 }
                 (_, 2) if segs[1].name.eq_ignore_ascii_case("Breakpoints") => {
@@ -172,28 +171,20 @@ fn start(db: &Arc<Database>, svc: &Services, process: Process, body: &Value) -> 
         session_number,
     );
     let token = listed.info.token.clone();
-    let session = debug::start_with(
-        db.clone(),
-        process,
-        args,
-        env,
-        svc.debug_sessions.next_id(),
-        timeout,
-        token,
-        Box::new(listed),
-    );
-    store_logs(svc, &session.snapshot());
+    // The run's error logs are stored as it ends, however it ends: stored
+    // as a command answered, a run ended by its timeout or a cancel left
+    // none.
+    let error_logs = svc.error_logs.clone();
+    let on_end = Box::new(move |o: &saltydb_ti::Outcome| {
+        for log in o.child_logs.iter().chain(o.log.as_ref()) {
+            error_logs.add(log);
+        }
+        drop(listed);
+    });
+    let session =
+        debug::start_with(db.clone(), process, args, env, svc.debug_sessions.next_id(), timeout, token, on_end);
     svc.debug_sessions.add(session.clone());
     Ok(session)
-}
-
-/// Stores the error logs of a completed run.
-fn store_logs(svc: &Services, state: &DebugState) {
-    if let Some(o) = &state.outcome {
-        for log in o.child_logs.iter().chain(o.log.as_ref()) {
-            svc.error_logs.add(log);
-        }
-    }
 }
 
 fn breakpoints(s: &Arc<DebugSession>, method: &str, key: &Option<Key>, body: &[u8], prefix: &str) -> R<Reply> {

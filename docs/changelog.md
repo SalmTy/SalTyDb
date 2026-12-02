@@ -1059,3 +1059,9 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
 * A subset made or deleted leaves its dimension's version as it was: totals and rule values of every cube over the dimension stay cached (a process making subsets for its view read a trial balance cold on every run, 24 s against 0.07 s now; seeding a version 180 s against 4.4 s, the reference server 11 s).
 * The leaves of a slice of totals read the large totals their rules refer to together between rounds, as a grid's leaves do, not combination by combination (a ledger's trial balance beside an earnings balance carried forward month by month over every cost center's net income: 26 s cold, now 0.14 s, the reference server 0.46 s).
 * `Union`, `Except`, `Intersect` and `+` compare an element under two parents as one member, keeping the first occurrence, as the reference server does (the leaves of a second root intersected with all leaves gave none).
+* A debugged run's error logs are stored as it ends, however it ends: a run ended by its timeout
+  or cancelled from `Threads`, with no command after it, left none (they were stored only as a
+  command answered).
+* Reads are admitted without the server's admission lock: their count is atomic, and a read that
+  ends takes the lock only when writes wait for a place (every read request passed through the
+  one mutex twice).

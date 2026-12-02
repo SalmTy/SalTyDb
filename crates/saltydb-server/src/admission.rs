@@ -16,6 +16,7 @@
 //! Short writes are brief, so what they take from reads beside a running
 //! load is little.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
@@ -23,13 +24,18 @@ use parking_lot::{Condvar, Mutex};
 pub struct Admission {
     enabled: bool,
     cores: usize,
+    /// Reads running: counted without the lock (a read is admitted at once,
+    /// and every read request of the server passed through one mutex twice).
+    reads: AtomicUsize,
+    /// Writes waiting for a place: a read that ends wakes them only when
+    /// there are some.
+    waiters: AtomicUsize,
     state: Mutex<State>,
     released: Condvar,
 }
 
 #[derive(Debug, Default, PartialEq)]
 struct State {
-    reads: usize,
     /// Writes running, the long ones included.
     writes: usize,
     long: usize,
@@ -119,7 +125,18 @@ impl Admission {
     pub fn new(enabled: bool) -> Admission {
         saltydb_core::cancel::set_wait_hook(waiting);
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        Admission { enabled, cores, state: Mutex::new(State::default()), released: Condvar::new() }
+        Admission::with(enabled, cores)
+    }
+
+    fn with(enabled: bool, cores: usize) -> Admission {
+        Admission {
+            enabled,
+            cores,
+            reads: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            state: Mutex::new(State::default()),
+            released: Condvar::new(),
+        }
     }
 
     /// Admits a read (at once) or a short write.
@@ -131,11 +148,13 @@ impl Admission {
     /// the cores reads leave, a short write counting only the short ones
     /// (waiting is cancellable through the thread's token).
     pub fn enter_as(&self, kind: Kind) -> Permit<'_> {
+        if kind == Kind::Read {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            return Permit { admission: self, kind };
+        }
         let mut s = self.state.lock();
         let long = kind == Kind::Long;
-        if kind == Kind::Read {
-            s.reads += 1;
-        } else if !self.enabled {
+        if !self.enabled {
             s.writes += 1;
             s.long += usize::from(long);
         } else {
@@ -144,14 +163,16 @@ impl Admission {
             s.next_ticket[line] += 1;
             let full = |s: &State| {
                 let running = if long { s.writes } else { s.writes - s.long };
-                running >= self.cores.saturating_sub(s.reads).max(1)
+                running >= self.cores.saturating_sub(self.reads.load(Ordering::Relaxed)).max(1)
             };
+            self.waiters.fetch_add(1, Ordering::Relaxed);
             while s.serving[line] != ticket || full(&s) {
                 if s.serving[line] == ticket && saltydb_core::cancel::check().is_err() {
                     break;
                 }
                 self.released.wait_for(&mut s, Duration::from_millis(10));
             }
+            self.waiters.fetch_sub(1, Ordering::Relaxed);
             s.serving[line] += 1;
             s.writes += 1;
             s.long += usize::from(long);
@@ -183,10 +204,18 @@ impl Drop for Permit<'_> {
                     false
                 }
             });
-        let mut s = self.admission.state.lock();
         if self.kind == Kind::Read {
-            s.reads -= 1;
-        } else if !waiting {
+            self.admission.reads.fetch_sub(1, Ordering::Relaxed);
+            if self.admission.waiters.load(Ordering::Relaxed) > 0 {
+                // (Through the lock: a write between its look at the reads
+                // and its wait would miss the wake-up.)
+                drop(self.admission.state.lock());
+                self.admission.released.notify_all();
+            }
+            return;
+        }
+        let mut s = self.admission.state.lock();
+        if !waiting {
             s.writes -= 1;
             s.long -= usize::from(self.kind == Kind::Long);
         }
@@ -244,7 +273,7 @@ mod tests {
     /// for short ones.
     #[test]
     fn short_writes_pass_long_ones() {
-        let a = Admission { enabled: true, cores: 1, state: Mutex::new(State::default()), released: Condvar::new() };
+        let a = Admission::with(true, 1);
         let load = a.enter_as(Kind::Long);
         std::thread::scope(|s| {
             // (On a thread of its own: a thread holds one place.)
@@ -280,14 +309,14 @@ mod tests {
             drop(load);
             assert!(waited.join().unwrap() >= Duration::from_millis(40));
         });
-        assert_eq!(*a.state.lock(), State { reads: 0, writes: 0, long: 0, next_ticket: [2, 2], serving: [2, 2] });
+        assert_eq!(*a.state.lock(), State { writes: 0, long: 0, next_ticket: [2, 2], serving: [2, 2] });
     }
 
     /// A write that waits gives its place to the next one and takes it
     /// back when its wait is over; waits within waits count once.
     #[test]
     fn waiting_writes_give_their_place_up() {
-        let a = Admission { enabled: true, cores: 1, state: Mutex::new(State::default()), released: Condvar::new() };
+        let a = Admission::with(true, 1);
         saltydb_core::cancel::set_wait_hook(waiting);
         let first = a.enter(false);
         assert_eq!(a.state.lock().writes, 1);
@@ -313,17 +342,16 @@ mod tests {
         let wait = saltydb_core::cancel::waiting_for(|| "a lock".into());
         drop(third);
         drop(wait);
-        assert_eq!(*a.state.lock(), State { reads: 0, writes: 0, long: 0, next_ticket: [3, 0], serving: [3, 0] });
+        assert_eq!(*a.state.lock(), State { writes: 0, long: 0, next_ticket: [3, 0], serving: [3, 0] });
     }
 
     #[test]
     fn writes_wait_for_free_cores() {
-        let a = Admission { enabled: true, cores: 2, state: Mutex::new(State::default()), released: Condvar::new() };
+        let a = Admission::with(true, 2);
         let r = a.enter(true);
         let w = a.enter(false); // one write always runs
         {
-            let s = a.state.lock();
-            assert_eq!((s.reads, s.writes), (1, 1));
+            assert_eq!((a.reads.load(Ordering::Relaxed), a.state.lock().writes), (1, 1));
         }
         let started = std::time::Instant::now();
         std::thread::scope(|s| {
@@ -335,5 +363,6 @@ mod tests {
             assert!(started.elapsed() >= Duration::from_millis(40));
         });
         drop(r);
+        assert_eq!(a.reads.load(Ordering::Relaxed), 0);
     }
 }

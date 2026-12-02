@@ -676,7 +676,7 @@ pub fn start(
     id: String,
     timeout: Duration,
 ) -> Arc<DebugSession> {
-    start_with(db, process, args, env, id, timeout, Token::new(), Box::new(()))
+    start_with(db, process, args, env, id, timeout, Token::new(), Box::new(|_: &Outcome| {}))
 }
 
 /// [`start`], the run working under `token` (which cancels it), and
@@ -691,7 +691,7 @@ pub fn start_with(
     id: String,
     timeout: Duration,
     token: Token,
-    keep: Box<dyn std::any::Any + Send>,
+    on_end: Box<dyn FnOnce(&Outcome) + Send>,
 ) -> Arc<DebugSession> {
     // (Whose work it is carries over from the request that starts it.)
     if let Some(owner) = cancel::current().and_then(|t| t.owner()) {
@@ -731,7 +731,9 @@ pub fn start_with(
         cancel::install(Some(token));
         let outcome = run::execute_debug(&db, &process, &args, &env, s.clone());
         let outcome = outcome.unwrap_or_else(|e| failed(&process.name, e.to_string()));
-        drop(keep);
+        // (Whatever ends the run: its last command, its timeout or a
+        // cancel; before its state shows it complete.)
+        on_end(&outcome);
         s.complete(outcome);
     });
     if let Err(e) = spawned {
