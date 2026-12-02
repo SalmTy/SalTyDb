@@ -157,6 +157,12 @@ pub struct EngineConfig {
     /// Files of the audit log put aside are deleted after this many days.
     /// 0: they are kept.
     pub audit_log_keep_days: u32,
+    /// Every cell write logs what each cell held before it beside its new
+    /// value, so that `TransactionLogEntries` shows `OldValue` (who
+    /// changed a cell, and from what, as the reference server's
+    /// transaction log). Off by default: each write then reads the cells
+    /// it replaces, and the log grows by about as much again.
+    pub log_old_values: bool,
 }
 
 impl Default for EngineConfig {
@@ -171,6 +177,7 @@ impl Default for EngineConfig {
             audit_log: true,
             audit_log_max_mb: 100,
             audit_log_keep_days: 0,
+            log_old_values: false,
         }
     }
 }

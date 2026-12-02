@@ -30,6 +30,7 @@ pub mod reservation;
 pub mod rules;
 pub mod sandbox;
 pub mod scalar;
+pub mod secrets;
 pub mod security;
 pub(crate) mod slice;
 pub mod spread;

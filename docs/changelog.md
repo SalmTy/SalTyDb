@@ -979,3 +979,11 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   sampling tools) are separate products, under their own license, and no longer in this
   repository or its releases. A release is the server; [installation](installation.md) says how
   to configure it, register it as a service and run it in a container by hand.
+* `Engine.LogOldValues`: every cell write logs what each cell held before it, and
+  `TransactionLogEntries` shows `OldValue` beside `User` (who changed a figure, and from what),
+  on one server and on every node of a cluster. Off by default.
+* The server's secret key (`Server.SecretKeyFile`, a file kept apart from the data; on Windows
+  optionally protected by the system for the machine) seals processes' data-source passwords as
+  they are stored, so the model, its log, checkpoints and backups hold none, and opens sealed
+  configuration values and sealed TLS private keys: `saltydb --new-secret-key`,
+  `--protect-secret-key`, `--seal` and `--seal-file`.

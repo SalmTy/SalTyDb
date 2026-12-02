@@ -57,7 +57,10 @@ pub(crate) fn init_variables(vars: &mut [Val], program: &Program, ds: &DataSourc
     set("DatasourceCubeview", Val::Str(text("view", "")));
     set("DatasourceDimensionSubset", Val::Str(text("subset", "")));
     set("DatasourceUsername", Val::Str(text("userName", "")));
-    set("DatasourcePassword", Val::Str(text("password", "")));
+    // (Opened where it was sealed as it was stored; left sealed where this
+    // server cannot open it, for `open` to say so.)
+    let password = text("password", "");
+    set("DatasourcePassword", Val::Str(saltydb_core::secrets::open(&password).unwrap_or(password)));
     set("DatasourceQuery", Val::Str(text("query", "")));
     set("MinorErrorLogMax", Val::Num(1000.0));
 }
@@ -199,6 +202,11 @@ pub(crate) fn open(
         "ODBC" => {
             let user = var_text(vars, program, "DatasourceUsername");
             let password = var_text(vars, program, "DatasourcePassword");
+            if saltydb_core::secrets::is_sealed(&password) {
+                return Err(format!(
+                    "The password of data source \"{name}\" is sealed with a secret key this server does not have (Server.SecretKeyFile)."
+                ));
+            }
             let query = var_text(vars, program, "DatasourceQuery");
             let conn = super::odbc::Connection::open(&name, &user, &password)
                 .map_err(|_| format!("Unable to open data source \"{name}\"."))?;

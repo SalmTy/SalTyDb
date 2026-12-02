@@ -282,6 +282,13 @@ pub struct ServerConfig {
     /// Start with a database without security on an address other machines
     /// reach (refused otherwise: every request to it is an administrator's).
     pub allow_unauthenticated_access: bool,
+    /// The server's secret key: a file kept apart from the data, made with
+    /// `saltydb --new-secret-key` (`SALTYDB_SECRET_KEY_FILE` names it
+    /// instead). It opens what is sealed with it: `sealed:v1:` values of
+    /// the configuration, sealed files (a TLS key, a file of a secret), and
+    /// the processes' data-source passwords, which are sealed as they are
+    /// stored (see docs/security.md).
+    pub secret_key_file: Option<PathBuf>,
     /// Number of async worker threads; 0 = one per logical CPU.
     pub worker_threads: usize,
     /// Most threads requests run on at once (a request holds one while it
@@ -409,6 +416,7 @@ impl Default for ServerConfig {
             bind_address: "127.0.0.1".into(),
             port: 8080,
             allow_unauthenticated_access: false,
+            secret_key_file: None,
             worker_threads: 0,
             request_threads: 2048,
             max_request_bytes: 64 * 1024 * 1024,
@@ -737,7 +745,7 @@ impl Config {
     pub fn read_secret_files(&mut self) -> Result<()> {
         if let Some(c) = self.cluster.as_mut() {
             if let Some(file) = &c.secret_file {
-                let text = std::fs::read_to_string(file)
+                let text = saltydb_core::secrets::read_text_file(file)
                     .map_err(|e| Error::Config(format!("Cluster.SecretFile: cannot read {}: {e}", file.display())))?;
                 c.secret = text.lines().next().unwrap_or_default().trim().to_string();
                 if c.secret.len() < 8 {
@@ -752,7 +760,8 @@ impl Config {
             if let Some(file) = &w.headers_file {
                 let said =
                     |why: String| Error::Config(format!("Reporting.Webhook.HeadersFile: {}: {why}", file.display()));
-                let text = std::fs::read_to_string(file).map_err(|e| said(format!("cannot read it: {e}")))?;
+                let text =
+                    saltydb_core::secrets::read_text_file(file).map_err(|e| said(format!("cannot read it: {e}")))?;
                 let headers: std::collections::BTreeMap<String, String> = serde_json::from_str(&text)
                     .map_err(|e| said(format!("not a JSON object of names and values: {e}")))?;
                 w.headers.extend(headers);
@@ -761,8 +770,73 @@ impl Config {
         Ok(())
     }
 
+    /// Makes the secret key file's key the server's (`SALTYDB_SECRET_KEY_FILE`,
+    /// or `Server.SecretKeyFile`): once the paths are resolved, before the
+    /// secrets are read. A key kept in a database's data or backup folder
+    /// would go wherever the data goes: refused. Whether there is one.
+    pub fn install_secret_key(&self) -> Result<bool> {
+        let file = match std::env::var_os("SALTYDB_SECRET_KEY_FILE") {
+            Some(f) if !f.is_empty() => PathBuf::from(f),
+            _ => match &self.server.secret_key_file {
+                Some(f) => f.clone(),
+                None => return Ok(false),
+            },
+        };
+        let full = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let key_at = full(&file);
+        for db in &self.databases {
+            for (what, dir) in
+                [("data", Some(&db.storage.data_directory)), ("backup", db.storage.backup_directory.as_ref())]
+            {
+                if let Some(dir) = dir {
+                    if key_at.starts_with(full(dir)) {
+                        return Err(Error::Config(format!(
+                            "the secret key file {} is in the {what} folder of database '{}': keep it apart from the data, or it travels with every copy of it",
+                            file.display(),
+                            db.name
+                        )));
+                    }
+                }
+            }
+        }
+        let key = saltydb_core::secrets::read_key_file(&file).map_err(|e| Error::Config(e.to_string()))?;
+        saltydb_core::secrets::install(key);
+        Ok(true)
+    }
+
+    /// Opens the configuration's sealed values (`sealed:v1:...`, made with
+    /// `saltydb --seal`): the cluster's secret, the mail password, the
+    /// webhook's address and headers, the administrators' first passwords.
+    pub fn open_sealed(&mut self) -> Result<()> {
+        let open = |what: &str, v: &mut String| -> Result<()> {
+            if saltydb_core::secrets::is_sealed(v) {
+                *v = saltydb_core::secrets::open(v).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+            }
+            Ok(())
+        };
+        if let Some(c) = self.cluster.as_mut() {
+            open("Cluster.Secret", &mut c.secret)?;
+        }
+        if let Some(e) = self.reporting.email.as_mut() {
+            open("Reporting.Email.Password", &mut e.password)?;
+        }
+        if let Some(w) = self.reporting.webhook.as_mut() {
+            open("Reporting.Webhook.Url", &mut w.url)?;
+            for (name, value) in w.headers.iter_mut() {
+                open(&format!("Reporting.Webhook.Headers.{name}"), value)?;
+            }
+        }
+        for db in &mut self.databases {
+            open(&format!("database '{}': Security.AdminPassword", db.name), &mut db.security.admin_password)?;
+        }
+        Ok(())
+    }
+
     /// Resolves relative paths against the directory containing the config file.
     pub fn resolve_paths(&mut self, base: &Path) {
+        if let Some(f) = self.server.secret_key_file.as_mut().filter(|f| f.is_relative()) {
+            *f = base.join(&*f);
+        }
         for db in &mut self.databases {
             if db.storage.data_directory.is_relative() {
                 db.storage.data_directory = base.join(&db.storage.data_directory);

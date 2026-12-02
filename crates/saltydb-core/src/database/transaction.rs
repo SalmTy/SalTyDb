@@ -683,6 +683,22 @@ impl Transaction<'_> {
                     .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
                     .collect();
                 let cells: usize = streamed.iter().chain(&added).map(|(_, cells)| cells.len()).sum();
+                // What the cells held, read under the locks
+                // (`Engine.LogOldValues`): of the operations, and of the
+                // overlays (in the record, or in each frame of a file of
+                // spilled cells beside the cells it is of).
+                let log_old = db.config.engine.log_old_values;
+                let old = db.old_values(&db.model(), &self.ops);
+                self.ops.extend(old);
+                let overlay_old = |cube: &Cube, cells: &mut dyn Iterator<Item = CellWrite>| -> Op {
+                    let cells = cells
+                        .map(|w| {
+                            let value = cube.stored_now(&w.coords, matches!(w.value, CellValue::String(_)));
+                            CellWrite { coords: w.coords, value }
+                        })
+                        .collect();
+                    Op::OldValues { cube: cube.name().to_string(), cells }
+                };
                 let lsn = if cells >= SPILL_CELLS.load(Ordering::Relaxed).max(1) {
                     // Too many for one record (a record holds 1 GB): into a
                     // file of their own first, which the record then names.
@@ -705,12 +721,17 @@ impl Transaction<'_> {
                                 if part.is_empty() {
                                     break;
                                 }
+                                let old = log_old.then(|| overlay_old(cube, &mut part.iter().cloned()));
                                 let cube = cube.name().to_string();
-                                out.push(&[if adds {
+                                let write = if adds {
                                     Op::IncrementCells { cube, cells: part }
                                 } else {
                                     Op::WriteCells { cube, cells: part }
-                                }])?;
+                                };
+                                match old {
+                                    Some(old) => out.push(&[write, old])?,
+                                    None => out.push(&[write])?,
+                                }
                             }
                         }
                         debug_assert_eq!(out.path(), path);
@@ -731,6 +752,19 @@ impl Transaction<'_> {
                         }
                     }
                 } else {
+                    if log_old {
+                        for (cube, cells) in streamed.iter().chain(&added) {
+                            let numbers = cells
+                                .numbers()
+                                .map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
+                            let texts = cells.texts().map(|(k, s)| CellWrite {
+                                coords: k.to_vec(),
+                                value: CellValue::String(s.to_string()),
+                            });
+                            let old = overlay_old(cube, &mut numbers.chain(texts));
+                            self.ops.push(old);
+                        }
+                    }
                     let overlays: Vec<(&str, &crate::store::Overlay)> =
                         streamed.iter().map(|(cube, cells)| (cube.name(), cells)).collect();
                     let adds: Vec<(&str, &crate::store::Overlay)> =
@@ -847,6 +881,10 @@ impl Transaction<'_> {
         // record to be written, not for the disk. (Shard records are tagged
         // with catalog LSNs: a cell write waits for the catalog record it is
         // tagged with before it is logged.)
+        // What the cells held (`Engine.LogOldValues`): under the gate, no
+        // cube is written.
+        let old = db.old_values(&current, &self.ops);
+        self.ops.extend(old);
         let lsn = db.wal.append_deferred(&self.ops, 0)?;
         model.generation = current.generation + 1;
         let now = self.now;
@@ -1152,6 +1190,9 @@ pub struct LoggedChange {
     pub increment: bool,
     /// Who made the change, when the log knows (see `LogRecord::user`).
     pub user: Option<String>,
+    /// What the cell held before, where the log has it
+    /// (`Engine.LogOldValues`).
+    pub old_value: Option<CellValue>,
 }
 
 /// Cells per frame of a file of spilled cells.

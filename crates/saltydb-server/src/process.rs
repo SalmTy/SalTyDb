@@ -544,6 +544,57 @@ fn render(p: &Process) -> Map<String, Value> {
 /// keeps the stored password.
 const PASSWORD_MASK: &str = "********";
 
+/// Data-source passwords stored in clear (before the server had a secret
+/// key, or by a client that wrote the model otherwise): sealed at start
+/// where it has one, once, so that the next checkpoint holds none; pointed
+/// out where it has none (security audit R4). On a cluster they are
+/// sealed as each process is saved again.
+pub fn seal_stored_passwords(registry: &crate::Registry, clustered: bool) {
+    use saltydb_core::secrets;
+    for db in registry.databases() {
+        let model = db.model();
+        let clear: Vec<Process> = model
+            .processes()
+            .filter(|p| p.data_source.text("password").is_some_and(|pw| !pw.is_empty() && !secrets::is_sealed(&pw)))
+            .map(|p| (**p).clone())
+            .collect();
+        drop(model);
+        if clear.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = clear.iter().map(|p| p.name.clone()).collect();
+        if !secrets::installed() {
+            tracing::warn!(database = db.name(), processes = ?names, "data-source passwords are stored in clear in the model, its log, checkpoints and backups: give the server a secret key (Server.SecretKeyFile) to have them sealed");
+            continue;
+        }
+        if clustered {
+            tracing::warn!(database = db.name(), processes = ?names, "data-source passwords are stored in clear: save these processes again to have them sealed");
+            continue;
+        }
+        let ops: Vec<saltydb_core::Op> = clear
+            .into_iter()
+            .map(|mut p| {
+                for (k, v) in p.data_source.properties.iter_mut() {
+                    if let SourceValue::Text(pw) = v {
+                        if k.eq_ignore_ascii_case("password") {
+                            *pw = secrets::seal_if_possible(pw);
+                        }
+                    }
+                }
+                saltydb_core::Op::SetProcess { process: p }
+            })
+            .collect();
+        match saltydb_core::Database::execute(db, ops) {
+            Ok(_) => {
+                tracing::info!(database = db.name(), processes = ?names, "data-source passwords stored in clear are sealed")
+            }
+            Err(e) => {
+                tracing::warn!(database = db.name(), error = %e, "data-source passwords stored in clear could not be sealed")
+            }
+        }
+    }
+}
+
 fn render_source(ds: &DataSource) -> Value {
     let mut m = Map::new();
     m.insert("Type".into(), (if ds.kind.is_empty() { "None" } else { ds.kind.as_str() }).into());
@@ -606,6 +657,10 @@ fn parse(v: &Value, base: Option<&Process>) -> R<Process> {
             if pw == PASSWORD_MASK {
                 *pw = old_password.unwrap_or_default();
             }
+            // Sealed as it is stored, where the server has a secret key: the
+            // model, its log, checkpoints and backups then hold no password
+            // (security audit R4).
+            *pw = saltydb_core::secrets::seal_if_possible(pw);
         }
         // Like the reference server, an ODBC data source shows these properties.
         if p.data_source.kind.eq_ignore_ascii_case("ODBC") {

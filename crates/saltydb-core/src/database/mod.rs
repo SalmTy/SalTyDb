@@ -762,6 +762,16 @@ impl Database {
             while let Some(record) = reader.next_record()? {
                 let mut go = true;
                 let mut visit = |ops: &[Op], whose: &dyn Fn(usize) -> Option<String>| {
+                    // What the cells held before the record (`Op::OldValues`),
+                    // moved on by each write of it read in turn.
+                    let mut held: HashMap<(NameKey, &[ElementId]), CellValue> = HashMap::new();
+                    for op in ops {
+                        if let Op::OldValues { cube, cells } = op {
+                            for w in cells {
+                                held.entry((NameKey::new(cube), &w.coords[..])).or_insert_with(|| w.value.clone());
+                            }
+                        }
+                    }
                     for (at, op) in ops.iter().enumerate() {
                         let Some((cube, cells)) = op.cell_writes() else { continue };
                         let Ok(c) = model.cube(cube) else { continue };
@@ -776,6 +786,17 @@ impl Database {
                                 .map(|(d, id)| d.element(*id).map(|_| d.element_name(*id).to_string()))
                                 .collect();
                             let Some(tuple) = names.filter(|t| t.len() == dims.len()) else { continue };
+                            let old_value = match held.get_mut(&(NameKey::new(cube), &w.coords[..])) {
+                                Some(was) => {
+                                    let before = was.clone();
+                                    *was = match (op.adds(), &before, &w.value) {
+                                        (true, CellValue::Number(a), CellValue::Number(b)) => CellValue::Number(a + b),
+                                        _ => w.value.clone(),
+                                    };
+                                    Some(before)
+                                }
+                                None => None,
+                            };
                             go = each(LoggedChange {
                                 shard,
                                 lsn: record.lsn,
@@ -785,6 +806,7 @@ impl Database {
                                 value: w.value.clone(),
                                 increment: op.adds(),
                                 user: whose(at),
+                                old_value,
                             });
                         }
                     }
@@ -1573,6 +1595,9 @@ impl Database {
         // Tag with the catalog position at apply time on this node, which is
         // where recovery must replay it.
         let catalog_lsn = self.wal.last_lsn();
+        let mut kept = kept;
+        let old = self.old_values(&model, &kept);
+        kept.extend(old);
         if let Some(e) = failure {
             log.append_record(&LogRecord {
                 lsn,
@@ -1797,6 +1822,9 @@ impl Database {
             .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
             .collect();
         let timestamp_us = writes.iter().map(|(t, _, _, _)| *t).max().unwrap_or(0);
+        // (After the runs of users: of no user's.)
+        let old = self.old_values(&model, &kept);
+        kept.extend(old);
         // (One user's, as most are: the record says so once.)
         let user = match users.as_slice() {
             [(_, one)] => one.clone(),
@@ -2576,6 +2604,41 @@ impl Database {
         self.visible.store(self.wal.last_lsn(), Ordering::Release);
     }
 
+    /// What the cells of `ops`' cell writes hold now, for
+    /// `Engine.LogOldValues` (see `Op::OldValues`): one operation per cube
+    /// written, each cell once. Read under the written cubes' commit locks,
+    /// before the writes are applied; nothing without the setting.
+    pub(super) fn old_values(&self, model: &Model, ops: &[Op]) -> Vec<Op> {
+        if !self.config.engine.log_old_values {
+            return Vec::new();
+        }
+        let mut out: Vec<(NameKey, Op, std::collections::HashSet<Vec<ElementId>>)> = Vec::new();
+        for op in ops {
+            let Some((cube, cells)) = op.cell_writes() else { continue };
+            let Ok(c) = model.cube(cube) else { continue };
+            let key = NameKey::new(c.name());
+            let at = match out.iter().position(|(k, _, _)| *k == key) {
+                Some(at) => at,
+                None => {
+                    out.push((
+                        key,
+                        Op::OldValues { cube: c.name().to_string(), cells: Vec::new() },
+                        Default::default(),
+                    ));
+                    out.len() - 1
+                }
+            };
+            let (_, Op::OldValues { cells: old, .. }, seen) = &mut out[at] else { unreachable!() };
+            for w in cells {
+                if seen.insert(w.coords.clone()) {
+                    let value = c.stored_now(&w.coords, matches!(w.value, CellValue::String(_)));
+                    old.push(CellWrite { coords: w.coords.clone(), value });
+                }
+            }
+        }
+        out.into_iter().map(|(_, op, _)| op).collect()
+    }
+
     fn execute_cells(&self, ops: Vec<Op>) -> Result<u64> {
         let deadline = std::time::Instant::now() + Duration::from_secs(self.config.engine.lock_wait_seconds.max(1));
         loop {
@@ -2592,7 +2655,7 @@ impl Database {
             // was encoded under the cubes' locks and the log's), a large
             // write's numbers sorted into their run (the writers of a cube
             // do this at once).
-            let encoded = Wal::encode_ops(&ops)?;
+            let mut encoded = Wal::encode_ops(&ops)?;
             let mut prepared: Vec<Option<crate::store::PreparedRun>> = batches
                 .iter()
                 .map(|((cube, writes), add)| if *add { None } else { cube.prepare_writes(writes) })
@@ -2613,6 +2676,13 @@ impl Database {
                 continue;
             }
             let shards: BTreeSet<u32> = cubes.iter().map(|c| c.shard()).collect();
+            // What the cells held, read under the locks (`Engine.LogOldValues`).
+            let old = self.old_values(&model, &ops);
+            if !old.is_empty() {
+                let mut all = ops.clone();
+                all.extend(old);
+                encoded = Wal::encode_ops(&all)?;
+            }
             // The record takes its place in the log under the locks (so the
             // log holds a cube's writes in the order they are applied), and
             // is written to the file once they are released, and made

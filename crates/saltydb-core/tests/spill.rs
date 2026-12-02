@@ -153,3 +153,43 @@ fn large_transactions_log_their_cells_in_a_file() {
     let db = Database::open(cfg(dir.path())).unwrap();
     assert_eq!(db.read_cell("Side", &["All".into(), "c3".into()]).unwrap(), CellValue::Number(600.0));
 }
+
+/// With `Engine.LogOldValues`, a transaction logged through a file has the
+/// old values of its cells in the file, beside them (security audit R2).
+#[test]
+fn spilled_cells_carry_their_old_values() {
+    saltydb_core::database::set_spill_cells(1000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path());
+    c.engine.log_old_values = true;
+    let db = Database::open(c).unwrap();
+    build(&db);
+    db.write_cell("Grid", &["r3".into(), "c3".into()], 7.0).unwrap();
+    let model = db.model();
+    let cube = model.cube("Grid").unwrap();
+    let mut txn = db.begin();
+    for r in 0..200 {
+        let cells = (0..10)
+            .map(|c| CellWrite {
+                coords: model
+                    .resolve(cube, &[format!("r{r}").as_str().into(), format!("c{c}").as_str().into()])
+                    .unwrap(),
+                value: CellValue::Number(1.0),
+            })
+            .collect();
+        txn.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    }
+    txn.commit().unwrap();
+    assert_eq!(spill_files(dir.path()).len(), 1);
+    let mut olds = std::collections::HashMap::new();
+    db.logged_changes(|c| {
+        if c.cube == "Grid" && c.value == CellValue::Number(1.0) {
+            olds.insert(c.tuple.join("|"), c.old_value);
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(olds.len(), 2000);
+    assert_eq!(olds["r3|c3"], Some(CellValue::Number(7.0)));
+    assert_eq!(olds["r4|c4"], Some(CellValue::Number(0.0)));
+}

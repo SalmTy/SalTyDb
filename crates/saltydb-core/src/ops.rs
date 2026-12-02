@@ -869,6 +869,16 @@ pub enum Op {
         user: String,
         id: String,
     },
+    /// What the cells written by the cell writes of the same record (or
+    /// frame of a spilled record) held before it, one entry per cell, as
+    /// the cube stored them (0 or the empty text for a cell with nothing):
+    /// for `TransactionLogEntries`' `OldValue` (`Engine.LogOldValues`).
+    /// Nothing is applied from it.
+    OldValues {
+        cube: String,
+        #[serde(with = "cell_frame")]
+        cells: Vec<CellWrite>,
+    },
 }
 
 impl Op {

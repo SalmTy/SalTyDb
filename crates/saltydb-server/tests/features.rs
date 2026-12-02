@@ -3601,3 +3601,26 @@ fn the_oldest_tls_version_can_be_set() {
         assert_eq!(get(usual, version), Ok(200));
     }
 }
+
+/// With `Engine.LogOldValues`, `TransactionLogEntries` shows what each cell
+/// held before its change beside who changed it (security audit R2).
+#[test]
+fn transaction_log_entries_show_old_values_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| c.engine.log_old_values = true);
+    small_model(&base);
+    let cells = |v: i64| {
+        json!({ "Cells": [{ "Tuple@odata.bind": [
+        "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+        "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
+    ] }], "Value": v })
+    };
+    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", cells(3)).0, 204);
+    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", cells(4)).0, 204);
+    let (s, v) = call(&base, "GET", "TransactionLogEntries?$filter=Cube%20eq%20'Sales'&$orderby=LSN", Value::Null);
+    assert_eq!(s, 200, "{v}");
+    let pairs: Vec<(Value, Value)> =
+        v["value"].as_array().unwrap().iter().map(|e| (e["OldValue"].clone(), e["NewValue"].clone())).collect();
+    assert_eq!(pairs, [(json!(0), json!(3)), (json!(3), json!(4))], "{v}");
+    assert!(v["value"][1]["User"].is_string(), "{v}");
+}

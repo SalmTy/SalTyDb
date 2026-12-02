@@ -178,7 +178,8 @@ const PRUNE_SLACK: usize = 1024;
 
 /// The cell changes still in the write-ahead logs, with only what a log
 /// record holds: `LSN` (and `Shard` for a shard's log), `TimeStamp`,
-/// `Cube`, `Tuple`, and `NewValue` (or `Increment` for an amount added).
+/// `Cube`, `Tuple`, `NewValue` (or `Increment` for an amount added), `User`,
+/// and `OldValue` where the write logged it (`Engine.LogOldValues`).
 /// No transaction log is kept beside them: what a checkpoint has covered is
 /// gone. `$filter` is applied while the logs are read.
 fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) -> R<Reply> {
@@ -214,6 +215,14 @@ fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) 
                 CellValue::String(s) => json!(s),
             };
             m.insert(if c.increment { "Increment" } else { "NewValue" }.into(), value);
+            // (Logged with `Engine.LogOldValues` only.)
+            if let Some(old) = c.old_value {
+                let old = match old {
+                    CellValue::Number(x) => crate::rest::num(x),
+                    CellValue::String(s) => json!(s),
+                };
+                m.insert("OldValue".into(), old);
+            }
             // (Only when the log knows: changes no user made have none.)
             if let Some(user) = c.user {
                 m.insert("User".into(), user.into());

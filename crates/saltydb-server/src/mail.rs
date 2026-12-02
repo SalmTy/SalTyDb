@@ -175,11 +175,12 @@ fn message(cfg: &EmailConfig, mail: &Mail<'_>) -> String {
 }
 
 fn password(cfg: &EmailConfig) -> Result<String, String> {
+    // (Sealed or not: see `saltydb_core::secrets`.)
     match &cfg.password_file {
-        Some(f) => std::fs::read_to_string(f)
-            .map(|p| p.trim_end_matches(['\r', '\n']).to_string())
+        Some(f) => saltydb_core::secrets::read_text_file(f)
+            .map(|p| p.lines().next().unwrap_or_default().trim_end_matches(['\r', '\n']).to_string())
             .map_err(|e| format!("cannot read {}: {e}", f.display())),
-        None => Ok(cfg.password.clone()),
+        None => saltydb_core::secrets::open(&cfg.password).map_err(|e| e.to_string()),
     }
 }
 

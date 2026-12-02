@@ -43,6 +43,8 @@ struct Cluster {
     /// The folder of the nodes' certificates (`<id>/node.pem` ...), when
     /// the nodes speak TLS to each other.
     tls: Option<std::path::PathBuf>,
+    /// `Engine.LogOldValues` on every node.
+    old_values: bool,
 }
 
 impl Cluster {
@@ -54,6 +56,7 @@ impl Cluster {
             snapshot_after_mb: 0,
             sync: SyncMode::Never,
             tls: None,
+            old_values: false,
             rt: tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap(),
             peer_ports: (0..nodes).map(|_| free_port()).collect(),
             http_ports: (0..nodes).map(|_| free_port()).collect(),
@@ -65,6 +68,7 @@ impl Cluster {
         let mut cfg = Config::default();
         let mut db = DatabaseConfig::in_dir("SalTyDB", dir.join(ids[me]));
         db.storage.sync_mode = self.sync;
+        db.engine.log_old_values = self.old_values;
         cfg.databases = vec![db];
         cfg.cluster = Some(ClusterConfig {
             node_id: ids[me].into(),
@@ -399,6 +403,48 @@ fn nodes_speak_tls_to_each_other() {
     let registry = Registry::open(&cl.config(0, dir.path())).unwrap();
     let refused = Arc::new(registry).start_cluster().unwrap_err();
     assert!(refused.to_string().contains("does not name this node"), "{refused}");
+    b.stop();
+    c.stop();
+}
+
+/// With `Engine.LogOldValues`, every node logs what a cell held before
+/// each write, the same on each (security audit R2): each applies the write
+/// to the same cells.
+#[test]
+fn every_node_logs_the_old_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.old_values = true;
+    let a = cl.start(0, dir.path());
+    let b = cl.start(1, dir.path());
+    let c = cl.start(2, dir.path());
+    a.ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    a.ok("POST", "/Cubes", cube("C1"));
+    b.ok("POST", "/Cubes('C1')/tm1.Update", update("North", 5.0));
+    a.ok("POST", "/Cubes('C1')/tm1.Update", update("North", 8.0));
+    let olds = |n: &Node| {
+        let mut seen = Vec::new();
+        n.db()
+            .logged_changes(|ch| {
+                if ch.cube == "C1" {
+                    seen.push((ch.old_value, ch.value));
+                }
+                true
+            })
+            .unwrap();
+        seen
+    };
+    use saltydb_core::CellValue;
+    let want = vec![
+        (Some(CellValue::Number(0.0)), CellValue::Number(5.0)),
+        (Some(CellValue::Number(5.0)), CellValue::Number(8.0)),
+    ];
+    for n in [&a, &b, &c] {
+        wait_until("both writes logged", || olds(n).len() == 2);
+        assert_eq!(olds(n), want);
+    }
+    a.stop();
     b.stop();
     c.stop();
 }

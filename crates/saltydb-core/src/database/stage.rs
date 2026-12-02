@@ -141,6 +141,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::SetClusterMembership { .. }
         | Op::MoveCube { .. }
         | Op::SpilledCells { .. }
+        | Op::OldValues { .. }
         | Op::AssignShard { .. }
         | Op::WriteCells { .. }
         | Op::IncrementCells { .. } => stage_objects(model, op, effects, cache_limit, now),
@@ -996,6 +997,8 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
         Op::SpilledCells { .. } => {
             return Err(Error::invalid("cells logged in a file of their own are applied from the log only"));
         }
+        // (What cells held before a write: for reading the log only.)
+        Op::OldValues { .. } => {}
         Op::AssignShard { cube, shard } => {
             let c = model.cube(cube)?.clone();
             if c.attribute_dimension().is_some() {

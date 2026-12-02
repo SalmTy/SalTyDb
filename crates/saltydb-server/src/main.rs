@@ -13,7 +13,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: saltydb [--config <saltydb.json>] [--service] [--test-report] [--hash-password]\n\
        [--verify-audit-log <data directory or audit.ndjson>] [--verify-backup <backup folder>]\n\
-       [--issue-node-certificate <node id> [--ca <folder>] [--out <folder>]]\n\n\
+       [--issue-node-certificate <node id> [--ca <folder>] [--out <folder>]]\n\
+       [--new-secret-key <file> [--protect]] [--protect-secret-key <portable key> <out>]\n\
+       [--seal] [--seal-file <in> <out>]\n\n\
 The config path may also be given with the SALTYDB_CONFIG environment variable.\n\
 Without a config file a single database 'SalTyDB' is served on 127.0.0.1:8080.\n\
 --service runs the server as a Windows service: it is for the service manager to\n\
@@ -29,7 +31,13 @@ and every run file read through), changes nothing and exits: 0 when it is whole.
 --issue-node-certificate makes the certificate a cluster node shows the others\n\
 (Cluster.Tls): node.pem, node.key and ca.pem in --out (default: a folder named\n\
 as the node), signed by the cluster's certificate authority in --ca (default:\n\
-cluster-ca; made there the first time: keep its ca.key where only you read it).";
+cluster-ca; made there the first time: keep its ca.key where only you read it).\n\
+--new-secret-key writes a new secret key to the file (Server.SecretKeyFile), kept\n\
+apart from the data; --protect (Windows) has the system protect it for this\n\
+machine; --protect-secret-key does so for a copy of a portable key (the one key\n\
+of every node of a cluster). --seal reads a secret (one line) and prints it sealed with the key the\n\
+configuration (or SALTYDB_SECRET_KEY_FILE) names, for a configuration value;\n\
+--seal-file seals a whole file (a TLS private key). See docs/security.md.";
 
 use saltydb_server::STOP;
 
@@ -43,6 +51,11 @@ struct Args {
     issue_node_certificate: Option<String>,
     ca: Option<PathBuf>,
     out: Option<PathBuf>,
+    new_secret_key: Option<PathBuf>,
+    protect: bool,
+    protect_secret_key: Option<(PathBuf, PathBuf)>,
+    seal: bool,
+    seal_file: Option<(PathBuf, PathBuf)>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -57,6 +70,11 @@ fn parse_args() -> Result<Args, String> {
         issue_node_certificate: None,
         ca: None,
         out: None,
+        new_secret_key: None,
+        protect: false,
+        protect_secret_key: None,
+        seal: false,
+        seal_file: None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -68,6 +86,21 @@ fn parse_args() -> Result<Args, String> {
                 parsed.issue_node_certificate = Some(args.next().ok_or("--issue-node-certificate needs a node id")?)
             }
             "--ca" => parsed.ca = Some(args.next().ok_or("--ca needs a folder")?.into()),
+            "--new-secret-key" => {
+                parsed.new_secret_key = Some(args.next().ok_or("--new-secret-key needs a file")?.into())
+            }
+            "--protect" => parsed.protect = true,
+            "--protect-secret-key" => {
+                let from = args.next().ok_or("--protect-secret-key needs the portable key and the file to write")?;
+                let to = args.next().ok_or("--protect-secret-key needs the portable key and the file to write")?;
+                parsed.protect_secret_key = Some((from.into(), to.into()));
+            }
+            "--seal" => parsed.seal = true,
+            "--seal-file" => {
+                let from = args.next().ok_or("--seal-file needs the file to seal and the file to write")?;
+                let to = args.next().ok_or("--seal-file needs the file to seal and the file to write")?;
+                parsed.seal_file = Some((from.into(), to.into()));
+            }
             "--out" => parsed.out = Some(args.next().ok_or("--out needs a folder")?.into()),
             "--verify-audit-log" => {
                 parsed.verify_audit_log = Some(args.next().ok_or("--verify-audit-log needs a path")?.into())
@@ -92,7 +125,10 @@ fn load_config(path: Option<PathBuf>) -> Result<Config, String> {
             let mut cfg = Config::load(&p).map_err(|e| e.to_string())?;
             let base = p.parent().map(|b| b.to_path_buf()).unwrap_or_default();
             cfg.resolve_paths(&base);
+            // The secret key first: the secrets read next may be sealed.
+            cfg.install_secret_key().map_err(|e| e.to_string())?;
             cfg.read_secret_files().map_err(|e| e.to_string())?;
+            cfg.open_sealed().map_err(|e| e.to_string())?;
             admin_password_from_environment(&mut cfg)?;
             Ok(cfg)
         }
@@ -106,7 +142,7 @@ fn load_config(path: Option<PathBuf>) -> Result<Config, String> {
 fn admin_password_from_environment(cfg: &mut Config) -> Result<(), String> {
     let password = match (std::env::var("SALTYDB_ADMIN_PASSWORD"), std::env::var_os("SALTYDB_ADMIN_PASSWORD_FILE")) {
         (Ok(p), _) if !p.is_empty() => p,
-        (_, Some(file)) => std::fs::read_to_string(&file)
+        (_, Some(file)) => saltydb_core::secrets::read_text_file(std::path::Path::new(&file))
             .map_err(|e| format!("SALTYDB_ADMIN_PASSWORD_FILE: cannot read {}: {e}", PathBuf::from(&file).display()))?
             .lines()
             .next()
@@ -248,6 +284,90 @@ fn main() {
         }
         return;
     }
+    if let Some(file) = args.new_secret_key {
+        let made = (|| -> Result<(), String> {
+            if file.exists() {
+                return Err(format!(
+                    "{} is there already: a new key would leave what was sealed with it unopenable",
+                    file.display()
+                ));
+            }
+            let text = saltydb_core::secrets::new_key_text(args.protect).map_err(|e| e.to_string())?;
+            saltydb_core::secrets::write_private(&file, &text)
+                .map_err(|e| format!("cannot write {}: {e}", file.display()))
+        })();
+        match made {
+            Ok(()) if args.protect => println!(
+                "saltydb: a new secret key is in {} (protected by the system for this machine): name it in Server.SecretKeyFile and keep it apart from the data and its backups. It opens on this machine only: should the machine be lost, what was sealed with it is entered again (for a key to keep a copy of, or to share between the nodes of a cluster, make a portable one and --protect-secret-key a copy of it on each machine)",
+                file.display()
+            ),
+            Ok(()) => println!(
+                "saltydb: a new secret key is in {}: name it in Server.SecretKeyFile, keep it apart from the data and its backups, and keep a copy of it where only you can read it (without it nothing sealed with it opens)",
+                file.display()
+            ),
+            Err(e) => {
+                eprintln!("saltydb: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some((from, to)) = args.protect_secret_key {
+        let made = (|| -> Result<(), String> {
+            if to.exists() {
+                return Err(format!("{} is there already", to.display()));
+            }
+            let key = saltydb_core::secrets::read_key_file(&from).map_err(|e| e.to_string())?;
+            let text = saltydb_core::secrets::key_text(&key, true).map_err(|e| e.to_string())?;
+            saltydb_core::secrets::write_private(&to, &text).map_err(|e| format!("cannot write {}: {e}", to.display()))
+        })();
+        match made {
+            Ok(()) => println!(
+                "saltydb: the key of {} is in {}, protected by the system for this machine: name it in Server.SecretKeyFile here, and keep the portable key apart",
+                from.display(),
+                to.display()
+            ),
+            Err(e) => {
+                eprintln!("saltydb: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.seal || args.seal_file.is_some() {
+        let sealed = (|| -> Result<String, String> {
+            let cfg = load_config(args.config.clone())?;
+            if !saltydb_core::secrets::installed() && !cfg.install_secret_key().map_err(|e| e.to_string())? {
+                return Err("no secret key: name it in Server.SecretKeyFile of the configuration (--config) or in SALTYDB_SECRET_KEY_FILE".into());
+            }
+            match &args.seal_file {
+                Some((from, to)) => {
+                    let plain = std::fs::read(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+                    let text = saltydb_core::secrets::seal_file_contents(&plain).map_err(|e| e.to_string())?;
+                    saltydb_core::secrets::write_private(to, &text)
+                        .map_err(|e| format!("cannot write {}: {e}", to.display()))?;
+                    Ok(format!("saltydb: {} sealed into {}", from.display(), to.display()))
+                }
+                None => {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if line.is_empty() {
+                        return Err("--seal reads the secret from the first line of its input".into());
+                    }
+                    saltydb_core::secrets::seal(line).map_err(|e| e.to_string())
+                }
+            }
+        })();
+        match sealed {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("saltydb: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.hash_password {
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() || line.trim_end_matches(['\r', '\n']).is_empty() {
@@ -299,6 +419,7 @@ fn serve(cfg: &Config, listening: impl FnOnce()) -> Result<(), String> {
 
     let registry = Arc::new(Registry::open(cfg).map_err(|e| e.to_string())?);
     check_administrators(&registry)?;
+    saltydb_server::process::seal_stored_passwords(&registry, cfg.cluster.is_some());
     registry.start_cluster().map_err(|e| e.to_string())?;
     let reported = registry.clone();
     saltydb_server::reports::set_context(Box::new(move |requests| reported.report_context(requests)));

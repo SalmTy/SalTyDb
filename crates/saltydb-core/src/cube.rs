@@ -1019,6 +1019,16 @@ impl Cube {
     /// Reads one cell. `dims` must be the cube's dimensions from the same
     /// model snapshot that produced `coords`; `model_generation` identifies
     /// that snapshot for cache validation.
+    /// What the cube stores at `coords` now, as a number or (`text`) a
+    /// text: 0 or the empty text where nothing is stored. Under the cube's
+    /// commit lock, what a write about to be applied replaces.
+    pub fn stored_now(&self, coords: &[ElementId], text: bool) -> CellValue {
+        match text {
+            true => CellValue::String(self.with_view(None, |v| v.get_text(coords).to_string())),
+            false => CellValue::Number(self.with_view(None, |v| v.get_number(coords))),
+        }
+    }
+
     pub fn read(&self, dims: &[Arc<Dimension>], coords: &[ElementId], model_generation: u64) -> CellValue {
         let at = self.snapshot_version();
         match Self::classify(dims, coords) {

@@ -29,8 +29,13 @@ pub fn acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, String> {
     if certs.is_empty() {
         return Err(format!("the certificate file '{}' holds no certificate", tls.certificate_file));
     }
-    let key = PrivateKeyDer::from_pem_file(&tls.key_file)
-        .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file))?;
+    // (Sealed as a whole or not: see `saltydb_core::secrets`.)
+    let key = saltydb_core::secrets::read_file(std::path::Path::new(&tls.key_file))
+        .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file))
+        .and_then(|pem| {
+            PrivateKeyDer::from_pem_slice(&pem)
+                .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file))
+        })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions: &[&'static rustls::SupportedProtocolVersion] = match tls.min_version {
         crate::config::TlsVersion::V12 => &[&rustls::version::TLS13, &rustls::version::TLS12],

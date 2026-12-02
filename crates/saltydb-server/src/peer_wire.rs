@@ -122,7 +122,14 @@ impl PeerTls {
     pub(crate) fn load(cfg: &ClusterTlsConfig, node: &str) -> Result<PeerTls, String> {
         let chain = certificates("certificate file", &cfg.certificate_file)?;
         let authorities = certificates("certificate authority file", &cfg.ca_file)?;
-        let key = || PrivateKeyDer::from_pem_file(&cfg.key_file).map_err(|e| bad("private key file", &cfg.key_file, e));
+        // (Sealed as a whole or not: see `saltydb_core::secrets`.)
+        let key = || {
+            saltydb_core::secrets::read_file(std::path::Path::new(&cfg.key_file))
+                .map_err(|e| format!("Cluster.Tls: the private key file {}: {e}", cfg.key_file))
+                .and_then(|pem| {
+                    PrivateKeyDer::from_pem_slice(&pem).map_err(|e| bad("private key file", &cfg.key_file, e))
+                })
+        };
         let name = ServerName::try_from(node.to_string()).map_err(|_| {
             format!("Cluster.Tls: the node id '{node}' cannot be named in a certificate (letters, digits, '-', '_' and '.')")
         })?;

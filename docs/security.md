@@ -404,6 +404,38 @@ checkpointed and replicated with the catalog, and are removed with their user, c
 * Any user who can read the cube or dimension may create them.
 * Nobody else sees them, administrators included.
 
+## Secrets at rest
+
+The server's secret key is a file kept apart from the data: `Server.SecretKeyFile` names it (or
+`SALTYDB_SECRET_KEY_FILE`), and a key inside a database's data or backup folder is refused, since
+it would travel with every copy of the data. What is sealed with it (ChaCha20-Poly1305) opens with
+it only:
+
+* **Process data-source passwords** are sealed as a process is stored, so the model, the
+  write-ahead log, checkpoints and backups hold no password; a process reads it clear when it
+  runs. Over REST it shows as `********`. Passwords stored in clear before the server had a key
+  are sealed when it starts (on a cluster, as each process is saved again). A process whose
+  password was sealed with another key stops at its data source and says so.
+* **The configuration's secrets** may be written sealed: `echo <secret> | saltydb --seal --config
+  saltydb.json` prints `sealed:v1:...` for `Cluster.Secret`, `Reporting.Email.Password`,
+  `Reporting.Webhook.Url` and `Headers`, and `Security.AdminPassword`. A file of a secret
+  (`PasswordFile`, `SecretFile`, `HeadersFile`, `SALTYDB_ADMIN_PASSWORD_FILE`) may hold a sealed
+  first line.
+* **Private keys**: `saltydb --seal-file server.key server.key.sealed` seals a TLS private key (the
+  server's `Server.Tls.KeyFile`, a node's `Cluster.Tls.KeyFile`) as a whole.
+
+Making a key:
+
+| | |
+| --- | --- |
+| `saltydb --new-secret-key secret.key` | A portable key: the same file opens on any machine. Keep it to the server's account (mode 600 on Linux; on Linux it can also be given as a systemd credential, `LoadCredential=`, and named under `$CREDENTIALS_DIRECTORY`), and keep a copy of it where only you can read it |
+| `saltydb --new-secret-key secret.key --protect` | Windows: the key protected by the system for this machine (Data Protection API). A copy of the file, or a backup of it, opens nowhere else; should the machine be lost, what was sealed with it is entered again |
+| `saltydb --protect-secret-key portable.key secret.key` | Windows: a copy of a portable key protected for this machine. Every node of a cluster has the same key (data-source passwords are sealed by the node where the process is saved and opened by every node): make one portable key, protect a copy on each machine, and keep the portable one apart |
+
+Without a key the server works as before, and says at start which processes hold data-source
+passwords in clear. A key, once used, is kept: a new one leaves what was sealed with the old one
+unopenable (`--new-secret-key` does not overwrite a file).
+
 ## Not yet supported
 
 * `RESERVE` grants what `WRITE` does.

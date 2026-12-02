@@ -136,6 +136,7 @@ Extensions available to every client, on top of the compatible API:
 | **Sandboxes as layers** | A sandbox is a layer of changed cells over live data, never a copy of the cube; sandboxes can be shared and copied between users (`saltydb.Share`, `saltydb.CopyTo`). |
 | **Online backups** | `saltydb.Backup` or a schedule: taken while the server runs, every file checksummed and verified before it is kept; `saltydb --verify-backup` checks one again. |
 | **Modern security** | OAuth 2.0 / OpenID Connect, Argon2 password hashes, signed session tokens, absolute session lifetimes, current-password checks, TLS 1.3-only mode, mutual TLS between cluster nodes. |
+| **Sealed secrets** | Data-source passwords, configuration secrets and TLS private keys sealed with a server key kept apart from the data (on Windows, protected by the operating system for the machine): the data folder, its log, checkpoints and backups hold no password. |
 | **MDX additions** | Set subtraction (`a - b`), `LinkMember`, `Format`, `MID`, rounding and number functions, comparisons as values, `ESCAPEMDX...`, strict member names. |
 | **Operations** | One JSON configuration file, Linux and Windows builds, a container image, Windows service and systemd support, fault reports kept on disk and sent by email or webhook, a process debugger for administrators. |
 
@@ -148,7 +149,7 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 
 | | |
 | --- | --- |
-| **1,527 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 53,000 lines of integration tests beside the unit tests in the code |
+| **1,533 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 53,000 lines of integration tests beside the unit tests in the code |
 | **4,880 REST contract steps** | 49 blackbox scenarios replayed request by request against a fresh server, each with an exact expected status and body; 41 of them (4,604 steps) have expectations recorded from the reference server, not from SalTyDB |
 | **Crash and recovery** | torn log tails, failed writes after the cells went in, checkpoints interrupted half way, damaged files, recovery from the log and from checkpoints, verified backups taken under concurrent writes |
 | **Adversarial suites** | malformed and hostile inputs, corrupted storage, isolation between databases and users, concurrency races, pathological MDX, rules and processes, on a single server and on clusters |

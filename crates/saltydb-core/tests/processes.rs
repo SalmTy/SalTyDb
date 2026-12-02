@@ -1144,3 +1144,70 @@ fn file_functions_kept_to_the_file_directory() {
     assert_eq!(out.status, Status::CompletedSuccessfully);
     assert!(outer.path().join("escaped.txt").exists());
 }
+
+/// With `Engine.LogOldValues` every logged change carries what its cell
+/// held before (security audit R2): single writes, a process's writes (a
+/// cell written twice in one run, an increment, a text), and writes in a
+/// transaction that also changes the model. Without it, none.
+#[test]
+fn logged_changes_carry_the_old_values_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("P", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    c.engine.log_old_values = true;
+    drop(db(dir.path()));
+    let db = Database::open(c).unwrap();
+    db.write_cell("C", &["a1".into(), "v".into()], 10.0).unwrap();
+    db.write_cell("C", &["a1".into(), "v".into()], 11.0).unwrap();
+    let out = run(
+        &db,
+        dir.path(),
+        &prolog(
+            "p",
+            "CellPutN(20, 'C', 'a1', 'v'); CellPutN(21, 'C', 'a1', 'v'); CellIncrementN(5, 'C', 'a2', 'v');
+             CellPutS('x', 'C', 'a1', 's'); CellPutS('y', 'C', 'a1', 's');",
+        ),
+    );
+    assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log);
+    // With a model change in the same run.
+    let out = run(
+        &db,
+        dir.path(),
+        &prolog("q", "DimensionElementInsertDirect('A', '', 'a3', 'N'); CellPutN(30, 'C', 'a1', 'v');"),
+    );
+    assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log);
+    let mut seen = Vec::new();
+    db.logged_changes(|c| {
+        if c.cube == "C" {
+            seen.push((c.tuple.join("|"), c.old_value, c.value));
+        }
+        true
+    })
+    .unwrap();
+    let n = |x: f64| CellValue::Number(x);
+    let s = |x: &str| CellValue::String(x.into());
+    let want = [
+        ("a1|v".to_string(), Some(n(0.0)), n(10.0)),
+        ("a1|v".into(), Some(n(10.0)), n(11.0)),
+        // (A run's numbers are logged as it leaves them: 20 then 21 is one change.)
+        ("a1|v".into(), Some(n(11.0)), n(21.0)),
+        ("a2|v".into(), Some(n(0.0)), n(5.0)),
+        ("a1|s".into(), Some(s("")), s("x")),
+        ("a1|s".into(), Some(s("x")), s("y")),
+        ("a1|v".into(), Some(n(21.0)), n(30.0)),
+    ];
+    for w in &want {
+        assert!(seen.contains(w), "{w:?} not in {seen:#?}");
+    }
+    assert_eq!(seen.len(), want.len(), "{seen:#?}");
+    // Without the setting: no old values.
+    let other = tempfile::tempdir().unwrap();
+    let plain = self::db(other.path());
+    plain.write_cell("C", &["a1".into(), "v".into()], 1.0).unwrap();
+    plain
+        .logged_changes(|c| {
+            assert_eq!(c.old_value, None);
+            true
+        })
+        .unwrap();
+}
