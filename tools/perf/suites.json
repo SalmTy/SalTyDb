@@ -6,6 +6,8 @@
     { "package": "saltydb-core", "test": "rule_shapes", "tests": ["many_statements_read_times"] },
     { "package": "saltydb-core", "test": "process_memory" },
     { "package": "saltydb-core", "test": "security_scale", "tests": ["element_security_listing"] },
-    { "package": "saltydb-server", "test": "streaming" }
+    { "package": "saltydb-server", "test": "streaming" },
+    { "package": "saltydb-core", "test": "concurrency_perf", "env": { "SALTYDB_CONC_SECONDS": "1" } },
+    { "package": "saltydb-server", "test": "concurrency_perf", "env": { "SALTYDB_CONC_SECONDS": "1" } }
   ]
 }

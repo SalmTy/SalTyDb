@@ -1042,3 +1042,17 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   conditional breakpoint paused on every hit) and refused when they do not parse; a breakpoint
   given a taken ID is refused (409) rather than renumbered, and a PATCH changes the breakpoint it
   addresses whatever ID its body names.
+* A query's result is stored among a database's cellsets without looking at every cellset kept:
+  the oldest is found at the front of a queue and the bytes kept are counted as cellsets come and
+  go (made exact at the sweep once a second). Every query added up the bytes of every cellset
+  kept, and looked among them for the oldest at the limit, under the lock all of the database's
+  queries store their results through: with clients that delete no cellsets, a millisecond a
+  query, the database's queries one at a time. Over HTTP, 12 users' clients read twice as many
+  queries a second on one database (now as many as on a database each).
+* Concurrency measurements (`concurrency_perf`, in the engine's tests and the server's, run by
+  the performance baseline): users of different rights (element security on two dimensions,
+  cell security by version, administrators) reading their own slices and shared ones of a chain
+  of rule cubes (attribute lookups, allocations from totals, string rules, two hierarchies), on
+  threads doubling up to the machine's own, beside writers of single cells and batches, of
+  their own and of shared cells, sandboxes and process runs; each against the same work on a
+  database per thread, with readers' latencies (p50, p99, slowest) while others write.

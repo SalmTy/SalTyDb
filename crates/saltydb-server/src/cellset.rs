@@ -111,7 +111,7 @@ pub fn rest_cell_properties(mdx: Option<&[String]>) -> Vec<&'static str> {
 }
 
 pub struct CellsetStore {
-    sets: Mutex<HashMap<String, (Arc<Cellset>, Instant)>>,
+    sets: Mutex<Kept>,
     retention: Duration,
     max: usize,
     /// Most bytes the stored cellsets take together (0: no limit).
@@ -132,7 +132,7 @@ const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 impl CellsetStore {
     pub fn new(retention: Duration, max: usize, max_bytes: usize) -> Self {
         CellsetStore {
-            sets: Mutex::new(HashMap::new()),
+            sets: Mutex::new(Kept::default()),
             retention,
             max,
             max_bytes,
@@ -184,7 +184,7 @@ impl CellsetStore {
             cells: RwLock::new(cells),
             cell_properties: rest_cell_properties(cell_properties),
         });
-        let mut sets = self.sets.lock();
+        let mut kept = self.sets.lock();
         // Those kept past their time go, looked for at most once a second
         // (none is given out meanwhile: see `get`). Every query looked at
         // every stored cellset for it, reading the clock for each, under
@@ -196,52 +196,53 @@ impl CellsetStore {
         if since_born.saturating_sub(self.swept.load(Ordering::Relaxed)) >= SWEEP_EVERY.as_millis() as u64 {
             self.swept.store(since_born, Ordering::Relaxed);
             let retention = self.retention;
-            sets.retain(|_, (_, t)| now.duration_since(*t) < retention);
+            let Kept { by_id, order, held } = &mut *kept;
+            by_id.retain(|_, (_, t)| now.duration_since(*t) < retention);
+            order.retain(|id| by_id.contains_key(id));
+            // (Exact again: a cellset's cells completed since it was stored
+            // take more than it was counted at.)
+            *held = by_id.values().map(|(c, _)| c.bytes()).sum();
         }
-        if sets.len() >= self.max {
-            // Evict the oldest cellset.
-            if let Some(oldest) = sets.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
-                sets.remove(&oldest);
-            }
+        // The oldest cellset goes for the new one, and the oldest make room
+        // for it: a client that never deletes its cellsets holds this much,
+        // not every result of twenty minutes. (Found at the front of the
+        // queue, with the bytes counted as they come and go: the oldest was
+        // looked for among every cellset kept, and their bytes added up,
+        // for every query, under the lock every query of the database
+        // stores its result through: with the 10,000 cellsets of clients
+        // that delete none, a millisecond a query, and the database's
+        // queries one at a time through it.)
+        if kept.by_id.len() >= self.max {
+            kept.pop_oldest();
         }
-        // The oldest make room for the new one: a client that never deletes
-        // its cellsets holds this much, not every result of twenty minutes.
         if self.max_bytes > 0 {
-            let mut held = bytes + sets.values().map(|(c, _)| c.bytes()).sum::<usize>();
-            if held > self.max_bytes {
-                let mut by_age: Vec<(Instant, String, usize)> =
-                    sets.iter().map(|(k, (c, t))| (*t, k.clone(), c.bytes())).collect();
-                by_age.sort();
-                for (_, key, size) in by_age {
-                    if held <= self.max_bytes {
-                        break;
-                    }
-                    sets.remove(&key);
-                    held -= size;
-                }
-            }
+            while kept.held + bytes > self.max_bytes && kept.pop_oldest() {}
         }
-        sets.insert(id, (cs.clone(), now));
+        kept.order.push_back(id.clone());
+        kept.held += bytes;
+        kept.by_id.insert(id, (cs.clone(), now));
         cs
     }
 
     /// About how much memory the stored cellsets take.
     pub fn bytes(&self) -> usize {
-        self.sets.lock().values().map(|(c, _)| c.bytes()).sum()
+        self.sets.lock().by_id.values().map(|(c, _)| c.bytes()).sum()
     }
 
     /// A cellset of `user` (another's is not there for them).
     pub fn get(&self, id: &str, user: &str) -> Option<Arc<Cellset>> {
-        let sets = self.sets.lock();
-        sets.get(id)
+        let kept = self.sets.lock();
+        kept.by_id
+            .get(id)
             .filter(|(c, t)| t.elapsed() < self.retention && c.owner.eq_ignore_ascii_case(user))
             .map(|(c, _)| c.clone())
     }
 
     /// The ids of the cellsets `user` holds, oldest first.
     pub fn ids_of(&self, user: &str) -> Vec<String> {
-        let sets = self.sets.lock();
-        let mut mine: Vec<(Instant, &String)> = sets
+        let kept = self.sets.lock();
+        let mut mine: Vec<(Instant, &String)> = kept
+            .by_id
             .iter()
             .filter(|(_, (c, t))| t.elapsed() < self.retention && c.owner.eq_ignore_ascii_case(user))
             .map(|(id, (_, t))| (*t, id))
@@ -251,7 +252,43 @@ impl CellsetStore {
     }
 
     pub fn remove(&self, id: &str) -> bool {
-        self.sets.lock().remove(id).is_some()
+        let mut kept = self.sets.lock();
+        match kept.by_id.remove(id) {
+            // (Its id leaves the queue when it comes to the front, or at
+            // the next sweep.)
+            Some((c, _)) => {
+                kept.held = kept.held.saturating_sub(c.bytes());
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The cellsets a store keeps.
+#[derive(Default)]
+struct Kept {
+    by_id: HashMap<String, (Arc<Cellset>, Instant)>,
+    /// The ids in the order they were stored, the oldest first (stored
+    /// under the lock, with the time read under it: in the order of their
+    /// times). An id removed otherwise stays until it comes to the front,
+    /// or until the next sweep.
+    order: std::collections::VecDeque<String>,
+    /// About the bytes the cellsets kept take: as counted when they were
+    /// stored, made exact at every sweep.
+    held: usize,
+}
+
+impl Kept {
+    /// Lets the oldest cellset go (false: there is none).
+    fn pop_oldest(&mut self) -> bool {
+        while let Some(id) = self.order.pop_front() {
+            if let Some((c, _)) = self.by_id.remove(&id) {
+                self.held = self.held.saturating_sub(c.bytes());
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -319,5 +356,33 @@ mod tests {
             store.insert("u", None, "C".into(), Vec::new(), cells(1000), None, false);
         }
         assert_eq!(store.bytes(), one * 5);
+    }
+
+    /// The oldest kept goes first, at the most cellsets and past the byte
+    /// budget, whatever was deleted in between; a deleted cellset no longer
+    /// counts against the budget.
+    #[test]
+    fn the_oldest_kept_goes_first_after_deletes() {
+        let one = size_of_result(&[], &cells(10));
+        let put =
+            |store: &CellsetStore| store.insert("u", None, "C".into(), Vec::new(), cells(10), None, false).id.clone();
+        let store = CellsetStore::new(Duration::from_secs(60), 3, 0);
+        let (a, b, c) = (put(&store), put(&store), put(&store));
+        assert!(store.remove(&a) && !store.remove(&a));
+        let d = put(&store);
+        assert!([&b, &c, &d].iter().all(|id| store.get(id, "u").is_some()));
+        let e = put(&store);
+        assert!(store.get(&b, "u").is_none());
+        assert!([&c, &d, &e].iter().all(|id| store.get(id, "u").is_some()));
+        assert_eq!(store.bytes(), one * 3);
+        let store = CellsetStore::new(Duration::from_secs(60), 100, one * 2 + one / 2);
+        let (a, b) = (put(&store), put(&store));
+        store.remove(&a);
+        let c = put(&store);
+        assert!(store.get(&b, "u").is_some() && store.get(&c, "u").is_some());
+        let d = put(&store);
+        assert!(store.get(&b, "u").is_none());
+        assert!(store.get(&c, "u").is_some() && store.get(&d, "u").is_some());
+        assert_eq!(store.bytes(), one * 2);
     }
 }

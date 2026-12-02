@@ -1,0 +1,551 @@
+//! Many users at once: how reads and writes scale with the threads doing
+//! them on a model of the shape planning models have, and what a reader
+//! waits for while others write. A workload that scales clearly worse on
+//! one database than the same work on a database per thread waits for
+//! something the threads share.
+//!
+//! The model: a chain of rule cubes (rates and prices, looked up through
+//! an attribute, feed Sales; Alloc shares a pool out by Sales totals;
+//! Summary reads both), consolidations over two hierarchies of Region and
+//! of Product, string rules, and users of different rights: element
+//! security on Region (each territory's users see their own) and on
+//! Product (some users not every family), cell security by version on
+//! Sales and Summary, and a few administrators.
+//!
+//! Ignored (performance measurement):
+//! `cargo test --release -p saltydb-core --test concurrency_perf -- --ignored --nocapture --test-threads=1`.
+//! Sizes: `SALTYDB_CONC_SCALE` (leaves of Region and Product, x1 = 96 and
+//! 240), `SALTYDB_CONC_USERS` (96), `SALTYDB_CONC_SECONDS` (each measured
+//! point, 1.5), `SALTYDB_CONC_CONTROL_DBS` (the most databases of the
+//! control, 64: more threads share them).
+//!
+//! The thread counts double up to the machine's own threads (and those):
+//! a machine of many cores shows what one of a few cannot.
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use saltydb_core::mdx::{self, ast::Query, MdxOptions};
+use saltydb_core::model::Model;
+use saltydb_core::security::{ElementFilter, Principal};
+use saltydb_core::{CellValue, CellWrite, Database, Op};
+use saltydb_ti::{self as ti, Process};
+
+#[path = "concurrency/model.rs"]
+mod model;
+use model::*;
+
+/// Queries beside writers committing back to back: a query sees each
+/// write whole (two cells written together always add up), a user sees
+/// only the territories its rights give, and no write is lost.
+#[test]
+fn queries_beside_writers_see_whole_writes_and_their_own_rights() {
+    let s = Sizes { per_territory: 3, per_family: 4, users: 16, seconds: 0.0 };
+    let dir = tempfile::tempdir().unwrap();
+    let db = build(dir.path(), &s);
+    let people = users(&s);
+    // Two writers, each of its own pair of cells (a, b: a + b = 1000).
+    let pair =
+        |w: usize| [0, 1].map(|j| [region(w, 0), product(2, j), "Budget".to_string(), month(0), "Units".to_string()]);
+    let ids = |at: &[String; 5]| {
+        let m = db.model();
+        m.resolve(m.cube("Sales").unwrap(), &at.iter().map(|n| n.as_str().into()).collect::<Vec<_>>()).unwrap()
+    };
+    let write = |w: usize, n: f64| {
+        let [a, b] = pair(w);
+        let cells = vec![
+            CellWrite { coords: ids(&a), value: CellValue::Number(n) },
+            CellWrite { coords: ids(&b), value: CellValue::Number(1000.0 - n) },
+        ];
+        db.execute(vec![Op::WriteCells { cube: "Sales".into(), cells }]).unwrap();
+    };
+    write(0, 500.0);
+    write(1, 500.0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let last: Vec<f64> = std::thread::scope(|sc| {
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let (write, stop) = (&write, &stop);
+                sc.spawn(move || {
+                    let mut n = 0.0;
+                    for k in 0..4000 {
+                        n = (k % 997 + 1) as f64;
+                        write(w, n);
+                    }
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    n
+                })
+            })
+            .collect();
+        for r in 0..3 {
+            let (db, people, stop, pair) = (&db, &people, &stop, &pair);
+            sc.spawn(move || {
+                let mut seen = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || seen == 0 {
+                    for w in 0..2 {
+                        let [a, b] = pair(w);
+                        let q = mdx::parse_query(&format!(
+                            "SELECT {{[Product].[Product].[{}], [Product].[Product].[{}]}} ON 0 FROM [Sales] \
+                             WHERE ([Region].[Region].[{}], [Version].[Version].[Budget], [Month].[Month].[M01], [SalesM].[SalesM].[Units])",
+                            a[1], b[1], a[0]
+                        ))
+                        .unwrap();
+                        let model = db.model();
+                        let cells = mdx::execute(&model, &q, MdxOptions::default(), &saltydb_core::mdx::AllowAll).unwrap().cells;
+                        let sum: f64 = (0..2).map(|i| cells.value(i).and_then(|v| v.as_number()).unwrap_or(0.0)).sum();
+                        assert_eq!(sum, 1000.0, "a write seen in part");
+                    }
+                    // A user of territory t sees World and its own territory.
+                    let u = &people[r * 5 % people.len()];
+                    if !u.admin {
+                        let q = mdx::parse_query(&query_texts(u).iter().find(|(k, _)| *k == "hot").unwrap().1).unwrap();
+                        let model = db.model();
+                        let p = Principal::new(u.name.clone(), u.groups.clone(), false);
+                        let r = mdx::execute(&model, &q, MdxOptions::default(), &ElementFilter::new(&model, &p)).unwrap();
+                        let rows: Vec<String> = r.axes[1].tuples.iter().map(|t| t[0].name.to_string()).collect();
+                        assert_eq!(rows, ["World".to_string(), format!("T{}", u.territory)], "{}", u.name);
+                    }
+                    seen += 1;
+                }
+            });
+        }
+        writers.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let model = db.model();
+    for (w, n) in last.into_iter().enumerate() {
+        let [a, b] = pair(w);
+        let c = model.cube("Sales").unwrap();
+        assert_eq!(model.read_cell(c, &ids(&a)).unwrap(), CellValue::Number(n), "writer {w}'s last write");
+        assert_eq!(model.read_cell(c, &ids(&b)).unwrap(), CellValue::Number(1000.0 - n));
+    }
+}
+
+/// The queries a user runs, parsed.
+fn queries(u: &User) -> Vec<(&'static str, Query)> {
+    query_texts(u).into_iter().map(|(k, t)| (k, mdx::parse_query(&t).unwrap_or_else(|e| panic!("{k}: {e}")))).collect()
+}
+
+/// One query as the user (its rights worked out afresh, as for a request).
+fn read(model: &Model, u: &User, q: &Query) -> usize {
+    let p = Principal::new(u.name.clone(), u.groups.clone(), u.admin);
+    let filter = ElementFilter::new(model, &p);
+    mdx::execute(model, q, MdxOptions::default(), &filter).unwrap().cells.len()
+}
+
+/// The model built `count` times over, side by side (the control: the
+/// same work with nothing shared between the databases).
+fn databases(root: &std::path::Path, count: usize, s: &Sizes) -> Vec<Arc<Database>> {
+    let built: Vec<Arc<Database>> = std::thread::scope(|sc| {
+        let per = count.div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
+        let handles: Vec<_> = (0..count)
+            .collect::<Vec<_>>()
+            .chunks(per)
+            .map(|part| {
+                let part = part.to_vec();
+                sc.spawn(move || part.into_iter().map(|i| build(&root.join(format!("db{i}")), s)).collect::<Vec<_>>())
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    built
+}
+
+/// Each user's queries once (what is kept after it is what the measured
+/// readers find, as on a server that has been up a while).
+fn settle(db: &Database, users: &[User], queries: &[Vec<(&'static str, Query)>]) -> usize {
+    let model = db.model();
+    users.iter().zip(queries).map(|(u, qs)| qs.iter().map(|(_, q)| read(&model, u, q)).sum::<usize>()).sum()
+}
+
+/// Secured readers: every user's queries on one database, on threads
+/// doubling up to the machine's, beside the same work by administrators
+/// (no security) and the same work on a database per thread (nothing
+/// shared). Readers that scale less on one database than on many wait for
+/// something the database shares; secured readers that scale less than
+/// administrators wait for something security shares.
+#[test]
+#[ignore = "performance measurement"]
+fn secured_readers() {
+    let s = sizes();
+    let dir = tempfile::tempdir().unwrap();
+    let counts = thread_counts();
+    let most = *counts.last().unwrap();
+    let control_dbs = most.min(env_or("SALTYDB_CONC_CONTROL_DBS", 64usize)).max(1);
+    let t = Instant::now();
+    let shared = build(&dir.path().join("shared"), &s);
+    println!("model built in {:.1}s", t.elapsed().as_secs_f64());
+    let all = users(&s);
+    let admins: Vec<User> =
+        all.iter().map(|u| User { admin: true, groups: vec!["ADMIN".into()], ..u.clone() }).collect();
+    let qs: Vec<_> = all.iter().map(queries).collect();
+    let cells = settle(&shared, &all, &qs);
+    settle(&shared, &admins, &qs);
+    println!("{} users, {cells} cells a round of their queries", all.len());
+    let separate = databases(&dir.path().join("control"), control_dbs, &s);
+    for db in &separate {
+        settle(db, &all, &qs);
+    }
+    let workloads: [(&str, &[Arc<Database>], &[User]); 3] = [
+        ("secured readers, one database", std::slice::from_ref(&shared), &all),
+        ("administrators reading, one database", std::slice::from_ref(&shared), &admins),
+        ("secured readers, a database per thread", &separate, &all),
+    ];
+    for (what, dbs, people) in workloads {
+        let mut one = 0.0;
+        for &threads in &counts {
+            let (tally, took) = measure(
+                threads,
+                s.seconds,
+                |t| t.reads,
+                |i, until| {
+                    let db = &dbs[i % dbs.len()];
+                    let mine = played(i, threads, people.len());
+                    let mut tally = Tally::default();
+                    let mut k = 0usize;
+                    while Instant::now() < until {
+                        let u = mine[k % mine.len()];
+                        let (_, q) = &qs[u][(k / mine.len()) % qs[u].len()];
+                        let model = db.model();
+                        tally.cells += read(&model, &people[u], q) as u64;
+                        tally.reads += 1;
+                        k += 1;
+                    }
+                    tally
+                },
+            );
+            let rate = tally.reads as f64 / took;
+            if threads == 1 {
+                one = rate;
+            }
+            println!("{what}, {threads} threads: {rate:.0} reads/s ({:.1}x one)", rate / one);
+        }
+    }
+}
+
+/// The role of thread `i` of a mixed workload: most read; of every eight,
+/// one writes cells, one plans in a sandbox, one runs a process.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Role {
+    Reader,
+    Writer,
+    Sandbox,
+    Process,
+}
+
+fn role(i: usize) -> Role {
+    match i % 8 {
+        3 => Role::Writer,
+        6 => Role::Sandbox,
+        7 => Role::Process,
+        _ => Role::Reader,
+    }
+}
+
+/// A writer's cells: its own slice (a leaf of its territory, its family,
+/// its version), a batch over its territory, a cell every writer writes
+/// (the hot slice), and the pool every allocation reads.
+struct Writes {
+    own: Vec<Vec<u32>>,
+    batch: Vec<Vec<u32>>,
+    hot: Vec<u32>,
+    pool: Vec<u32>,
+}
+
+fn writes_of(model: &Model, s: &Sizes, u: &User) -> Writes {
+    let ids = |cube: &str, at: &[String]| {
+        let c = model.cube(cube).unwrap();
+        model.resolve(c, &at.iter().map(|n| n.as_str().into()).collect::<Vec<_>>()).unwrap()
+    };
+    let named = slices(s, u);
+    Writes {
+        own: named.own.iter().map(|a| ids("Sales", a)).collect(),
+        batch: named.batch.iter().map(|a| ids("Sales", a)).collect(),
+        hot: ids("Sales", &named.hot),
+        pool: ids("Pool", &named.pool),
+    }
+}
+
+/// The process a user runs (see `process_prolog`).
+fn process_of(s: &Sizes, u: &User) -> Process {
+    let mut proc = Process::new(&format!("Plan{}", u.name));
+    proc.prolog = process_prolog(s, u);
+    proc
+}
+
+/// What every thread of a mixed workload shares.
+struct Mix<'a> {
+    s: &'a Sizes,
+    people: &'a [User],
+    qs: &'a [Vec<(&'static str, Query)>],
+    /// The cube the writers write: `Sales` (what the readers read, through
+    /// the chain), or `Scratch` (read by nobody: the readers' kept results
+    /// stay, and what is left between them is what they share).
+    target: &'a str,
+    files: &'a std::path::Path,
+}
+
+/// One thread of a mixed workload, until `until`.
+fn mixed_thread(db: &Database, mix: &Mix, i: usize, threads: usize, until: Instant) -> Tally {
+    let (s, people, qs, dir) = (mix.s, mix.people, mix.qs, mix.files);
+    let mine = played(i, threads, people.len());
+    let me = &people[mine[0]];
+    let mut tally = Tally::default();
+    let mut k = 0usize;
+    let scratch = mix.target == "Scratch";
+    let role = match role(i) {
+        // (Its process writes Sales.)
+        Role::Process if scratch => Role::Writer,
+        r => r,
+    };
+    match role {
+        Role::Reader => {
+            while Instant::now() < until {
+                let u = mine[k % mine.len()];
+                let (_, q) = &qs[u][(k / mine.len()) % qs[u].len()];
+                let t = Instant::now();
+                let model = db.model();
+                tally.cells += read(&model, &people[u], q) as u64;
+                tally.latencies.push(t.elapsed().as_micros().min(u32::MAX as u128) as u32);
+                tally.reads += 1;
+                k += 1;
+            }
+        }
+        Role::Writer => {
+            let w = writes_of(&db.model(), s, me);
+            while Instant::now() < until {
+                let value = (k % 97 + 1) as f64;
+                let cells: Vec<CellWrite> = match k % 5 {
+                    0 | 1 => {
+                        vec![CellWrite { coords: w.own[k % w.own.len()].clone(), value: CellValue::Number(value) }]
+                    }
+                    2 => w
+                        .batch
+                        .iter()
+                        .map(|c| CellWrite { coords: c.clone(), value: CellValue::Number(value) })
+                        .collect(),
+                    3 => vec![CellWrite { coords: w.hot.clone(), value: CellValue::Number(value) }],
+                    _ if scratch => vec![CellWrite { coords: w.hot.clone(), value: CellValue::Number(value + 1.0) }],
+                    _ => {
+                        db.execute(vec![Op::WriteCells {
+                            cube: "Pool".into(),
+                            cells: vec![CellWrite { coords: w.pool.clone(), value: CellValue::Number(1000.0 + value) }],
+                        }])
+                        .unwrap();
+                        tally.writes += 1;
+                        tally.cells += 1;
+                        k += 1;
+                        continue;
+                    }
+                };
+                tally.cells += cells.len() as u64;
+                db.execute(vec![Op::WriteCells { cube: mix.target.into(), cells }]).unwrap();
+                tally.writes += 1;
+                k += 1;
+            }
+        }
+        Role::Sandbox => {
+            let w = writes_of(&db.model(), s, me);
+            let q = &qs[mine[0]][0].1;
+            while Instant::now() < until {
+                db.execute(vec![Op::SandboxWrite {
+                    owner: me.name.clone(),
+                    name: "Plan".into(),
+                    cube: "Sales".into(),
+                    cells: vec![CellWrite {
+                        coords: w.own[k % w.own.len()].clone(),
+                        value: CellValue::Number((k % 89) as f64 + 1.0),
+                    }],
+                }])
+                .unwrap();
+                tally.writes += 1;
+                let t = Instant::now();
+                let model = db.model();
+                let view = model.sandbox(&me.name, "Plan").unwrap().view(&model);
+                tally.cells += read(&view, me, q) as u64;
+                tally.latencies.push(t.elapsed().as_micros().min(u32::MAX as u128) as u32);
+                tally.reads += 1;
+                k += 1;
+            }
+        }
+        Role::Process => {
+            let proc = process_of(s, me);
+            let env = ti::Env::new(dir.to_path_buf(), me.name.clone());
+            while Instant::now() < until {
+                ti::execute_definition(db, &proc, &[], &env).unwrap();
+                tally.writes += 1;
+            }
+        }
+    }
+    tally
+}
+
+/// Readers beside writers: most threads read as their users, and of every
+/// eight one writes cells (single cells of its own slice, batches over its
+/// territory, a cell every writer writes, the pool every allocation
+/// reads), one plans in a sandbox of its own (writes there and reads
+/// through it) and one runs a process (reads the chain, writes forecast
+/// cells). On one database and on a database per thread; the readers'
+/// query times while the others write (p50, p99, slowest).
+#[test]
+#[ignore = "performance measurement"]
+fn readers_beside_writers() {
+    let s = sizes();
+    let dir = tempfile::tempdir().unwrap();
+    let counts = thread_counts();
+    let most = *counts.last().unwrap();
+    let control_dbs = most.min(env_or("SALTYDB_CONC_CONTROL_DBS", 64usize)).max(1);
+    let all = users(&s);
+    let qs: Vec<_> = all.iter().map(queries).collect();
+    let shared = build(&dir.path().join("shared"), &s);
+    let separate = databases(&dir.path().join("control"), control_dbs, &s);
+    for db in std::iter::once(&shared).chain(&separate) {
+        let mut ops = Vec::new();
+        for u in &all {
+            ops.push(Op::CreateSandbox { owner: u.name.clone(), name: "Plan".into() });
+        }
+        db.execute(ops).unwrap();
+        settle(db, &all, &qs);
+    }
+    let files = dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    // What a query costs that finds its kept results gone (a cell of its
+    // user's slice and the pool written just before): the readers' times
+    // below are against these.
+    for (kind, at) in qs[0].iter().map(|(k, _)| *k).zip(0..) {
+        let mut times: Vec<u32> = (0..9)
+            .map(|n| {
+                let u = &all[n * 7 % all.len()];
+                let w = writes_of(&shared.model(), &s, u);
+                shared
+                    .execute(vec![
+                        Op::WriteCells {
+                            cube: "Sales".into(),
+                            cells: vec![CellWrite {
+                                coords: w.own[n % 12].clone(),
+                                value: CellValue::Number(n as f64 + 7.0),
+                            }],
+                        },
+                        Op::WriteCells {
+                            cube: "Pool".into(),
+                            cells: vec![CellWrite {
+                                coords: w.pool.clone(),
+                                value: CellValue::Number(n as f64 + 900.0),
+                            }],
+                        },
+                    ])
+                    .unwrap();
+                let t = Instant::now();
+                read(&shared.model(), u, &qs[n * 7 % all.len()][at].1);
+                t.elapsed().as_micros() as u32
+            })
+            .collect();
+        times.sort_unstable();
+        println!("a {kind} query after a write of its slice: median {}, max {}", ms(times[4]), ms(times[8]));
+    }
+    let workloads = [
+        ("mixed, one database", std::slice::from_ref(&shared), "Sales"),
+        ("mixed, writers of a cube nobody reads, one database", std::slice::from_ref(&shared), "Scratch"),
+        ("mixed, a database per thread", &separate[..], "Sales"),
+    ];
+    for (what, dbs, target) in workloads {
+        // (What the workload before left to work out is not this one's.)
+        for db in dbs {
+            settle(db, &all, &qs);
+        }
+        let mix = Mix { s: &s, people: &all, qs: &qs, target, files: &files };
+        let mut one = 0.0;
+        for &threads in &counts {
+            let (mut tally, took) = measure(
+                threads,
+                s.seconds,
+                |t| t.reads,
+                |i, until| mixed_thread(&dbs[i % dbs.len()], &mix, i, threads, until),
+            );
+            let reads = tally.reads as f64 / took;
+            if threads == 1 {
+                one = reads;
+            }
+            let roles: Vec<Role> = (0..threads).map(role).collect();
+            let readers = roles.iter().filter(|r| **r == Role::Reader).count();
+            println!(
+                "{what}, {threads} threads ({readers} readers): {reads:.0} reads/s ({:.1}x one), {:.0} writes/s, {:.0} cells/s written or read; reader latency {}",
+                reads / one,
+                tally.writes as f64 / took,
+                tally.cells as f64 / took,
+                percentiles(&mut tally.latencies)
+            );
+        }
+    }
+}
+
+/// Writers at once: every thread commits cells of its own slice of Sales
+/// (single cells, then batches of a hundred-odd), on one database and on a
+/// database per thread. Commits of one cube that scale less than commits
+/// of separate databases wait for the cube's commit path.
+#[test]
+#[ignore = "performance measurement"]
+fn writers_at_once() {
+    let s = sizes();
+    let dir = tempfile::tempdir().unwrap();
+    let counts = thread_counts();
+    let most = *counts.last().unwrap();
+    let control_dbs = most.min(env_or("SALTYDB_CONC_CONTROL_DBS", 64usize)).max(1);
+    let all = users(&s);
+    let shared = build(&dir.path().join("shared"), &s);
+    let separate = databases(&dir.path().join("control"), control_dbs, &s);
+    // A cube of Sales' shape per thread, beside it.
+    let dims: Vec<String> = ["Region", "Product", "Version", "Month", "SalesM"].map(String::from).to_vec();
+    shared
+        .execute((0..most).map(|i| Op::CreateCube { name: format!("W{i}"), dimensions: dims.clone() }).collect())
+        .unwrap();
+    for batch in [false, true] {
+        let workloads = [
+            ("one database", std::slice::from_ref(&shared), false),
+            ("one database, a cube per thread", std::slice::from_ref(&shared), true),
+            ("a database per thread", &separate[..], false),
+        ];
+        for (what, dbs, own_cube) in workloads {
+            let mut one = 0.0;
+            for &threads in &counts {
+                let (tally, took) = measure(
+                    threads,
+                    s.seconds,
+                    |t| t.cells,
+                    |i, until| {
+                        let db = &dbs[i % dbs.len()];
+                        let cube = if own_cube { format!("W{i}") } else { "Sales".to_string() };
+                        let w = writes_of(&db.model(), &s, &all[i % all.len()]);
+                        let mut tally = Tally::default();
+                        let mut k = 0usize;
+                        while Instant::now() < until {
+                            let value = CellValue::Number((k % 97 + 1) as f64);
+                            let cells: Vec<CellWrite> = if batch {
+                                w.batch.iter().map(|c| CellWrite { coords: c.clone(), value: value.clone() }).collect()
+                            } else {
+                                vec![CellWrite { coords: w.own[k % w.own.len()].clone(), value }]
+                            };
+                            tally.cells += cells.len() as u64;
+                            db.execute(vec![Op::WriteCells { cube: cube.clone(), cells }]).unwrap();
+                            tally.writes += 1;
+                            k += 1;
+                        }
+                        tally
+                    },
+                );
+                let rate = tally.cells as f64 / took;
+                if threads == 1 {
+                    one = rate;
+                }
+                let kind = if batch { "batches" } else { "single cells" };
+                println!(
+                    "writers of {kind}, {what}, {threads} threads: {:.0} commits/s, {rate:.0} cells/s ({:.1}x one)",
+                    tally.writes as f64 / took,
+                    rate / one
+                );
+            }
+        }
+    }
+}
