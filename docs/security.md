@@ -432,6 +432,28 @@ Making a key:
 | `saltydb --new-secret-key secret.key --protect` | Windows: the key protected by the system for this machine (Data Protection API). A copy of the file, or a backup of it, opens nowhere else; should the machine be lost, what was sealed with it is entered again |
 | `saltydb --protect-secret-key portable.key secret.key` | Windows: a copy of a portable key protected for this machine. Every node of a cluster has the same key (data-source passwords are sealed by the node where the process is saved and opened by every node): make one portable key, protect a copy on each machine, and keep the portable one apart |
 
+### The key in the Linux kernel keyrings
+
+On Linux the key can live in kernel memory instead of a file: `Server.SecretKeyring` names a
+`user` key, found in the server's own keyrings, the user's keyring, or the user's persistent
+keyring. Nothing on disk then holds it, and it is gone at the next boot, so it is put there at
+each start, as the server's user, from where the key really lives:
+
+```ini
+[Service]
+User=saltydb
+# The key sealed to this machine's TPM (systemd-creds encrypt --with-key=tpm2 ...):
+LoadCredentialEncrypted=saltydb.key:/etc/saltydb/saltydb.key.cred
+ExecStartPre=/bin/sh -c 'saltydb --keyring-add-secret-key - saltydb < "$CREDENTIALS_DIRECTORY/saltydb.key"'
+ExecStart=/opt/saltydb/bin/saltydb --config /opt/saltydb/config/saltydb.json
+KeyringMode=shared
+```
+
+with `"SecretKeyring": "saltydb"` in `Server`. `--keyring-add-secret-key <portable key file> <name>`
+reads a portable key from a file, or with `-` from its input (a vault's command line, say);
+`--persistent` puts it in the user's persistent keyring, which outlives the user's sessions
+(by default three days without use). The key is readable by that user's processes.
+
 Without a key the server works as before, and says at start which processes hold data-source
 passwords in clear. A key, once used, is kept: a new one leaves what was sealed with the old one
 unopenable (`--new-secret-key` does not overwrite a file).

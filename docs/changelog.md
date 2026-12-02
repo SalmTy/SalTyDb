@@ -986,4 +986,6 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   optionally protected by the system for the machine) seals processes' data-source passwords as
   they are stored, so the model, its log, checkpoints and backups hold none, and opens sealed
   configuration values and sealed TLS private keys: `saltydb --new-secret-key`,
-  `--protect-secret-key`, `--seal` and `--seal-file`.
+  `--protect-secret-key`, `--seal` and `--seal-file`. On Linux the key can be kept in the kernel
+  keyrings instead of a file (`Server.SecretKeyring`, `saltydb --keyring-add-secret-key`), loaded
+  at each start from a TPM-sealed systemd credential or a vault.
