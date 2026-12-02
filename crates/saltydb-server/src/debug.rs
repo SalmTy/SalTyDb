@@ -156,7 +156,32 @@ fn start(db: &Arc<Database>, svc: &Services, process: Process, body: &Value) -> 
         principal().admin || process.has_security_access,
     );
     let timeout = Duration::from_secs(cfg.processes.debug_timeout_seconds.max(1));
-    let session = debug::start(db.clone(), process, args, env, svc.debug_sessions.next_id(), timeout);
+    // The run is listed among the server's running work (`Threads`) for as
+    // long as it lives, paused or running, as the reference server lists a
+    // debugging session; cancelling it there aborts the run and rolls it
+    // back, which is how a session a client left paused is ended before its
+    // timeout (contexts cannot be deleted). Before, the run worked under
+    // the starting request's token, which nothing could cancel once that
+    // request had answered.
+    let session_number = svc.session.as_deref().and_then(|s| svc.sessions.as_ref()?.number(s));
+    let listed = svc.threads.register(
+        &svc.database,
+        "User",
+        &principal().user,
+        format!("Debug /api/v1/Processes('{}')", process.name),
+        session_number,
+    );
+    let token = listed.info.token.clone();
+    let session = debug::start_with(
+        db.clone(),
+        process,
+        args,
+        env,
+        svc.debug_sessions.next_id(),
+        timeout,
+        token,
+        Box::new(listed),
+    );
     store_logs(svc, &session.snapshot());
     svc.debug_sessions.add(session.clone());
     Ok(session)
@@ -187,7 +212,23 @@ fn breakpoints(s: &Arc<DebugSession>, method: &str, key: &Option<Key>, body: &[u
             Ok(Reply::json(200, json!({ "@odata.context": base, "value": value })))
         }
         ("POST", None) => {
-            let b = s.add_breakpoint(parse_breakpoint(&parse_body(body)?, None)?);
+            let v = parse_body(body)?;
+            let b = parse_breakpoint(&v, None)?;
+            // A breakpoint given an id keeps it, and an id taken is refused
+            // as the reference server refuses it: a client goes on to
+            // address the breakpoint by the id it gave (renumbered, its
+            // next PATCH or DELETE reached another breakpoint or none).
+            let b = if v.get("ID").is_some_and(|x| !x.is_null()) {
+                s.add_breakpoint_as_given(b).ok_or_else(|| {
+                    Reply::error(
+                        409,
+                        "278",
+                        format!("A breakpoint with ID \"{}\" already exists. Failed to create breakpoint.", id_of(&v)),
+                    )
+                })?
+            } else {
+                s.add_breakpoint(b)
+            };
             let mut v = breakpoint_json(&b);
             prepend_context(&mut v, format!("{base}/{}/$entity", type_cast(&b)));
             Ok(Reply::json(201, v))
@@ -200,8 +241,16 @@ fn breakpoints(s: &Arc<DebugSession>, method: &str, key: &Option<Key>, body: &[u
         }
         ("PATCH", Some(Key::Single(id))) => {
             let old = find(id)?;
-            let b = parse_breakpoint(&parse_body(body)?, Some(&old))?;
-            s.update_breakpoint(b.clone());
+            let mut b = parse_breakpoint(&parse_body(body)?, Some(&old))?;
+            // The breakpoint addressed is the one changed, whatever `ID` the
+            // body gives (as on the reference server): taken from the body,
+            // a PATCH of one breakpoint changed another, or none while
+            // answering as if it had.
+            b.id = old.id;
+            if !s.update_breakpoint(b.clone()) {
+                // (Deleted by another client in between.)
+                return Err(Reply::from(Error::not_found("ProcessDebugContextBreakpoint", old.id.to_string())));
+            }
             let mut v = breakpoint_json(&b);
             prepend_context(&mut v, format!("{base}/{}/$entity", type_cast(&b)));
             Ok(Reply::json(200, v))
@@ -212,6 +261,15 @@ fn breakpoints(s: &Arc<DebugSession>, method: &str, key: &Option<Key>, body: &[u
             Ok(Reply::no_content())
         }
         _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+    }
+}
+
+/// The `ID` a breakpoint's body gives, as it gives it.
+fn id_of(v: &Value) -> String {
+    match v.get("ID") {
+        Some(Value::String(s)) => s.clone(),
+        Some(x) => x.to_string(),
+        None => String::new(),
     }
 }
 
@@ -266,6 +324,20 @@ fn parse_breakpoint(v: &Value, old: Option<&Breakpoint>) -> R<Breakpoint> {
         return Err(bad_request("Only line and data breakpoints are supported."));
     };
     let base = old.cloned();
+    let expression = v
+        .get("Expression")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or(base.as_ref().map(|b| b.expression.clone()))
+        .unwrap_or_default();
+    // A condition that does not parse is refused when it is set (as on the
+    // reference server); one that cannot be worked out where it is reached
+    // (a variable the process does not have) only keeps the breakpoint
+    // from being hit. (Before, conditions were kept and never looked at:
+    // a conditional breakpoint paused on every hit.)
+    if let Err(e) = debug::Condition::parse(&expression) {
+        return Err(bad_request(format!("Unable to add breakpoint. Invalid expression: {e}")));
+    }
     Ok(Breakpoint {
         id: v.get("ID").and_then(Value::as_i64).map(|x| x as i32).or(base.as_ref().map(|b| b.id)).unwrap_or(0),
         enabled: v.get("Enabled").and_then(Value::as_bool).or(base.as_ref().map(|b| b.enabled)).unwrap_or(true),
@@ -274,12 +346,7 @@ fn parse_breakpoint(v: &Value, old: Option<&Breakpoint>) -> R<Breakpoint> {
             None => base.as_ref().map_or(HitMode::BreakAlways, |b| b.hit_mode),
         },
         hit_count: v.get("HitCount").and_then(Value::as_i64).or(base.as_ref().map(|b| b.hit_count)).unwrap_or(0),
-        expression: v
-            .get("Expression")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or(base.as_ref().map(|b| b.expression.clone()))
-            .unwrap_or_default(),
+        expression,
         kind,
         hits: 0,
     })

@@ -1032,3 +1032,13 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   at a time, so a small query changes the process's count once as it starts holding and once as
   it ends; near a limit only what is wanted is taken, and a query that took nothing changes
   nothing.
+* Process debugging holds up under many clients: a debugged run is listed in `Threads` while it
+  lives (paused, it shows waiting for its client) and cancelling it there aborts and rolls it back
+  at once, freeing the cubes it held (before, it worked under the starting request's token, which
+  nothing could cancel); a request waiting on a debugged run gives up its place among the running
+  writes, and cancelling it cancels the run. Commands sent to one context together are applied
+  one after another instead of all but one being refused. Breakpoint conditions (`Expression`)
+  are checked where the breakpoint is reached (they were kept and never looked at, so a
+  conditional breakpoint paused on every hit) and refused when they do not parse; a breakpoint
+  given a taken ID is refused (409) rather than renumbered, and a PATCH changes the breakpoint it
+  addresses whatever ID its body names.

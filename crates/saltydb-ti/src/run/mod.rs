@@ -957,7 +957,10 @@ impl<'db> Run<'db, '_> {
             if let Some(session) = self.debug.clone() {
                 let at = (f.process.name.as_str(), f.procedure, line);
                 if !session.before_statement(self.depth, || self.debug_frames(f), at) {
-                    f.log(line, "The debugging session timed out");
+                    // (A cancelled run says so where it ends.)
+                    if !session.cancelled() {
+                        f.log(line, "The debugging session timed out");
+                    }
                     return Err(Signal::Abort);
                 }
             }
