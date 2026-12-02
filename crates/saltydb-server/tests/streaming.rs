@@ -1,6 +1,7 @@
 //! Large cellsets are streamed (written cell by cell as the response is
 //! sent): the streamed JSON matches what the regular rendering gives.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
@@ -15,15 +16,17 @@ fn start(dir: &std::path::Path) -> (String, Arc<Registry>) {
 }
 
 fn call(base: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let r = ureq::request(method, &format!("{base}/{path}"))
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string());
+    let r = http::send(
+        method,
+        &format!("{base}/{path}"),
+        &[("Content-Type", "application/json")],
+        Some(body.to_string().as_bytes()),
+    );
     let r = match r {
         Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
         Err(e) => panic!("{e}"),
     };
-    let status = r.status();
+    let status = r.code();
     // Read as a stream: the body may be larger than a string read allows.
     (status, serde_json::from_reader(r.into_reader()).unwrap_or(Value::Null))
 }
@@ -206,7 +209,7 @@ fn large_collections_are_streamed() {
     );
     assert_eq!(s, 201);
     let path = "Dimensions('Wide')/Hierarchies('Wide')/Elements";
-    let r = ureq::get(&format!("{base}/{path}?$select=Name&$count=true")).call().unwrap();
+    let r = http::get(&format!("{base}/{path}?$select=Name&$count=true")).call().unwrap();
     assert!(r.header("ETag").is_some(), "element collections keep their entity tag");
     let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
     assert!(v["@odata.context"].is_string());
@@ -230,7 +233,7 @@ fn large_collections_are_streamed() {
     assert_eq!(values[0]["Name"], json!("e19999"));
 
     // A single entity expanding a large collection.
-    let r = ureq::get(&format!("{base}/Dimensions('Wide')/Hierarchies('Wide')?$select=Name&$expand=Elements($select=Name;$count=true),Dimension($select=Name)")).call().unwrap();
+    let r = http::get(&format!("{base}/Dimensions('Wide')/Hierarchies('Wide')?$select=Name&$expand=Elements($select=Name;$count=true),Dimension($select=Name)")).call().unwrap();
     assert!(r.header("ETag").is_some());
     let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
     assert_eq!(v["Name"], json!("Wide"));
@@ -320,9 +323,9 @@ fn rest_cellset_times() {
     let fetch = |label: &str, mdx: &str, query: &str| {
         for _ in 0..3 {
             let t = std::time::Instant::now();
-            let r = ureq::post(&format!("{base}/ExecuteMDX{query}"))
-                .set("Content-Type", "application/json")
-                .send_string(&json!({ "MDX": mdx }).to_string())
+            let r = http::post(&format!("{base}/ExecuteMDX{query}"))
+                .header("Content-Type", "application/json")
+                .send(&json!({ "MDX": mdx }).to_string())
                 .unwrap();
             let first = t.elapsed();
             let mut n = 0u64;
@@ -390,9 +393,9 @@ fn rest_cellset_times() {
     for _ in 0..3 {
         let t = std::time::Instant::now();
         for _ in 0..8 {
-            ureq::post(&format!("{base}/ExecuteMDX{small}"))
-                .set("Content-Type", "application/json")
-                .send_string(&json!({ "MDX": grid }).to_string())
+            http::post(&format!("{base}/ExecuteMDX{small}"))
+                .header("Content-Type", "application/json")
+                .send(&json!({ "MDX": grid }).to_string())
                 .unwrap()
                 .into_string()
                 .unwrap();
@@ -402,9 +405,9 @@ fn rest_cellset_times() {
             .map(|i| json!({ "id": i.to_string(), "method": "POST", "url": format!("ExecuteMDX{small}"), "headers": { "Content-Type": "application/json" }, "body": { "MDX": grid } }))
             .collect();
         let t = std::time::Instant::now();
-        let body = ureq::post(&format!("{base}/$batch"))
-            .set("Content-Type", "application/json")
-            .send_string(&json!({ "requests": requests }).to_string())
+        let body = http::post(&format!("{base}/$batch"))
+            .header("Content-Type", "application/json")
+            .send(&json!({ "requests": requests }).to_string())
             .unwrap()
             .into_string()
             .unwrap();
@@ -413,7 +416,7 @@ fn rest_cellset_times() {
     }
     // Four of them with all their cells in the answer (compact).
     let full = "?$expand=Cells($select=Value)&$format=application/json;tm1.compact=v0";
-    let read_all = |r: ureq::Response| {
+    let read_all = |r: http::Response| {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut r.into_reader(), &mut bytes).unwrap();
         bytes
@@ -423,9 +426,9 @@ fn rest_cellset_times() {
         let mut total = 0;
         for _ in 0..4 {
             total += read_all(
-                ureq::post(&format!("{base}/ExecuteMDX{full}"))
-                    .set("Content-Type", "application/json")
-                    .send_string(&json!({ "MDX": grid }).to_string())
+                http::post(&format!("{base}/ExecuteMDX{full}"))
+                    .header("Content-Type", "application/json")
+                    .send(&json!({ "MDX": grid }).to_string())
                     .unwrap(),
             )
             .len();
@@ -436,9 +439,9 @@ fn rest_cellset_times() {
             .collect();
         let t = std::time::Instant::now();
         let body = read_all(
-            ureq::post(&format!("{base}/$batch"))
-                .set("Content-Type", "application/json")
-                .send_string(&json!({ "requests": requests }).to_string())
+            http::post(&format!("{base}/$batch"))
+                .header("Content-Type", "application/json")
+                .send(&json!({ "requests": requests }).to_string())
                 .unwrap(),
         );
         let batch = t.elapsed();
@@ -451,9 +454,9 @@ fn rest_cellset_times() {
         println!("four 1M-cell queries with their cells: one by one {one_by_one:?} ({total} bytes), as one batch {batch:?} ({} bytes)", body.len());
     }
     // A partition of a stored cellset.
-    let created = ureq::post(&format!("{base}/ExecuteMDX?$select=ID"))
-        .set("Content-Type", "application/json")
-        .send_string(&json!({ "MDX": grid }).to_string())
+    let created = http::post(&format!("{base}/ExecuteMDX?$select=ID"))
+        .header("Content-Type", "application/json")
+        .send(&json!({ "MDX": grid }).to_string())
         .unwrap()
         .into_string()
         .unwrap();
@@ -470,7 +473,7 @@ fn rest_cellset_times() {
     ] {
         for _ in 0..3 {
             let t = std::time::Instant::now();
-            let n = ureq::get(&format!("{base}/Cellsets('{id}')/{query}"))
+            let n = http::get(&format!("{base}/Cellsets('{id}')/{query}"))
                 .call()
                 .unwrap()
                 .into_string()
@@ -480,9 +483,9 @@ fn rest_cellset_times() {
         }
     }
     // The same grid through a sandbox that changes 20K of its cells.
-    ureq::post(&format!("{base}/Sandboxes"))
-        .set("Content-Type", "application/json")
-        .send_string(&json!({ "Name": "S" }).to_string())
+    http::post(&format!("{base}/Sandboxes"))
+        .header("Content-Type", "application/json")
+        .send(&json!({ "Name": "S" }).to_string())
         .unwrap();
     let owner = db.model().sandboxes().next().unwrap().owner.clone();
     let cells: Vec<CellWrite> = (0..2000u32)
@@ -508,9 +511,9 @@ fn rest_cellset_times() {
         "?$expand=Cells($select=Value)&$format=application/json;odata.metadata=none",
     );
     let t = std::time::Instant::now();
-    ureq::post(&format!("{base}/Sandboxes('S')/tm1.Publish"))
-        .set("Content-Type", "application/json")
-        .send_string("{}")
+    http::post(&format!("{base}/Sandboxes('S')/tm1.Publish"))
+        .header("Content-Type", "application/json")
+        .send("{}")
         .unwrap();
     println!("20K cells published in {:?}", t.elapsed());
     fetch(
@@ -561,7 +564,7 @@ fn rest_bulk_times() {
     let get = |label: &str, path: &str| {
         for _ in 0..2 {
             let t = std::time::Instant::now();
-            let r = ureq::get(&format!("{base}/{path}")).call().unwrap();
+            let r = http::get(&format!("{base}/{path}")).call().unwrap();
             let mut n = 0u64;
             let mut reader = r.into_reader();
             let mut buf = vec![0u8; 1 << 16];
@@ -590,9 +593,9 @@ fn rest_bulk_times() {
     get("200K edges", "Dimensions('R')/Hierarchies('R')/Edges");
     let mdx_members = |label: &str, mdx: &str| {
         let t = std::time::Instant::now();
-        let r = ureq::post(&format!("{base}/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))"))
-            .set("Content-Type", "application/json")
-            .send_string(&json!({ "MDX": mdx }).to_string())
+        let r = http::post(&format!("{base}/ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))"))
+            .header("Content-Type", "application/json")
+            .send(&json!({ "MDX": mdx }).to_string())
             .unwrap();
         let n = r.into_string().map(|s| s.len()).unwrap_or(0);
         println!("{label}: {:.1} MB in {:?}", n as f64 / 1e6, t.elapsed());
@@ -655,9 +658,9 @@ fn rest_bulk_times() {
         let body = json!({ "Updates": updates }).to_string();
         for _ in 0..2 {
             let t = std::time::Instant::now();
-            let r = ureq::post(&format!("{base}/Cubes('Big')/tm1.UpdateCells"))
-                .set("Content-Type", "application/json")
-                .send_string(&body)
+            let r = http::post(&format!("{base}/Cubes('Big')/tm1.UpdateCells"))
+                .header("Content-Type", "application/json")
+                .send(&body)
                 .unwrap();
             println!(
                 "UpdateCells of {size} cells ({:.1} MB): {} in {:?}",
@@ -974,11 +977,11 @@ fn rest_concurrent_durable_writes() {
                     .map(|w| {
                         let base = &base;
                         s.spawn(move || {
-                            let agent = ureq::AgentBuilder::new().build();
+                            let agent = http::agent();
                             let body = json!({ "Cells": [{ "Tuple@odata.bind": [format!("Dimensions('R')/Hierarchies('R')/Elements('R{w}')"), "Dimensions('C')/Hierarchies('C')/Elements('C0')"] }], "Value": 1 }).to_string();
                             let mut n = 0;
                             while std::time::Instant::now() < end {
-                                let r = agent.post(&format!("{base}/Cubes('W')/tm1.Update")).set("Content-Type", "application/json").send_string(&body).unwrap();
+                                let r = agent.post(&format!("{base}/Cubes('W')/tm1.Update")).header("Content-Type", "application/json").send(&body).unwrap();
                                 assert_eq!(r.status(), 204);
                                 n += 1;
                             }
@@ -1101,12 +1104,12 @@ fn cells_are_loaded_in_bulk() {
         b
     };
     let load = |b: &[u8]| -> u16 {
-        match ureq::post(&format!("{base}/Cubes('Bulk')/saltydb.LoadCells"))
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(b)
+        match http::post(&format!("{base}/Cubes('Bulk')/saltydb.LoadCells"))
+            .header("Content-Type", "application/octet-stream")
+            .send(b)
         {
-            Ok(r) => r.status(),
-            Err(ureq::Error::Status(s, _)) => s,
+            Ok(r) => r.code(),
+            Err(ureq::Error::StatusCode(s)) => s,
             Err(e) => panic!("{e}"),
         }
     };

@@ -342,9 +342,9 @@ fn rest(dir: &std::path::Path) {
     for chunk in cells.chunks(200_000) {
         db.execute(vec![Op::WriteCells { cube: "Wide".into(), cells: chunk.to_vec() }]).expect("cells");
     }
-    let read = |r: ureq::Response| {
+    let read = |r: ureq::http::Response<ureq::Body>| {
         let mut sink = std::io::sink();
-        std::io::copy(&mut r.into_reader(), &mut sink).expect("body")
+        std::io::copy(&mut r.into_body().into_reader(), &mut sink).expect("body")
     };
     let all = "SELECT {[C].[C].Members} ON 0, {[R].[R].Members} ON 1 FROM [Wide]";
     for (what, query) in [
@@ -360,8 +360,8 @@ fn rest(dir: &std::path::Path) {
     ] {
         let took = best(3, || {
             let r = ureq::post(&format!("{base}/ExecuteMDX{query}"))
-                .set("Content-Type", "application/json")
-                .send_string(&serde_json::json!({ "MDX": all }).to_string())
+                .header("Content-Type", "application/json")
+                .send(&serde_json::json!({ "MDX": all }).to_string())
                 .expect("cellset");
             std::hint::black_box(read(r));
         });
@@ -379,8 +379,8 @@ fn rest(dir: &std::path::Path) {
     let took = best(1, || {
         for _ in 0..sized(2000, 20) {
             let r = ureq::post(&format!("{base}/Cubes('Wide')/tm1.Update"))
-                .set("Content-Type", "application/json")
-                .send_string(&update)
+                .header("Content-Type", "application/json")
+                .send(&update)
                 .expect("write");
             std::hint::black_box(read(r));
         }

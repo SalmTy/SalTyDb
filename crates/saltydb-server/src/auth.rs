@@ -643,7 +643,7 @@ impl Jwks {
             std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?
         } else if let Some(url) = &cfg.jwks_url {
             let agent = crate::outbound_tls::agent(Duration::from_secs(10));
-            agent.get(url).call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())?
+            agent.get(url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?
         } else {
             return Err("OAuth needs JwksUrl or JwksFile".into());
         };

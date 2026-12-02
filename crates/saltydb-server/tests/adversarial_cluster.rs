@@ -4,6 +4,7 @@
 //! copies checking that no transaction is seen half. Every test bounds its
 //! running time; acknowledged writes must all be there at the end.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -132,7 +133,7 @@ impl Cluster {
             registry,
             http: format!("http://127.0.0.1:{port}/api/v1"),
             server,
-            agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build(),
+            agent: http::config().timeout_global(Some(Duration::from_secs(60))).build().new_agent(),
         }
     }
 
@@ -161,14 +162,20 @@ impl Node {
 
     /// A request: (0, error) when the connection broke.
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-        let req = self.agent.request(method, &format!("{}{}", self.http, path));
+        let url = format!("{}{}", self.http, path);
         let r = match body {
-            Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
-            None => req.call(),
+            Some(b) => http::request(
+                &self.agent,
+                method,
+                &url,
+                &[("Content-Type", "application/json")],
+                Some(b.to_string().as_bytes()),
+            ),
+            None => http::request(&self.agent, method, &url, &[], None),
         };
         match r {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => {
-                let status = r.status();
+            Ok(r) => {
+                let status = r.code();
                 let text = r.into_string().unwrap_or_default();
                 (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
             }
@@ -1119,13 +1126,13 @@ fn the_node_running_a_move_stopped_in_the_middle_of_it() {
         std::thread::scope(|sc| {
             sc.spawn(|| {
                 // Moves through c, one after another, until c is gone.
-                let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+                let agent = http::config().timeout_global(Some(Duration::from_secs(20))).build().new_agent();
                 while !stopped.load(Ordering::Relaxed) {
                     let from = nodes[0].db().model().cube("K0").unwrap().shard();
                     let _ = agent
                         .post(&format!("{c_http}/Cubes('K0')/saltydb.MoveToShard"))
-                        .set("Content-Type", "application/json")
-                        .send_string(&json!({ "Shard": (from + 1) % 3 }).to_string());
+                        .header("Content-Type", "application/json")
+                        .send(&json!({ "Shard": (from + 1) % 3 }).to_string());
                 }
             });
             std::thread::sleep(Duration::from_millis(after));

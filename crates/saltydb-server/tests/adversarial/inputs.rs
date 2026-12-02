@@ -106,10 +106,13 @@ fn json_invalid_utf8_bytes() {
         let r = s
             .agent
             .post(&format!("{}/Dimensions", s.base))
-            .set("Content-Type", "application/json")
-            .send_bytes(b"{\"Name\": \"\xff\xfe\xc3\x28\"}");
+            .header("Content-Type", "application/json")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(b"{\"Name\": \"\xff\xfe\xc3\x28\"}");
         match r {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => r.status(),
+            Ok(r) => r.code(),
             Err(_) => 0,
         }
     });

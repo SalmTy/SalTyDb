@@ -994,3 +994,6 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   large for `Server.CacheMemoryMb` is not kept; a rule kernel's cells are let go by the next write
   to the cube. Merges reserve their runs at their final size instead of growing them. A cell
   `$filter`, `$orderby` or `$count` on a large cellset is streamed like the rest of it.
+* The HTTP client of the server's calls out is ureq 3: it trusts the system's certificates only
+  (the bundled list of authorities is gone) and brings 36 fewer crates into a Linux build (the
+  URL parser's internationalisation tables among them). Nothing else changes for those calls.

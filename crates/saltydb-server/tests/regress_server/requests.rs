@@ -262,10 +262,10 @@ fn one_of_many_creates_an_object() {
         let all: Vec<_> = (0..8)
             .map(|_| {
                 t.spawn(|| {
-                    ureq::post(&format!("{}/Dimensions", s.base))
-                        .set("Content-Type", "application/json")
-                        .send_string(&dimension("One", "x", "").to_string())
-                        .map_or_else(|e| if let ureq::Error::Status(c, _) = e { c } else { 0 }, |r| r.status())
+                    http::post(&format!("{}/Dimensions", s.base))
+                        .header("Content-Type", "application/json")
+                        .send(&dimension("One", "x", "").to_string())
+                        .map_or_else(|e| if let ureq::Error::StatusCode(c) = e { c } else { 0 }, |r| r.code())
                 })
             })
             .collect();
@@ -288,13 +288,13 @@ fn writes_from_many_clients_all_land() {
         for c in 0..8 {
             let s = &s;
             t.spawn(move || {
-                let agent = ureq::AgentBuilder::new().build();
+                let agent = http::agent();
                 for i in 0..10 {
                     let body = update(&format!("e{}", c * 10 + i), "v", 1).to_string();
                     agent
                         .post(&format!("{}/Cubes('C')/tm1.Update", s.base))
-                        .set("Content-Type", "application/json")
-                        .send_string(&body)
+                        .header("Content-Type", "application/json")
+                        .send(&body)
                         .unwrap();
                 }
             });

@@ -2,6 +2,7 @@
 //! chore runs at its start time and then every `Frequency`; a deactivated one
 //! stops) and process debugging sessions.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,15 +18,17 @@ fn start(dir: &std::path::Path) -> (String, Arc<Registry>) {
 }
 
 fn call(base: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let r = ureq::request(method, &format!("{base}/{path}"))
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string());
+    let r = http::send(
+        method,
+        &format!("{base}/{path}"),
+        &[("Content-Type", "application/json")],
+        Some(body.to_string().as_bytes()),
+    );
     let r = match r {
         Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
         Err(e) => panic!("{e}"),
     };
-    let status = r.status();
+    let status = r.code();
     let text = r.into_string().unwrap_or_default();
     (status, serde_json::from_str(&text).unwrap_or(Value::Null))
 }
@@ -298,8 +301,10 @@ fn sessions_by_number() {
     });
     let base = format!("http://127.0.0.1:{port}/api/v1");
     // Log in: the cookie identifies the session from then on.
-    let r =
-        ureq::get(&format!("{base}/ActiveSession")).set("Authorization", "Basic QWRtaW46YWRtaW4tcHc=").call().unwrap();
+    let r = http::get(&format!("{base}/ActiveSession"))
+        .header("Authorization", "Basic QWRtaW46YWRtaW4tcHc=")
+        .call()
+        .unwrap();
     let cookie = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
     let (name, token) = cookie.split_once('=').unwrap();
     assert_eq!(name, "SalTyDBSessionToken");
@@ -308,11 +313,8 @@ fn sessions_by_number() {
     let number = active["ID"].as_u64().unwrap();
     assert!(number > 0 && active["Active"] == true, "{active}");
     let get = |path: &str| -> (u16, Value) {
-        match ureq::get(&format!("{base}/{path}")).set("Cookie", &cookie).call() {
-            Ok(r) => (r.status(), serde_json::from_str(&r.into_string().unwrap()).unwrap_or(Value::Null)),
-            Err(ureq::Error::Status(s, r)) => {
-                (s, serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null))
-            }
+        match http::send("GET", &format!("{base}/{path}"), &[("Cookie", &cookie)], None) {
+            Ok(r) => (r.code(), serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null)),
             Err(e) => panic!("{e}"),
         }
     };
@@ -323,8 +325,7 @@ fn sessions_by_number() {
     // This very request is the session's running thread.
     assert!(mine["Threads"][0]["Function"].as_str().unwrap().starts_with("GET /api/v1/Sessions"), "{mine}");
     assert!(!list.to_string().contains(cookie.split('=').nth(1).unwrap()), "cookies are never listed");
-    let r =
-        ureq::post(&format!("{base}/Sessions({number})/tm1.Close")).set("Cookie", &cookie).send_string("{}").unwrap();
+    let r = http::post(&format!("{base}/Sessions({number})/tm1.Close")).header("Cookie", &cookie).send("{}").unwrap();
     assert_eq!(r.status(), 204);
     assert_eq!(get("ActiveSession").0, 401, "a closed session's cookie no longer works");
 }

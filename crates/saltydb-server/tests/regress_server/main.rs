@@ -2,6 +2,7 @@
 //! every test starts a server of its own on a port of its own. Expected
 //! values are worked out by hand or were read from the reference server.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,7 +54,7 @@ pub fn serve_with(tune: impl FnOnce(&mut DatabaseConfig)) -> Server {
         c.security.admin_password = ADMIN_PASSWORD.into();
         tune(c);
     });
-    Server { base: served.api(), registry: served.registry, dir, agent: ureq::AgentBuilder::new().build() }
+    Server { base: served.api(), registry: served.registry, dir, agent: http::agent() }
 }
 
 pub fn serve() -> Server {
@@ -73,7 +74,7 @@ pub fn database(dir: &Path, name: &str) -> DatabaseConfig {
 
 pub fn serve_config(dir: tempfile::TempDir, config: &Config) -> Server {
     let served = saltydb_server::testkit::serve(config);
-    Server { base: served.api(), registry: served.registry, dir, agent: ureq::AgentBuilder::new().build() }
+    Server { base: served.api(), registry: served.registry, dir, agent: http::agent() }
 }
 
 pub fn basic(user: &str, password: &str) -> String {
@@ -84,24 +85,18 @@ pub fn basic(user: &str, password: &str) -> String {
 impl Server {
     pub fn send_text(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> Answer {
         let url = if path.starts_with("http") { path.to_string() } else { format!("{}/{path}", self.base) };
-        let mut req = self.agent.request(method, &url);
+        let mut all = Vec::with_capacity(headers.len() + 1);
         if body.is_some() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-            req = req.set("Content-Type", "application/json");
+            all.push(("Content-Type", "application/json"));
         }
-        for (k, v) in headers {
-            req = req.set(k, v);
-        }
-        let r = match body {
-            Some(b) => req.send_string(b),
-            None => req.call(),
-        };
-        let r = match r {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        all.extend_from_slice(headers);
+        let r = match http::request(&self.agent, method, &url, &all, body.map(str::as_bytes)) {
+            Ok(r) => r,
             Err(e) => panic!("{e}"),
         };
         let headers =
             r.headers_names().iter().map(|n| (n.clone(), r.header(n).unwrap_or_default().to_string())).collect();
-        let status = r.status();
+        let status = r.code();
         let text = r.into_string().unwrap_or_default();
         Answer { status, body: serde_json::from_str(&text).unwrap_or(Value::Null), text, headers }
     }

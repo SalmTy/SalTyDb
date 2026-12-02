@@ -5,6 +5,7 @@
 use saltydb_core::config::SyncMode;
 use saltydb_core::{DatabaseConfig, SecurityMode};
 use saltydb_server::config::Config;
+use saltydb_server::testkit::http::{self, Answered};
 use serde_json::{json, Value};
 
 fn start(dir: &std::path::Path) -> String {
@@ -28,16 +29,16 @@ const ADMIN: &str = "Basic YWRtaW46YWRtaW4tcHc="; // admin:admin-pw
 const U: &str = "Basic dTpw"; // u:p
 
 fn call(base: &str, db: &str, auth: Option<&str>, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let mut req = ureq::request(method, &format!("{base}/{db}/api/v1/{path}")).set("Content-Type", "application/json");
+    let mut headers = vec![("Content-Type", "application/json")];
     if let Some(a) = auth {
-        req = req.set("Authorization", a);
+        headers.push(("Authorization", a));
     }
-    let r = match req.send_string(&body.to_string()) {
+    let r = match http::send(method, &format!("{base}/{db}/api/v1/{path}"), &headers, Some(body.to_string().as_bytes()))
+    {
         Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
         Err(e) => panic!("{e}"),
     };
-    (r.status(), serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null))
+    (r.code(), serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null))
 }
 
 #[test]

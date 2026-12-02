@@ -25,6 +25,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -136,7 +137,7 @@ fn start(dir: &std::path::Path, nodes: usize) -> Server {
     let bases: Vec<String> = http.iter().map(|p| format!("http://127.0.0.1:{p}/api/v1")).collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     for base in &bases {
-        while ureq::get(&format!("{base}/Cubes")).call().is_err() {
+        while http::get(&format!("{base}/Cubes")).call().is_err() {
             assert!(Instant::now() < deadline, "server did not start");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -148,7 +149,7 @@ fn start(dir: &std::path::Path, nodes: usize) -> Server {
 /// request exhausts ephemeral ports at high rates).
 fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().max_idle_connections_per_host(64).build())
+    AGENT.get_or_init(|| http::config().max_idle_connections_per_host(64).build().new_agent())
 }
 
 thread_local! {
@@ -157,30 +158,22 @@ thread_local! {
 }
 
 fn call(base: &str, method: &str, path: &str, body: &Value) -> (u16, Value) {
-    let mut req = agent().request(method, &format!("{base}/{path}")).set("Content-Type", "application/json");
-    match SESSION.with(|s| s.borrow().clone()) {
-        Some(cookie) => req = req.set("Cookie", &cookie),
-        None => {
-            if let Ok(auth) = std::env::var("SALTYDB_LOAD_AUTH") {
-                req = req.set("Authorization", &auth);
-            }
-        }
+    let session = SESSION.with(|s| s.borrow().clone());
+    let auth = std::env::var("SALTYDB_LOAD_AUTH").ok();
+    let mut headers = vec![("Content-Type", "application/json")];
+    match (&session, &auth) {
+        (Some(cookie), _) => headers.push(("Cookie", cookie)),
+        (None, Some(auth)) => headers.push(("Authorization", auth)),
+        (None, None) => {}
     }
-    let r = if body.is_null() { req.call() } else { req.send_string(&body.to_string()) };
-    let resp = match &r {
-        Ok(r) => Some(r),
-        Err(ureq::Error::Status(_, r)) => Some(r),
-        Err(_) => None,
-    };
-    if let Some(cookie) = resp.and_then(|r| r.header("set-cookie")) {
+    let text = (!body.is_null()).then(|| body.to_string());
+    let r = http::request(agent(), method, &format!("{base}/{path}"), &headers, text.as_deref().map(str::as_bytes));
+    if let Some(cookie) = r.as_ref().ok().and_then(|r| r.header("set-cookie")) {
         let pair = cookie.split(';').next().unwrap_or_default().to_string();
         SESSION.with(|s| *s.borrow_mut() = Some(pair));
     }
     match r {
-        Ok(r) => (r.status(), serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null)),
-        Err(ureq::Error::Status(s, r)) => {
-            (s, serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null))
-        }
+        Ok(r) => (r.code(), serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null)),
         Err(e) => (0, json!({ "error": e.to_string() })),
     }
 }

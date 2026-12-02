@@ -1,5 +1,6 @@
 //! REST features checked over HTTP against an in-process server.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
@@ -39,18 +40,22 @@ impl Answer {
 }
 
 fn send(base: &str, method: &str, path: &str, headers: &[(&str, &str)], body: Value) -> Answer {
-    let mut req = ureq::request(method, &format!("{base}/{path}")).set("Content-Type", "application/json");
-    for (k, v) in headers {
-        req = req.set(k, v);
+    let mut all = vec![("Content-Type", "application/json")];
+    all.extend_from_slice(headers);
+    let text = (!body.is_null()).then(|| body.to_string());
+    let url = format!("{base}/{path}");
+    if http::encoded(&url).len() > http::LONGEST_URI {
+        // (Past what the HTTP client sends: written to the socket.)
+        let (status, text) = http::raw(method, &url, &all, text.as_deref().map(str::as_bytes)).unwrap();
+        return Answer { status, content_type: String::new(), location: None, etag: None, text };
     }
-    let r = if body.is_null() { req.call() } else { req.send_string(&body.to_string()) };
+    let r = http::send(method, &url, &all, text.as_deref().map(str::as_bytes));
     let r = match r {
         Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
         Err(e) => panic!("{e}"),
     };
     Answer {
-        status: r.status(),
+        status: r.code(),
         content_type: r.content_type().to_string(),
         location: r.header("Location").map(String::from),
         etag: r.header("ETag").map(String::from),
@@ -198,14 +203,9 @@ fn serves_over_tls() {
     // A client that trusts exactly this certificate.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let agent = ureq::AgentBuilder::new().tls_config(Arc::new(client)).build();
+    let agent = http::trusting(cert.cert.der());
     let base = format!("https://localhost:{port}/api/v1");
-    let r = agent.post(&format!("{base}/Dimensions")).set("Content-Type", "application/json").send_string(
+    let r = agent.post(&format!("{base}/Dimensions")).header("Content-Type", "application/json").send(
         &json!({ "Name": "Region", "Hierarchies": [{ "Name": "Region", "Elements": [{ "Name": "North" }] }] })
             .to_string(),
     );
@@ -225,16 +225,20 @@ fn serves_over_tls() {
     assert_eq!(v["value"][0]["Name"], "North");
     // Several requests on fresh connections.
     for _ in 0..5 {
-        let fresh = ureq::AgentBuilder::new().tls_config(agent_config(&cert)).build();
+        let fresh = http::trusting(cert.cert.der());
         assert_eq!(fresh.get(&format!("{base}/Dimensions('Region')")).call().unwrap().status(), 200);
     }
     // Plain HTTP on the TLS port gets no answer.
-    assert!(ureq::get(&format!("http://localhost:{port}/api/v1/Dimensions"))
-        .timeout(std::time::Duration::from_secs(3))
+    assert!(http::get(&format!("http://localhost:{port}/api/v1/Dimensions"))
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(3)))
+        .build()
         .call()
         .is_err());
-    // A client that does not trust the certificate refuses the connection.
-    assert!(ureq::get(&format!("{base}/Dimensions")).call().is_err());
+    // A client that does not trust the certificate refuses the connection
+    // (one that trusts another certificate: the tests' client has no others).
+    let stranger = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    assert!(http::trusting(stranger.cert.der()).get(&format!("{base}/Dimensions")).call().is_err());
 
     // A key that is not the certificate's.
     let other = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -246,18 +250,6 @@ fn serves_over_tls() {
         ..Default::default()
     };
     assert!(saltydb_server::tls::acceptor(&missing).is_err());
-}
-
-fn agent_config(cert: &rcgen::CertifiedKey) -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.cert.der().clone()).unwrap();
-    Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
 }
 
 /// Region: Total{North, South (-1)} with attributes Colour (string), Size
@@ -1168,11 +1160,10 @@ fn logs_documents_and_startup_chores() {
         json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": "tariffs.csv", "Name": "tariffs.csv" }),
     );
     assert_eq!(s, 201, "{v}");
-    let put = ureq::request("PUT", &format!("{base}/Contents('Blobs')/Contents('tariffs.csv')/Content"))
-        .send_bytes(b"North,7\n")
-        .unwrap();
+    let put =
+        http::put(&format!("{base}/Contents('Blobs')/Contents('tariffs.csv')/Content")).send(b"North,7\n").unwrap();
     assert_eq!(put.status(), 204);
-    let got = ureq::get(&format!("{base}/Contents('Blobs')/Contents('tariffs.csv')/Content")).call().unwrap();
+    let got = http::get(&format!("{base}/Contents('Blobs')/Contents('tariffs.csv')/Content")).call().unwrap();
     assert_eq!(got.content_type(), "application/octet-stream");
     assert_eq!(got.into_string().unwrap(), "North,7\n");
     let (_, v) = call(&base, "GET", "Contents('Blobs')/Contents", Value::Null);
@@ -1895,7 +1886,7 @@ fn sessions_follow_what_their_user_may_do_now() {
         as_admin("POST", "Users", json!({ "Name": "bo", "Password": "pw", "Groups@odata.bind": ["Groups('ADMIN')"] }));
     assert_eq!(made.status, 201, "{}", made.text);
     // bo signs in once; from then on the session's cookie alone.
-    let signed_in = ureq::get(&format!("{base}/Dimensions")).set("Authorization", &auth("bo", "pw")).call().unwrap();
+    let signed_in = http::get(&format!("{base}/Dimensions")).header("Authorization", &auth("bo", "pw")).call().unwrap();
     let cookie = signed_in.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
     assert!(signed_in.header("Set-Cookie").unwrap().contains("SameSite=Strict"));
     let with_session = |method: &str, path: &str, body: Value| send(&base, method, path, &[("Cookie", &cookie)], body);
@@ -1917,7 +1908,7 @@ fn sessions_follow_what_their_user_may_do_now() {
     assert_eq!(as_admin("PATCH", "Users('bo')", json!({ "Enabled": true })).status, 200);
     assert_eq!(with_session("GET", "Dimensions('d1')", Value::Null).status, 401);
     // Deleted: the same for a session opened since.
-    let again = ureq::get(&format!("{base}/Dimensions")).set("Authorization", &auth("bo", "pw")).call().unwrap();
+    let again = http::get(&format!("{base}/Dimensions")).header("Authorization", &auth("bo", "pw")).call().unwrap();
     let cookie = again.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
     let with_session = |path: &str| send(&base, "GET", path, &[("Cookie", &cookie)], Value::Null);
     assert_eq!(with_session("Dimensions('d1')").status, 200);
@@ -2770,14 +2761,14 @@ fn documents_go_to_and_come_from_their_files_as_sent() {
     // A few megabytes of every byte value, sent and read back whole.
     let sent: Vec<u8> = (0..5_000_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
     let url = format!("{base}/Contents('Blobs')/Contents('ledger.bin')/Content");
-    assert_eq!(ureq::request("PUT", &url).send_bytes(&sent).unwrap().status(), 204);
+    assert_eq!(http::put(&url).send(&sent).unwrap().status(), 204);
     let mut got = Vec::new();
-    std::io::Read::read_to_end(&mut ureq::get(&url).call().unwrap().into_reader(), &mut got).unwrap();
+    std::io::Read::read_to_end(&mut http::get(&url).call().unwrap().into_reader(), &mut got).unwrap();
     assert!(got == sent, "read back {} bytes of {}", got.len(), sent.len());
     // An upload to a document that is not there leaves nothing behind.
     let missing = format!("{base}/Contents('Blobs')/Contents('none.bin')/Content");
-    let refused = ureq::request("PUT", &missing).send_bytes(b"x");
-    assert!(matches!(refused, Err(ureq::Error::Status(404, _))), "{refused:?}");
+    let refused = http::put(&missing).send(b"x");
+    assert!(matches!(refused, Err(ureq::Error::StatusCode(404))), "{refused:?}");
     let left: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
         .flatten()
@@ -3579,7 +3570,10 @@ fn the_oldest_tls_version_can_be_set() {
         });
         port
     };
-    let speaking = |version: &'static rustls::SupportedProtocolVersion| {
+    // (A client held to one version: rustls itself, the HTTP client takes
+    // no protocol versions.)
+    let get = |port: u16, version: &'static rustls::SupportedProtocolVersion| -> Result<u16, String> {
+        use std::io::{Read, Write};
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -3587,11 +3581,19 @@ fn the_oldest_tls_version_can_be_set() {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        ureq::AgentBuilder::new().tls_config(Arc::new(client)).timeout(std::time::Duration::from_secs(5)).build()
-    };
-    let get = |port: u16, version| {
-        let answer = speaking(version).get(&format!("https://localhost:{port}/api/v1/Dimensions")).call();
-        answer.map(|r| r.status()).map_err(|e| e.to_string())
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(client), name).map_err(|e| e.to_string())?;
+        let sock = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        tls.write_all(b"GET /api/v1/Dimensions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .map_err(|e| e.to_string())?;
+        let mut head = [0u8; 12];
+        tls.read_exact(&mut head).map_err(|e| e.to_string())?;
+        std::str::from_utf8(&head[9..12])
+            .map_err(|e| e.to_string())?
+            .parse()
+            .map_err(|e: std::num::ParseIntError| e.to_string())
     };
     let strict = serve(&parsed);
     assert!(get(strict, &rustls::version::TLS12).is_err(), "TLS 1.2 refused");

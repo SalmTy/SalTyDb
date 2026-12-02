@@ -60,6 +60,10 @@ user it was made for (see [Application tokens](#application-tokens)).
   Unknown key ids trigger one refetch, so key rotation works; the keys are fetched again at
   most every 30 seconds (anyone can send a token naming an unknown key), so a token signed with
   a key rotated in within 30 seconds of such a fetch is refused until then.
+* The server's own calls out (the key set, webhooks, mail over TLS) trust the certificates of
+  the operating system's store, a corporate authority installed there included; no list of
+  authorities is built in. They go straight to the address: `HTTPS_PROXY` and the like are not
+  read.
 * `Issuer` and `Audience` must be set: the server does not start in `OAuth` or `Mixed` mode
   without them. A token's issuer must be `Issuer` to the letter (a slash at the end counts).
   Its audience must be `Audience`, or have it among several. A token that names no audience

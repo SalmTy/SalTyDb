@@ -31,9 +31,9 @@ ring = "0.17"
 subtle = "2"
 base64.workspace = true
 jsonwebtoken = "9"
-ureq = { workspace = true, features = ["tls"] }
+ureq = { workspace = true, features = ["rustls-no-provider"] }
 # The operating system's certificates, for the connections the server makes.
-rustls-native-certs = "0.7"
+rustls-native-certs = "0.8"
 parking_lot.workspace = true
 indexmap.workspace = true
 tracing.workspace = true
@@ -62,7 +62,7 @@ saltydb-server = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 tower.workspace = true
 # (With gzip, for the tests of compressed responses.)
-ureq = { workspace = true, features = ["tls", "gzip"] }
+ureq = { workspace = true, features = ["rustls-no-provider", "gzip"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

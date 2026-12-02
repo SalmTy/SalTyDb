@@ -654,15 +654,29 @@ fn pseudonymize_line(line: &str, salt: &str) -> String {
 
 fn post(hook: &crate::config::WebhookConfig, payload: &Value) -> Result<(), String> {
     let agent = crate::outbound_tls::agent(Duration::from_secs(20));
-    let mut request = agent.post(&hook.url).set("Content-Type", "application/json");
+    let mut request = agent.post(&hook.url).header("Content-Type", "application/json");
     for (k, v) in &hook.headers {
-        request = request.set(k, v);
+        request = request.header(k, v);
     }
-    match request.send_string(&payload.to_string()) {
+    match request.send(&payload.to_string()) {
         Ok(_) => Ok(()),
         // (Not the address: it may be the secret.)
-        Err(ureq::Error::Status(code, _)) => Err(format!("the address answered {code}")),
-        Err(ureq::Error::Transport(t)) => Err(format!("{}", t.kind())),
+        Err(ureq::Error::StatusCode(code)) => Err(format!("the address answered {code}")),
+        Err(e) => Err(error_kind(&e)),
+    }
+}
+
+/// What went wrong with a call out, without the address it went to (an
+/// error's text may name it, and the address may be the secret).
+fn error_kind(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Io(io) => format!("{:?}", io.kind()),
+        ureq::Error::Timeout(_) => "timed out".into(),
+        ureq::Error::HostNotFound => "host not found".into(),
+        ureq::Error::ConnectionFailed => "connection failed".into(),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "TLS failed".into(),
+        ureq::Error::BadUri(_) => "invalid address".into(),
+        _ => "the call failed".into(),
     }
 }
 

@@ -1,6 +1,7 @@
 //! Multi-node clusters (sharding stages S2/S3): real peer connections,
 //! consensus groups and HTTP servers in one process.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -153,17 +154,18 @@ impl Node {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-        let req = ureq::request(method, &format!("{}{}", self.http, path));
+        let url = format!("{}{}", self.http, path);
         let r = match body {
-            Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
-            None => req.call(),
+            Some(b) => {
+                http::send(method, &url, &[("Content-Type", "application/json")], Some(b.to_string().as_bytes()))
+            }
+            None => http::send(method, &url, &[], None),
         };
         let resp = match r {
             Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
             Err(e) => panic!("{method} {path}: {e}"),
         };
-        let status = resp.status();
+        let status = resp.code();
         let text = resp.into_string().unwrap();
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }

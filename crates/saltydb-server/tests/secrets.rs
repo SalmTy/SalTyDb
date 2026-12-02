@@ -3,17 +3,22 @@
 
 use saltydb_core::secrets;
 use saltydb_server::config::Config;
+use saltydb_server::testkit::http::{self, Answered};
 use serde_json::{json, Value};
 
 fn call(base: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let req = ureq::request(method, &format!("{base}/{path}")).set("Content-Type", "application/json");
-    let r = if body.is_null() { req.call() } else { req.send_string(&body.to_string()) };
+    let text = (!body.is_null()).then(|| body.to_string());
+    let r = http::send(
+        method,
+        &format!("{base}/{path}"),
+        &[("Content-Type", "application/json")],
+        text.as_deref().map(str::as_bytes),
+    );
     let r = match r {
         Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
         Err(e) => panic!("{e}"),
     };
-    let status = r.status();
+    let status = r.code();
     (status, serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null))
 }
 

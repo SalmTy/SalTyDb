@@ -11,6 +11,7 @@
 //! and takes the user's name and groups from the claims the configuration
 //! names.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -115,7 +116,7 @@ impl Authority {
         );
         self.publish(jwks_path, &json!({ "keys": keys }));
         let found: Value = serde_json::from_str(
-            &ureq::get(&format!("{}{discovery}", self.url)).call().unwrap().into_string().unwrap(),
+            &http::get(&format!("{}{discovery}", self.url)).call().unwrap().into_string().unwrap(),
         )
         .unwrap();
         assert_eq!(found["issuer"], json!(issuer));
@@ -187,17 +188,15 @@ impl Answer {
 }
 
 fn send(base: &str, auth: &str, method: &str, path: &str, body: Value) -> Answer {
-    let req = ureq::request(method, &format!("{base}/{path}"))
-        .set("Content-Type", "application/json")
-        .set("Authorization", auth);
-    let r = if body.is_null() { req.call() } else { req.send_string(&body.to_string()) };
+    let text = (!body.is_null()).then(|| body.to_string());
+    let headers = [("Content-Type", "application/json"), ("Authorization", auth)];
+    let r = http::send(method, &format!("{base}/{path}"), &headers, text.as_deref().map(str::as_bytes));
     let r = match r {
         Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
         Err(e) => panic!("{e}"),
     };
     Answer {
-        status: r.status(),
+        status: r.code(),
         challenge: r.header("WWW-Authenticate").map(String::from),
         text: r.into_string().unwrap_or_default(),
     }
@@ -931,8 +930,8 @@ fn a_database_that_takes_tokens_only() {
     let site = Site::start(SecurityMode::OAuth, oauth.clone(), &[]);
     let refused = send(&site.base, &site.admin, "GET", "ActiveUser", Value::Null);
     assert_eq!((refused.status, refused.challenge.as_deref()), (401, Some("Bearer")));
-    let nothing = ureq::get(&format!("{}/ActiveUser", site.base)).call();
-    assert!(matches!(nothing, Err(ureq::Error::Status(401, _))), "no credentials at all");
+    let nothing = http::get(&format!("{}/ActiveUser", site.base)).call();
+    assert!(matches!(nothing, Err(ureq::Error::StatusCode(401))), "no credentials at all");
     // The provider's word does not make an administrator unless the
     // configuration says it may.
     let boss = token(Algorithm::RS256, &key, &(p.claims)(p, &["ADMIN"]));

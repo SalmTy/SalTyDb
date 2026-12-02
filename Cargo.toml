@@ -51,7 +51,7 @@ tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 # (One HTTP client and one version of it for the programs that call out;
 # each names the TLS it needs.)
-ureq = { version = "2", default-features = false }
+ureq = { version = "3", default-features = false }
 base64 = "0.22"
 
 [profile.release]

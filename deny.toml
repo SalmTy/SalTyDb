@@ -11,10 +11,6 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
-    # The root certificates of webpki-roots (data, permissive). The HTTP
-    # client of the shipped programs (ureq with its `tls` feature) links
-    # it: its license text goes into a package's THIRD-PARTY-NOTICES.txt.
-    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 

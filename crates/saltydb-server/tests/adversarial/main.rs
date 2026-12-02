@@ -9,6 +9,7 @@
 //! A test that finds a defect not fixed yet is ignored with the reason
 //! `DEFECT: ...`.
 
+use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,7 @@ impl Answer {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).max_idle_connections_per_host(32).build()
+    http::config().timeout_global(Some(Duration::from_secs(60))).max_idle_connections_per_host(32).build().new_agent()
 }
 
 pub fn serve_with(tune: impl FnOnce(&mut DatabaseConfig)) -> Server {
@@ -78,20 +79,20 @@ impl Server {
 
     pub fn send_text(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> Answer {
         let url = if path.starts_with("http") { path.to_string() } else { format!("{}/{path}", self.base) };
-        let mut req = self.agent.request(method, &url);
+        let mut all = Vec::with_capacity(headers.len() + 1);
         if body.is_some() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-            req = req.set("Content-Type", "application/json");
+            all.push(("Content-Type", "application/json"));
         }
-        for (k, v) in headers {
-            req = req.set(k, v);
+        all.extend_from_slice(headers);
+        if http::encoded(&url).len() > http::LONGEST_URI {
+            return match http::raw(method, &url, &all, body.map(str::as_bytes)) {
+                Ok((status, text)) => Answer { status, body: serde_json::from_str(&text).unwrap_or(Value::Null), text },
+                Err(e) => Answer { status: 0, body: Value::Null, text: e.to_string() },
+            };
         }
-        let r = match body {
-            Some(b) => req.send_string(b),
-            None => req.call(),
-        };
-        match r {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => {
-                let status = r.status();
+        match http::request(&self.agent, method, &url, &all, body.map(str::as_bytes)) {
+            Ok(r) => {
+                let status = r.code();
                 let text = r.into_string().unwrap_or_default();
                 Answer { status, body: serde_json::from_str(&text).unwrap_or(Value::Null), text }
             }
