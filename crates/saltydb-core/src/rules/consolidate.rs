@@ -1934,7 +1934,14 @@ pub(super) fn leaf_values(
         for round in 0..KERNEL_FETCH_ROUNDS {
             let defer = round + 1 < KERNEL_FETCH_ROUNDS;
             let part = |from: usize, slots: &mut [f64]| {
-                let kernel = Kernels::deferring(tables, defer);
+                // (Totals the leaves read are summed together between
+                // rounds from the cells that can be non-zero, as for a
+                // grid's leaves: walked combination by combination, a
+                // balance carried forward month by month over the net
+                // income of every cost center, 55,000 combinations each,
+                // took 20 s for 258 totals of a ledger, where one at a time
+                // took 0.36 s.)
+                let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
                 for (i, slot) in slots.iter_mut().enumerate() {
                     if slot.to_bits() != VALUE_UNSET {
                         continue;

@@ -1514,7 +1514,7 @@ impl<'a> Evaluator<'a> {
                 let out = loop {
                     let s = self.eval_set(&args[0], ctx, ask)?;
                     let got = s.len();
-                    let out = union(s, vec![], false);
+                    let out = union(s, vec![], false, false);
                     match Self::pull_more(ask, got, out.len(), limit) {
                         Some(more) => ask = more,
                         None => break out,
@@ -1563,22 +1563,25 @@ impl<'a> Evaluator<'a> {
                 // for 30,000, four times what members took.) Otherwise the
                 // first of each tuple is kept as they come, and no more
                 // than are asked for.
-                let hashed: std::collections::HashSet<&Tuple> =
-                    if b.len() <= 8 { Default::default() } else { b.iter().collect() };
+                // (Tuples compared by element: see `ByElement`.)
+                let b: Vec<ByElement<'_>> = b.iter().map(|t| ByElement(t)).collect();
+                let hashed: std::collections::HashSet<ByElement<'_>> =
+                    if b.len() <= 8 { Default::default() } else { b.iter().copied().collect() };
                 let out = loop {
                     let distinct = every
                         || match &a {
                             SetRead::Shared(set) => self.distinct(set),
                             SetRead::Own(set) => all_different(set),
                         };
-                    let mut seen: std::collections::HashSet<&Tuple> = Default::default();
+                    let mut seen: std::collections::HashSet<ByElement<'_>> = Default::default();
                     let mut out: Vec<Tuple> = Vec::new();
                     for t in a.iter() {
                         if limit.is_some_and(|l| out.len() >= l) {
                             break;
                         }
-                        let there = if b.len() <= 8 { b.contains(t) } else { hashed.contains(t) };
-                        if there == keep && (distinct || seen.insert(t)) {
+                        let key = ByElement(t);
+                        let there = if b.len() <= 8 { b.contains(&key) } else { hashed.contains(&key) };
+                        if there == keep && (distinct || seen.insert(key)) {
                             out.push(t.clone());
                         }
                     }
