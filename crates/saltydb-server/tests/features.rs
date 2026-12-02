@@ -816,6 +816,93 @@ fn session_subsets() {
     assert_eq!(s, 404);
 }
 
+/// MDX comments (`/* */`, `//` and `--`) are skipped wherever MDX is
+/// read: set expressions, the expressions of dynamic subsets, queries, MDX
+/// views and the subsets of native views (one ending in a line comment
+/// too, though a native view's query is put together around it).
+#[test]
+fn mdx_comments_are_skipped_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    small_model(&base);
+    let h = "Dimensions('Region')/Hierarchies('Region')";
+    let names_of = |tuples: &Value| -> Vec<String> {
+        tuples.as_array().unwrap().iter().map(|t| t["Members"][0]["Name"].as_str().unwrap().to_string()).collect()
+    };
+    // Comments holding what would change the set if read, and one at the end.
+    let set = "/* a set of\n { [Region].[Region].[South] } */ {[Region].[Region].[North] /* , [Region].[Region].[North] */,\n\
+               -- [Region].[Region].[North],\n [Region].[Region].[South]} // the end, no } after";
+    let both = ["North", "South"];
+
+    let (s, v) = call(
+        &base,
+        "POST",
+        "ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+        json!({ "MDX": set }),
+    );
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(names_of(&v["Tuples"]), both, "a set expression");
+
+    let (s, v) = call(&base, "POST", &format!("{h}/Subsets"), json!({ "Name": "Noted", "Expression": set }));
+    assert_eq!(s, 201, "{v}");
+    let (s, v) = call(&base, "GET", &format!("{h}/Subsets('Noted')?$expand=Elements($select=Name)"), Value::Null);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["Expression"], json!(set), "the expression is kept as written");
+    let elements: Vec<&str> = v["Elements"].as_array().unwrap().iter().map(|e| e["Name"].as_str().unwrap()).collect();
+    assert_eq!(elements, both, "a dynamic subset");
+    let (s, v) = call(
+        &base,
+        "POST",
+        "ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+        json!({ "MDX": "{TM1SubsetToSet([Region].[Region], \"Noted\")} // through the subset" }),
+    );
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(names_of(&v["Tuples"]), both, "a dynamic subset in a set expression");
+
+    let query = "/* rows: South only */ SELECT {[Measure].[Measure].[Units]} /* ON 1 */ ON 0,\n\
+                 {[Region].[Region].[South] -- , [Region].[Region].[North]\n} ON 1 FROM [Sales] // WHERE ([Region].[Region].[North])";
+    let axes = "$expand=Axes($expand=Tuples($expand=Members($select=Name)))";
+    let (s, v) = call(&base, "POST", &format!("ExecuteMDX?{axes}"), json!({ "MDX": query }));
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(names_of(&v["Axes"][1]["Tuples"]), ["South"], "a query");
+
+    let (s, v) = call(
+        &base,
+        "POST",
+        "Cubes('Sales')/Views",
+        json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Noted", "MDX": query }),
+    );
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["MDX"], json!(query), "the query is kept as written");
+    let (s, v) = call(&base, "POST", &format!("Cubes('Sales')/Views('Noted')/tm1.Execute?{axes}"), Value::Null);
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(names_of(&v["Axes"][1]["Tuples"]), ["South"], "an MDX view");
+
+    for (name, rows) in [("NativeSet", set.to_string()), ("NativeMembers", "{[Region].[Region].[South]} -- one".into())]
+    {
+        let (s, v) = call(
+            &base,
+            "POST",
+            "Cubes('Sales')/Views",
+            json!({
+                "@odata.type": "ibm.tm1.api.v1.NativeView",
+                "Name": name,
+                "Columns": [{ "Subset": {
+                    "Hierarchy@odata.bind": "Dimensions('Measure')/Hierarchies('Measure')",
+                    "Expression": "{[Measure].[Measure].[Units]} /* a column */"
+                } }],
+                "Rows": [{ "Subset": { "Hierarchy@odata.bind": h, "Expression": rows } }]
+            }),
+        );
+        assert_eq!(s, 201, "{v}");
+        let (s, v) = call(&base, "POST", &format!("Cubes('Sales')/Views('{name}')/tm1.Execute?{axes}"), Value::Null);
+        assert_eq!(s, 201, "{name}: {v}");
+        let want: &[&str] = if name == "NativeSet" { &both } else { &["South"] };
+        assert_eq!(names_of(&v["Axes"][0]["Tuples"]), ["Units"], "{name}");
+        assert_eq!(names_of(&v["Axes"][1]["Tuples"]), want, "{name}: a native view");
+    }
+}
+
 /// The reads of a batch run in parallel; their responses keep the order of
 /// the requests, and every request sees the writes before it.
 #[test]

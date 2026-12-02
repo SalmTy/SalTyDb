@@ -110,11 +110,16 @@ impl ViewAxis {
                 let items = e.iter().map(|x| format!("{}.[{}]", self.hier(), esc(x)));
                 format!("{{{}}}", std::iter::once(nothing()).chain(items).collect::<Vec<_>>().join(", "))
             }
-            SubsetRef::Expression(x) => match self.selects(x) {
-                Selects::Nothing => format!("{{{}}}", nothing()),
-                Selects::Members => format!("{{{}, {x}}}", nothing()),
-                Selects::Set => format!("{{{x}}}"),
-            },
+            // (An expression that may end in a `//` or `--` comment ends a
+            // line: the comment must not take the brace after it.)
+            SubsetRef::Expression(x) => {
+                let end = if x.contains("//") || x.contains("--") { "\n" } else { "" };
+                match self.selects(x) {
+                    Selects::Nothing => format!("{{{}}}", nothing()),
+                    Selects::Members => format!("{{{}, {x}{end}}}", nothing()),
+                    Selects::Set => format!("{{{x}{end}}}"),
+                }
+            }
         }
     }
 }

@@ -1005,3 +1005,6 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   row or a column of totals in one scan. A view extract asks whether rules give its cells a block
   at a time, and without rule values reads its cells a block at a time too. The log works out the
   checksum of a large record before it takes its lock, and storing a cell no longer reads the clock.
+* MDX comments (`/* */`, `//`, `--`) in a native view's subset expressions: one ending in a line
+  comment no longer takes the closing brace of the query the view is run as. Comments were already
+  skipped in set expressions, dynamic subsets, queries and MDX views; a test now covers them all.
