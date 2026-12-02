@@ -47,6 +47,7 @@ pub struct Hosted {
 /// left (memory audit 1, 2, 8: each cache was bounded per cube by entries,
 /// none across cubes). Runs while the databases do.
 fn keep_caches_within(registry: &Registry, budget: usize) {
+    saltydb_core::cube::set_cache_budget(budget);
     if budget == 0 {
         return;
     }

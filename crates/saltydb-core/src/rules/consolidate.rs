@@ -1313,7 +1313,7 @@ pub(super) fn consolidate_slice(
     if let Some((slot, cells, mapping)) = wider {
         let mut guard = slot.lock();
         if let Some(e) = guard.as_mut() {
-            let all: Vec<&[ElementId]> = cells.iter().map(|c| &**c).collect();
+            let all: Vec<&[ElementId]> = cells.iter().collect();
             let wide = crate::slice::Slice::new(dims, &all);
             if let Some(values) =
                 reuse_slice(model, cube, compiled, dims, &wide, &all, e, version, &deps, structure, stamp)?

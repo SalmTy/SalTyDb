@@ -549,6 +549,24 @@ pub(crate) fn update_budget(slice_cells: usize) -> usize {
 
 /// Slices kept per cube.
 const SLICES: usize = 8;
+
+/// The budget of every cube's caches together, in bytes (`Server.CacheMemoryMb`;
+/// 0: none set): a slice that alone would take more than an eighth of it
+/// is worked out and not kept (memory audit 1: kept, it pushed every other
+/// cache of its cube out at the next check of the budget, and itself
+/// after, to be worked out again at its next asking).
+static CACHE_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the budget of every cube's caches together (see `CACHE_BUDGET`).
+pub fn set_cache_budget(bytes: usize) {
+    CACHE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// About the bytes a kept slice of `cells` cells of `arity` elements
+/// holds at least: its cells, their sums, and its tables.
+fn slice_bytes(cells: usize, arity: usize) -> usize {
+    cells.saturating_mul(arity * std::mem::size_of::<ElementId>() + 16 + 48)
+}
 /// Rule slices with more non-zero leaves than this keep no leaf values
 /// (they are recomputed instead of updated).
 pub(crate) const SLICE_LEAVES: usize = 1 << 20;
@@ -558,9 +576,45 @@ pub(crate) const SLICE_LEAVES: usize = 1 << 20;
 /// repeating it).
 pub(crate) type Slot = std::sync::Arc<parking_lot::Mutex<Option<SliceEntry>>>;
 
+/// A kept slice's cells, end to end in one shared allocation (memory audit
+/// 1: they were a boxed key each, a pointer and an allocation per cell
+/// beside its ids, and copied whole for every slice found to contain the
+/// cells asked for).
+#[derive(Clone)]
+pub(crate) struct Targets {
+    flat: Arc<[ElementId]>,
+    arity: usize,
+    len: usize,
+}
+
+impl Targets {
+    fn of(targets: &[&[ElementId]]) -> Targets {
+        let arity = targets.first().map_or(0, |t| t.len());
+        let flat: Arc<[ElementId]> = targets.iter().flat_map(|t| t.iter().copied()).collect();
+        Targets { flat, arity, len: targets.len() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The cells, in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[ElementId]> {
+        self.flat.chunks_exact(self.arity.max(1)).take(self.len)
+    }
+
+    fn same(&self, targets: &[&[ElementId]]) -> bool {
+        self.len == targets.len() && self.iter().zip(targets).all(|(a, b)| a == *b)
+    }
+
+    fn bytes(&self) -> usize {
+        16 + self.flat.len() * std::mem::size_of::<ElementId>()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SliceCache {
-    slots: Vec<(Vec<Box<[ElementId]>>, u64, Slot)>,
+    slots: Vec<(Targets, u64, Slot)>,
     /// Grids of totals none of whose leaves a rule gives: the structure
     /// they were found so under, their number, their cells end to end,
     /// and the state of the data they were last asked for at.
@@ -594,10 +648,10 @@ impl SliceCache {
     /// being worked out now is counted without them (its lock is not
     /// waited for: see `held`).
     pub(crate) fn bytes(&self, arity: usize) -> usize {
-        use crate::heap::{boxed, vec};
+        use crate::heap::vec;
         let mut bytes = vec(&self.slots) + vec(&self.stored);
         for (targets, _, slot) in &self.slots {
-            bytes += vec(targets) + boxed::<ElementId>(targets.len(), arity);
+            bytes += targets.bytes();
             if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.as_ref()) {
                 bytes += vec(&e.deps) + vec(&e.sums);
                 bytes += e.leaves.as_ref().map_or(0, |l| l.bytes(arity));
@@ -666,15 +720,15 @@ impl SliceCache {
         &mut self,
         targets: &[&[ElementId]],
         structure: u64,
-    ) -> Option<(Slot, Vec<Box<[ElementId]>>, Vec<usize>)> {
+    ) -> Option<(Slot, Targets, Vec<usize>)> {
         // Per candidate: its cells by address, each requested cell looked
         // up once (not searched for among all the slice's cells).
         let first = targets.first()?;
         let (found, mapping) = self.slots.iter().enumerate().find_map(|(i, (t, s, _))| {
-            if *s != structure || t.len() < targets.len() || !t.iter().any(|a| &**a == *first) {
+            if *s != structure || t.len() < targets.len() || !t.iter().any(|a| a == *first) {
                 return None;
             }
-            let at: rustc_hash::FxHashMap<&[ElementId], usize> = t.iter().enumerate().map(|(j, a)| (&**a, j)).collect();
+            let at: rustc_hash::FxHashMap<&[ElementId], usize> = t.iter().enumerate().map(|(j, a)| (a, j)).collect();
             let mapping: Option<Vec<usize>> = targets.iter().map(|x| at.get(x).copied()).collect();
             Some((i, mapping?))
         })?;
@@ -686,9 +740,7 @@ impl SliceCache {
 
     /// The slot kept for exactly these cells, if any.
     pub(crate) fn exact(&mut self, targets: &[&[ElementId]], structure: u64) -> Option<Slot> {
-        let i = self.slots.iter().position(|(t, s, _)| {
-            *s == structure && t.len() == targets.len() && t.iter().zip(targets).all(|(a, b)| &**a == *b)
-        })?;
+        let i = self.slots.iter().position(|(t, s, _)| *s == structure && t.same(targets))?;
         let slot = self.slots.remove(i);
         let out = slot.2.clone();
         self.slots.push(slot);
@@ -697,9 +749,7 @@ impl SliceCache {
 
     /// The slot for these cells (created empty when new).
     pub(crate) fn slot(&mut self, targets: &[&[ElementId]], structure: u64) -> Slot {
-        let found = self.slots.iter().position(|(t, s, _)| {
-            *s == structure && t.len() == targets.len() && t.iter().zip(targets).all(|(a, b)| &**a == *b)
-        });
+        let found = self.slots.iter().position(|(t, s, _)| *s == structure && t.same(targets));
         if let Some(i) = found {
             // Most recently used last.
             let slot = self.slots.remove(i);
@@ -707,11 +757,17 @@ impl SliceCache {
             self.slots.push(slot);
             return out;
         }
+        let slot: Slot = Default::default();
+        let budget = CACHE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        let arity = targets.first().map_or(0, |t| t.len());
+        if budget > 0 && slice_bytes(targets.len(), arity) > budget / 8 {
+            // (Worked out in a slot of its own, kept by nothing.)
+            return slot;
+        }
         if self.slots.len() >= SLICES {
             self.slots.remove(0);
         }
-        let slot: Slot = Default::default();
-        self.slots.push((targets.iter().map(|t| Box::<[ElementId]>::from(*t)).collect(), structure, slot.clone()));
+        self.slots.push((Targets::of(targets), structure, slot.clone()));
         slot
     }
 }
@@ -719,6 +775,22 @@ impl SliceCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slice that alone would take more than an eighth of the caches'
+    /// budget is not kept; one within it is.
+    #[test]
+    fn slices_too_large_for_the_budget_are_not_kept() {
+        let cells: Vec<Vec<ElementId>> = (0..1000u32).map(|i| vec![i, 1, 2]).collect();
+        let targets: Vec<&[ElementId]> = cells.iter().map(|c| &c[..]).collect();
+        let mut cache = SliceCache::default();
+        set_cache_budget(8 * slice_bytes(999, 3));
+        cache.slot(&targets, 1);
+        assert!(cache.exact(&targets, 1).is_none());
+        set_cache_budget(8 * slice_bytes(1000, 3));
+        cache.slot(&targets, 1);
+        assert!(cache.exact(&targets, 1).is_some());
+        set_cache_budget(0);
+    }
 
     /// Leaf values are kept and let go of by their coordinates, whether
     /// the coordinates pack into one number or not (seven positions of

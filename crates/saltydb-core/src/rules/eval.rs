@@ -185,7 +185,8 @@ pub fn read(
     if SCRATCH_USED.with(Cell::get) {
         let hit = SCRATCH.with(|s| {
             let s = s.borrow();
-            s.cells.iter().find_map(|g| g.get(&address).and_then(|c| c.get(coords).copied()))
+            let key = MemoKey::of(coords);
+            s.cells.iter().find_map(|g| g.get(&address).and_then(|c| c.get(&key).copied()))
         });
         if let Some((v, ruled)) = hit {
             return Ok((CellValue::Number(v), ruled));
@@ -213,7 +214,7 @@ pub fn read(
                     s.cells[0].clear();
                     s.cells_len = 0;
                 }
-                s.cells[0].entry(address).or_default().insert(coords.into(), (*v, *ruled));
+                s.cells[0].entry(address).or_default().insert(MemoKey::of(coords), (*v, *ruled));
                 s.cells_len += 1;
             });
             SCRATCH_USED.with(|u| u.set(true));
@@ -527,7 +528,7 @@ thread_local! {
     /// Cells read through `DB` at a snapshot version, per (cube, version):
     /// a snapshot's data never changes, and rules read the same cells of
     /// lookup cubes over and over.
-    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<Box<[ElementId]>, CellValue>>> =
+    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<MemoKey, CellValue>>> =
         std::cell::RefCell::new(FxHashMap::default());
 }
 
@@ -586,7 +587,8 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
     // (By the cube's own number, not its address: a cube made again where
     // a dropped one was, with the same versions, is another cube.)
     let key = (instance as usize, version);
-    if let Some(v) = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(coords).cloned())) {
+    let cell = MemoKey::of(coords);
+    if let Some(v) = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned())) {
         return Ok(v);
     }
     let v = read_cell(model, cube, coords)?;
@@ -598,7 +600,7 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
         if m.values().map(FxHashMap::len).sum::<usize>() >= SNAPSHOT_READS_LIMIT || m.len() >= 64 {
             m.clear();
         }
-        m.entry(key).or_default().insert(coords.into(), v.clone());
+        m.entry(key).or_default().insert(cell, v.clone());
     });
     Ok(v)
 }

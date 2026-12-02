@@ -609,7 +609,9 @@ pub(super) struct Kernel<'a> {
     pub(super) gave_up: Cell<bool>,
     /// Consolidated cells summed so far (a rule reading a total reads the
     /// same total for every leaf).
-    pub(super) sums: std::cell::RefCell<FxHashMap<Box<[ElementId]>, f64>>,
+    /// (Keyed as the memo is: an address of up to six elements in the key
+    /// itself, not boxed: memory audit 8.)
+    pub(super) sums: std::cell::RefCell<FxHashMap<MemoKey, f64>>,
     /// Where each stored-cell reference of the rules last found its cell:
     /// leaves are evaluated in key order, so the next one is near.
     pub(super) cursors: std::cell::RefCell<FxHashMap<usize, crate::store::ReadCursor>>,
@@ -650,7 +652,7 @@ pub(super) struct Kernel<'a> {
 pub(super) struct KeptCells {
     pub(super) key: (u64, u64, u64),
     pub(super) memo: Shards<MemoKey>,
-    pub(super) sums: Shards<Box<[ElementId]>>,
+    pub(super) sums: Shards<MemoKey>,
     pub(super) len: std::sync::atomic::AtomicUsize,
 }
 
@@ -680,7 +682,11 @@ pub(crate) fn kept_cells_bytes(slot: &Option<Box<dyn std::any::Any + Send>>, ari
             .iter()
             .map(|m| {
                 let m = m.read();
-                map(&m) + boxed::<ElementId>(m.len(), arity)
+                let large = match arity > 6 {
+                    true => m.keys().filter(|key| matches!(key, MemoKey::Large(_))).count(),
+                    false => 0,
+                };
+                map(&m) + boxed::<ElementId>(large, arity)
             })
             .sum();
         std::mem::size_of::<KeptCells>() + memo + sums
@@ -750,6 +756,11 @@ impl Drop for Kernel<'_> {
         let [memo, older] = std::mem::take(&mut *self.memo.borrow_mut());
         let sums = std::mem::take(&mut *self.sums.borrow_mut());
         let n = memo.len() + older.len() + sums.len();
+        // (More than a cube keeps: not taken in whole, which held it past its
+        // bound until the next kernel; memory audit 8.)
+        if n > KEPT_CELLS {
+            return;
+        }
         // The cells of this snapshot (others are let go: started afresh).
         let shared = self.tables.cube.with_kernel_cells(|slot| {
             let current = slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).filter(|c| c.key == key);
@@ -765,6 +776,19 @@ impl Drop for Kernel<'_> {
         shared.len.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         shared.memo.extend(memo.into_iter().chain(older));
         shared.sums.extend(sums);
+    }
+}
+
+impl Kernel<'_> {
+    /// Remembers a consolidated cell's value for the rest of the run;
+    /// started afresh past as many as the memo holds (memory audit 8: the
+    /// sums of a run had no bound).
+    fn keep_sum(&self, coords: &[ElementId], v: f64) {
+        let mut sums = self.sums.borrow_mut();
+        if sums.len() >= KERNEL_MEMO_CELLS {
+            sums.clear();
+        }
+        sums.insert(MemoKey::of(coords), v);
     }
 }
 
@@ -802,8 +826,7 @@ impl<'a> Kernel<'a> {
                 slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).filter(|c| c.key == key).cloned()
             })
         });
-        let (memo, memo_len, sums): ([FxHashMap<MemoKey, f64>; 2], usize, FxHashMap<Box<[ElementId]>, f64>) =
-            Default::default();
+        let (memo, memo_len, sums): ([FxHashMap<MemoKey, f64>; 2], usize, FxHashMap<MemoKey, f64>) = Default::default();
         // (The clock starts past 0 when cells are remembered: they are looked up.)
         let reads = u64::from(shared.is_some());
         Kernel {
@@ -868,7 +891,7 @@ impl<'a> Kernel<'a> {
             given
         };
         if let Some(v) = given {
-            self.sums.borrow_mut().insert(coords.into(), v);
+            self.keep_sum(coords, v);
         }
         Some(given)
     }
@@ -876,7 +899,8 @@ impl<'a> Kernel<'a> {
     /// The value of a consolidated cell: its leaves (rules included) with
     /// their weights, summed once per cell.
     pub(super) fn consolidated(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> Option<f64> {
-        if let Some(v) = self.sums.borrow().get(coords).copied().or_else(|| self.shared_hit(|s| s.sums.get(coords))) {
+        let key = MemoKey::of(coords);
+        if let Some(v) = self.sums.borrow().get(&key).copied().or_else(|| self.shared_hit(|s| s.sums.get(&key))) {
             return Some(v);
         }
         if let Some(v) = self.given(all, coords, depth)? {
@@ -896,7 +920,7 @@ impl<'a> Kernel<'a> {
                 return None;
             }
             if let Some(v) = self.tables.fetched.read().get(coords).copied() {
-                self.sums.borrow_mut().insert(coords.into(), v);
+                self.keep_sum(coords, v);
                 return Some(v);
             }
             if all.defer && self.compiled.is_some() && self.large_read.get() >= KERNEL_FETCH_AFTER {
@@ -908,12 +932,12 @@ impl<'a> Kernel<'a> {
             let CellValue::Number(v) = read_cell(self.tables.model, self.tables.cube, coords).ok()? else {
                 return None;
             };
-            self.sums.borrow_mut().insert(coords.into(), v);
+            self.keep_sum(coords, v);
             return Some(v);
         }
         if self.compiled.is_none() {
             if let Some(v) = self.tables.summed.read().get(coords).copied() {
-                self.sums.borrow_mut().insert(coords.into(), v);
+                self.keep_sum(coords, v);
                 return Some(v);
             }
         }
@@ -980,7 +1004,7 @@ impl<'a> Kernel<'a> {
             }
         }
         let sum = sum.value();
-        self.sums.borrow_mut().insert(coords.into(), sum);
+        self.keep_sum(coords, sum);
         if self.compiled.is_none() {
             self.tables.summed.write().insert(coords.into(), sum);
         }

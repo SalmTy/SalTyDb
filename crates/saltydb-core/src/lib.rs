@@ -17,6 +17,7 @@ pub mod drill;
 pub mod error;
 pub mod executor;
 mod heap;
+pub(crate) mod keymap;
 pub(crate) use saltydb_store::mapped;
 pub mod mdx;
 pub mod model;

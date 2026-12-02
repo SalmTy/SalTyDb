@@ -162,7 +162,9 @@ const MEMO_CELLS: usize = 1 << 21;
 const ELEMENT_VALUES: usize = 1 << 22;
 
 /// Values of rule cells per cube (by address), and whether a rule gave them.
-type Memo = FxHashMap<usize, FxHashMap<Box<[ElementId]>, (f64, bool)>>;
+/// (A cell keyed as the kernels' memo is: an address of up to six elements
+/// in the key itself, not boxed: memory audit 10.)
+type Memo = FxHashMap<usize, FxHashMap<kernel::MemoKey, (f64, bool)>>;
 
 /// What the evaluation in progress on a thread has worked out so far.
 #[derive(Default)]

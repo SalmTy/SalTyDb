@@ -74,7 +74,7 @@ pub struct Cube {
     /// times brought up to date), to bring up to date from the cells
     /// changed since instead of summing their leaves again. (The sum with
     /// the digits it keeps beyond its value: see `Sum::settled`.)
-    latest: Mutex<FxHashMap<Box<[ElementId]>, (u64, u64, Sum, u32)>>,
+    latest: Mutex<crate::keymap::KeyMap<(u64, u64, Sum, u32)>>,
     /// The same for consolidations of a cube with rules.
     rule_latest: Mutex<RuleLatests>,
     /// Recent numeric changes (to bring cached slices up to date).
@@ -96,6 +96,10 @@ pub struct Cube {
     /// (the rule engine's; see `rules::KeptCells`). Kept with the cube: it
     /// goes when the cube does.
     kernel_cells: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// `kernel_cells` holds something: the next write lets it go (it is
+    /// of a version of the cube no later reader asks for; memory audit 8:
+    /// an idle cube kept its last query's cells for good).
+    kernel_held: std::sync::atomic::AtomicBool,
     /// The tick of the cache clock (`CACHE_TICK`) at which a cache of the
     /// cube was last used: the cubes used longest ago give up their caches
     /// first when they hold more together than the budget allows.
@@ -105,6 +109,12 @@ pub struct Cube {
 /// The clock caches are stamped with when they are used (see
 /// [`Cube::kept_used`]); moved on by whoever enforces the budget.
 static CACHE_TICK: AtomicU64 = AtomicU64::new(1);
+
+/// Sets the budget of every cube's caches together (`Server.CacheMemoryMb`,
+/// in bytes; 0: none): a slice too large for it is not kept.
+pub fn set_cache_budget(bytes: usize) {
+    crate::slice::set_cache_budget(bytes);
+}
 
 /// Moves the cache clock on (once per round of the budget's keeper).
 pub fn tick_caches() {
@@ -356,7 +366,7 @@ const CACHE_STATES: usize = 8;
 /// first when the cache is full.
 #[derive(Default)]
 struct Versioned {
-    slots: Vec<((u64, u64), FxHashMap<Box<[ElementId]>, f64>)>,
+    slots: Vec<((u64, u64), crate::keymap::KeyMap<f64>)>,
     entries: usize,
 }
 
@@ -367,12 +377,7 @@ impl Versioned {
 
     /// Bytes held, for keys of `arity` elements.
     fn bytes(&self, arity: usize) -> usize {
-        crate::heap::vec(&self.slots)
-            + self
-                .slots
-                .iter()
-                .map(|(_, m)| crate::heap::map(m) + crate::heap::boxed::<ElementId>(m.len(), arity))
-                .sum::<usize>()
+        crate::heap::vec(&self.slots) + self.slots.iter().map(|(_, m)| m.bytes(arity)).sum::<usize>()
     }
 
     fn get(&self, state: (u64, u64), coords: &[ElementId]) -> Option<f64> {
@@ -382,14 +387,14 @@ impl Versioned {
     /// The values of several cells at a state (the state found once).
     fn get_many(&self, state: (u64, u64), cells: &[&[ElementId]], out: &mut Vec<Option<f64>>) {
         match self.slots.iter().rev().find(|(s, _)| *s == state) {
-            Some((_, m)) => out.extend(cells.iter().map(|c| m.get(*c).copied())),
+            Some((_, m)) => out.extend(cells.iter().map(|c| m.get(c).copied())),
             None => out.extend(cells.iter().map(|_| None)),
         }
     }
 
     fn put(&mut self, state: (u64, u64), coords: &[ElementId], value: f64, limit: usize) {
         let slot = self.slot_for(state, limit);
-        if self.slots[slot].1.insert(coords.into(), value).is_none() {
+        if self.slots[slot].1.insert(coords, value).is_none() {
             self.entries += 1;
         }
     }
@@ -408,7 +413,7 @@ impl Versioned {
             if self.entries >= limit {
                 slot = self.slot_for(state, limit);
             }
-            if self.slots[slot].1.insert(coords.into(), value).is_none() {
+            if self.slots[slot].1.insert(coords, value).is_none() {
                 self.entries += 1;
             }
             taken += 1;
@@ -430,7 +435,7 @@ impl Versioned {
         match self.slots.iter().position(|(s, _)| *s == state) {
             Some(i) => i,
             None => {
-                self.slots.push((state, FxHashMap::default()));
+                self.slots.push((state, Default::default()));
                 self.slots.len() - 1
             }
         }
@@ -554,7 +559,7 @@ impl Cube {
             moved: None,
             rule_cache: Mutex::new(Versioned::default()),
             pages: Mutex::new(None),
-            latest: Mutex::new(FxHashMap::default()),
+            latest: Mutex::new(Default::default()),
             rule_latest: Mutex::new(RuleLatests::default()),
             changes: Mutex::new(crate::slice::RecentChanges::default()),
             lists_writes: std::sync::atomic::AtomicBool::new(false),
@@ -563,6 +568,7 @@ impl Cube {
             layout_checked: Arc::new(Mutex::new(Vec::new())),
             relaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             kernel_cells: Mutex::new(None),
+            kernel_held: std::sync::atomic::AtomicBool::new(false),
             used_tick: AtomicU64::new(0),
             shard: AtomicU32::new(0),
             commit: Mutex::new(()),
@@ -848,7 +854,12 @@ impl Cube {
     /// What rule kernels left with the cube (see `kernel_cells`), to read
     /// or change under its lock.
     pub(crate) fn with_kernel_cells<R>(&self, f: impl FnOnce(&mut Option<Box<dyn std::any::Any + Send>>) -> R) -> R {
-        f(&mut self.kernel_cells.lock())
+        let mut slot = self.kernel_cells.lock();
+        let out = f(&mut slot);
+        if slot.is_some() {
+            self.kernel_held.store(true, Ordering::Relaxed);
+        }
+        out
     }
 
     /// The version of this thread's snapshot of the cube, if any.
@@ -1115,7 +1126,7 @@ impl Cube {
                 }
                 // Kept unless a newer version got there first.
                 if latest.get(coords).is_none_or(|(s, v, ..)| *s != state.0 || *v < state.1) {
-                    latest.insert(coords.into(), (state.0, state.1, sum.normalized(), updates));
+                    latest.insert(coords, (state.0, state.1, sum.normalized(), updates));
                 }
                 value
             }
@@ -1159,7 +1170,7 @@ impl Cube {
                     && l.deps.iter().zip(value.deps.iter()).all(|(was, is)| was <= is))
         };
         if latest.get(coords).is_none_or(|l| l.structure != value.structure || newer(l)) {
-            latest.insert(coords.into(), value);
+            latest.insert(coords, value);
         }
     }
 
@@ -1720,6 +1731,9 @@ impl Cube {
         let filter_due = store.filter_rebuild_due();
         drop(changes);
         drop(cells);
+        if self.kernel_held.load(Ordering::Relaxed) && self.kernel_held.swap(false, Ordering::Relaxed) {
+            *self.kernel_cells.lock() = None;
+        }
         if due {
             self.start_merge_worker();
         }
@@ -2227,19 +2241,25 @@ impl Cube {
     /// totals kept (as last computed, to bring up to date, and by state),
     /// slices and what rule kernels left (memory audit 1, 2, 8).
     pub fn kept_bytes(&self) -> usize {
+        self.kept_parts().iter().map(|(_, b)| b).sum()
+    }
+
+    /// What each kind of the cube's caches holds, in bytes (measurements).
+    #[doc(hidden)]
+    pub fn kept_parts(&self) -> [(&'static str, usize); 6] {
         // (Worked out from the maps' capacities and the cube's arity, each
         // key a cell's coordinates: no entry is visited. A flat 90 bytes an
         // entry said 1.2 to 3.2 times what the caches held.)
         let arity = self.dimensions.len();
-        let consolidations = self.cache.lock().bytes(arity) + self.rule_cache.lock().bytes(arity);
-        let latest = {
-            let l = self.latest.lock();
-            crate::heap::map(&l) + crate::heap::boxed::<ElementId>(l.len(), arity)
-        };
-        let rule_latest = self.rule_latest.lock().bytes(arity);
-        let slices = self.slices.lock().bytes(arity);
-        let kernel = crate::rules::kept_cells_bytes(&self.kernel_cells.lock(), arity);
-        consolidations + latest + rule_latest + slices + kernel
+        let latest = self.latest.lock().bytes(arity);
+        [
+            ("consolidations", self.cache.lock().bytes(arity)),
+            ("rule consolidations", self.rule_cache.lock().bytes(arity)),
+            ("kept totals", latest),
+            ("kept rule totals", self.rule_latest.lock().bytes(arity)),
+            ("slices", self.slices.lock().bytes(arity)),
+            ("kernel cells", crate::rules::kept_cells_bytes(&self.kernel_cells.lock(), arity)),
+        ]
     }
 
     /// Lets every cache of the cube go (they are worked out again as they
@@ -2250,7 +2270,7 @@ impl Cube {
         // (Emptied maps keep their tables: replaced, they let them go. A
         // cube told to give its caches up kept the tables of its kept
         // totals, some 60 MB for a million of them.)
-        *self.latest.lock() = FxHashMap::default();
+        *self.latest.lock() = Default::default();
         *self.rule_latest.lock() = RuleLatests::default();
         *self.slices.lock() = crate::slice::SliceCache::default();
         *self.kernel_cells.lock() = None;
@@ -2464,7 +2484,7 @@ pub(crate) fn is_private_version(version: u64) -> bool {
 /// versions of the cubes its rules read that the last of them was of.
 #[derive(Default)]
 pub(crate) struct RuleLatests {
-    map: FxHashMap<Box<[ElementId]>, RuleLatest>,
+    map: crate::keymap::KeyMap<RuleLatest>,
     deps: Option<Arc<[u64]>>,
 }
 
@@ -2472,9 +2492,7 @@ impl RuleLatests {
     /// Bytes held, for keys of `arity` elements. (The dependencies an
     /// entry names are the map's own, shared.)
     fn bytes(&self, arity: usize) -> usize {
-        crate::heap::map(&self.map)
-            + crate::heap::boxed::<ElementId>(self.map.len(), arity)
-            + self.deps.as_ref().map_or(0, |d| 16 + d.len() * 8)
+        self.map.bytes(arity) + self.deps.as_ref().map_or(0, |d| 16 + d.len() * 8)
     }
 }
 

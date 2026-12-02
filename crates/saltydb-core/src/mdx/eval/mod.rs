@@ -681,7 +681,7 @@ pub struct Evaluator<'a> {
     /// Cells worked out by calculated members, by their context; no more
     /// than `CELL_MEMO` (memory audit 16: one entry per calculated cell,
     /// some 250 bytes, without a bound).
-    cache: rustc_hash::FxHashMap<Vec<Mem>, V>,
+    cache: rustc_hash::FxHashMap<Box<[Mem]>, V>,
     depth: usize,
     /// Whether the tuples `sparse_non_empty` last gave are exactly the
     /// non-empty ones (a cube without rules, every member a leaf: each
@@ -2067,7 +2067,7 @@ impl<'a> Evaluator<'a> {
             }
         };
         if self.collecting.is_none() && self.cache.len() < CELL_MEMO {
-            self.cache.insert(coords.to_vec(), v.clone());
+            self.cache.insert(coords.into(), v.clone());
         }
         Ok(v)
     }

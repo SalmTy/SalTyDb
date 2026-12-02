@@ -142,6 +142,8 @@ fn held(db: &Database) -> (usize, usize) {
     let c = model.cube("C").unwrap().clone();
     drop(model);
     let said = c.kept_bytes();
+    let parts: Vec<String> = c.kept_parts().iter().filter(|(_, b)| *b > 0).map(|(n, b)| format!("{n} {b}")).collect();
+    println!("    ({})", parts.join(", "));
     let before = LIVE.load(Ordering::Relaxed);
     c.drop_kept();
     let after = LIVE.load(Ordering::Relaxed);
