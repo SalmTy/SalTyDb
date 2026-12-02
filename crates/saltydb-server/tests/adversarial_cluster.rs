@@ -293,7 +293,12 @@ fn writers(
                         let mut last = 0;
                         let mut n = 0;
                         let region = format!("R{i}");
-                        while !stop.load(Ordering::Relaxed) {
+                        let began = Instant::now();
+                        // A writer told to stop before any write was made
+                        // (elections and moves can take the whole time on a
+                        // slow machine) goes on until one is, for a while.
+                        while !stop.load(Ordering::Relaxed) || (last == 0 && began.elapsed() < Duration::from_secs(60))
+                        {
                             n += 1;
                             match nodes[i].write(cube, &region, "Sales", n as f64) {
                                 204 => last = n,
