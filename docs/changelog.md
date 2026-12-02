@@ -1065,3 +1065,10 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
 * Reads are admitted without the server's admission lock: their count is atomic, and a read that
   ends takes the lock only when writes wait for a place (every read request passed through the
   one mutex twice).
+* A total of a cube with rules that rules of another cube read, of 4,096 leaf combinations or
+  more, is taken from what its cube keeps as a value brought up to date after writes is worked
+  out: as the cells were, the value kept for the version they were at (the leaves as they were
+  are evaluated first, before the total is brought forward); as they are, read as any read of it
+  is. An allocation dividing each leaf by a world total of revenue walked the total's 23,000
+  rule leaves twice after one cell of the sales was written: a margin read through it after the
+  write, 30 ms to 3.7.

@@ -29,6 +29,9 @@ pub(super) const KERNEL_BLOCK: usize = 1 << 18;
 pub(super) const KERNEL_DEPTH: u32 = 16_384;
 /// Rule cells a kernel remembers per generation (see `MEMO_CELLS`).
 pub(super) const KERNEL_MEMO_CELLS: usize = 1 << 20;
+/// Totals of a cube with rules of this many leaf combinations or more are
+/// taken from what the cube keeps when it can (see `Kernel::kept_total`).
+pub(super) const KEPT_TOTAL_CELLS: u128 = 4096;
 /// Largest dimension a kernel keeps per-element tables for.
 pub(super) const KERNEL_TABLE_ELEMENTS: usize = 1 << 22;
 
@@ -77,6 +80,8 @@ pub(super) struct KernelSource {
     pub(super) detached: crate::store::DetachedView,
     /// Cells as they were (see `KernelSet::new`).
     pub(super) before: Option<Arc<crate::store::Overlay>>,
+    /// The version they were at, with `before`.
+    pub(super) then: Option<u64>,
 }
 
 /// Most other cubes kernels follow `DB` references into.
@@ -106,6 +111,7 @@ pub(super) fn kernel_sources(model: &Model, cube: &Cube, compiled: &Compiled) ->
             dims: dims.to_vec(),
             detached: other.detached_view(),
             before: None,
+            then: None,
         });
     }
     out
@@ -125,6 +131,9 @@ pub(super) struct KernelTables<'a> {
     /// Cells as they were, written over the view (to evaluate leaves as of
     /// an earlier version).
     pub(super) before: Option<&'a Arc<crate::store::Overlay>>,
+    /// The version of the cube those cells are of, when known (a cube the
+    /// rules lead to: see `Kernel::kept_total`).
+    pub(super) then: Option<u64>,
     pub(super) values: FxHashMap<u64, ValueTable<'a>>,
     /// `DB` references a kernel can follow, by node address.
     pub(super) db: FxHashMap<usize, DbPlan<'a>>,
@@ -182,7 +191,9 @@ impl<'a> KernelSet<'a> {
         for s in sources {
             let compiled = s.compiled.as_deref().and_then(|c| c.as_ref().ok());
             let was = before.and(s.before.as_ref());
-            tables.push(KernelTables::new(model, &s.cube, compiled, &s.dims, &s.detached, was));
+            let mut t = KernelTables::new(model, &s.cube, compiled, &s.dims, &s.detached, was);
+            t.then = was.and(s.then);
+            tables.push(t);
         }
         let names: Vec<(NameKey, usize)> =
             tables.iter().enumerate().map(|(i, t)| (NameKey::new(t.cube.name()), i)).collect();
@@ -256,6 +267,7 @@ impl<'a> KernelTables<'a> {
             dims,
             detached,
             before,
+            then: None,
             values: FxHashMap::default(),
             db: FxHashMap::default(),
             foreign: FxHashMap::default(),
@@ -783,6 +795,45 @@ impl Kernel<'_> {
     /// Remembers a consolidated cell's value for the rest of the run;
     /// started afresh past as many as the memo holds (memory audit 8: the
     /// sums of a run had no bound).
+    /// A large total of a cube with rules from what the cube keeps of it,
+    /// not walked leaf by leaf. As the cells were: the value kept for the
+    /// version they were at, when the cubes its rules read are as they
+    /// were then. As they are: read as any read of it is, when a value is
+    /// kept to be brought up to date. (Each leaf of an allocation divides
+    /// by a world total of revenue: after one cell of the sales was
+    /// written, the leaves' values now and then walked its 23,000 rule
+    /// leaves twice, 25 ms of a 30 ms read, where the total kept is brought
+    /// up to date from the one cell.)
+    fn kept_total(&self, coords: &[ElementId]) -> Option<f64> {
+        let (t, compiled) = (self.tables, self.compiled?);
+        if !t.local {
+            return None;
+        }
+        let known = t.cube.rule_latest_get(coords)?;
+        if known.structure != rules_structure(t.model, t.cube, compiled) {
+            return None;
+        }
+        let value = match (t.before, t.then) {
+            (Some(_), Some(then)) => {
+                let same = known.version == then && *known.deps == *dependency_versions(t.model, t.cube, compiled);
+                same.then(|| known.sum.value())?
+            }
+            (Some(_), None) => return None,
+            // (Read at the thread's snapshot, which the kernels' cells are
+            // of; kernels on threads of their own have none.)
+            (None, _) => {
+                if t.detached.has_overlay() || t.cube.snapshot_version().is_none() {
+                    return None;
+                }
+                match read_cell(t.model, t.cube, coords).ok()? {
+                    CellValue::Number(v) => v,
+                    _ => return None,
+                }
+            }
+        };
+        value.is_finite().then_some(value)
+    }
+
     fn keep_sum(&self, coords: &[ElementId], v: f64) {
         let mut sums = self.sums.borrow_mut();
         if sums.len() >= KERNEL_MEMO_CELLS {
@@ -910,6 +961,12 @@ impl<'a> Kernel<'a> {
         let weights: Vec<crate::dimension::LeafWeights> =
             self.dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
         let cells = weights.iter().fold(1u128, |a, w| a.saturating_mul(w.len() as u128));
+        if cells >= KEPT_TOTAL_CELLS {
+            if let Some(v) = self.kept_total(coords) {
+                self.keep_sum(coords, v);
+                return Some(v);
+            }
+        }
         if cells > KERNEL_SUM_CELLS || (all.slice_totals && cells > SLICE_TOTAL_CELLS) {
             // Too many leaves to walk one by one (a ledger line reading the
             // sales of every product and customer: 8.4M of them, a few

@@ -549,3 +549,68 @@ fn writers_at_once() {
         }
     }
 }
+
+/// Totals brought up to date after writes, through large totals of other
+/// cubes taken from what those keep (as they were and as they are), give
+/// what the same totals worked out afresh give.
+#[test]
+fn totals_after_writes_match_totals_worked_out_afresh() {
+    let s = Sizes { per_territory: 12, per_family: 40, users: 4, seconds: 0.0 };
+    let dir = tempfile::tempdir().unwrap();
+    let db = build(&dir.path().join("updated"), &s);
+    let texts: Vec<String> = (0..3)
+        .flat_map(|t| {
+            [
+                format!(
+                    "SELECT {{[SumM].[SumM].[Margin], [SumM].[SumM].[Overhead]}} ON 0 FROM [Summary] \
+                     WHERE ([Region].[Region].[T{t}], [Version].[Version].[Forecast], [Month].[Month].[Year])"
+                ),
+                format!(
+                    "SELECT {{[AllocM].[AllocM].[Share], [AllocM].[AllocM].[Allocated]}} ON 0, \
+                     {{[Region].[Region].[T{t}].Children}} ON 1 FROM [Alloc] \
+                     WHERE ([Version].[Version].[Forecast], [Month].[Month].[M01])"
+                ),
+            ]
+        })
+        .collect();
+    let values = |db: &Database| -> Vec<Vec<f64>> {
+        texts
+            .iter()
+            .map(|t| {
+                let q = mdx::parse_query(t).unwrap();
+                let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &saltydb_core::mdx::AllowAll).unwrap();
+                (0..r.cells.len()).map(|i| r.cells.value(i).and_then(|v| v.as_number()).unwrap_or(f64::NAN)).collect()
+            })
+            .collect()
+    };
+    let write = |db: &Database, n: usize| {
+        let model = db.model();
+        let at = [region(n % 3, n), product(n % 12, n), "Forecast".to_string(), month(n % 2), "Units".to_string()];
+        let coords = model
+            .resolve(model.cube("Sales").unwrap(), &at.iter().map(|x| x.as_str().into()).collect::<Vec<_>>())
+            .unwrap();
+        drop(model);
+        db.execute(vec![Op::WriteCells {
+            cube: "Sales".into(),
+            cells: vec![CellWrite { coords, value: CellValue::Number(3.0 + n as f64 * 11.0) }],
+        }])
+        .unwrap();
+    };
+    // Read after every write: each total brought up to date from the one
+    // before (a mistake in one is carried into every later one).
+    values(&db);
+    for n in 0..8 {
+        write(&db, n);
+        values(&db);
+    }
+    let updated = values(&db);
+    // The same model and writes, read once at the end.
+    let fresh = build(&dir.path().join("fresh"), &s);
+    for n in 0..8 {
+        write(&fresh, n);
+    }
+    let afresh = values(&fresh);
+    for (a, b) in updated.iter().flatten().zip(afresh.iter().flatten()) {
+        assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{a} brought up to date, {b} afresh");
+    }
+}

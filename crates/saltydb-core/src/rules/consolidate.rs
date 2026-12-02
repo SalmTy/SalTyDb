@@ -1795,6 +1795,7 @@ pub(super) fn leaf_differences(
         let Some((set, cells)) = changes_between(&src.cube, *was, *is, src.dims.len()) else { return Ok(None) };
         added.insert(src.cube.instance() as usize, Arc::new(set));
         src.before = Some(cells);
+        src.then = Some(*was);
     }
     let mut differences = Vec::new();
     if !added.is_empty() {
@@ -1814,7 +1815,11 @@ pub(super) fn leaf_differences(
         let tables_before = KernelSet::new(model, cube, compiled, dims, &now, &sources, Some(&before));
         let (is, was) = (Kernels::new(&tables), Kernels::new(&tables_before));
         for leaf in leaves.iter() {
-            let (Some(new), Some(old)) = (is.leaf(&leaf, 0), was.leaf(&leaf, 0)) else { return Ok(None) };
+            // (As it was first: a large total read as it is is brought up
+            // to date in what the cube keeps, and the value kept for the
+            // version before, which the leaf as it was reads, is gone.)
+            let old = was.leaf(&leaf, 0);
+            let (Some(new), Some(old)) = (is.leaf(&leaf, 0), old) else { return Ok(None) };
             if !new.is_finite() || !old.is_finite() {
                 return Ok(None);
             }
