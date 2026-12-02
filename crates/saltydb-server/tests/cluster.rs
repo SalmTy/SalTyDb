@@ -1406,7 +1406,11 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     assert_eq!(want, vec![json!(13), json!(16), json!(58)]);
     let stored = |n: &Node| n.db().model().cube("C0").unwrap().stored_cells().0;
     wait_until("shard snapshot", || stored(&c) == 4);
-    assert!(dir.path().join("c").join("raft").join("catalog").join("snapshot.meta").exists());
+    // (Kept as the snapshot is put in place: after its model is visible,
+    // so a moment after what c reads shows it.)
+    wait_until("catalog snapshot kept", || {
+        dir.path().join("c").join("raft").join("catalog").join("snapshot.meta").exists()
+    });
 
     // The installed state survives a restart of c (and of a, whose own log
     // was purged behind its snapshots).
