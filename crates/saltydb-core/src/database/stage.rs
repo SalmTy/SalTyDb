@@ -13,6 +13,20 @@ pub(super) fn dim_mut<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Di
     Ok(d)
 }
 
+/// A dimension changed in what no cell depends on (its subsets): its
+/// version stays, so what was worked out over its elements (totals, rule
+/// values, the places of its elements) still holds. (A process making a
+/// subset for a view to read, or a client saving one, left every cube over
+/// the dimension to be worked out again: a trial balance read by a process
+/// took 24 s on every run against 16 ms for the same cells read by a query.)
+fn dim_mut_keeping_version<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Dimension> {
+    if is_attribute_object(name) {
+        return Err(Error::invalid("attribute control dimensions are maintained automatically"));
+    }
+    let arc = model.dimensions.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Dimension", name))?;
+    Ok(Arc::make_mut(arc))
+}
+
 pub(super) fn hier_name(dim: &Dimension, h: &str) -> String {
     if h.is_empty() {
         dim.name().to_string()
@@ -259,7 +273,7 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             d.set_edge_weight(&h, parent, child, *weight)?;
         }
         Op::CreateSubset { dimension, hierarchy, name, expression, elements } => {
-            let d = dim_mut(model, dimension)?;
+            let d = dim_mut_keeping_version(model, dimension)?;
             let h = hier_name(d, hierarchy);
             let subset = crate::dimension::Subset {
                 name: name.clone(),
@@ -269,7 +283,7 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             d.add_subset(&h, subset)?;
         }
         Op::DeleteSubset { dimension, hierarchy, name } => {
-            let d = dim_mut(model, dimension)?;
+            let d = dim_mut_keeping_version(model, dimension)?;
             let h = hier_name(d, hierarchy);
             d.remove_subset(&h, name)?;
         }

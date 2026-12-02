@@ -1233,8 +1233,10 @@ impl<'a> Evaluator<'a> {
             return *d;
         }
         let d = super::functions::all_different(set) || {
-            let mut seen: std::collections::HashSet<&Tuple> = std::collections::HashSet::with_capacity(set.len());
-            set.iter().all(|t| seen.insert(t))
+            // (By element, as `Except` and `Intersect` compare: see `ByElement`.)
+            let mut seen: std::collections::HashSet<super::ByElement<'_>> =
+                std::collections::HashSet::with_capacity(set.len());
+            set.iter().all(|t| seen.insert(super::ByElement(t)))
         };
         self.distinct.insert(at, (set.clone(), d));
         d

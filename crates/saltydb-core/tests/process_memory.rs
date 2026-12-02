@@ -543,6 +543,174 @@ fn memory_of_a_long_axis() {
     }
 }
 
+/// What totals over every leaf of a rule hold while they are worked out
+/// cold: every year by every version at the top of a cube of 1.4 million
+/// local-currency cells, read in another currency through a rate per year
+/// and unit, one line of it taken from the totals of a second cube.
+/// (Measured over HTTP on a migrated model: such a grid of 80 totals of a
+/// ledger, 6.9 million rule leaves and 20 million candidate keys listed for
+/// its 76 statements, raised the server's peak working set from 560 MB to
+/// 3.4 GB for a moment, where the reference server's peak stayed at 2.8 GB;
+/// it took 6.6 s against 16 s there. This shape holds 64 bytes a leaf at
+/// most: what the migrated model holds beyond it is not reproduced here.)
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_totals_over_every_rule_leaf() {
+    use saltydb_core::{CellValue, CellWrite, ElementType};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let add = |d: &str, n: &str, t| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type: t,
+    };
+    let edge = |d: &str, p: &str, n: &str| Op::AddEdge {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        parent: p.into(),
+        child: n.into(),
+        weight: 1.0,
+    };
+    let mut ops = Vec::new();
+    let sizes = [
+        ("Season", "All Seasons", 7),
+        ("Draft", "All Drafts", 4),
+        ("Unit", "All Units", 200),
+        ("Line", "Net", 250),
+        ("Item", "All Items", 2000),
+    ];
+    for (d, top, n) in sizes {
+        ops.push(Op::CreateDimension { name: d.into() });
+        ops.push(add(d, top, ElementType::Consolidated));
+        for i in 0..n {
+            let leaf = format!("{d} {i}");
+            ops.push(add(d, &leaf, ElementType::Numeric));
+            ops.push(edge(d, top, &leaf));
+        }
+    }
+    ops.push(Op::CreateDimension { name: "Coin".into() });
+    for m in ["Local", "Common"] {
+        ops.push(add("Coin", m, ElementType::Numeric));
+    }
+    ops.push(Op::CreateCube {
+        name: "Ledger".into(),
+        dimensions: vec!["Season".into(), "Draft".into(), "Unit".into(), "Line".into(), "Coin".into()],
+    });
+    ops.push(Op::CreateCube { name: "Rate".into(), dimensions: vec!["Season".into(), "Unit".into()] });
+    ops.push(Op::CreateDimension { name: "Gauge".into() });
+    for m in ["Qty", "Worth"] {
+        ops.push(add("Gauge", m, ElementType::Numeric));
+    }
+    // A cube of trade whose totals per unit one ledger line takes, as a
+    // ledger takes its sales lines from a sales cube.
+    ops.push(Op::CreateCube {
+        name: "Trade".into(),
+        dimensions: vec!["Season".into(), "Draft".into(), "Unit".into(), "Item".into(), "Gauge".into()],
+    });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let ledger = model.cube("Ledger").unwrap();
+    let rate = model.cube("Rate").unwrap();
+    let trade = model.cube("Trade").unwrap();
+    let mut traded = Vec::new();
+    for s in 0..7 {
+        for v in 0..4 {
+            for u in 0..200 {
+                for i in (u % 40..2000).step_by(40) {
+                    let key = [
+                        format!("Season {s}").as_str().into(),
+                        format!("Draft {v}").as_str().into(),
+                        format!("Unit {u}").as_str().into(),
+                        format!("Item {i}").as_str().into(),
+                        "Qty".into(),
+                    ];
+                    traded.push(CellWrite {
+                        coords: model.resolve(trade, &key).unwrap(),
+                        value: CellValue::Number(((s + v + u + i) % 13 + 1) as f64),
+                    });
+                }
+            }
+        }
+    }
+    let mut rates = Vec::new();
+    for s in 0..7 {
+        for u in 0..200 {
+            rates.push(CellWrite {
+                coords: model
+                    .resolve(rate, &[format!("Season {s}").as_str().into(), format!("Unit {u}").as_str().into()])
+                    .unwrap(),
+                value: CellValue::Number(1.0 + ((s + u) % 9) as f64 / 10.0),
+            });
+        }
+    }
+    let mut cells = Vec::new();
+    for s in 0..7 {
+        for v in 0..4 {
+            for u in 0..200 {
+                for l in 0..250 {
+                    let key = [
+                        format!("Season {s}").as_str().into(),
+                        format!("Draft {v}").as_str().into(),
+                        format!("Unit {u}").as_str().into(),
+                        format!("Line {l}").as_str().into(),
+                        "Local".into(),
+                    ];
+                    cells.push(CellWrite {
+                        coords: model.resolve(ledger, &key).unwrap(),
+                        value: CellValue::Number(((s * 7 + v * 3 + u + l) % 101) as f64 - 50.0),
+                    });
+                }
+            }
+        }
+    }
+    let stored = cells.len() + traded.len();
+    drop(model);
+    db.execute(vec![Op::WriteCells { cube: "Rate".into(), cells: rates }]).unwrap();
+    for (cube, cells) in [("Ledger", cells), ("Trade", traded)] {
+        for chunk in cells.chunks(200_000) {
+            db.execute(vec![Op::WriteCells { cube: cube.into(), cells: chunk.to_vec() }]).unwrap();
+        }
+    }
+    db.execute(vec![Op::SetRules { cube: "Trade".into(), rules: Some("['Worth'] = N: ['Qty'] * 2.5;\n".into()) }])
+        .unwrap();
+    db.execute(vec![Op::SetRules {
+        cube: "Ledger".into(),
+        rules: Some(
+            "['Line 0', 'Local'] = N: DB('Trade', !Season, !Draft, !Unit, 'All Items', 'Worth');
+['Common'] = N: ['Local'] * DB('Rate', !Season, !Unit);\n"
+                .into(),
+        ),
+    }])
+    .unwrap();
+    let q = saltydb_core::mdx::parse_query(
+        "SELECT {TM1SUBSETALL([Draft].[Draft])} ON 0, {TM1SUBSETALL([Season].[Season])} ON 1 FROM [Ledger] \
+         WHERE ([Unit].[Unit].[All Units], [Line].[Line].[Net], [Coin].[Coin].[Common])",
+    )
+    .unwrap();
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let r = saltydb_core::mdx::execute(
+        &db.model(),
+        &q,
+        saltydb_core::mdx::MdxOptions::default(),
+        &saltydb_core::mdx::AllowAll,
+    )
+    .unwrap();
+    let took = t.elapsed();
+    let peak = PEAK.load(Ordering::Relaxed) - before;
+    println!(
+        "{} totals over {stored} rule leaves, cold: peak {} MB over the start, {} bytes per leaf, held after {} MB, in {took:?}",
+        r.cells.len(),
+        peak >> 20,
+        peak / stored,
+        LIVE.load(Ordering::Relaxed).saturating_sub(before) >> 20
+    );
+}
+
 /// What a large dimension holds per element: 200,000 leaves, named as
 /// people name them (capitals and a space), under 2,000 groups in each of
 /// two hierarchies (memory audit 12).

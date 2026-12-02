@@ -722,6 +722,39 @@ fn multi_parent_members_are_path_aware() {
     assert_eq!(s.tuples.len(), 1);
 }
 
+/// `Union`, `Except`, `Intersect` and `+` take an element under two parents
+/// for one member, keeping the first occurrence met, as the reference server
+/// does (the leaves of a second root intersected with all leaves are those
+/// leaves, not nothing); `Distinct` and a set written out keep each
+/// occurrence.
+#[test]
+fn set_operators_compare_elements_under_two_parents() {
+    let (_d, db) = db();
+    db.execute(vec![edge("Region", "Other", "North", -2.0)]).unwrap();
+    let leaves = format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL({R})}}, 0)}}");
+    let other = format!("{{DESCENDANTS({R}.[Other])}}");
+    let rows = |set: String| {
+        let r = run(&db, &format!("SELECT {{{ME}.[Sales]}} ON 0, {set} ON 1 FROM [Sales]"));
+        r.axes[1].tuples.iter().map(|t| t[0].unique_name.to_string()).collect::<Vec<_>>()
+    };
+    let n = |s: &str| format!("[Region].[Region].[{s}]");
+    assert_eq!(rows(format!("{{INTERSECT({other}, {leaves})}}")), [n("West"), n("Other^North")]);
+    assert_eq!(rows(format!("{{INTERSECT({leaves}, {other})}}")), [n("Total^North"), n("West")]);
+    assert_eq!(rows(format!("{{EXCEPT({leaves}, {other})}}")), [n("South")]);
+    assert_eq!(rows(format!("{{EXCEPT({other}, {leaves})}}")), [n("Other")]);
+    let union = [n("Total^North"), n("South"), n("West"), n("Other")];
+    assert_eq!(rows(format!("{{UNION({leaves}, {other})}}")), union);
+    assert_eq!(rows(format!("{{{leaves} + {other}}}")), union);
+    // (Duplicates within the first set go too.)
+    assert_eq!(
+        rows(format!("{{EXCEPT({{{leaves}, {other}}}, {{{R}.[South]}})}}")),
+        [n("Total^North"), n("West"), n("Other")]
+    );
+    // Every occurrence stays where the operators are not used.
+    assert_eq!(rows(format!("{{DISTINCT({{{leaves}, {other}}})}}")).len(), 5);
+    assert_eq!(rows(format!("{{UNION({leaves}, {other}, ALL)}}")).len(), 6);
+}
+
 #[test]
 fn oversized_sets_fail_instead_of_exhausting_memory() {
     let (_d, db) = db();

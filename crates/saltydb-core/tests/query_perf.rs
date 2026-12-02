@@ -4318,3 +4318,365 @@ fn writers_beside_a_model_change() {
         change_time / changes
     );
 }
+
+fn process_env(dir: &std::path::Path) -> saltydb_ti::Env {
+    saltydb_ti::Env {
+        file_root: dir.to_path_buf(),
+        user: "admin".into(),
+        max_depth: 16,
+        security_access: true,
+        hash_password: None,
+        sandbox: None,
+        hooks: None,
+        allow_commands: false,
+        files_anywhere: false,
+    }
+}
+
+/// A process reading a cube view whose four variables are the elements of
+/// three dimensions and the value.
+fn view_reader(cube: &str, view: &str, names: [&str; 3]) -> saltydb_ti::Process {
+    use saltydb_ti as ti;
+    let mut p = ti::Process::new("Reader");
+    p.data_source = ti::DataSource {
+        kind: "TM1CubeView".into(),
+        properties: vec![
+            ("dataSourceNameForServer".into(), ti::SourceValue::Text(cube.into())),
+            ("view".into(), ti::SourceValue::Text(view.into())),
+        ],
+    };
+    let var =
+        |name: &str, kind, position| ti::Variable { name: name.into(), kind, position, start_byte: 0, end_byte: 0 };
+    p.variables = vec![
+        var(names[0], ti::VarKind::String, 1),
+        var(names[1], ti::VarKind::String, 2),
+        var(names[2], ti::VarKind::String, 3),
+        var("vN", ti::VarKind::Numeric, 4),
+    ];
+    p
+}
+
+/// A process that seeds one version from another, as planning models do:
+/// it clears the target slice (`ViewZeroOut` of a view of its own), then
+/// reads the source through a view whose subsets it makes and writes every
+/// cell into the target with `CellPutN`, all in one run. Against the same
+/// load without the clearing, and the clearing alone. (Measured over HTTP on
+/// a migrated model: such a seed of a million cells took 180 s against 11 s
+/// on the reference server, where the load alone took 5.6 s and the
+/// clearing alone 1.2 s.)
+#[test]
+#[ignore = "performance measurement"]
+fn process_reloads_cells_it_cleared() {
+    use saltydb_ti as ti;
+    const ITEMS: usize = 2000;
+    const BUYERS: usize = 400;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    let items: Vec<String> = (0..ITEMS).map(|i| format!("i{i}")).collect();
+    let buyers: Vec<String> = (0..BUYERS).map(|i| format!("k{i}")).collect();
+    dim(&mut ops, "Item", "All Items", &items, 100, "IG");
+    dim(&mut ops, "Buyer", "All Buyers", &buyers, 50, "BG");
+    ops.push(Op::CreateDimension { name: "Edition".into() });
+    for v in ["Source", "Target"] {
+        ops.push(Op::AddElement {
+            dimension: "Edition".into(),
+            hierarchy: String::new(),
+            name: v.into(),
+            element_type: ElementType::Numeric,
+        });
+    }
+    ops.push(Op::CreateCube { name: "Flow".into(), dimensions: vec!["Edition".into(), "Item".into(), "Buyer".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Flow").unwrap();
+    // A quarter of the item-buyer pairs in both editions (the target as an
+    // earlier seed left it).
+    let held = || (0..ITEMS * BUYERS).filter(|n| n % 4 == 1);
+    let mut cells = Vec::new();
+    for e in ["Source", "Target"] {
+        for n in held() {
+            cells.push(CellWrite {
+                coords: model
+                    .resolve(cube, &[e.into(), items[n / BUYERS].as_str().into(), buyers[n % BUYERS].as_str().into()])
+                    .unwrap(),
+                value: CellValue::Number((n % 89 + 1) as f64),
+            });
+        }
+    }
+    let count = cells.len() / 2;
+    drop(model);
+    for chunk in cells.chunks(200_000) {
+        db.execute(vec![Op::WriteCells { cube: "Flow".into(), cells: chunk.to_vec() }]).unwrap();
+    }
+    // A rule over the target that leaves its cells writable (STET), as a
+    // forecast's actual months are.
+    db.execute(vec![Op::SetRules {
+        cube: "Flow".into(),
+        rules: Some("['Target'] = N: IF(ELLEV('Item', !Item) > 5, 1, STET);\n".into()),
+    }])
+    .unwrap();
+    let env = process_env(dir.path());
+    let clear = "ViewCreate('Flow', 'zo', 1); SubsetCreate('Edition', 'zo', 1); SubsetElementInsert('Edition', 'zo', 'Target', 1);
+ViewSubsetAssign('Flow', 'zo', 'Edition', 'zo'); ViewZeroOut('Flow', 'zo');\n";
+    let source = "ViewCreate('Flow', 'src', 1); SubsetCreate('Edition', 'src', 1); SubsetElementInsert('Edition', 'src', 'Source', 1);
+ViewSubsetAssign('Flow', 'src', 'Edition', 'src');
+ViewExtractSkipZeroesSet('Flow', 'src', 1); ViewExtractSkipCalcsSet('Flow', 'src', 1); ViewExtractSkipRuleValuesSet('Flow', 'src', 0);
+DatasourceType = 'VIEW'; DatasourceNameForServer = 'Flow'; DatasourceCubeview = 'src';\n";
+    let total = || {
+        db.read_cell("Flow", &["Target".into(), "All Items".into(), "All Buyers".into()]).unwrap().as_number().unwrap()
+    };
+    let expected: f64 = held().map(|n| ((n % 89 + 1) * 2) as f64).sum();
+    // The clearing in a process of its own, called first (as a utility
+    // process is).
+    let mut helper = ti::Process::new("Clear");
+    helper.prolog = clear.into();
+    db.execute(vec![Op::SetProcess { process: helper }]).unwrap();
+    for (label, prolog, load) in [
+        ("cleared by a process it calls, then loaded", format!("ExecuteProcess('Clear');\n{source}"), true),
+        ("cleared, then loaded", format!("{clear}{source}"), true),
+        ("loaded without clearing", source.to_string(), true),
+        ("cleared only", clear.to_string(), false),
+    ] {
+        let mut p = view_reader("Flow", "src", ["vE", "vI", "vB"]);
+        p.prolog = if load { prolog } else { format!("{prolog}ProcessQuit;") };
+        p.data = "CellPutN(vN * 2, 'Flow', 'Target', vI, vB);".into();
+        let t = std::time::Instant::now();
+        let out = ti::execute_definition(&db, &p, &[], &env).unwrap();
+        let e = t.elapsed();
+        if load {
+            assert_eq!(out.status, ti::Status::CompletedSuccessfully, "{label}: {:?}", out.log.map(|l| l.lines));
+            assert_eq!(total(), expected, "{label}");
+        }
+        println!("a seed of {count} cells, {label}: {e:?}");
+    }
+}
+
+/// Totals cached for a cube with rules, then a subset made on one of its
+/// dimensions (a client saving one, or a process making one for a view):
+/// the subset changes no cell, so the totals read again come from the
+/// cache. And a process reading the same totals through a view whose
+/// subsets it makes, run three times: the later runs read what the first
+/// worked out. (Measured over HTTP on a migrated model: a trial balance
+/// read so took 24 s on every run against 0.23 s on the reference server,
+/// and 16 ms for the same cells read again by a query.)
+#[test]
+#[ignore = "performance measurement"]
+fn totals_after_a_subset_is_made() {
+    use saltydb_ti as ti;
+    const ITEMS: usize = 2000;
+    const PARTS: usize = 500;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    let items: Vec<String> = (0..ITEMS).map(|i| format!("i{i}")).collect();
+    let parts: Vec<String> = (0..PARTS).map(|i| format!("p{i}")).collect();
+    dim(&mut ops, "Item", "All Items", &items, 100, "IG");
+    dim(&mut ops, "Part", "All Parts", &parts, 50, "PG");
+    ops.push(Op::CreateDimension { name: "Gauge".into() });
+    for m in ["Qty", "Rate", "Worth"] {
+        ops.push(Op::AddElement {
+            dimension: "Gauge".into(),
+            hierarchy: String::new(),
+            name: m.into(),
+            element_type: ElementType::Numeric,
+        });
+    }
+    ops.push(Op::CreateCube { name: "Ledge".into(), dimensions: vec!["Item".into(), "Part".into(), "Gauge".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Ledge").unwrap();
+    let mut cells = Vec::new();
+    for n in (0..ITEMS * PARTS).filter(|n| n % 3 == 0) {
+        let (i, p) = (items[n / PARTS].as_str(), parts[n % PARTS].as_str());
+        cells.push(CellWrite {
+            coords: model.resolve(cube, &[i.into(), p.into(), "Qty".into()]).unwrap(),
+            value: CellValue::Number((n % 13 + 1) as f64),
+        });
+        cells.push(CellWrite {
+            coords: model.resolve(cube, &[i.into(), p.into(), "Rate".into()]).unwrap(),
+            value: CellValue::Number((n % 7 + 1) as f64 / 4.0),
+        });
+    }
+    drop(model);
+    for chunk in cells.chunks(200_000) {
+        db.execute(vec![Op::WriteCells { cube: "Ledge".into(), cells: chunk.to_vec() }]).unwrap();
+    }
+    db.execute(vec![Op::SetRules { cube: "Ledge".into(), rules: Some("['Worth'] = N: ['Qty'] * ['Rate'];\n".into()) }])
+        .unwrap();
+    let q = mdx::parse_query(
+        "SELECT {TM1FILTERBYLEVEL({TM1SUBSETALL([Part].[Part])}, 0)} ON 0, \
+         {TM1FILTERBYLEVEL({TM1SUBSETALL([Item].[Item])}, 1)} ON 1 FROM [Ledge] WHERE ([Gauge].[Gauge].[Worth])",
+    )
+    .unwrap();
+    let query = || {
+        let t = std::time::Instant::now();
+        let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll).unwrap();
+        (t.elapsed(), r.cells.iter().map(|c| c.value.as_number().unwrap_or(0.0)).sum::<f64>())
+    };
+    let (first, sum) = query();
+    let (again, _) = query();
+    db.execute(vec![Op::CreateSubset {
+        dimension: "Item".into(),
+        hierarchy: String::new(),
+        name: "picked".into(),
+        expression: None,
+        elements: vec!["i7".into(), "i9".into()],
+    }])
+    .unwrap();
+    let (after, sum_after) = query();
+    assert_eq!(sum, sum_after);
+    println!("20 x 500 totals of a rule: first {first:?}, again {again:?}, after a subset is made {after:?}");
+    let env = process_env(dir.path());
+    let mut p = view_reader("Ledge", "tb", ["vI", "vP", "vG"]);
+    p.prolog = "ViewCreate('Ledge', 'tb', 1);
+SubsetCreate('Gauge', 'tb', 1); SubsetElementInsert('Gauge', 'tb', 'Worth', 1); ViewSubsetAssign('Ledge', 'tb', 'Gauge', 'tb');
+SubsetCreateByMDX('tb_i', '{TM1FILTERBYLEVEL({TM1SUBSETALL([Item])}, 1)}', 'Item', 1); ViewSubsetAssign('Ledge', 'tb', 'Item', 'tb_i');
+SubsetCreateByMDX('tb_p', '{TM1FILTERBYLEVEL({TM1SUBSETALL([Part])}, 0)}', 'Part', 1); ViewSubsetAssign('Ledge', 'tb', 'Part', 'tb_p');
+ViewExtractSkipZeroesSet('Ledge', 'tb', 1); ViewExtractSkipCalcsSet('Ledge', 'tb', 0); ViewExtractSkipRuleValuesSet('Ledge', 'tb', 0);
+DatasourceType = 'VIEW'; DatasourceNameForServer = 'Ledge'; DatasourceCubeview = 'tb'; t = 0;"
+        .into();
+    p.data = "t = t + vN;".into();
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let out = ti::execute_definition(&db, &p, &[], &env).unwrap();
+        times.push(t.elapsed());
+        assert_eq!(out.status, ti::Status::CompletedSuccessfully, "{:?}", out.log.map(|l| l.lines));
+    }
+    println!("the same totals read by a process through a view it makes: {times:?}");
+}
+
+/// A balance carried forward month by month (a ledger's current-year
+/// earnings: last month's balance plus this month's net income, read at the
+/// total of all cost centers), read cold for every entity at one month and
+/// at two. Each cell is a chain of up to twelve months, each link a total
+/// over every account and cost center. One month (130 cells) goes cell by
+/// cell; two months (260 cells) is a block the kernels take. (Measured over
+/// HTTP on a migrated model, cold: one month 0.85 s, two months 21 s, the
+/// grid of every account beside it 23 s; the reference server 0.21 s, 0.39 s
+/// and 0.57 s.)
+#[test]
+#[ignore = "performance measurement"]
+fn balance_carried_forward_in_a_grid() {
+    use saltydb_core::{AttrValue, AttributeKind};
+    const UNITS: usize = 130;
+    const DESKS: usize = 500;
+    const LINES: usize = 60;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    let units: Vec<String> = (0..UNITS).map(|i| format!("u{i}")).collect();
+    let desks: Vec<String> = (0..DESKS).map(|i| format!("d{i}")).collect();
+    let lines: Vec<String> = (0..LINES).map(|i| format!("n{i}")).collect();
+    let months: Vec<String> = (1..=12).map(|m| format!("m{m:02}")).collect();
+    dim(&mut ops, "Unit", "All Units", &units, 10, "UG");
+    dim(&mut ops, "Desk", "All Desks", &desks, 50, "DG");
+    dim(&mut ops, "Line", "Net Result", &lines, 10, "LG");
+    ops.push(Op::AddElement {
+        dimension: "Line".into(),
+        hierarchy: String::new(),
+        name: "Carried".into(),
+        element_type: ElementType::Numeric,
+    });
+    dim(&mut ops, "Month", "Year Total", &months, 3, "QG");
+    ops.push(Op::AddAttribute { dimension: "Month".into(), name: "Before".into(), kind: AttributeKind::String });
+    ops.push(Op::AddAttribute { dimension: "Month".into(), name: "Number".into(), kind: AttributeKind::Numeric });
+    for (i, m) in months.iter().enumerate() {
+        ops.push(Op::SetAttribute {
+            dimension: "Month".into(),
+            hierarchy: String::new(),
+            element: m.clone(),
+            attribute: "Number".into(),
+            value: Some(AttrValue::Number((i + 1) as f64)),
+        });
+        if i > 0 {
+            ops.push(Op::SetAttribute {
+                dimension: "Month".into(),
+                hierarchy: String::new(),
+                element: m.clone(),
+                attribute: "Before".into(),
+                value: Some(AttrValue::Text(months[i - 1].clone())),
+            });
+        }
+    }
+    ops.push(Op::CreateCube {
+        name: "Book".into(),
+        dimensions: vec!["Unit".into(), "Month".into(), "Desk".into(), "Line".into()],
+    });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Book").unwrap();
+    // 60 cells a unit and month, on desks and lines spread about.
+    let mut cells = Vec::new();
+    for u in 0..UNITS {
+        for (mi, m) in months.iter().enumerate() {
+            for k in 0..60usize {
+                let desk = (u * 37 + mi * 11 + k * 101) % DESKS;
+                let line = (u + k * 7) % LINES;
+                cells.push(CellWrite {
+                    coords: model
+                        .resolve(
+                            cube,
+                            &[
+                                units[u].as_str().into(),
+                                m.as_str().into(),
+                                desks[desk].as_str().into(),
+                                lines[line].as_str().into(),
+                            ],
+                        )
+                        .unwrap(),
+                    value: CellValue::Number(((u + mi + k) % 17) as f64 - 6.0),
+                });
+            }
+        }
+    }
+    drop(model);
+    db.execute(vec![Op::WriteCells { cube: "Book".into(), cells }]).unwrap();
+    // (First a statement over every leaf that passes them on, as a ledger's
+    // copy of closed months into its forecasts does: no total is the cube's
+    // own sum.)
+    let rules = "[] = N: IF(ATTRN('Month', !Month, 'Number') > 12, 1, CONTINUE);
+['Carried', 'd0'] = N: IF(ATTRN('Month', !Month, 'Number') = 1, 0,
+    DB('Book', !Unit, ATTRS('Month', !Month, 'Before'), 'd0', 'Carried'))
+  + DB('Book', !Unit, !Month, 'All Desks', 'Net Result');\n";
+    let grid = |months: &str| {
+        mdx::parse_query(&format!(
+            "SELECT {{{months}}} ON 0, {{TM1FILTERBYLEVEL({{TM1SUBSETALL([Unit].[Unit])}}, 0)}} ON 1 FROM [Book] \
+             WHERE ([Desk].[Desk].[All Desks], [Line].[Line].[Carried])"
+        ))
+        .unwrap()
+    };
+    let every_line = mdx::parse_query(
+        "SELECT {TM1FILTERBYLEVEL({TM1SUBSETALL([Line].[Line])}, 0)} ON 0, \
+         {TM1FILTERBYLEVEL({TM1SUBSETALL([Unit].[Unit])}, 0)} ON 1 FROM [Book] \
+         WHERE ([Desk].[Desk].[All Desks], [Month].[Month].[m12])",
+    )
+    .unwrap();
+    for (label, q) in [
+        ("one month (130 cells)", grid("[Month].[Month].[m12]")),
+        ("two months (260 cells)", grid("[Month].[Month].[m11], [Month].[Month].[m12]")),
+        ("every line at one month (7,930 cells)", every_line),
+    ] {
+        let mut times = Vec::new();
+        let mut sum = 0.0;
+        for _ in 0..2 {
+            // (Set anew: every read is a first read.)
+            db.execute(vec![Op::SetRules { cube: "Book".into(), rules: None }]).unwrap();
+            db.execute(vec![Op::SetRules { cube: "Book".into(), rules: Some(rules.into()) }]).unwrap();
+            let _ = saltydb_core::rules::stats::take();
+            let t = std::time::Instant::now();
+            let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll).unwrap();
+            times.push(t.elapsed());
+            sum = r.cells.iter().map(|c| c.value.as_number().unwrap_or(0.0)).sum();
+        }
+        println!("a balance carried forward, cold, {label}: {times:?} (sum {sum})");
+        println!("  {:?}", saltydb_core::rules::stats::take());
+    }
+}

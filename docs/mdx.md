@@ -90,7 +90,10 @@ hierarchy follow them. Alternate hierarchies keep the default names.
   under each parent (different unique name, parent and weight). Under its first parent (the
   one it is first met under, walking the hierarchy depth first from its roots) it is the same
   member as the plain reference `[D].[H].[X]`, so `Except`, `Intersect` and drill targets
-  match it.
+  match it. `Union`, `Except`, `Intersect` and `+` compare elements, whichever parent each
+  occurrence is under, and keep the first occurrence met (the leaves of a second root
+  intersected with all leaves are those leaves), as the reference server does; `Distinct`
+  and a set written out keep every occurrence.
 * A level's members are in the hierarchy's depth-first order: `PrevMember`, `NextMember`,
   `Lag`, `Lead`, ranges and `LastPeriods` follow it. `Lag` and `Lead` past either end of a
   level stop at its first or last member, as in TM1; `PrevMember` and `NextMember` there give

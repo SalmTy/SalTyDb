@@ -2399,7 +2399,7 @@ impl<'a> Evaluator<'a> {
                 // (Asked again, the set begins as it did: with ALL what
                 // it gave before is put back.)
                 out.truncate(if all { before } else { out.len() });
-                out = union(out, s, all);
+                out = union(out, s, all, true);
                 match Self::pull_more(ask, got, out.len(), limit) {
                     Some(more) => ask = more,
                     None => break,
@@ -2501,7 +2501,7 @@ impl<'a> Evaluator<'a> {
                 let r = self.eval(right, ctx, each)?;
                 let (a, b) = (self.to_set(l)?, self.to_set(r)?);
                 let s = match op {
-                    BinOp::Add => union(a, b, false),
+                    BinOp::Add => union(a, b, false, true),
                     BinOp::Sub => {
                         // (As `Except`: the second set looked up, not searched.)
                         let b: std::collections::HashSet<Tuple> = b.into_iter().collect();
@@ -2640,14 +2640,48 @@ fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
 mod block;
 use block::*;
 
-fn union(mut a: Vec<Tuple>, b: Vec<Tuple>, all: bool) -> Vec<Tuple> {
+/// A tuple as the set operators compare it: by its elements, whichever
+/// parent each was reached through. (`Union`, `Except`, `Intersect` and `+`
+/// take an element under two parents for one member, as the reference
+/// server does: the first occurrence met is kept. `Distinct` and a set
+/// written out keep every occurrence.)
+/// (Compared in place, nothing made: an `Except` of a set of 20,000 at each
+/// of 1,000 cells took 15% longer with a tuple made for each comparison.)
+#[derive(Clone, Copy)]
+pub(super) struct ByElement<'a>(pub(super) &'a [Mem]);
+
+impl PartialEq for ByElement<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        self.0.len() == o.0.len() && self.0.iter().zip(o.0).all(|(a, b)| a.same_element(b))
+    }
+}
+
+impl Eq for ByElement<'_> {}
+
+impl std::hash::Hash for ByElement<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.0.len());
+        for m in self.0 {
+            m.h.hash(state);
+            m.id.hash(state);
+        }
+    }
+}
+
+/// The tuples of `a` then those of `b` not met before: with `elements`,
+/// compared by element (`ByElement`), otherwise occurrence by occurrence.
+fn union(mut a: Vec<Tuple>, b: Vec<Tuple>, all: bool, elements: bool) -> Vec<Tuple> {
     if all {
         a.extend(b);
         return a;
     }
     // (The tuples are looked up where they lie: a copy of each was made
     // for the set of those seen.)
-    let first: Vec<bool> = {
+    let first: Vec<bool> = if elements {
+        let mut seen: std::collections::HashSet<ByElement<'_>> =
+            std::collections::HashSet::with_capacity(a.len() + b.len());
+        a.iter().chain(&b).map(|t| seen.insert(ByElement(t))).collect()
+    } else {
         let mut seen: std::collections::HashSet<&Tuple> = std::collections::HashSet::with_capacity(a.len() + b.len());
         a.iter().chain(&b).map(|t| seen.insert(t)).collect()
     };
