@@ -139,7 +139,7 @@ pub mod stats {
             STATS.with(|s| {
                 let s = s.borrow();
                 if s.reads % 100_000 == 0 {
-                    eprintln!("[rules] reads {} consolidations {} (hits {}) sets {} (hits {}, keys {}) dense {} pred evals {} consolidated cells {}",
+                    crate::diag!("[rules] reads {} consolidations {} (hits {}) sets {} (hits {}, keys {}) dense {} pred evals {} consolidated cells {}",
                         s.reads, s.consolidations, s.consolidation_hits, s.nonzero_sets, s.nonzero_hits, s.nonzero_keys,
                         s.dense_cells, s.pred_evals, s.consolidated_cells);
                 }

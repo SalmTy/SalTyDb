@@ -235,7 +235,7 @@ pub(super) fn read_inner(
             if chain_enabled() {
                 CHAIN.with(|c| {
                     let c = c.borrow();
-                    eprintln!("[rules] recursion limit; last cells on the stack:");
+                    crate::diag!("[rules] recursion limit; last cells on the stack:");
                     for (cube, coords) in c.iter().rev().take(16) {
                         let names: Vec<String> = model
                             .cube(cube)
@@ -243,7 +243,7 @@ pub(super) fn read_inner(
                             .and_then(|cb| model.cube_dimensions(cb).ok())
                             .map(|ds| ds.iter().zip(coords).map(|(d, &e)| d.element_name(e).to_string()).collect())
                             .unwrap_or_default();
-                        eprintln!("  {cube}: {}", names.join(" / "));
+                        crate::diag!("  {cube}: {}", names.join(" / "));
                     }
                 });
             }

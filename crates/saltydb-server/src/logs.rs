@@ -44,6 +44,36 @@ const LOGGERS: [&str; 8] = [
     "SalTyDB.Security",
 ];
 
+/// The engine's diagnostic switches, as loggers: `Debug` turns one on,
+/// any other level off. What they tell goes to the event log under
+/// `saltydb_core::diagnostics` (see `saltydb_core::diagnostics`).
+const SWITCHES: [(&str, saltydb_core::diagnostics::Switch); 3] = [
+    ("SalTyDB.RuleTrace", saltydb_core::diagnostics::Switch::RuleTrace),
+    ("SalTyDB.RuleChain", saltydb_core::diagnostics::Switch::RuleChain),
+    ("SalTyDB.CacheReport", saltydb_core::diagnostics::Switch::CacheReport),
+];
+
+fn switch_of(logger: &str) -> Option<(&'static str, saltydb_core::diagnostics::Switch)> {
+    SWITCHES.iter().find(|(n, _)| n.eq_ignore_ascii_case(logger)).copied()
+}
+
+/// The event log's filter for the levels set so far (and the diagnostic
+/// switches' lines, while one is on).
+fn filter_of(levels: &[(String, String)], base: &str) -> String {
+    let root =
+        levels.iter().find(|(n, _)| n.eq_ignore_ascii_case("SalTyDB")).map_or(base.to_string(), |(_, l)| l.clone());
+    let mut directives = vec![root];
+    for (n, l) in levels {
+        if let Some(t) = target_of(n).filter(|t| !t.is_empty()) {
+            directives.push(format!("{t}={l}"));
+        }
+    }
+    if SWITCHES.iter().any(|(_, s)| saltydb_core::diagnostics::on(*s)) {
+        directives.push("saltydb_core::diagnostics=info".into());
+    }
+    directives.join(",")
+}
+
 fn target_of(logger: &str) -> Option<&'static str> {
     Some(match logger.to_ascii_lowercase().as_str() {
         "saltydb" => "",
@@ -348,6 +378,10 @@ fn message_entries() -> Vec<Map<String, Value>> {
 }
 
 fn logger_json(name: &str) -> Value {
+    if let Some((name, switch)) = switch_of(name) {
+        let level = if saltydb_core::diagnostics::on(switch) { "Debug" } else { "Off" };
+        return json!({ "Name": name, "Level": level });
+    }
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     let base = EVENT_LOG.get().map_or("info", |l| l.base.as_str());
     let level = levels.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or(base, |(_, l)| l.as_str());
@@ -357,18 +391,36 @@ fn logger_json(name: &str) -> Value {
 fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply> {
     match (method, segs) {
         ("GET", [s]) if s.key.is_none() => {
-            let value: Vec<Value> = LOGGERS.iter().map(|n| logger_json(n)).collect();
+            let value: Vec<Value> =
+                LOGGERS.iter().chain(SWITCHES.iter().map(|(n, _)| n)).map(|n| logger_json(n)).collect();
             Ok(Reply::json(200, json!({ "@odata.context": format!("{prefix}$metadata#Loggers"), "value": value })))
         }
         ("GET", [s]) => {
             let name = s.key_text().unwrap_or_default();
             let name = LOGGERS
                 .iter()
+                .chain(SWITCHES.iter().map(|(n, _)| n))
                 .find(|n| n.eq_ignore_ascii_case(name))
                 .ok_or_else(|| Reply::error(404, "278", format!("Logger '{name}' does not exist.")))?;
             let mut v = logger_json(name);
             crate::rest::prepend_context(&mut v, format!("{prefix}$metadata#Loggers/$entity"));
             Ok(Reply::json(200, v))
+        }
+        ("PATCH", [s]) if switch_of(s.key_text().unwrap_or_default()).is_some() => {
+            let (_, switch) = switch_of(s.key_text().unwrap_or_default()).expect("matched above");
+            let v: Value = serde_json::from_slice(body).map_err(|e| bad_request(e.to_string()))?;
+            let level = v
+                .get("Level")
+                .and_then(Value::as_str)
+                .and_then(tracing_level)
+                .ok_or_else(|| bad_request("'Level' must be Off, Fatal, Error, Warning, Info or Debug"))?;
+            saltydb_core::diagnostics::set(switch, level == "debug" || level == "trace");
+            // (Its lines reach the event log whatever its other levels.)
+            if let Some(log) = EVENT_LOG.get() {
+                let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                (log.set_filter)(&filter_of(&levels, &log.base)).map_err(bad_request)?;
+            }
+            Ok(Reply::no_content())
         }
         ("PATCH", [s]) => {
             let name = s.key_text().unwrap_or_default();
@@ -387,17 +439,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
                 let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
                 levels.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
                 levels.push((name.to_string(), level.to_string()));
-                let root = levels
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case("SalTyDB"))
-                    .map_or(log.base.clone(), |(_, l)| l.clone());
-                let mut directives = vec![root];
-                for (n, l) in levels.iter() {
-                    if let Some(t) = target_of(n).filter(|t| !t.is_empty()) {
-                        directives.push(format!("{t}={l}"));
-                    }
-                }
-                directives.join(",")
+                filter_of(&levels, &log.base)
             };
             (log.set_filter)(&filter).map_err(bad_request)?;
             Ok(Reply::no_content())

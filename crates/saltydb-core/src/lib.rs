@@ -11,7 +11,7 @@ pub(crate) use saltydb_store::cow;
 pub mod cube;
 pub mod database;
 pub mod deadlock;
-mod diagnostics;
+pub mod diagnostics;
 pub mod dimension;
 pub mod drill;
 pub mod error;

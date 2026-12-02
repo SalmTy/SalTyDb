@@ -423,7 +423,7 @@ Read by the programs themselves (every other setting is in the configuration fil
 | --- | --- | --- |
 | `SALTYDB_CONFIG` | the server | The configuration file's path ([configuration](configuration.md)) |
 | `SALTYDB_NO_SIMD` | the engine | Turns the AVX2 unpacking of stored runs off |
-| `SALTYDB_RULE_TRACE`, `SALTYDB_RULE_CHAIN`, `SALTYDB_CACHE_REPORT` | the engine | Diagnostic output on standard error ([rules](rules.md)) |
+| `SALTYDB_RULE_TRACE`, `SALTYDB_RULE_CHAIN`, `SALTYDB_CACHE_REPORT` | the engine | Diagnostic output, to the event log or standard error; also switched as loggers ([rules](rules.md)) |
 
 Read by tests and measurements only (none changes what a server does):
 

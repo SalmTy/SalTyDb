@@ -213,7 +213,7 @@ pub(super) fn nonzero_keys(
                 Some(s) => s.len().to_string(),
             })
             .collect();
-        eprintln!(
+        crate::diag!(
             "[rules] slow set {:?} ({rounds} rounds) on {} depth {depth} dense {dense}: {} keys, region [{}]{}",
             started.elapsed(),
             cube.name(),
@@ -894,7 +894,7 @@ pub(super) fn nonzero_keys_uncached(
             }
         };
         if stats::tracing() && st_started.elapsed() > std::time::Duration::from_millis(30) {
-            eprintln!(
+            crate::diag!(
                 "[rules]   statement line {} of {} took {:?} ({})",
                 s.line,
                 cube.name(),
@@ -2993,7 +2993,7 @@ pub(super) fn expand(
     if stats::tracing() && t.elapsed() > std::time::Duration::from_millis(2) {
         let sizes: Vec<String> =
             region.iter().map(|r| r.as_ref().map_or("*".into(), |s| s.len().to_string())).collect();
-        eprintln!(
+        crate::diag!(
             "[expand] {:?} src {} pos {:?} check {} filtered {} out {} region [{}]",
             t.elapsed(),
             src.len(),

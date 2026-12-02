@@ -1055,7 +1055,7 @@ impl<'a> Kernel<'a> {
             // general evaluation.)
             static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-                eprintln!(
+                crate::diag!(
                     "[rules] no kernel for line {} of {} at {coords:?} (depth {depth}, gave up {})",
                     failed.get(),
                     self.tables.cube.name(),

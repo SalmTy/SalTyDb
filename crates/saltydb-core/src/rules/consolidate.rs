@@ -1403,7 +1403,7 @@ pub(super) fn consolidate_slice(
     let sums = sums.finish_sums();
     let values: Vec<f64> = sums.iter().map(|s| s.value()).collect();
     if stats::tracing() && (t_keys + started.elapsed()).as_millis() >= 20 {
-        eprintln!(
+        crate::diag!(
             "[slice] {} {} cells: keys {:?} leaves {:?} all {:?} n {} kernel {}",
             cube.name(),
             targets.len(),
@@ -1668,7 +1668,7 @@ pub(super) fn weighted_leaves(
         Ok(())
     })?;
     if stats::tracing() && (t_keys + started.elapsed()).as_millis() >= 20 {
-        eprintln!(
+        crate::diag!(
             "[cons] {} {:?} keys {:?} setup {:?} eval {:?} n {} kernel {}",
             cube.name(),
             coords,

@@ -88,7 +88,7 @@ pub fn execute_taken(
         }
         let mut result = ev.execute(query)?;
         if crate::diagnostics::cache_report() {
-            eprintln!("[caches] {}", crate::rules::cache_report(model));
+            crate::diag!("[caches] {}", crate::rules::cache_report(model));
         }
         result.database = query.cube.database.clone();
         Ok(result)

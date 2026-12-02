@@ -3624,3 +3624,24 @@ fn transaction_log_entries_show_old_values_when_asked() {
     assert_eq!(pairs, [(json!(0), json!(3)), (json!(3), json!(4))], "{v}");
     assert!(v["value"][1]["User"].is_string(), "{v}");
 }
+
+/// The engine's diagnostic switches are loggers: switched while the server
+/// runs, their lines go to the event log (technical debt 13).
+#[test]
+fn diagnostic_switches_are_switched_as_loggers() {
+    use saltydb_core::diagnostics::{on, Switch};
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    let level = |name: &str| call(&base, "GET", &format!("Loggers('{name}')"), Value::Null).1["Level"].clone();
+    let (s, v) = call(&base, "GET", "Loggers", Value::Null);
+    assert_eq!(s, 200, "{v}");
+    assert!(v["value"].as_array().unwrap().iter().any(|l| l["Name"] == "SalTyDB.CacheReport"), "{v}");
+    let (s, v) = call(&base, "PATCH", "Loggers('SalTyDB.CacheReport')", json!({ "Level": "Debug" }));
+    assert_eq!(s, 204, "{v}");
+    assert!(on(Switch::CacheReport));
+    assert_eq!(level("SalTyDB.CacheReport"), json!("Debug"));
+    let (s, _) = call(&base, "PATCH", "Loggers('SalTyDB.CacheReport')", json!({ "Level": "Off" }));
+    assert_eq!(s, 204);
+    assert!(!on(Switch::CacheReport));
+    assert_eq!(level("SalTyDB.CacheReport"), json!("Off"));
+}

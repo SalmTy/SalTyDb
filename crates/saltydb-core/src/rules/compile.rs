@@ -132,7 +132,7 @@ impl CubeRules {
         if stats::tracing() {
             if let Ok(compiled) = c.as_ref() {
                 for s in describe(cube, compiled) {
-                    eprintln!(
+                    crate::diag!(
                         "[rules] {} line {}: {:?}{}{}",
                         cube.name(),
                         s.line,

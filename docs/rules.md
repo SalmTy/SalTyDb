@@ -311,9 +311,11 @@ Rule evaluation grows its stack as needed and allows 5,000 nested cell evaluatio
 before reporting recursion (balances rolled forward over thousands of periods). `SALTYDB_RULE_TRACE=1` logs slow sparsity sets and statements, and
 `SALTYDB_RULE_CHAIN=1` prints the chain of cells when the recursion limit is hit. `SALTYDB_CACHE_REPORT=1` logs, after each MDX query, roughly
 what the rule engine keeps for later ones (candidate sets in MB, kept kernel cells, slice leaves
-and rule totals by cube). The three switches are read from the environment once, when first
-asked, and write to standard error (not to the event log): they are for watching one
-evaluation from a terminal.
+and rule totals by cube). The three switches are read from the environment when first asked,
+and are switched while the server runs as the loggers `SalTyDB.RuleTrace`, `SalTyDB.RuleChain`
+and `SalTyDB.CacheReport` (`PATCH Loggers('SalTyDB.RuleTrace') {"Level": "Debug"}` turns one on,
+any other level off). Their lines go to the event log (target `saltydb_core::diagnostics`), or to
+standard error in a program that keeps no log (a test, a measurement).
 `crates/saltydb-core/tests/profile_query.rs` profiles one query, or several in turn, against a
 database directory; with the trace on, each consolidation that takes 20 ms or more is logged
 with the time spent listing its candidates and evaluating them (`[cons]` for one total,
