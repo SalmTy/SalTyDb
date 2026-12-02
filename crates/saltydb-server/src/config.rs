@@ -289,6 +289,11 @@ pub struct ServerConfig {
     /// the processes' data-source passwords, which are sealed as they are
     /// stored (see docs/security.md).
     pub secret_key_file: Option<PathBuf>,
+    /// Linux: the server's secret key kept in the kernel's keyrings instead
+    /// of a file, a `user` key of this description (`SALTYDB_SECRET_KEYRING`
+    /// names it instead): in kernel memory only, put there at each start
+    /// with `saltydb --keyring-add-secret-key`. Not with `SecretKeyFile`.
+    pub secret_keyring: Option<String>,
     /// Number of async worker threads; 0 = one per logical CPU.
     pub worker_threads: usize,
     /// Most threads requests run on at once (a request holds one while it
@@ -417,6 +422,7 @@ impl Default for ServerConfig {
             port: 8080,
             allow_unauthenticated_access: false,
             secret_key_file: None,
+            secret_keyring: None,
             worker_threads: 0,
             request_threads: 2048,
             max_request_bytes: 64 * 1024 * 1024,
@@ -775,6 +781,16 @@ impl Config {
     /// secrets are read. A key kept in a database's data or backup folder
     /// would go wherever the data goes: refused. Whether there is one.
     pub fn install_secret_key(&self) -> Result<bool> {
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let keyring = env("SALTYDB_SECRET_KEYRING").or_else(|| self.server.secret_keyring.clone());
+        if let Some(description) = keyring {
+            if env("SALTYDB_SECRET_KEY_FILE").is_some() || self.server.secret_key_file.is_some() {
+                return Err(Error::Config("the secret key is in a file or in the kernel keyrings, not both (Server.SecretKeyFile, Server.SecretKeyring)".into()));
+            }
+            let key = saltydb_core::secrets::read_keyring(&description).map_err(|e| Error::Config(e.to_string()))?;
+            saltydb_core::secrets::install(key);
+            return Ok(true);
+        }
         let file = match std::env::var_os("SALTYDB_SECRET_KEY_FILE") {
             Some(f) if !f.is_empty() => PathBuf::from(f),
             _ => match &self.server.secret_key_file {

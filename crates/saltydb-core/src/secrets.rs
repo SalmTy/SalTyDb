@@ -15,6 +15,14 @@
 //! system for this machine (Data Protection API): such a file opens on the
 //! machine that made it only, so a copy of it, or a backup of it, is of no
 //! use elsewhere.
+//!
+//! On Linux the key can be kept in the kernel's keyrings instead of a file
+//! (`Server.SecretKeyring`): a `user` key of that description, in the
+//! process's or session's keyrings, the user's keyring or the user's
+//! persistent keyring. It is then in kernel memory only, and gone at the next
+//! boot: it is put there at each start (`saltydb --keyring-add-secret-key`),
+//! from where the key really lives (a TPM-sealed systemd credential, a
+//! vault).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -177,8 +185,17 @@ pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 pub fn read_key_file(path: &Path) -> Result<[u8; 32]> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::invalid(format!("the secret key file {}: {e}", path.display())))?;
+    parse_key(&text).map_err(|why| Error::invalid(format!("the secret key file {}: {why}", path.display())))
+}
+
+/// The key a key file's text holds (given on an input, say).
+pub fn key_from_text(text: &str) -> Result<[u8; 32]> {
+    parse_key(text).map_err(|why| Error::invalid(format!("the secret key given: {why}")))
+}
+
+fn parse_key(text: &str) -> std::result::Result<[u8; 32], String> {
     let text = text.trim();
-    let said = |why: &str| Error::invalid(format!("the secret key file {}: {why}", path.display()));
+    let said = |why: &str| why.to_string();
     let raw = if let Some(body) = text.strip_prefix(KEY_PORTABLE) {
         b64().decode(body).map_err(|_| said("not base64"))?
     } else if let Some(body) = text.strip_prefix(KEY_PROTECTED) {
@@ -188,6 +205,157 @@ pub fn read_key_file(path: &Path) -> Result<[u8; 32]> {
         return Err(said("not a SalTyDB secret key (make one with saltydb --new-secret-key)"));
     };
     raw.try_into().map_err(|_| said("the key is not 32 bytes"))
+}
+
+/// The key a `user` key of the kernel's keyrings holds (Linux; see the
+/// module's documentation): its 32 bytes, or a portable key file's text.
+pub fn read_keyring(description: &str) -> Result<[u8; 32]> {
+    let said = |why: &str| Error::invalid(format!("the secret key '{description}' of the kernel keyrings: {why}"));
+    let payload = keyring::read(description).map_err(|e| said(&e))?;
+    if payload.len() == 32 {
+        return Ok(payload.try_into().expect("32 bytes"));
+    }
+    let text = String::from_utf8(payload).map_err(|_| said("neither 32 bytes nor a key's text"))?;
+    let body =
+        text.trim().strip_prefix(KEY_PORTABLE).ok_or_else(|| said("neither 32 bytes nor a portable key's text"))?;
+    b64().decode(body).map_err(|_| said("not base64"))?.try_into().map_err(|_| said("the key is not 32 bytes"))
+}
+
+/// Puts `key` into the user's keyring (or, `persistent`, the user's
+/// persistent keyring, which outlives the user's sessions for a few days)
+/// as a `user` key of `description`, readable by the user's processes
+/// (Linux). Replaces a key of that description there.
+pub fn add_to_keyring(description: &str, key: &[u8; 32], persistent: bool) -> Result<()> {
+    keyring::add(description, key, persistent).map_err(|e| {
+        Error::invalid(format!("the secret key '{description}' could not be put in the kernel keyrings: {e}"))
+    })
+}
+
+/// Takes the key of `description` out of the keyrings it is found in
+/// (Linux; tests).
+#[doc(hidden)]
+pub fn remove_from_keyring(description: &str) -> Result<()> {
+    keyring::remove(description).map_err(Error::invalid)
+}
+
+#[cfg(target_os = "linux")]
+mod keyring {
+    use std::ffi::CString;
+
+    use libc::{c_long, syscall, SYS_add_key, SYS_keyctl, SYS_request_key};
+
+    const KEY_SPEC_PROCESS_KEYRING: c_long = -2;
+    const KEY_SPEC_USER_KEYRING: c_long = -4;
+    const KEYCTL_SETPERM: c_long = 5;
+    const KEYCTL_SEARCH: c_long = 10;
+    const KEYCTL_READ: c_long = 11;
+    const KEYCTL_INVALIDATE: c_long = 21;
+    const KEYCTL_GET_PERSISTENT: c_long = 22;
+    /// Its possessor may do anything; the user's other processes may find
+    /// and read it (a service's own session keyring does not possess what
+    /// was put in the user's keyring from a shell).
+    const PERMISSIONS: c_long = 0x3f0b_0000;
+
+    fn text(s: &str) -> Result<CString, String> {
+        CString::new(s).map_err(|_| "a description holds no NUL".to_string())
+    }
+
+    fn last() -> String {
+        std::io::Error::last_os_error().to_string()
+    }
+
+    /// The user's persistent keyring (linked into the process's keyring).
+    fn persistent() -> Result<c_long, String> {
+        // SAFETY: plain integer arguments.
+        let id = unsafe { syscall(SYS_keyctl, KEYCTL_GET_PERSISTENT, -1 as c_long, KEY_SPEC_PROCESS_KEYRING) };
+        if id < 0 {
+            return Err(format!("no persistent keyring ({})", last()));
+        }
+        Ok(id)
+    }
+
+    /// The key's serial number: through the process's and session's
+    /// keyrings, then the user's, then the user's persistent keyring.
+    fn find(description: &str) -> Result<c_long, String> {
+        let (kind, desc) = (text("user")?, text(description)?);
+        // SAFETY: NUL-terminated strings that outlive the calls.
+        let id = unsafe { syscall(SYS_request_key, kind.as_ptr(), desc.as_ptr(), std::ptr::null::<u8>(), 0 as c_long) };
+        if id > 0 {
+            return Ok(id);
+        }
+        let search = |ring: c_long| {
+            // SAFETY: as above.
+            unsafe { syscall(SYS_keyctl, KEYCTL_SEARCH, ring, kind.as_ptr(), desc.as_ptr(), 0 as c_long) }
+        };
+        let id = search(KEY_SPEC_USER_KEYRING);
+        if id > 0 {
+            return Ok(id);
+        }
+        if let Ok(ring) = persistent() {
+            let id = search(ring);
+            if id > 0 {
+                return Ok(id);
+            }
+        }
+        Err(format!("not found ({}): put it there with saltydb --keyring-add-secret-key, as the server's user", last()))
+    }
+
+    pub(super) fn read(description: &str) -> Result<Vec<u8>, String> {
+        let id = find(description)?;
+        let mut buf = vec![0u8; 256];
+        // SAFETY: the buffer is as long as said.
+        let n = unsafe { syscall(SYS_keyctl, KEYCTL_READ, id, buf.as_mut_ptr(), buf.len() as c_long) };
+        if n < 0 {
+            return Err(format!("cannot be read ({})", last()));
+        }
+        if n as usize > buf.len() {
+            return Err("longer than a key".into());
+        }
+        buf.truncate(n as usize);
+        Ok(buf)
+    }
+
+    pub(super) fn add(description: &str, key: &[u8; 32], persistent_ring: bool) -> Result<(), String> {
+        let ring = if persistent_ring { persistent()? } else { KEY_SPEC_USER_KEYRING };
+        let (kind, desc) = (text("user")?, text(description)?);
+        // SAFETY: the strings and the key outlive the call.
+        let id = unsafe { syscall(SYS_add_key, kind.as_ptr(), desc.as_ptr(), key.as_ptr(), key.len() as c_long, ring) };
+        if id < 0 {
+            return Err(last());
+        }
+        // SAFETY: plain integer arguments.
+        if unsafe { syscall(SYS_keyctl, KEYCTL_SETPERM, id, PERMISSIONS) } < 0 {
+            return Err(format!("its permissions could not be set ({})", last()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove(description: &str) -> Result<(), String> {
+        while let Ok(id) = find(description) {
+            // SAFETY: plain integer arguments.
+            if unsafe { syscall(SYS_keyctl, KEYCTL_INVALIDATE, id) } < 0 {
+                return Err(last());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod keyring {
+    const LINUX: &str = "the kernel keyrings are Linux's: keep the key in a file (Server.SecretKeyFile)";
+
+    pub(super) fn read(_: &str) -> Result<Vec<u8>, String> {
+        Err(LINUX.into())
+    }
+
+    pub(super) fn add(_: &str, _: &[u8; 32], _: bool) -> Result<(), String> {
+        Err(LINUX.into())
+    }
+
+    pub(super) fn remove(_: &str) -> Result<(), String> {
+        Err(LINUX.into())
+    }
 }
 
 /// A new key file's text: 32 random bytes, protected for this machine
@@ -315,5 +483,25 @@ mod tests {
         std::fs::write(&kf, "not a key").unwrap();
         assert!(read_key_file(&kf).is_err());
         uninstall();
+    }
+
+    /// A key put into the user's keyring is found and read back; one of
+    /// another description is not there (Linux; elsewhere it is refused).
+    #[test]
+    fn a_key_in_the_kernel_keyrings_is_read() {
+        let description = format!("saltydb-test-{}", std::process::id());
+        if !cfg!(target_os = "linux") {
+            assert!(read_keyring(&description).is_err());
+            assert!(add_to_keyring(&description, &[1; 32], false).is_err());
+            return;
+        }
+        add_to_keyring(&description, &[5; 32], false).unwrap();
+        assert_eq!(read_keyring(&description).unwrap(), [5; 32]);
+        // Put there again: replaced.
+        add_to_keyring(&description, &[6; 32], false).unwrap();
+        assert_eq!(read_keyring(&description).unwrap(), [6; 32]);
+        remove_from_keyring(&description).unwrap();
+        assert!(read_keyring(&description).is_err());
+        assert!(read_keyring("saltydb-test-none-such").is_err());
     }
 }

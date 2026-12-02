@@ -2608,10 +2608,22 @@ impl Database {
     /// `Engine.LogOldValues` (see `Op::OldValues`): one operation per cube
     /// written, each cell once. Read under the written cubes' commit locks,
     /// before the writes are applied; nothing without the setting.
+    ///
+    /// (The setting is read once a write; what it costs when on is kept out
+    /// of the writers' code, as code the compiler lays out apart and takes
+    /// for the path not taken.)
+    #[inline]
     pub(super) fn old_values(&self, model: &Model, ops: &[Op]) -> Vec<Op> {
         if !self.config.engine.log_old_values {
             return Vec::new();
         }
+        std::hint::cold_path();
+        Self::read_old_values(model, ops)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_old_values(model: &Model, ops: &[Op]) -> Vec<Op> {
         let mut out: Vec<(NameKey, Op, std::collections::HashSet<Vec<ElementId>>)> = Vec::new();
         for op in ops {
             let Some((cube, cells)) = op.cell_writes() else { continue };

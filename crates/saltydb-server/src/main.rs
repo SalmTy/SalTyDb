@@ -15,6 +15,7 @@ const USAGE: &str = "usage: saltydb [--config <saltydb.json>] [--service] [--tes
        [--verify-audit-log <data directory or audit.ndjson>] [--verify-backup <backup folder>]\n\
        [--issue-node-certificate <node id> [--ca <folder>] [--out <folder>]]\n\
        [--new-secret-key <file> [--protect]] [--protect-secret-key <portable key> <out>]\n\
+       [--keyring-add-secret-key <portable key file, or - for input> <description> [--persistent]]\n\
        [--seal] [--seal-file <in> <out>]\n\n\
 The config path may also be given with the SALTYDB_CONFIG environment variable.\n\
 Without a config file a single database 'SalTyDB' is served on 127.0.0.1:8080.\n\
@@ -35,7 +36,9 @@ cluster-ca; made there the first time: keep its ca.key where only you read it).\
 --new-secret-key writes a new secret key to the file (Server.SecretKeyFile), kept\n\
 apart from the data; --protect (Windows) has the system protect it for this\n\
 machine; --protect-secret-key does so for a copy of a portable key (the one key\n\
-of every node of a cluster). --seal reads a secret (one line) and prints it sealed with the key the\n\
+of every node of a cluster). --keyring-add-secret-key (Linux) puts a portable key into\n\
+the user's kernel keyring (--persistent: the user's persistent keyring), for\n\
+Server.SecretKeyring; run it as the server's user at each start. --seal reads a secret (one line) and prints it sealed with the key the\n\
 configuration (or SALTYDB_SECRET_KEY_FILE) names, for a configuration value;\n\
 --seal-file seals a whole file (a TLS private key). See docs/security.md.";
 
@@ -54,6 +57,8 @@ struct Args {
     new_secret_key: Option<PathBuf>,
     protect: bool,
     protect_secret_key: Option<(PathBuf, PathBuf)>,
+    keyring_add: Option<(String, String)>,
+    persistent: bool,
     seal: bool,
     seal_file: Option<(PathBuf, PathBuf)>,
 }
@@ -73,6 +78,8 @@ fn parse_args() -> Result<Args, String> {
         new_secret_key: None,
         protect: false,
         protect_secret_key: None,
+        keyring_add: None,
+        persistent: false,
         seal: false,
         seal_file: None,
     };
@@ -90,6 +97,14 @@ fn parse_args() -> Result<Args, String> {
                 parsed.new_secret_key = Some(args.next().ok_or("--new-secret-key needs a file")?.into())
             }
             "--protect" => parsed.protect = true,
+            "--persistent" => parsed.persistent = true,
+            "--keyring-add-secret-key" => {
+                let from =
+                    args.next().ok_or("--keyring-add-secret-key needs the portable key (or -) and a description")?;
+                let name =
+                    args.next().ok_or("--keyring-add-secret-key needs the portable key (or -) and a description")?;
+                parsed.keyring_add = Some((from, name));
+            }
             "--protect-secret-key" => {
                 let from = args.next().ok_or("--protect-secret-key needs the portable key and the file to write")?;
                 let to = args.next().ok_or("--protect-secret-key needs the portable key and the file to write")?;
@@ -304,6 +319,31 @@ fn main() {
             Ok(()) => println!(
                 "saltydb: a new secret key is in {}: name it in Server.SecretKeyFile, keep it apart from the data and its backups, and keep a copy of it where only you can read it (without it nothing sealed with it opens)",
                 file.display()
+            ),
+            Err(e) => {
+                eprintln!("saltydb: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some((from, description)) = args.keyring_add {
+        let added = (|| -> Result<(), String> {
+            // From a file, or from the input (`systemd-creds decrypt ... - | saltydb ...`):
+            // the key need never be in a file in clear.
+            let key = if from == "-" {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|e| e.to_string())?;
+                saltydb_core::secrets::key_from_text(&text).map_err(|e| e.to_string())?
+            } else {
+                saltydb_core::secrets::read_key_file(std::path::Path::new(&from)).map_err(|e| e.to_string())?
+            };
+            saltydb_core::secrets::add_to_keyring(&description, &key, args.persistent).map_err(|e| e.to_string())
+        })();
+        match added {
+            Ok(()) => println!(
+                "saltydb: the secret key is in the {} keyring as '{description}': name it in Server.SecretKeyring (it is gone at the next boot: put it there at each start)",
+                if args.persistent { "user's persistent" } else { "user's" }
             ),
             Err(e) => {
                 eprintln!("saltydb: {e}");
