@@ -43,7 +43,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     fi \
     # The license texts and copyright notices of the open-source components
     # linked into the programs, for the image (tools/notices.mjs reads them
-    # from the sources the build just used; it needs Node).
+    # from the sources the build just used; it needs Node). Its metadata
+    # names the tests' dependencies too, which the build did not fetch.
+    && cargo fetch --locked --target x86_64-unknown-linux-gnu \
     && apt-get update && apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/* \
     && node tools/notices.mjs --triple x86_64-unknown-linux-gnu --out /usr/local/share/THIRD-PARTY-NOTICES.txt
 
