@@ -302,7 +302,7 @@ pub fn cache_report(model: &Model) -> String {
         "nonzero sets {nz_n}: {} MB; statement sets: {} MB; consolidated figures: {}",
         nz >> 20,
         st >> 20,
-        CONSOLIDATED_KEPT.lock().len()
+        CONSOLIDATED_KEPT.sum(|m| m.len())
     );
     for cube in model.cubes() {
         let kept = cube.with_kernel_cells(|slot| {

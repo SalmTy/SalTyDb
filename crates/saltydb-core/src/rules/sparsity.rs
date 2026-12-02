@@ -61,7 +61,12 @@ pub(super) fn nonzero_keys(
             return Ok(out);
         }
         // A kept set of a region around this one lists its cells too.
-        let wide = NZ_CACHE.lock().around(&key, &parts, region);
+        // (The wide sets of the cube and data are taken under the cache's
+        // lock, and gone through after it: the cache is the process's, and
+        // a region tested element by element against 64 wide sets kept
+        // every other query's sets waiting meanwhile.)
+        let wide = NZ_CACHE.lock().wide_of(&key);
+        let wide = NzCache::around(wide, &parts, region);
         if let Some((keys, around)) = wide {
             let tests: Vec<(usize, &FxHashSet<ElementId>)> = region
                 .iter()
@@ -588,7 +593,7 @@ pub(crate) fn forget_cubes(cubes: &FxHashSet<usize>) {
     NZ_LATEST.lock().retain(|k, _| !cubes.contains(&k.0));
     STATEMENT_SETS.lock().forget(cubes);
     OPEN_SCANS.lock().retain(|k, _| !cubes.contains(&k.0));
-    super::eval::CONSOLIDATED_KEPT.lock().retain(|k, _| !cubes.contains(&k.cube));
+    super::eval::CONSOLIDATED_KEPT.each_mut(|m| m.retain(|k, _| !cubes.contains(&k.cube)));
 }
 
 /// Statement sets kept before they are let go.
@@ -678,13 +683,13 @@ impl NzCache {
     /// cells inside one of 300,000, each listed in a fraction of the time
     /// it takes to go through the wide set (the query took twice as long).
     pub(super) fn around(
-        &self,
-        key: &NzKey,
+        wide: Vec<(Arc<KeySet>, Region, Vec<u64>)>,
         parts: &[u64],
         region: &Region,
     ) -> Option<(Arc<KeySet>, Vec<(Option<Arc<FxHashSet<ElementId>>>, u64)>)> {
-        let holds = |w: &WideSet| {
-            w.region.iter().zip(&w.parts).zip(region.iter().zip(parts)).all(|((wide, wp), (mine, mp))| {
+        let holds = |w: &(Arc<KeySet>, Region, Vec<u64>)| {
+            let (_, w_region, w_parts) = w;
+            w_region.iter().zip(w_parts).zip(region.iter().zip(parts)).all(|((wide, wp), (mine, mp))| {
                 match (wide, mine) {
                     _ if wp == mp => true,
                     (None, _) => true,
@@ -693,23 +698,15 @@ impl NzCache {
                 }
             })
         };
-        self.wide
-            .iter()
-            .filter(|w| {
-                w.key.cube == key.cube
-                    && w.key.generation == key.generation
-                    && w.key.stamp == key.stamp
-                    && w.key.dense == key.dense
-            })
+        wide.into_iter()
             .filter(|w| holds(w))
-            .filter_map(|w| w.keys.upgrade().map(|keys| (keys, w)))
-            .filter(|(keys, w)| {
+            .filter(|(keys, w_region, w_parts)| {
                 if tuning::wide_set().is_zero() {
                     return true;
                 }
                 let mut share = 1.0f64;
                 let mut tests = 0;
-                for ((wide, wp), (mine, mp)) in w.region.iter().zip(&w.parts).zip(region.iter().zip(parts)) {
+                for ((wide, wp), (mine, mp)) in w_region.iter().zip(w_parts).zip(region.iter().zip(parts)) {
                     if wp != mp {
                         tests += 1;
                         share *= match (wide, mine) {
@@ -721,8 +718,23 @@ impl NzCache {
                 }
                 share >= NZ_WIDE_SHARE || keys.len().saturating_mul(tests) <= NZ_WIDE_TESTS
             })
-            .min_by_key(|(keys, _)| keys.cells())
-            .map(|(keys, w)| (keys, w.region.iter().cloned().zip(w.parts.iter().copied()).collect()))
+            .min_by_key(|(keys, ..)| keys.cells())
+            .map(|(keys, w_region, w_parts)| (keys, w_region.into_iter().zip(w_parts).collect()))
+    }
+
+    /// The wide sets kept of a cube's rules and data (see `around`), with
+    /// their regions: taken under the cache's lock, gone through after it.
+    pub(super) fn wide_of(&self, key: &NzKey) -> Vec<(Arc<KeySet>, Region, Vec<u64>)> {
+        self.wide
+            .iter()
+            .filter(|w| {
+                w.key.cube == key.cube
+                    && w.key.generation == key.generation
+                    && w.key.stamp == key.stamp
+                    && w.key.dense == key.dense
+            })
+            .filter_map(|w| w.keys.upgrade().map(|keys| (keys, w.region.clone(), w.parts.clone())))
+            .collect()
     }
 
     pub(super) fn insert(&mut self, key: NzKey, set: Option<Arc<KeySet>>) {

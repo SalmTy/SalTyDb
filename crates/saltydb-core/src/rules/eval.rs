@@ -1017,8 +1017,8 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         elements: named.clone().into_boxed_slice(),
     });
     if let Some(k) = &kept_key {
-        if let Some(v) = CONSOLIDATED_KEPT.lock().get(k) {
-            return Ok(RV::Num(*v));
+        if let Some(Some(v)) = CONSOLIDATED_KEPT.read(&k.elements, |m| m.get(k).copied()) {
+            return Ok(RV::Num(v));
         }
     }
     let Some(keys) = nonzero_keys(ctx.model, target, rules, &dims, &region, 0, true)? else {
@@ -1093,11 +1093,13 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         ConsKind::CountUnique => unique_at.map_or(0.0, |p| weights[p].len() as f64),
     };
     if let Some(k) = kept_key {
-        let mut kept = CONSOLIDATED_KEPT.lock();
-        if kept.len() >= CONSOLIDATED_KEPT_MAX {
-            kept.clear();
-        }
-        kept.insert(k, value);
+        let share = crate::striped::share(CONSOLIDATED_KEPT_MAX);
+        CONSOLIDATED_KEPT.write(&k.elements.clone(), |kept| {
+            if kept.len() >= share {
+                kept.clear();
+            }
+            kept.insert(k, value);
+        });
     }
     Ok(RV::Num(value))
 }
@@ -1119,7 +1121,9 @@ pub(super) struct ConsolidatedKey {
     pub(super) elements: Box<[ElementId]>,
 }
 
-pub(super) static CONSOLIDATED_KEPT: std::sync::LazyLock<parking_lot::Mutex<FxHashMap<ConsolidatedKey, f64>>> =
+/// (Striped by cell: one mutex for the process was taken by every rule of
+/// every cube asking for one.)
+pub(super) static CONSOLIDATED_KEPT: std::sync::LazyLock<crate::striped::Striped<FxHashMap<ConsolidatedKey, f64>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// A dimension argument of a rule function: `'Dim'` or the reference server's `'Dim:Hierarchy'`.

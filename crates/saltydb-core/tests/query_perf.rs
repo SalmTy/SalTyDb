@@ -4207,20 +4207,31 @@ fn readers_at_once() {
         // (Once first: what is kept after it is what every reader reads.)
         mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll).unwrap();
         let mut one = 0.0;
-        for threads in [1usize, 2, 4, 8, 12] {
-            let each = if single { 4000 } else { 400 };
-            let t = std::time::Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    let (db, q) = (&db, &q);
-                    s.spawn(move || {
-                        for _ in 0..each {
-                            mdx::execute(&db.model(), q, MdxOptions::default(), &AllowAll).unwrap();
+        // Doubling up to the machine's threads, and those (a machine of
+        // many cores shows what one of a few cannot).
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut counts: Vec<usize> =
+            std::iter::successors(Some(1usize), |n| Some(n * 2)).take_while(|n| *n < cores).collect();
+        counts.push(cores);
+        for threads in counts {
+            let each = if single { 12000 } else { 1200 };
+            // (The best of three: a laptop's clock moves between runs.)
+            let rate = (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    std::thread::scope(|s| {
+                        for _ in 0..threads {
+                            let (db, q) = (&db, &q);
+                            s.spawn(move || {
+                                for _ in 0..each {
+                                    mdx::execute(&db.model(), q, MdxOptions::default(), &AllowAll).unwrap();
+                                }
+                            });
                         }
                     });
-                }
-            });
-            let rate = (threads * each) as f64 / t.elapsed().as_secs_f64();
+                    (threads * each) as f64 / t.elapsed().as_secs_f64()
+                })
+                .fold(0.0, f64::max);
             if threads == 1 {
                 one = rate;
             }

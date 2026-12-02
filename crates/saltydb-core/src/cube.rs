@@ -3,11 +3,12 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 use crate::dimension::{Dimension, ElementId, ElementType, LeafWeights};
 use crate::store::{CellStore, Overlay, PriorValues, StoreView};
+use crate::striped::{ReadMostly, Striped};
 use crate::value::{CellValue, Sum};
 
 /// Above this many leaf combinations a consolidation scans the stored cells
@@ -25,7 +26,8 @@ pub struct Cube {
     /// cube were found by folding and hashing its name for every cell read).
     key: crate::name::NameKey,
     dimensions: Vec<String>,
-    store: Arc<RwLock<Cells>>,
+    /// (Its readers spread over stripes: see `ReadMostly`.)
+    store: Arc<ReadMostly<Cells>>,
     data_version: AtomicU64,
     /// For a transaction's private cube: the cube its writes overlay (its
     /// own cells are only the overlay).
@@ -36,7 +38,7 @@ pub struct Cube {
     /// Versions read by active snapshots (with their reader counts). While
     /// there are any, writes keep the values they replace in the prior log.
     snapshots: Mutex<std::collections::BTreeMap<u64, usize>>,
-    cache: Mutex<Versioned>,
+    cache: Striped<Versioned>,
     cache_limit: usize,
     /// Creation time (ms since the Unix epoch).
     created_ms: u64,
@@ -66,7 +68,7 @@ pub struct Cube {
     accepted: std::sync::atomic::AtomicU64,
     /// Consolidations of a cube with rules (valid for one model generation
     /// and one state of the cubes the rules read).
-    rule_cache: Mutex<Versioned>,
+    rule_cache: Striped<Versioned>,
     /// The scan a cube move is reading its pages from (see
     /// `stored_cells_page`).
     pages: Mutex<Option<CellPages>>,
@@ -74,9 +76,9 @@ pub struct Cube {
     /// times brought up to date), to bring up to date from the cells
     /// changed since instead of summing their leaves again. (The sum with
     /// the digits it keeps beyond its value: see `Sum::settled`.)
-    latest: Mutex<crate::keymap::KeyMap<(u64, u64, Sum, u32)>>,
+    latest: Striped<crate::keymap::KeyMap<(u64, u64, Sum, u32)>>,
     /// The same for consolidations of a cube with rules.
-    rule_latest: Mutex<RuleLatests>,
+    rule_latest: Striped<RuleLatests>,
     /// Recent numeric changes (to bring cached slices up to date).
     changes: Mutex<crate::slice::RecentChanges>,
     /// A transaction's copy: a total of it was read again after a write,
@@ -152,6 +154,16 @@ struct Cells {
 }
 
 impl Cells {
+    fn empty(arity: usize, caps: &[usize]) -> Cells {
+        Cells {
+            store: CellStore::new(arity, caps),
+            prior: PriorValues::default(),
+            as_of: Vec::new(),
+            overlay: Arc::default(),
+            frozen: None,
+        }
+    }
+
     fn view(&self, at: Option<u64>) -> StoreView<'_> {
         match at {
             Some(v) => match self.as_of.iter().find(|(a, _)| *a == v) {
@@ -384,41 +396,11 @@ impl Versioned {
         self.slots.iter().rev().find(|(s, _)| *s == state).and_then(|(_, m)| m.get(coords).copied())
     }
 
-    /// The values of several cells at a state (the state found once).
-    fn get_many(&self, state: (u64, u64), cells: &[&[ElementId]], out: &mut Vec<Option<f64>>) {
-        match self.slots.iter().rev().find(|(s, _)| *s == state) {
-            Some((_, m)) => out.extend(cells.iter().map(|c| m.get(c).copied())),
-            None => out.extend(cells.iter().map(|_| None)),
-        }
-    }
-
     fn put(&mut self, state: (u64, u64), coords: &[ElementId], value: f64, limit: usize) {
         let slot = self.slot_for(state, limit);
         if self.slots[slot].1.insert(coords, value).is_none() {
             self.entries += 1;
         }
-    }
-
-    /// Several cells at a state: its place found once, and again only when
-    /// the cache fills.
-    fn put_many<'a>(
-        &mut self,
-        state: (u64, u64),
-        cells: impl Iterator<Item = (&'a [ElementId], f64)>,
-        limit: usize,
-    ) -> usize {
-        let mut slot = self.slot_for(state, limit);
-        let mut taken = 0;
-        for (coords, value) in cells {
-            if self.entries >= limit {
-                slot = self.slot_for(state, limit);
-            }
-            if self.slots[slot].1.insert(coords, value).is_none() {
-                self.entries += 1;
-            }
-            taken += 1;
-        }
-        taken
     }
 
     /// Where a state's values go, room made for it first.
@@ -442,9 +424,9 @@ impl Versioned {
     }
 }
 
-/// Cells of the rule cache read or written under one hold of its lock (a
-/// grid of 40,000 totals took and gave it back once per total; the lock is
-/// the cube's, so other queries wait no longer than this many cells).
+/// Cells of the rule cache written under one hold of its stripes' locks (a
+/// grid of 40,000 totals took and gave a lock back once per total; readers
+/// of a stripe wait no longer than this many cells).
 const RULE_CACHE_BATCH: usize = 4096;
 
 impl std::fmt::Debug for Cube {
@@ -539,28 +521,22 @@ impl Cube {
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             key: crate::name::NameKey::new(name),
-            store: Arc::new(RwLock::new(Cells {
-                store: CellStore::new(dimensions.len(), caps),
-                prior: PriorValues::default(),
-                as_of: Vec::new(),
-                overlay: Arc::default(),
-                frozen: None,
-            })),
+            store: Arc::new(ReadMostly::new(Cells::empty(dimensions.len(), caps), true)),
             base: None,
             private_until: AtomicU64::new(0),
             dimensions,
             data_version: AtomicU64::new(0),
             snapshots: Mutex::new(std::collections::BTreeMap::new()),
-            cache: Mutex::new(Versioned::default()),
+            cache: Striped::default(),
             cache_limit,
             created_ms: now_ms,
             data_updated_ms: AtomicU64::new(now_ms),
             attribute_dimension: None,
             moved: None,
-            rule_cache: Mutex::new(Versioned::default()),
+            rule_cache: Striped::default(),
             pages: Mutex::new(None),
-            latest: Mutex::new(Default::default()),
-            rule_latest: Mutex::new(RuleLatests::default()),
+            latest: Striped::default(),
+            rule_latest: Striped::default(),
             changes: Mutex::new(crate::slice::RecentChanges::default()),
             lists_writes: std::sync::atomic::AtomicBool::new(false),
             slices: Mutex::new(crate::slice::SliceCache::default()),
@@ -1058,18 +1034,29 @@ impl Cube {
         model_generation: u64,
         at: Option<u64>,
     ) -> f64 {
+        // A value kept for the version is taken without the cells' lock: a
+        // version is published once its cells are in, and a value is kept
+        // for it only by a reader that saw them. (Every reader of a cube
+        // took the cells' lock for a total kept.)
+        let seen = (model_generation, at.unwrap_or_else(|| self.data_version()));
+        if let Some(Some(x)) = self.cache.read(coords, |c| c.get(seen, coords)) {
+            self.used();
+            return x;
+        }
         // The version is read with the cells' lock held, so the value
         // computed matches it.
         let (state, value) = self.with_view(at, |v| {
             let state = (model_generation, at.unwrap_or_else(|| self.data_version()));
-            if let Some(x) = self.cache.lock().get(state, coords) {
-                self.used();
-                return (state, Err(x));
+            if state != seen {
+                if let Some(Some(x)) = self.cache.read(coords, |c| c.get(state, coords)) {
+                    self.used();
+                    return (state, Err(x));
+                }
             }
             // The sum of an earlier version, with the terms of the cells
             // changed since as they are now added to it and their terms as
             // they were taken away.
-            let known = self.latest.lock().get(coords).copied();
+            let known = self.latest.read(coords, |l| l.get(coords).copied()).flatten();
             if let Some((structure, version, mut sum, updates)) = known {
                 if structure == state.0 && version < state.1 && updates < LATEST_UPDATES {
                     if self.base.is_some() {
@@ -1118,16 +1105,18 @@ impl Cube {
             Err(cached) => cached,
             Ok((sum, updates)) => {
                 let value = sum.value();
-                self.cache.lock().put(state, coords, value, self.cache_limit);
+                let limit = crate::striped::share(self.cache_limit);
+                self.cache.write(coords, |c| c.put(state, coords, value, limit));
                 self.used();
-                let mut latest = self.latest.lock();
-                if latest.len() >= LATEST_ENTRIES {
-                    latest.clear();
-                }
-                // Kept unless a newer version got there first.
-                if latest.get(coords).is_none_or(|(s, v, ..)| *s != state.0 || *v < state.1) {
-                    latest.insert(coords, (state.0, state.1, sum.normalized(), updates));
-                }
+                self.latest.write(coords, |latest| {
+                    if latest.len() >= crate::striped::share(LATEST_ENTRIES) {
+                        latest.clear();
+                    }
+                    // Kept unless a newer version got there first.
+                    if latest.get(coords).is_none_or(|(s, v, ..)| *s != state.0 || *v < state.1) {
+                        latest.insert(coords, (state.0, state.1, sum.normalized(), updates));
+                    }
+                });
                 value
             }
         }
@@ -1135,7 +1124,7 @@ impl Cube {
 
     /// The last value kept for a consolidation of this cube with rules.
     pub(crate) fn rule_latest_get(&self, coords: &[ElementId]) -> Option<RuleLatest> {
-        self.rule_latest.lock().map.get(coords).cloned()
+        self.rule_latest.read(coords, |l| l.map.get(coords).cloned()).flatten()
     }
 
     /// Keeps a consolidation of this cube with rules, unless a newer
@@ -1146,32 +1135,34 @@ impl Cube {
         if is_private_version(value.version) || value.deps.iter().any(|v| is_private_version(*v)) {
             return;
         }
-        let mut kept = self.rule_latest.lock();
-        // (The entries of a cube at one state have the same versions of
-        // the cubes its rules read: held once, not a list each.)
-        match &kept.deps {
-            Some(d) if **d == *value.deps => value.deps = d.clone(),
-            _ => kept.deps = Some(value.deps.clone()),
-        }
-        let latest = &mut kept.map;
-        if latest.len() >= LATEST_ENTRIES {
-            latest.clear();
-        }
-        // Newer: of a later version of this cube, or of the same with later
-        // versions of the cubes its rules read (writes to those alone leave
-        // this cube's version as it is; a value not moved forward for them
-        // was brought up to date again from its first version at every read,
-        // through every write since).
-        let newer = |l: &RuleLatest| {
-            l.version < value.version
-                || (l.version == value.version
-                    && l.deps.len() == value.deps.len()
-                    && l.deps != value.deps
-                    && l.deps.iter().zip(value.deps.iter()).all(|(was, is)| was <= is))
-        };
-        if latest.get(coords).is_none_or(|l| l.structure != value.structure || newer(l)) {
-            latest.insert(coords, value);
-        }
+        let share = crate::striped::share(LATEST_ENTRIES);
+        self.rule_latest.write(coords, |kept| {
+            // (The entries of a cube at one state have the same versions of
+            // the cubes its rules read: held once a stripe, not a list each.)
+            match &kept.deps {
+                Some(d) if **d == *value.deps => value.deps = d.clone(),
+                _ => kept.deps = Some(value.deps.clone()),
+            }
+            let latest = &mut kept.map;
+            if latest.len() >= share {
+                latest.clear();
+            }
+            // Newer: of a later version of this cube, or of the same with later
+            // versions of the cubes its rules read (writes to those alone leave
+            // this cube's version as it is; a value not moved forward for them
+            // was brought up to date again from its first version at every read,
+            // through every write since).
+            let newer = |l: &RuleLatest| {
+                l.version < value.version
+                    || (l.version == value.version
+                        && l.deps.len() == value.deps.len()
+                        && l.deps != value.deps
+                        && l.deps.iter().zip(value.deps.iter()).all(|(was, is)| was <= is))
+            };
+            if latest.get(coords).is_none_or(|l| l.structure != value.structure || newer(l)) {
+                latest.insert(coords, value);
+            }
+        });
     }
 
     /// Reads many cells at once. Consolidations not cached are computed as
@@ -1333,7 +1324,10 @@ impl Cube {
             let state = (model_generation, at.unwrap_or_else(|| self.data_version()));
             let mut todo = Vec::new();
             {
-                let cache = self.cache.lock();
+                // (Every stripe read once for the grid, shared with other
+                // readers: the cache was one mutex, held by one grid at a
+                // time for its whole loop.)
+                let cache = self.cache.reader();
                 // Leaves are looked for near the one before (a grid asks
                 // for its cells in an order close to the store's: a search
                 // from the start for each was most of a sparse grid's read).
@@ -1345,7 +1339,7 @@ impl Cube {
                             None => v.get_number_near(&mut near, c),
                         }),
                         CellKind::String => CellValue::String(v.get_text(c).to_string()),
-                        CellKind::ConsolidatedNumeric => match cache.get(state, c) {
+                        CellKind::ConsolidatedNumeric => match cache.get(c, |m| m.get(state, c)) {
                             Some(x) => CellValue::Number(x),
                             None => {
                                 todo.push(i);
@@ -1378,11 +1372,11 @@ impl Cube {
                 self.slice_values(&detached.view(), dims, &targets, state)
             }
         };
-        let mut cache = self.cache.lock();
-        for (&i, value) in todo.iter().zip(values) {
-            cache.put(state, coords[i], value, self.cache_limit);
+        let limit = crate::striped::share(self.cache_limit);
+        for (&i, &value) in todo.iter().zip(&values) {
             out[i] = CellValue::Number(value);
         }
+        self.cache.write_many(todo.iter().map(|&i| coords[i]).zip(values), |c, k, v| c.put(state, k, v, limit));
         out
     }
 
@@ -1715,7 +1709,7 @@ impl Cube {
     /// full, merges and a filter rebuild started when due.
     fn applied(
         &self,
-        mut cells: parking_lot::RwLockWriteGuard<'_, Cells>,
+        mut cells: crate::striped::WriteGuard<'_, Cells>,
         changes: parking_lot::MutexGuard<'_, crate::slice::RecentChanges>,
         version: u64,
     ) {
@@ -2180,7 +2174,7 @@ impl Cube {
     }
 
     pub(crate) fn rule_cache_get(&self, generation: u64, stamp: u64, coords: &[ElementId]) -> Option<f64> {
-        let hit = self.rule_cache.lock().get((generation, stamp), coords);
+        let hit = self.rule_cache.read(coords, |c| c.get((generation, stamp), coords)).flatten();
         if hit.is_some() {
             self.used();
         }
@@ -2189,10 +2183,10 @@ impl Cube {
 
     /// What the rule cache holds of each of several cells.
     pub(crate) fn rule_cache_get_many(&self, generation: u64, stamp: u64, cells: &[&[ElementId]]) -> Vec<Option<f64>> {
-        let mut out = Vec::with_capacity(cells.len());
-        for part in cells.chunks(RULE_CACHE_BATCH) {
-            self.rule_cache.lock().get_many((generation, stamp), part, &mut out);
-        }
+        // (Every stripe read once, shared with other readers.)
+        let kept = self.rule_cache.reader();
+        let out: Vec<Option<f64>> = cells.iter().map(|c| kept.get(c, |m| m.get((generation, stamp), c))).collect();
+        drop(kept);
         if out.iter().any(Option::is_some) {
             self.used();
         }
@@ -2205,23 +2199,25 @@ impl Cube {
         stamp: u64,
         cells: impl Iterator<Item = (&'a [ElementId], f64)>,
     ) {
-        let mut cells = cells;
-        loop {
+        // (A stripe's lock taken once for all its cells, in batches: other
+        // readers of the stripe wait no longer than one batch.)
+        let limit = crate::striped::share(self.cache_limit);
+        let mut cells = cells.peekable();
+        while cells.peek().is_some() {
             let part = cells.by_ref().take(RULE_CACHE_BATCH);
-            if self.rule_cache.lock().put_many((generation, stamp), part, self.cache_limit) < RULE_CACHE_BATCH {
-                break;
-            }
+            self.rule_cache.write_many(part, |c, k, v| c.put((generation, stamp), k, v, limit));
         }
         self.used();
     }
 
     /// Totals remembered by the rule cache.
     pub(crate) fn rule_cache_len(&self) -> usize {
-        self.rule_cache.lock().len()
+        self.rule_cache.sum(Versioned::len)
     }
 
     pub(crate) fn rule_cache_put(&self, generation: u64, stamp: u64, coords: &[ElementId], value: f64) {
-        self.rule_cache.lock().put((generation, stamp), coords, value, self.cache_limit);
+        let limit = crate::striped::share(self.cache_limit);
+        self.rule_cache.write(coords, |c| c.put((generation, stamp), coords, value, limit));
         self.used();
     }
 
@@ -2253,12 +2249,12 @@ impl Cube {
         // key a cell's coordinates: no entry is visited. A flat 90 bytes an
         // entry said 1.2 to 3.2 times what the caches held.)
         let arity = self.dimensions.len();
-        let latest = self.latest.lock().bytes(arity);
+        let latest = self.latest.bytes(|l| l.bytes(arity));
         [
-            ("consolidations", self.cache.lock().bytes(arity)),
-            ("rule consolidations", self.rule_cache.lock().bytes(arity)),
+            ("consolidations", self.cache.bytes(|c| c.bytes(arity))),
+            ("rule consolidations", self.rule_cache.bytes(|c| c.bytes(arity))),
             ("kept totals", latest),
-            ("kept rule totals", self.rule_latest.lock().bytes(arity)),
+            ("kept rule totals", self.rule_latest.bytes(|l| l.bytes(arity))),
             ("slices", self.slices.lock().bytes(arity)),
             ("kernel cells", crate::rules::kept_cells_bytes(&self.kernel_cells.lock(), arity)),
         ]
@@ -2267,13 +2263,13 @@ impl Cube {
     /// Lets every cache of the cube go (they are worked out again as they
     /// are asked for).
     pub fn drop_kept(&self) {
-        *self.cache.lock() = Versioned::default();
-        *self.rule_cache.lock() = Versioned::default();
+        self.cache.clear();
+        self.rule_cache.clear();
         // (Emptied maps keep their tables: replaced, they let them go. A
         // cube told to give its caches up kept the tables of its kept
         // totals, some 60 MB for a million of them.)
-        *self.latest.lock() = Default::default();
-        *self.rule_latest.lock() = RuleLatests::default();
+        self.latest.clear();
+        self.rule_latest.clear();
         *self.slices.lock() = crate::slice::SliceCache::default();
         *self.kernel_cells.lock() = None;
     }
@@ -2285,6 +2281,9 @@ impl Cube {
     pub(crate) fn private_copy(base: &Arc<Cube>) -> Cube {
         let caps = vec![1; base.dimensions.len()];
         let mut c = Cube::new(&base.name, base.dimensions.clone(), &caps, base.cache_limit, base.created_ms);
+        // (Written cell by cell by its one transaction: a lock of one stripe,
+        // not a lock per stripe for every cell.)
+        c.store = Arc::new(ReadMostly::new(Cells::empty(base.dimensions.len(), &caps), false));
         let base_cube = base.clone();
         let base = &*base_cube;
         c.attribute_dimension = base.attribute_dimension.clone();

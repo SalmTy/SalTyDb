@@ -1008,3 +1008,13 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
 * MDX comments (`/* */`, `//`, `--`) in a native view's subset expressions: one ending in a line
   comment no longer takes the closing brace of the query the view is run as. Comments were already
   skipped in set expressions, dynamic subsets, queries and MDX views; a test now covers them all.
+* Readers of one cube no longer queue for its caches on machines of many cores: the consolidation
+  and rule caches and the totals kept to bring up to date are split into stripes by cell (a quarter
+  of the cores, 8 to 64), each a reader-writer lock on a cache line of its own, made at the first
+  write. A grid reads every stripe once and shares it (it held the cube's one cache mutex for its
+  whole loop); a total kept for the current version is answered without the cells' lock. The
+  cells' lock spreads its readers over stripes too, each thread keeping to one, so reads no longer
+  bounce one count of readers between cores and sockets; a transaction's own copy keeps one stripe.
+  The process's cache of `Consolidated...` figures is striped, and kept non-empty sets are searched
+  outside the cache's lock. On 12 threads a grid of 400 totals runs 48% faster (plain cube) and 14%
+  (rule cube); `readers_at_once` now counts threads up to the machine's own.
