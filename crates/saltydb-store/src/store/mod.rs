@@ -676,10 +676,16 @@ impl CellStore {
         }
     }
 
-    /// Stores a number (`0` removes the cell) and returns the value it
-    /// replaces.
-    pub fn set_number(&mut self, coords: &[ElementId], value: f64) -> f64 {
+    /// Marks the store written now (see [`Self::idle_for`]): once for a
+    /// write of many cells, not for each (the clock was read for every
+    /// cell stored).
+    pub fn mark_written(&mut self) {
         self.last_write = std::time::Instant::now();
+    }
+
+    /// Stores a number (`0` removes the cell) and returns the value it
+    /// replaces. The store is not marked written (see [`Self::mark_written`]).
+    pub fn set_number(&mut self, coords: &[ElementId], value: f64) -> f64 {
         self.ensure_fits(coords);
         let key = self.key(coords).expect("fits after ensure_fits");
         let old = self.lookup(key).unwrap_or(0.0);

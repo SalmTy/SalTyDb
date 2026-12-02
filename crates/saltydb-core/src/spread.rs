@@ -334,6 +334,19 @@ pub trait SpreadSource {
     fn leaves(&self, cube: &Cube, under: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>>;
     /// Whether a rule gives a cell (it cannot be written).
     fn ruled(&self, cube: &Cube, coords: &[ElementId]) -> Result<bool>;
+    /// The current values of many cells, read together (one message to
+    /// a leader on another node, consolidations worked out as a slice).
+    fn values(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<f64>> {
+        cells.iter().map(|c| self.value(cube, c)).collect()
+    }
+    /// Whether a rule gives each of many cells.
+    fn ruled_many(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<bool>> {
+        cells.iter().map(|c| self.ruled(cube, c)).collect()
+    }
+    /// The stored leaves beneath each of many cells.
+    fn leaves_many(&self, cube: &Cube, unders: &[&[ElementId]]) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
+        unders.iter().map(|u| self.leaves(cube, u)).collect()
+    }
 }
 
 /// Reads the cells held by this process.
@@ -351,6 +364,18 @@ impl SpreadSource for LocalSource<'_> {
     fn ruled(&self, cube: &Cube, coords: &[ElementId]) -> Result<bool> {
         self.0.rule_applies(cube, coords)
     }
+
+    fn values(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<f64>> {
+        Ok(self.0.read_many(cube, cells)?.into_iter().map(|v| v.as_number().unwrap_or(0.0)).collect())
+    }
+
+    fn ruled_many(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<bool>> {
+        self.0.rules_apply(cube, cells)
+    }
+
+    fn leaves_many(&self, cube: &Cube, unders: &[&[ElementId]]) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
+        stored_leaves_many(self.0, cube, unders)
+    }
 }
 
 /// Non-empty stored numeric leaves beneath a cell, from the local store.
@@ -359,19 +384,28 @@ pub fn stored_leaves(model: &Model, cube: &Cube, under: &[ElementId]) -> Result<
     if under.len() != dims.len() {
         return Err(Error::WrongArity { expected: dims.len(), got: under.len() });
     }
-    // The cells of the region only: the runs are searched by the key ranges
-    // the leaves allow (every stored number of the cube was visited and
-    // tested, once per total of a range).
-    let region: Vec<Option<Vec<ElementId>>> = dims
-        .iter()
+    Ok(scan_region(cube, &leaf_region(&dims, under)))
+}
+
+/// The leaves beneath a cell, by dimension: sorted ids.
+fn leaf_region(dims: &[Arc<Dimension>], under: &[ElementId]) -> Vec<Vec<ElementId>> {
+    dims.iter()
         .zip(under)
         .map(|(d, &c)| {
             let mut ids: Vec<ElementId> = d.leaf_weights(c).iter().map(|(e, _)| *e).collect();
             ids.sort_unstable();
             ids.dedup();
-            Some(ids)
+            ids
         })
-        .collect();
+        .collect()
+}
+
+/// The non-empty stored numbers of a region, in one order.
+fn scan_region(cube: &Cube, region: &[Vec<ElementId>]) -> Vec<(Vec<ElementId>, f64)> {
+    // The cells of the region only: the runs are searched by the key ranges
+    // the leaves allow (every stored number of the cube was visited and
+    // tested, once per total of a range).
+    let region: Vec<Option<Vec<ElementId>>> = region.iter().map(|ids| Some(ids.clone())).collect();
     let mut filled = Vec::new();
     cube.with_store(|store| {
         store.for_each_number_in(&region, |k, v| {
@@ -384,7 +418,49 @@ pub fn stored_leaves(model: &Model, cube: &Cube, under: &[ElementId]) -> Result<
     // not yet merged): what is shared out is summed in the order listed.
     // The last position counts most, as in the keys of a merged store.
     filled.sort_unstable_by(|(a, _), (b, _)| a.iter().rev().cmp(b.iter().rev()));
-    Ok(filled)
+    filled
+}
+
+/// [`stored_leaves`] beneath each of many cells (a range of totals): one
+/// scan of the region they cover together when that region is no larger
+/// than theirs added up (totals along one dimension, as a row or a column
+/// of a grid), a scan each otherwise (two totals apart in two dimensions
+/// together cover cells beneath neither). Each list is in the order
+/// [`stored_leaves`] gives.
+pub fn stored_leaves_many(
+    model: &Model,
+    cube: &Cube,
+    unders: &[&[ElementId]],
+) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
+    let dims = model.cube_dimensions(cube)?;
+    if let Some(u) = unders.iter().find(|u| u.len() != dims.len()) {
+        return Err(Error::WrongArity { expected: dims.len(), got: u.len() });
+    }
+    let regions: Vec<Vec<Vec<ElementId>>> = unders.iter().map(|u| leaf_region(&dims, u)).collect();
+    let size = |r: &[Vec<ElementId>]| r.iter().fold(1u128, |a, ids| a.saturating_mul(ids.len() as u128));
+    let mut union: Vec<Vec<ElementId>> = vec![Vec::new(); dims.len()];
+    for r in &regions {
+        for (u, ids) in union.iter_mut().zip(r) {
+            u.extend_from_slice(ids);
+        }
+    }
+    for u in &mut union {
+        u.sort_unstable();
+        u.dedup();
+    }
+    let apart = regions.iter().fold(0u128, |a, r| a.saturating_add(size(r)));
+    if regions.len() < 2 || size(&union) > apart {
+        return Ok(regions.iter().map(|r| scan_region(cube, r)).collect());
+    }
+    let mut lists = vec![Vec::new(); regions.len()];
+    for (k, v) in scan_region(cube, &union) {
+        for (list, r) in lists.iter_mut().zip(&regions) {
+            if k.iter().zip(r).all(|(e, ids)| ids.binary_search(e).is_ok()) {
+                list.push((k.clone(), v));
+            }
+        }
+    }
+    Ok(lists)
 }
 
 /// What a written value turns into.
@@ -436,6 +512,9 @@ struct Ctx<'a> {
     /// The stored leaves of the held consolidations met so far (listed
     /// once a spread, not once per leaf written beneath one).
     held_leaves: HeldLeaves,
+    /// The stored leaves of the totals of a range, listed together before
+    /// they are spread into (each taken once).
+    listed: std::cell::RefCell<FxHashMap<Vec<ElementId>, Vec<(Vec<ElementId>, f64)>>>,
 }
 
 type HeldLeaves = std::cell::RefCell<FxHashMap<Vec<ElementId>, std::rc::Rc<Vec<(Vec<ElementId>, f64)>>>>;
@@ -468,7 +547,15 @@ pub fn expand_with(
         return Ok(Expansion::writes(vec![CellWrite { coords, value }])); // reported by validation
     }
     let kind = Cube::classify(&dims, &coords);
-    let ctx = Ctx { model, src, cube, dims, holds: holds.filter(|h| !h.is_empty()), held_leaves: Default::default() };
+    let ctx = Ctx {
+        model,
+        src,
+        cube,
+        dims,
+        holds: holds.filter(|h| !h.is_empty()),
+        held_leaves: Default::default(),
+        listed: Default::default(),
+    };
     let text = match &value {
         CellValue::String(t) if kind != CellKind::String => t.clone(),
         CellValue::Number(n) if kind == CellKind::Numeric => return Ok(Expansion::writes(ctx.leaf(coords, *n)?)),
@@ -558,7 +645,15 @@ pub fn expand_grid(
         }
     };
     let dims = model.cube_dims(cube)?;
-    let ctx = Ctx { model, src, cube, dims, holds: holds.filter(|h| !h.is_empty()), held_leaves: Default::default() };
+    let ctx = Ctx {
+        model,
+        src,
+        cube,
+        dims,
+        holds: holds.filter(|h| !h.is_empty()),
+        held_leaves: Default::default(),
+        listed: Default::default(),
+    };
     let cols = grid.cols.max(1);
     let rows = grid.cells.len() / cols;
     let (r0, c0) = (origin / cols, origin % cols);
@@ -594,11 +689,11 @@ pub fn expand_grid(
             holds: Some(HoldChange { action, cells: coords.into_iter().cloned().collect() }),
         });
     }
-    // Leaves a rule gives are no part of the range.
-    let mut free = Vec::with_capacity(range.len());
-    for (g, c) in range.iter().zip(&coords) {
-        free.push(g.consolidated || !src.ruled(cube, c)?);
-    }
+    // Leaves a rule gives are no part of the range (asked of them together).
+    let leaves: Vec<&[ElementId]> =
+        range.iter().zip(&coords).filter(|(g, _)| !g.consolidated).map(|(_, c)| c.as_slice()).collect();
+    let mut ruled = src.ruled_many(cube, &leaves)?.into_iter();
+    let free: Vec<bool> = range.iter().map(|g| g.consolidated || !ruled.next().unwrap_or(false)).collect();
     if free.contains(&false) {
         let mut keep = free.iter();
         range.retain(|_| *keep.next().expect("one each"));
@@ -608,7 +703,7 @@ pub fn expand_grid(
             return Err(not_updatable());
         }
     }
-    let current: Vec<f64> = coords.iter().map(|c| src.value(cube, c)).collect::<Result<_>>()?;
+    let current: Vec<f64> = src.values(cube, &coords.iter().map(|c| c.as_slice()).collect::<Vec<_>>())?;
     let n = range.len();
     let targets: Vec<Option<f64>> = match cmd.code {
         Code::Repeat => current.iter().map(|&c| Some(ctx.modified(cmd, c, cmd.a))).collect(),
@@ -634,6 +729,13 @@ pub fn expand_grid(
             .collect(),
         _ => return Err(spread_failed()),
     };
+    // The leaves beneath the totals of the range, listed together.
+    let totals: Vec<&[ElementId]> =
+        range.iter().zip(&coords).filter(|(g, _)| g.consolidated).map(|(_, c)| c.as_slice()).collect();
+    if totals.len() > 1 {
+        let lists = src.leaves_many(cube, &totals)?;
+        ctx.listed.borrow_mut().extend(totals.iter().map(|t| t.to_vec()).zip(lists));
+    }
     let mut writes = Vec::new();
     for ((g, c), t) in range.iter().zip(coords).zip(targets) {
         if g.consolidated {
@@ -696,8 +798,12 @@ impl Ctx<'_> {
         target: &[ElementId],
     ) -> Result<(Vec<(Vec<ElementId>, f64)>, Vec<(Vec<ElementId>, f64)>)> {
         let (mut held, mut free) = (Vec::new(), Vec::new());
-        for (k, v) in leaves {
-            if ruled && self.src.ruled(self.cube, &k)? {
+        let given = match ruled {
+            true => self.src.ruled_many(self.cube, &leaves.iter().map(|(k, _)| k.as_slice()).collect::<Vec<_>>())?,
+            false => Vec::new(),
+        };
+        for (i, (k, v)) in leaves.into_iter().enumerate() {
+            if given.get(i).copied().unwrap_or(false) {
                 continue;
             }
             match self.held_leaf(&k, target) {
@@ -735,13 +841,9 @@ impl Ctx<'_> {
                     let mut others: Vec<(Vec<ElementId>, f64)> =
                         listed.iter().filter(|(k, _)| *k != coords && !h.leaves.contains(k)).cloned().collect();
                     if crate::rules::gives_leaves(self.model, self.cube, &self.dims, hc) {
-                        let mut written = Vec::with_capacity(others.len());
-                        for (k, v) in others {
-                            if !self.src.ruled(self.cube, &k)? {
-                                written.push((k, v));
-                            }
-                        }
-                        others = written;
+                        let cells: Vec<&[ElementId]> = others.iter().map(|(k, _)| k.as_slice()).collect();
+                        let mut given = self.src.ruled_many(self.cube, &cells)?.into_iter();
+                        others.retain(|_| !given.next().unwrap_or(false));
                     }
                     let others_w: f64 = others.iter().map(|(k, v)| v * weight_of(&weights, k)).sum();
                     if others_w == 0.0 {
@@ -791,7 +893,12 @@ impl Ctx<'_> {
         }
         let weights = self.weights(coords);
         let ruled = crate::rules::gives_leaves(self.model, self.cube, &self.dims, coords);
-        let (held, free) = self.part(ruled, self.src.leaves(self.cube, coords)?, coords)?;
+        let listed = self.listed.borrow_mut().remove(coords);
+        let leaves = match listed {
+            Some(l) => l,
+            None => self.src.leaves(self.cube, coords)?,
+        };
+        let (held, free) = self.part(ruled, leaves, coords)?;
         let write = |list: &[(Vec<ElementId>, f64)], f: &dyn Fn(f64) -> f64| -> Vec<CellWrite> {
             list.iter().map(|(k, v)| CellWrite { coords: k.clone(), value: CellValue::Number(f(*v)) }).collect()
         };
@@ -838,13 +945,9 @@ impl Ctx<'_> {
                 let mut targets: Vec<(Vec<ElementId>, f64)> =
                     product(&lists).into_iter().filter(|(k, _)| !self.held_leaf(k, coords)).collect();
                 if ruled {
-                    let mut written = Vec::with_capacity(targets.len());
-                    for (k, w) in targets {
-                        if !self.src.ruled(self.cube, &k)? {
-                            written.push((k, w));
-                        }
-                    }
-                    targets = written;
+                    let cells: Vec<&[ElementId]> = targets.iter().map(|(k, _)| k.as_slice()).collect();
+                    let mut given = self.src.ruled_many(self.cube, &cells)?.into_iter();
+                    targets.retain(|_| !given.next().unwrap_or(false));
                 }
                 let weight_sum: f64 = targets.iter().map(|(_, w)| w).sum();
                 if targets.is_empty() {

@@ -644,25 +644,13 @@ pub(crate) fn view_cells(
             });
         });
         let mut coords = vec![0 as ElementId; n];
-        let mut failed: Option<String> = None;
         found.retain(&members, &mut coords, |coords, text| {
-            if failed.is_some() {
-                return false;
-            }
-            if consolidated(&dims, coords) && !(text && !ex.skip_consolidated_strings) {
-                return false;
-            }
-            match model.rule_applies(cube, coords) {
-                _ if !has_rules => true,
-                Ok(rule) => !rule,
-                Err(e) => {
-                    failed = Some(e.to_string());
-                    false
-                }
-            }
+            !consolidated(&dims, coords) || (text && !ex.skip_consolidated_strings)
         });
-        if let Some(e) = failed {
-            return Err(e);
+        if has_rules {
+            // (Asked of a block of cells at a time: the rules and the
+            // dimensions found once a block, not once a cell.)
+            found.drop_ruled(&members, |cells| model.rules_apply(cube, cells).map_err(|e| e.to_string()))?;
         }
         return Ok(found.cells(members));
     }
@@ -803,6 +791,46 @@ impl Found {
         self.wide.retain(|(_, k, v)| keep(k, matches!(v, CellValue::String(_))));
     }
 
+    /// Leaves out the cells `ruled` says a rule gives, asked of a block of
+    /// them at a time.
+    fn drop_ruled(
+        &mut self,
+        members: &[Vec<ElementId>],
+        ruled: impl Fn(&[&[ElementId]]) -> Result<Vec<bool>, String>,
+    ) -> Result<(), String> {
+        let n = members.len();
+        let given = |places: &mut dyn Iterator<Item = u64>, len: usize| -> Result<Vec<bool>, String> {
+            let mut flags = Vec::with_capacity(len);
+            let mut flat = vec![0 as ElementId; EXTRACT_BLOCK.min(len) * n];
+            let mut places = places.peekable();
+            while places.peek().is_some() {
+                saltydb_core::cancel::check().map_err(|e| e.to_string())?;
+                let mut count = 0;
+                for (place, slot) in places.by_ref().take(EXTRACT_BLOCK).zip(flat.chunks_exact_mut(n.max(1))) {
+                    coords_at(members, place, slot);
+                    count += 1;
+                }
+                let refs: Vec<&[ElementId]> = flat.chunks_exact(n.max(1)).take(count).collect();
+                flags.extend(ruled(&refs)?);
+            }
+            Ok(flags)
+        };
+        let flags = given(&mut self.numbers.iter().map(|(p, _)| *p), self.numbers.len())?;
+        let mut keep = flags.into_iter();
+        self.numbers.retain(|_| !keep.next().unwrap_or(false));
+        let flags = given(&mut self.texts.iter().map(|(p, _)| *p), self.texts.len())?;
+        let mut keep = flags.into_iter();
+        self.texts.retain(|_| !keep.next().unwrap_or(false));
+        let mut flags = Vec::with_capacity(self.wide.len());
+        for block in self.wide.chunks(EXTRACT_BLOCK) {
+            let refs: Vec<&[ElementId]> = block.iter().map(|(_, k, _)| k.as_slice()).collect();
+            flags.extend(ruled(&refs)?);
+        }
+        let mut keep = flags.into_iter();
+        self.wide.retain(|_| !keep.next().unwrap_or(false));
+        Ok(())
+    }
+
     /// The cells in the view's order, each once.
     fn cells(mut self, members: Vec<Vec<ElementId>>) -> ViewCells {
         if !self.fits {
@@ -870,11 +898,18 @@ fn walk(
                 // out, and a total is the sum of what is stored beneath it
                 // (as on the reference server; it was read with the rule
                 // values the extract leaves out).
-                for coords in block.drain(..) {
-                    if model.rule_applies(cube, &coords).map_err(|e| e.to_string())? {
+                // (Asked and read a block at a time: one cell at a time,
+                // the rules and the dimensions were found again for each,
+                // and a total was a slice of its own.)
+                let refs: Vec<&[ElementId]> = block.iter().map(Vec::as_slice).collect();
+                let given = model.rules_apply(cube, &refs).map_err(|e| e.to_string())?;
+                let plain: Vec<&[ElementId]> = refs.iter().zip(&given).filter(|(_, g)| !**g).map(|(c, _)| *c).collect();
+                let mut values = model.read_many_plain(cube, &plain).map_err(|e| e.to_string())?.into_iter();
+                for (coords, g) in block.drain(..).zip(given) {
+                    if g {
                         continue;
                     }
-                    let value = model.read_cell_plain(cube, &coords).map_err(|e| e.to_string())?;
+                    let value = values.next().expect("one each");
                     if !(ex.skip_zeroes && empty(&value)) {
                         out.push((coords, value));
                     }

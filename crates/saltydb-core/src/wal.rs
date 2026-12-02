@@ -90,7 +90,14 @@ impl LogRecord {
     }
 }
 
-pub struct EncodedOps(Vec<u8>);
+/// Operations encoded ahead of their record, with the checksum of a large
+/// encoding worked out ahead too (see [`Wal::encode_ops`]).
+pub struct EncodedOps(Vec<u8>, Option<crc32fast::Hasher>);
+
+/// From this size on, the checksum of encoded operations is worked out
+/// before the log's lock and joined to the record's under it (joining
+/// costs about what hashing a few kilobytes does).
+const CRC_AHEAD: usize = 16 << 10;
 
 /// An unsigned integer as CBOR writes it (the shortest form).
 fn cbor_uint(out: &mut Vec<u8>, v: u64) {
@@ -421,7 +428,12 @@ impl Wal {
     pub fn encode_ops<O: Serialize + ?Sized>(ops: &O) -> Result<EncodedOps> {
         let mut bytes = Vec::with_capacity(256);
         ciborium::into_writer(ops, &mut bytes).map_err(|e| Error::Log(format!("encode: {e}")))?;
-        Ok(EncodedOps(bytes))
+        let crc = (bytes.len() >= CRC_AHEAD).then(|| {
+            let mut h = crc32fast::Hasher::new();
+            h.update(&bytes);
+            h
+        });
+        Ok(EncodedOps(bytes, crc))
     }
 
     /// [`Self::append_deferred`] for operations encoded already: the same
@@ -458,13 +470,9 @@ impl Wal {
     fn take_with(&self, ops: &EncodedOps, catalog_lsn: u64, depends: u64, aside: bool) -> Result<Taken> {
         let user = crate::audit::acting();
         let depends = (depends < catalog_lsn).then_some(depends);
-        // (The time is the record's place in the log: read under the lock.)
-        let inner = self.inner.lock();
-        let lsn = inner.next_lsn;
         // The record as a map of its four or five fields, in their order (as
         // `LogRecordRef` is written), the operations as they were encoded.
-        let mut head = Vec::with_capacity(64);
-        head.push(0xA4 + u8::from(user.is_some()) + u8::from(depends.is_some()));
+        // What does not depend on the record's place is made before the lock.
         let field = |name: &str, value: Option<u64>, out: &mut Vec<u8>| {
             out.push(0x60 | name.len() as u8);
             out.extend(name.as_bytes());
@@ -472,9 +480,6 @@ impl Wal {
                 cbor_uint(out, v);
             }
         };
-        field("lsn", Some(lsn), &mut head);
-        field("timestamp_us", Some(now_us()), &mut head);
-        field("ops", None, &mut head);
         let mut tail = Vec::with_capacity(48);
         field("catalog_lsn", Some(catalog_lsn), &mut tail);
         if let Some(u) = &user {
@@ -484,7 +489,25 @@ impl Wal {
         if let Some(d) = depends {
             field("depends", Some(d), &mut tail);
         }
-        let epoch = self.take_payload(inner, &[&head, &ops.0, &tail], aside)?;
+        let mut head = Vec::with_capacity(64);
+        // (The time is the record's place in the log: read under the lock.)
+        let inner = self.inner.lock();
+        let lsn = inner.next_lsn;
+        head.push(0xA4 + u8::from(user.is_some()) + u8::from(depends.is_some()));
+        field("lsn", Some(lsn), &mut head);
+        field("timestamp_us", Some(now_us()), &mut head);
+        field("ops", None, &mut head);
+        let epoch = match &ops.1 {
+            // (The checksum of a large encoding joined, not worked out here.)
+            Some(ops_crc) => {
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(&head);
+                crc.combine(ops_crc);
+                crc.update(&tail);
+                self.take_payload_summed(inner, &[&head, &ops.0, &tail], crc.finalize(), aside)?
+            }
+            None => self.take_payload(inner, &[&head, &ops.0, &tail], aside)?,
+        };
         Ok(Taken { lsn, epoch })
     }
 
@@ -638,17 +661,27 @@ impl Wal {
 
     /// Puts a record among the pending ones (its LSN is the next); gives the
     /// epoch it was taken in.
-    fn take_payload(&self, mut inner: parking_lot::MutexGuard<'_, Inner>, parts: &[&[u8]], aside: bool) -> Result<u64> {
+    fn take_payload(&self, inner: parking_lot::MutexGuard<'_, Inner>, parts: &[&[u8]], aside: bool) -> Result<u64> {
+        let mut hasher = crc32fast::Hasher::new();
+        for p in parts {
+            hasher.update(p);
+        }
+        self.take_payload_summed(inner, parts, hasher.finalize(), aside)
+    }
+
+    /// [`Self::take_payload`] with the payload's checksum given.
+    fn take_payload_summed(
+        &self,
+        mut inner: parking_lot::MutexGuard<'_, Inner>,
+        parts: &[&[u8]],
+        crc: u32,
+        aside: bool,
+    ) -> Result<u64> {
         self.check()?;
         let len = u32::try_from(parts.iter().map(|p| p.len()).sum::<usize>())
             .ok()
             .filter(|l| *l <= MAX_RECORD)
             .ok_or_else(|| Error::Log("transaction too large for one log record".into()))?;
-        let mut hasher = crc32fast::Hasher::new();
-        for p in parts {
-            hasher.update(p);
-        }
-        let crc = hasher.finalize();
         inner.pending.reserve(8 + len as usize);
         inner.pending.extend(len.to_le_bytes());
         inner.pending.extend(crc.to_le_bytes());
@@ -1458,6 +1491,31 @@ mod tests {
         assert_eq!(last, 2);
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1].ops.len(), 2);
+    }
+
+    /// A record whose operations' checksum was worked out before the log's
+    /// lock (a large encoding) is read back like any other, beside small
+    /// ones, with the user and the catalog position it names.
+    #[test]
+    fn large_records_summed_ahead_are_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), 1, SyncMode::Always, 1 << 24).unwrap();
+        let big: Vec<Op> = (0..2000).map(|i| op(&format!("dimension-{i:05}"))).collect();
+        let encoded = Wal::encode_ops(&big).unwrap();
+        assert!(encoded.1.is_some(), "large enough to be summed ahead");
+        assert_eq!(wal.append(&[op("a")]).unwrap(), 1);
+        assert_eq!(crate::audit::act_as("rowan", || wal.append_encoded(&encoded, 1)).unwrap(), 2);
+        assert_eq!(wal.append(&[op("b")]).unwrap(), 3);
+        drop(wal);
+        let mut seen = Vec::new();
+        replay(dir.path(), 0, |r| {
+            seen.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!((seen[1].ops.len(), seen[1].catalog_lsn, seen[1].user.as_deref()), (2000, 1, Some("rowan")));
+        assert!(matches!(&seen[1].ops[1999], Op::CreateDimension { name } if name == "dimension-01999"));
     }
 
     /// Writers that wait for their records to be on disk share the syncs

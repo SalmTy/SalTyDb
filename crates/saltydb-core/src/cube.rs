@@ -1649,6 +1649,7 @@ impl Cube {
         let keep = cells.needs_prior(&self.snapshots.lock());
         let mut changes = self.changes.lock();
         let Cells { store, prior, .. } = &mut *cells;
+        store.mark_written();
         // More changes than the log keeps: nothing before this version can
         // be brought up to date from it either way (recording each one only
         // to drop the oldest took a fifth of a large write).
@@ -2084,6 +2085,7 @@ impl Cube {
                 prior.record(&k, version, CellValue::String(v));
             }
         }
+        store.mark_written();
         for (k, _) in &numbers {
             store.set_number(k, 0.0);
         }

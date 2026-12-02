@@ -342,6 +342,10 @@ pub struct ServerConfig {
     /// Most memory, in MB, the queries running may hold together so; one
     /// that would pass it fails. 0: no limit.
     pub queries_memory_mb: usize,
+    /// Most memory, in MB, the queries of one user hold together so, in a
+    /// database with security; one that would pass it fails while the
+    /// user's others go on. 0: no limit.
+    pub user_queries_memory_mb: usize,
     /// Most memory, in MB, the caches of every cube of every database hold
     /// together (consolidations and rule totals kept, slices, rule
     /// kernels' cells); past it the cubes whose caches were used longest
@@ -440,6 +444,7 @@ impl Default for ServerConfig {
             max_cellset_cells: 20_000_000,
             query_memory_mb: 4096,
             queries_memory_mb: 16384,
+            user_queries_memory_mb: 8192,
             max_requests_per_user: 64,
             cache_memory_mb: 4096,
             rule_set_cache_mb: 256,

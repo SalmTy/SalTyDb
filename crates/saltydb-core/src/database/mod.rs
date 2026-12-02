@@ -175,6 +175,30 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
     fn ruled(&self, cube: &Cube, coords: &[ElementId]) -> Result<bool> {
         self.db.routed(|| self.model.rule_applies(cube, coords))
     }
+
+    fn values(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<f64>> {
+        if cells.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = self.db.read_cells(self.model, cube, cells.iter().map(|c| c.to_vec()).collect())?;
+        if read.len() != cells.len() {
+            return Err(Error::Remote("remote read returned the wrong number of values".into()));
+        }
+        Ok(read.into_iter().map(|v| v.as_number().unwrap_or(0.0)).collect())
+    }
+
+    fn ruled_many(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<bool>> {
+        self.db.routed(|| self.model.rules_apply(cube, cells))
+    }
+
+    fn leaves_many(&self, cube: &Cube, unders: &[&[ElementId]]) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
+        match self.db.remote.read().clone() {
+            Some(r) if !self.db.serves_reads(cube) => {
+                unders.iter().map(|u| r.leaf_cells(self.db.name(), cube.shard(), cube.name(), u.to_vec())).collect()
+            }
+            _ => crate::spread::stored_leaves_many(self.model, cube, unders),
+        }
+    }
 }
 
 /// The writes a shard's leader has taken for their cubes (see

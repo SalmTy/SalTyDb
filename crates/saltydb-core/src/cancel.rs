@@ -18,6 +18,9 @@ struct State {
     cancelled: AtomicBool,
     /// What the work waits for, and since when.
     waiting: parking_lot::Mutex<Option<(String, Instant)>>,
+    /// Whose work it is, when it is a user's (what the user's queries hold
+    /// together is bounded, see `mdx::query_memory`).
+    owner: std::sync::OnceLock<Arc<str>>,
 }
 
 /// A cancellation flag shared between the work and whoever may cancel it.
@@ -45,6 +48,16 @@ impl Token {
     /// What the work is waiting for right now, and for how long.
     pub fn waiting(&self) -> Option<(String, Duration)> {
         self.0.waiting.lock().as_ref().map(|(what, since)| (what.clone(), since.elapsed()))
+    }
+
+    /// Says whose work this is (the first owner set stays).
+    pub fn set_owner(&self, owner: &str) {
+        let _ = self.0.owner.set(owner.into());
+    }
+
+    /// Whose work this is, when it was said.
+    pub fn owner(&self) -> Option<Arc<str>> {
+        self.0.owner.get().cloned()
     }
 }
 

@@ -997,3 +997,11 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
 * The HTTP client of the server's calls out is ureq 3: it trusts the system's certificates only
   (the bundled list of authorities is gone) and brings 36 fewer crates into a Linux build (the
   URL parser's internationalisation tables among them). Nothing else changes for those calls.
+* `Server.UserQueriesMemoryMb` (8 GB): what the queries of one user hold together in a database
+  with security is bounded beside what one query and all of them hold; a query past it fails while
+  the user's others and other users' go on.
+* Spreading asks what it needs of a range together: the current values in one read (one message
+  to a leader on another node), whether rules give the cells in one pass, and the leaves beneath a
+  row or a column of totals in one scan. A view extract asks whether rules give its cells a block
+  at a time, and without rule values reads its cells a block at a time too. The log works out the
+  checksum of a large record before it takes its lock, and storing a cell no longer reads the clock.

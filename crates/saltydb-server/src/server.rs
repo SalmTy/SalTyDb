@@ -225,6 +225,7 @@ impl Registry {
             tuning.1.store(config.server.statement_set_cache_mb.max(1) << 20, Relaxed);
             saltydb_core::mdx::query_memory()
                 .set_limits(config.server.query_memory_mb << 20, config.server.queries_memory_mb << 20);
+            saltydb_core::mdx::query_memory().set_user_limit(config.server.user_queries_memory_mb << 20);
             keep_caches_within(registry, config.server.cache_memory_mb << 20)
         })
     }
@@ -464,8 +465,13 @@ impl Work {
         // (One user's requests beyond their share wait here, before they
         // take a core or memory.)
         let users = self.registry.users.clone();
-        let _turn = (self.hosted.db.config().security.mode != saltydb_core::SecurityMode::None)
-            .then(|| users.enter(self.hosted.db.name(), &self.identity.user));
+        let secured = self.hosted.db.config().security.mode != saltydb_core::SecurityMode::None;
+        let _turn = secured.then(|| users.enter(self.hosted.db.name(), &self.identity.user));
+        // (What one user's queries hold together is bounded too: the
+        // token, which every thread of the request takes, says whose.)
+        if secured {
+            registration.info.token.set_owner(&format!("{}/{}", self.hosted.db.name(), self.identity.user));
+        }
         let admission = self.registry.admission.clone();
         let _permit = admission.enter_as(crate::admission::kind(&self.method, &self.resource, self.body.len()));
         let (threads, user) = (self.registry.threads.clone(), self.identity.user.clone());

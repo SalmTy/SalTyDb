@@ -2,18 +2,30 @@
 //! axes and their cells, from the sizes of the types. A set or a grid was
 //! bounded by how many tuples or cells it had; nothing bounded what they
 //! took (a tuple of eight members is three times one of one), nor several
-//! large queries together.
+//! large queries together, nor one user's many.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use super::Error;
 
 /// Bytes held, and the most there may be (0: no limit).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Gauge {
     held: AtomicUsize,
     per_query: AtomicUsize,
     together: AtomicUsize,
+    per_user: AtomicUsize,
+    /// What each user's queries hold (a query's user: the owner of its
+    /// thread's cancellation token).
+    users: parking_lot::Mutex<BTreeMap<Arc<str>, usize>>,
+}
+
+impl Default for Gauge {
+    fn default() -> Self {
+        Gauge::new()
+    }
 }
 
 static QUERIES: Gauge = Gauge::new();
@@ -25,7 +37,51 @@ pub fn queries() -> &'static Gauge {
 
 impl Gauge {
     pub const fn new() -> Gauge {
-        Gauge { held: AtomicUsize::new(0), per_query: AtomicUsize::new(0), together: AtomicUsize::new(0) }
+        Gauge {
+            held: AtomicUsize::new(0),
+            per_query: AtomicUsize::new(0),
+            together: AtomicUsize::new(0),
+            per_user: AtomicUsize::new(0),
+            users: parking_lot::const_mutex(BTreeMap::new()),
+        }
+    }
+
+    /// The most bytes the queries of one user may hold together (0: no
+    /// limit).
+    pub fn set_user_limit(&self, per_user: usize) {
+        self.per_user.store(per_user, Ordering::Relaxed);
+    }
+
+    /// Bytes the queries of `user` hold now.
+    pub fn held_by(&self, user: &str) -> usize {
+        self.users.lock().get(user).copied().unwrap_or(0)
+    }
+
+    /// Adds `bytes` to what `user` holds, unless that passes the user's
+    /// share.
+    fn take_for(&self, user: &Arc<str>, bytes: usize) -> Result<(), Error> {
+        let per_user = self.per_user.load(Ordering::Relaxed);
+        let mut users = self.users.lock();
+        let held = users.get(user).copied().unwrap_or(0);
+        if per_user > 0 && held.saturating_add(bytes) > per_user {
+            return Err(Error::MemoryLimit(format!(
+                "the queries of {user} would hold about {} MB together, and one user's may hold {} MB",
+                held.saturating_add(bytes) >> 20,
+                per_user >> 20
+            )));
+        }
+        *users.entry(user.clone()).or_insert(0) += bytes;
+        Ok(())
+    }
+
+    fn give_back_for(&self, user: &Arc<str>, bytes: usize) {
+        let mut users = self.users.lock();
+        if let Some(held) = users.get_mut(user) {
+            *held = held.saturating_sub(bytes);
+            if *held == 0 {
+                users.remove(user);
+            }
+        }
     }
 
     /// The most bytes one query may hold, and all of them together.
@@ -71,6 +127,7 @@ impl Gauge {
 pub(super) struct Holding {
     gauge: &'static Gauge,
     bytes: usize,
+    user: Option<Arc<str>>,
 }
 
 impl Default for Holding {
@@ -80,8 +137,10 @@ impl Default for Holding {
 }
 
 impl Holding {
+    /// What a query of this thread's work holds (its user: the owner of
+    /// the thread's cancellation token).
     fn of(gauge: &'static Gauge) -> Holding {
-        Holding { gauge, bytes: 0 }
+        Holding { gauge, bytes: 0, user: crate::cancel::current().and_then(|t| t.owner()) }
     }
 
     /// Takes `bytes` more.
@@ -91,6 +150,12 @@ impl Holding {
             self.gauge.held.fetch_sub(bytes, Ordering::Relaxed);
             return Err(e);
         }
+        if let Some(user) = &self.user {
+            if let Err(e) = self.gauge.take_for(user, bytes) {
+                self.gauge.held.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
         self.bytes += bytes;
         Ok(())
     }
@@ -99,6 +164,9 @@ impl Holding {
 impl Drop for Holding {
     fn drop(&mut self) {
         self.gauge.held.fetch_sub(self.bytes, Ordering::Relaxed);
+        if let Some(user) = &self.user {
+            self.gauge.give_back_for(user, self.bytes);
+        }
     }
 }
 
@@ -144,5 +212,38 @@ mod tests {
         assert!(refused(GAUGE.check(101 << 20).unwrap_err()), "past a query's share");
         drop(b);
         assert_eq!(GAUGE.held(), 0);
+    }
+
+    #[test]
+    fn a_users_queries_are_refused_past_their_share_together() {
+        static GAUGE: Gauge = Gauge::new();
+        let refused = |e: Error| matches!(e, Error::MemoryLimit(_));
+        GAUGE.set_limits(100 << 20, 1000 << 20);
+        GAUGE.set_user_limit(150 << 20);
+        let token = crate::cancel::Token::new();
+        token.set_owner("Plan/rowan");
+        let previous = crate::cancel::install(Some(token));
+        let (mut a, mut b) = (Holding::of(&GAUGE), Holding::of(&GAUGE));
+        crate::cancel::install(previous);
+        a.take(100 << 20).unwrap();
+        b.take(50 << 20).unwrap();
+        assert_eq!(GAUGE.held_by("Plan/rowan"), 150 << 20);
+        assert!(refused(b.take(1).unwrap_err()), "past the user's share");
+        // Another user, and work of no user, are not held back by it.
+        let other = crate::cancel::Token::new();
+        other.set_owner("Plan/ilse");
+        let previous = crate::cancel::install(Some(other));
+        let mut c = Holding::of(&GAUGE);
+        crate::cancel::install(previous);
+        c.take(100 << 20).unwrap();
+        let mut d = Holding::of(&GAUGE);
+        d.take(100 << 20).unwrap();
+        // What was refused is not held; a query that ends gives back.
+        assert_eq!(GAUGE.held(), 350 << 20);
+        drop(a);
+        assert_eq!(GAUGE.held_by("Plan/rowan"), 50 << 20);
+        b.take(50 << 20).unwrap();
+        drop((b, c, d));
+        assert_eq!((GAUGE.held(), GAUGE.held_by("Plan/rowan"), GAUGE.held_by("Plan/ilse")), (0, 0, 0));
     }
 }

@@ -550,6 +550,16 @@ impl Model {
         crate::rules::applies(self, cube, c, &dims, coords)
     }
 
+    /// [`Model::rule_applies`] for many cells of a cube, the rules and the
+    /// dimensions found once.
+    pub fn rules_apply(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<bool>> {
+        let compiled = self.compiled_rules(cube).or_else(|| self.compiled_attribute_rules(cube));
+        let Some(compiled) = compiled else { return Ok(vec![false; cells.len()]) };
+        let dims = self.cube_dims(cube)?;
+        let c = compiled.as_ref().as_ref().expect("filtered to compiled rules");
+        cells.iter().map(|k| crate::rules::applies(self, cube, c, &dims, k)).collect()
+    }
+
     /// A cell as it is stored, without the cube's rules: a total is the
     /// sum of the stored cells beneath it.
     pub fn read_cell_plain(&self, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
@@ -572,6 +582,24 @@ impl Model {
             ));
         }
         Ok(cube.read(&dims, coords, structure_stamp(&dims)))
+    }
+
+    /// [`Model::read_cell_plain`] for many cells of a cube: the totals
+    /// worked out together as a slice.
+    pub fn read_many_plain(&self, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
+        if cube.attribute_dimension().is_some() {
+            return coords.iter().map(|c| self.read_cell_plain(cube, c)).collect();
+        }
+        let dims = self.cube_dims(cube)?;
+        for c in coords {
+            if c.len() != dims.len() {
+                return Err(Error::WrongArity { expected: dims.len(), got: c.len() });
+            }
+            if let Some((_, &e)) = dims.iter().zip(c.iter()).find(|(d, e)| d.element(**e).is_none()) {
+                return Err(Error::not_found("Element", format!("#{e}")));
+            }
+        }
+        Ok(cube.read_many(&dims, coords, structure_stamp(&dims)))
     }
 
     /// Resolves element names to ids for a cube address.
