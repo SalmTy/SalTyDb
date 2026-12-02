@@ -989,3 +989,8 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   `--protect-secret-key`, `--seal` and `--seal-file`. On Linux the key can be kept in the kernel
   keyrings instead of a file (`Server.SecretKeyring`, `saltydb --keyring-add-secret-key`), loaded
   at each start from a TPM-sealed systemd credential or a vault.
+* Less memory kept between queries: the caches key cells packed into one number (consolidations,
+  kept totals, rule kernels, the evaluation's cells) and keep a slice's cells flat; a slice too
+  large for `Server.CacheMemoryMb` is not kept; a rule kernel's cells are let go by the next write
+  to the cube. Merges reserve their runs at their final size instead of growing them. A cell
+  `$filter`, `$orderby` or `$count` on a large cellset is streamed like the rest of it.
