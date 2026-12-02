@@ -1018,3 +1018,9 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   The process's cache of `Consolidated...` figures is striped, and kept non-empty sets are searched
   outside the cache's lock. On 12 threads a grid of 400 totals runs 48% faster (plain cube) and 14%
   (rule cube); `readers_at_once` now counts threads up to the machine's own.
+* A request refused before its body was read (from a page of another site, without credentials,
+  to no resource) has the body read and thrown away first, up to 1 MB and two seconds, or the
+  refusal says the connection closes; a request whose body is too large is answered so too. A
+  refusal sent before the body had come kept the connection open in the client's eyes while the
+  server dropped it, and the client's next request on it was aborted ("an established connection
+  was aborted" on Windows).

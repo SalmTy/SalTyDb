@@ -593,22 +593,26 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
     // A page of another site may not change anything here in its visitor's
     // name (a browser sends the visitor's session, or reaches a server
     // without security at all, with whatever a page asks it to send).
+    let body = req.into_body();
     if cross_site(&method, &headers, &registry.allowed_origins) {
         let refused = Reply::error(403, "278", "a request from a page of another site (its Origin) is refused");
-        return log_response(response_of(&refused), &method, &raw_path, started);
+        return log_response(discarding(body, response_of(&refused)).await, &method, &raw_path, started);
     }
-    let body = req.into_body();
     let response = match percent_decode(&raw_path, false) {
-        Err(e) => response_of(&Reply::error(400, "278", e.to_string())),
+        Err(e) => discarding(body, response_of(&Reply::error(400, "278", e.to_string()))).await,
         Ok(path) => match route(&registry, &path) {
-            None => response_of(&Reply::error(404, "278", format!("no database or resource at '{raw_path}'"))),
+            None => {
+                let missing = Reply::error(404, "278", format!("no database or resource at '{raw_path}'"));
+                discarding(body, response_of(&missing)).await
+            }
             Some((hosted, resource)) => {
                 // Who asks, before anything of the request is taken in (a
-                // caller without credentials does not get its body held).
+                // caller without credentials does not get its body held:
+                // it is thrown away as it is read, see `discarding`).
                 let (identity, new_session) = match authenticate(hosted, &headers, peer).await {
                     crate::auth::Outcome::Allowed { identity, new_session } => (identity, new_session),
                     crate::auth::Outcome::Denied(reply) => {
-                        return log_response(response_of(&reply), &method, &raw_path, started)
+                        return log_response(discarding(body, response_of(&reply)).await, &method, &raw_path, started)
                     }
                 };
                 // A document's content goes to a file as it arrives (not
@@ -621,11 +625,11 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                                 return log_response(closing(response_of(&stalled())), &method, &raw_path, started);
                             }
                             return log_response(
-                                response_of(&Reply::error(
+                                closing(response_of(&Reply::error(
                                     500,
                                     "500",
                                     format!("the upload could not be received: {e}"),
-                                )),
+                                ))),
                                 &method,
                                 &raw_path,
                                 started,
@@ -639,12 +643,13 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                             return log_response(closing(response_of(&stalled())), &method, &raw_path, started)
                         }
                         Err(Receive::TooLarge) => {
+                            // (The rest of the body is not read: see `closing`.)
                             return log_response(
-                                response_of(&Reply::error(413, "278", "request body too large")),
+                                closing(response_of(&Reply::error(413, "278", "request body too large"))),
                                 &method,
                                 &raw_path,
                                 started,
-                            )
+                            );
                         }
                     },
                 };
@@ -790,6 +795,42 @@ async fn receive(body: AxumBody, limit: usize, idle: Option<Duration>) -> Result
 
 fn stalled() -> Reply {
     Reply::error(408, "278", "the request's body stopped arriving")
+}
+
+/// The body of a request refused before it was read is read and thrown
+/// away (not kept) up to this many bytes, for at most `DISCARD_TIME`.
+const DISCARD_BYTES: usize = 1 << 20;
+const DISCARD_TIME: Duration = Duration::from_secs(2);
+
+/// A refusal of a request whose body was not read: the body read and
+/// thrown away first, so the connection can take the next request, or,
+/// past `DISCARD_BYTES` or `DISCARD_TIME`, the refusal says it closes.
+/// (Sent before the body had come, a refusal kept the connection open in
+/// the client's eyes while the server dropped it: the client's next request
+/// on it was aborted.)
+async fn discarding(body: AxumBody, response: Response<AxumBody>) -> Response<AxumBody> {
+    use http_body_util::BodyExt;
+    let mut body = body;
+    let whole = tokio::time::timeout(DISCARD_TIME, async {
+        let mut seen = 0usize;
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else { return false };
+            if let Ok(data) = frame.into_data() {
+                seen += data.len();
+                if seen > DISCARD_BYTES {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if whole {
+        response
+    } else {
+        closing(response)
+    }
 }
 
 /// (The rest of the request was not read: the connection cannot take another.)

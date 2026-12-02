@@ -1890,6 +1890,122 @@ fn requests_from_pages_of_other_sites_are_refused() {
     assert_eq!(call(&base, "GET", "Dimensions('Region')", Value::Null).0, 200);
 }
 
+/// A request refused before its body is read is still answered, and so is
+/// the next request on its connection: the body is read and thrown away
+/// first (or the connection said to close). Left unread, the connection
+/// was closed under a client that took it to be open, and on Windows the
+/// close could take the refusal or the next request with it: "an
+/// established connection was aborted".
+#[test]
+fn requests_refused_before_their_bodies_are_answered() {
+    fn lost(base: &str, root: &str, cases: &[(Option<(&str, &str)>, bool, u16)], rounds: usize) -> Vec<String> {
+        let mut lost = Vec::new();
+        for i in 0..rounds {
+            let (header, own_path, want) = cases[i % cases.len()];
+            // (Small bodies and bodies of a few packets: the refusal is
+            // decided on the headers, before the rest has come.)
+            let body = json!({ "Name": "x".repeat(if i % 2 == 0 { 8 } else { 20_000 }) }).to_string();
+            let url = if own_path { format!("{base}/Dimensions") } else { format!("{root}/nothing/here") };
+            let mut all = vec![("Content-Type", "application/json")];
+            all.extend(header);
+            match http::send("PATCH", &url, &all, Some(body.as_bytes())) {
+                Ok(r) if r.code() == want => {}
+                Ok(r) => lost.push(format!("{i}: {} for {want}", r.code())),
+                Err(e) => lost.push(format!("{i}: {e} for {want}")),
+            }
+        }
+        lost
+    }
+    // Without security, on several threads at once, each refusal followed
+    // by another request on the client's kept connections.
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    let root: String = base.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    let cases = [(Some(("Origin", "http://elsewhere.example")), true, 403), (None, false, 404)];
+    let all: Vec<String> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(|| lost(&base, &root, &cases, 400))).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(all.is_empty(), "{} of 3,200 requests lost: {:?}", all.len(), &all[..all.len().min(5)]);
+    // Refused for want of credentials.
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let lost = lost(&base, &root, &[(None, true, 401)], 200);
+    assert!(lost.is_empty(), "{} of 200 requests lost: {:?}", lost.len(), &lost[..lost.len().min(5)]);
+}
+
+/// A refusal sent before the request's body has come either reads the
+/// body and keeps the connection, or says the connection closes: the
+/// client is never left holding a connection the server has dropped (its
+/// next request on it was aborted).
+#[test]
+fn a_refusal_before_the_body_says_whether_the_connection_stays() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    let authority = base.trim_start_matches("http://").split('/').next().unwrap().to_string();
+    let path = format!("/{}/Dimensions", base.splitn(4, '/').nth(3).unwrap());
+    let read_answer = |s: &mut std::net::TcpStream| -> String {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got);
+            if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0usize);
+                if rest.len() >= len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    };
+    for body_after in [false, true] {
+        let mut s = std::net::TcpStream::connect(&authority).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let body = "{\"Name\":\"Region\"}";
+        let head = format!(
+            "PATCH {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://elsewhere.example\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        if !body_after {
+            // (The head alone, the body late: the refusal is sent first.)
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let answer = if body_after {
+            s.write_all(body.as_bytes()).unwrap();
+            read_answer(&mut s)
+        } else {
+            let a = read_answer(&mut s);
+            let _ = s.write_all(body.as_bytes());
+            a
+        };
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        let closes = answer.to_ascii_lowercase().contains("connection: close");
+        // The next request on the connection: answered, unless the refusal
+        // said it closes.
+        let next = format!("GET {path}?$top=1 HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+        let sent = s.write_all(next.as_bytes()).is_ok();
+        let second = if sent { read_answer(&mut s) } else { String::new() };
+        assert!(
+            closes || second.starts_with("HTTP/1.1 200"),
+            "body {}: the refusal kept the connection, which then did not answer: {second:?}",
+            if body_after { "with the head" } else { "after the refusal" }
+        );
+    }
+}
+
 /// A security administrator manages users and groups, but not the
 /// administrators: it cannot make itself or anyone one, nor take an
 /// administrator's place by its password, a token, its groups or its account.
