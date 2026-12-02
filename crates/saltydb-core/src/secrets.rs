@@ -247,6 +247,8 @@ mod keyring {
     const KEY_SPEC_PROCESS_KEYRING: c_long = -2;
     const KEY_SPEC_USER_KEYRING: c_long = -4;
     const KEYCTL_SETPERM: c_long = 5;
+    const KEYCTL_LINK: c_long = 8;
+    const KEYCTL_UNLINK: c_long = 9;
     const KEYCTL_SEARCH: c_long = 10;
     const KEYCTL_READ: c_long = 11;
     const KEYCTL_INVALIDATE: c_long = 21;
@@ -315,18 +317,40 @@ mod keyring {
         Ok(buf)
     }
 
+    /// Puts the key in the user's keyring (or the persistent one), where a
+    /// key of the same description is replaced.
+    ///
+    /// It is made in the process's keyring first: only a key the process
+    /// possesses (one its own keyrings reach) may have its permissions set,
+    /// and a session keyring need not reach the user's (a service's, a CI
+    /// runner's). Then it is linked where it belongs and the process's
+    /// link dropped.
     pub(super) fn add(description: &str, key: &[u8; 32], persistent_ring: bool) -> Result<(), String> {
         let ring = if persistent_ring { persistent()? } else { KEY_SPEC_USER_KEYRING };
         let (kind, desc) = (text("user")?, text(description)?);
+        let made = KEY_SPEC_PROCESS_KEYRING;
         // SAFETY: the strings and the key outlive the call.
-        let id = unsafe { syscall(SYS_add_key, kind.as_ptr(), desc.as_ptr(), key.as_ptr(), key.len() as c_long, ring) };
+        let id = unsafe { syscall(SYS_add_key, kind.as_ptr(), desc.as_ptr(), key.as_ptr(), key.len() as c_long, made) };
         if id < 0 {
             return Err(last());
         }
+        let unlink = || {
+            // SAFETY: plain integer arguments.
+            unsafe { syscall(SYS_keyctl, KEYCTL_UNLINK, id, made) }
+        };
         // SAFETY: plain integer arguments.
         if unsafe { syscall(SYS_keyctl, KEYCTL_SETPERM, id, PERMISSIONS) } < 0 {
-            return Err(format!("its permissions could not be set ({})", last()));
+            let why = last();
+            unlink();
+            return Err(format!("its permissions could not be set ({why})"));
         }
+        // SAFETY: plain integer arguments.
+        if unsafe { syscall(SYS_keyctl, KEYCTL_LINK, id, ring) } < 0 {
+            let why = last();
+            unlink();
+            return Err(format!("it could not be linked into the keyring ({why})"));
+        }
+        unlink();
         Ok(())
     }
 
@@ -495,6 +519,11 @@ mod tests {
             assert!(add_to_keyring(&description, &[1; 32], false).is_err());
             return;
         }
+        // In a session keyring of its own, which reaches no other keyring
+        // (as a service's or a CI runner's may not reach the user's).
+        // SAFETY: KEYCTL_JOIN_SESSION_KEYRING (1) with no name: an anonymous one.
+        #[cfg(target_os = "linux")]
+        assert!(unsafe { libc::syscall(libc::SYS_keyctl, 1 as libc::c_long, std::ptr::null::<libc::c_char>()) } > 0);
         add_to_keyring(&description, &[5; 32], false).unwrap();
         assert_eq!(read_keyring(&description).unwrap(), [5; 32]);
         // Put there again: replaced.

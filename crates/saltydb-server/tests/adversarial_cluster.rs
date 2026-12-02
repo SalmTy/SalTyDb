@@ -143,7 +143,15 @@ impl Cluster {
         let nodes: Vec<Node> = (0..n).map(|i| self.start(i, dir)).collect();
         let regions: Vec<String> = (0..10).map(|i| format!("R{i}")).collect();
         let refs: Vec<&str> = regions.iter().map(String::as_str).collect();
-        nodes[0].ok("POST", "/Dimensions", dim("Region", &refs));
+        // (Just started, the catalog may have no leader for a moment: a
+        // change is then refused, 503, and not taken. The first is tried
+        // again until there is one.)
+        let mut first = (0, Value::Null);
+        wait_until("a leader of the catalog", || {
+            first = nodes[0].call("POST", "/Dimensions", Some(dim("Region", &refs)));
+            first.0 != 503
+        });
+        assert_eq!(first.0, 201, "{}", first.1);
         nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales", "Units"]));
         for k in 0..cubes {
             nodes[0].ok("POST", "/Cubes", cube(&format!("K{k}")));
