@@ -146,10 +146,36 @@ fn large_cellsets_are_streamed() {
         let (s, _) = call(&base, "GET", &format!("Cellsets('{id}')/{cut}"), Value::Null);
         assert_eq!(s, 400, "{cut}");
     }
-    // A filter is not streamed but gives the same cells.
+    // A filter, an order and a count are streamed too (the cells picked
+    // first): the same cells as worked out from all of them.
     let (_, v) =
         call(&base, "GET", &format!("Cellsets('{id}')/Cells?$select=Ordinal&$filter=Ordinal lt 2"), Value::Null);
     assert_eq!(v["value"], json!([{ "Ordinal": 0 }, { "Ordinal": 1 }]));
+    let held: Vec<usize> = (1..rows * cols).filter(|i| i % 7 == 0).collect();
+    let (s, v) = call(
+        &base,
+        "GET",
+        &format!("Cellsets('{id}')/Cells?$select=Ordinal,Value&$filter=Value gt 1000&$count=true&$top=3"),
+        Value::Null,
+    );
+    assert_eq!(s, 200, "{v}");
+    let over: Vec<usize> = held.iter().copied().filter(|i| *i > 1000).collect();
+    assert_eq!(v["@odata.count"], json!(over.len()), "{}", v["@odata.count"]);
+    let want: Vec<Value> = over.iter().take(3).map(|i| json!({ "Ordinal": i, "Value": i })).collect();
+    assert_eq!(v["value"], json!(want));
+    let (s, v) = call(
+        &base,
+        "GET",
+        &format!("Cellsets('{id}')?$expand=Cells($select=Ordinal;$filter=Value ne null;$orderby=Value desc;$top=2;$count=true)"),
+        Value::Null,
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["Cells@odata.count"], json!(held.len()), "{}", v["Cells@odata.count"]);
+    let top: Vec<Value> = held.iter().rev().take(2).map(|i| json!({ "Ordinal": i })).collect();
+    assert_eq!(v["Cells"], json!(top));
+    // A filter that cannot be worked out is refused as before.
+    let (s, _) = call(&base, "GET", &format!("Cellsets('{id}')/Cells?$filter=Nonsense(Value)"), Value::Null);
+    assert_eq!(s, 400);
 
     // Executing a view goes through the same streamed form.
     let (s, _) = call(

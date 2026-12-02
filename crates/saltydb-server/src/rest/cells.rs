@@ -8,7 +8,9 @@ const STREAM_CELLS: usize = 1_000;
 
 /// A large cellset's response, written cell by cell as it is sent (the
 /// reply's JSON is never built whole); `None` for small cellsets and
-/// expansions the streamed form does not cover (cell `$filter`, counts).
+/// expansions the streamed form does not cover. A cell `$filter` or
+/// `$orderby` picks the cells first, a node each (memory audit 19: every
+/// cell was rendered into a JSON tree, several hundred bytes a cell).
 pub(crate) fn stream_cellset(
     model: &Arc<Model>,
     cs: &Arc<Cellset>,
@@ -26,6 +28,13 @@ pub(crate) fn stream_cellset(
         return Ok(None);
     }
     let cell_opts = cell_opts.clone();
+    // (The compact format has no place for a count: the general form.)
+    let compact_asked = compact_format() && cell_opts.expand.is_empty();
+    if compact_asked && wants_count(&cell_opts) {
+        return Ok(None);
+    }
+    let pick = picked_cells(model, cs, &cell_opts)?;
+    let total = pick.as_ref().map_or(n, Vec::len);
     let rest = QueryOptions {
         expand: opts.expand.iter().filter(|e| !e.property.eq_ignore_ascii_case("Cells")).cloned().collect(),
         ..opts.clone()
@@ -51,13 +60,17 @@ pub(crate) fn stream_cellset(
             // The value array, reopened to append the cells.
             w.write_all(&head[..head.len() - 2])?;
             w.write_all(if head[head.len() - 3] == b'[' { b"[" } else { b",[" })?;
-            write_cells(w, &model, &cs, &cell_opts)?;
+            write_cells(w, &model, &cs, &cell_opts, pick.as_deref())?;
             return w.write_all(b"]]}");
         }
         // The head object, reopened to append the cells.
         w.write_all(&head[..head.len() - 1])?;
-        w.write_all(if head.len() > 2 { b",\"Cells\":[" } else { b"\"Cells\":[" })?;
-        write_cells(w, &model, &cs, &cell_opts)?;
+        w.write_all(if head.len() > 2 { b"," } else { b"" })?;
+        if wants_count(&cell_opts) {
+            write!(w, "\"Cells@odata.count\":{total},")?;
+        }
+        w.write_all(b"\"Cells\":[")?;
+        write_cells(w, &model, &cs, &cell_opts, pick.as_deref())?;
         w.write_all(b"]}")
     };
     Ok(Some(Reply::new(status, Body::Stream(Arc::new(write)))))
@@ -115,10 +128,17 @@ pub(super) fn stream_cell_collection(
     opts: &QueryOptions,
     context: String,
 ) -> Option<Reply> {
-    if cs.cells.read().len() < STREAM_CELLS || !streamable(opts) {
+    let n = cs.cells.read().len();
+    if n < STREAM_CELLS || !streamable(opts) {
         return None;
     }
-    let head = serde_json::to_vec(&json!({ "@odata.context": context })).ok()?;
+    // (A filter that cannot be worked out: the general form says why.)
+    let pick = picked_cells(model, cs, opts).ok()?;
+    let total = pick.as_ref().map_or(n, Vec::len);
+    let head = match wants_root_count(opts) {
+        true => serde_json::to_vec(&json!({ "@odata.context": context, "@odata.count": total })).ok()?,
+        false => serde_json::to_vec(&json!({ "@odata.context": context })).ok()?,
+    };
     if compact_format() && opts.expand.is_empty() {
         COMPACT_WRITTEN.with(|c| c.set(true));
     }
@@ -126,15 +146,36 @@ pub(super) fn stream_cell_collection(
     let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
         w.write_all(&head[..head.len() - 1])?;
         w.write_all(b",\"value\":[")?;
-        write_cells(w, &model, &cs, &opts)?;
+        write_cells(w, &model, &cs, &opts, pick.as_deref())?;
         w.write_all(b"]}")
     };
     Some(Reply::new(200, Body::Stream(Arc::new(write))))
 }
 
-/// Cell options the streamed form covers (no cell `$filter`, counts or ordering).
-fn streamable(opts: &QueryOptions) -> bool {
-    opts.filter.is_none() && !wants_count(opts) && opts.orderby.is_empty()
+/// Cell options the streamed form covers: all of them (a `$filter` or an
+/// `$orderby` picks the cells first, see `picked_cells`).
+fn streamable(_: &QueryOptions) -> bool {
+    true
+}
+
+/// The cells a cell `$filter` and `$orderby` leave, in their order (by
+/// their numbers in the cellset); `None` for every cell in its own order.
+/// A cell is a node here (an `Arc` and a number), never a JSON tree.
+fn picked_cells(model: &Model, cs: &Arc<Cellset>, opts: &QueryOptions) -> R<Option<Vec<usize>>> {
+    if opts.filter.is_none() && opts.orderby.is_empty() {
+        return Ok(None);
+    }
+    let n = cs.cells.read().len();
+    let nodes: Vec<Node> = (0..n).map(|i| Node::Cell(cs.clone(), i)).collect();
+    let kept = filter_items(model, nodes, opts, None)?;
+    Ok(Some(
+        kept.into_iter()
+            .filter_map(|node| match node {
+                Node::Cell(_, i) => Some(i),
+                _ => None,
+            })
+            .collect(),
+    ))
 }
 
 /// The properties of a cell, in the order they are rendered.
@@ -336,17 +377,22 @@ fn write_cells(
     model: &Model,
     cs: &Arc<Cellset>,
     opts: &QueryOptions,
+    pick: Option<&[usize]>,
 ) -> std::io::Result<()> {
-    let n = cs.cells.read().len();
+    let n = pick.map_or_else(|| cs.cells.read().len(), <[usize]>::len);
     let skip = opts.skip.unwrap_or(0);
     let end = n.min(skip.saturating_add(opts.top.unwrap_or(usize::MAX)));
     if opts.expand.is_empty() {
-        return write_cells_plain(w, model, cs, opts, skip.min(end), end);
+        return match pick {
+            Some(_) => write_cells_picked(w, model, cs, opts, skip.min(end), end, pick),
+            None => write_cells_plain(w, model, cs, opts, skip.min(end), end),
+        };
     }
-    for i in skip.min(end)..end {
-        if i > skip {
+    for k in skip.min(end)..end {
+        if k > skip {
             w.write_all(b",")?;
         }
+        let i = pick.map_or(k, |p| p[k]);
         let v = render_entity(model, &Node::Cell(cs.clone(), i), opts).map_err(|_| std::io::Error::other("cell"))?;
         serde_json::to_writer(&mut *w, &v)?;
     }

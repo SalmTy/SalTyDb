@@ -411,7 +411,10 @@ pub(super) fn updated_set(
                     keys
                 } else {
                     let more = Arc::try_unwrap(more).unwrap_or_else(|shared| (*shared).clone());
-                    Arc::new((*keys).clone().union(more))
+                    // (Taken over where nothing else holds it any more: the
+                    // older set is then not copied to add a few cells to it.)
+                    let keys = Arc::try_unwrap(keys).unwrap_or_else(|shared| (*shared).clone());
+                    Arc::new(keys.union(more))
                 }
             }
             _ => return Ok(None),

@@ -687,6 +687,16 @@ pub(super) enum RunKeys {
 }
 
 impl Run {
+    /// The words its packed keys and values take (0 for wide keys or raw
+    /// values): what a run merged from it needs, at most about.
+    pub(super) fn packed_words(&self) -> (usize, usize) {
+        let keys = match &self.keys {
+            RunKeys::Narrow(k) => k.words.len(),
+            RunKeys::Wide(..) => 0,
+        };
+        (keys, self.values.words.len())
+    }
+
     pub fn len(&self) -> usize {
         self.values.len()
     }

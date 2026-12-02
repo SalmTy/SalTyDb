@@ -31,6 +31,14 @@ impl MergeJob {
             // merged keys), the Bloom filter filled on the way.
             let expected = self.inputs.iter().map(|r| r.len()).sum::<usize>();
             let mut b = RunBuilder::with_capacity(c.clone(), expected);
+            // The words at the size the inputs take together (memory audit
+            // 7: grown by doubling, each doubling held the old words and the
+            // new at once, and a merge into one run peaked near three times
+            // its final size). What is not used is given back by `finish`.
+            let (key_words, value_words) =
+                self.inputs.iter().map(|r| r.packed_words()).fold((0, 0), |(a, b), (k, v)| (a + k, b + v));
+            b.keys.words.vec_mut().reserve(key_words);
+            b.values.words.vec_mut().reserve(value_words);
             merge(&mut sources, |k, v| {
                 if self.bottom && v == 0.0 {
                     return;
@@ -41,8 +49,9 @@ impl MergeJob {
             });
             return b.finish();
         }
-        let mut keys_w: Vec<ElementId> = Vec::new();
-        let mut values = Vec::new();
+        let expected = self.inputs.iter().map(|r| r.len()).sum::<usize>();
+        let mut keys_w: Vec<ElementId> = Vec::with_capacity(expected * self.arity);
+        let mut values = Vec::with_capacity(expected);
         merge(&mut sources, |k, v| {
             if self.bottom && v == 0.0 {
                 return;
@@ -52,6 +61,9 @@ impl MergeJob {
             }
             values.push(v);
         });
+        // (Zeros left out of a bottom merge: the room they had goes back.)
+        keys_w.shrink_to_fit();
+        values.shrink_to_fit();
         Run::new(RunKeys::Wide(self.arity, keys_w), values, Vec::new())
     }
 }
