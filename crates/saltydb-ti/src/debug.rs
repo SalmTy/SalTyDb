@@ -474,6 +474,10 @@ impl DebugSession {
         }
         s.command = Some(command);
         s.status = DebugStatus::Running;
+        // (Running from here on, though the run has yet to take the command:
+        // whoever reads the state meanwhile sees no frames of the pause left.)
+        s.stack.clear();
+        s.current = None;
         s.last_activity = Instant::now();
         s.driving = true;
         self.cv.notify_all();
@@ -800,5 +804,61 @@ mod tests {
         assert_eq!(holds("q = 1"), None, "a variable the frame does not have");
         assert_eq!(holds("s = 1"), None, "text against a number");
         assert_eq!(holds("'it''s' = 'it''s'"), Some(true));
+    }
+
+    /// A command given to a paused run: from then on the state says Running
+    /// and holds nothing of the pause, before the run has taken the command
+    /// (a client polling in between read Running with the paused frames).
+    #[test]
+    fn a_resumed_run_shows_nothing_of_its_pause_before_it_takes_the_command() {
+        let session = Arc::new(DebugSession {
+            id: "d".into(),
+            process: "p".into(),
+            state: Mutex::new(DebugState {
+                status: DebugStatus::Paused,
+                stack: vec![StackFrame {
+                    process: "p".into(),
+                    procedure: Procedure::Prolog,
+                    line: 1,
+                    record: 0,
+                    variables: vars(),
+                }],
+                breakpoints: Vec::new(),
+                current: Some(1),
+                outcome: None,
+                generation: 1,
+                last_activity: Instant::now(),
+                command: None,
+                mode: Mode::StepIn,
+                depth: 0,
+                driving: false,
+            }),
+            cv: Condvar::new(),
+            timeout: Duration::from_secs(60),
+            token: Token::new(),
+        });
+        // (No run takes the command: the state stays as the command left it.)
+        let resumed = {
+            let s = session.clone();
+            std::thread::spawn(move || s.resume(Command::Continue))
+        };
+        let started = Instant::now();
+        let seen = loop {
+            let s = session.snapshot();
+            if s.status == DebugStatus::Running {
+                break s;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "the command was never taken up");
+            std::thread::yield_now();
+        };
+        assert_eq!(seen.stack, Vec::new(), "a running context has no frames");
+        assert_eq!(seen.current, None, "nor a breakpoint it stopped at");
+        {
+            let mut s = session.lock();
+            s.status = DebugStatus::Complete;
+            s.generation += 1;
+            session.cv.notify_all();
+        }
+        assert_eq!(resumed.join().unwrap().map(|s| s.status), Some(DebugStatus::Complete));
     }
 }
