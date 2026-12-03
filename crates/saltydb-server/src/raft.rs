@@ -1176,6 +1176,47 @@ pub fn members(ids: &[NodeId]) -> BTreeMap<NodeId, BasicNode> {
 mod tests {
     use super::*;
 
+    /// The log's file work does not hold a worker of the consensus runtime:
+    /// with every worker's task waiting for the disk, another task still
+    /// runs (two groups syncing at once held both workers, and heartbeats,
+    /// timers and votes waited: architecture A5).
+    #[test]
+    fn file_work_leaves_the_runtime_its_workers() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(held));
+        runtime.block_on(async {
+            let (begun_tx, mut begun) = tokio::sync::mpsc::channel::<()>(2);
+            let waiting: Vec<_> = (0..2)
+                .map(|_| {
+                    let (held, begun_tx) = (held.clone(), begun_tx.clone());
+                    tokio::spawn(async move {
+                        on_disk(|| {
+                            let _ = begun_tx.try_send(());
+                            // (The disk, slow: until the test lets go.)
+                            let _ = held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+                        })
+                    })
+                })
+                .collect();
+            // (Told from this thread, which is no worker: both tasks wait
+            // for the disk, then a task more is given to the runtime.)
+            let limit = std::time::Duration::from_secs(5);
+            let both = tokio::time::timeout(limit, async { (begun.recv().await, begun.recv().await) }).await.is_ok();
+            // (By the clock: with no worker left the runtime's timers wait
+            // too, and the task runs only once the disk lets go.)
+            let asked = std::time::Instant::now();
+            let beat = tokio::spawn(async { 7 }).await.unwrap();
+            let took = asked.elapsed();
+            drop(release);
+            for w in waiting {
+                w.await.unwrap();
+            }
+            assert!(both, "the tasks did not both reach the disk");
+            assert!(beat == 7 && took < limit, "no worker left for a heartbeat: it took {took:?}");
+        });
+    }
+
     fn entry(term: u64, index: u64) -> Entry<TypeConfig> {
         Entry {
             log_id: LogId::new(openraft::CommittedLeaderId::new(term, 1), index),

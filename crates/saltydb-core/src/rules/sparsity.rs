@@ -3488,6 +3488,59 @@ pub(super) mod expand_tests {
         assert!(kept.get(&key(2, 9)).is_none() && kept.bytes() == each * kept.len());
     }
 
+    /// Kept sets asked for under the cache's shared lock, by many at once,
+    /// beside sets being kept: each is given the set kept for its key, and
+    /// the sets asked for all along stay while the ones nobody asks for go
+    /// (asking moves no clock, it marks the set with the clock as it is).
+    #[test]
+    fn kept_sets_asked_for_by_many_beside_sets_kept() {
+        let key = |cube: usize, region: u64| NzKey { cube, generation: 1, stamp: 1, region, dense: true };
+        let set = |n: u32| Some(Arc::new(KeySet::from_flat(2, (n..n + 2000).collect())));
+        let each = set(0).unwrap().bytes();
+        let kept = parking_lot::RwLock::new(KeptSets::default());
+        let asked: Vec<_> = (0..4u64).map(|r| (key(1, r), set(r as u32 * 10))).collect();
+        for (k, s) in &asked {
+            kept.write().insert(k.clone(), s.clone(), 16, each * 100);
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let rounds: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
+        // (1: a set asked for all along was let go; 2: another key's set.)
+        let wrong = AtomicU64::new(0);
+        std::thread::scope(|sc| {
+            for mine in &rounds {
+                let (kept, asked, stop, wrong) = (&kept, &asked, &stop, &wrong);
+                sc.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        for (k, s) in asked {
+                            match kept.read().get(k) {
+                                Some(got) if Arc::ptr_eq(got.as_ref().unwrap(), s.as_ref().unwrap()) => {}
+                                Some(_) => wrong.store(2, Ordering::Relaxed),
+                                None => wrong.store(1, Ordering::Relaxed),
+                            }
+                        }
+                        mine.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            // Sets nobody asks for, many times what is kept at once; each
+            // asker asks for all of its sets between a few of them.
+            for region in 100..600u64 {
+                kept.write().insert(key(2, region), set(region as u32), 16, each * 100);
+                if region % 4 == 0 {
+                    let was: Vec<u64> = rounds.iter().map(|r| r.load(Ordering::Relaxed)).collect();
+                    while rounds.iter().zip(&was).any(|(r, w)| r.load(Ordering::Relaxed) < w + 2) {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(wrong.load(Ordering::Relaxed), 0);
+        let kept = kept.into_inner();
+        assert!(kept.len() <= 16 && kept.bytes() == each * kept.len());
+        assert!(asked.iter().all(|(k, _)| kept.get(k).is_some()));
+    }
+
     /// Past its budget the cache lets go of the sets asked for longest
     /// ago, and counts its bytes as they come and go.
     #[test]

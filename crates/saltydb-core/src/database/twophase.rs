@@ -69,7 +69,7 @@ const ABORT_AFTER_MS: u64 = 30_000;
 const DECISION_WAIT: Duration = Duration::from_secs(30);
 /// How long a coordinator whose decision got no answer looks for it in
 /// the catalog.
-const DECISION_READ_BACK: Duration = Duration::from_secs(10);
+const DECISION_READ_BACK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 
 pub(super) fn is_tx_op(op: &Op) -> bool {
     matches!(op, Op::PrepareTx { .. } | Op::CommitTx { .. } | Op::AbortTx { .. })
@@ -467,5 +467,110 @@ impl Database {
                 tracing::warn!(%txid, error = %e, "two-phase commit: cannot finish yet");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The other nodes, as a coordinator sees them when the answer to its
+    /// decision is lost: the shards prepare and commit, the decision is
+    /// made (in the catalog, here the database's own) and the coordinator
+    /// is told the request got no answer.
+    struct AnswerLost {
+        db: Mutex<Weak<Database>>,
+        made: bool,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl Remote for AnswerLost {
+        fn execute(&self, _database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+            let what = match &ops[ops.len() - 1] {
+                Op::PrepareTx { .. } => "prepare",
+                Op::DecideTx { commit: true, .. } => "decide",
+                Op::DecideTx { commit: false, .. } => "abort",
+                Op::CommitTx { .. } => "commit",
+                Op::AbortTx { .. } => "abort shard",
+                _ => "other",
+            };
+            self.seen.lock().push(what.to_string());
+            if shard.is_some() {
+                return Ok(RemoteExecuted { lsn: 1, catalog_lsn: 0 });
+            }
+            let db = self.db.lock().upgrade().unwrap();
+            if what == "decide" && !self.made {
+                return Err(Error::Cluster { sent: true, message: "no answer".into() });
+            }
+            // (An abort after a commit was decided is refused, as the
+            // catalog refuses it: the first decision stands.)
+            db.execute(ops)?;
+            match what {
+                "decide" => Err(Error::Cluster { sent: true, message: "no answer".into() }),
+                _ => Ok(RemoteExecuted { lsn: db.last_lsn(), catalog_lsn: db.last_lsn() }),
+            }
+        }
+        fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
+            Ok(0)
+        }
+        fn unlock_cube(&self, _: &str, _: u32, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
+            Ok(true)
+        }
+        fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
+            Ok(Vec::new())
+        }
+        fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
+            Ok(0)
+        }
+        fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
+            Ok(true)
+        }
+        fn read_cells(&self, _: &str, _: u32, _: &str, _: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+            Ok(Vec::new())
+        }
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            true
+        }
+        fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
+            None
+        }
+        fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<Vec<(Vec<ElementId>, f64)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn with_answers_lost(name: &str, made: bool) -> (tempfile::TempDir, Arc<Database>, Arc<AnswerLost>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir(name, dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let remote = Arc::new(AnswerLost { db: Mutex::new(Arc::downgrade(&db)), made, seen: Mutex::new(Vec::new()) });
+        db.set_remote(remote.clone());
+        (dir, db, remote)
+    }
+
+    /// A decision whose answer was lost is read back from the catalog: made
+    /// after all, the transaction is answered as committed and its shards
+    /// commit (told it had failed, a client sent a committed transaction
+    /// again: robustness X5); not made, it is aborted and answered so.
+    #[test]
+    fn a_decision_that_got_no_answer_is_read_back() {
+        let shards = || BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]);
+        let (_dir, db, remote) = with_answers_lost("Made", true);
+        db.run_two_phase(Vec::new(), shards()).unwrap();
+        assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [true]);
+        let seen = remote.seen.lock().clone();
+        assert_eq!(seen.iter().filter(|s| *s == "commit").count(), 2, "{seen:?}");
+        assert!(!seen.iter().any(|s| s.starts_with("abort")), "{seen:?}");
+
+        let (_dir, db, remote) = with_answers_lost("Unmade", false);
+        assert!(db.run_two_phase(Vec::new(), shards()).is_err());
+        assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [false]);
+        let seen = remote.seen.lock().clone();
+        assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{seen:?}");
+        assert!(!seen.iter().any(|s| s == "commit"), "{seen:?}");
     }
 }

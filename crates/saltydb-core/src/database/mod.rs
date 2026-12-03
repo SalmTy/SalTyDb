@@ -2590,10 +2590,13 @@ impl Database {
     }
 
     fn wait_catalog_to_apply(&self, lsn: u64) -> Result<()> {
+        // (How long it waits before it looks whether the database shuts
+        // down; short in tests, which wait out several.)
+        const LOOKS_EVERY: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 10_000 });
         let started = std::time::Instant::now();
         let mut told = Duration::ZERO;
         loop {
-            match self.wait_catalog(lsn, Duration::from_secs(10)) {
+            match self.wait_catalog(lsn, LOOKS_EVERY) {
                 Ok(()) => return Ok(()),
                 Err(_) if !self.shutdown.load(Ordering::Acquire) => {
                     let waited = started.elapsed();
@@ -3440,6 +3443,33 @@ pub use stage::*;
 #[cfg(test)]
 mod broken_tests {
     use super::*;
+
+    /// A shard's entry waits for this node's catalog for as long as it
+    /// takes, and is applied once the catalog is there; only the database
+    /// shutting down ends the wait. (A wait that gave up was a storage
+    /// error, which stopped the shard's group on the node for good:
+    /// robustness D1.)
+    #[test]
+    fn a_shard_entry_waits_for_the_catalog_for_as_long_as_it_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("W", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let ahead = db.wal.last_lsn() + 1;
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| db.wait_catalog_to_apply(ahead));
+            // (Many times what it waits between looks.)
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!waiting.is_finished(), "the wait gave up");
+            db.execute(vec![Op::CreateDimension { name: "Late".into() }]).unwrap();
+            waiting.join().unwrap().unwrap();
+            let never = s.spawn(|| db.wait_catalog_to_apply(ahead + 100));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!never.is_finished());
+            db.shutdown.store(true, Ordering::Release);
+            assert!(never.join().unwrap().is_err());
+        });
+    }
 
     /// A transaction that began before the oldest decision kept is not
     /// aborted for want of a decision: its decision may have been let go.

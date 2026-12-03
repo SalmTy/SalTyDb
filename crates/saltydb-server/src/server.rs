@@ -1697,6 +1697,47 @@ mod compression_tests {
         assert_eq!(body_of(response_with(&held, None)), (None, plain));
     }
 
+    /// A streamed body is written on one of the runtime's threads for work
+    /// that blocks, which are bounded, not on a thread made for it (one
+    /// more thread per request, and nothing bounded them: architecture
+    /// A9); outside a runtime, on a thread of its own.
+    #[test]
+    fn a_streamed_body_is_written_on_a_request_thread() {
+        let wrote_on = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let streamed = {
+            let wrote_on = wrote_on.clone();
+            Reply::new(
+                200,
+                crate::rest::Body::Stream(Arc::new(move |w: &mut dyn std::io::Write| {
+                    wrote_on.lock().unwrap().push(std::thread::current().name().unwrap_or("").to_string());
+                    w.write_all(b"[1,2,3]")
+                })),
+            )
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .thread_name("request-thread")
+            .enable_all()
+            .build()
+            .unwrap();
+        for _ in 0..8 {
+            let bytes = rt.block_on(async {
+                tokio::spawn({
+                    let resp = response_with(&streamed, None);
+                    async move { resp.into_body().collect().await.unwrap().to_bytes().to_vec() }
+                })
+                .await
+                .unwrap()
+            });
+            assert_eq!(bytes, b"[1,2,3]");
+        }
+        assert_eq!(*wrote_on.lock().unwrap(), vec!["request-thread".to_string(); 8]);
+        wrote_on.lock().unwrap().clear();
+        assert_eq!(body_of(response_with(&streamed, None)).1, b"[1,2,3]");
+        assert_eq!(*wrote_on.lock().unwrap(), ["saltydb-stream"]);
+    }
+
     /// A streamed body past `BESIDE_FROM_BYTES` is compressed on a thread
     /// beside the one that writes it and unpacks to the same bytes; a body
     /// nobody reads to its end leaves no compressing thread behind.
