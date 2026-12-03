@@ -5,7 +5,7 @@
 [![CI](https://github.com/SalmTy/SalTyDb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SalmTy/SalTyDb/actions/workflows/ci.yml)
 
 **A TM1-compatible, in-memory OLAP database, written in Rust: no feeders, consistent snapshots,
-clustering, and 36× faster over a warm query workload than the server it replaces.**
+clustering, and 31× faster over a warm query workload than the server it replaces.**
 
 Clients written for the TM1 OData v4 REST API talk to SalTyDB as they are. TM1 rules, MDX, processes
 (TurboIntegrator), chores, sandboxes and security run on it unchanged, so a planning model keeps its
@@ -29,19 +29,19 @@ alternating.
 
 | 171 requests (147 MDX queries, 14 long axes, 10 metadata reads) | Reference server | SalTyDB | |
 | --- | --- | --- | --- |
-| First run, every request | 65.3 s | 14.7 s | **4.4× faster** |
-| Warm (best of two more runs) | 43.8 s | 1.2 s | **36× faster**; faster on 170 of 171 requests |
-| Writing an input cell | 13 ms | 3 ms | **4× faster** |
-| Sales total read right after that write (through rules) | 2.7–3.1 s | 12–50 ms | **60–230× faster** |
-| KPI total read right after that write (rules over the ledger) | 1.6–1.9 s | 0.11–0.53 s | **3–15× faster** |
-| Memory after the run (private bytes) | 3,082 MB | 941 MB | **69% less** |
-| Peak working set | 2,847 MB | 996 MB | **65% less** |
+| First run, every request | 46.0 s | 11.9 s | **3.9× faster** |
+| Warm (best of two more runs) | 32.8 s | 1.1 s | **31× faster**; faster on 170 of 171 requests |
+| Writing an input cell | 7–9 ms | 2–3 ms | **3× faster** |
+| Sales total read right after that write (through rules) | 1.8–1.9 s | 8–25 ms | **75–230× faster** |
+| KPI total read right after that write (rules over the ledger) | 1.4 s | 28–42 ms | **34–52× faster** |
+| Memory after the run (private bytes) | 3,104 MB | 943 MB | **70% less** |
+| Peak working set | 2,847 MB | 1,051 MB | **63% less** |
 
-Measured 2026-12-01 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11. Where the answers
+Measured 2026-12-03 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11. Where the answers
 differ, the reference server is the one that is off: totals over rule cells that its feeders do
 not reach (1,791 cells of one payroll query), and sums taken in another order (the 16th
 significant digit). SalTyDB is still behind on the first read of six of the 171 shapes, long
-grids of rule-calculated measures (the slowest: 2.4 s there against 3.2 s here), and ahead on
+grids of rule-calculated measures (the slowest: 2.0 s there against 2.8 s here), and ahead on
 every one of them warm.
 
 On a second, generated stress model (measured 2026-11; ragged hierarchies 7 levels deep, elements under 12 parents,
@@ -78,8 +78,8 @@ Why it is faster:
 
 Every figure above comes from tests in this repository or from the measurement tools beside it;
 timings are wall-clock on a 6-core laptop and vary by 25–30% from run to run. The performance
-baseline (`tools/perf`) re-runs 62 measurement tests and fails a change that does more than 10%
-more work on any of 1,197 tracked counters.
+baseline (`tools/perf`) re-runs 72 measurement tests, tracks 1,589 figures and fails a change
+that does more than 10% more work on any of its 375 work counters.
 
 ## TM1 and SalTyDB
 

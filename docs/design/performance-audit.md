@@ -349,6 +349,21 @@ KPI total 1.6 to 1.9 s against 0.11 to 0.53 s. Private bytes at the end 3,082 MB
 (the reference server had been running since the port). Answers differ only where described
 below (payroll `Active` over unfed cells, the last of 16 digits).
 
+### Sampled again, 2026-12-03
+
+After the work on readers beside writers (`48b9e80`), a fresh port, SalTyDB started fresh (a
+plain release build), the reference server as it had been running. First run 46.0 s on the
+reference server against 11.9 s; warm 32.8 s against 1.1 s, SalTyDB faster on 170 of 171 (the
+one: a zero-suppressed crossjoin of 70,821 tuples, 9 ms against 14 ms). Slower the first time
+on the same six shapes (sales by customer 2.0 s against 2.8 s, the ledger crossjoin 0.6 s
+against 1.5 s). A sales cell written: 7 to 9 ms against 2 to 3 ms (the first write 50 ms
+against 7 ms); the sales total read after it 1.8 to 1.9 s against 8 to 25 ms; the KPI total
+1.4 s against 28 to 42 ms (0.11 to 0.53 s before: the totals its leaves read are no longer
+walked as they were). Private bytes at the end 3,104 MB against 943 MB, peak working set
+2,847 MB against 1,051 MB. The answers differ where they did. The reference server's own
+sales total, the cell written back to what it was, comes back different in the 15th digit
+(…8138.2068, then …8138.20706); SalTyDB's is the same every time (…8138.20694).
+
 ### What it shows
 
 192 requests:
