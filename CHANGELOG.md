@@ -1,0 +1,72 @@
+# Changelog
+
+What changed in each release, newest first. A release's section here is the text of its
+release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
+the releases were numbered is in [docs/changelog.md](docs/changelog.md).
+
+## Unreleased
+
+### Faster
+
+- Readers beside writers: a cube keeps as many slices as its readers read (it kept eight, and
+  the others were summed again after every write), a slice is brought up to date from the
+  cells written since, and a reader of an earlier version works back from what is kept. Eight
+  readers beside writers resting 5 ms between writes read 6 times as much a second (16,670
+  against 2,742), the slowest hundredth in 3 ms, was 15 ms.
+- A cube's recent changes are kept by cell: finding what was written since a version no longer
+  goes through every write, and a cell written over and over stays covered.
+- Twelve writers of single cells in one cube commit 1.9 times what one does (was 0.8): a
+  writer tries the cube's lock again for a moment before it sleeps.
+
+### Fixed
+
+- A debugged process given a command could be read as running with the frames of its pause
+  still shown.
+
+## 0.9.0-beta.16
+
+2026-12-03
+
+### Added
+
+- Who changed a cell, and from what: old values in the change log with `Engine.LogOldValues`.
+- Secrets in the configuration are sealed with a server key kept apart from the data; on Linux
+  the key can be kept in the kernel keyrings.
+- Diagnostic switches can be switched while the server runs, and write to the event log.
+- A debugged process run is listed among the running work and can be cancelled there; error
+  logs of a debugged run are stored when it ends by its timeout or a cancel too.
+
+### Faster
+
+- Many readers of one cube no longer queue for its caches on machines of many cores (caches
+  and kept totals are striped by cell).
+- A query takes the snapshot of its cubes without their commit locks when no write lands
+  meanwhile.
+- A total brought up to date after a write takes the large totals of other cubes from what
+  those keep, not leaf by leaf.
+- Twelve writers, each in a database of its own, commit 2.8 times what one does (was 1.3): the
+  writer of the log's pending records writes those that arrive meanwhile too.
+- Filtered, ordered and counted cells are streamed; a stored query result is found without
+  looking through every cellset kept.
+
+### Less memory
+
+- Caches keep cell keys packed and slices flat; a slice too large for the budget is not kept.
+- One user's queries are held to their share of memory.
+
+### Fixed
+
+- A total brought up to date after a price was written could read a cube between as it is now,
+  not as it was: wrong values.
+- A request refused before its body was read left the client a connection the server had
+  dropped: its next request was aborted.
+- A native view's subset expression ending in an MDX line comment commented out the brace
+  after it.
+- A subset made or deleted changed its dimension's version; set operators compare elements.
+- Two starts of one shard's consensus group at once wrote the same files and stopped the shard
+  on that node.
+
+### Changed
+
+- Calls out use the system's certificates alone, with no bundled root list (36 crates fewer in
+  the Linux build).

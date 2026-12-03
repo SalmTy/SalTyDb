@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\release.ps1 [-Version 0.9.0-beta.2]
 #   pwsh tools/release.ps1 [...]   (PowerShell 7, on Linux or Windows)
 #       [-Out release] [-Targets windows-x64,linux-x64] [-SkipTests] [-AllowDirty]
-#       [-NoTag] [-NoPush] [-Remote origin] [-NoPgo]
+#       [-NoTag] [-NoPush] [-Remote origin] [-NoPgo] [-NoRelease]
 #
 # A release is built for every target listed in tools/release-targets.psd1
 # (-Targets picks some of them by name). A target for the host's own system
@@ -49,7 +49,14 @@
 #      then left uncommitted, and put back if the release fails). A release built with
 #      -AllowDirty from a tree with changes is not tagged: the tag would not
 #      name what was built.
+#   9. The release on GitHub: a release of the tag (a prerelease when the
+#      version has a suffix such as -beta.2), with the archives and their
+#      checksums attached and the version's section of CHANGELOG.md
+#      ("## <version>") as its notes. The section and the GitHub CLI (gh)
+#      are looked for before anything is built. Only what was pushed is
+#      published; -NoRelease leaves it at the tag.
 param(
+    [switch]$NoRelease,
     [string]$Version,
     [string]$Out = "release",
     [string[]]$Targets,
@@ -148,6 +155,18 @@ if ($pushing -and $branch -eq "HEAD") { throw "no branch is checked out: check o
 # --- 2. Version ------------------------------------------------------------
 $current = (Select-String -Path "Cargo.toml" -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
 $bumped = $false
+# The release's notes, before the version is changed or anything is built.
+$publishing = $pushing -and -not $NoRelease
+$notes = $null
+if ($publishing) {
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "gh (the GitHub CLI) is not found: install it, or pass -NoRelease" }
+    $wanted = if ($Version) { $Version } else { $current }
+    $log = [IO.File]::ReadAllText("$root/CHANGELOG.md")
+    $section = [regex]::Match($log, "(?ms)^## " + [regex]::Escape($wanted) + "[ 	]*?
+(.*?)(?=^## |z)")
+    if ($section.Success) { $notes = $section.Groups[1].Value.Trim() }
+    if (-not $notes) { throw "CHANGELOG.md has no section '## $wanted' with what changed: write it (and commit), or pass -NoRelease" }
+}
 if ($Version -and $Version -ne $current) {
     Step "Version $current -> $Version"
     if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "'$Version' is not a semantic version" }
@@ -441,6 +460,22 @@ if ($tagging) {
     }
 } elseif ($bumped) {
     Write-Host "the version change in Cargo.toml and Cargo.lock is not committed" -ForegroundColor Yellow
+}
+
+# --- 9. The release on GitHub ------------------------------------------------
+if ($publishing) {
+    Step "GitHub release v$Version"
+    $notesFile = Join-Path ([IO.Path]::GetTempPath()) "saltydb-release-notes-$Version.md"
+    [IO.File]::WriteAllText($notesFile, $notes)
+    $files = @()
+    foreach ($archive in $made) { $files += "$archive"; $files += "$archive.sha256" }
+    $flags = @("--title", "SalTyDB $Version", "--notes-file", $notesFile, "--verify-tag")
+    if ($Version -match '-') { $flags += "--prerelease" }
+    gh release create "v$Version" @files @flags
+    if ($LASTEXITCODE -ne 0) {
+        throw "gh release create failed (exit $LASTEXITCODE): the release is built, tagged and pushed; publish it with 'gh release create v$Version <archives> --notes-file $notesFile'"
+    }
+    Remove-Item $notesFile
 }
 
 Write-Host "`nRelease $Version ready:" -ForegroundColor Green
