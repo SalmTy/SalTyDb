@@ -190,6 +190,8 @@ fn chores_that_make_no_sense() {
         ("Frequency", json!("P1M")),
         ("ExecutionMode", json!("Sometimes")),
         ("Tasks", json!([{ "Step": 0 }])),
+        ("Tasks", json!("x")),
+        ("Tasks", json!({ "Step": 0 })),
     ] {
         let mut bad = good.clone();
         bad[k] = v.clone();

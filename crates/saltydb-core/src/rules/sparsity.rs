@@ -3423,6 +3423,46 @@ pub(super) mod expand_tests {
         NZ_LATEST.write().remove(&(stays, 1, 1, true));
     }
 
+    /// What is kept about a database's cubes goes as the database is
+    /// closed: the caches are the process's, and a closed database's sets
+    /// stayed in them until others pushed them out (architecture B6).
+    #[test]
+    fn what_is_kept_about_a_closed_database_is_let_go() {
+        use crate::{Database, DatabaseConfig, ElementType, Op};
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("Gone", dir.path());
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        db.execute(vec![
+            Op::CreateDimension { name: "Quay".into() },
+            Op::AddElement {
+                dimension: "Quay".into(),
+                hierarchy: String::new(),
+                name: "q1".into(),
+                element_type: ElementType::Numeric,
+            },
+            Op::CreateDimension { name: "Reading".into() },
+            Op::AddElement {
+                dimension: "Reading".into(),
+                hierarchy: String::new(),
+                name: "depth".into(),
+                element_type: ElementType::Numeric,
+            },
+            Op::CreateCube { name: "Soundings".into(), dimensions: vec!["Quay".into(), "Reading".into()] },
+        ])
+        .unwrap();
+        let cube = db.model().cube("Soundings").unwrap().instance() as usize;
+        let other = usize::MAX - 73;
+        let latest = || Latest { versions: Vec::new(), keys: std::sync::Weak::new(), stale: 0 };
+        NZ_LATEST.write().insert((cube, 1, 1, true), latest());
+        NZ_LATEST.write().insert((other, 1, 1, true), latest());
+        let held = |cube: usize| NZ_LATEST.read().contains_key(&(cube, 1, 1, true));
+        assert!(held(cube) && held(other));
+        drop(db);
+        assert!(!held(cube) && held(other));
+        NZ_LATEST.write().remove(&(other, 1, 1, true));
+    }
+
     /// The statement sets go by use too, within their number and their
     /// bytes; what is kept about a cube goes when it is forgotten.
     #[test]

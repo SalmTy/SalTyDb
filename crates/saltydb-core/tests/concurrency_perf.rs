@@ -688,3 +688,64 @@ fn queries_of_two_cubes_see_writes_whole_and_in_order() {
         }
     });
 }
+
+/// A transaction that adds an element and writes its cell, beside queries
+/// of every element: a query that finds the element finds its cell. (The
+/// model is published before the cells are put in; a query that took its
+/// snapshot between the two, without the cube's commit lock, would read the
+/// new element empty.)
+#[test]
+fn an_element_added_with_its_cell_is_never_seen_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = saltydb_core::DatabaseConfig::in_dir("Grows", dir.path());
+    c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    flat(&mut ops, "K", &["n0".to_string()]);
+    flat(&mut ops, "M", &["x".to_string()]);
+    ops.push(Op::CreateCube { name: "A".into(), dimensions: vec!["K".into(), "M".into()] });
+    db.execute(ops).unwrap();
+    let add = |n: usize| {
+        let name = format!("n{n}");
+        let mut tx = db.begin();
+        if n > 0 {
+            tx.execute(vec![Op::AddElement {
+                dimension: "K".into(),
+                hierarchy: String::new(),
+                name: name.clone(),
+                element_type: saltydb_core::ElementType::Numeric,
+            }])
+            .unwrap();
+        }
+        let m = tx.model();
+        let coords = m.resolve(m.cube("A").unwrap(), &[name.as_str().into(), "x".into()]).unwrap();
+        tx.write_one("A", coords, CellValue::Number(n as f64 + 1.0), false).unwrap();
+        tx.commit().unwrap();
+    };
+    add(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let (db, stop, add) = (&db, &stop, &add);
+        sc.spawn(move || {
+            for n in 1..1500 {
+                add(n);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        for _ in 0..4 {
+            sc.spawn(move || {
+                let q = mdx::parse_query("SELECT {TM1SUBSETALL([K].[K])} ON 0 FROM [A] WHERE ([M].[M].[x])").unwrap();
+                let mut seen = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || seen == 0 {
+                    let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &saltydb_core::mdx::AllowAll).unwrap();
+                    let elements = r.axes[0].tuples.len();
+                    for i in 0..elements {
+                        let v = r.cells.value(i).and_then(|v| v.as_number()).unwrap_or(0.0);
+                        assert_eq!(v, i as f64 + 1.0, "element {i} of {elements} seen without its cell");
+                    }
+                    seen += 1;
+                }
+            });
+        }
+    });
+}

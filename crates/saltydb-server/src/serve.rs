@@ -111,6 +111,47 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
+    /// A client that sends its request's head slowly, or stops midway, is
+    /// let go once the time for a head has passed (security L8); one that
+    /// sends it whole is answered.
+    #[test]
+    fn a_head_that_does_not_arrive_is_let_go() {
+        use tokio::io::AsyncReadExt;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let router = Router::new().route("/", axum::routing::get(|| async { "here" }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(tokio::sync::Notify::new());
+            let served = {
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let header = Duration::from_millis(300);
+                    serve(listener, router, header, async move { stop.notified().await }, Grace::unbounded()).await
+                })
+            };
+            // Half a head, then nothing: the connection is closed (or told
+            // so) well before the client would give up.
+            let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+            slow.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ").await.unwrap();
+            let began = std::time::Instant::now();
+            let mut answer = Vec::new();
+            let read = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut answer)).await;
+            assert!(read.is_ok(), "the connection stayed open: {:?}", began.elapsed());
+            assert!(began.elapsed() >= Duration::from_millis(250), "{:?}", began.elapsed());
+            assert!(!String::from_utf8_lossy(&answer).contains("here"));
+            // A whole head: answered.
+            let mut whole = tokio::net::TcpStream::connect(addr).await.unwrap();
+            whole.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut answer = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), whole.read_to_end(&mut answer)).await.unwrap().unwrap();
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with("here"), "{answer}");
+            stop.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), served).await.expect("the server stops").unwrap();
+        });
+    }
+
     /// A stopping server waits for a request under way, then cancels it
     /// and stops: it does not wait for as long as the request would take.
     #[test]

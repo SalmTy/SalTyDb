@@ -1591,6 +1591,43 @@ mod tests {
         assert_eq!(lazy.syncs(), 0);
     }
 
+    /// A file renamed over one another program holds open for a moment (a
+    /// scanner, a backup agent) is renamed once it is let go, not refused
+    /// (robustness D4); over one nobody holds, at once.
+    #[test]
+    fn a_rename_waits_out_a_file_held_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("vote.tmp"), dir.path().join("vote"));
+        std::fs::write(&to, b"old").unwrap();
+        std::fs::write(&from, b"new").unwrap();
+        rename_over(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        // (Held without leave to delete or replace it, as such programs
+        // hold files on Windows; elsewhere a held file is renamed over.)
+        std::fs::write(&from, b"newer").unwrap();
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&to).unwrap()
+        };
+        #[cfg(not(windows))]
+        let held = File::open(&to).unwrap();
+        #[cfg(windows)]
+        assert!(std::fs::rename(&from, &to).is_err(), "a held file is renamed over: the test tells nothing");
+        let began = std::time::Instant::now();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        rename_over(&from, &to).unwrap();
+        #[cfg(windows)]
+        assert!(began.elapsed() >= std::time::Duration::from_millis(150), "{:?}", began.elapsed());
+        let _ = began;
+        holder.join().unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"newer");
+        assert!(!from.exists());
+    }
+
     /// A writer is told its record is in the file only once it is: whether
     /// it wrote the record itself, found it written by another as it looked
     /// a moment, or another wrote it in a round more after its own.
