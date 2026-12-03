@@ -1907,6 +1907,7 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
     // (Elements the direct writer covers are written as they are
     // sent from far fewer on: it is the cheaper way to make them.)
     let direct = shown >= DIRECT_ELEMENTS
+        && (opts.expand.is_empty() || items.first().is_some_and(|n| expansions_settled(n.type_name(), opts)))
         && (ElementWriter::of(&items, opts).is_some()
             || (matches!(items.first(), Some(Node::Edge(..))) && edge_props(opts).is_some()));
     let reply = if !views && (shown >= STREAM_ITEMS || deep || direct) {

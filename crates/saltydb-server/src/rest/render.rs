@@ -63,6 +63,19 @@ fn expand_items_for(t: &str, opts: &QueryOptions) -> R<Vec<(&'static str, QueryO
     Ok(merged)
 }
 
+/// Whether the expansions asked for of a `t` can be written without one of
+/// them failing half way: they name what there is, and none filters or
+/// orders what it expands (a filter or an order is worked out item by item
+/// and may refuse the request). A response written as it is sent has to be
+/// known good before its first byte: one that is not is made whole first,
+/// and refused whole.
+pub(super) fn expansions_settled(t: &str, opts: &QueryOptions) -> bool {
+    let Ok(items) = expand_items_for(t, opts) else { return false };
+    items.iter().all(|(prop, nested)| {
+        nested.filter.is_none() && nested.orderby.is_empty() && expansions_settled(nav_target_type(t, prop), nested)
+    })
+}
+
 /// Whether a contained collection carries `@odata.count`: on `$count=true`,
 /// and (like the reference server) whenever `$orderby` is used.
 pub(super) fn wants_count(opts: &QueryOptions) -> bool {
@@ -783,6 +796,9 @@ pub(super) fn big_expansion(model: &Model, node: &Node, opts: &QueryOptions, bud
             // 3,900 elements took 8 µs an element.)
             if list.len() >= STREAM_ITEMS
                 || (list.len() >= DIRECT_ELEMENTS
+                    && nested.filter.is_none()
+                    && nested.orderby.is_empty()
+                    && expansions_settled(nav_target_type(node.type_name(), prop), &nested)
                     && (ElementWriter::of(&list, &nested).is_some()
                         || (matches!(list.first(), Some(Node::Edge(..))) && edge_props(&nested).is_some())))
             {

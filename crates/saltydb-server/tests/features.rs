@@ -3923,4 +3923,21 @@ fn a_long_list_of_elements_shows_what_its_pages_show() {
     assert_eq!(json!(tag), v["@odata.etag"]);
     let again = send(&base, "GET", &format!("{whole}?{expand}"), &[("If-None-Match", &tag)], Value::Null);
     assert_eq!(again.status, 304, "{}", again.text);
+    // A request that cannot be answered is refused before anything is sent,
+    // whichever way the answer would be written.
+    for bad in [
+        "$expand=Elements($filter=Bogus eq 1)",
+        "$expand=Elements($select=Name;$orderby=Bogus)",
+        "$expand=Elements($select=Name;$expand=Parents($filter=Bogus eq 1))",
+        "$expand=Elements($select=Name;$expand=Bogus)",
+    ] {
+        let a = send(&base, "GET", &format!("{whole}?{bad}"), &[], Value::Null);
+        assert_eq!(a.status, 400, "{bad}: {}", &a.text[..a.text.len().min(300)]);
+        // (The list by itself, with what it expands.)
+        if let Some(inner) = bad.strip_prefix("$expand=Elements($select=Name;") {
+            let inner = inner.strip_suffix(')').unwrap();
+            let a = send(&base, "GET", &format!("{list}?$select=Name&{inner}"), &[], Value::Null);
+            assert_eq!(a.status, 400, "{inner}: {}", &a.text[..a.text.len().min(300)]);
+        }
+    }
 }

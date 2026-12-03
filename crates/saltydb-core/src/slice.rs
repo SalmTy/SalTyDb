@@ -1053,6 +1053,85 @@ mod tests {
         assert_eq!(log.index.len(), log.writes);
     }
 
+    /// Writes at random, some let go at random, asked about at random:
+    /// what the changes answer is what a plain list of every write answers,
+    /// wherever they say they still cover the versions asked about.
+    #[test]
+    fn changes_answer_as_a_list_of_every_write_does() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..200 {
+            let mut log = RecentChanges::default();
+            let mut all: Vec<(u64, [ElementId; 2], f64)> = Vec::new();
+            let mut held: FxHashMap<[ElementId; 2], f64> = FxHashMap::default();
+            let cells = 1 + next(12) as ElementId;
+            let mut version = 0u64;
+            for step in 0..300 {
+                match next(10) {
+                    0 => {
+                        let keep = next(log.writes as u64 + 2) as usize;
+                        log.let_go(keep);
+                        assert!(log.writes <= keep, "{round}/{step}");
+                    }
+                    1 | 2 => {
+                        let from = next(version + 2);
+                        let to = from + next(version + 2 - from.min(version + 1));
+                        let limit = if next(4) == 0 { next(4) as usize } else { usize::MAX };
+                        // Each cell's first write after `from`, where that is up to `to`.
+                        let mut want: FxHashMap<Box<[ElementId]>, f64> = FxHashMap::default();
+                        let mut seen: rustc_hash::FxHashSet<[ElementId; 2]> = Default::default();
+                        for (v, k, old) in all.iter().filter(|w| w.0 > from) {
+                            if seen.insert(*k) && *v <= to {
+                                want.insert(k[..].into(), *old);
+                            }
+                        }
+                        match log.changed(from, to, limit) {
+                            None => assert!(from < log.covered_from || want.len() > limit, "{round}/{step}"),
+                            Some(got) => {
+                                assert!(from >= log.covered_from, "{round}/{step}");
+                                assert_eq!(got, want, "{round}/{step}: from {from} to {to}");
+                                // What they held at `to`: what the next write replaced.
+                                let later = log.replaced_after(to, &got);
+                                for k in got.keys() {
+                                    let next_write = all.iter().find(|w| w.0 > to && w.1[..] == **k).map(|w| w.2);
+                                    assert_eq!(later.get(k).copied(), next_write, "{round}/{step}");
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // A write of one to three cells at one version.
+                        version += 1;
+                        for _ in 0..1 + next(3) {
+                            let k = [next(cells as u64) as ElementId, next(2) as ElementId];
+                            let old = held.insert(k, version as f64 + step as f64 / 1000.0).unwrap_or(0.0);
+                            log.list(version, &k, old);
+                            all.push((version, k, old));
+                        }
+                    }
+                }
+                assert_eq!(log.writes, log.cells.iter().map(|c| c.writes.len()).sum::<usize>(), "{round}/{step}");
+                assert_eq!(log.index.len(), log.cells.iter().filter(|c| c.key.is_some()).count(), "{round}/{step}");
+                // The order: every cell once, by its last write.
+                let (mut i, mut n, mut last) = (log.first, 0, 0u64);
+                while i != NO_CELL {
+                    let c = &log.cells[i as usize];
+                    let at = c.writes.last().expect("a cell listed has a write").0;
+                    assert!(at >= last, "{round}/{step}");
+                    last = at;
+                    n += 1;
+                    i = c.after;
+                }
+                assert_eq!(n, log.index.len(), "{round}/{step}");
+            }
+        }
+    }
+
     /// What a cell held at a version, for a cell written again after it:
     /// what the next write replaced. One not written since holds it still
     /// and is not listed.
