@@ -117,6 +117,10 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>> {
             continue;
         }
         if ch.is_alphabetic() || ch == '_' || ch == '$' || ch == '@' {
+            // (The first character is the word's whatever follows: an `@`,
+            // which no word goes on with, was looked at again and again,
+            // a word of nothing listed each time until memory ran out.)
+            i += 1;
             while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$') {
                 i += 1;
             }
@@ -784,6 +788,34 @@ pub fn parse_expression(src: &str) -> Result<Expr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every text is read to its end or refused: no character is looked
+    /// at twice. (An `@` where no word follows it never was passed: the
+    /// query `{@S]}` on an axis took all the memory there was.)
+    #[test]
+    fn any_text_is_read_to_its_end() {
+        assert!(parse_query("SELECT {@S]} ON 0 FROM [c]").is_err());
+        assert!(lex("@").is_ok_and(|t| t.len() == 1));
+        assert!(lex("@@ @a$ _ $").is_ok_and(|t| t.len() == 5));
+        let alphabet: Vec<char> = "@$_.[]{}()'\"!,;:*/+-<>=&|^%#~?\\ \t\n09eEaZ\u{e9}\u{2603}\u{0}".chars().collect();
+        let mut seed = 0x1234_5678_9ABC_DEFFu64;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..1 + seed % 24 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push(alphabet[(seed % alphabet.len() as u64) as usize]);
+            }
+            // (More tokens than characters: one was read twice.)
+            if let Ok(tokens) = lex(&text) {
+                assert!(tokens.len() <= text.chars().count(), "{text:?}");
+            }
+            let _ = parse_query(&text);
+            let _ = parse_expression(&text);
+            let _ = parse_query(&format!("SELECT {{{text}}} ON 0 FROM [c]"));
+        }
+    }
 
     #[test]
     fn select_with_axes_slicer_and_with() {
