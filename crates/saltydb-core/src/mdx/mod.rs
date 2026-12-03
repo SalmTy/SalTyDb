@@ -60,11 +60,7 @@ pub fn execute_in(
 pub fn take_snapshot(model: &Model, query: &ast::Query) -> Result<crate::cube::Taken> {
     let cube = model.cube(&query.cube.cube)?;
     let cubes = read_set(model, cube, query);
-    let _paused: Vec<_> = cubes
-        .iter()
-        .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
-        .collect();
-    Ok(crate::cube::Snapshot::capture(&cubes))
+    Ok(crate::cube::Snapshot::capture_consistent(&cubes))
 }
 
 /// Like [`execute_in`], reading `taken` (see [`take_snapshot`]) when given.
@@ -103,11 +99,7 @@ pub fn execute_taken(
         Some(t) => t.install(),
         None => {
             let cubes = read_set(model, cube, query);
-            let _paused: Vec<_> = cubes
-                .iter()
-                .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
-                .collect();
-            crate::cube::Snapshot::take(&cubes)
+            crate::cube::Snapshot::capture_consistent(&cubes).install()
         }
     };
     crate::rules::with_remote_memo(run)

@@ -775,6 +775,8 @@ impl Transaction<'_> {
                     )?
                 };
                 let now = self.now;
+                // (One across every cube the commit writes.)
+                let applying = crate::cube::Applying::begin();
                 for cube in cleared {
                     Effect::Clear { cube }.apply(now, &db.shards);
                 }
@@ -813,6 +815,7 @@ impl Transaction<'_> {
                         }
                     }
                 }
+                drop(applying);
                 drop(paused);
                 if cells >= SETTLE_CELLS {
                     written.iter().for_each(|c| c.settle());
@@ -904,11 +907,15 @@ impl Transaction<'_> {
             .iter()
             .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
             .collect();
+        // (Applying from before the model is published: a query taking the
+        // new model meanwhile waits for the cells too.)
+        let applying = crate::cube::Applying::begin();
         db.publish(model);
         // (Shared until the cells are in: a checkpoint, which takes the gate
         // alone, finds them all.)
         let gate = parking_lot::RwLockWriteGuard::downgrade(gate);
         Effect::apply_all(effects, now, &db.shards);
+        drop(applying);
         drop(paused);
         drop(gate);
         db.notify_catalog();

@@ -1082,3 +1082,10 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   (a territory not read for a few writes) is the total now less what its leaves moved by since,
   worked out as a total is brought up to date; each source's versions then are known for that.
   A margin read after a write of its slice, 96 users reading beside writers: 119 ms to 28.
+* A query takes the snapshot of the cubes it reads without their commit locks when it can: the
+  versions are read when no write is applying its cells and kept when none applied any
+  meanwhile (writes mark the time they apply theirs, one mark across every cube of a write, and
+  a model change from before its model is published); after a few tries they are taken with the
+  writers paused, as before. Every query took the commit lock of every cube it read, one after
+  another (six for a query of a chain of rule cubes), queueing behind the other queries and the
+  writers. Even at 12 threads; meant for machines of many more cores.

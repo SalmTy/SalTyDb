@@ -1304,6 +1304,8 @@ impl Database {
         let cache_limit = self.config.engine.consolidation_cache_entries.max(1);
         {
             let _gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
+            // (Cells purged and loaded, and the model replaced, as one write.)
+            let _applying = crate::cube::Applying::begin();
             let old = self.model();
             let mut model = restore(data, cache_limit, &self.shards)?;
             let keys: Vec<NameKey> = model.cubes.keys().cloned().collect();
@@ -1649,6 +1651,7 @@ impl Database {
             depends: None,
         })?;
         let ts = timestamp_us / 1000;
+        let _applying = crate::cube::Applying::begin();
         for ((cube, writes), add) in batches {
             cell_effect(cube, writes, add).apply(ts, &self.shards);
         }
@@ -1871,11 +1874,13 @@ impl Database {
             users,
             depends: None,
         })?;
+        let applying = crate::cube::Applying::begin();
         for (timestamp_us, batches) in staged {
             for ((cube, cells), add) in batches {
                 cell_effect(cube, cells, add).apply(timestamp_us / 1000, &self.shards);
             }
         }
+        drop(applying);
         Ok(outcomes)
     }
 
@@ -2781,6 +2786,7 @@ impl Database {
             let now = now_ms();
             // (The cells written are let go of after the locks.)
             let mut written = Vec::with_capacity(batches.len());
+            let applying = crate::cube::Applying::begin();
             for (((cube, writes), add), prepared) in batches.into_iter().zip(prepared.drain(..)) {
                 if add {
                     cell_effect(cube, writes, add).apply(now, &self.shards);
@@ -2788,6 +2794,7 @@ impl Database {
                     written.push(self.shards.apply_writes(&cube, writes, prepared, now));
                 }
             }
+            drop(applying);
             drop(locks);
             // In the file before the gate is let go: a checkpoint (the gate
             // alone) covers every record applied, and finds it in the file.

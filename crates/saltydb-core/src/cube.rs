@@ -246,7 +246,62 @@ pub struct Snapshot {
     depth: usize,
 }
 
+/// Writes applying their cells now, and writes applied since the process
+/// began (see `Snapshot::capture_consistent`).
+static APPLYING: AtomicU64 = AtomicU64::new(0);
+static APPLIED: AtomicU64 = AtomicU64::new(0);
+
+/// Held while a write applies its cells: one across every cube of a write
+/// of several (a snapshot taken meanwhile could see some of them written
+/// and not the others).
+pub(crate) struct Applying(());
+
+impl Applying {
+    pub(crate) fn begin() -> Applying {
+        APPLYING.fetch_add(1, Ordering::SeqCst);
+        Applying(())
+    }
+}
+
+impl Drop for Applying {
+    fn drop(&mut self) {
+        APPLIED.fetch_add(1, Ordering::SeqCst);
+        APPLYING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Times a snapshot of several cubes is taken without their commit locks
+/// before it waits for them.
+const OPTIMISTIC_SNAPSHOTS: usize = 8;
+
 impl Snapshot {
+    /// The versions of a snapshot of `cubes`, one state across them, without
+    /// their commit locks when it can: taken when no write is applying its
+    /// cells, and kept when none applied any meanwhile (two writes one after
+    /// the other are never seen with the second and not the first). Else,
+    /// after a few tries, taken with the cubes' writers paused. (Every query
+    /// took the commit locks of every cube it read, one at a time, for a
+    /// moment: the queries of many cores lined up behind each other there,
+    /// six locks for a query of a chain of rule cubes, and behind the
+    /// writers.)
+    pub fn capture_consistent(cubes: &[Arc<Cube>]) -> Taken {
+        for _ in 0..OPTIMISTIC_SNAPSHOTS {
+            let applied = APPLIED.load(Ordering::SeqCst);
+            if APPLYING.load(Ordering::SeqCst) == 0 {
+                let taken = Snapshot::capture(cubes);
+                if APPLYING.load(Ordering::SeqCst) == 0 && APPLIED.load(Ordering::SeqCst) == applied {
+                    return taken;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let _paused: Vec<_> = cubes
+            .iter()
+            .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
+            .collect();
+        Snapshot::capture(cubes)
+    }
+
     /// Takes a snapshot of `cubes`. For one consistent state across them,
     /// call it with their commit locks held (writers of several cubes apply
     /// under those locks).
@@ -2454,6 +2509,7 @@ impl Cube {
     /// Replaces every cell (snapshot readers then see the new cells).
     pub(crate) fn load_store(&self, mut store: CellStore) {
         store.compact();
+        let _applying = Applying::begin();
         let mut cells = self.store.write();
         cells.store = store;
         cells.prior.clear();

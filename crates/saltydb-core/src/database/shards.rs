@@ -40,6 +40,7 @@ impl Shards {
             return writes;
         }
         let cube = cube.clone();
+        let _applying = crate::cube::Applying::begin();
         self.executor(cube.shard()).run(move || {
             cube.apply_prepared_writes(&writes, prepared, now_ms);
             writes
@@ -96,6 +97,7 @@ impl Effect {
 
     /// Applies a transaction's effects in their order.
     pub(super) fn apply_all(mut effects: Vec<Effect>, now_ms: u64, shards: &Shards) {
+        let _applying = crate::cube::Applying::begin();
         Effect::gather_purges(&mut effects);
         effects.into_iter().for_each(|e| e.apply(now_ms, shards));
     }
@@ -109,6 +111,7 @@ impl Effect {
         if !control && !shards.is_local(shard) {
             return;
         }
+        let _applying = crate::cube::Applying::begin();
         shards.executor(shard).run(move || match self {
             Effect::Purge { cube, pos, dead } => cube.purge(pos, &dead),
             Effect::Writes { cube, writes } => cube.apply_writes(&writes, now_ms),

@@ -627,3 +627,64 @@ fn totals_after_writes_match_totals_worked_out_afresh() {
         assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{a} brought up to date, {b} afresh");
     }
 }
+
+/// Queries reading two cubes beside writers of both, without the cubes'
+/// commit locks when they can: a write of both is seen whole, and of two
+/// writes one after the other the second is never seen without the first.
+#[test]
+fn queries_of_two_cubes_see_writes_whole_and_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = saltydb_core::DatabaseConfig::in_dir("Pair", dir.path());
+    c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    flat(&mut ops, "K", &["k0".to_string(), "k1".to_string()]);
+    flat(&mut ops, "M", &["x".to_string()]);
+    for cube in ["A", "B", "S"] {
+        ops.push(Op::CreateCube { name: cube.into(), dimensions: vec!["K".into(), "M".into()] });
+    }
+    db.execute(ops).unwrap();
+    db.execute(vec![Op::SetRules {
+        cube: "S".into(),
+        rules: Some("['x'] = N: DB('A', !K, 'x') + DB('B', !K, 'x');\n".into()),
+    }])
+    .unwrap();
+    let at = |k: &str| {
+        let m = db.model();
+        m.resolve(m.cube("A").unwrap(), &[k.into(), "x".into()]).unwrap()
+    };
+    let cell = |cube: &str, k: &str, v: f64| Op::WriteCells {
+        cube: cube.into(),
+        cells: vec![CellWrite { coords: at(k), value: CellValue::Number(v) }],
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let (db, stop, cell) = (&db, &stop, &cell);
+        sc.spawn(move || {
+            for n in 1..3000 {
+                let n = n as f64;
+                // k0: both cubes in one write (a + b is always 0).
+                db.execute(vec![cell("A", "k0", n), cell("B", "k0", -n)]).unwrap();
+                // k1: A, then B in a write of its own (a + b is 0 or 1,
+                // never -1: B's write without A's before it).
+                db.execute(vec![cell("A", "k1", n)]).unwrap();
+                db.execute(vec![cell("B", "k1", -n)]).unwrap();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        for _ in 0..4 {
+            sc.spawn(move || {
+                let q =
+                    mdx::parse_query("SELECT {[K].[K].[k0], [K].[K].[k1]} ON 0 FROM [S] WHERE ([M].[M].[x])").unwrap();
+                let mut seen = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || seen == 0 {
+                    let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &saltydb_core::mdx::AllowAll).unwrap();
+                    let v = |i| r.cells.value(i).and_then(|v| v.as_number()).unwrap_or(0.0);
+                    assert_eq!(v(0), 0.0, "a write of both cubes seen in part");
+                    assert!(v(1) == 0.0 || v(1) == 1.0, "a write seen without the one before it: {}", v(1));
+                    seen += 1;
+                }
+            });
+        }
+    });
+}
