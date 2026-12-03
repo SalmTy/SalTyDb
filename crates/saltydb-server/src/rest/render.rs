@@ -796,9 +796,6 @@ pub(super) fn big_expansion(model: &Model, node: &Node, opts: &QueryOptions, bud
             // 3,900 elements took 8 µs an element.)
             if list.len() >= STREAM_ITEMS
                 || (list.len() >= DIRECT_ELEMENTS
-                    && nested.filter.is_none()
-                    && nested.orderby.is_empty()
-                    && expansions_settled(nav_target_type(node.type_name(), prop), &nested)
                     && (ElementWriter::of(&list, &nested).is_some()
                         || (matches!(list.first(), Some(Node::Edge(..))) && edge_props(&nested).is_some())))
             {
@@ -830,6 +827,12 @@ pub(super) fn stream_entity(model: &Arc<Model>, node: &Node, opts: &QueryOptions
     expand_items(node, opts)?;
     let mut budget = STREAM_PROBE;
     if !big_expansion(model, node, opts, &mut budget) {
+        return Ok(None);
+    }
+    // (Any of its expansions, not the large one alone: a hierarchy asked
+    // for with its edges and with elements expanding what they do not
+    // have was answered 200 and broken off.)
+    if !expansions_settled(node.type_name(), opts) {
         return Ok(None);
     }
     let (model, node, opts) = (model.clone(), node.clone(), opts.clone());

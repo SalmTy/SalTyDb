@@ -3930,6 +3930,8 @@ fn a_long_list_of_elements_shows_what_its_pages_show() {
         "$expand=Elements($select=Name;$orderby=Bogus)",
         "$expand=Elements($select=Name;$expand=Parents($filter=Bogus eq 1))",
         "$expand=Elements($select=Name;$expand=Bogus)",
+        "$expand=Edges,Elements($top=3;$expand=Bogus)",
+        "$expand=Edges,Elements($top=3;$expand=Parents($filter=Bogus eq 1))",
     ] {
         let a = send(&base, "GET", &format!("{whole}?{bad}"), &[], Value::Null);
         assert_eq!(a.status, 400, "{bad}: {}", &a.text[..a.text.len().min(300)]);
