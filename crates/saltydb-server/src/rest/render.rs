@@ -504,7 +504,7 @@ pub(super) fn write_items(
             continue;
         }
         if let Some(e) = elements.as_mut() {
-            if e.write(w, n)? {
+            if e.write(w, model, n)? {
                 continue;
             }
         }
@@ -553,19 +553,26 @@ pub(super) struct ElementWriter<'a> {
     buf: Vec<u8>,
     seed: usize,
     text: String,
+    /// The response shows entity tags (it does not without metadata: the
+    /// properties not asked for are then not worked out either).
+    tagged: bool,
+    /// The expansions asked for, written after each element's properties.
+    expand: Vec<(&'static str, QueryOptions)>,
 }
 
 const ELEMENT_PROPS: [&str; 6] = ["Name", "UniqueName", "Type", "Level", "Index", "Attributes"];
 
 impl<'a> ElementWriter<'a> {
-    /// For a list that starts with an element, asked for without
-    /// expansions and with whole properties selected (or none: all of
-    /// them), the key among them (an id is shown otherwise).
+    /// For a list that starts with an element, asked for with whole
+    /// properties selected (or none: all of them), the key among them (an
+    /// id is shown otherwise). Expansions are written after an element's
+    /// properties as `write_entity` writes them. (An element shown with an
+    /// expansion was made as a node with a map of its properties, a second
+    /// of those selected and a copy of the options each: 20,000 elements
+    /// with their parents took 143 ms, 19 ms without.)
     pub(super) fn of(items: &'a [Node], opts: &QueryOptions) -> Option<ElementWriter<'a>> {
         let Some(Node::Element(d, hierarchy, _)) = items.first() else { return None };
-        if !opts.expand.is_empty() {
-            return None;
-        }
+        let expand = if opts.expand.is_empty() { Vec::new() } else { expand_items(&items[0], opts).ok()? };
         let mut wanted = [true; 6];
         if let Some(select) = &opts.select {
             if select.iter().any(|s| s == "*" || s.contains('/')) {
@@ -591,12 +598,14 @@ impl<'a> ElementWriter<'a> {
             seed: buf.len(),
             buf,
             text: String::new(),
+            tagged: !plain_metadata(),
+            expand,
         })
     }
 
     /// Writes `node` if it is an element of the hierarchy (`false`: it is
     /// not, and nothing was written).
-    pub(super) fn write(&mut self, w: &mut dyn std::io::Write, node: &Node) -> std::io::Result<bool> {
+    pub(super) fn write(&mut self, w: &mut dyn std::io::Write, model: &Model, node: &Node) -> std::io::Result<bool> {
         let Node::Element(d, hierarchy, id) = node else { return Ok(false) };
         if !Arc::ptr_eq(d, self.d) || **hierarchy != *self.hierarchy {
             return Ok(false);
@@ -607,6 +616,9 @@ impl<'a> ElementWriter<'a> {
         buf.truncate(self.seed);
         let mut at = [(0usize, 0usize); 6];
         for (i, prop) in ELEMENT_PROPS.iter().enumerate() {
+            if !self.tagged && !self.wanted[i] {
+                continue;
+            }
             buf.push(if i == 0 { b'{' } else { b',' });
             buf.push(b'"');
             buf.extend_from_slice(prop.as_bytes());
@@ -640,14 +652,25 @@ impl<'a> ElementWriter<'a> {
             at[i] = (from, buf.len());
         }
         buf.push(b'}');
-        w.write_all(b"{\"@odata.etag\":\"W/\\\"")?;
-        w.write_all(&tag_hex(buf))?;
-        w.write_all(b"\\\"\"")?;
+        let mut first = true;
+        if self.tagged {
+            w.write_all(b"{\"@odata.etag\":\"W/\\\"")?;
+            w.write_all(&tag_hex(buf))?;
+            w.write_all(b"\\\"\"")?;
+            first = false;
+        } else {
+            w.write_all(b"{")?;
+        }
         for (i, prop) in ELEMENT_PROPS.iter().enumerate() {
             if self.wanted[i] {
-                write!(w, ",\"{prop}\":")?;
+                w.write_all(if std::mem::take(&mut first) { b"\"" } else { b",\"" })?;
+                w.write_all(prop.as_bytes())?;
+                w.write_all(b"\":")?;
                 w.write_all(&buf[at[i].0..at[i].1])?;
             }
+        }
+        if !self.expand.is_empty() {
+            write_expansions(w, model, node, &self.expand, first)?;
         }
         w.write_all(b"}")?;
         Ok(true)
@@ -682,8 +705,22 @@ pub(crate) fn write_entity(
     }
     let head = serde_json::to_vec(&head)?;
     w.write_all(&head[..head.len() - 1])?;
-    let mut first = head.len() <= 2;
+    write_expansions(w, model, node, &items, head.len() <= 2)?;
+    w.write_all(b"}")
+}
+
+/// The expansions of an entity, after its properties (`first`: it showed
+/// none).
+fn write_expansions(
+    w: &mut dyn std::io::Write,
+    model: &Model,
+    node: &Node,
+    items: &[(&'static str, QueryOptions)],
+    mut first: bool,
+) -> std::io::Result<()> {
+    let fail = |_| std::io::Error::other("entity");
     for (prop, nested) in items {
+        let (prop, nested) = (*prop, nested);
         if !first {
             w.write_all(b",")?;
         }
@@ -693,7 +730,7 @@ pub(crate) fn write_entity(
         // the request (as `render_entity` does): a long axis written as it
         // is sent made a node and its properties for every member.
         if let (Node::Tuple(axis, i), "Members") = (node, prop) {
-            if let Some(members) = tuple_members(axis.tuples.at(*i), &nested) {
+            if let Some(members) = tuple_members(axis.tuples.at(*i), nested) {
                 write!(w, "{key}:")?;
                 serde_json::to_writer(&mut *w, &members)?;
                 continue;
@@ -702,30 +739,30 @@ pub(crate) fn write_entity(
         match node.nav(model, prop) {
             Some(Nav::One(n)) => {
                 write!(w, "{key}:")?;
-                write_entity(w, model, &n, &nested, None)?;
+                write_entity(w, model, &n, nested, None)?;
             }
             Some(Nav::Many(list)) if matches!(list.first(), Some(Node::View(..))) => {
-                let (values, total) = render_items(model, list, &nested).map_err(fail)?;
-                if wants_count(&nested) {
+                let (values, total) = render_items(model, list, nested).map_err(fail)?;
+                if wants_count(nested) {
                     write!(w, "{}:{total},", serde_json::to_string(&format!("{prop}@odata.count"))?)?;
                 }
                 write!(w, "{key}:")?;
                 serde_json::to_writer(&mut *w, &values)?;
             }
             Some(Nav::Many(list)) => {
-                let limit = if wants_count(&nested) { None } else { page_end(&nested) };
-                let list = filter_items(model, list, &nested, limit).map_err(fail)?;
-                if wants_count(&nested) {
+                let limit = if wants_count(nested) { None } else { page_end(nested) };
+                let list = filter_items(model, list, nested, limit).map_err(fail)?;
+                if wants_count(nested) {
                     write!(w, "{}:{},", serde_json::to_string(&format!("{prop}@odata.count"))?, list.len())?;
                 }
                 write!(w, "{key}:[")?;
-                write_items(w, model, &list, &nested)?;
+                write_items(w, model, &list, nested)?;
                 w.write_all(b"]")?;
             }
             Some(Nav::Null(_)) | None => write!(w, "{key}:null")?,
         }
     }
-    w.write_all(b"}")
+    Ok(())
 }
 
 /// Whether an entity's expansions (at any depth) hold a collection of

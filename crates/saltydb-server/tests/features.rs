@@ -3850,3 +3850,61 @@ fn diagnostic_switches_are_switched_as_loggers() {
     assert!(!on(Switch::CacheReport));
     assert_eq!(level("SalTyDB.CacheReport"), json!("Off"));
 }
+
+/// A long list of elements is written as it is sent, each with its
+/// expansions: what it shows is what the same list shows a page at a time
+/// (made the other way), with tags and without metadata. (Without metadata
+/// the long list showed entity tags, and an element with an expansion was
+/// made as a short list's is: 20,000 with their parents took 143 ms.)
+#[test]
+fn a_long_list_of_elements_shows_what_its_pages_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    let mut elements = vec![json!({ "Name": "All", "Type": "Consolidated" })];
+    let mut edges = Vec::new();
+    for g in 0..10 {
+        elements.push(json!({ "Name": format!("Group {g}"), "Type": "Consolidated" }));
+        edges.push(json!({ "ParentName": "All", "ComponentName": format!("Group {g}"), "Weight": 1 }));
+    }
+    for e in 0..2_100 {
+        elements.push(json!({ "Name": format!("Item {e}"), "Type": "Numeric" }));
+        edges.push(
+            json!({ "ParentName": format!("Group {}", e % 10), "ComponentName": format!("Item {e}"), "Weight": 1 }),
+        );
+        if e % 7 == 0 {
+            // (Under a second parent.)
+            edges.push(json!({ "ParentName": format!("Group {}", (e + 3) % 10), "ComponentName": format!("Item {e}"), "Weight": 2 }));
+        }
+    }
+    let body = json!({ "Name": "Long", "Hierarchies": [{ "Name": "Long", "Elements": elements, "Edges": edges }] });
+    let (s, v) = call(&base, "POST", "Dimensions", body);
+    assert_eq!(s, 201, "{v}");
+    let list = "Dimensions('Long')/Hierarchies('Long')/Elements";
+    for query in [
+        "$select=Name&$expand=Parents($select=Name)",
+        "$select=Name,Level&$expand=Parents($select=Name,Level),Components($select=Name;$top=2)",
+        "$expand=Parents",
+        "$select=Name&$expand=Components($select=Name;$count=true),Hierarchy($select=Name)",
+        "$select=Name",
+        "",
+    ] {
+        for accept in ["application/json", "application/json;odata.metadata=none"] {
+            let get = |more: &str| {
+                let sep = if query.is_empty() || more.is_empty() { "" } else { "&" };
+                let a = send(&base, "GET", &format!("{list}?{query}{sep}{more}"), &[("Accept", accept)], Value::Null);
+                assert_eq!(a.status, 200, "{query} {more}: {}", a.text);
+                a
+            };
+            let whole = get("");
+            let all = whole.json()["value"].as_array().cloned().unwrap();
+            assert_eq!(all.len(), 2_111, "{query}");
+            let mut paged = Vec::new();
+            for skip in (0..2_111).step_by(500) {
+                paged.extend(get(&format!("$top=500&$skip={skip}")).json()["value"].as_array().cloned().unwrap());
+            }
+            assert_eq!(all, paged, "{query} ({accept})");
+            let tagged = whole.text.contains("@odata.etag");
+            assert_eq!(tagged, !accept.contains("none"), "{query} ({accept}): {}", &whole.text[..300]);
+        }
+    }
+}
