@@ -1269,6 +1269,15 @@ pub(super) fn reuse_slice(
             // (A cell left too small to be told from rounding: the slice
             // is summed again.)
             if let Some(sums) = sums.finish_moved() {
+                // For a reader of an earlier version than the slice is kept
+                // at, the slice stays as it is: others bring it forward
+                // from there.
+                if version < e.version || deps.iter().zip(&e.deps).any(|(is, kept)| is < kept) {
+                    let values: Vec<f64> = sums.iter().map(|s| s.value()).collect();
+                    cube.rule_cache_put_many(structure, stamp, values.iter().zip(targets).map(|(v, t)| (&**t, *v)));
+                    stats::bump(|s| s.slices_updated += 1);
+                    return Ok(Some(values));
+                }
                 e.sums = sums;
                 let values = e.values();
                 cube.rule_cache_put_many(structure, stamp, values.iter().zip(targets).map(|(v, t)| (&**t, *v)));
@@ -1732,7 +1741,13 @@ pub(super) fn changes_between(
     to: u64,
     arity: usize,
 ) -> Option<(KeySet, Arc<crate::store::Overlay>)> {
-    let changed = cube.changed_cells(from, to, crate::cube::LATEST_CHANGES)?;
+    // (From a later version: the cells as they are then, for a reader of
+    // an earlier version than what is kept.)
+    let changed = if from <= to {
+        cube.changed_cells(from, to, crate::cube::LATEST_CHANGES)?
+    } else {
+        cube.changed_cells_ahead(to, from, crate::cube::LATEST_CHANGES)?
+    };
     let mut flat = Vec::with_capacity(changed.len() * arity);
     let mut before = crate::store::Overlay::default();
     for (k, old) in changed {
@@ -1765,11 +1780,13 @@ pub(super) fn leaf_differences(
     }
     let Some(reach) = reach(model, cube, compiled) else { return Ok(None) };
     let deps = dependency_versions(model, cube, compiled);
-    if then_deps.len() != deps.len() || then_deps.iter().zip(&deps).any(|(was, is)| was > is) {
+    // (Then may be later than now, for the cube or a cube its rules read:
+    // this thread reads an earlier version than what is kept is of.)
+    if then_deps.len() != deps.len() {
         return Ok(None);
     }
     let (version, now) = cube.detached_view_at();
-    if then_version > version || now.has_overlay() {
+    if now.has_overlay() {
         return Ok(None);
     }
     let mut sources = kernel_sources(model, cube, compiled);
@@ -1780,7 +1797,7 @@ pub(super) fn leaf_differences(
     // The cells changed since, per cube, and their values then.
     let mut added: FxHashMap<usize, Arc<KeySet>> = FxHashMap::default();
     let mut before: Arc<crate::store::Overlay> = Arc::default();
-    if then_version < version {
+    if then_version != version {
         let Some((set, was)) = changes_between(cube, then_version, version, dims.len()) else { return Ok(None) };
         added.insert(cube.instance() as usize, Arc::new(set));
         before = was;
@@ -1805,7 +1822,9 @@ pub(super) fn leaf_differences(
             return Ok(None);
         };
         let Some((set, cells)) = changes_between(&src.cube, *was, *is, src.dims.len()) else { return Ok(None) };
-        added.insert(src.cube.instance() as usize, Arc::new(set));
+        let set = Arc::new(set);
+        added.insert(src.cube.instance() as usize, set.clone());
+        src.changed = Some(set);
         src.before = Some(cells);
     }
     let mut differences = Vec::new();
@@ -1824,13 +1843,40 @@ pub(super) fn leaf_differences(
         }
         let tables = KernelSet::new(model, cube, compiled, dims, &now, &sources, None);
         let tables_before = KernelSet::new(model, cube, compiled, dims, &now, &sources, Some(&before));
-        let (is, was) = (Kernels::new(&tables), Kernels::new(&tables_before));
+        // As they were first: a large total read as it is is brought up to
+        // date in what the cube keeps, and the value kept for the version
+        // before, which the leaf as it was reads, is gone. Totals nothing
+        // was written under are left for after (see
+        // `Kernel::unchanged_total`).
+        let was = Kernels::deferring(&tables_before, true);
+        let mut old = Vec::with_capacity(leaves.len());
+        let mut waiting = false;
         for leaf in leaves.iter() {
-            // (As it was first: a large total read as it is is brought up
-            // to date in what the cube keeps, and the value kept for the
-            // version before, which the leaf as it was reads, is gone.)
-            let old = was.leaf(&leaf, 0);
-            let (Some(new), Some(old)) = (is.leaf(&leaf, 0), old) else { return Ok(None) };
+            was.deferred.set(false);
+            old.push(match was.leaf(&leaf, 0) {
+                Some(v) => v,
+                None if was.deferred.get() => {
+                    waiting = true;
+                    f64::from_bits(VALUE_UNSET)
+                }
+                None => return Ok(None),
+            });
+        }
+        // As they are: the totals of other cubes the leaves read are read
+        // together, as for a slice summed afresh.
+        let mut new = Vec::new();
+        leaf_values(model, cube, compiled, dims, Some(&tables), &leaves, 0..leaves.len(), &|_| true, &mut new)?;
+        if waiting {
+            let now = Kernels { slice_totals: true, ..Kernels::new(&tables) };
+            let was = Kernels { now: Some(&now), ..Kernels::new(&tables_before) }.with_totals_of(&was);
+            for (leaf, old) in leaves.iter().zip(old.iter_mut()) {
+                if old.to_bits() == VALUE_UNSET {
+                    let Some(v) = was.leaf(&leaf, 0) else { return Ok(None) };
+                    *old = v;
+                }
+            }
+        }
+        for ((leaf, new), old) in leaves.iter().zip(new).zip(old) {
             if !new.is_finite() || !old.is_finite() {
                 return Ok(None);
             }

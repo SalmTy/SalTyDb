@@ -440,6 +440,27 @@ impl RecentChanges {
         }
         Some(out)
     }
+
+    /// What each of `cells` held at version `at`, for those written after
+    /// it: what the first write after it replaced. (The others hold it
+    /// still.)
+    pub(crate) fn replaced_after(
+        &self,
+        at: u64,
+        cells: &FxHashMap<Box<[ElementId]>, f64>,
+    ) -> FxHashMap<Box<[ElementId]>, f64> {
+        let start = self.entries.partition_point(|(v, _, _)| *v <= at);
+        let mut out: FxHashMap<Box<[ElementId]>, f64> = FxHashMap::default();
+        for (_, k, old) in self.entries.range(start..) {
+            if out.len() == cells.len() {
+                break;
+            }
+            if cells.contains_key(k) && !out.contains_key(k) {
+                out.insert(k.clone(), *old);
+            }
+        }
+        out
+    }
 }
 
 /// A computed slice: its cells' values at one version of the cube (and of
@@ -547,8 +568,16 @@ pub(crate) fn update_budget(slice_cells: usize) -> usize {
     slice_cells.max(1024)
 }
 
-/// Slices kept per cube.
-const SLICES: usize = 8;
+/// Slices kept per cube at most. (They were eight: with more users than
+/// that reading totals of their own regions, a write left most of them
+/// with no slice to bring up to date, and each read summed its leaves
+/// again, 50 ms and more where bringing it up to date takes well under
+/// one: stress finding C2.)
+const SLICES: usize = 128;
+/// Cells and leaf values the kept slices of a cube hold together at most
+/// (what eight slices of the most leaves a slice keeps held): beyond it
+/// the slices longest unused are let go.
+const SLICE_VALUES: usize = if cfg!(test) { 1 << 12 } else { 8 * SLICE_LEAVES };
 
 /// The budget of every cube's caches together, in bytes (`Server.CacheMemoryMb`;
 /// 0: none set): a slice that alone would take more than an eighth of it
@@ -764,10 +793,20 @@ impl SliceCache {
             // (Worked out in a slot of its own, kept by nothing.)
             return slot;
         }
-        if self.slots.len() >= SLICES {
+        self.slots.push((Targets::of(targets), structure, slot.clone()));
+        // The slices longest unused go while there are too many, or they
+        // hold too much together (a slot being worked out now is counted
+        // by its cells alone: its lock is not waited for, see `held`).
+        let holds = |(cells, _, slot): &(Targets, u64, Slot)| {
+            let leaves =
+                slot.try_lock().as_ref().and_then(|g| g.as_ref()).and_then(|e| e.leaves.as_ref().map(|l| l.len()));
+            cells.len() + leaves.unwrap_or(0)
+        };
+        let mut held: usize = self.slots.iter().map(holds).sum();
+        while self.slots.len() > 1 && (self.slots.len() > SLICES || held > SLICE_VALUES) {
+            held -= holds(&self.slots[0]);
             self.slots.remove(0);
         }
-        self.slots.push((Targets::of(targets), structure, slot.clone()));
         slot
     }
 }
@@ -790,6 +829,79 @@ mod tests {
         cache.slot(&targets, 1);
         assert!(cache.exact(&targets, 1).is_some());
         set_cache_budget(0);
+    }
+
+    /// As many slices are kept as there are readers of regions of their
+    /// own (they were eight a cube: the ninth reader's slice pushed the
+    /// first one's out, and after every write each summed its leaves
+    /// again), up to what they hold together: then the ones longest unused
+    /// go, and the one just asked for stays.
+    #[test]
+    fn slices_are_kept_by_what_they_hold() {
+        let cells = |i: u32| vec![vec![i, 1], vec![i, 2]];
+        let mut cache = SliceCache::default();
+        for i in 0..SLICES as u32 {
+            let c = cells(i);
+            cache.slot(&[&c[0][..], &c[1][..]], 1);
+        }
+        let first = cells(0);
+        assert!(cache.exact(&[&first[0][..], &first[1][..]], 1).is_some(), "a slice per reader is kept");
+        // One more: the one longest unused goes (the second: the first was
+        // just asked for).
+        let more = cells(SLICES as u32);
+        cache.slot(&[&more[0][..], &more[1][..]], 1);
+        let second = cells(1);
+        assert!(cache.exact(&[&second[0][..], &second[1][..]], 1).is_none());
+        assert!(cache.exact(&[&first[0][..], &first[1][..]], 1).is_some());
+        // Slices that hold much: only as many as fit together stay.
+        let mut cache = SliceCache::default();
+        let per = SLICE_VALUES / 4;
+        for i in 0..8u32 {
+            let c = cells(i);
+            let slot = cache.slot(&[&c[0][..], &c[1][..]], 1);
+            let mut leaves = SliceLeaves::new(&[u32::MAX, 3], per);
+            for l in 0..per as u32 {
+                leaves.set(&[l, 1], 1.0);
+            }
+            *slot.lock() = Some(SliceEntry {
+                deps: Vec::new(),
+                version: 1,
+                sums: Vec::new(),
+                leaves: Some(leaves),
+                updates: 0,
+                slice: None,
+            });
+        }
+        let kept = (0..8u32).filter(|&i| {
+            let c = cells(i);
+            cache.exact(&[&c[0][..], &c[1][..]], 1).is_some()
+        });
+        // (Counted as each new one is asked for, before it holds anything.)
+        assert_eq!(
+            kept.collect::<Vec<_>>(),
+            vec![4, 5, 6, 7],
+            "the last ones, within what a cube's slices hold together"
+        );
+    }
+
+    /// What a cell held at a version, for a cell written again after it:
+    /// what the next write replaced. One not written since holds it still
+    /// and is not listed.
+    #[test]
+    fn what_a_cell_held_at_a_version_is_what_the_next_write_replaced() {
+        let mut log = RecentChanges::default();
+        let (a, b): (&[ElementId], &[ElementId]) = (&[1, 1], &[1, 2]);
+        log.record(1, a, 0.0);
+        log.record(1, b, 0.0);
+        log.record(2, a, 5.0);
+        log.record(3, a, 7.0);
+        let changed = log.changed(0, 1, 10).unwrap();
+        assert_eq!(changed.len(), 2);
+        let later = log.replaced_after(1, &changed);
+        assert_eq!(later.get(a), Some(&5.0), "at version 1, before the write of version 2");
+        assert_eq!(later.get(b), None, "not written since");
+        assert_eq!(log.replaced_after(2, &changed).get(a), Some(&7.0));
+        assert!(log.replaced_after(3, &changed).is_empty());
     }
 
     /// Leaf values are kept and let go of by their coordinates, whether

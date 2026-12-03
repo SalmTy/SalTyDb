@@ -1583,6 +1583,38 @@ impl Cube {
         changes.changed(from, to, limit)
     }
 
+    /// The numeric cells changed after version `from` up to `to`, with
+    /// their values at `to` (where [`Self::changed_cells`] gives them at
+    /// `from`): for a reader of an earlier version than something kept is
+    /// of. A query that began before a write found the totals others had
+    /// brought up to date since kept for a later version than its own,
+    /// and summed each from its leaves, 15 ms for a total of 23,000 where
+    /// working back from the one kept takes a fraction of one (stress
+    /// finding C2). `None` as there.
+    pub(crate) fn changed_cells_ahead(
+        &self,
+        from: u64,
+        to: u64,
+        limit: usize,
+    ) -> Option<FxHashMap<Box<[ElementId]>, f64>> {
+        if self.base.is_some() {
+            return None;
+        }
+        // The cells, then the changes, as a write takes them: none lands
+        // between what the changes list and what the cells hold.
+        let cells = self.store.read();
+        let mut changes = self.changes.lock();
+        if changes.text_changed_since(from) {
+            return None;
+        }
+        let mut changed = changes.changed(from, to, limit)?;
+        let later = changes.replaced_after(to, &changed);
+        for (k, v) in changed.iter_mut() {
+            *v = later.get(k).copied().unwrap_or_else(|| cells.store.get_number(k));
+        }
+        Some(changed)
+    }
+
     /// One number written to (or added in) a transaction's private copy of
     /// a cube: what `apply_writes` and `apply_increments` do for one
     /// numeric cell, without a list of one.

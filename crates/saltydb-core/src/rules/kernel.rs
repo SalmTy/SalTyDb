@@ -80,6 +80,8 @@ pub(super) struct KernelSource {
     pub(super) detached: crate::store::DetachedView,
     /// Cells as they were (see `KernelSet::new`).
     pub(super) before: Option<Arc<crate::store::Overlay>>,
+    /// The cells `before` holds (those written since then).
+    pub(super) changed: Option<Arc<KeySet>>,
     /// The versions of the cube and of the cubes its rules read, as they
     /// were (set for every source of an evaluation as the cells were,
     /// changed or not: see `Kernel::kept_total`).
@@ -113,6 +115,7 @@ pub(super) fn kernel_sources(model: &Model, cube: &Cube, compiled: &Compiled) ->
             dims: dims.to_vec(),
             detached: other.detached_view(),
             before: None,
+            changed: None,
             then: None,
         });
     }
@@ -139,6 +142,13 @@ pub(super) struct KernelTables<'a> {
     /// Then, the versions of the cube and of the cubes its rules read,
     /// when known (a cube the rules lead to: see `Kernel::kept_total`).
     pub(super) then: Option<(u64, &'a [u64])>,
+    /// The cells of this cube written since then (a cube the rules lead
+    /// to, read as it was), and whether the cubes its own rules read are
+    /// as they were then: see `Kernel::unchanged_total`.
+    pub(super) changed: Option<&'a KeySet>,
+    pub(super) reads_as_then: std::sync::OnceLock<bool>,
+    /// The elements of the cells in `changed`, by position.
+    pub(super) changed_ids: std::sync::OnceLock<Vec<FxHashSet<ElementId>>>,
     pub(super) values: FxHashMap<u64, ValueTable<'a>>,
     /// `DB` references a kernel can follow, by node address.
     pub(super) db: FxHashMap<usize, DbPlan<'a>>,
@@ -208,6 +218,7 @@ impl<'a> KernelSet<'a> {
                 t.kept = None;
             }
             t.then = before.and(s.then.as_ref()).map(|(v, d)| (*v, &d[..]));
+            t.changed = was.and(s.changed.as_deref());
             tables.push(t);
         }
         let names: Vec<(NameKey, usize)> =
@@ -284,6 +295,9 @@ impl<'a> KernelTables<'a> {
             before,
             as_was: before.is_some(),
             then: None,
+            changed: None,
+            reads_as_then: std::sync::OnceLock::new(),
+            changed_ids: std::sync::OnceLock::new(),
             values: FxHashMap::default(),
             db: FxHashMap::default(),
             foreign: FxHashMap::default(),
@@ -592,6 +606,10 @@ pub(super) struct Kernels<'a> {
     /// Totals of more than `SLICE_TOTAL_CELLS` leaves are read with the
     /// others asked for (a grid's totals that statements give), not walked.
     pub(super) slice_totals: bool,
+    /// Kernels of the same cubes as they are, for kernels of the cubes as
+    /// they were: a total nothing was written under is taken from them
+    /// (see `Kernel::unchanged_total`).
+    pub(super) now: Option<&'a Kernels<'a>>,
 }
 
 impl<'a> Kernels<'a> {
@@ -605,7 +623,18 @@ impl<'a> Kernels<'a> {
             defer,
             deferred: Cell::new(false),
             slice_totals: false,
+            now: None,
         }
+    }
+
+    /// Takes over the totals other kernels of the same tables summed (not
+    /// the rule cells they remembered: one given up for a total asked for
+    /// later is worked out again).
+    pub(super) fn with_totals_of(self, other: &Kernels<'a>) -> Self {
+        for (to, from) in self.kernels.iter().zip(&other.kernels) {
+            to.sums.replace(from.sums.borrow().clone());
+        }
+        self
     }
 
     /// The value of a numeric leaf cell of the cube being consolidated.
@@ -807,7 +836,7 @@ impl Drop for Kernel<'_> {
     }
 }
 
-impl Kernel<'_> {
+impl<'a> Kernel<'a> {
     /// Remembers a consolidated cell's value for the rest of the run;
     /// started afresh past as many as the memo holds (memory audit 8: the
     /// sums of a run had no bound).
@@ -825,8 +854,16 @@ impl Kernel<'_> {
         if !t.local {
             return None;
         }
-        let known = t.cube.rule_latest_get(coords)?;
-        if known.structure != rules_structure(t.model, t.cube, compiled) {
+        // (As the cells were, a total not kept on its own is worked out
+        // from what it is now all the same: read with a slice's other
+        // totals, the world total was kept by no one, and each slice
+        // brought up to date walked its 23,000 leaves as they were, once
+        // for every month.)
+        let known = t.cube.rule_latest_get(coords);
+        if known.as_ref().is_some_and(|k| k.structure != rules_structure(t.model, t.cube, compiled)) {
+            return None;
+        }
+        if known.is_none() && !t.as_was {
             return None;
         }
         // (Read at the thread's snapshot, which the kernels' cells are of;
@@ -842,7 +879,7 @@ impl Kernel<'_> {
         };
         let value = if t.as_was {
             let (version, deps) = t.then?;
-            if known.version == version && *known.deps == *deps {
+            if let Some(known) = known.filter(|k| k.version == version && *k.deps == *deps) {
                 known.sum.value()
             } else {
                 // Not kept for then: the total now, less what its leaves
@@ -873,6 +910,86 @@ impl Kernel<'_> {
             now()?
         };
         value.is_finite().then_some(value)
+    }
+
+    /// A total of a cube with rules read as it was, when nothing under it
+    /// was written since: as it is, read as any read of it is (what the
+    /// cube keeps of it, most often). Each leaf of a slice brought up to
+    /// date read the total of its own region as it was by walking its few
+    /// hundred rule leaves, and again as it is, though one cell of another
+    /// region was all that had been written: 0.8 ms a leaf, 150 ms for a
+    /// slice of 190 leaves, where summing the slice afresh took 50 (stress
+    /// finding C2). `None`: something under it may have changed, or it
+    /// cannot be read so.
+    fn unchanged_total(
+        &self,
+        all: &Kernels<'a>,
+        coords: &[ElementId],
+        weights: &[crate::dimension::LeafWeights],
+    ) -> Option<f64> {
+        let (t, compiled) = (self.tables, self.compiled?);
+        let (_, deps) = t.then?;
+        if !t.local || t.detached.has_overlay() {
+            return None;
+        }
+        // The cubes its rules read are as they were (a price written
+        // changes the sales' revenue, whatever was written to the sales).
+        if !*t.reads_as_then.get_or_init(|| dependency_versions(t.model, t.cube, compiled) == deps) {
+            return None;
+        }
+        // A cell written feeds the leaves that are as it is everywhere but
+        // where the rules look aside (units written: the revenue of the
+        // same region, product and month): one of them under the total,
+        // and the total may have changed.
+        if let Some(changed) = t.changed {
+            let aside = incremental_positions(t.cube, compiled)?;
+            let under = |k: &[ElementId]| {
+                weights
+                    .iter()
+                    .enumerate()
+                    .all(|(p, ws)| aside.contains(&p) || ws.binary_search_by_key(&k[p], |(id, _)| *id).is_ok())
+            };
+            // (First by the elements written at each position: every
+            // total of a slice looked through every cell written since,
+            // 150 totals through 4,000 cells, 100 ms and more.)
+            let ids = t.changed_ids.get_or_init(|| {
+                let mut ids = vec![FxHashSet::default(); t.dims.len()];
+                for k in changed.iter() {
+                    for (at, e) in ids.iter_mut().zip(k.iter()) {
+                        at.insert(*e);
+                    }
+                }
+                ids
+            });
+            let may = weights.iter().zip(ids).enumerate().all(|(p, (ws, ids))| {
+                aside.contains(&p)
+                    || if ws.len() <= ids.len() {
+                        ws.iter().any(|(e, _)| ids.contains(e))
+                    } else {
+                        ids.iter().any(|e| ws.binary_search_by_key(e, |(id, _)| *id).is_ok())
+                    }
+            });
+            if may && changed.iter().any(|k| under(&k)) {
+                return None;
+            }
+        }
+        // (A cube with cells written and no list of them: not known.)
+        if t.before.is_some() && t.changed.is_none() {
+            return None;
+        }
+        // (Asked for later, once the leaves as they are have read their
+        // totals together: read now, each would be brought up to date on
+        // its own, a slice of 150 leaves over as many totals of another
+        // cube 60 to 190 ms beside other readers.)
+        if all.defer {
+            all.deferred.set(true);
+            return None;
+        }
+        // From the kernel of the cube as it is: what it summed, was given
+        // or finds kept.
+        let now = all.now?;
+        let at = all.kernels.iter().position(|k| std::ptr::eq(k, self))?;
+        now.kernels.get(at)?.consolidated(now, coords, 0).filter(|v| v.is_finite())
     }
 
     fn keep_sum(&self, coords: &[ElementId], v: f64) {
@@ -1008,7 +1125,16 @@ impl<'a> Kernel<'a> {
                 return Some(v);
             }
         }
-        if cells > KERNEL_SUM_CELLS || (all.slice_totals && cells > SLICE_TOTAL_CELLS) {
+        if self.tables.as_was && cells > SLICE_TOTAL_CELLS {
+            if let Some(v) = self.unchanged_total(all, coords, &weights) {
+                self.keep_sum(coords, v);
+                return Some(v);
+            }
+            if all.deferred.get() {
+                return None;
+            }
+        }
+        if cells > KERNEL_SUM_CELLS || (all.slice_totals && cells > SLICE_TOTAL_CELLS && !self.tables.as_was) {
             // Too many leaves to walk one by one (a ledger line reading the
             // sales of every product and customer: 8.4M of them, a few
             // thousand stored): the cell is consolidated as any read of it
@@ -1038,6 +1164,9 @@ impl<'a> Kernel<'a> {
                 self.keep_sum(coords, v);
                 return Some(v);
             }
+        }
+        if self.compiled.is_some() {
+            stats::bump(|s| s.kernel_walked += cells.min(u64::MAX as u128) as u64);
         }
         let mut sum = crate::value::Sum::default();
         let outer = self.leaf_cursor.replace(1);

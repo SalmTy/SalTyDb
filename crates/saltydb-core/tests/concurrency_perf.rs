@@ -749,3 +749,146 @@ fn an_element_added_with_its_cell_is_never_seen_without_it() {
         }
     });
 }
+
+/// The queries of one territory in the model of these tests: its margin
+/// (totals read one by one through the chain) and its allocation (a slice).
+fn chain_queries(t: usize, v: &str) -> Vec<Query> {
+    [
+        format!(
+            "SELECT {{[SumM].[SumM].[Margin], [SumM].[SumM].[Overhead]}} ON 0 FROM [Summary] \
+             WHERE ([Region].[Region].[T{t}], [Version].[Version].[{v}], [Month].[Month].[Year])"
+        ),
+        format!(
+            "SELECT {{[AllocM].[AllocM].[Share], [AllocM].[AllocM].[Allocated]}} ON 0, \
+             {{[Region].[Region].[T{t}].Children}} ON 1 FROM [Alloc] \
+             WHERE ([Version].[Version].[{v}], [Month].[Month].[Year])"
+        ),
+    ]
+    .iter()
+    .map(|t| mdx::parse_query(t).unwrap())
+    .collect()
+}
+
+fn numbers(r: &saltydb_core::mdx::CellsetResult) -> Vec<f64> {
+    (0..r.cells.len()).map(|i| r.cells.value(i).and_then(|v| v.as_number()).unwrap_or(f64::NAN)).collect()
+}
+
+/// Units written to one region of a territory, in the forecast.
+fn write_units(db: &Database, t: usize, n: usize) {
+    let model = db.model();
+    let at = [region(t, n % 12), product(n % 12, n % 20), "Forecast".to_string(), month(n % 12), "Units".to_string()];
+    let coords =
+        model.resolve(model.cube("Sales").unwrap(), &at.iter().map(|x| x.as_str().into()).collect::<Vec<_>>()).unwrap();
+    drop(model);
+    db.execute(vec![Op::WriteCells {
+        cube: "Sales".into(),
+        cells: vec![CellWrite { coords, value: CellValue::Number(5.0 + n as f64 * 7.0) }],
+    }])
+    .unwrap();
+}
+
+fn close(a: &[f64], b: &[f64]) {
+    assert_eq!(a.len(), b.len());
+    for (a, b) in a.iter().zip(b) {
+        assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{a} here, {b} afresh");
+    }
+}
+
+/// A territory's allocation after cells of another territory were written
+/// is brought up to date from what is kept, as many territories as there
+/// are readers: its slice is not summed again, and the totals its leaves
+/// read (each region's sales, the world's) are not walked leaf by leaf,
+/// as they are or as they were (stress finding C2: with more readers than
+/// eight slices were kept for, 50 ms and more a read; each leaf walked a
+/// region's few hundred rule leaves twice and the world's 23,000 once a
+/// month).
+#[test]
+fn a_slice_is_brought_up_to_date_without_walking_what_its_leaves_read() {
+    let s = Sizes { per_territory: 12, per_family: 20, users: 4, seconds: 0.0 };
+    let dir = tempfile::tempdir().unwrap();
+    let db = build(&dir.path().join("kept"), &s);
+    let all = saltydb_core::mdx::AllowAll;
+    let run = |db: &Database, q: &Query| numbers(&mdx::execute(&db.model(), q, MdxOptions::default(), &all).unwrap());
+    // More slices read than were kept (eight a cube): every territory, in
+    // two versions. The allocations alone: nothing reads the world's
+    // total on its own, and it is kept by no one as a single total.
+    let territories = TERRITORIES;
+    let every = || {
+        (0..territories).flat_map(|t| ["Forecast", "Budget"].into_iter().map(move |v| chain_queries(t, v).remove(1)))
+    };
+    for q in every() {
+        run(&db, &q);
+    }
+    let fresh = build(&dir.path().join("fresh"), &s);
+    for round in 0..4 {
+        // (The same eight months each time: their world totals are summed
+        // once, the first time, and kept from then on.)
+        for m in 0..8 {
+            write_units(&db, 1 + round % (territories - 1), 1 + m + round * 12);
+            write_units(&fresh, 1 + round % (territories - 1), 1 + m + round * 12);
+        }
+        // Territory 0, written by none of these: its own totals are as
+        // they were, the world's are not.
+        saltydb_core::rules::stats::take();
+        run(&db, &chain_queries(0, "Forecast")[1]);
+        let st = saltydb_core::rules::stats::take();
+        // (What is summed is the totals of the region written, read
+        // together: its few hundred leaves, not the slice's or the world's.)
+        if round == 0 {
+            continue;
+        }
+        assert!(st.slices_updated >= 1, "round {round}");
+        assert!(st.consolidated_cells < 2_000, "round {round}: {} leaves summed again", st.consolidated_cells);
+        assert!(st.kernel_walked < 1_000, "round {round}: {} leaves walked for the totals read", st.kernel_walked);
+    }
+    for q in every() {
+        close(&run(&db, &q), &run(&fresh, &q));
+    }
+}
+
+/// A query that began before a write reads totals others have brought up
+/// to date since: kept for a later version than its own. It works back
+/// from them through the cells written between (they were summed from
+/// their leaves again, 15 ms for a total of 23,000, every reader behind a
+/// writer: stress finding C2), and gives what the cells held when it began.
+#[test]
+fn a_reader_behind_what_is_kept_works_back_from_it() {
+    let s = Sizes { per_territory: 12, per_family: 20, users: 4, seconds: 0.0 };
+    let dir = tempfile::tempdir().unwrap();
+    let db = build(&dir.path().join("behind"), &s);
+    let then = build(&dir.path().join("then"), &s);
+    let all = saltydb_core::mdx::AllowAll;
+    let run = |db: &Database, q: &Query| numbers(&mdx::execute(&db.model(), q, MdxOptions::default(), &all).unwrap());
+    let queries = chain_queries(0, "Forecast");
+    for q in &queries {
+        run(&db, q);
+    }
+    // A write, the snapshots of queries that begin now, another write (of
+    // the territory read and of another), and readers that bring what is
+    // kept past the snapshots.
+    write_units(&db, 0, 1);
+    write_units(&then, 0, 1);
+    let model = db.model();
+    let taken: Vec<_> = queries.iter().map(|q| mdx::take_snapshot(&model, q).unwrap()).collect();
+    write_units(&db, 0, 2);
+    write_units(&db, 1, 3);
+    for q in &queries {
+        run(&db, q);
+    }
+    for (q, taken) in queries.iter().zip(taken) {
+        saltydb_core::rules::stats::take();
+        let r = mdx::execute_taken(&model, q, MdxOptions::default(), &all, None, None, Some(taken)).unwrap();
+        let st = saltydb_core::rules::stats::take();
+        assert_eq!((st.consolidations, st.slices_computed), (0, 0), "summed from its leaves again");
+        assert!(st.values_updated + st.slices_updated >= 1);
+        close(&numbers(&r), &run(&then, q));
+    }
+    // What is kept stayed where the later readers brought it.
+    let now = build(&dir.path().join("now"), &s);
+    for (t, n) in [(0, 1), (0, 2), (1, 3)] {
+        write_units(&now, t, n);
+    }
+    for q in &queries {
+        close(&run(&db, q), &run(&now, q));
+    }
+}

@@ -93,6 +93,9 @@ pub mod stats {
         /// Single consolidations brought up to date from the cells changed
         /// since they were computed.
         pub values_updated: u64,
+        /// Leaf combinations kernels walked one by one for the totals of
+        /// cubes with rules that rule cells read.
+        pub kernel_walked: u64,
         /// Consolidations answered in closed form (no leaves visited).
         pub closed_forms: u64,
         /// Leaf cells enumerated densely.
