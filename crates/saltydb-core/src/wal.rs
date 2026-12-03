@@ -1591,6 +1591,38 @@ mod tests {
         assert_eq!(lazy.syncs(), 0);
     }
 
+    /// A writer is told its record is in the file only once it is: whether
+    /// it wrote the record itself, found it written by another as it looked
+    /// a moment, or another wrote it in a round more after its own.
+    #[test]
+    fn a_record_reported_written_is_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
+        let (threads, each) = (12u64, 2000u64);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let wal = &wal;
+                s.spawn(move || {
+                    for i in 0..each {
+                        let lsn = wal.append_deferred(&[op(&format!("t{t}-{i}"))], 0).unwrap();
+                        let flushed = wal.flushed_lsn.load(Ordering::Acquire);
+                        assert!(flushed >= lsn, "record {lsn} reported written, the file holds up to {flushed}");
+                    }
+                });
+            }
+        });
+        let records = threads * each;
+        assert_eq!(wal.flushed_lsn.load(Ordering::Acquire), records);
+        drop(wal);
+        let mut seen = Vec::new();
+        replay(dir.path(), 0, |r| {
+            seen.push(r.lsn);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, (1..=records).collect::<Vec<_>>());
+    }
+
     #[test]
     fn torn_tail_is_truncated() {
         let dir = tempfile::tempdir().unwrap();

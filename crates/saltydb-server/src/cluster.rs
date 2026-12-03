@@ -2569,6 +2569,8 @@ fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Group, bootstr
             db.name()
         )));
     }
+    #[cfg(test)]
+    STARTED.lock().push(dir.clone());
     let fresh = log.is_empty();
     let sized = (cfg.snapshot_every_entries == 0).then(|| (log.clone(), cfg.snapshot_after_log_bytes()));
     let sm = StateMachine { db: Arc::downgrade(db), group, log: log.clone() };
@@ -2608,6 +2610,15 @@ fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Group, bootstr
     });
     cluster.groups.write().insert((db.name().to_string(), group), raft);
     Ok(())
+}
+
+/// The directories groups were started on (tests: how many times each).
+#[cfg(test)]
+static STARTED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn started_at(dir: &std::path::Path) -> usize {
+    STARTED.lock().iter().filter(|d| d.as_path() == dir).count()
 }
 
 /// Has a group build a snapshot once its log has grown by `after` bytes
@@ -3170,6 +3181,64 @@ mod tests {
         assert!(!t.join().unwrap());
         assert!(started.elapsed() < HANDSHAKE_DEADLINE + Duration::from_secs(2), "{:?}", started.elapsed());
         drop(dribble.join().unwrap());
+    }
+
+    /// A shard's group is started once however many ask for it at once (a
+    /// node given a shard asked as the membership was applied and as the
+    /// first entry came: two groups wrote the same files, and one renamed
+    /// the other's vote away), and an entry for a shard the database does
+    /// not hold yet starts no group.
+    #[test]
+    fn a_group_is_started_once_and_only_for_a_shard_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
+        let cfg = crate::config::Config::from_json(&format!(
+            r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
+                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
+        ))
+        .unwrap();
+        let held = cfg.cluster.as_ref().unwrap().local_shards();
+        assert_eq!(held.len(), 1, "{held:?}");
+        let (mine, other) = (held[0], 1 - held[0]);
+        let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+        let cluster = registry.cluster().unwrap().clone();
+        let db = registry.get("P").unwrap().clone();
+        let weak = Arc::downgrade(&registry);
+
+        // The shard of another node: refused, nothing started.
+        let Err(e) = raft_for(&weak, &cluster, "P", Some(other)) else { panic!("another node's shard started here") };
+        assert!(e.to_string().contains("not held here yet"), "{e}");
+        assert!(cluster.raft("P", Some(other)).is_none());
+
+        // Its own shard, asked for by many at once: one group, which elects
+        // itself (a vote saved) and keeps running.
+        let dir_of = crate::raft::group_dir(&db, Some(mine));
+        let gate = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let (cluster, db, gate) = (&cluster, &db, &gate);
+                s.spawn(move || {
+                    gate.wait();
+                    start_group(cluster, db, Some(mine), true).unwrap();
+                });
+            }
+        });
+        // (An entry for it now finds the group there.)
+        drop(raft_for(&weak, &cluster, "P", Some(mine)).unwrap());
+        assert_eq!(started_at(&dir_of), 1, "groups started on the same files");
+        let raft = cluster.raft("P", Some(mine)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let m = raft.metrics().borrow().clone();
+            assert!(m.running_state.is_ok(), "{:?}", m.running_state);
+            if m.current_leader == Some(cluster.me) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no leader: {m:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(registry);
     }
 
     /// A peer that has not shown the secret gets no more than a hello's
