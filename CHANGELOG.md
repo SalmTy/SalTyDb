@@ -17,11 +17,15 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   goes through every write, and a cell written over and over stays covered.
 - Twelve writers of single cells in one cube commit 1.9 times what one does (was 0.8): a
   writer tries the cube's lock again for a moment before it sleeps.
+- Dimensions over REST: elements listed with their parents or components are written 3 times
+  as fast (20,000 with their parents in 45 ms, was 143), and a hierarchy or dimension read whole
+  with its elements 2 to 3 times as fast from 2,000 elements on.
 
 ### Fixed
 
 - A debugged process given a command could be read as running with the frames of its pause
   still shown.
+- A list of 2,000 elements or more asked for with `odata.metadata=none` showed entity tags.
 
 ## 0.9.0-beta.16
 
