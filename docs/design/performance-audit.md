@@ -364,6 +364,38 @@ walked as they were). Private bytes at the end 3,104 MB against 943 MB, peak wor
 sales total, the cell written back to what it was, comes back different in the 15th digit
 (…8138.2068, then …8138.20706); SalTyDB's is the same every time (…8138.20694).
 
+### Other activities, 2026-12-03
+
+The same two servers, both warm, one session unless said, each step once or twice
+(reference server against SalTyDB). Everything written was put back, and the totals at the
+end were what they were at the start on both.
+
+- Start to the first answer: 25 s (the reference server's log, its last start) against 2.9 s.
+- 1,000 sales cells written in one request: 351 to 431 ms against 12 to 20 ms; 10,000 cells:
+  3.6 to 4.5 s against 97 to 135 ms. The sales, ledger and KPI totals read after the 10,000:
+  3.8 to 4.2 s against 0.46 to 0.73 s (after the 1,000: 3.8 to 4.1 s against 0.06 to 0.39 s);
+  read again: 0.27 to 0.29 s against 2 to 3 ms.
+- Processes, not stored: a million loop iterations 398 to 426 ms against 102 to 105 ms;
+  200,000 string operations 196 to 199 ms against 90 to 93 ms; cells read one at a time over
+  400 by 400 element names 843 to 865 ms against 532 to 535 ms; cells read and written back
+  over 200 by 200 names 528 to 532 ms against 245 to 308 ms.
+- A sandbox: a cell written in it 7 to 52 ms against 2 to 3 ms; the totals in it 4.3 to 4.5 s
+  against 1.0 s, again 0.32 to 0.33 s against 2 to 3 ms.
+- A dimension of 20,000 elements under 200 parents created in one request: 1.45 to 1.5 s
+  against 85 to 98 ms; read with its parents 0.31 to 0.33 s against 0.16 s. An element added
+  to the product dimension (2,400 leaves, in use): 42 to 77 ms against 4 to 8 ms, and the
+  totals after it 3.9 to 4.1 s against 0.70 to 0.85 s.
+- The sales cube's rules saved as they are: 12 to 24 ms against 3 to 7 ms; the totals after
+  4.0 to 4.1 s against 0.65 to 0.69 s.
+- Eight sessions reading the three totals for 10 s: 10 reads a second (median 234 to 256 ms,
+  a twentieth over 2.3 s) against 2,150 (median 1.7 ms, a twentieth over 3.9 ms). Beside a
+  ninth session writing one cell 50 times, 10 ms apart: median read 1.1 to 1.2 s against 9 ms,
+  a twentieth over 16 s against 0.43 to 0.44 s.
+
+Where SalTyDB is slowest here: the totals after a dimension or a rule changed (0.65 to
+0.85 s: everything kept for the cubes is let go), the totals in a new sandbox (1.0 s), and
+the slowest reads beside a writer (0.43 s, eight readers working out the same totals at once).
+
 ### What it shows
 
 192 requests:
