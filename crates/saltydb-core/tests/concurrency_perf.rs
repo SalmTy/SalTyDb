@@ -907,3 +907,175 @@ fn a_reader_behind_what_is_kept_works_back_from_it() {
         close(&run(&db, q), &run(&now, q));
     }
 }
+
+/// Writes, readers and snapshots in a random order: a query run at a
+/// snapshot taken at any point, however far what is kept has been brought
+/// past it or how many writes lie between, gives what a database holding
+/// the writes up to that point gives when it works everything out afresh.
+#[test]
+fn readers_at_any_version_read_what_was_there() {
+    let s = Sizes { per_territory: 12, per_family: 20, users: 4, seconds: 0.0 };
+    let dir = tempfile::tempdir().unwrap();
+    let all = saltydb_core::mdx::AllowAll;
+    let run = |db: &Database, q: &Query| numbers(&mdx::execute(&db.model(), q, MdxOptions::default(), &all).unwrap());
+    let write = |db: &Database, t: usize, n: usize, value: f64| {
+        let model = db.model();
+        let at =
+            [region(t, n % 12), product(n % 12, n % 20), "Forecast".to_string(), month(n % 12), "Units".to_string()];
+        let coords = model
+            .resolve(model.cube("Sales").unwrap(), &at.iter().map(|x| x.as_str().into()).collect::<Vec<_>>())
+            .unwrap();
+        drop(model);
+        db.execute(vec![Op::WriteCells {
+            cube: "Sales".into(),
+            cells: vec![CellWrite { coords, value: CellValue::Number(value) }],
+        }])
+        .unwrap();
+    };
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..3 {
+        let db = build(&dir.path().join(format!("live{round}")), &s);
+        let mut history: Vec<(usize, usize, f64)> = Vec::new();
+        // (The queries of a snapshot, what it took, the model it took it
+        // of, and the writes made before it.)
+        let mut snapshots = Vec::new();
+        for step in 0..60 {
+            match next(6) {
+                0 => {
+                    let queries = chain_queries(next(TERRITORIES), "Forecast");
+                    let model = db.model();
+                    let taken: Vec<_> = queries.iter().map(|q| mdx::take_snapshot(&model, q).unwrap()).collect();
+                    snapshots.push((queries, taken, model, history.len()));
+                }
+                1 | 2 => {
+                    for q in &chain_queries(next(TERRITORIES), "Forecast") {
+                        run(&db, q);
+                    }
+                }
+                _ => {
+                    // (Now and then the value a cell had: a write that changes nothing.)
+                    let (t, n) = (next(TERRITORIES), next(40));
+                    let value = if next(5) == 0 { 0.0 } else { (1 + next(9)) as f64 * 3.5 + step as f64 };
+                    write(&db, t, n, value);
+                    history.push((t, n, value));
+                }
+            }
+        }
+        // The snapshots, the latest first and then the others: what is
+        // kept is worked back, and back again from there.
+        snapshots.reverse();
+        if snapshots.len() > 2 {
+            let at = next(snapshots.len());
+            snapshots.swap(0, at);
+        }
+        for (i, (queries, taken, model, writes)) in snapshots.into_iter().enumerate() {
+            let then = build(&dir.path().join(format!("then{round}_{i}")), &s);
+            for (t, n, value) in &history[..writes] {
+                write(&then, *t, *n, *value);
+            }
+            for (q, taken) in queries.iter().zip(taken) {
+                let r = mdx::execute_taken(&model, q, MdxOptions::default(), &all, None, None, Some(taken)).unwrap();
+                close(&numbers(&r), &run(&then, q));
+            }
+        }
+        let now = build(&dir.path().join(format!("now{round}")), &s);
+        for (t, n, value) in &history {
+            write(&now, *t, *n, *value);
+        }
+        for t in 0..TERRITORIES {
+            for q in &chain_queries(t, "Forecast") {
+                close(&run(&db, q), &run(&now, q));
+            }
+        }
+    }
+}
+
+/// Writers that each move units between two cells in one write, and
+/// readers of the totals over them at the same time: a total is the same
+/// whenever it is read, whether it is summed, taken from what is kept or
+/// brought up to date from the cells written since. A reader never sees
+/// one cell of a write without the other.
+#[test]
+fn a_total_over_cells_moved_together_never_changes() {
+    let s = Sizes { per_territory: 12, per_family: 20, users: 4, seconds: 0.0 };
+    let dir = tempfile::tempdir().unwrap();
+    let db = build(&dir.path().join("moved"), &s);
+    let all = saltydb_core::mdx::AllowAll;
+    let total = |t: &str| {
+        mdx::parse_query(&format!(
+            "SELECT {{[SalesM].[SalesM].[Units]}} ON 0 FROM [Sales] WHERE ([Region].[Region].[{t}], \
+             [Product].[Product].[AllProducts], [Version].[Version].[Forecast], [Month].[Month].[Year])"
+        ))
+        .unwrap()
+    };
+    let run = |q: &Query| numbers(&mdx::execute(&db.model(), q, MdxOptions::default(), &all).unwrap())[0];
+    let world = total("World");
+    let territories: Vec<Query> = (0..3).map(|t| total(&format!("T{t}"))).collect();
+    let before: Vec<f64> = std::iter::once(&world).chain(&territories).map(run).collect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        // A writer a territory: two cells of one region and month, of two products.
+        for t in 0..3usize {
+            let (db, stop) = (&db, &stop);
+            scope.spawn(move || {
+                let model = db.model();
+                let cell = |p: usize| {
+                    let at = [region(t, 1), product(p, 3), "Forecast".to_string(), month(4), "Units".to_string()];
+                    model
+                        .resolve(
+                            model.cube("Sales").unwrap(),
+                            &at.iter().map(|x| x.as_str().into()).collect::<Vec<_>>(),
+                        )
+                        .unwrap()
+                };
+                let (a, b) = (cell(1), cell(2));
+                let read = |c: &[saltydb_core::ElementId]| {
+                    db.model().read_cell(db.model().cube("Sales").unwrap(), c).unwrap().as_number().unwrap_or(0.0)
+                };
+                let (mut x, mut y) = (read(&a), read(&b));
+                let mut n = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // (Whole amounts: the sum of the two is exact.)
+                    let moved = f64::from(1 + n % 7);
+                    x += moved;
+                    y -= moved;
+                    n += 1;
+                    db.execute(vec![Op::WriteCells {
+                        cube: "Sales".into(),
+                        cells: vec![
+                            CellWrite { coords: a.clone(), value: CellValue::Number(x) },
+                            CellWrite { coords: b.clone(), value: CellValue::Number(y) },
+                        ],
+                    }])
+                    .unwrap();
+                }
+            });
+        }
+        for r in 0..4usize {
+            let (world, territories, before, run, stop, reads) = (&world, &territories, &before, &run, &stop, &reads);
+            scope.spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let i = (reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + r) % 4;
+                    let got = if i == 0 { run(world) } else { run(&territories[i - 1]) };
+                    assert!(
+                        (got - before[i]).abs() <= 1e-6 * before[i].abs().max(1.0),
+                        "total {i}: {got}, was {}",
+                        before[i]
+                    );
+                }
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 100, "the readers read");
+    let after: Vec<f64> = std::iter::once(&world).chain(&territories).map(run).collect();
+    close(&after, &before);
+}
