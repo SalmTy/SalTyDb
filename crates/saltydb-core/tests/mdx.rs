@@ -156,6 +156,29 @@ fn unique_names_are_the_reference_servers() {
     assert_eq!(names(&r, 0), ["West"]);
 }
 
+/// The unique names of a member's hierarchy and level: the dimension's
+/// name alone where the hierarchy is the dimension's own, as the reference
+/// server gives them; with strict names the dimension and the hierarchy.
+#[test]
+fn hierarchies_and_levels_have_unique_names() {
+    let (_d, db) = db();
+    let model = db.model();
+    let named = |what: &str, strict_names: bool| -> String {
+        let q = format!(
+            "WITH MEMBER {ME}.[n] AS {R}.CURRENTMEMBER.{what}.UNIQUENAME SELECT {{{ME}.[n]}} ON 0 FROM [Sales] WHERE ({R}.[North])"
+        );
+        let q = mdx::parse_query(&q).unwrap();
+        let r = mdx::execute(&model, &q, MdxOptions { strict_names, ..Default::default() }, &AllowAll).unwrap();
+        values(&r)[0].trim_matches('\'').to_string()
+    };
+    assert_eq!(named("HIERARCHY", false), "[Region]");
+    assert_eq!(named("HIERARCHY", true), "[Region].[Region]");
+    let (lenient, strict) = (named("LEVEL", false), named("LEVEL", true));
+    assert!(lenient.starts_with("[Region].[") && !lenient.starts_with("[Region].[Region].["), "{lenient}");
+    assert!(strict.starts_with("[Region].[Region].[") && strict.ends_with(']'), "{strict}");
+    assert_eq!(lenient.rsplit('.').next(), strict.rsplit('.').next());
+}
+
 #[test]
 fn strict_names_require_hierarchy() {
     let (_d, db) = db();

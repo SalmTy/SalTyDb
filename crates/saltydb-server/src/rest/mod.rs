@@ -2481,6 +2481,20 @@ pub(crate) fn str_field<'a>(v: &'a Value, name: &str) -> R<&'a str> {
 mod tests {
     use super::*;
 
+    /// A thread outside any request is nobody: no name, no groups and not
+    /// an administrator (code that forgot to carry the caller across a
+    /// thread ran as one: architecture A11).
+    #[test]
+    fn outside_a_request_the_caller_is_nobody() {
+        let p = std::thread::spawn(|| {
+            let p = principal();
+            (p.user.clone(), p.groups.clone(), p.admin)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(p, (String::new(), Vec::new(), false));
+    }
+
     #[test]
     fn iso_dates() {
         assert_eq!(iso_ms(0), "1970-01-01T00:00:00.000Z");

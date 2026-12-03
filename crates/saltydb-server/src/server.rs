@@ -1697,6 +1697,27 @@ mod compression_tests {
         assert_eq!(body_of(response_with(&held, None)), (None, plain));
     }
 
+    /// A streamed body whose writing fails ends in an error, compressed or
+    /// not: the client is not left with what looks like a whole answer (a
+    /// failed part of a batch came out as `null` under its success status:
+    /// architecture A7).
+    #[test]
+    fn a_streamed_body_that_fails_ends_in_an_error() {
+        let streamed = Reply::new(
+            200,
+            crate::rest::Body::Stream(Arc::new(|w: &mut dyn std::io::Write| {
+                w.write_all(b"{\"value\":[1,")?;
+                Err(std::io::Error::other("the cells could not be read"))
+            })),
+        );
+        for coding in [None, Some(Coding::Gzip), Some(Coding::Brotli(1))] {
+            let resp = response_with(&streamed, coding);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let read = rt.block_on(async { resp.into_body().collect().await });
+            assert!(read.is_err(), "{coding:?}: the body ended as if it were whole");
+        }
+    }
+
     /// A streamed body is written on one of the runtime's threads for work
     /// that blocks, which are bounded, not on a thread made for it (one
     /// more thread per request, and nothing bounded them: architecture
