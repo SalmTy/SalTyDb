@@ -3907,4 +3907,20 @@ fn a_long_list_of_elements_shows_what_its_pages_show() {
             assert_eq!(tagged, !accept.contains("none"), "{query} ({accept}): {}", &whole.text[..300]);
         }
     }
+    // The hierarchy read whole, with its elements and edges (written as it
+    // is sent from 2,000 on): the elements are those of the list, and its
+    // tag is the header's, which a read naming it finds unchanged.
+    let whole = "Dimensions('Long')/Hierarchies('Long')";
+    let expand = "$expand=Elements($select=Name;$expand=Parents($select=Name)),Edges($select=ParentName,ComponentName)";
+    let a = send(&base, "GET", &format!("{whole}?{expand}"), &[], Value::Null);
+    assert_eq!(a.status, 200, "{}", a.text);
+    let v = a.json();
+    let listed = call(&base, "GET", &format!("{list}?$select=Name&$expand=Parents($select=Name)"), Value::Null).1;
+    assert_eq!(v["Elements"], listed["value"]);
+    assert_eq!(v["Edges"].as_array().unwrap().len(), 10 + 2_100 + 300);
+    assert_eq!(v["Name"], json!("Long"));
+    let tag = a.etag.clone().expect("a tag");
+    assert_eq!(json!(tag), v["@odata.etag"]);
+    let again = send(&base, "GET", &format!("{whole}?{expand}"), &[("If-None-Match", &tag)], Value::Null);
+    assert_eq!(again.status, 304, "{}", again.text);
 }

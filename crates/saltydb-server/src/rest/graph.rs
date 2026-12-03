@@ -1188,6 +1188,49 @@ fn plain_member_with(
 /// element name unless a `Caption` attribute is set), then attributes in
 /// definition order. Numeric values appear when non-zero, strings when set,
 /// aliases always (defaulting to the element name).
+/// An element's attributes written as `element_attributes` gives them,
+/// byte for byte (an entity tag is taken over them), without the map: a
+/// name and a text copied per attribute of every element shown were most of
+/// a listing of a dimension with attributes (3 µs an element of 4). Where
+/// rules give the dimension's attributes they are made the general way.
+pub(super) fn write_element_attributes(
+    w: &mut dyn std::io::Write,
+    d: &Dimension,
+    id: ElementId,
+) -> std::io::Result<()> {
+    if ATTRIBUTES.with(|a| a.borrow().as_ref().is_some_and(|a| a.model.has_rules_of_attributes(d))) {
+        return serde_json::to_writer(w, &element_attributes(d, id)).map_err(Into::into);
+    }
+    let name = d.element_name(id);
+    w.write_all(b"{\"Caption\":")?;
+    match d.attribute_value("Caption", id) {
+        Some(AttrValue::Text(t)) => serde_json::to_writer(&mut *w, t)?,
+        _ => serde_json::to_writer(&mut *w, name)?,
+    }
+    for (def, value) in d.element_attributes(id) {
+        if saltydb_core::name::with_key(&def.name, |k| k == "caption") {
+            continue;
+        }
+        let text = match (def.kind, value) {
+            (AttributeKind::Numeric, Some(AttrValue::Number(n))) => {
+                w.write_all(b",")?;
+                serde_json::to_writer(&mut *w, &def.name)?;
+                w.write_all(b":")?;
+                serde_json::to_writer(&mut *w, &num(*n))?;
+                continue;
+            }
+            (AttributeKind::Numeric, _) | (AttributeKind::String, None | Some(AttrValue::Number(_))) => continue,
+            (AttributeKind::Alias | AttributeKind::String, Some(AttrValue::Text(t))) => t.as_str(),
+            (AttributeKind::Alias, _) => name,
+        };
+        w.write_all(b",")?;
+        serde_json::to_writer(&mut *w, &def.name)?;
+        w.write_all(b":")?;
+        serde_json::to_writer(&mut *w, text)?;
+    }
+    w.write_all(b"}")
+}
+
 pub(super) fn element_attributes(d: &Dimension, id: ElementId) -> Value {
     let name = d.element_name(id);
     let mut attrs = Map::new();

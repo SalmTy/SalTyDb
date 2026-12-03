@@ -311,7 +311,10 @@ fn write_tuple_members(
         }
         if wanted[6] {
             name(w, "Attributes")?;
-            serde_json::to_writer(&mut *w, &member_attributes(&mem))?;
+            match (mem.element, &mem.attributes_only) {
+                (Some(e), None) => write_element_attributes(&mut *w, &mem.dimension, e)?,
+                _ => serde_json::to_writer(&mut *w, &member_attributes(&mem))?,
+            }
         }
         if wanted[7] {
             name(w, "DisplayInfo")?;
@@ -647,7 +650,7 @@ impl<'a> ElementWriter<'a> {
                     serde_json::to_writer(&mut *buf, name)?;
                     buf.push(b'}');
                 }
-                _ => serde_json::to_writer(&mut *buf, &element_attributes(d, id))?,
+                _ => write_element_attributes(&mut *buf, d, id)?,
             }
             at[i] = (from, buf.len());
         }
@@ -774,7 +777,15 @@ pub(super) fn big_expansion(model: &Model, node: &Node, opts: &QueryOptions, bud
     let Ok(items) = expand_items(node, opts) else { return false };
     for (prop, nested) in items {
         if let Some(Nav::Many(list)) = node.nav(model, prop) {
-            if list.len() >= STREAM_ITEMS {
+            // (Elements and edges the direct writers cover are written
+            // from far fewer on, as a list of them asked for by itself is:
+            // made as a tree of values first, a hierarchy read with its
+            // 3,900 elements took 8 µs an element.)
+            if list.len() >= STREAM_ITEMS
+                || (list.len() >= DIRECT_ELEMENTS
+                    && (ElementWriter::of(&list, &nested).is_some()
+                        || (matches!(list.first(), Some(Node::Edge(..))) && edge_props(&nested).is_some())))
+            {
                 return true;
             }
             for n in &list {
