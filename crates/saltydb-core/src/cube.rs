@@ -1734,7 +1734,7 @@ impl Cube {
         // More changes than the log keeps: nothing before this version can
         // be brought up to date from it either way (recording each one only
         // to drop the oldest took a fifth of a large write).
-        let logged = writes.len() <= crate::slice::CHANGE_LOG_ENTRIES;
+        let logged = writes.len() <= crate::slice::CHANGE_LOG_CELLS;
         if !logged {
             changes.reset(version);
         }

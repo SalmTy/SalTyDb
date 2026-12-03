@@ -17,7 +17,8 @@
 //! Sizes: `SALTYDB_CONC_SCALE` (leaves of Region and Product, x1 = 96 and
 //! 240), `SALTYDB_CONC_USERS` (96), `SALTYDB_CONC_SECONDS` (each measured
 //! point, 1.5), `SALTYDB_CONC_CONTROL_DBS` (the most databases of the
-//! control, 64: more threads share them).
+//! control, 64: more threads share them), `SALTYDB_CONC_WRITE_PAUSE_US`
+//! (a writer's rest between writes of the mixed workload, 0).
 //!
 //! The thread counts double up to the machine's own threads (and those):
 //! a machine of many cores shows what one of a few cannot.
@@ -287,6 +288,17 @@ struct Mix<'a> {
     files: &'a std::path::Path,
 }
 
+/// A writer's rest between writes (`SALTYDB_CONC_WRITE_PAUSE_US`; none by
+/// default, each writer then writing as fast as it can: thousands of
+/// commits a second, which no reader keeps up with. 5000 has each write
+/// some 200 times a second, as people entering figures do).
+fn pause() {
+    let us: u64 = env_or("SALTYDB_CONC_WRITE_PAUSE_US", 0u64);
+    if us > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(us));
+    }
+}
+
 /// One thread of a mixed workload, until `until`.
 fn mixed_thread(db: &Database, mix: &Mix, i: usize, threads: usize, until: Instant) -> Tally {
     let (s, people, qs, dir) = (mix.s, mix.people, mix.qs, mix.files);
@@ -316,6 +328,7 @@ fn mixed_thread(db: &Database, mix: &Mix, i: usize, threads: usize, until: Insta
         Role::Writer => {
             let w = writes_of(&db.model(), s, me);
             while Instant::now() < until {
+                pause();
                 let value = (k % 97 + 1) as f64;
                 let cells: Vec<CellWrite> = match k % 5 {
                     0 | 1 => {
@@ -350,6 +363,7 @@ fn mixed_thread(db: &Database, mix: &Mix, i: usize, threads: usize, until: Insta
             let w = writes_of(&db.model(), s, me);
             let q = &qs[mine[0]][0].1;
             while Instant::now() < until {
+                pause();
                 db.execute(vec![Op::SandboxWrite {
                     owner: me.name.clone(),
                     name: "Plan".into(),
@@ -374,6 +388,7 @@ fn mixed_thread(db: &Database, mix: &Mix, i: usize, threads: usize, until: Insta
             let proc = process_of(s, me);
             let env = ti::Env::new(dir.to_path_buf(), me.name.clone());
             while Instant::now() < until {
+                pause();
                 ti::execute_definition(db, &proc, &[], &env).unwrap();
                 tally.writes += 1;
             }

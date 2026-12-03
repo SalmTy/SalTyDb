@@ -307,11 +307,29 @@ impl<'a> Sums<'a> {
     }
 }
 
-/// Recent numeric cell changes of a cube: (version of the write, cell, value
-/// before it), oldest first. A cached slice is brought to a newer version
+/// Recent numeric cell changes of a cube: by cell, its writes (version of
+/// the write, value before it), oldest first, and the cells in the order
+/// they were last written. A cached slice is brought to a newer version
 /// with the changes in between, while the log still covers them.
+///
+/// (They were one list of every write, cell and all: a cell written over
+/// and over took 70 bytes each time, 131,072 writes were all the list held,
+/// and the cells changed since a version were found by going through every
+/// write since. Beside writers of thousands of cells a second the list
+/// covered a sixth of a second, a total read less often than that was
+/// summed from its leaves again, and every reader went through the
+/// writes of the last moments under the lock the writers list them under:
+/// stress finding C2.)
 pub(crate) struct RecentChanges {
-    entries: std::collections::VecDeque<(u64, Box<[ElementId]>, f64)>,
+    index: FxHashMap<Arc<[ElementId]>, u32>,
+    cells: Vec<Written>,
+    /// Places in `cells` free to use again.
+    free: Vec<u32>,
+    /// The cells in the order last written: the one longest ago, the latest.
+    first: u32,
+    last: u32,
+    /// Writes listed, of all the cells.
+    writes: usize,
     /// Changes after this version are all present.
     covered_from: u64,
     /// The version of the last write that changed a string cell (they are
@@ -333,13 +351,30 @@ pub(crate) struct RecentChanges {
     unasked: usize,
 }
 
+/// A cell written, in `RecentChanges`.
+struct Written {
+    /// `None`: the place is free.
+    key: Option<Arc<[ElementId]>>,
+    writes: Vec<(u64, f64)>,
+    /// The cells last written before and after it.
+    before: u32,
+    after: u32,
+}
+
+const NO_CELL: u32 = u32::MAX;
+
 /// How long a cube's changes are kept with nothing asking for them.
 const UNASKED: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Default for RecentChanges {
     fn default() -> Self {
         RecentChanges {
-            entries: std::collections::VecDeque::new(),
+            index: FxHashMap::default(),
+            cells: Vec::new(),
+            free: Vec::new(),
+            first: NO_CELL,
+            last: NO_CELL,
+            writes: 0,
             covered_from: 0,
             text_at: 0,
             asked: std::time::Instant::now(),
@@ -350,28 +385,126 @@ impl Default for RecentChanges {
     }
 }
 
-/// Changes kept per cube.
-pub(crate) const CHANGE_LOG_ENTRIES: usize = 1 << 17;
+/// About the bytes the changes kept per cube take at most (what the list
+/// of 131,072 writes took): a write 16, a cell written its key and its
+/// places in the index and the order.
+pub(crate) const CHANGE_LOG_BYTES: usize = 10 << 20;
+const WRITE_BYTES: usize = 16;
+const CELL_BYTES: usize = 128;
+/// Cells written once each that the changes of a cube hold at most.
+pub(crate) const CHANGE_LOG_CELLS: usize = CHANGE_LOG_BYTES / (CELL_BYTES + WRITE_BYTES);
 
 impl RecentChanges {
+    fn bytes(&self) -> usize {
+        self.writes * WRITE_BYTES + self.index.len() * CELL_BYTES
+    }
+
+    fn clear(&mut self) {
+        *self = RecentChanges {
+            covered_from: self.covered_from,
+            text_at: self.text_at,
+            asked: self.asked,
+            idle: self.idle,
+            looked_at: self.looked_at,
+            unasked: self.unasked,
+            ..RecentChanges::default()
+        };
+    }
+
+    fn unlink(&mut self, i: u32) {
+        let (before, after) = (self.cells[i as usize].before, self.cells[i as usize].after);
+        match before {
+            NO_CELL => self.first = after,
+            b => self.cells[b as usize].after = after,
+        }
+        match after {
+            NO_CELL => self.last = before,
+            a => self.cells[a as usize].before = before,
+        }
+    }
+
+    fn link_last(&mut self, i: u32) {
+        self.cells[i as usize].before = self.last;
+        self.cells[i as usize].after = NO_CELL;
+        match self.last {
+            NO_CELL => self.first = i,
+            l => self.cells[l as usize].after = i,
+        }
+        self.last = i;
+    }
+
+    fn list(&mut self, version: u64, coords: &[ElementId], old: f64) {
+        let i = match self.index.get(coords) {
+            Some(&i) => {
+                if self.last != i {
+                    self.unlink(i);
+                    self.link_last(i);
+                }
+                i
+            }
+            None => {
+                let key: Arc<[ElementId]> = coords.into();
+                let cell = Written { key: Some(key.clone()), writes: Vec::new(), before: NO_CELL, after: NO_CELL };
+                let i = match self.free.pop() {
+                    Some(i) => {
+                        self.cells[i as usize] = cell;
+                        i
+                    }
+                    None => {
+                        self.cells.push(cell);
+                        (self.cells.len() - 1) as u32
+                    }
+                };
+                self.index.insert(key, i);
+                self.link_last(i);
+                i
+            }
+        };
+        self.cells[i as usize].writes.push((version, old));
+        self.writes += 1;
+    }
+
+    /// Lets the oldest writes go, down to about `keep` of them: every
+    /// write up to a version, which nothing before is covered from then.
+    fn let_go(&mut self, keep: usize) {
+        if self.writes <= keep {
+            return;
+        }
+        let mut versions: Vec<u64> = self.cells.iter().flat_map(|c| c.writes.iter().map(|w| w.0)).collect();
+        let gone = self.writes - keep;
+        let cut = *versions.select_nth_unstable(gone - 1).1;
+        self.covered_from = self.covered_from.max(cut);
+        for i in 0..self.cells.len() {
+            let cell = &mut self.cells[i];
+            let n = cell.writes.partition_point(|w| w.0 <= cut);
+            self.writes -= n;
+            if n < cell.writes.len() {
+                cell.writes.drain(..n);
+            } else if let Some(key) = cell.key.take() {
+                cell.writes = Vec::new();
+                self.index.remove(&*key);
+                self.unlink(i as u32);
+                self.free.push(i as u32);
+            }
+        }
+    }
+
     pub(crate) fn record(&mut self, version: u64, coords: &[ElementId], old: f64) {
         if version != self.looked_at {
             self.looked_at = version;
             if !self.idle && self.asked.elapsed() > UNASKED {
                 self.idle = true;
-                self.entries = std::collections::VecDeque::new();
+                self.clear();
             }
         }
         if self.idle {
             self.covered_from = self.covered_from.max(version);
             return;
         }
-        if self.entries.len() >= CHANGE_LOG_ENTRIES {
-            if let Some((v, _, _)) = self.entries.pop_front() {
-                self.covered_from = self.covered_from.max(v);
-            }
+        if self.bytes() >= CHANGE_LOG_BYTES {
+            self.let_go(self.writes / 4 * 3);
         }
-        self.entries.push_back((version, coords.into(), old));
+        self.list(version, coords, old);
     }
 
     /// One number written to a transaction's copy at a version of its own,
@@ -385,16 +518,14 @@ impl RecentChanges {
         self.unasked += 1;
         if self.unasked > crate::cube::LATEST_CHANGES {
             self.unasked = 0;
-            self.entries = std::collections::VecDeque::new();
+            self.clear();
             self.covered_from = version;
             return false;
         }
-        if self.entries.len() >= crate::cube::LATEST_CHANGES {
-            if let Some((v, _, _)) = self.entries.pop_front() {
-                self.covered_from = self.covered_from.max(v);
-            }
+        if self.writes >= crate::cube::LATEST_CHANGES {
+            self.let_go(crate::cube::LATEST_CHANGES / 4 * 3);
         }
-        self.entries.push_back((version, coords.into(), old));
+        self.list(version, coords, old);
         true
     }
 
@@ -411,7 +542,7 @@ impl RecentChanges {
     /// Nothing before `version` can be reconstructed (cells replaced
     /// wholesale).
     pub(crate) fn reset(&mut self, version: u64) {
-        self.entries.clear();
+        self.clear();
         self.covered_from = version;
     }
 
@@ -425,18 +556,25 @@ impl RecentChanges {
         if from < self.covered_from {
             return None;
         }
-        let start = self.entries.partition_point(|(v, _, _)| *v <= from);
+        // From the cell last written back to the first one not written
+        // since: each cell's first write after `from` holds what it was.
         let mut out: FxHashMap<Box<[ElementId]>, f64> = FxHashMap::default();
-        for (v, k, old) in self.entries.range(start..) {
-            if *v > to {
+        let mut i = self.last;
+        while i != NO_CELL {
+            let cell = &self.cells[i as usize];
+            if cell.writes.last().is_none_or(|w| w.0 <= from) {
                 break;
             }
-            if !out.contains_key(k) {
+            let (version, old) = cell.writes[cell.writes.partition_point(|w| w.0 <= from)];
+            if version <= to {
                 if out.len() >= limit {
                     return None;
                 }
-                out.insert(k.clone(), *old);
+                if let Some(key) = &cell.key {
+                    out.insert((&**key).into(), old);
+                }
             }
+            i = cell.before;
         }
         Some(out)
     }
@@ -449,14 +587,12 @@ impl RecentChanges {
         at: u64,
         cells: &FxHashMap<Box<[ElementId]>, f64>,
     ) -> FxHashMap<Box<[ElementId]>, f64> {
-        let start = self.entries.partition_point(|(v, _, _)| *v <= at);
         let mut out: FxHashMap<Box<[ElementId]>, f64> = FxHashMap::default();
-        for (_, k, old) in self.entries.range(start..) {
-            if out.len() == cells.len() {
-                break;
-            }
-            if cells.contains_key(k) && !out.contains_key(k) {
-                out.insert(k.clone(), *old);
+        for k in cells.keys() {
+            let Some(&i) = self.index.get(&**k) else { continue };
+            let writes = &self.cells[i as usize].writes;
+            if let Some(&(_, old)) = writes.get(writes.partition_point(|w| w.0 <= at)) {
+                out.insert(k.clone(), old);
             }
         }
         out
@@ -884,6 +1020,39 @@ mod tests {
         );
     }
 
+    /// Cells written over and over stay covered: the changes since a
+    /// version are the cells written since, however often (two cells
+    /// written 400,000 times were covered for their last 131,072 writes).
+    /// Cells written once each are let go of oldest first, within what the
+    /// changes of a cube may take.
+    #[test]
+    fn changes_are_kept_by_cell() {
+        let mut log = RecentChanges::default();
+        let (a, b): (&[ElementId], &[ElementId]) = (&[1, 1], &[1, 2]);
+        for v in 1..=400_000u64 {
+            log.record(v, if v % 2 == 1 { a } else { b }, (v - 1) as f64);
+        }
+        let changed = log.changed(0, 400_000, 10).expect("covered from the first write");
+        assert_eq!((changed.get(a), changed.get(b)), (Some(&0.0), Some(&1.0)));
+        let changed = log.changed(300_001, 400_000, 10).unwrap();
+        assert_eq!((changed.get(a), changed.get(b)), (Some(&300_002.0), Some(&300_001.0)));
+        // Up to a version: a cell first written after it is not among them.
+        assert_eq!(log.changed(0, 1, 10).map(|c| c.len()), Some(1));
+        assert!(log.changed(0, 400_000, 1).is_none(), "more cells than asked for");
+        // Many cells, once each.
+        let mut log = RecentChanges::default();
+        for v in 1..=300_000u64 {
+            log.record(v, &[v as ElementId, 7], 1.0);
+            assert!(log.bytes() <= CHANGE_LOG_BYTES + CELL_BYTES + WRITE_BYTES);
+        }
+        assert!(log.changed(0, 300_000, usize::MAX).is_none(), "the first ones were let go");
+        let recent = log.changed(299_000, 300_000, usize::MAX).unwrap();
+        assert_eq!(recent.len(), 1_000);
+        let covered = log.covered_from;
+        assert_eq!(log.changed(covered, 300_000, usize::MAX).map(|c| c.len() as u64), Some(300_000 - covered));
+        assert_eq!(log.index.len(), log.writes);
+    }
+
     /// What a cell held at a version, for a cell written again after it:
     /// what the next write replaced. One not written since holds it still
     /// and is not listed.
@@ -951,7 +1120,7 @@ mod tests {
         log.asked = std::time::Instant::now().checked_sub(UNASKED * 2).unwrap();
         log.record(2, &[1, 2], 6.0);
         log.record(3, &[3, 4], 7.0);
-        assert!(log.entries.is_empty() && log.entries.capacity() == 0);
+        assert!(log.writes == 0 && log.cells.capacity() == 0 && log.index.capacity() == 0);
         assert!(log.changed(1, 3, 10).is_none(), "not covered");
         log.record(4, &[1, 2], 8.0);
         assert_eq!(log.changed(3, 4, 10).map(|c| c.len()), Some(1));
