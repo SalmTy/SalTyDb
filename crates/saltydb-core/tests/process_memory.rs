@@ -819,3 +819,73 @@ fn memory_of_a_checkpoint_of_a_large_dimension() {
     assert_eq!(d.attribute_value("Note", last), Some(&AttrValue::Text(format!("note on mooring {}", LEAVES - 1))));
     assert_eq!(d.leaf_weights(d.lookup("Berth", "Berth Group 00007").unwrap()).len(), 100);
 }
+
+/// A grid of every member of one dimension by every member of another,
+/// 8.4 million cells, few of them stored: what its result holds a cell.
+/// (Measured over HTTP on a migrated model: such a grid of customers by
+/// products raised the server's memory by about 2.5 GB, where the
+/// reference server streamed it with none.)
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_a_grid_of_millions_of_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "row", 3000), ("C", "column", 2800), ("M", "measure", 1)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix} {i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into(), "M".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Grid").unwrap();
+    let cells: Vec<saltydb_core::CellWrite> = (0..20_000)
+        .map(|i| saltydb_core::CellWrite {
+            coords: model
+                .resolve(
+                    cube,
+                    &[
+                        format!("row {}", i * 7 % 3000).as_str().into(),
+                        format!("column {}", i * 13 % 2800).as_str().into(),
+                        "measure 0".into(),
+                    ],
+                )
+                .unwrap(),
+            value: saltydb_core::CellValue::Number(i as f64 + 1.0),
+        })
+        .collect();
+    drop(model);
+    db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    let q = saltydb_core::mdx::parse_query(
+        "SELECT {[C].[C].Members} ON 0, {[R].[R].Members} ON 1 FROM [Grid] WHERE ([M].[M].[measure 0])",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let r = saltydb_core::mdx::execute(
+            &db.model(),
+            &q,
+            saltydb_core::mdx::MdxOptions::default(),
+            &saltydb_core::mdx::AllowAll,
+        )
+        .unwrap();
+        let took = t.elapsed();
+        let n = r.cells.len() as f64;
+        println!(
+            "{n} cells: {:.1} B a cell held, {:.1} B a cell at most, in {took:?}",
+            (LIVE.load(Ordering::Relaxed) - before) as f64 / n,
+            (PEAK.load(Ordering::Relaxed) - before) as f64 / n
+        );
+    }
+}
