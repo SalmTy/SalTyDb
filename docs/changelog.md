@@ -1095,3 +1095,12 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   gone to sleep and had to be woken first: twelve writers of a cube each, in one database,
   committed 305,000 single cells a second (1.3 times one writer), now 650,000 to 719,000 (2.8
   times; 4.1 on databases of their own). Batches on a cube each: 3.3 to 3.9 times.
+* A node given shards by a change of members starts each shard's consensus group once: the
+  membership being applied and the first entry for the shard arriving both started it, and two
+  groups wrote the same files at times (a vote's file renamed away under the other, the group
+  stopped on the node, and the change of members waited out its 15 s: `nodes_join_and_leave`
+  failed about once in twenty runs under load). Nor does an entry start a shard's group before
+  the database keeps the shard: applied before the catalog record giving the node the shard, it
+  was refused and stopped the group there; the leader now tries again a moment later. A change
+  of members that times out says what the group was at (leader, configuration, how far each
+  member got).

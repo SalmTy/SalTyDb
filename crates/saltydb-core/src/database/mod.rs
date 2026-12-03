@@ -2163,6 +2163,12 @@ impl Database {
     /// keeps their cells from here on. A shard taken away is not dropped:
     /// its group stops sending entries once this node has left it, and the
     /// cells it holds are stale copies that no read is served from.
+    /// Whether the cells of a shard are kept here (every shard outside a
+    /// cluster).
+    pub fn holds_shard(&self, shard: u32) -> bool {
+        self.shards.is_local(shard)
+    }
+
     pub fn add_local_shards(&self, shards: &BTreeSet<u32>) {
         let mut local = self.shards.local.write();
         match local.as_mut() {

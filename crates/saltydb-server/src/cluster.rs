@@ -992,6 +992,8 @@ pub struct Cluster {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
     groups: RwLock<HashMap<(String, Group), Raft>>,
+    /// Held while a group is started (see `start_group`).
+    starting: Mutex<()>,
     /// The proposers of the shard groups this node has led (see `proposer`).
     proposers: Mutex<HashMap<(String, u32), tokio::sync::mpsc::UnboundedSender<Waiting>>>,
     hints: Mutex<HashMap<(String, Group), NodeId>>,
@@ -1107,6 +1109,7 @@ impl Cluster {
             runtime: Mutex::new(Some(runtime)),
             handle,
             groups: RwLock::new(HashMap::new()),
+            starting: Mutex::new(()),
             proposers: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
             registry: Mutex::new(Weak::new()),
@@ -1325,7 +1328,20 @@ impl Cluster {
                     Err(io_err(format!("cannot change the members of {}: {e} (committed {:?}, last {:?}, replication {:?}, voters {:?})", group_name(database, group), m.last_applied, m.last_log_index, m.replication, m.membership_config.membership().voter_ids().collect::<Vec<_>>())))
                 }
                 Err(_) => {
-                    Err(io_err(format!("{} did not reach a quorum for its new members", group_name(database, group))))
+                    // (What the group was at: whether it has a leader, the
+                    // configuration it is in, how far each member got.)
+                    let m = raft.metrics();
+                    let m = m.borrow();
+                    Err(io_err(format!(
+                        "{} did not reach a quorum for its new members (leader {:?}, term {}, committed {:?}, last {:?}, membership {:?}, replication {:?})",
+                        group_name(database, group),
+                        m.current_leader,
+                        m.current_term,
+                        m.last_applied,
+                        m.last_log_index,
+                        m.membership_config.membership(),
+                        m.replication
+                    )))
                 }
             };
         }
@@ -2505,6 +2521,13 @@ const SNAPSHOT_PIECE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// node, or a shard's first replica), otherwise its leader fills it.
 fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Group, bootstrap: bool) -> Result<()> {
     let cfg = cluster.config();
+    // One group started at a time, and looked for again once it is this
+    // one's turn: a node given a shard started its group as the membership
+    // was applied and as the first entry for it came, both at once, two
+    // groups writing the same files (a vote's file renamed away under the
+    // other: the group stopped on the node, and the shard's change of
+    // members waited out its time).
+    let _starting = cluster.starting.lock();
     if cluster.raft(db.name(), group).is_some() {
         return Ok(());
     }
@@ -2616,6 +2639,16 @@ fn raft_for(registry: &Weak<Registry>, cluster: &Cluster, db: &str, group: Group
         return Ok(r);
     }
     let database = cluster.database(registry, db)?;
+    // A shard's group is started here only once the database keeps the
+    // shard: its leader may send the first entries before this node has the
+    // catalog record that gives it the shard, and the database refuses to
+    // apply them (a storage error: the group stopped on the node). The
+    // leader tries again a moment later.
+    if let Some(s) = group {
+        if !database.holds_shard(s) {
+            return Err(io_err(format!("{} is not held here yet", group_name(db, group))));
+        }
+    }
     let this = cluster.this.lock().upgrade().ok_or_else(|| io_err("cluster stopped"))?;
     start_group(&this, &database, group, false)?;
     cluster.raft(db, group).ok_or_else(|| io_err(format!("{} is not running here", group_name(db, group))))
