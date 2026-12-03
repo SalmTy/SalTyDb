@@ -84,6 +84,37 @@ pub fn lock<'a, T>(m: &'a parking_lot::Mutex<T>, what: impl FnOnce() -> String) 
     m.lock()
 }
 
+/// [`lock`] of a lock held for a few microseconds at a time by many
+/// threads at once (a cube's writers): tried again for a moment before the
+/// thread is put to sleep. Twelve writers of single cells of one cube
+/// committed fewer cells than one alone, each woken in turn for a lock
+/// held three microseconds (stress finding C3).
+pub fn lock_briefly<'a, T>(
+    m: &'a parking_lot::Mutex<T>,
+    what: impl FnOnce() -> String,
+) -> parking_lot::MutexGuard<'a, T> {
+    if let Some(g) = m.try_lock() {
+        return g;
+    }
+    let until = Instant::now() + BRIEFLY;
+    loop {
+        for _ in 0..32 {
+            std::hint::spin_loop();
+        }
+        if let Some(g) = m.try_lock() {
+            return g;
+        }
+        if Instant::now() >= until {
+            break;
+        }
+    }
+    let _waiting = waiting_for(what);
+    m.lock()
+}
+
+/// How long [`lock_briefly`] tries before the thread sleeps.
+const BRIEFLY: std::time::Duration = std::time::Duration::from_micros(if cfg!(test) { 200_000 } else { 50 });
+
 /// [`lock`] of a lock others may share.
 pub fn read<'a, T>(
     l: &'a parking_lot::RwLock<T>,
@@ -174,6 +205,48 @@ pub fn check_every(n: usize, every: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lock let go of a moment after it is asked for is taken without
+    /// the thread having been put to sleep (it says what it waits for only
+    /// when it is), and many threads taking it in turn each have it alone.
+    #[test]
+    fn a_lock_held_a_moment_is_taken_without_sleeping() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let m = std::sync::Arc::new(parking_lot::Mutex::new(0u32));
+        let asking = std::sync::Arc::new(AtomicBool::new(false));
+        let held = m.lock();
+        let waiter = std::thread::spawn({
+            let (m, asking) = (m.clone(), asking.clone());
+            move || {
+                install(Some(Token::new()));
+                let mut slept = false;
+                asking.store(true, Ordering::Release);
+                let mut g = lock_briefly(&m, || {
+                    slept = true;
+                    String::new()
+                });
+                *g += 1;
+                drop(g);
+                slept
+            }
+        });
+        while !asking.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        drop(held);
+        assert!(!waiter.join().unwrap(), "put to sleep for a lock let go at once");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2_000 {
+                        *lock_briefly(&m, String::new) += 1;
+                    }
+                });
+            }
+        });
+        assert_eq!(*m.lock(), 16_001);
+    }
 
     #[test]
     fn tokens() {

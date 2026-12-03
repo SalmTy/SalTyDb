@@ -2731,7 +2731,7 @@ impl Database {
             cubes.dedup_by(|a, b| Arc::ptr_eq(a, b));
             let locks: Vec<_> = cubes
                 .iter()
-                .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
+                .map(|c| crate::cancel::lock_briefly(&c.commit, || format!("the writers of cube '{}'", c.name())))
                 .collect();
             if let Some(owned) = cubes.iter().find(|c| c.owner() != 0).cloned() {
                 // A transaction holds the cube: wait for it without holding
