@@ -1785,6 +1785,18 @@ pub(super) fn leaf_differences(
         added.insert(cube.instance() as usize, Arc::new(set));
         before = was;
     }
+    // Each source's versions then (its own and those of the cubes its
+    // rules read, from those this cube's rules lead to): the totals of a
+    // source read as they were are taken from what it keeps by them.
+    let then_of =
+        |name: &str| reach.cubes.iter().position(|n| NameKey::new(n) == NameKey::new(name)).map(|i| then_deps[i]);
+    for src in sources.iter_mut() {
+        let Some(compiled) = src.compiled.as_deref().and_then(|c| c.as_ref().ok()) else { continue };
+        let Some(own) = then_of(src.cube.name()) else { continue };
+        let read = super::deps::reach(model, &src.cube, compiled)
+            .and_then(|r| r.cubes.iter().map(|n| then_of(n)).collect::<Option<Vec<u64>>>());
+        src.then = read.map(|d| (own, d));
+    }
     for (name, (was, is)) in reach.cubes.iter().zip(then_deps.iter().zip(&deps)) {
         if was == is {
             continue;
@@ -1795,7 +1807,6 @@ pub(super) fn leaf_differences(
         let Some((set, cells)) = changes_between(&src.cube, *was, *is, src.dims.len()) else { return Ok(None) };
         added.insert(src.cube.instance() as usize, Arc::new(set));
         src.before = Some(cells);
-        src.then = Some(*was);
     }
     let mut differences = Vec::new();
     if !added.is_empty() {

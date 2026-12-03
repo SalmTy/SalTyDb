@@ -80,8 +80,10 @@ pub(super) struct KernelSource {
     pub(super) detached: crate::store::DetachedView,
     /// Cells as they were (see `KernelSet::new`).
     pub(super) before: Option<Arc<crate::store::Overlay>>,
-    /// The version they were at, with `before`.
-    pub(super) then: Option<u64>,
+    /// The versions of the cube and of the cubes its rules read, as they
+    /// were (set for every source of an evaluation as the cells were,
+    /// changed or not: see `Kernel::kept_total`).
+    pub(super) then: Option<(u64, Vec<u64>)>,
 }
 
 /// Most other cubes kernels follow `DB` references into.
@@ -131,9 +133,12 @@ pub(super) struct KernelTables<'a> {
     /// Cells as they were, written over the view (to evaluate leaves as of
     /// an earlier version).
     pub(super) before: Option<&'a Arc<crate::store::Overlay>>,
-    /// The version of the cube those cells are of, when known (a cube the
-    /// rules lead to: see `Kernel::kept_total`).
-    pub(super) then: Option<u64>,
+    /// Whether the kernels evaluate leaves as they were (this cube's cells
+    /// may be unchanged, and the cells of cubes its rules read not).
+    pub(super) as_was: bool,
+    /// Then, the versions of the cube and of the cubes its rules read,
+    /// when known (a cube the rules lead to: see `Kernel::kept_total`).
+    pub(super) then: Option<(u64, &'a [u64])>,
     pub(super) values: FxHashMap<u64, ValueTable<'a>>,
     /// `DB` references a kernel can follow, by node address.
     pub(super) db: FxHashMap<usize, DbPlan<'a>>,
@@ -192,7 +197,17 @@ impl<'a> KernelSet<'a> {
             let compiled = s.compiled.as_deref().and_then(|c| c.as_ref().ok());
             let was = before.and(s.before.as_ref());
             let mut t = KernelTables::new(model, &s.cube, compiled, &s.dims, &s.detached, was);
-            t.then = was.and(s.then);
+            // As the cells were, a source whose own cells did not change is
+            // read as it was too: the cubes its rules read may have (a
+            // price written: the sales' revenue). Neither the cells kept
+            // with it nor its totals as they are now stand for it; they did
+            // (a margin read through an allocation after a price was
+            // written was brought up to date with the sales as they are).
+            if before.is_some() {
+                t.as_was = true;
+                t.kept = None;
+            }
+            t.then = before.and(s.then.as_ref()).map(|(v, d)| (*v, &d[..]));
             tables.push(t);
         }
         let names: Vec<(NameKey, usize)> =
@@ -267,6 +282,7 @@ impl<'a> KernelTables<'a> {
             dims,
             detached,
             before,
+            as_was: before.is_some(),
             then: None,
             values: FxHashMap::default(),
             db: FxHashMap::default(),
@@ -296,7 +312,7 @@ impl<'a> KernelTables<'a> {
         self.kept = (|| {
             let compiled = self.compiled?;
             let snapshot = self.cube.snapshot_version()?;
-            if self.before.is_some() || !self.local || self.detached.has_overlay() {
+            if self.as_was || !self.local || self.detached.has_overlay() {
                 return None;
             }
             let stamp = dependency_stamp(self.model, self.cube, compiled);
@@ -813,23 +829,48 @@ impl Kernel<'_> {
         if known.structure != rules_structure(t.model, t.cube, compiled) {
             return None;
         }
-        let value = match (t.before, t.then) {
-            (Some(_), Some(then)) => {
-                let same = known.version == then && *known.deps == *dependency_versions(t.model, t.cube, compiled);
-                same.then(|| known.sum.value())?
+        // (Read at the thread's snapshot, which the kernels' cells are of;
+        // kernels on threads of their own have none.)
+        let now = || -> Option<f64> {
+            if t.detached.has_overlay() || t.cube.snapshot_version().is_none() {
+                return None;
             }
-            (Some(_), None) => return None,
-            // (Read at the thread's snapshot, which the kernels' cells are
-            // of; kernels on threads of their own have none.)
-            (None, _) => {
-                if t.detached.has_overlay() || t.cube.snapshot_version().is_none() {
-                    return None;
-                }
-                match read_cell(t.model, t.cube, coords).ok()? {
-                    CellValue::Number(v) => v,
-                    _ => return None,
-                }
+            match read_cell(t.model, t.cube, coords).ok()? {
+                CellValue::Number(v) => Some(v),
+                _ => None,
             }
+        };
+        let value = if t.as_was {
+            let (version, deps) = t.then?;
+            if known.version == version && *known.deps == *deps {
+                known.sum.value()
+            } else {
+                // Not kept for then: the total now, less what its leaves
+                // moved by since (worked out as a total is brought up to
+                // date). A territory not read for a few writes found the
+                // world total kept for a later version than its own.
+                let now = now()?;
+                let weights: Vec<crate::dimension::LeafWeights> =
+                    t.dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
+                let region: Region = weights
+                    .iter()
+                    .map(|w| Some(Arc::new(w.iter().map(|(e, _)| *e).collect::<FxHashSet<_>>())))
+                    .collect();
+                let (_, _, moved) =
+                    leaf_differences(t.model, t.cube, compiled, t.dims, &region, version, deps).ok()??;
+                let mut sum = crate::value::Sum::default();
+                sum.add(now);
+                let mut size = now.abs();
+                for (leaf, new, old) in &moved {
+                    let w = crate::cube::leaf_weight(&weights, leaf).unwrap_or(0.0);
+                    sum.add(-new * w);
+                    sum.add(old * w);
+                    size += (new * w).abs() + (old * w).abs();
+                }
+                sum.settled(size)?
+            }
+        } else {
+            now()?
         };
         value.is_finite().then_some(value)
     }
@@ -973,7 +1014,7 @@ impl<'a> Kernel<'a> {
             // thousand stored): the cell is consolidated as any read of it
             // is, from the cells that can be non-zero. Not as the cells
             // were, and not with cubes on other nodes.
-            if self.tables.before.is_some() || !self.tables.local {
+            if self.tables.as_was || !self.tables.local {
                 return None;
             }
             if let Some(v) = self.tables.fetched.read().get(coords).copied() {
@@ -1197,7 +1238,7 @@ impl<'a> Kernel<'a> {
     /// evaluation reads them as they are.
     pub(super) fn foreign(&self, e: &CExpr, coords: &[ElementId]) -> Option<f64> {
         let cells = *self.tables.foreign.get(&(std::ptr::from_ref(e) as usize))?;
-        if cells && (self.tables.before.is_some() || !self.tables.local) {
+        if cells && (self.tables.as_was || !self.tables.local) {
             return None;
         }
         if cells {

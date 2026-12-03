@@ -1072,3 +1072,13 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   is. An allocation dividing each leaf by a world total of revenue walked the total's 23,000
   rule leaves twice after one cell of the sales was written: a margin read through it after the
   write, 30 ms to 3.7.
+* A total brought up to date after a write of a cube its rules reach through another (a price,
+  read by the sales' revenue, read by an allocation) evaluates its leaves as they were with
+  every cube between as it was. A cube whose own cells had not changed was read as it is now,
+  through the cells kept with it and its large totals, so the leaves as they were already held
+  the write: a margin read through the allocation after a price was written was off by what
+  the price moved (2,376,629.30 against 2,376,628.06 worked out afresh).
+* A large total of another cube read as the cells were and not kept for the version it was at
+  (a territory not read for a few writes) is the total now less what its leaves moved by since,
+  worked out as a total is brought up to date; each source's versions then are known for that.
+  A margin read after a write of its slice, 96 users reading beside writers: 119 ms to 28.

@@ -573,43 +573,56 @@ fn totals_after_writes_match_totals_worked_out_afresh() {
             ]
         })
         .collect();
-    let values = |db: &Database| -> Vec<Vec<f64>> {
+    let values_of = |db: &Database, only: Option<usize>| -> Vec<Vec<f64>> {
         texts
             .iter()
-            .map(|t| {
+            .enumerate()
+            .filter(|(i, _)| only.is_none_or(|t| i / 2 == t))
+            .map(|(_, t)| {
                 let q = mdx::parse_query(t).unwrap();
                 let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &saltydb_core::mdx::AllowAll).unwrap();
                 (0..r.cells.len()).map(|i| r.cells.value(i).and_then(|v| v.as_number()).unwrap_or(f64::NAN)).collect()
             })
             .collect()
     };
+    // Sales cells, and a price (which the sales' revenue reads: a total of
+    // the sales as it was is not then the one kept for the sales' version).
     let write = |db: &Database, n: usize| {
         let model = db.model();
-        let at = [region(n % 3, n), product(n % 12, n), "Forecast".to_string(), month(n % 2), "Units".to_string()];
+        let (cube, at) = if n % 4 == 3 {
+            ("Prices", vec![product(n % 12, 1), month(n % 2), "Price".to_string()])
+        } else {
+            (
+                "Sales",
+                vec![region(n % 3, n), product(n % 12, n), "Forecast".to_string(), month(n % 2), "Units".to_string()],
+            )
+        };
         let coords = model
-            .resolve(model.cube("Sales").unwrap(), &at.iter().map(|x| x.as_str().into()).collect::<Vec<_>>())
+            .resolve(model.cube(cube).unwrap(), &at.iter().map(|x| x.as_str().into()).collect::<Vec<_>>())
             .unwrap();
         drop(model);
         db.execute(vec![Op::WriteCells {
-            cube: "Sales".into(),
+            cube: cube.into(),
             cells: vec![CellWrite { coords, value: CellValue::Number(3.0 + n as f64 * 11.0) }],
         }])
         .unwrap();
     };
     // Read after every write: each total brought up to date from the one
-    // before (a mistake in one is carried into every later one).
-    values(&db);
-    for n in 0..8 {
+    // before (a mistake in one is carried into every later one). One
+    // territory each time: the others fall a few writes behind, and find
+    // the totals of the sales kept for later versions than theirs.
+    values_of(&db, None);
+    for n in 0..12 {
         write(&db, n);
-        values(&db);
+        values_of(&db, Some(n * 2 % 3));
     }
-    let updated = values(&db);
+    let updated = values_of(&db, None);
     // The same model and writes, read once at the end.
     let fresh = build(&dir.path().join("fresh"), &s);
-    for n in 0..8 {
+    for n in 0..12 {
         write(&fresh, n);
     }
-    let afresh = values(&fresh);
+    let afresh = values_of(&fresh, None);
     for (a, b) in updated.iter().flatten().zip(afresh.iter().flatten()) {
         assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{a} brought up to date, {b} afresh");
     }
