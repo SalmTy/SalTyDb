@@ -1089,3 +1089,9 @@ What each milestone of SalTyDB brought, in milestone order. What comes next is i
   writers paused, as before. Every query took the commit lock of every cube it read, one after
   another (six for a query of a chain of rule cubes), queueing behind the other queries and the
   writers. Even at 12 threads; meant for machines of many more cores.
+* The writer that writes the log's pending records to the file writes those taken meanwhile too,
+  up to eight writes in a row, and a writer whose record another is writing looks for it for up
+  to 50 microseconds before it sleeps. Each write of the file was handed to a writer that had
+  gone to sleep and had to be woken first: twelve writers of a cube each, in one database,
+  committed 305,000 single cells a second (1.3 times one writer), now 650,000 to 719,000 (2.8
+  times; 4.1 on databases of their own). Batches on a cube each: 3.3 to 3.9 times.

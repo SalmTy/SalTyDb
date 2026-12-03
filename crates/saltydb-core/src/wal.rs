@@ -221,6 +221,12 @@ struct Gathering {
 /// Looks a writer takes at a write to the file under way before it sleeps
 /// until the write is done.
 const FLUSH_SPINS: u32 = 64;
+/// How long a writer whose record another writer is writing looks for it
+/// before it sleeps (see `flush_to`).
+const FLUSH_SPIN_TIME: std::time::Duration = std::time::Duration::from_micros(50);
+/// Writes of the file a writer makes in a row for the records taken while
+/// it writes (see `flush_to`).
+const FLUSH_ROUNDS: usize = 8;
 
 /// The longest a sync waits for others.
 const GATHER_MOST: std::time::Duration = std::time::Duration::from_millis(1);
@@ -702,7 +708,8 @@ impl Wal {
         // sleep and being woken does: looked for first. (The record is in
         // the file if it was written with no write having failed before
         // that: in this order.)
-        for _ in 0..FLUSH_SPINS {
+        let began = std::time::Instant::now();
+        for i in 1u32.. {
             if !self.flush_busy.load(Ordering::Relaxed) {
                 break;
             }
@@ -710,6 +717,9 @@ impl Wal {
                 return Ok(());
             }
             std::hint::spin_loop();
+            if i % FLUSH_SPINS == 0 && began.elapsed() > FLUSH_SPIN_TIME {
+                break;
+            }
         }
         loop {
             {
@@ -740,7 +750,25 @@ impl Wal {
             }
             let result = {
                 let mut segment = self.file.lock();
-                self.flush_pending(&mut segment)
+                let result = self.flush_pending(&mut segment);
+                // The records taken while that write went on are written by
+                // this writer too, a few writes more: their writers, spinning
+                // meanwhile, find them in the file without one of them being
+                // woken to write them. (Each write was handed to a writer that
+                // slept and was woken: twelve writers of a cube each, of one
+                // database, committed 1.5 times what one did, against 4.4 on
+                // databases of their own.)
+                // (This writer's record was in the first: a later write that
+                // fails is its own writers' to be told of, as they are.)
+                for _ in 1..FLUSH_ROUNDS {
+                    if result.is_err() || self.inner.lock().pending.is_empty() {
+                        break;
+                    }
+                    if self.flush_pending(&mut segment).is_err() {
+                        break;
+                    }
+                }
+                result
             };
             let mut flushing = self.flushing.lock();
             *flushing = false;
