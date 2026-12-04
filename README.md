@@ -10,7 +10,7 @@
 [![CI](https://github.com/SalmTy/SalTyDb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SalmTy/SalTyDb/actions/workflows/ci.yml)
 
 **A TM1-compatible, in-memory OLAP database, written in Rust: no feeders, consistent snapshots,
-clustering, and 31× faster over a warm query workload than the server it replaces.**
+clustering, and 36× faster over a warm query workload than the server it replaces.**
 
 Clients written for the TM1 OData v4 REST API talk to SalTyDB as they are. TM1 rules, MDX, processes
 (TurboIntegrator), chores, sandboxes and security run on it unchanged, so a planning model keeps its
@@ -34,18 +34,18 @@ alternating.
 
 | 171 requests (147 MDX queries, 14 long axes, 10 metadata reads) | Reference server | SalTyDB | |
 | --- | --- | --- | --- |
-| First run, every request | 46.0 s | 11.9 s | **3.9× faster** |
-| Warm (best of two more runs) | 32.8 s | 1.1 s | **31× faster**; faster on 170 of 171 requests |
-| Writing an input cell | 7–9 ms | 2–3 ms | **3× faster** |
-| Sales total read right after that write (through rules) | 1.8–1.9 s | 8–25 ms | **75–230× faster** |
-| KPI total read right after that write (rules over the ledger) | 1.4 s | 28–42 ms | **34–52× faster** |
-| Memory after the run (private bytes) | 3,104 MB | 943 MB | **70% less** |
-| Peak working set | 2,847 MB | 1,051 MB | **63% less** |
+| First run, every request | 46.7 s | 11.3 s | **4.1× faster** |
+| Warm (best of two more runs) | 33.1 s | 0.9 s | **36× faster**; faster on 170 of 171 requests |
+| Writing an input cell | 14–24 ms | 3–4 ms | **5× faster** |
+| Sales total read right after that write (through rules) | 2.1–2.2 s | 10–29 ms | **75–210× faster** |
+| KPI total read right after that write (rules over the ledger) | 1.4 s | 29–37 ms | **38–49× faster** |
+| Memory after the run (private bytes) | 2,913 MB | 980 MB | **66% less** |
+| Peak working set | 2,614 MB | 1,077 MB | **59% less** |
 
-Measured 2026-12-03 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11. Where the answers
+Measured 2026-12-04 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11. Where the answers
 differ, the reference server is the one that is off: totals over rule cells that its feeders do
 not reach (1,791 cells of one payroll query), and sums taken in another order (the 16th
-significant digit). SalTyDB is still behind on the first read of six of the 171 shapes, long
+significant digit). SalTyDB is still behind on the first read of five of the 171 shapes, long
 grids of rule-calculated measures (the slowest: 2.0 s there against 2.8 s here), and ahead on
 every one of them warm.
 

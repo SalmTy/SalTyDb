@@ -396,6 +396,16 @@ Where SalTyDB is slowest here: the totals after a dimension or a rule changed (0
 0.85 s: everything kept for the cubes is let go), the totals in a new sandbox (1.0 s), and
 the slowest reads beside a writer (0.43 s, eight readers working out the same totals at once).
 
+### Sampled again, 2026-12-04
+
+After the audit loop's first pass (`43033f7`), both servers started fresh, a fresh port.
+First run 46.7 s on the reference server against 11.3 s; warm 33.1 s against 0.9 s, SalTyDB
+faster on 170 of 171. Slower the first time on five shapes (sales by customer 2.0 s against
+2.8 s, the ledger crossjoin 0.7 s against 1.4 s). A sales cell written: 14 to 24 ms against
+3 to 4 ms; the sales total read after it 2.1 to 2.2 s against 10 to 29 ms; the KPI total 1.4 s
+against 29 to 37 ms. Private bytes at the end 2,913 MB against 980 MB, peak working set
+2,614 MB against 1,077 MB. The answers differ where they did.
+
 ### A second model: a supply chain, 2026-12-04
 
 A bill of materials exploded into material requirements (demand times parts, a rule cube),
