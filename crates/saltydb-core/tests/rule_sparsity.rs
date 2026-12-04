@@ -1167,3 +1167,175 @@ fn a_product_over_separate_dimensions_sums_factor_by_factor() {
     assert!(close(all, side * side * 2.0), "{all}");
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
 }
+
+/// Stock carried from month to month, each month using a total of another
+/// cube that a rule works out (what is demanded of each product times what
+/// the product takes of the material): the opening of the last of twelve
+/// months is what the months before it add up to, worked out here. The
+/// totals of the other cube are read together a month at a time, however
+/// many months the chain has (past the eighth they were read one by one),
+/// and each from the few products that take the material, not from every
+/// product demanded (the part written first in the rule was listed: twenty
+/// times the cells).
+#[test]
+fn stock_carried_through_months_reads_what_was_used_together() {
+    const MATERIALS: usize = 150;
+    const PLANTS: usize = 8;
+    const PRODUCTS: usize = 100;
+    const MONTHS: usize = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut ops = Vec::new();
+    dimension(&mut ops, "Material", "r", MATERIALS);
+    dimension(&mut ops, "Plant", "p", PLANTS);
+    dimension(&mut ops, "Product", "f", PRODUCTS);
+    dimension(&mut ops, "Month", "m", MONTHS);
+    ops.push(Op::AddAttribute { dimension: "Month".into(), name: "Before".into(), kind: AttributeKind::String });
+    for m in 1..MONTHS {
+        ops.push(Op::SetAttribute {
+            dimension: "Month".into(),
+            hierarchy: String::new(),
+            element: format!("m{m}"),
+            attribute: "Before".into(),
+            value: Some(AttrValue::Text(format!("m{}", m - 1))),
+        });
+    }
+    ops.push(Op::CreateDimension { name: "StockM".into() });
+    for n in ["Opening", "Receipts", "Used"] {
+        ops.push(add("StockM", n, ElementType::Numeric));
+    }
+    ops.push(add("StockM", "Closing", ElementType::Consolidated));
+    for (child, weight) in [("Opening", 1.0), ("Receipts", 1.0), ("Used", -1.0)] {
+        ops.push(Op::AddEdge {
+            dimension: "StockM".into(),
+            hierarchy: String::new(),
+            parent: "Closing".into(),
+            child: child.into(),
+            weight,
+        });
+    }
+    let cube = |name: &str, dims: &[&str]| Op::CreateCube {
+        name: name.into(),
+        dimensions: dims.iter().map(|d| (*d).to_string()).collect(),
+    };
+    ops.push(cube("Demand", &["Product", "Plant", "Month"]));
+    ops.push(cube("Parts", &["Product", "Material"]));
+    ops.push(cube("Need", &["Product", "Material", "Plant", "Month"]));
+    ops.push(cube("Stock", &["Material", "Plant", "Month", "StockM"]));
+    db.execute(ops).unwrap();
+    // Most products are demanded at a plant and month; two or three take a material.
+    let demand =
+        |f: usize, p: usize, m: usize| if (f + p + m) % 4 == 0 { 0.0 } else { (5 + (f * 3 + p * 7 + m) % 20) as f64 };
+    let takes = |f: usize, r: usize| if (f * 7 + r) % 15 == 0 { (1 + (f + r) % 5) as f64 / 2.0 } else { 0.0 };
+    let receipt = |r: usize, p: usize, m: usize| if (r + p * 2 + m) % 5 == 0 { (100 + r * 10 + m) as f64 } else { 0.0 };
+    let (mut d, mut parts, mut receipts) = (Vec::new(), Vec::new(), Vec::new());
+    for f in 0..PRODUCTS {
+        for p in 0..PLANTS {
+            for m in 0..MONTHS {
+                if demand(f, p, m) != 0.0 {
+                    d.push((vec![format!("f{f}"), format!("p{p}"), format!("m{m}")], demand(f, p, m)));
+                }
+            }
+        }
+        for r in 0..MATERIALS {
+            if takes(f, r) != 0.0 {
+                parts.push((vec![format!("f{f}"), format!("r{r}")], takes(f, r)));
+            }
+        }
+    }
+    for r in 0..MATERIALS {
+        for p in 0..PLANTS {
+            for m in 0..MONTHS {
+                if receipt(r, p, m) != 0.0 {
+                    receipts.push((
+                        vec![format!("r{r}"), format!("p{p}"), format!("m{m}"), "Receipts".into()],
+                        receipt(r, p, m),
+                    ));
+                }
+            }
+        }
+    }
+    let demanded = d.len();
+    write(&db, "Demand", d);
+    write(&db, "Parts", parts);
+    write(&db, "Stock", receipts);
+    db.execute(vec![
+        Op::SetRules {
+            cube: "Need".into(),
+            rules: Some("[] = N: DB('Demand', !Product, !Plant, !Month) * DB('Parts', !Product, !Material);\n".into()),
+        },
+        Op::SetRules {
+            cube: "Stock".into(),
+            rules: Some(
+                "['Opening'] = N: IF(ATTRS('Month', !Month, 'Before') @= '', 100,
+    DB('Stock', !Material, !Plant, ATTRS('Month', !Month, 'Before'), 'Closing'));
+['Used'] = N: DB('Need', 'All Product', !Material, !Plant, !Month);\n"
+                    .into(),
+            ),
+        },
+    ])
+    .unwrap();
+    // The same, month after month, in plain arithmetic.
+    let mut expected = 0.0;
+    for r in 0..MATERIALS {
+        for p in 0..PLANTS {
+            let mut opening = 100.0;
+            for m in 0..MONTHS - 1 {
+                let used: f64 = (0..PRODUCTS).map(|f| demand(f, p, m) * takes(f, r)).sum();
+                opening = opening + receipt(r, p, m) - used;
+            }
+            expected += opening;
+        }
+    }
+    // One total of what was used, by itself: from the products that take
+    // the material (about 7 of 100), not from those demanded at the plant
+    // and month (75), which the rule names first.
+    let _ = saltydb_core::rules::stats::take();
+    let used = number(&db, "Need", &["All Product", "r5", "p1", "m3"]);
+    let st = saltydb_core::rules::stats::take();
+    assert!(close(used, (0..PRODUCTS).map(|f| demand(f, 1, 3) * takes(f, 5)).sum()), "{used}");
+    assert!(st.nonzero_keys < 20, "listed by what is demanded, not by what takes the material: {st:?}");
+    let _ = saltydb_core::rules::stats::take();
+    let last = format!("m{}", MONTHS - 1);
+    let got = number(&db, "Stock", &["All Material", "All Plant", &last, "Opening"]);
+    let st = saltydb_core::rules::stats::take();
+    assert!(close(got, expected), "{got} here, {expected} worked out");
+    // 1,200 chains of eleven months: what each month used is asked for
+    // while its opening still waits for the month before, so all 13,200
+    // totals are read together after the first round (asked for only once
+    // the opening was known, they took a round a month).
+    assert!(st.slices_computed <= 3, "a round a month: {st:?}");
+    assert!(st.nonzero_sets < 200, "the totals used were read one by one: {st:?}");
+
+    // What is used read only where the month opened with something (it
+    // always did): now a month's use cannot be asked for before its opening
+    // is known, and the chain takes a round a month, eleven of them. Past
+    // the eighth round the totals were read one by one; a cell whose chain
+    // waits is not followed down again by the months after it; and a
+    // month's 1,200 totals are read as a box of their own, not as one box
+    // with the few a later month asked for.
+    db.execute(vec![Op::SetRules {
+        cube: "Stock".into(),
+        rules: Some(
+            "['Opening'] = N: IF(ATTRS('Month', !Month, 'Before') @= '', 100,
+    DB('Stock', !Material, !Plant, ATTRS('Month', !Month, 'Before'), 'Closing'));
+['Used'] = N: IF(['Opening'] > -1000000000, DB('Need', 'All Product', !Material, !Plant, !Month), 0);\n"
+                .into(),
+        ),
+    }])
+    .unwrap();
+    db.execute(vec![Op::SetRules { cube: "Need".into(), rules: None }]).unwrap();
+    db.execute(vec![Op::SetRules {
+        cube: "Need".into(),
+        rules: Some("[] = N: DB('Demand', !Product, !Plant, !Month) * DB('Parts', !Product, !Material);\n".into()),
+    }])
+    .unwrap();
+    let _ = saltydb_core::rules::stats::take();
+    let got = number(&db, "Stock", &["All Material", "All Plant", &last, "Opening"]);
+    let st = saltydb_core::rules::stats::take();
+    println!("{st:?}");
+    assert!(close(got, expected), "{got} here, {expected} worked out");
+    assert!(st.slices_computed >= 10, "a round a month here: {st:?}");
+    assert!(st.kernel_walked < 2_000_000, "every month followed its chain down again in every round: {st:?}");
+    assert!(st.nonzero_sets < 200, "the totals used were read one by one past the eighth round: {st:?}");
+}

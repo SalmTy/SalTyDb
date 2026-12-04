@@ -96,8 +96,9 @@ pub(super) fn read_many_inner(
         // large totals of other cubes asked for together between them.
         let busy = (leaves.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
         let threads = busy.as_ref().map_or(1, |b| b.0.min(leaves.len() / 4096).max(1));
-        for round in 0..KERNEL_FETCH_ROUNDS {
-            let defer = round + 1 < KERNEL_FETCH_ROUNDS;
+        let mut last_read = 0;
+        for round in 0..KERNEL_FETCH_MOST {
+            let defer = defers(round, last_read);
             let part = |from: usize, slots: &mut [f64]| {
                 // (The totals these read are summed together between rounds
                 // from the cells that can be non-zero: walking each one's
@@ -140,7 +141,11 @@ pub(super) fn read_many_inner(
             } else {
                 part(0, &mut values);
             }
-            if !defer || !tables.fetch() {
+            if !defer {
+                break;
+            }
+            last_read = tables.fetch();
+            if last_read == 0 {
                 break;
             }
         }
@@ -1993,8 +1998,9 @@ pub(super) fn leaf_values(
         // leaves that waited for them evaluated in the next (see
         // `KernelSet::fetch`). The last round reads what is still missing
         // one by one.
-        for round in 0..KERNEL_FETCH_ROUNDS {
-            let defer = round + 1 < KERNEL_FETCH_ROUNDS;
+        let mut last_read = 0;
+        for round in 0..KERNEL_FETCH_MOST {
+            let defer = defers(round, last_read);
             let part = |from: usize, slots: &mut [f64]| {
                 // (Totals the leaves read are summed together between
                 // rounds from the cells that can be non-zero, as for a
@@ -2038,7 +2044,11 @@ pub(super) fn leaf_values(
                     part(block.start, out);
                 }
             }
-            if !defer || !tables.fetch() {
+            if !defer {
+                break;
+            }
+            last_read = tables.fetch();
+            if last_read == 0 {
                 break;
             }
         }

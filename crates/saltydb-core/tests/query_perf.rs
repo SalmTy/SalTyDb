@@ -4652,3 +4652,227 @@ fn balance_carried_forward_in_a_grid() {
         println!("  {:?}", saltydb_core::rules::stats::take());
     }
 }
+
+/// Stock carried from month to month: a month opens with what the month
+/// before closed with, and closes with that plus what was received less
+/// what was used, which is a total of another cube (every product's need
+/// of the material). Read cold at the last of 36 months for every material
+/// and plant together, at the twelfth, and for all months. (Measured over
+/// HTTP on a model of 400 materials and 12 plants, cold: the last month
+/// 11.4 s, the twelfth 2.0 s, every month 7.6 s; the reference server
+/// 2.2 s for every month.)
+#[test]
+#[ignore = "performance measurement"]
+fn stock_carried_forward_through_a_total_of_another_cube() {
+    use saltydb_core::{AttrValue, AttributeKind};
+    let materials_n: usize = std::env::var("SALTYDB_STOCK_MATERIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    const PLANTS: usize = 12;
+    const PRODUCTS: usize = 200;
+    const MONTHS: usize = 36;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    let materials: Vec<String> = (0..materials_n).map(|i| format!("r{i}")).collect();
+    let plants: Vec<String> = (0..PLANTS).map(|i| format!("p{i}")).collect();
+    let products: Vec<String> = (0..PRODUCTS).map(|i| format!("f{i}")).collect();
+    let months: Vec<String> = (1..=MONTHS).map(|m| format!("m{m:02}")).collect();
+    dim(&mut ops, "Material", "All Materials", &materials, 50, "MC");
+    dim(&mut ops, "Plant", "All Plants", &plants, 4, "PR");
+    dim(&mut ops, "Product", "All Products", &products, 20, "PF");
+    dim(&mut ops, "Month", "All Months", &months, 12, "Y");
+    ops.push(Op::AddAttribute { dimension: "Month".into(), name: "Before".into(), kind: AttributeKind::String });
+    for (i, m) in months.iter().enumerate().skip(1) {
+        ops.push(Op::SetAttribute {
+            dimension: "Month".into(),
+            hierarchy: String::new(),
+            element: m.clone(),
+            attribute: "Before".into(),
+            value: Some(AttrValue::Text(months[i - 1].clone())),
+        });
+    }
+    ops.push(Op::CreateDimension { name: "StockM".into() });
+    for (name, t) in [
+        ("Opening", ElementType::Numeric),
+        ("Receipts", ElementType::Numeric),
+        ("Used", ElementType::Numeric),
+        ("Closing", ElementType::Consolidated),
+    ] {
+        ops.push(Op::AddElement {
+            dimension: "StockM".into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: t,
+        });
+    }
+    for (child, weight) in [("Opening", 1.0), ("Receipts", 1.0), ("Used", -1.0)] {
+        ops.push(Op::AddEdge {
+            dimension: "StockM".into(),
+            hierarchy: String::new(),
+            parent: "Closing".into(),
+            child: child.into(),
+            weight,
+        });
+    }
+    ops.push(Op::CreateCube {
+        name: "Need".into(),
+        dimensions: vec!["Product".into(), "Material".into(), "Plant".into(), "Month".into()],
+    });
+    ops.push(Op::CreateCube {
+        name: "Demand".into(),
+        dimensions: vec!["Product".into(), "Plant".into(), "Month".into()],
+    });
+    ops.push(Op::CreateCube { name: "Parts".into(), dimensions: vec!["Product".into(), "Material".into()] });
+    ops.push(Op::CreateCube {
+        name: "Orders".into(),
+        dimensions: vec!["Material".into(), "Plant".into(), "Month".into()],
+    });
+    ops.push(Op::AddAttribute { dimension: "Material".into(), name: "Lead".into(), kind: AttributeKind::Numeric });
+    for (i, r) in materials.iter().enumerate().filter(|(i, _)| i % 4 != 0) {
+        ops.push(Op::SetAttribute {
+            dimension: "Material".into(),
+            hierarchy: String::new(),
+            element: r.clone(),
+            attribute: "Lead".into(),
+            value: Some(AttrValue::Number((i % 4) as f64)),
+        });
+    }
+    ops.push(Op::CreateCube {
+        name: "Stock".into(),
+        dimensions: vec!["Material".into(), "Plant".into(), "Month".into(), "StockM".into()],
+    });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let (need, stock) = (model.cube("Need").unwrap(), model.cube("Stock").unwrap());
+    let at =
+        |cube, names: &[&str]| model.resolve(cube, &names.iter().map(|n| (*n).into()).collect::<Vec<_>>()).unwrap();
+    let (mut needs, mut receipts) = (Vec::new(), Vec::new());
+    let mut seed = 0x51ED_270B_1F3A_9C4Du64;
+    let mut next = |n: u64| {
+        seed = saltydb_core::xorshift(seed);
+        seed % n
+    };
+    for r in 0..materials_n {
+        // (Three products need a material, in half the plants and most months.)
+        for k in 0..3 {
+            let f = (r * 7 + k * 61) % PRODUCTS;
+            for p in (0..PLANTS).filter(|p| (p + r + k) % 2 == 0) {
+                for m in 0..MONTHS {
+                    if next(10) < 8 {
+                        needs.push(CellWrite {
+                            coords: at(need, &[&products[f], &materials[r], &plants[p], &months[m]]),
+                            value: CellValue::Number((1 + next(400)) as f64 / 4.0),
+                        });
+                    }
+                }
+            }
+        }
+        for p in 0..PLANTS {
+            for m in 0..MONTHS {
+                if next(12) == 0 {
+                    receipts.push(CellWrite {
+                        coords: at(stock, &[&materials[r], &plants[p], &months[m], "Receipts"]),
+                        value: CellValue::Number((500 * (1 + next(30))) as f64),
+                    });
+                }
+            }
+        }
+    }
+    println!("{} needs, {} receipts", needs.len(), receipts.len());
+    drop(model);
+    db.execute(vec![Op::WriteCells { cube: "Need".into(), cells: needs }]).unwrap();
+    // (The same amounts as orders, for the variant that reads them a lead time later.)
+    let orders: Vec<CellWrite> =
+        receipts.iter().map(|w| CellWrite { coords: w.coords[..3].to_vec(), value: w.value.clone() }).collect();
+    db.execute(vec![Op::WriteCells { cube: "Orders".into(), cells: orders }]).unwrap();
+    db.execute(vec![Op::WriteCells { cube: "Stock".into(), cells: receipts }]).unwrap();
+    // (What the model measured had beside the two statements: a statement
+    // for the closing of a year, passed on at a month; receipts read a
+    // lead time earlier, by the month's place in its dimension.)
+    let variant: u32 = std::env::var("SALTYDB_STOCK_VARIANT").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let mut rules = String::new();
+    if variant & 1 != 0 {
+        rules.push_str(
+            "['Closing'] = C: IF(ELLEV('Month', !Month) > 0, DB('Stock', !Material, !Plant, 'm36', 'Closing'), CONTINUE);\n",
+        );
+    }
+    rules.push_str(
+        "['Opening'] = N: IF(ATTRS('Month', !Month, 'Before') @= '', 100,
+    DB('Stock', !Material, !Plant, ATTRS('Month', !Month, 'Before'), 'Closing'));
+['Used'] = N: DB('Need', 'All Products', !Material, !Plant, !Month);\n",
+    );
+    if variant & 2 != 0 {
+        rules.push_str(
+            "['Receipts'] = N: DB('Orders', !Material, !Plant, DIMNM('Month', DIMIX('Month', !Month) - ATTRN('Material', !Material, 'Lead')));\n",
+        );
+    }
+    println!("variant {variant}");
+    // (The need worked out by a rule: what is demanded of each product times
+    // what the product takes of the material. The same numbers, as far as
+    // the totals of a material, plant and month go, are not: other data.)
+    if variant & 4 != 0 {
+        let model = db.model();
+        let (demand, parts) = (model.cube("Demand").unwrap(), model.cube("Parts").unwrap());
+        let at =
+            |cube, names: &[&str]| model.resolve(cube, &names.iter().map(|n| (*n).into()).collect::<Vec<_>>()).unwrap();
+        let (mut d, mut p) = (Vec::new(), Vec::new());
+        for f in 0..PRODUCTS {
+            for pl in (0..PLANTS).filter(|pl| (pl + f) % 5 < 2) {
+                for m in (0..MONTHS).filter(|m| (m + f + pl) % 5 != 0) {
+                    d.push(CellWrite {
+                        coords: at(demand, &[&products[f], &plants[pl], &months[m]]),
+                        value: CellValue::Number((10 + (f * 13 + pl * 7 + m) % 500) as f64),
+                    });
+                }
+            }
+            for k in 0..6 {
+                p.push(CellWrite {
+                    coords: at(parts, &[&products[f], &materials[(f * 17 + k * 67) % materials_n]]),
+                    value: CellValue::Number((1 + (f + k * 3) % 40) as f64 / 10.0),
+                });
+            }
+        }
+        drop(model);
+        db.execute(vec![Op::WriteCells { cube: "Need".into(), cells: Vec::new() }]).unwrap();
+        db.execute(vec![Op::WriteCells { cube: "Demand".into(), cells: d }]).unwrap();
+        db.execute(vec![Op::WriteCells { cube: "Parts".into(), cells: p }]).unwrap();
+    }
+    let need_rules = "[] = N: DB('Demand', !Product, !Plant, !Month) * DB('Parts', !Product, !Material);\n";
+    let total = |month: &str, measure: &str| {
+        mdx::parse_query(&format!(
+            "SELECT {{[StockM].[StockM].[{measure}]}} ON 0 FROM [Stock] WHERE ([Material].[Material].[All Materials], \
+             [Plant].[Plant].[All Plants], [Month].[Month].[{month}])"
+        ))
+        .unwrap()
+    };
+    for (label, q) in [
+        ("what was used, every month", total("All Months", "Used")),
+        ("the opening of the twelfth month", total("m12", "Opening")),
+        ("the opening of the last month", total("m36", "Opening")),
+        ("the opening of every month", total("All Months", "Opening")),
+        ("the closing of every month", total("All Months", "Closing")),
+    ] {
+        if std::env::var("SALTYDB_STOCK_ONLY").is_ok_and(|only| !label.contains(&only)) {
+            continue;
+        }
+        let mut times = Vec::new();
+        let mut sum = 0.0;
+        for _ in 0..2 {
+            // (Every read a first read, of what was needed too.)
+            if variant & 4 != 0 {
+                db.execute(vec![Op::SetRules { cube: "Need".into(), rules: None }]).unwrap();
+                db.execute(vec![Op::SetRules { cube: "Need".into(), rules: Some(need_rules.into()) }]).unwrap();
+            }
+            db.execute(vec![Op::SetRules { cube: "Stock".into(), rules: None }]).unwrap();
+            db.execute(vec![Op::SetRules { cube: "Stock".into(), rules: Some(rules.clone()) }]).unwrap();
+            let _ = saltydb_core::rules::stats::take();
+            let t = std::time::Instant::now();
+            let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll).unwrap();
+            times.push(t.elapsed());
+            sum = r.cells.iter().map(|c| c.value.as_number().unwrap_or(0.0)).sum();
+            println!("  {:?}", saltydb_core::rules::stats::take());
+        }
+        println!("stock carried forward, cold, {label}: {times:?} (sum {sum})");
+    }
+}

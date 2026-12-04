@@ -1673,7 +1673,12 @@ pub(super) fn support_keys_with(
             // selective one (fewest free cells) instead of every part.
             let mut ranked: Vec<(u128, &Support)> =
                 others.into_iter().map(|p| (estimated_cells(model, cube, compiled, dims, p, region), p)).collect();
-            ranked.sort_by_key(|(n, _)| *n);
+            // (Parts that open the region as far as each other go by what
+            // each has to list: what a product takes of a material against
+            // what is demanded of every product, read for one material,
+            // open one cell each; the first lists three products, the
+            // second, written first, sixty.)
+            ranked.sort_by_cached_key(|(n, p)| (*n, listed_cells(model, dims, p, region)));
             let preds: Vec<Support> = preds.into_iter().cloned().collect();
             if delta_mode() {
                 // Whichever part bounded the set before: the additions of
@@ -2508,6 +2513,31 @@ pub(super) fn estimated_cells(
         }
         _ => free_cells(dims, support, region),
     }
+}
+
+/// About how many of another cube's cells a part has to list for a region:
+/// the cube's cells spread evenly over the elements the region leaves it
+/// (`u128::MAX` where that is not known, or the part is not one cube's
+/// cells). Tells apart the parts `estimated_cells` cannot.
+pub(super) fn listed_cells(model: &Model, dims: &[Arc<Dimension>], support: &Support, region: &Region) -> u128 {
+    let Support::Gen(gens) = support else { return u128::MAX };
+    let [Gen::Other { cube: name, args }] = gens.as_slice() else { return u128::MAX };
+    let Some((other, odims)) = model.cube(name).ok().and_then(|c| model.cube_dims(c).ok().map(|d| (c, d))) else {
+        return u128::MAX;
+    };
+    // Of each of its dimensions, the share the region leaves.
+    let mut share = other.numeric_len() as f64;
+    for (a, od) in args.iter().zip(odims.iter()) {
+        let all = od.id_capacity().max(1) as f64;
+        share *= match a {
+            DbArg::Lit(_) => 1.0 / all,
+            DbArg::Dim(p) | DbArg::Map { pos: p, .. } => {
+                region[*p].as_ref().map_or(1.0, |s| (s.len() as f64 / dims[*p].id_capacity().max(1) as f64).min(1.0))
+            }
+            DbArg::Any => 1.0,
+        };
+    }
+    share.ceil() as u128
 }
 
 /// Rough size of what a support part leaves open: the product of the region

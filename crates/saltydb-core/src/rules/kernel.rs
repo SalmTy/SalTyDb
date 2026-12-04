@@ -11,6 +11,21 @@ use super::*;
 /// nothing ends the loop. (Three rounds left 6,900 totals of such a grid to
 /// be read one by one in the last: 1.26 s, now 0.19.)
 pub(super) const KERNEL_FETCH_ROUNDS: usize = 8;
+/// Rounds go on past that for as long as each reads at least so many
+/// totals together, up to `KERNEL_FETCH_MOST`: a chain longer than the
+/// rounds (stock carried through 36 months, each month reading a total of
+/// what was needed) left the links past the eighth to be read one by one,
+/// 115,000 totals at 27 µs each where a round reads 4,800 in a few
+/// milliseconds.
+pub(super) const KERNEL_FETCH_WORTH: usize = 64;
+pub(super) const KERNEL_FETCH_MOST: usize = 128;
+
+/// Whether the leaves of a round ask for the large totals they read (to be
+/// read together after it) or read them themselves: they ask in the first
+/// rounds, and after those for as long as the round before read many.
+pub(super) fn defers(round: usize, last_read: usize) -> bool {
+    round + 1 < KERNEL_FETCH_ROUNDS || (last_read >= KERNEL_FETCH_WORTH && round + 1 < KERNEL_FETCH_MOST)
+}
 /// Totals given by a statement that send a block to the kernels however
 /// small it is (see `read_many_inner`).
 pub(super) const KERNEL_MIN_GIVEN: usize = 16;
@@ -253,9 +268,9 @@ impl<'a> KernelSet<'a> {
     /// month's sales of each company from a sales cube read 1,500 totals
     /// one at a time, each listing and evaluating its own few hundred
     /// leaves: 3.2 s where one pass over all of them takes a fraction.)
-    /// Whether any was read.
-    pub(super) fn fetch(&self) -> bool {
-        let mut any = false;
+    /// How many were read.
+    pub(super) fn fetch(&self) -> usize {
+        let mut any = 0;
         for t in &self.tables {
             let mut wanted: Vec<Box<[ElementId]>> = std::mem::take(&mut *t.wanted.lock()).into_iter().collect();
             if wanted.is_empty() {
@@ -263,19 +278,65 @@ impl<'a> KernelSet<'a> {
             }
             wanted.sort_unstable_by(|a, b| keyset::key_cmp(a, b));
             let cells: Vec<&[ElementId]> = wanted.iter().map(|c| &**c).collect();
-            // (An error is left to the read of the one cell it is in.)
-            let Ok(values) = t.model.read_many(t.cube, &cells) else { continue };
-            let mut fetched = t.fetched.write();
-            for (c, v) in wanted.iter().zip(values) {
-                if let CellValue::Number(v) = v {
-                    fetched.insert(c.clone(), v);
-                    any = true;
+            // Those that fill a box of the cube are read together, the
+            // rest in boxes of their own: read as one, a month's totals of
+            // every material and a handful of later months' made a box of
+            // all those months, three to thirteen times the cells.
+            for group in boxes(cells, 0) {
+                // (An error is left to the read of the one cell it is in.)
+                let Ok(values) = t.model.read_many(t.cube, &group) else { continue };
+                let mut fetched = t.fetched.write();
+                for (c, v) in group.iter().zip(values) {
+                    if let CellValue::Number(v) = v {
+                        fetched.insert((*c).into(), v);
+                        any += 1;
+                    }
                 }
             }
         }
         any
     }
 }
+
+/// Cells split so that each group about fills the box its elements span:
+/// while a group's box is more than half again its cells, it is split by the
+/// position with the fewest elements among them.
+pub(super) fn boxes<'c>(cells: Vec<&'c [ElementId]>, depth: usize) -> Vec<Vec<&'c [ElementId]>> {
+    let Some(first) = cells.first() else { return Vec::new() };
+    let mut seen: Vec<FxHashSet<ElementId>> = vec![FxHashSet::default(); first.len()];
+    for c in &cells {
+        for (s, e) in seen.iter_mut().zip(c.iter()) {
+            s.insert(*e);
+        }
+    }
+    let spanned = seen.iter().fold(1u128, |a, s| a.saturating_mul(s.len() as u128));
+    let by = seen.iter().enumerate().filter(|(_, s)| s.len() > 1).min_by_key(|(_, s)| s.len()).map(|(p, _)| p);
+    let (Some(by), true) = (by, 2 * spanned > 3 * cells.len() as u128 && depth < 4 && cells.len() >= BOX_CELLS) else {
+        return vec![cells];
+    };
+    let mut parts: FxHashMap<ElementId, Vec<&'c [ElementId]>> = FxHashMap::default();
+    for c in cells {
+        parts.entry(c[by]).or_default().push(c);
+    }
+    let mut parts: Vec<(ElementId, Vec<&'c [ElementId]>)> = parts.into_iter().collect();
+    parts.sort_unstable_by_key(|(e, _)| *e);
+    // (Small ones are not worth a read each: put together again.)
+    let (mut out, mut rest) = (Vec::new(), Vec::new());
+    for (_, part) in parts {
+        if part.len() >= BOX_CELLS {
+            out.extend(boxes(part, depth + 1));
+        } else {
+            rest.extend(part);
+        }
+    }
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
+/// Fewer cells than this are not split off into a box of their own.
+const BOX_CELLS: usize = 64;
 
 impl<'a> KernelTables<'a> {
     pub(super) fn new(
@@ -672,6 +733,13 @@ pub(super) struct Kernel<'a> {
     /// Where each stored-cell reference of the rules last found its cell:
     /// leaves are evaluated in key order, so the next one is near.
     pub(super) cursors: std::cell::RefCell<FxHashMap<usize, crate::store::ReadCursor>>,
+    /// Rule leaves found, in this round, to wait for a total that was asked
+    /// for: the next cell that reads one of them waits too, without
+    /// following it to the total again. (Stock carried through 36 months:
+    /// in each round every month's cell walked down its chain to the first
+    /// month still waiting for what it used, 37 million links for 172,800
+    /// cells, 8 s.)
+    pub(super) waiting: std::cell::RefCell<FxHashSet<MemoKey>>,
     /// Which cursor stored leaves are read through now (the leaves under a
     /// total are read in a run of their own, apart from the leaves being
     /// evaluated).
@@ -1055,6 +1123,7 @@ impl<'a> Kernel<'a> {
             gave_up: Cell::new(false),
             sums: std::cell::RefCell::new(sums),
             cursors: Default::default(),
+            waiting: Default::default(),
             leaf_cursor: Cell::new(0),
             at_total: Cell::new(false),
             large_read: Cell::new(0),
@@ -1204,6 +1273,7 @@ impl<'a> Kernel<'a> {
                     })
                 })
                 .flatten();
+            let mut waits = false;
             let mut at = 0usize;
             let mut idx = vec![0usize; coords.len()];
             let mut leaf = vec![0 as ElementId; coords.len()];
@@ -1216,7 +1286,22 @@ impl<'a> Kernel<'a> {
                 }
                 let v = match &held {
                     Some(table) => table[at],
-                    None => self.leaf(all, &leaf, depth)?,
+                    None => match self.leaf(all, &leaf, depth) {
+                        Some(v) => v,
+                        // A leaf of a small total that waits for a total
+                        // asked for: the other leaves are gone through all
+                        // the same, so that what they wait for is asked for
+                        // in this round too. (What a month closes with is
+                        // what it opened with, which waits for the month
+                        // before, less what was used, a total of another
+                        // cube: asked for only once the opening was known,
+                        // the totals of 36 months took 35 rounds.)
+                        None if all.defer && all.deferred.get() && cells <= SLICE_TOTAL_CELLS => {
+                            waits = true;
+                            0.0
+                        }
+                        None => return None,
+                    },
                 };
                 at += 1;
                 sum.add(w * v);
@@ -1228,6 +1313,9 @@ impl<'a> Kernel<'a> {
                     idx[d] = 0;
                 }
                 break;
+            }
+            if waits {
+                return None;
             }
         }
         let sum = sum.value();
@@ -1280,6 +1368,12 @@ impl<'a> Kernel<'a> {
                 return Some(v);
             }
         }
+        if all.defer && !s.settled && !self.waiting.borrow().is_empty() {
+            if self.waiting.borrow().contains(&self.tables.memo_key(coords)) {
+                all.deferred.set(true);
+                return None;
+            }
+        }
         let before = self.reads.get() + 1;
         self.reads.set(before);
         // Chains of rule cells are followed on a stack that grows on the heap.
@@ -1313,6 +1407,13 @@ impl<'a> Kernel<'a> {
                     self.gave_up.get()
                 );
             }
+        }
+        if v.is_none() && all.defer && all.deferred.get() && !s.settled {
+            let mut waiting = self.waiting.borrow_mut();
+            if waiting.len() >= KERNEL_MEMO_CELLS {
+                waiting.clear();
+            }
+            waiting.insert(self.tables.memo_key(coords));
         }
         let v = v?;
         if self.reads.get() > before {
@@ -1643,4 +1744,43 @@ pub(super) fn dimensions_named(text: &str) -> Option<Vec<String>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Totals asked for together are read in boxes they about fill: a
+    /// month's totals of every material and plant, and the few a later
+    /// month asked for, are two boxes, not one of both months.
+    #[test]
+    fn what_is_asked_for_is_read_in_boxes_it_fills() {
+        let mut cells: Vec<Vec<ElementId>> = Vec::new();
+        for material in 0..100 {
+            for plant in 0..12 {
+                cells.push(vec![7, material, plant, 5]);
+            }
+        }
+        for material in 0..70 {
+            cells.push(vec![7, material, 3, 9]);
+        }
+        let all: Vec<&[ElementId]> = cells.iter().map(|c| &c[..]).collect();
+        let groups = boxes(all.clone(), 0);
+        let mut sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [70, 1_200]);
+        assert!(groups.iter().all(|g| g.iter().all(|c| c[3] == g[0][3])), "a month a box");
+        // Every cell once, in one group or another.
+        let mut seen: Vec<&[ElementId]> = groups.into_iter().flatten().collect();
+        seen.sort_unstable();
+        let mut want = all;
+        want.sort_unstable();
+        assert_eq!(seen, want);
+        // A box that is full, or a handful of cells, is left as it is.
+        let full: Vec<&[ElementId]> = cells[..1_200].iter().map(|c| &c[..]).collect();
+        assert_eq!(boxes(full, 0).len(), 1);
+        let few: Vec<&[ElementId]> = [&cells[0][..], &cells[1_250][..]].to_vec();
+        assert_eq!(boxes(few, 0).len(), 1);
+        assert!(boxes(Vec::new(), 0).is_empty());
+    }
 }
