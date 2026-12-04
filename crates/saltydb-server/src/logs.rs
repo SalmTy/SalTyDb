@@ -230,71 +230,85 @@ fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) 
     let pruned = QueryOptions { filter: None, skip: None, top: keep, select: None, ..opts.clone() };
     let mut invalid = false;
     let mut too_many = false;
-    database
-        .logged_changes(|c| {
-            let mut m = Map::new();
-            m.insert("LSN".into(), c.lsn.into());
-            if let Some(shard) = c.shard {
-                m.insert("Shard".into(), shard.into());
-            }
-            m.insert("TimeStamp".into(), crate::rest::iso_us(c.time_us).into());
-            m.insert("Cube".into(), c.cube.into());
-            m.insert("Tuple".into(), c.tuple.into());
-            let value = match c.value {
+    // The latest by time or by LSN, a page of them, nothing filtered or
+    // counted: only the end of each log can be on the page.
+    let by = match opts.orderby.as_slice() {
+        [(crate::filter::Expr::Path(p), true)] => match p.as_slice() {
+            [name] if name == "TimeStamp" => Some(true),
+            [name] if name == "LSN" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    let latest = keep.zip(by).filter(|_| opts.filter.is_none() && !opts.count);
+    let mut visit = |c: saltydb_core::LoggedChange| {
+        let mut m = Map::new();
+        m.insert("LSN".into(), c.lsn.into());
+        if let Some(shard) = c.shard {
+            m.insert("Shard".into(), shard.into());
+        }
+        m.insert("TimeStamp".into(), crate::rest::iso_us(c.time_us).into());
+        m.insert("Cube".into(), c.cube.into());
+        m.insert("Tuple".into(), c.tuple.into());
+        let value = match c.value {
+            CellValue::Number(x) => crate::rest::num(x),
+            CellValue::String(s) => json!(s),
+        };
+        m.insert(if c.increment { "Increment" } else { "NewValue" }.into(), value);
+        // (Logged with `Engine.LogOldValues` only.)
+        if let Some(old) = c.old_value {
+            let old = match old {
                 CellValue::Number(x) => crate::rest::num(x),
                 CellValue::String(s) => json!(s),
             };
-            m.insert(if c.increment { "Increment" } else { "NewValue" }.into(), value);
-            // (Logged with `Engine.LogOldValues` only.)
-            if let Some(old) = c.old_value {
-                let old = match old {
-                    CellValue::Number(x) => crate::rest::num(x),
-                    CellValue::String(s) => json!(s),
-                };
-                m.insert("OldValue".into(), old);
+            m.insert("OldValue".into(), old);
+        }
+        // (Only when the log knows: changes no user made have none.)
+        if let Some(user) = c.user {
+            m.insert("User".into(), user.into());
+        }
+        if let Some(f) = &opts.filter {
+            match crate::filter::evaluate(f, &crate::process::JsonTarget(&m)) {
+                Ok(true) => {}
+                Ok(false) => return true,
+                Err(_) => {
+                    invalid = true;
+                    return false;
+                }
             }
-            // (Only when the log knows: changes no user made have none.)
-            if let Some(user) = c.user {
-                m.insert("User".into(), user.into());
+        }
+        matched += 1;
+        if in_order {
+            if matched > skip && items.len() < top {
+                items.push(m);
             }
-            if let Some(f) = &opts.filter {
-                match crate::filter::evaluate(f, &crate::process::JsonTarget(&m)) {
-                    Ok(true) => {}
-                    Ok(false) => return true,
+            // (Read on only for the rest of the page, or to count.)
+            if items.len() >= top && !opts.count {
+                return false;
+            }
+        } else {
+            items.push(m);
+            if keep.is_some_and(|keep| items.len() >= keep.saturating_mul(2).saturating_add(PRUNE_SLACK)) {
+                match crate::process::query_json(std::mem::take(&mut items), &pruned) {
+                    Ok(kept) => items = kept,
                     Err(_) => {
                         invalid = true;
                         return false;
                     }
                 }
             }
-            matched += 1;
-            if in_order {
-                if matched > skip && items.len() < top {
-                    items.push(m);
-                }
-                // (Read on only for the rest of the page, or to count.)
-                if items.len() >= top && !opts.count {
-                    return false;
-                }
-            } else {
-                items.push(m);
-                if keep.is_some_and(|keep| items.len() >= keep.saturating_mul(2).saturating_add(PRUNE_SLACK)) {
-                    match crate::process::query_json(std::mem::take(&mut items), &pruned) {
-                        Ok(kept) => items = kept,
-                        Err(_) => {
-                            invalid = true;
-                            return false;
-                        }
-                    }
-                }
-            }
-            if items.len() >= MAX_ENTRIES {
-                too_many = true;
-                return false;
-            }
-            true
-        })
-        .map_err(Reply::from)?;
+        }
+        if items.len() >= MAX_ENTRIES {
+            too_many = true;
+            return false;
+        }
+        true
+    };
+    match latest {
+        Some((most, by_time)) => database.logged_changes_latest(most, by_time, &mut visit),
+        None => database.logged_changes(&mut visit),
+    }
+    .map_err(Reply::from)?;
     if invalid {
         return Err(bad_request("The request is not valid."));
     }

@@ -20,6 +20,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Balances carried from period to period through totals of another cube (stock that opens with
   what the month before closed with, less what was used): the first read of 36 months of them
   takes 1 s where it took 8 s, and of the last month alone 0.5 s where it took 5.5 s.
+- `TransactionLogEntries` asked for its latest entries (`$orderby=TimeStamp desc` or `LSN desc`
+  with `$top`) reads the end of the logs alone: 0.1 s where it took 7.6 s over 21 MB of log.
 - Dimensions over REST: elements listed with their parents or components are written 3 times
   as fast (20,000 with their parents in 45 ms, was 143), and a hierarchy or dimension read whole
   with its elements 2 to 3 times as fast from 2,000 elements on.

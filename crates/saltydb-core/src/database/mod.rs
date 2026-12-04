@@ -779,15 +779,108 @@ impl Database {
     /// Only what a log record holds is given: no user, no old value.
     /// Changes to cubes or elements deleted since are passed over.
     pub fn logged_changes(&self, mut each: impl FnMut(LoggedChange) -> bool) -> Result<()> {
-        let model = self.model();
-        let dir = self.config.storage.data_directory.clone();
-        let mut logs: Vec<(Option<u32>, PathBuf, u64)> = vec![(None, dir.clone(), self.wal.last_lsn())];
+        for (shard, path, upto) in self.change_logs() {
+            if !self.logged_changes_of(shard, &path, 0, upto, &mut each)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a page of the latest `most` cell changes is made from, by time
+    /// (`by_time`) or by LSN, latest first: of each log (the catalog's, then
+    /// each shard's), oldest first, the changes of its latest times (or
+    /// records) that together are `most` or more, the first `most` of each
+    /// time. Among changes of one time the earlier in the log come first on
+    /// such a page, as they do when every change is put in order: the first
+    /// of a time are kept, not its last. The logs are read from their
+    /// newest segment back, and no further than it takes. (Every record of
+    /// every segment was read for the five latest changes: 7.6 s over 21 MB
+    /// of log.)
+    pub fn logged_changes_latest(
+        &self,
+        most: usize,
+        by_time: bool,
+        mut each: impl FnMut(LoggedChange) -> bool,
+    ) -> Result<()> {
+        let most = most.max(1);
+        let group = |c: &LoggedChange| if by_time { c.time_us } else { c.lsn };
+        for (shard, path, last) in self.change_logs() {
+            // (Segment by segment from the newest, each read forward.)
+            let mut parts: Vec<std::collections::VecDeque<(u64, Vec<LoggedChange>)>> = Vec::new();
+            let (mut found, mut upto) = (0usize, last);
+            for (first, _) in crate::wal::list_segments(&path)?.into_iter().rev() {
+                let after = first.saturating_sub(1);
+                if after >= upto {
+                    continue;
+                }
+                let mut part: std::collections::VecDeque<(u64, Vec<LoggedChange>)> = Default::default();
+                let (mut kept, mut let_go) = (0usize, false);
+                self.logged_changes_of(shard, &path, after, upto, &mut |c| {
+                    let key = group(&c);
+                    match part.back_mut() {
+                        Some((k, of)) if *k == key => {
+                            if of.len() < most {
+                                of.push(c);
+                                kept += 1;
+                            }
+                        }
+                        _ => {
+                            part.push_back((key, vec![c]));
+                            kept += 1;
+                        }
+                    }
+                    // The oldest times go once the later ones are enough.
+                    while part.len() > 1 && kept - part[0].1.len() >= most {
+                        kept -= part.pop_front().map_or(0, |(_, of)| of.len());
+                        let_go = true;
+                    }
+                    true
+                })?;
+                found += kept;
+                parts.push(part);
+                upto = after;
+                // (Enough, and the segment's first time is not among them:
+                // a time that began in the segment before would have its
+                // first changes there.)
+                if found >= most && let_go {
+                    break;
+                }
+            }
+            for c in parts.into_iter().rev().flatten().flat_map(|(_, of)| of) {
+                if !each(c) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The logs that hold cell changes: the catalog's and each shard's,
+    /// with the last record each has written.
+    fn change_logs(&self) -> Vec<(Option<u32>, PathBuf, u64)> {
+        let mut logs = vec![(None, self.config.storage.data_directory.clone(), self.wal.last_lsn())];
         for id in self.shards.existing() {
             let upto = self.shards.logs.read().get(&id).map_or(u64::MAX, |l| l.last_lsn());
             logs.push((Some(id), self.shards.dir(id), upto));
         }
-        for (shard, path, upto) in logs {
-            let mut reader = LogReader::open_live(&path, 0, upto)?;
+        logs
+    }
+
+    /// The cell changes of one log's records after `after` up to `upto`.
+    /// `false`: `each` asked for no more.
+    fn logged_changes_of(
+        &self,
+        shard: Option<u32>,
+        path: &Path,
+        after: u64,
+        upto: u64,
+        each: &mut dyn FnMut(LoggedChange) -> bool,
+    ) -> Result<bool> {
+        let model = self.model();
+        let dir = self.config.storage.data_directory.clone();
+        {
+            let mut reader = LogReader::open_live(path, after, upto)?;
             while let Some(record) = reader.next_record()? {
                 let mut go = true;
                 let mut visit = |ops: &[Op], whose: &dyn Fn(usize) -> Option<String>| {
@@ -854,11 +947,11 @@ impl Database {
                     }
                 }
                 if !go {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Records an event that is no model change (a login, a logout) in the

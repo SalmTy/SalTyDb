@@ -3943,3 +3943,75 @@ fn a_long_list_of_elements_shows_what_its_pages_show() {
         }
     }
 }
+
+/// A page of the latest changes, by time or by LSN, is what the same page
+/// is when every change of the logs is read and put in order: records of
+/// one cell and of many (whose changes share a time and an LSN), over
+/// several segments of the log, pages of every size and place. (It is made
+/// from the end of the logs alone; every record was read for it before.)
+#[test]
+fn a_page_of_the_latest_changes_is_read_from_the_end_of_the_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| c.storage.log_segment_bytes = 4096);
+    small_model(&base);
+    for region in ["East", "West"] {
+        let (s, v) = call(
+            &base,
+            "POST",
+            "Dimensions('Region')/Hierarchies('Region')/Elements",
+            json!({ "Name": region, "Type": "Numeric" }),
+        );
+        assert_eq!(s, 201, "{v}");
+    }
+    let cell = |region: &str, measure: &str| {
+        json!({ "Tuple@odata.bind": [
+            format!("Dimensions('Region')/Hierarchies('Region')/Elements('{region}')"),
+            format!("Dimensions('Measure')/Hierarchies('Measure')/Elements('{measure}')")
+        ] })
+    };
+    let mut written = 0;
+    // (The last are a record of four cells and two of one: a page of five
+    // takes the two and the first three of the four.)
+    for n in (0..400i64).chain([7, 1, 3]) {
+        // One cell, or four in one record (every seventh), or three (every fifth).
+        let body = if n % 7 == 0 {
+            json!([
+                { "Cells": [cell("North", "Units")], "Value": n },
+                { "Cells": [cell("South", "Units")], "Value": n + 1 },
+                { "Cells": [cell("East", "Units")], "Value": n + 2 },
+                { "Cells": [cell("West", "Units")], "Value": n + 3 }
+            ])
+        } else if n % 5 == 0 {
+            json!([
+                { "Cells": [cell("West", "Units")], "Value": n },
+                { "Cells": [cell("East", "Units")], "Value": n + 1 },
+                { "Cells": [cell("South", "Units")], "Value": n + 2 }
+            ])
+        } else {
+            json!({ "Cells": [cell(if n % 2 == 0 { "North" } else { "South" }, "Units")], "Value": n })
+        };
+        written += body.as_array().map_or(1, Vec::len);
+        let (s, v) = call(&base, "POST", "Cubes('Sales')/tm1.Update", body);
+        assert_eq!(s, 204, "{v}");
+    }
+    // (Over several segments of a log.)
+    fn segments(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).fold(0, |n, p| {
+            n + if p.is_dir() { segments(&p) } else { usize::from(p.extension().is_some_and(|x| x == "sdtl")) }
+        })
+    }
+    assert!(segments(dir.path()) > 3, "{} segments", segments(dir.path()));
+    for order in ["TimeStamp%20desc", "LSN%20desc"] {
+        for (top, skip) in [(1, 0), (2, 0), (3, 1), (5, 0), (4, 3), (7, 2), (10, 5), (40, 0), (200, 0), (5, 150)] {
+            let page = format!("$orderby={order}&$top={top}&$skip={skip}");
+            let (s, quick) = call(&base, "GET", &format!("TransactionLogEntries?{page}"), Value::Null);
+            assert_eq!(s, 200, "{quick}");
+            // (Counted: every change is read.)
+            let (s, whole) = call(&base, "GET", &format!("TransactionLogEntries?{page}&$count=true"), Value::Null);
+            assert_eq!(s, 200, "{whole}");
+            assert!(whole["@odata.count"].as_u64().unwrap() >= written as u64, "{}", whole["@odata.count"]);
+            assert_eq!(quick["value"], whole["value"], "{page}");
+            assert!(!quick["value"].as_array().unwrap().is_empty() || skip >= written, "{page}");
+        }
+    }
+}
