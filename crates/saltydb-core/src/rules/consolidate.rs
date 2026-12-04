@@ -92,64 +92,21 @@ pub(super) fn read_many_inner(
         let tables = KernelSet::new(model, cube, compiled, dims, &detached, &sources, None);
         // A NaN payload no computation produces: still to be read.
         let mut values = vec![f64::from_bits(VALUE_UNSET); leaves.len()];
-        // In rounds, as the leaves of a consolidation (see `leaf_values`):
-        // large totals of other cubes asked for together between them.
-        let busy = (leaves.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
-        let threads = busy.as_ref().map_or(1, |b| b.0.min(leaves.len() / 4096).max(1));
-        let mut last_read = 0;
-        for round in 0..KERNEL_FETCH_MOST {
-            let defer = defers(round, last_read);
-            let part = |from: usize, slots: &mut [f64]| {
-                // (The totals these read are summed together between rounds
-                // from the cells that can be non-zero: walking each one's
-                // leaves, a margin over 16,695 item-partner rows read 33
-                // million rule cells, 39 s.)
-                let kernel = Kernels { slice_totals: true, ..Kernels::deferring(&tables, defer) };
-                for (n, slot) in slots.iter_mut().enumerate() {
-                    if slot.to_bits() != VALUE_UNSET {
-                        continue;
-                    }
-                    let c = coords[leaves[from + n]];
-                    kernel.deferred.set(false);
-                    // (A total whose statements fall through is summed
-                    // with the grid's other sums, from the cells that can
-                    // be non-zero, not walked leaf by leaf here.)
-                    let v = if numeric[from + n] {
-                        kernel.leaf(c, 0)
-                    } else {
-                        match kernel.kernels[0].given(&kernel, c, 0) {
-                            Some(Some(v)) => Some(v),
-                            Some(None) => Some(f64::from_bits(VALUE_SUM)),
-                            None => None,
-                        }
-                    };
-                    *slot = match v {
-                        Some(v) => v,
-                        None if kernel.deferred.get() => f64::from_bits(VALUE_UNSET),
-                        None => f64::from_bits(VALUE_NONE),
-                    };
-                }
-            };
-            if threads > 1 {
-                let per = leaves.len().div_ceil(threads);
-                crate::par::scope(|s| {
-                    for (n, slots) in values.chunks_mut(per).enumerate() {
-                        let part = &part;
-                        crate::par::spawn(s, move || part(n * per, slots));
-                    }
-                });
+        // (A total whose statements fall through is summed with the grid's
+        // other sums, from the cells that can be non-zero, not walked leaf
+        // by leaf here.)
+        kernel_rounds(&tables, &mut values, &|kernel, n| {
+            let c = coords[leaves[n]];
+            if numeric[n] {
+                kernel.leaf(c, 0)
             } else {
-                part(0, &mut values);
+                match kernel.kernels[0].given(kernel, c, 0) {
+                    Some(Some(v)) => Some(v),
+                    Some(None) => Some(f64::from_bits(VALUE_SUM)),
+                    None => None,
+                }
             }
-            if !defer {
-                break;
-            }
-            last_read = tables.fetch();
-            if last_read == 0 {
-                break;
-            }
-        }
-        drop(busy);
+        });
         for (n, v) in values.iter().enumerate() {
             let i = leaves[n];
             if v.to_bits() == VALUE_SUM {
@@ -1974,6 +1931,70 @@ pub(super) fn for_each_dense_block(
     Ok(())
 }
 
+/// Fills the slots still unset with what `cell` gives for their places,
+/// evaluated by kernels, large blocks on several threads, in rounds: the
+/// totals of other cubes the cells read that are too large to walk are
+/// asked for in one round, read together (see `KernelSet::fetch`), and
+/// the cells that waited for them evaluated in the next. A round that asks
+/// for nothing ends them, and the last reads what is still missing one by
+/// one. A cell a kernel cannot work out is left as `VALUE_NONE` (not tried
+/// again), one still waiting as `VALUE_UNSET`.
+///
+/// Totals the cells read are summed together between rounds from the cells
+/// that can be non-zero (`slice_totals`): walked combination by
+/// combination, a balance carried forward month by month over the net
+/// income of every cost center, 55,000 combinations each, took 20 s for
+/// 258 totals of a ledger; a margin over 16,695 item-partner rows read 33
+/// million rule cells, 39 s.
+pub(super) fn kernel_rounds<'a>(
+    tables: &'a KernelSet<'a>,
+    slots: &mut [f64],
+    cell: &(dyn Fn(&Kernels<'a>, usize) -> Option<f64> + Sync),
+) {
+    let mut last_read = 0;
+    for round in 0..KERNEL_FETCH_MOST {
+        let defer = defers(round, last_read);
+        let part = |from: usize, slots: &mut [f64]| {
+            let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+            for (n, slot) in slots.iter_mut().enumerate() {
+                if slot.to_bits() != VALUE_UNSET {
+                    continue;
+                }
+                kernel.deferred.set(false);
+                *slot = match cell(&kernel, from + n) {
+                    Some(v) => v,
+                    None if kernel.deferred.get() => f64::from_bits(VALUE_UNSET),
+                    None => f64::from_bits(VALUE_NONE),
+                };
+            }
+        };
+        {
+            // The cores other scans and kernels leave free (see
+            // cube::take_threads), given back while the totals are read.
+            let busy = (slots.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
+            let threads = busy.as_ref().map_or(1, |b| b.0.min(slots.len() / 4096).max(1));
+            if threads > 1 {
+                let per = slots.len().div_ceil(threads);
+                crate::par::scope(|s| {
+                    for (n, slots) in slots.chunks_mut(per).enumerate() {
+                        let part = &part;
+                        crate::par::spawn(s, move || part(n * per, slots));
+                    }
+                });
+            } else {
+                part(0, slots);
+            }
+        }
+        if !defer {
+            break;
+        }
+        last_read = tables.fetch();
+        if last_read == 0 {
+            break;
+        }
+    }
+}
+
 /// The values of a block of rule leaves (`0` for those not `wanted`). With
 /// a detached view, kernels evaluate what they can, large blocks on several
 /// threads; the other leaves are read the usual way.
@@ -1993,65 +2014,14 @@ pub(super) fn leaf_values(
     // A NaN payload no computation produces: still to be read.
     out.resize(block.len(), f64::from_bits(VALUE_UNSET));
     if let Some(tables) = tables {
-        // In rounds: the totals of other cubes the leaves read that are too
-        // large to walk are asked for in one round, read together, and the
-        // leaves that waited for them evaluated in the next (see
-        // `KernelSet::fetch`). The last round reads what is still missing
-        // one by one.
-        let mut last_read = 0;
-        for round in 0..KERNEL_FETCH_MOST {
-            let defer = defers(round, last_read);
-            let part = |from: usize, slots: &mut [f64]| {
-                // (Totals the leaves read are summed together between
-                // rounds from the cells that can be non-zero, as for a
-                // grid's leaves: walked combination by combination, a
-                // balance carried forward month by month over the net
-                // income of every cost center, 55,000 combinations each,
-                // took 20 s for 258 totals of a ledger, where one at a time
-                // took 0.36 s.)
-                let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
-                for (i, slot) in slots.iter_mut().enumerate() {
-                    if slot.to_bits() != VALUE_UNSET {
-                        continue;
-                    }
-                    let k = keys.key(from + i);
-                    *slot = if !wanted(&k) {
-                        0.0
-                    } else {
-                        kernel.deferred.set(false);
-                        match kernel.leaf(&k, 0) {
-                            Some(v) => v,
-                            None if kernel.deferred.get() => f64::from_bits(VALUE_UNSET),
-                            // Not for a kernel: not tried again.
-                            None => f64::from_bits(VALUE_NONE),
-                        }
-                    };
-                }
-            };
-            {
-                // The cores other scans and kernels leave free (see cube::take_threads).
-                let busy = (block.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
-                let threads = busy.as_ref().map_or(1, |b| b.0.min(block.len() / 4096).max(1));
-                if threads > 1 {
-                    let per = block.len().div_ceil(threads);
-                    crate::par::scope(|s| {
-                        for (n, slots) in out.chunks_mut(per).enumerate() {
-                            let part = &part;
-                            crate::par::spawn(s, move || part(block.start + n * per, slots));
-                        }
-                    });
-                } else {
-                    part(block.start, out);
-                }
+        kernel_rounds(tables, out, &|kernel, i| {
+            let k = keys.key(block.start + i);
+            if wanted(&k) {
+                kernel.leaf(&k, 0)
+            } else {
+                Some(0.0)
             }
-            if !defer {
-                break;
-            }
-            last_read = tables.fetch();
-            if last_read == 0 {
-                break;
-            }
-        }
+        });
         for slot in out.iter_mut() {
             if slot.to_bits() == VALUE_NONE {
                 *slot = f64::from_bits(VALUE_UNSET);

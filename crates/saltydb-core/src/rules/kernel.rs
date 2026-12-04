@@ -1368,11 +1368,13 @@ impl<'a> Kernel<'a> {
                 return Some(v);
             }
         }
-        if all.defer && !s.settled && !self.waiting.borrow().is_empty() {
-            if self.waiting.borrow().contains(&self.tables.memo_key(coords)) {
-                all.deferred.set(true);
-                return None;
-            }
+        if all.defer
+            && !s.settled
+            && !self.waiting.borrow().is_empty()
+            && self.waiting.borrow().contains(&self.tables.memo_key(coords))
+        {
+            all.deferred.set(true);
+            return None;
         }
         let before = self.reads.get() + 1;
         self.reads.set(before);

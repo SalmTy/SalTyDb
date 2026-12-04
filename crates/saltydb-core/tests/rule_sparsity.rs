@@ -1224,10 +1224,16 @@ fn stock_carried_through_months_reads_what_was_used_together() {
     ops.push(cube("Stock", &["Material", "Plant", "Month", "StockM"]));
     db.execute(ops).unwrap();
     // Most products are demanded at a plant and month; two or three take a material.
-    let demand =
-        |f: usize, p: usize, m: usize| if (f + p + m) % 4 == 0 { 0.0 } else { (5 + (f * 3 + p * 7 + m) % 20) as f64 };
-    let takes = |f: usize, r: usize| if (f * 7 + r) % 15 == 0 { (1 + (f + r) % 5) as f64 / 2.0 } else { 0.0 };
-    let receipt = |r: usize, p: usize, m: usize| if (r + p * 2 + m) % 5 == 0 { (100 + r * 10 + m) as f64 } else { 0.0 };
+    let demand = |f: usize, p: usize, m: usize| {
+        if (f + p + m).is_multiple_of(4) {
+            0.0
+        } else {
+            (5 + (f * 3 + p * 7 + m) % 20) as f64
+        }
+    };
+    let takes = |f: usize, r: usize| if (f * 7 + r).is_multiple_of(15) { (1 + (f + r) % 5) as f64 / 2.0 } else { 0.0 };
+    let receipt =
+        |r: usize, p: usize, m: usize| if (r + p * 2 + m).is_multiple_of(5) { (100 + r * 10 + m) as f64 } else { 0.0 };
     let (mut d, mut parts, mut receipts) = (Vec::new(), Vec::new(), Vec::new());
     for f in 0..PRODUCTS {
         for p in 0..PLANTS {
@@ -1255,7 +1261,6 @@ fn stock_carried_through_months_reads_what_was_used_together() {
             }
         }
     }
-    let demanded = d.len();
     write(&db, "Demand", d);
     write(&db, "Parts", parts);
     write(&db, "Stock", receipts);
