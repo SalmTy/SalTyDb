@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark@2x.png">
+  <img alt="SalTyDB: TM1-compatible in-memory OLAP, written in Rust" src="docs/assets/banner-light@2x.png" width="100%">
+</picture>
+
 # SalTyDB
 
 [![Latest version](https://img.shields.io/github/v/tag/SalmTy/SalTyDb?sort=semver&include_prereleases&label=version)](https://github.com/SalmTy/SalTyDb/tags)
@@ -217,6 +222,7 @@ https://github.com/tylersalminen.
 | `crates/saltydb-train` | The workloads a profile-guided build is trained with (`saltydb-train`) |
 | `config/` | Example configuration |
 | `docs/` | User documentation ([start here](docs/README.md)) |
+| `docs/assets/` | Logo, icons, README banners and social preview images ([about them](docs/assets/README.md)) |
 | `tools/release.ps1` | The release: checks, tests, profile-guided builds, and a package per target (packed by `tools/package.ps1`) |
 | `tools/perf/` | The performance baseline: runs the measurement tests and compares them with the last accepted run |
 | `tools/docker/` | Container configurations and the cluster-in-containers and chaos test harnesses |
