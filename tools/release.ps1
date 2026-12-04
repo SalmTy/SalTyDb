@@ -162,8 +162,7 @@ if ($publishing) {
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "gh (the GitHub CLI) is not found: install it, or pass -NoRelease" }
     $wanted = if ($Version) { $Version } else { $current }
     $log = [IO.File]::ReadAllText("$root/CHANGELOG.md")
-    $section = [regex]::Match($log, "(?ms)^## " + [regex]::Escape($wanted) + "[ 	]*?
-(.*?)(?=^## |z)")
+    $section = [regex]::Match($log, '(?ms)^## ' + [regex]::Escape($wanted) + '[ \t]*\r?\n(.*?)(?=^## |\z)')
     if ($section.Success) { $notes = $section.Groups[1].Value.Trim() }
     if (-not $notes) { throw "CHANGELOG.md has no section '## $wanted' with what changed: write it (and commit), or pass -NoRelease" }
 }

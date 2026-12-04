@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.17
+
+2026-12-04
+
 ### Faster
 
 - Readers beside writers: a cube keeps as many slices as its readers read (it kept eight, and
@@ -36,6 +40,11 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   made (a name its entities do not have, a filter that fails), was answered 200 and broken
   off. It is refused before anything is sent.
 - A list of 2,000 elements or more asked for with `odata.metadata=none` showed entity tags.
+
+### Changed
+
+- Dependencies brought up to date (37 within their versions; parking_lot 0.13, base64 0.23,
+  brotli 9, windows-service 0.8).
 
 ## 0.9.0-beta.16
 
