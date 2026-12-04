@@ -320,6 +320,6 @@ mod deps;
 pub use deps::*;
 
 mod sparsity;
-pub use sparsity::gives_leaves;
+pub(crate) use sparsity::kept::{cube_dropped, forget_cubes, forget_dropped};
+pub use sparsity::stored::gives_leaves;
 use sparsity::*;
-pub(crate) use sparsity::{cube_dropped, forget_cubes, forget_dropped};
