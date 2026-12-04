@@ -263,6 +263,7 @@ The "Implemented" lists come from `crates/saltydb-ti/src/functions.rs`.
 | `FROM [db].[cube]`, `ESCAPEMDX*`, `CASE` returning sets | No | Implemented (extension) | |
 | Linear regression, KPI functions, `SetToArray` | Yes (MS) | Intentionally different | Excluded by the spec |
 | Strict hierarchy-qualified names | Looser | Intentionally different | `Engine.MdxStrictNames` |
+| Text comparison in MDX | Without regard to case | Intentionally different | By case; `Engine.MdxCaseSensitive: false` for TM1's |
 | Security filtering after each set | Whole cellset | Intentionally different | Spec |
 | MDX in subsets, views, TI sources | Yes | Implemented | |
 

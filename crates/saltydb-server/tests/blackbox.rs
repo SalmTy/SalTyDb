@@ -181,6 +181,9 @@ async fn run_case(
             .map(|n| {
                 let mut c = DatabaseConfig::in_dir(n, tmp.path().join(n));
                 c.storage.sync_mode = SyncMode::Never;
+                // (The scenarios' answers are the reference server's: texts
+                // compare without regard to case there.)
+                c.engine.mdx_case_sensitive = false;
                 // Exercise the multi-shard path: cubes spread over three shards,
                 // each with its own worker threads.
                 c.sharding.shards = 3;

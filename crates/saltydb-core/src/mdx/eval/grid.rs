@@ -557,7 +557,9 @@ impl<'a> Evaluator<'a> {
             Expr::Unary { op: UnOp::Neg, expr } => BlockExpr::Neg(sub!(expr)),
             Expr::Unary { op: UnOp::Not, expr } => BlockExpr::Not(sub!(expr)),
             Expr::Binary { op: BinOp::Concat, .. } => return Ok(None),
-            Expr::Binary { op, left, right } => BlockExpr::Binary(*op, sub!(left), sub!(right)),
+            Expr::Binary { op, left, right } => {
+                BlockExpr::Binary(*op, !self.model.mdx_ignores_case, sub!(left), sub!(right))
+            }
             Expr::Call { name, args } if name.eq_ignore_ascii_case("IIF") && args.len() == 3 => {
                 BlockExpr::Iif(sub!(&args[0]), sub!(&args[1]), sub!(&args[2]))
             }

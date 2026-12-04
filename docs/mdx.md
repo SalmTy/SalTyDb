@@ -242,8 +242,12 @@ the same rows and columns on every run.
   listed attributes of its dimension (see [properties](#member-and-cell-properties)).
 * The slicer axis lists the `WHERE` members in their order, then the default members of
   dimensions that are on no axis.
-* Text compares without regard to case and with its spaces, letters as upper case (`=`, `<`,
-  `CASE`, `Order`), as in TM1; `InStr` regards case. `+` joins two texts; a text with a number,
+* Text compares by case and with its spaces (`=`, `<>`, `<`, `<=`, `>`, `>=`, the `WHEN`s of a
+  `CASE` with an operand): `"north" = "North"` is false, and a capital letter comes before
+  every small one. TM1 compares without regard to case; `Engine.MdxCaseSensitive: false` (see
+  [configuration.md](configuration.md)) does the same, letters compared as upper case. `Order`
+  sorts without regard to case with either setting, as in TM1, and names are found without it;
+  `InStr` regards case. `+` joins two texts; a text with a number,
   or in any other arithmetic, gives an empty value.
 * `Order(..., ASC)` and `DESC` order within the hierarchy, as in TM1: a member stands by the
   values of its ancestors, whether or not the set has them, ancestors first (`DESC`: the whole

@@ -2318,7 +2318,7 @@ impl<'a> Evaluator<'a> {
                     let hit = match &subject {
                         Some(s) => {
                             let wv = self.eval_scalar(w, ctx)?;
-                            compare(s, &wv) == Some(std::cmp::Ordering::Equal)
+                            compare(s, &wv, !self.model.mdx_ignores_case) == Some(std::cmp::Ordering::Equal)
                         }
                         None => Self::truthy(&self.eval_scalar(w, ctx)?),
                     };
@@ -2544,7 +2544,7 @@ impl<'a> Evaluator<'a> {
                 if matches!((&l, &r), (V::Num(_), V::Str(_)) | (V::Str(_), V::Num(_))) {
                     return Ok(V::Bool(false));
                 }
-                let o = compare(&l, &r);
+                let o = compare(&l, &r, !self.model.mdx_ignores_case);
                 use std::cmp::Ordering::*;
                 Ok(V::Bool(match op {
                     BinOp::Eq => o == Some(Equal),
@@ -2595,10 +2595,14 @@ fn describe(v: &V) -> &'static str {
     }
 }
 
-fn compare(a: &V, b: &V) -> Option<std::cmp::Ordering> {
+/// The order of two values. `exact`: texts are told apart by case (what the
+/// comparison operators do unless `Engine.MdxCaseSensitive` is off); a sort
+/// passes `false`.
+fn compare(a: &V, b: &V, exact: bool) -> Option<std::cmp::Ordering> {
+    let order = |a: &str, b: &str| if exact { a.cmp(b) } else { text_order(a, b) };
     match (a, b) {
-        (V::Str(a), V::Str(b)) => Some(text_order(a, b)),
-        (V::Str(_), _) | (_, V::Str(_)) => Some(text_order(&Evaluator::text(a), &Evaluator::text(b))),
+        (V::Str(a), V::Str(b)) => Some(order(a, b)),
+        (V::Str(_), _) | (_, V::Str(_)) => Some(order(&Evaluator::text(a), &Evaluator::text(b))),
         _ => Evaluator::num(a).partial_cmp(&Evaluator::num(b)),
     }
 }
@@ -2627,8 +2631,9 @@ fn cell_error(e: &Error) -> Option<String> {
     (text.contains("(rte ")).then(|| text.clone())
 }
 
-/// The order of two texts in a query: without regard to case (as upper
-/// case), spaces counted, as on the reference server. (Rules and processes
+/// The order of two texts in a sort, and in a comparison without
+/// `Engine.MdxCaseSensitive`: without regard to case (as upper case),
+/// spaces counted, as on the reference server. (Rules and processes
 /// leave spaces out: `scalar::text_order`.)
 fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {

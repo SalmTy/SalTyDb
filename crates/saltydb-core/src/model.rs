@@ -69,6 +69,11 @@ pub struct Model {
     /// Texts written are kept without the white space around them (the
     /// database's `Engine.TrimText`, set when it publishes a model).
     pub(crate) trim_text: bool,
+    /// Texts compared in MDX are compared without regard to case (the
+    /// database's `Engine.MdxCaseSensitive` off, set when it publishes a
+    /// model). A model of no database tells them apart, as the setting's
+    /// default does.
+    pub(crate) mdx_ignores_case: bool,
     /// The log is being replayed: what it holds was valid when it was
     /// written, whatever the settings say now.
     pub(crate) replaying: bool,
@@ -79,6 +84,7 @@ impl Model {
     pub(crate) fn set_engine(&mut self, engine: &crate::config::EngineConfig) {
         self.keep_attribute_zeros = engine.keep_numeric_attribute_zeros;
         self.trim_text = engine.trim_text;
+        self.mdx_ignores_case = !engine.mdx_case_sensitive;
     }
 }
 

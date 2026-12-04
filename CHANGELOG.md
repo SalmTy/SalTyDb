@@ -6,6 +6,13 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Changed
+
+- Texts compared in MDX (`=`, `<>`, `<`, `<=`, `>`, `>=`, `CASE ... WHEN`) are told apart by
+  case: `"north" = "North"` is false. A deliberate difference from TM1. The new setting
+  `Engine.MdxCaseSensitive` (on by default) set to `false` compares without regard to case, as
+  before and as TM1 does. `Order` and the finding of names are as they were.
+
 ## 0.9.0-beta.17
 
 2026-12-04

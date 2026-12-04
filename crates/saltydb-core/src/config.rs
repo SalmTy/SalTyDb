@@ -163,6 +163,12 @@ pub struct EngineConfig {
     /// transaction log). Off by default: each write then reads the cells
     /// it replaces, and the log grows by about as much again.
     pub log_old_values: bool,
+    /// Texts compared in MDX (`=`, `<>`, `<`, `<=`, `>`, `>=`, the
+    /// `WHEN`s of a `CASE` with an operand) are told apart by case:
+    /// `"north" = "North"` is false. On by default. Off: compared without
+    /// regard to case, as on the reference server. (Names are found without
+    /// regard to case either way, and `Order` sorts without it.)
+    pub mdx_case_sensitive: bool,
 }
 
 impl Default for EngineConfig {
@@ -178,6 +184,7 @@ impl Default for EngineConfig {
             audit_log_max_mb: 100,
             audit_log_keep_days: 0,
             log_old_values: false,
+            mdx_case_sensitive: true,
         }
     }
 }

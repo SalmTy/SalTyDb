@@ -368,7 +368,7 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let (s, t) = (&steps[*i], &steps[*j]);
-                    let o = compare(&s.value, &t.value).unwrap_or(Ordering::Equal).then(s.place.cmp(&t.place));
+                    let o = compare(&s.value, &t.value, false).unwrap_or(Ordering::Equal).then(s.place.cmp(&t.place));
                     return if desc { o.reverse() } else { o };
                 }
                 // (An ancestor before what is under it.)

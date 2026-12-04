@@ -16,9 +16,15 @@ fn edge(dim: &str, p: &str, c: &str, w: f64) -> Op {
 /// Region: Total{North, South, Other{West}}; Month: Q1{Jan, Feb};
 /// Measure: Sales, Units, Comment(S).
 fn db() -> (tempfile::TempDir, Arc<Database>) {
+    db_comparing(true)
+}
+
+/// The same, with `Engine.MdxCaseSensitive` as given.
+fn db_comparing(case_sensitive: bool) -> (tempfile::TempDir, Arc<Database>) {
     let dir = tempfile::tempdir().unwrap();
     let mut c = DatabaseConfig::in_dir("M", dir.path());
     c.storage.sync_mode = SyncMode::Never;
+    c.engine.mdx_case_sensitive = case_sensitive;
     let db = Database::open(c).unwrap();
     let mut ops = vec![
         Op::CreateDimension { name: "Region".into() },
@@ -79,6 +85,70 @@ fn values(r: &mdx::CellsetResult) -> Vec<String> {
 
 fn names(r: &mdx::CellsetResult, axis: usize) -> Vec<String> {
     r.axes[axis].tuples.iter().map(|t| t.iter().map(|m| m.name.to_string()).collect::<Vec<_>>().join("|")).collect()
+}
+
+/// Texts compared in a query are told apart by case, and are not with
+/// `Engine.MdxCaseSensitive` off (the reference server's way): `=`, `<>`,
+/// the operators of order, and the `WHEN`s of a `CASE` with an operand, of
+/// names and of string cells, through the interpreter and where a
+/// calculated member is worked out over cells read in blocks. A sort is
+/// without regard to case either way, and so is the finding of names.
+#[test]
+fn texts_are_compared_by_case_unless_the_setting_is_off() {
+    let set = "{[Region].[Region].[north], [Region].[Region].[SOUTH], [Region].[Region].[West]}";
+    let name = "[Region].[Region].CurrentMember.Name";
+    let filter = |cond: &str| format!("SELECT FILTER({set}, {cond}) ON 0 FROM [Sales]");
+    // (Query, what it gives told apart by case, what without.)
+    let sets: [(String, &[&str], &[&str]); 7] = [
+        (filter(&format!("{name} = \"north\"")), &[], &["North"]),
+        (filter(&format!("{name} = \"North\"")), &["North"], &["North"]),
+        (filter(&format!("{name} <> \"NORTH\"")), &["North", "South", "West"], &["South", "West"]),
+        // ("a" is after "S" and "W" by case, before them without.)
+        (filter(&format!("\"a\" < {name}")), &[], &["North", "South", "West"]),
+        (filter(&format!("{name} >= \"south\"")), &[], &["South", "West"]),
+        (
+            filter(&format!("CASE {name} WHEN \"WEST\" THEN 1 WHEN \"South\" THEN 1 ELSE 0 END = 1")),
+            &["South"],
+            &["South", "West"],
+        ),
+        // A sort: "apple" before "NORTH" and "WEST" whatever the setting.
+        (
+            format!("SELECT ORDER({set}, IIF({name} = \"South\", \"apple\", UCASE({name})), BASC) ON 0 FROM [Sales]"),
+            &["South", "North", "West"],
+            &["South", "North", "West"],
+        ),
+    ];
+    // A calculated member over a string cell (`hi` at North, Jan; a 0 shows as nothing).
+    let calc = |text: &str| {
+        format!(
+            "WITH MEMBER [Measure].[Measure].[Said] AS IIF([Measure].[Measure].[Comment] = \"{text}\", 1, 0) \
+             SELECT {{[Measure].[Measure].[Said]}} ON 0, {{[Region].[Region].[North], [Region].[Region].[South]}} ON 1 \
+             FROM [Sales] WHERE ([Month].[Month].[Jan])"
+        )
+    };
+    for sensitive in [true, false] {
+        let (_dir, db) = db_comparing(sensitive);
+        // (A second string cell, to compare two cells read in a block.)
+        db.execute(vec![add("Measure", "Note", ElementType::String)]).unwrap();
+        db.write_cell("Sales", &["North".into(), "Jan".into(), "Note".into()], "HI").unwrap();
+        for opts in [MdxOptions::default(), MdxOptions { cell_by_cell: true, ..MdxOptions::default() }] {
+            let run = |q: &str| mdx::execute(&db.model(), &mdx::parse_query(q).unwrap(), opts, &AllowAll).unwrap();
+            for (q, apart, together) in &sets {
+                let want = if sensitive { apart } else { together };
+                assert_eq!(names(&run(q), 0), *want, "case sensitive {sensitive}, {q}");
+            }
+            // Two cells compared over a grid of 30 cells: no text of the
+            // query's, so the member is worked out over the cells read in
+            // blocks. (The texts differ at North, Jan alone, and only by case.)
+            let cells = "WITH MEMBER [Measure].[Measure].[Differs] AS                  IIF([Measure].[Measure].[Comment] <> [Measure].[Measure].[Note], 1, 0)                  SELECT {[Measure].[Measure].[Differs], [Measure].[Measure].[Units]} ON 0,                  {[Region].[Region].Members} * {[Month].[Month].Members} ON 1 FROM [Sales]";
+            let differing = values(&run(cells)).iter().filter(|v| *v == "1").count();
+            assert_eq!(differing, usize::from(sensitive), "case sensitive {sensitive}");
+            for (text, apart, together) in [("hi", "1", "1"), ("HI", "null", "1"), ("ho", "null", "null")] {
+                let want = if sensitive { apart } else { together };
+                assert_eq!(values(&run(&calc(text))), [want, "null"], "case sensitive {sensitive}, {text}");
+            }
+        }
+    }
 }
 
 const R: &str = "[Region].[Region]";

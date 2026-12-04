@@ -11,7 +11,8 @@ pub(super) enum BlockExpr {
     Leaf(usize),
     Neg(Box<BlockExpr>),
     Not(Box<BlockExpr>),
-    Binary(BinOp, Box<BlockExpr>, Box<BlockExpr>),
+    /// (With whether texts compared are told apart by case.)
+    Binary(BinOp, bool, Box<BlockExpr>, Box<BlockExpr>),
     Iif(Box<BlockExpr>, Box<BlockExpr>, Box<BlockExpr>),
     /// A function of its arguments' values alone (`functions::of_values`).
     OfValues(Func, Vec<BlockExpr>),
@@ -54,7 +55,7 @@ pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
             V::Num(0.0) => V::Empty,
             v => v,
         },
-        BlockExpr::Binary(op, l, r) => {
+        BlockExpr::Binary(op, exact, l, r) => {
             let (l, r) = (run_block(l, leaf), run_block(r, leaf));
             match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => arith(*op, &l, &r),
@@ -67,7 +68,7 @@ pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
                     if matches!((&l, &r), (V::Num(_), V::Str(_)) | (V::Str(_), V::Num(_))) {
                         return V::Bool(false);
                     }
-                    let o = compare(&l, &r);
+                    let o = compare(&l, &r, *exact);
                     use std::cmp::Ordering::*;
                     V::Bool(match op {
                         BinOp::Eq => o == Some(Equal),

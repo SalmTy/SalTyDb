@@ -46,6 +46,9 @@ impl std::ops::Deref for Db {
 pub fn config(dir: &Path) -> DatabaseConfig {
     let mut c = DatabaseConfig::in_dir("R", dir);
     c.storage.sync_mode = SyncMode::Never;
+    // (The answers here are the reference server's: texts compare without
+    // regard to case there.)
+    c.engine.mdx_case_sensitive = false;
     c
 }
 

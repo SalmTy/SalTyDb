@@ -1360,7 +1360,7 @@ impl<'a> Evaluator<'a> {
                     keyed.push((self.eval_scalar(&args[1], &c)?, t));
                 }
                 let cmp = |a: &V, b: &V| {
-                    let o = compare(a, b).unwrap_or(std::cmp::Ordering::Equal);
+                    let o = compare(a, b, false).unwrap_or(std::cmp::Ordering::Equal);
                     if desc {
                         o.reverse()
                     } else {
