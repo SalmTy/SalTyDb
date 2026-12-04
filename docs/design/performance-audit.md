@@ -396,6 +396,35 @@ Where SalTyDB is slowest here: the totals after a dimension or a rule changed (0
 0.85 s: everything kept for the cubes is let go), the totals in a new sandbox (1.0 s), and
 the slowest reads beside a writer (0.43 s, eight readers working out the same totals at once).
 
+### A second model: a supply chain, 2026-12-04
+
+A bill of materials exploded into material requirements (demand times parts, a rule cube),
+stock carried through 36 months (a month opens with what the month before closed with; it
+closes with that plus receipts less what was used, a total of the requirements), orders
+received a lead time later, spend by supplier picked by a text cell. 9 cubes, 59,000 input
+cells, 113 generated requests on both servers.
+
+The answers agree but for one measure whose feeders, as the model has them, do not reach 96
+materials on the reference server (its own leaf cells sum to what SalTyDB gives). Warm,
+SalTyDB is faster on 112 of 113 requests (0.35 s against 2.85 s in all). The first read of
+the stock totals took 9 to 11 s against 2.2 s:
+
+- of two parts multiplied that open a region equally, the one written first was listed: what
+  is demanded of every product (60 a total) where 3 products take the material;
+- a month's use was asked for only once its opening was known, so the totals of 36 months
+  were read in 35 rounds, and past the eighth one by one (27 µs each);
+- in every round each month's cell followed its chain down again to the first month still
+  waiting: 37 million links for 172,800 cells;
+- the totals asked for in a round were read as one box: a month's 4,800 and a handful of
+  later months' made a box of all those months.
+
+Since: the part with less to list is listed; what the other leaves of a small total wait for
+is asked for in the same round; a cell found waiting is remembered for the round; totals are
+read in boxes they fill, for as many rounds as each reads many. The first read of every
+measure of the stock totals: 1.9 s (10.7 s); of the last month's opening: 0.86 s (11.4 s).
+The 113 requests the first time: 3.3 s against 3.5 s on the reference server. Memory once
+the allocator has given back what the run freed: 582 MB against 556 MB.
+
 ### What it shows
 
 192 requests:
