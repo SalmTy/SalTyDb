@@ -934,9 +934,7 @@ fn readers_at_any_version_read_what_was_there() {
     };
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut next = move |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     for round in 0..3 {

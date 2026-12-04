@@ -229,9 +229,7 @@ struct Rnd(u64);
 
 impl Rnd {
     fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
+        self.0 = saltydb_core::xorshift(self.0);
         (self.0 % n.max(1) as u64) as usize
     }
 }

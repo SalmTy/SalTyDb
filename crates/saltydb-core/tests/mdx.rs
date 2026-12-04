@@ -838,9 +838,7 @@ fn sparse_non_empty_equals_the_full_grid() {
     .unwrap();
     let mut seed = 3u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     for cube in ["Plain", "Ruled"] {
@@ -1153,9 +1151,7 @@ fn calculated_members_in_blocks_equal_the_interpreter() {
     .unwrap();
     let mut seed = 5u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     for cube in ["Plain", "Ruled"] {

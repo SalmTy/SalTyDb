@@ -1060,9 +1060,7 @@ mod tests {
     fn changes_answer_as_a_list_of_every_write_does() {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = crate::xorshift(seed);
             seed % n
         };
         for round in 0..200 {

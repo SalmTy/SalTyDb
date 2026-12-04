@@ -532,9 +532,7 @@ fn long_explicit_sets_under_non_empty() {
     let cube = model.cube("Assets").unwrap();
     let mut seed = 11u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let mut cells = Vec::new();

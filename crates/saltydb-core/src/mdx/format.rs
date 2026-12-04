@@ -607,9 +607,7 @@ mod tests {
     fn fixed_decimals_match_the_exact_formatting() {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = crate::xorshift(seed);
             seed
         };
         let mut answered = 0usize;

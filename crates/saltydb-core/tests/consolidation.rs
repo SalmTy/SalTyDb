@@ -241,9 +241,7 @@ fn kept_totals_are_the_totals_summed_afresh(rules: Option<&str>, measure: &str) 
     let amounts = [0.0, 0.0, 0.001, 0.07, 0.5, 3.0, 19.99, 1234.56, -1234.56, 1e9, 3e12, -3e12, 1e15, -1e15];
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let mut cells: std::collections::BTreeMap<(usize, usize), f64> = Default::default();

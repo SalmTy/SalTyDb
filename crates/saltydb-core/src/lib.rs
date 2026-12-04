@@ -40,6 +40,8 @@ pub use saltydb_store::store;
 pub mod ti;
 pub mod time;
 pub use saltydb_store::value;
+#[doc(hidden)]
+pub use saltydb_store::xorshift;
 pub mod view;
 pub mod wal;
 

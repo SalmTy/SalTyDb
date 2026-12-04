@@ -80,3 +80,9 @@ did nothing new. Looked into on 2026-11-22:
 Before reading such a figure as a regression, run its test alone five times
 (`<test binary> <name> --exact --ignored --nocapture`) and see whether both
 values turn up.
+
+- **Readers beside a writer that does not pause** (`cold_consolidating_query`,
+  "8 readers, writer true pause 0": p90 3 or 30 ms). Looked into on
+  2026-12-03: how many writes land while the readers read varies from 200 to
+  3,600 from run to run of one binary, and the readers' times go with it. A
+  comparison of this line says nothing about a change.

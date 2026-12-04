@@ -427,9 +427,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut rnd = |m: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = saltydb_core::xorshift(seed);
             seed % m
         };
         let mut send = |stream: &[u8], to: &Path, to_parts: &Path, most: u64| {
@@ -516,9 +514,7 @@ mod tests {
             // Chunks from here and there, back and forth.
             let mut seed = 0x2545_F491_4F6C_DD1Du64;
             for _ in 0..200 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
+                seed = saltydb_core::xorshift(seed);
                 let from = (seed % (whole.len() as u64 + 1)) as usize;
                 let want = ((seed >> 32) % 50_000) as usize;
                 data.seek(SeekFrom::Start(from as u64)).await.unwrap();

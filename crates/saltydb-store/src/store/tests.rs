@@ -145,9 +145,7 @@ fn wide_kernels_give_the_same_bits() {
     }
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         seed
     };
     // Keys: blocks of every difference width, a first key in the high
@@ -225,9 +223,7 @@ fn scan_over_runs() {
         let mut s = CellStore::new(3, &caps);
         let mut seed = 5u64;
         let mut rnd = |m: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = crate::xorshift(seed);
             seed % m
         };
         for _ in 0..runs {
@@ -285,9 +281,7 @@ fn scan_parts() {
     let mut s = CellStore::new(3, &caps);
     let mut seed = 5u64;
     let mut rnd = |m: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         seed % m
     };
     let n = 4_000_000u64;
@@ -590,9 +584,7 @@ fn decode_kernels() {
     let mut s = CellStore::new(3, &caps);
     let mut seed = 5u64;
     let mut rnd = |m: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         seed % m
     };
     for _ in 0..4_000_000u64 {
@@ -791,9 +783,7 @@ fn runs_and_merges_match_a_map() {
         let mut model: std::collections::HashMap<Vec<ElementId>, f64> = std::collections::HashMap::new();
         let mut seed = 7u64;
         let mut rnd = |m: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = crate::xorshift(seed);
             seed % m
         };
         for step in 0..400_000u64 {
@@ -860,9 +850,7 @@ fn packed_keys_roundtrip() {
     let mut seed = 3u64;
     let mut keys: Vec<u128> = (0..10_000)
         .map(|i| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = crate::xorshift(seed);
             // Mixed spans: some blocks dense, some huge.
             if i % 3000 < 200 {
                 i as u128
@@ -1030,9 +1018,7 @@ fn widening_a_field_keeps_runs_and_cells() {
     let mut model = Model::new();
     let mut seed = 9u64;
     let mut rnd = |m: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         (seed % m) as ElementId
     };
     // Three runs (later ones overwrite and remove cells of earlier
@@ -1118,9 +1104,7 @@ fn numbers_written_as_a_run_are_those_written_one_by_one() {
     let seed = std::cell::Cell::new(5u64);
     let rnd = |m: u64| {
         let mut x = seed.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        x = crate::xorshift(x);
         seed.set(x);
         (x % m) as ElementId
     };
@@ -1184,9 +1168,7 @@ fn widening_ahead_of_need_keeps_cells() {
     let seed = std::cell::Cell::new(21u64);
     let rnd = |m: u64| {
         let mut x = seed.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        x = crate::xorshift(x);
         seed.set(x);
         (x % m) as ElementId
     };
@@ -1292,9 +1274,7 @@ fn widening_cost() {
     let mut s = CellStore::new(3, &[4096, 4096, 64]);
     let mut seed = 5u64;
     let mut rnd = |m: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         (seed % m) as ElementId
     };
     for round in 0..3 {
@@ -1340,9 +1320,7 @@ fn an_overlay_holds_the_cells_written() {
     let mut model: std::collections::HashMap<Vec<ElementId>, CellValue> = Default::default();
     let mut seed = 3u64;
     let mut rnd = |m: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         (seed % m) as ElementId
     };
     assert!(o.is_empty() && o.number(&[1, 2, 3]).is_none() && !o.contains_key(&[1, 2, 3]));
@@ -1414,9 +1392,7 @@ fn an_overlay_holds_the_cells_written() {
 fn run_cursor_finds_what_a_search_finds() {
     let mut seed = 11u64;
     let mut rnd = |m: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         seed % m
     };
     for (count, spread, step) in [
@@ -1523,9 +1499,7 @@ fn relayout_keeps_cells() {
     let mut model = Model::new();
     let mut seed = 11u64;
     let mut rnd = |m: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = crate::xorshift(seed);
         (seed % m) as ElementId
     };
     for _ in 0..60_000 {

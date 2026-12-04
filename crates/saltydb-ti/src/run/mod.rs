@@ -1695,9 +1695,7 @@ fn rand_unit() -> f64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
     let mut x = STATE.load(Ordering::Relaxed) ^ saltydb_core::time::now_ms();
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
+    x = saltydb_core::xorshift(x);
     STATE.store(x, Ordering::Relaxed);
     (x >> 11) as f64 / (1u64 << 53) as f64
 }

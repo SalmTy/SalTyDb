@@ -1568,9 +1568,7 @@ mod numbers_tests {
     fn numbers_frames_round_trip() {
         let mut seed = 7u64;
         let mut rnd = |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = crate::xorshift(seed);
             seed % n
         };
         let mut cells: Vec<[u32; 4]> =

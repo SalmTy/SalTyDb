@@ -262,9 +262,7 @@ fn parts_over_the_same_cells_are_listed_once() {
     db.execute(ops).unwrap();
     let mut seed = 5u64;
     let mut rnd = |n: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         seed % n
     };
     let mut at = std::collections::HashMap::new();

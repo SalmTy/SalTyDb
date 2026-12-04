@@ -588,9 +588,7 @@ mod tests {
         }
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
+            x = crate::xorshift(x);
             x
         };
         for i in 0..400_000 {

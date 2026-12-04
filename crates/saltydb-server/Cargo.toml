@@ -53,7 +53,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 socket2 = { version = "0.6", features = ["all"] }
 itoa = "1"
 flate2 = "1"
-brotli = { version = "8", default-features = false, features = ["std"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
 # (The float writer serde_json uses: one spelling of a number in every response.)
 zmij = "1"
 
@@ -65,7 +65,7 @@ tower.workspace = true
 ureq = { workspace = true, features = ["rustls-no-provider", "gzip"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-service = "0.7"
+windows-service = "0.8"
 
 [lints]
 workspace = true

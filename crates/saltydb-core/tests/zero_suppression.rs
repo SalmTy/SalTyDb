@@ -524,9 +524,7 @@ fn a_rule_cubes_view_is_extracted_from_its_cells() {
     .unwrap();
     let mut seed = 11u64;
     let mut rnd = |n: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         seed % n
     };
     let mut want: std::collections::BTreeMap<(u64, u64, u64), f64> = Default::default();

@@ -47,3 +47,16 @@ impl From<std::io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The next of a sequence of numbers that look random and are the same on
+/// every run (xorshift; never zero from a seed that is not): what the
+/// tests and the measurements make their data and their choices from. (The
+/// three lines of it were written out at fifty places.)
+#[doc(hidden)]
+#[inline]
+pub fn xorshift(mut seed: u64) -> u64 {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    seed
+}

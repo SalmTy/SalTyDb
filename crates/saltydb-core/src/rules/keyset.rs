@@ -1016,9 +1016,7 @@ mod tests {
             let packing = Packing::new(bits.len(), Some(&bits)).unwrap();
             let mut seed = 3u64;
             let mut rnd = |m: u64| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
+                seed = crate::xorshift(seed);
                 seed % m
             };
             let wide = bits.len() > 4;

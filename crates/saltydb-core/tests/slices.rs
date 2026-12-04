@@ -72,9 +72,7 @@ fn check(rules: bool) {
     let mut sales: HashMap<(usize, usize, usize), f64> = HashMap::new();
     let mut seed = 42u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let q = mdx::parse_query(

@@ -36,7 +36,7 @@ mimalloc = { version = "0.1", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 ciborium = "0.2"
-parking_lot = "0.12"
+parking_lot = "0.13"
 thiserror = "2"
 crc32fast = "1.4"
 rustc-hash = "2"
@@ -52,7 +52,7 @@ tempfile = "3"
 # (One HTTP client and one version of it for the programs that call out;
 # each names the TLS it needs.)
 ureq = { version = "3", default-features = false }
-base64 = "0.22"
+base64 = "0.23"
 
 [profile.release]
 # For speed, not size (3 is what a release build defaults to: said here so

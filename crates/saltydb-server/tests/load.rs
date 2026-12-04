@@ -341,9 +341,7 @@ fn run(settings: Settings) -> Value {
     let mut preloaded: HashMap<(usize, usize, usize), f64> = HashMap::new();
     let mut seed = 12345u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     for chunk in 0..settings.preload.div_ceil(500) {
@@ -373,9 +371,7 @@ fn run(settings: Settings) -> Value {
             let mut written: HashMap<(usize, usize, usize), f64> = HashMap::new();
             let mut seed = 0x9E37_79B9u64 ^ (w as u64 * 7919);
             let mut next = |n: usize| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
+                seed = saltydb_core::xorshift(seed);
                 (seed % n as u64) as usize
             };
             while !stop.load(Ordering::Relaxed) {

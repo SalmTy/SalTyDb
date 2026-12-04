@@ -88,9 +88,7 @@ fn cold_consolidating_query() {
     db.execute(vec![Op::WriteCells { cube: "Prices".into(), cells: prices }]).unwrap();
     let mut seed = 12345u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let cells: Vec<CellWrite> = (0..20_000)
@@ -310,9 +308,7 @@ fn large_cube() {
     };
     let mut seed = 99u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let t = std::time::Instant::now();
@@ -486,9 +482,7 @@ fn large_rule_consolidation() {
     let (units, price) = (mid("Units"), mid("Price"));
     let mut seed = 7u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let mut batch = Vec::new();
@@ -727,9 +721,7 @@ fn planning_workloads() {
     let (units, amount, cost, driver) = (m("Units"), m("Amount"), m("Cost"), m("Driver"));
     let mut seed = 11u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let mut batch = Vec::new();
@@ -867,9 +859,7 @@ fn zone_maps() {
     };
     let mut seed = 7u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let mut written = 0;
@@ -962,9 +952,7 @@ fn hierarchy_order() {
     drop(model);
     let mut seed = 7u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let mut written = 0;
@@ -1083,9 +1071,7 @@ fn reads_against_writes() {
         .collect();
     drop(model);
     let rnd = |seed: &mut u64, n: usize| {
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
+        *seed = saltydb_core::xorshift(*seed);
         (*seed % n as u64) as usize
     };
     let mut seed = 11u64;
@@ -1228,9 +1214,7 @@ fn mdx_engine() {
     drop(model);
     let mut seed = 5u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let mut written = 0;
@@ -1351,9 +1335,7 @@ fn write_path() {
     drop(model);
     let mut seed = 9u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let t = std::time::Instant::now();
@@ -1397,9 +1379,7 @@ fn write_path() {
     };
     let mut seed2 = 77u64;
     let mut rnd2 = |n: usize| {
-        seed2 ^= seed2 << 13;
-        seed2 ^= seed2 >> 7;
-        seed2 ^= seed2 << 17;
+        seed2 = saltydb_core::xorshift(seed2);
         (seed2 % n as u64) as usize
     };
     run("new cells, batches of 1000", 200, 1000, &mut |_| {
@@ -2068,9 +2048,7 @@ fn calculated_members_grid() {
     drop(model);
     let mut seed = 9u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     for _ in 0..10 {
@@ -2336,9 +2314,7 @@ fn rule_consolidation_by_arity() {
         let xs: Vec<u32> = few.iter().map(|n| if extra > 0 { address("e0", "e0", n, "Units")[2] } else { 0 }).collect();
         let mut seed = 7u64;
         let mut rnd = |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            seed = saltydb_core::xorshift(seed);
             (seed % n as u64) as usize
         };
         let mut batch = Vec::new();
@@ -3287,9 +3263,7 @@ fn secured_queries() {
     db.execute(ops).unwrap();
     let mut seed = 7u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let model = db.model();
@@ -3409,9 +3383,7 @@ fn nonempty_functions() {
     db.execute(ops).unwrap();
     let mut seed = 11u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let model = db.model();

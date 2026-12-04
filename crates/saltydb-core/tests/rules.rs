@@ -597,9 +597,7 @@ fn sparsity_is_sound_for_random_rules() {
     db.execute(ops).unwrap();
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut rnd = move |n: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         seed % n
     };
     let model = db.model();
@@ -1434,9 +1432,7 @@ fn rule_totals_in_a_wide_cube() {
     let (units, price) = (id(5, "Units"), id(5, "Price"));
     let mut seed = 11u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     // 90,000 addresses, each with units and a price: 180,000 cells or so.
@@ -1511,9 +1507,7 @@ fn consolidation_follows_writes_to_the_cube_its_rule_reads() {
     let mut rates = vec![0.0f64; 40];
     let mut seed = 21u64;
     let mut rnd = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
+        seed = saltydb_core::xorshift(seed);
         (seed % n as u64) as usize
     };
     let total = |db: &Database| {

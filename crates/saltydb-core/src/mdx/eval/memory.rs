@@ -42,7 +42,7 @@ impl Gauge {
             per_query: AtomicUsize::new(0),
             together: AtomicUsize::new(0),
             per_user: AtomicUsize::new(0),
-            users: parking_lot::const_mutex(BTreeMap::new()),
+            users: parking_lot::Mutex::new(BTreeMap::new()),
         }
     }
 

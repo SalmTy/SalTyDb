@@ -802,9 +802,7 @@ mod tests {
         for _ in 0..20_000 {
             let mut text = String::new();
             for _ in 0..1 + seed % 24 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
+                seed = crate::xorshift(seed);
                 text.push(alphabet[(seed % alphabet.len() as u64) as usize]);
             }
             // (More tokens than characters: one was read twice.)
