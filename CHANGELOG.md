@@ -25,6 +25,11 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 - A debugged process given a command could be read as running with the frames of its pause
   still shown.
+- An MDX text holding an `@` that no name follows was read without end, taking memory until the
+  server stopped. It is refused as a syntax error.
+- A hierarchy or a list of 50,000 entities or more, asked for with an expansion that cannot be
+  made (a name its entities do not have, a filter that fails), was answered 200 and broken
+  off. It is refused before anything is sent.
 - A list of 2,000 elements or more asked for with `odata.metadata=none` showed entity tags.
 
 ## 0.9.0-beta.16
