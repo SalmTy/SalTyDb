@@ -781,6 +781,20 @@ fn write_expansions(
     Ok(())
 }
 
+/// Whether `shown` entities of a list are enough to write as they are
+/// sent: `STREAM_ITEMS` of anything, or `DIRECT_ELEMENTS` of the elements
+/// and edges the direct writers cover (for those it is the cheaper way to
+/// make them: made as a tree of values first, a hierarchy read with its
+/// 3,900 elements took 8 µs an element). Asked of a list requested by
+/// itself and of one inside an expansion alike. (Each asked it in its own
+/// words, and the two had come apart.)
+pub(super) fn many_enough(list: &[Node], shown: usize, opts: &QueryOptions) -> bool {
+    shown >= STREAM_ITEMS
+        || (shown >= DIRECT_ELEMENTS
+            && (ElementWriter::of(list, opts).is_some()
+                || (matches!(list.first(), Some(Node::Edge(..))) && edge_props(opts).is_some())))
+}
+
 /// Whether an entity's expansions (at any depth) hold a collection of
 /// `STREAM_ITEMS` or more; `budget` caps the entities looked at.
 pub(super) fn big_expansion(model: &Model, node: &Node, opts: &QueryOptions, budget: &mut usize) -> bool {
@@ -790,15 +804,7 @@ pub(super) fn big_expansion(model: &Model, node: &Node, opts: &QueryOptions, bud
     let Ok(items) = expand_items(node, opts) else { return false };
     for (prop, nested) in items {
         if let Some(Nav::Many(list)) = node.nav(model, prop) {
-            // (Elements and edges the direct writers cover are written
-            // from far fewer on, as a list of them asked for by itself is:
-            // made as a tree of values first, a hierarchy read with its
-            // 3,900 elements took 8 µs an element.)
-            if list.len() >= STREAM_ITEMS
-                || (list.len() >= DIRECT_ELEMENTS
-                    && (ElementWriter::of(&list, &nested).is_some()
-                        || (matches!(list.first(), Some(Node::Edge(..))) && edge_props(&nested).is_some())))
-            {
+            if many_enough(&list, list.len(), &nested) {
                 return true;
             }
             for n in &list {

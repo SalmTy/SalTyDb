@@ -108,6 +108,14 @@ if (-not $NoPgo -and ($listed | Where-Object { ($_.Os -eq "windows") -eq $onWind
     $profdata = $profdata.FullName
 }
 Write-Host "targets: $(($listed | ForEach-Object { $_.Name }) -join ', ')"
+# The crates of every target, as Cargo.lock names them, before anything is
+# built: a target's bill of materials is made from them without the network
+# (after an update of the dependencies a Linux package stopped there, an
+# hour in, for a crate only Linux uses).
+foreach ($t in $listed) {
+    & $cargo fetch --locked --target $t.Triple
+    if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed for $($t.Triple) (exit $LASTEXITCODE)" }
+}
 
 # Docker, for the targets built in a container: the daemon is started when
 # it is installed and not running.
