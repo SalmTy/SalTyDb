@@ -1531,7 +1531,10 @@ impl Database {
         let model = self.model();
         let (kept, batches, failure, refused) = match Self::stage_shard_write(&model, shard, lsn, write, ops) {
             Ok((kept, batches, refused)) => (kept, batches, None, refused),
-            Err(e) => (Vec::new(), Vec::new(), Some(e), None),
+            Err(e) => {
+                left_out(format!("entry {lsn} of shard {shard}: refused as it was applied: {e}"));
+                (Vec::new(), Vec::new(), Some(e), None)
+            }
         };
         let log = self.shards.log(shard)?;
         let mut cubes: Vec<Arc<Cube>> = batches.iter().map(|((c, _), _)| c.clone()).collect();
@@ -1599,6 +1602,15 @@ impl Database {
     /// the copy's end is of an earlier stay of the cube on the shard, and
     /// is left out.
     #[allow(clippy::type_complexity)]
+    /// The last cells of shard entries this process left out as it applied
+    /// them, each with why (the cube, the entry and its shard): what a node
+    /// whose copy of a cube lacks cells its leader holds is asked first.
+    /// (Of every database of the process: a diagnosis, not an account.)
+    #[doc(hidden)]
+    pub fn shard_writes_left_out() -> Vec<String> {
+        LEFT_OUT.lock().iter().cloned().collect()
+    }
+
     fn stage_shard_write(
         model: &Model,
         shard: u32,
@@ -1632,13 +1644,21 @@ impl Database {
             let (to, copied) = match model.cube(cube) {
                 Ok(c) => {
                     if expected.is_some_and(|t| t != c.created_ms()) {
+                        left_out(format!(
+                            "'{cube}', entry {lsn} of shard {shard}: the cube was made at {} and the write was for one made at {expected:?}",
+                            c.created_ms()
+                        ));
                         continue;
                     }
                     if c.shard() != shard {
+                        left_out(format!("'{cube}', entry {lsn} of shard {shard}: the cube is in shard {}", c.shard()));
                         left.get_or_insert_with(|| cube.to_string());
                         continue;
                     }
                     if c.moved().is_some_and(|m| m.shard == shard && lsn <= m.pages) {
+                        left_out(format!(
+                            "'{cube}', entry {lsn} of shard {shard}: of before the move that brought the cube"
+                        ));
                         continue;
                     }
                     // (A staging cube still there, of a move this node took
@@ -1656,7 +1676,13 @@ impl Database {
                 // cube here, perhaps.
                 Err(_) => match copy_of(expected) {
                     Some(moved) => (None, Some(moved)),
-                    None => continue,
+                    None => {
+                        left_out(format!(
+                            "'{cube}', entry {lsn} of shard {shard}: no such cube (catalog as of the write {})",
+                            write.catalog_lsn
+                        ));
+                        continue;
+                    }
                 },
             };
             let Some(any) = to.or(copied) else { continue };
@@ -1668,6 +1694,13 @@ impl Database {
                 })
                 .cloned()
                 .collect();
+            if live.len() < cells.len() {
+                left_out(format!(
+                    "'{cube}', entry {lsn} of shard {shard}: {} of {} cells at elements that are not there",
+                    cells.len() - live.len(),
+                    cells.len()
+                ));
+            }
             if let Some(moved) = copied.filter(|_| !op.adds()) {
                 // (Stored cells of the cube, read from it: not checked as a
                 // writer's are, against rules the cube has by now.)
@@ -1677,7 +1710,8 @@ impl Database {
                 batches.push(((moved.clone(), cells), false));
             }
             if let Some(c) = to {
-                let b = validate_writes(model, c.name(), &live, op.adds())?;
+                // (Taken by the leader: see `validate_writes_as`.)
+                let b = validate_writes_as(model, c.name(), &live, op.adds(), true)?;
                 kept.push(op.with_cells(c.name().to_string(), live));
                 batches.push((b, op.adds()));
             }
@@ -3216,6 +3250,17 @@ impl MoveHold {
         }
         Ok(())
     }
+}
+
+/// See `Database::shard_writes_left_out`.
+static LEFT_OUT: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+
+fn left_out(what: String) {
+    let mut all = LEFT_OUT.lock();
+    if all.len() >= 64 {
+        all.pop_front();
+    }
+    all.push_back(what);
 }
 
 /// One move of a rebalancing plan.

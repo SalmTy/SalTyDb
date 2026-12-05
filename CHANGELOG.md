@@ -6,6 +6,13 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Fixed
+
+- Clusters: a node that applied a rule change (or a lock) before a cell write the leader had
+  taken earlier refused the write, and its copy of the cube lacked those cells from then on
+  while the leader held them; reads answered by that node were wrong. What a node applies
+  from a shard's log is no longer asked again about rules or locks.
+
 ## 0.9.0-beta.19
 
 2026-12-05

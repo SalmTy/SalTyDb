@@ -1605,15 +1605,35 @@ pub(super) fn validate_writes(
     cells: &[CellWrite],
     add: bool,
 ) -> Result<(Arc<Cube>, Writes)> {
+    validate_writes_as(model, cube_name, cells, add, false)
+}
+
+/// `validate_writes`, for cells a node applies from its shard's log
+/// (`accepted`): the shard's leader took the write against the catalog as
+/// it was then, and whether a rule gives a cell its value or a lock holds
+/// it is not asked again. A node applies its shards' logs and the
+/// catalog's each at its own pace: asked again against the catalog as the
+/// node has it by then, a write taken before rules were set over its cells
+/// was refused by a node that had the rules already, and that node's copy
+/// of the cube held none of the write's cells while the leader's held them
+/// all (a cube loaded and given rules in two requests: a node that was
+/// asked next answered from an empty copy, for good).
+pub(super) fn validate_writes_as(
+    model: &Model,
+    cube_name: &str,
+    cells: &[CellWrite],
+    add: bool,
+    accepted: bool,
+) -> Result<(Arc<Cube>, Writes)> {
     let cube = model.cube(cube_name)?.clone();
     let dims = model.cube_dims(&cube)?;
-    if model.has_locks() {
+    if model.has_locks() && !accepted {
         check_cell_locks(model, &cube, &dims, cells)?;
     }
     // (Found once for the cells: the cube's rules were looked up by name
     // and its dimensions listed again for every cell written, and its name
     // folded four times for every string.)
-    let compiled = if model.replaying || cells.is_empty() {
+    let compiled = if model.replaying || accepted || cells.is_empty() {
         None
     } else {
         model.compiled_rules(&cube).or_else(|| model.compiled_attribute_rules(&cube))

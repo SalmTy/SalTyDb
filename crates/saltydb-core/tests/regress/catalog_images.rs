@@ -282,3 +282,58 @@ fn a_node_behind_a_cube_made_and_moved() {
     same_cells(&lead, lead.behind(2, None), "made and moved");
     same_cells(&lead, lead.behind(seen, None), "moved, with an element added before");
 }
+
+/// A node applies its shards' logs and the catalog's each at its own pace.
+/// One that has the rules a later record of the catalog set over a cube's
+/// cells before it applies the write that came first holds the write's
+/// cells all the same, as the node that took them in order does: the
+/// leader took the write when no rule gave those cells, and it is not asked
+/// again. (Such a node refused the write, and its copy of the cube held
+/// none of its cells for good.) The same with a lock set since.
+#[test]
+fn cells_written_before_rules_are_kept_by_a_node_that_has_the_rules_first() {
+    for lock in [false, true] {
+        let mut lead = Lead::new();
+        for (at, v) in [(["a", "v"], 5.0), (["b", "v"], 7.0), (["c", "w"], 2.5)] {
+            lead.set(&at, v);
+        }
+        match lock {
+            false => lead.catalog(vec![Op::SetRules {
+                cube: "C".into(),
+                rules: Some("['v'] = N: IF(!A @= 'a', STET, ['w'] * 10);".into()),
+            }]),
+            true => lead.catalog(vec![Op::SetLock {
+                target: saltydb_core::ops::LockTarget::Cube("C".into()),
+                owner: Some("ada".into()),
+            }]),
+        }
+        // A node that is fed the catalog first, whole, and the shard's log after.
+        let node = two_shards();
+        for record in &lead.fed {
+            if let Record::Catalog(lsn, at, ops) = record {
+                node.apply_catalog_entry(*lsn, *at, ops).unwrap().unwrap();
+            }
+        }
+        for record in &lead.fed {
+            if let Record::Shard(shard, lsn, at, write, ops) = record {
+                let applied = node.apply_shard_entry(*shard, *lsn, *at, write, ops).unwrap();
+                assert!(applied.is_ok(), "lock {lock}: a write the leader took was refused: {applied:?}");
+            }
+        }
+        let held = |db: &Database| db.model().cube("C").unwrap().stored_cells_page(0, 100).unwrap().len();
+        assert_eq!((held(&lead.db), held(&node)), (3, 3), "lock {lock}");
+        // As read (the rule's cells and the cells it leaves as they are).
+        for at in CELLS {
+            assert_eq!(cell(&node, "C", &at), cell(&lead.db, "C", &at), "lock {lock}: {at:?}");
+        }
+        // And with the rules gone again, on both.
+        if !lock {
+            let (lsn, at) = (lead.db.last_lsn() + 1, lead.tick());
+            let ops = vec![Op::SetRules { cube: "C".into(), rules: None }];
+            lead.db.apply_catalog_entry(lsn, at, &ops).unwrap().unwrap();
+            node.apply_catalog_entry(lsn, at, &ops).unwrap().unwrap();
+            assert_eq!(num(&node, "C", &["b", "v"]), 7.0);
+            assert_eq!(num(&lead.db, "C", &["b", "v"]), 7.0);
+        }
+    }
+}

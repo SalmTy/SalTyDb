@@ -409,6 +409,11 @@ async fn run_case(
                             .map(|at| &text[at + 6..])
                             .and_then(|rest| rest.split(']').next())
                             .unwrap_or_default();
+                        // (And the cells this process left out as it applied
+                        // shard entries, with why: of either node.)
+                        for what in saltydb_core::Database::shard_writes_left_out() {
+                            later += &format!("\n  left out: {what}");
+                        }
                         for (node, registry) in deployment.registries.iter().enumerate() {
                             for db in registry.databases() {
                                 let model = db.model();
