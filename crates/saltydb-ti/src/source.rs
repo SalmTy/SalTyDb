@@ -161,7 +161,7 @@ pub(crate) fn open(
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
                 if let saltydb_core::view::ViewKind::Mdx { mdx } = &v.kind {
-                    return Ok(Box::new(mdx_view_records(model, mdx)?.into_iter().map(Ok)));
+                    return Ok(Box::new(mdx_view_records(model, mdx)?.map(Ok)));
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
@@ -389,8 +389,11 @@ pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, values: &
 /// fastest); fields are the members of the cell's tuple, axis by axis (the
 /// slicer's last), then the value. Zero and consolidated cells are
 /// included (`NON EMPTY` in the query removes empty ones); the view
-/// extract settings do not apply.
-fn mdx_view_records(model: &Model, mdx: &str) -> Result<Vec<Record>, String> {
+/// extract settings do not apply. A record is made when it is its turn,
+/// from the result as it was when the source was opened. (Every record was
+/// made before the first was used: a string a member a cell, hundreds of
+/// bytes a cell beside the result's own twenty.)
+fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Record>, String> {
     let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
     let r = saltydb_core::mdx::execute(
         model,
@@ -400,56 +403,58 @@ fn mdx_view_records(model: &Model, mdx: &str) -> Result<Vec<Record>, String> {
     )
     .map_err(|e| e.to_string())?;
     // The query's axes, then the slicer axis when there is one.
-    let (query_axes, slicer) = r.axes.split_at(q.axes.len().min(r.axes.len()));
-    let slicer: Vec<saltydb_core::mdx::TupleMember<'_>> =
-        slicer.iter().filter_map(|a| a.tuples.first()).flat_map(|t| t.iter()).collect();
-    let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len()).collect();
-    let mut out = Vec::with_capacity(r.cells.len());
-    for n in 0..r.cells.len() {
-        let mut fields: Vec<String> = Vec::new();
+    let axes = q.axes.len().min(r.axes.len());
+    let slicer: Vec<String> = r.axes[axes..]
+        .iter()
+        .filter_map(|a| a.tuples.first())
+        .flat_map(|t| t.iter().map(|m| m.name.to_string()).collect::<Vec<_>>())
+        .collect();
+    Ok((0..r.cells.len()).map(move |n| {
+        let mut values: Vec<Field> = Vec::new();
         let mut rest = n;
-        for (a, size) in query_axes.iter().zip(&sizes) {
-            let i = rest % size.max(&1);
-            rest /= size.max(&1);
+        for a in &r.axes[..axes] {
+            let size = a.tuples.len().max(1);
+            let i = rest % size;
+            rest /= size;
             if let Some(t) = a.tuples.get(i) {
-                fields.extend(t.iter().map(|m| m.name.to_string()));
+                values.extend(t.iter().map(|m| Field::Text(m.name.to_string())));
             }
         }
-        fields.extend(slicer.iter().map(|m| m.name.to_string()));
-        let mut values: Vec<Field> = fields.into_iter().map(Field::Text).collect();
+        values.extend(slicer.iter().map(|m| Field::Text(m.clone())));
         // (The value alone: no cell is put together for it.)
         values.push(match r.cells.value(n) {
             Some(CellValue::String(t)) => Field::Text(t),
             Some(CellValue::Number(x)) => Field::Number(x),
             None => Field::Number(0.0),
         });
-        out.push(Record { line: n + 1, values });
-    }
-    Ok(out)
+        Record { line: n + 1, values }
+    }))
 }
 
 /// The leaf cells of an MDX view that hold a value no rule gives
-/// (`ViewZeroOut`).
-pub(crate) fn mdx_view_leaves(
-    model: &Model,
-    cube: &Cube,
+/// (`ViewZeroOut`), each found when it is its turn in the result as it
+/// was when the view was read.
+pub(crate) fn mdx_view_leaves<'a>(
+    model: &'a Model,
+    cube: &'a Cube,
     mdx: &str,
-) -> Result<Vec<(Vec<ElementId>, CellValue)>, String> {
+) -> Result<impl Iterator<Item = Result<(Vec<ElementId>, CellValue), String>> + 'a, String> {
     let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
     let opts = saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() };
     let r = saltydb_core::mdx::execute(model, &q, opts, &saltydb_core::mdx::AllowAll).map_err(|e| e.to_string())?;
     let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
-    let (query_axes, slicer) = r.axes.split_at(q.axes.len().min(r.axes.len()));
-    let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len().max(1)).collect();
-    let mut out = Vec::new();
-    'cells: for n in 0..r.cells.len() {
+    let cells = r.cells.len();
+    let axes = q.axes.len().min(r.axes.len());
+    let sizes: Vec<usize> = r.axes[..axes].iter().map(|a| a.tuples.len().max(1)).collect();
+    let leaf = move |n: usize| -> Result<Option<(Vec<ElementId>, CellValue)>, String> {
+        let (query_axes, slicer) = r.axes.split_at(axes);
         let empty = match r.cells.value(n) {
             Some(CellValue::Number(x)) => x == 0.0,
             Some(CellValue::String(t)) => t.is_empty(),
             None => true,
         };
         if empty {
-            continue;
+            return Ok(None);
         }
         let mut coords: Vec<Option<ElementId>> = vec![None; dims.len()];
         let mut rest = n;
@@ -466,19 +471,19 @@ pub(crate) fn mdx_view_leaves(
                     continue;
                 };
                 // (A calculated member is no element.)
-                let Ok(id) = dims[at].lookup(&m.hierarchy, &m.name) else { continue 'cells };
+                let Ok(id) = dims[at].lookup(&m.hierarchy, &m.name) else { return Ok(None) };
                 coords[at] = Some(id);
             }
         }
-        let Some(coords) = coords.into_iter().collect::<Option<Vec<ElementId>>>() else { continue };
+        let Some(coords) = coords.into_iter().collect::<Option<Vec<ElementId>>>() else { return Ok(None) };
         if coords.iter().zip(dims.iter()).any(|(e, d)| d.element_type(*e) == ElementType::Consolidated)
             || model.rule_applies(cube, &coords).map_err(|e| e.to_string())?
         {
-            continue;
+            return Ok(None);
         }
-        out.extend(r.cells.value(n).map(|v| (coords, v)));
-    }
-    Ok(out)
+        Ok(r.cells.value(n).map(|v| (coords, v)))
+    };
+    Ok((0..cells).filter_map(move |n| leaf(n).transpose()))
 }
 
 /// The cells a view extracts, in the view's order.

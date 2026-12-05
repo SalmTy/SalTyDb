@@ -348,8 +348,16 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     let is_admin = |user: &str| Principal::for_user(model, user).is_some_and(|u| u.admin);
     let admins_only = || denied("63", "ObjectSecurityNoAdminRights");
     for op in ops {
+        // A write into a sandbox: the sandbox the user's or shared with the
+        // user, then what a write to the cube needs, looked at in the cells
+        // as they are. (They were copied whole into a write to be looked at.)
+        if let Op::SandboxWrite { owner, name, .. } = op {
+            if !model.sandbox(owner, name).is_some_and(|s| s.open_to(&p.user)) {
+                return Err(Error::not_found("Sandbox", name.clone()));
+            }
+        }
         match op {
-            Op::WriteCells { cube, cells } => {
+            Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } => {
                 if cube.starts_with(ATTRIBUTES_PREFIX) {
                     if !p.can_change_model() {
                         return Err(denied("63", "ObjectSecurityNoAdminRights"));
@@ -485,12 +493,6 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 if !model.sandbox(owner, name).is_some_and(|s| s.open_to(&p.user)) {
                     return Err(Error::not_found("Sandbox", name.clone()));
                 }
-            }
-            Op::SandboxWrite { owner, name, cube, cells } => {
-                if !model.sandbox(owner, name).is_some_and(|s| s.open_to(&p.user)) {
-                    return Err(Error::not_found("Sandbox", name.clone()));
-                }
-                check_ops(model, p, &[Op::WriteCells { cube: cube.clone(), cells: cells.clone() }])?;
             }
             Op::SetHolds { user, cube, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) {

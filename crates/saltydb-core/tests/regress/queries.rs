@@ -328,3 +328,64 @@ fn a_set_of_missing_members_left_out() {
     assert_eq!((axes("{[A].[A].[nope]}"), slicer("{[A].[A].[nope]}")), (2, Some(2)));
     assert_eq!(slicer("{Head([A].[A].Members, 0)}"), Some(1));
 }
+
+/// `NonEmpty` over a product of more tuples than are tested at once
+/// (65,536), where the cells are not used to narrow it: the tuples that
+/// hold something, in the product's order, the same as where they are; with
+/// a limit its first ones, and with a second set those that hold something
+/// at one of its tuples. (The whole product was made before any was tested.)
+#[test]
+fn non_empty_of_a_product_walked_in_blocks() {
+    let db = open();
+    let names = |p: &str| (1..=300).map(|i| format!("{p}{i}")).collect::<Vec<_>>().join(" ");
+    dim(&db, "nA", &names("a"), "");
+    dim(&db, "nB", &names("b"), "");
+    dim(&db, "nM", "v w", "");
+    cube(&db, "nC", &["nA", "nB", "nM"]);
+    // Cells scattered over the product, the last ones in its last block.
+    let mut held: Vec<(usize, usize, &str)> =
+        (0..150).map(|i| (1 + (i * 37) % 300, 1 + (i * 101) % 300, "v")).collect();
+    held.extend([(300, 299, "w"), (300, 300, "v"), (219, 137, "w")]);
+    let mut cells = Vec::new();
+    for (a, b, m) in &held {
+        let at = [format!("a{a}"), format!("b{b}"), m.to_string()];
+        cells.push(saltydb_core::CellWrite {
+            coords: ids(&db, "nC", &[&at[0], &at[1], &at[2]]),
+            value: CellValue::Number((a * 1000 + b) as f64),
+        });
+    }
+    db.execute(vec![Op::WriteCells { cube: "nC".into(), cells }]).unwrap();
+    let expected = |m: &[&str], first: usize| {
+        let mut at: Vec<(usize, usize)> = held.iter().filter(|h| m.contains(&h.2)).map(|h| (h.0, h.1)).collect();
+        at.sort();
+        at.dedup();
+        at.iter().take(first).map(|(a, b)| format!("a{a}|b{b}")).collect::<Vec<_>>().join(" ")
+    };
+    let product = "CrossJoin(TM1SUBSETALL([nA]), TM1SUBSETALL([nB]))";
+    let d = MdxOptions::default();
+    for opts in [d, MdxOptions { dense_non_empty: true, ..d }, MdxOptions { cell_by_cell: true, ..d }] {
+        let rows = |set: &str| {
+            let q = format!("SELECT {{[nM].[nM].[v]}} ON 0, {{{set}}} ON 1 FROM [nC]");
+            let r = mdx::execute(&db.model(), &mdx::parse_query(&q).unwrap(), opts, &AllowAll).unwrap();
+            let names = |t: mdx::TupleRef<'_>| t.iter().map(|m| m.name.to_string()).collect::<Vec<_>>().join("|");
+            r.axes[1].tuples.iter().map(names).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(rows(&format!("NonEmpty({product}, {{[nM].[nM].[v]}})")), expected(&["v"], usize::MAX));
+        assert_eq!(
+            rows(&format!("NonEmpty({product}, {{[nM].[nM].[v], [nM].[nM].[w]}})")),
+            expected(&["v", "w"], usize::MAX)
+        );
+        assert_eq!(rows(&format!("NonEmpty({product}, {{[nM].[nM].[w]}})")), expected(&["w"], usize::MAX));
+        assert_eq!(rows(&format!("Head(NonEmpty({product}, {{[nM].[nM].[v]}}), 7)")), expected(&["v"], 7));
+        // (All three sets kept, on the one axis.)
+        let q = "SELECT {NonEmptyCrossJoin(TM1SUBSETALL([nA]), TM1SUBSETALL([nB]), {[nM].[nM].[w]})} ON 0 FROM [nC]";
+        let r = mdx::execute(&db.model(), &mdx::parse_query(q).unwrap(), opts, &AllowAll).unwrap();
+        let kept: Vec<String> = r.axes[0]
+            .tuples
+            .iter()
+            .map(|t| t.iter().map(|m| m.name.to_string()).collect::<Vec<_>>().join("|"))
+            .collect();
+        assert_eq!(kept.join(" "), "a219|b137|w a300|b299|w");
+    }
+    assert_eq!(expected(&["w"], usize::MAX), "a219|b137 a300|b299");
+}

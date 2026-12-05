@@ -21,6 +21,16 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   keeps 48 MB beside its text, down from 98 MB, in a quarter of the allocations, and parses
   in 151 ms, down from 263 ms; a small query in 3.1 µs, down from 4.2 µs. The text of an
   `ExecuteMDX` request is shared with the query read from it instead of held a second time.
+- Processes: `ViewZeroOut` writes a view's cells a block of 65,536 at a time instead of
+  listing every write first (100 bytes a cell and more), and an MDX view used as a data source
+  gives its records as they are read instead of all made before the first. A zero-out block
+  that is refused leaves the blocks before it in the process's transaction.
+- MDX: `NonEmpty` and `NonEmptyCrossJoin`, where the cells do not narrow the product, test it a
+  block at a time (it was made whole first, up to twenty million tuples); with a limit the walk
+  ends at the limit. `NON EMPTY` and calculated grids walk the combinations of the other axes
+  without listing or copying them, and `Generate` holds its result once.
+- A write into a sandbox by a user who is no administrator is checked in place, not copied
+  whole to be checked.
 
 ### Faster
 

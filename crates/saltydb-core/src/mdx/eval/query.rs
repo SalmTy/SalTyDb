@@ -197,11 +197,15 @@ impl<'a> Evaluator<'a> {
             if total.is_some_and(|t| t <= PREFETCH_MAX) && (calc_in_ctx || axes.iter().any(|a| a.iter().any(has_calc)))
             {
                 // (The axes applied as the cells are: the first last.)
-                let grid: Vec<Tuple> = cartesian(&axes)?
-                    .into_iter()
-                    .map(|parts| parts.into_iter().rev().flatten().collect::<Tuple>())
-                    .filter(|t| calc_in_ctx || has_calc(t))
-                    .collect();
+                // (Those with a calculated member alone are kept, each put
+                // together when its turn comes.)
+                let mut combos = Combinations::new(axes.iter().map(Vec::as_slice).collect())?;
+                let (mut grid, mut parts): (Vec<Tuple>, Vec<&Tuple>) = (Vec::new(), Vec::new());
+                while combos.next_into(&mut parts) {
+                    if calc_in_ctx || parts.iter().any(|t| has_calc(t)) {
+                        grid.push(parts.iter().rev().flat_map(|t| t.iter().copied()).collect());
+                    }
+                }
                 self.prefetch_calculated(&grid, &ctx)?;
             }
         }
@@ -211,16 +215,20 @@ impl<'a> Evaluator<'a> {
             if !a.non_empty || fast.is_some() || empty_sets[k] {
                 continue;
             }
-            let others: Vec<Vec<Tuple>> =
-                axes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, s)| s.clone()).collect();
-            let combos = cartesian(&others)?;
+            // (The other axes as they stand, their combinations walked
+            // for each tuple up to its first cell that counts: they were
+            // copied, and every combination of the copies listed.)
+            let others: Vec<&[Tuple]> =
+                axes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, s)| s.as_slice()).collect();
             let mut keep = Vec::new();
+            let mut combo: Vec<&Tuple> = Vec::new();
             for (n, t) in axes[k].iter().enumerate() {
                 crate::cancel::check_every(n, 256)?;
                 let mut any = false;
-                for combo in &combos {
+                let mut combos = Combinations::new(others.clone())?;
+                while combos.next_into(&mut combo) {
                     let mut c = self.apply_tuple(&ctx, t);
-                    for part in combo {
+                    for part in &combo {
                         c = self.apply_tuple(&c, part);
                     }
                     if self.counts_as_non_empty(&c)? {
@@ -1040,18 +1048,20 @@ impl<'a> Evaluator<'a> {
     /// products took 4 s where the axis takes 0.4.)
     pub(super) fn non_empty_tuples(
         &mut self,
-        factors: Vec<Vec<Tuple>>,
-        filter: Option<Vec<Tuple>>,
+        mut factors: Vec<Vec<Tuple>>,
+        mut filter: Option<Vec<Tuple>>,
         ctx: &[Mem],
         limit: Option<usize>,
     ) -> Result<Vec<Tuple>> {
         let fast = !self.opts.cell_by_cell && !self.opts.dense_non_empty;
         let mut narrowed = None;
         if fast && !factors.is_empty() {
-            let mut factored = vec![factors.clone()];
+            // (The sets handed over for the look and taken back: they were
+            // copied for it.)
+            let mut factored = vec![std::mem::take(&mut factors)];
             let mut non_empty = vec![true];
-            if let Some(f) = &filter {
-                factored.push(vec![f.clone()]);
+            if let Some(f) = filter.take() {
+                factored.push(vec![f]);
                 non_empty.push(false);
             }
             // (Only where the filter's tuples are elements of positions the
@@ -1059,6 +1069,10 @@ impl<'a> Evaluator<'a> {
             if let Some(mut axes) = self.sparse_non_empty(ctx, &factored, &non_empty)? {
                 narrowed = Some(axes.swap_remove(0));
             }
+            if factored.len() == 2 {
+                filter = factored.pop().and_then(|mut f| f.pop());
+            }
+            factors = factored.pop().unwrap_or_default();
         }
         let set = match narrowed {
             // Stored leaf cells that hold a value, one a tuple: there is
@@ -1073,18 +1087,53 @@ impl<'a> Evaluator<'a> {
             }
             Some(s) => s,
             None => {
-                let mut it = factors.iter();
-                let mut acc = it.next().cloned().unwrap_or_default();
-                for s in it {
-                    acc = crossjoin(&acc, s, None)?;
+                // The product of the sets, a block of it at a time: its
+                // cells read ahead, its tuples tested, those that hold
+                // something kept. (The whole product was made first, up to
+                // twenty million tuples for a result that may be a few; with
+                // a limit too, which now ends the walk.)
+                let mut out = Vec::new();
+                if factors.is_empty() {
+                    return Ok(out);
                 }
-                acc
+                let mut combos = Combinations::new(factors.iter().map(Vec::as_slice).collect())?;
+                let mut parts: Vec<&Tuple> = Vec::new();
+                loop {
+                    crate::cancel::check()?;
+                    let mut block: Vec<Tuple> = Vec::new();
+                    while block.len() < NON_EMPTY_BLOCK && combos.next_into(&mut parts) {
+                        block.push(parts.iter().flat_map(|t| t.iter().copied()).collect());
+                    }
+                    if block.is_empty() {
+                        return Ok(out);
+                    }
+                    self.non_empty_of(block, filter.as_deref(), ctx, limit, fast, &mut out)?;
+                    if limit.is_some_and(|l| out.len() >= l) {
+                        return Ok(out);
+                    }
+                }
             }
         };
+        let mut out = Vec::new();
+        self.non_empty_of(set, filter.as_deref(), ctx, limit, fast, &mut out)?;
+        Ok(out)
+    }
+
+    /// The tuples of `set` that hold something (see `non_empty_tuples`),
+    /// added to `out` up to `limit` of them in all.
+    fn non_empty_of(
+        &mut self,
+        set: Vec<Tuple>,
+        filter: Option<&[Tuple]>,
+        ctx: &[Mem],
+        limit: Option<usize>,
+        fast: bool,
+        out: &mut Vec<Tuple>,
+    ) -> Result<()> {
         // The cells read ahead in blocks (not when a limit may stop early:
         // they are then read as the loop gets to them).
         if fast && limit.is_none() {
-            let filter_ref = filter.as_deref();
+            let filter_ref = filter;
             self.prefetch_for(&set, ctx, |me, c| {
                 match filter_ref {
                     None => {
@@ -1100,13 +1149,12 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             })?;
         }
-        let mut out = Vec::new();
         for t in set {
             if limit.is_some_and(|l| out.len() >= l) {
                 break;
             }
             let c = self.apply_tuple(ctx, &t);
-            let nonempty = match &filter {
+            let nonempty = match filter {
                 None => !Self::is_empty(&self.cell_unmasked(&c)?),
                 Some(fs) => {
                     let mut any = false;
@@ -1124,7 +1172,7 @@ impl<'a> Evaluator<'a> {
                 out.push(t);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Reads ahead what the calculated cells of a grid read (see `execute`),

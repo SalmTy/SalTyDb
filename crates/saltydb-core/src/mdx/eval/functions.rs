@@ -1660,8 +1660,10 @@ impl<'a> Evaluator<'a> {
                 let mut out: Vec<Tuple> = Vec::new();
                 // (The tuples seen so far, kept through the loop: gathered
                 // anew for every tuple of the first set, 30,000 of them
-                // hashed 450 million tuples.)
-                let mut seen: std::collections::HashSet<Tuple> = std::collections::HashSet::new();
+                // hashed 450 million tuples. Each is held once, in the
+                // order it came in: the set of those seen is what is given.
+                // A copy of every tuple was kept beside the result.)
+                let mut seen: indexmap::IndexSet<Tuple> = indexmap::IndexSet::new();
                 for (i, t) in outer.iter().enumerate() {
                     crate::cancel::check_every(i, 64)?;
                     let c = self.apply_tuple(ctx, t);
@@ -1675,15 +1677,14 @@ impl<'a> Evaluator<'a> {
                         super::check_size(out.len().saturating_add(s.len()), 1)?;
                         out.extend(s);
                     } else {
-                        for x in s {
-                            if seen.insert(x.clone()) {
-                                out.push(x);
-                            }
-                        }
+                        seen.extend(s);
                     }
-                    if limit.is_some_and(|l| out.len() >= l) {
+                    if limit.is_some_and(|l| out.len().max(seen.len()) >= l) {
                         break;
                     }
+                }
+                if !all {
+                    out = seen.into_iter().collect();
                 }
                 V::Set(self.secure(out, limit))
             }

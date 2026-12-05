@@ -164,3 +164,58 @@ fn an_mdx_view_is_zeroed_out() {
     run_ok(&db, &view("[zD].[zD].[a], [zD].[zD].[Tot]"));
     assert_eq!(["a", "b", "c"].map(|e| num(&db, "zC", &[e, "v"])), [0.0, 12.0, 7.0]);
 }
+
+/// Views of more cells than a zero-out writes at once (65,536): zeroed out
+/// whole, as an MDX view and as a native one; and an MDX view of as many
+/// cells is read as a source record by record, each made when it is its
+/// turn. (One list of every write, and of every record, was made first.)
+#[test]
+fn views_of_many_cells_are_zeroed_out_and_read() {
+    let db = open();
+    let names = |p: &str| (1..=300).map(|i| format!("{p}{i}")).collect::<Vec<_>>().join(" ");
+    let under: String = (1..=300).map(|i| format!("T>a{i} ")).collect();
+    dim(&db, "bA", &format!("{} T:C", names("a")), &under);
+    dim(&db, "bB", &names("b"), "");
+    cube(&db, "big", &["bA", "bB"]);
+    cube(&db, "big2", &["bA", "bB"]);
+    run_ok(
+        &db,
+        "i = 1; WHILE(i <= 300); j = 1; WHILE(j <= 300);
+           CellPutN(i * 1000 + j, 'big', 'a' | NumberToString(i), 'b' | NumberToString(j));
+         j = j + 1; END; i = i + 1; END;",
+    );
+    let columns = |cube: &str| [1, 150, 300].map(|j| num(&db, cube, &["T", &format!("b{j}")]));
+    let whole = [1, 150, 300].map(|j| (45_150_000 + 300 * j) as f64);
+    assert_eq!(columns("big"), whole);
+    let leaves = |cube: &str| {
+        format!("SELECT {{TM1FILTERBYLEVEL(TM1SUBSETALL([bA]), 0)}} ON 0, {{TM1SUBSETALL([bB])}} ON 1 FROM [{cube}]")
+    };
+    // Read as a source: 90,000 records, each cell once.
+    let mut p = Process::new("Reader");
+    p.data_source = ti::DataSource {
+        kind: "TM1CubeView".into(),
+        properties: vec![
+            ("dataSourceNameForServer".into(), ti::SourceValue::Text("big".into())),
+            ("view".into(), ti::SourceValue::Text("src".into())),
+        ],
+    };
+    let var =
+        |name: &str, kind, position| ti::Variable { name: name.into(), kind, position, start_byte: 0, end_byte: 0 };
+    p.variables = vec![var("vA", VarKind::String, 1), var("vB", VarKind::String, 2), var("vN", VarKind::Numeric, 3)];
+    p.prolog = format!(
+        "ViewCreateByMDX('big', 'src', '{}', 1);
+         DatasourceType = 'VIEW'; DatasourceNameForServer = 'big'; DatasourceCubeview = 'src'; n = 0;",
+        leaves("big")
+    );
+    p.data = "n = n + 1; CellPutN(vN * 2, 'big2', vA, vB);".into();
+    p.epilog = "CellPutN(n, 'big2', 'a1', 'b1');".into();
+    let o = run(&db, &p);
+    assert_eq!(o.status, Status::CompletedSuccessfully, "{:?}", o.log.map(|l| l.lines));
+    assert_eq!(num(&db, "big2", &["a1", "b1"]), 90_000.0);
+    assert_eq!(columns("big2")[1..], whole.map(|w| w * 2.0)[1..]);
+    // Zeroed out: the MDX view, then the native one.
+    run_ok(&db, &format!("ViewCreateByMDX('big2', 'Z', '{}', 1); ViewZeroOut('big2', 'Z');", leaves("big2")));
+    assert_eq!(columns("big2"), [0.0; 3]);
+    run_ok(&db, "ViewCreate('big', 'all', 1); ViewZeroOut('big', 'all');");
+    assert_eq!(columns("big"), [0.0; 3]);
+}

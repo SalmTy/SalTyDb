@@ -163,6 +163,10 @@ const PREFETCH_SAMPLE: usize = 8;
 /// Grids larger than this are not prefetched (cells are read as needed).
 const PREFETCH_MAX: usize = 1_000_000;
 
+/// Tuples of a product tested at once where it is walked for those that hold
+/// something (`NonEmpty` where the cells do not narrow it).
+const NON_EMPTY_BLOCK: usize = 1 << 16;
+
 pub struct AllowAll;
 
 impl MemberFilter for AllowAll {
@@ -2827,19 +2831,86 @@ fn named_in<'e>(e: &'e Expr, out: &mut Vec<&'e [IdPart]>) {
     })
 }
 
-fn cartesian(sets: &[Vec<Tuple>]) -> Result<Vec<Vec<Tuple>>> {
-    let mut acc: Vec<Vec<Tuple>> = vec![vec![]];
-    for s in sets {
-        let mut next = Vec::with_capacity(check_size(acc.len(), s.len())?);
-        for prefix in &acc {
-            for t in s {
-                let mut p = Vec::with_capacity(prefix.len() + 1);
-                p.extend_from_slice(prefix);
-                p.push(t.clone());
-                next.push(p);
-            }
-        }
-        acc = next;
+/// The combinations of one tuple of each set, the last set's tuples in
+/// turn first, each given when it is asked for and none of its tuples
+/// copied. (Every combination was listed first, its tuples copied into it
+/// and into every list on the way: a hundred bytes and more a combination,
+/// of up to twenty million.)
+struct Combinations<'s> {
+    sets: Vec<&'s [Tuple]>,
+    at: Vec<usize>,
+    done: bool,
+}
+
+impl<'s> Combinations<'s> {
+    fn new(sets: Vec<&'s [Tuple]>) -> Result<Self> {
+        // (Refused past what a list of them could hold, as it was.)
+        sets.iter().try_fold(1, |n, s| check_size(n, s.len()))?;
+        Ok(Combinations { done: sets.iter().any(|s| s.is_empty()), at: vec![0; sets.len()], sets })
     }
-    Ok(acc)
+
+    /// The next combination, in `out`; `false` after the last.
+    fn next_into(&mut self, out: &mut Vec<&'s Tuple>) -> bool {
+        if self.done {
+            return false;
+        }
+        out.clear();
+        out.extend(self.sets.iter().zip(&self.at).map(|(s, i)| &s[*i]));
+        let mut k = self.sets.len();
+        loop {
+            if k == 0 {
+                self.done = true;
+                break;
+            }
+            k -= 1;
+            self.at[k] += 1;
+            if self.at[k] < self.sets[k].len() {
+                break;
+            }
+            self.at[k] = 0;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod combination_tests {
+    use super::*;
+
+    fn set(dim: u16, n: u32) -> Vec<Tuple> {
+        (0..n).map(|i| vec![Mem { h: dim, id: MId::Element(i), via: NO_VIA }]).collect()
+    }
+
+    fn all(sets: &[Vec<Tuple>]) -> Vec<Vec<Tuple>> {
+        let mut combos = Combinations::new(sets.iter().map(Vec::as_slice).collect()).unwrap();
+        let (mut out, mut part) = (Vec::new(), Vec::new());
+        while combos.next_into(&mut part) {
+            out.push(part.iter().map(|t| (*t).clone()).collect());
+        }
+        out
+    }
+
+    /// The combinations as the lists of them were: every one once, the last
+    /// set's tuples in turn first; one of nothing for no sets, none where a
+    /// set is empty, and more than a set may hold refused.
+    #[test]
+    fn combinations_are_given_in_the_order_they_were_listed_in() {
+        // (As they were listed.)
+        fn listed(sets: &[Vec<Tuple>]) -> Vec<Vec<Tuple>> {
+            let mut acc: Vec<Vec<Tuple>> = vec![vec![]];
+            for s in sets {
+                acc =
+                    acc.iter().flat_map(|p| s.iter().map(|t| p.iter().cloned().chain([t.clone()]).collect())).collect();
+            }
+            acc
+        }
+        for sizes in [vec![], vec![1], vec![3], vec![2, 3], vec![3, 1, 2], vec![2, 0, 3], vec![0], vec![4, 3, 2, 2]] {
+            let sets: Vec<Vec<Tuple>> = sizes.iter().enumerate().map(|(d, n)| set(d as u16, *n)).collect();
+            let got = all(&sets);
+            assert_eq!(got.len(), sizes.iter().product::<u32>() as usize, "{sizes:?}");
+            assert!(got == listed(&sets), "{sizes:?}");
+        }
+        let big = set(0, 5_000);
+        assert!(Combinations::new(vec![&big, &big]).is_err());
+    }
 }
