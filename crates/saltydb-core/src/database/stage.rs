@@ -1658,44 +1658,61 @@ pub(super) fn validate_writes_as(
                 return Err(Error::not_found("Element", format!("#{c}")));
             }
         }
-        let value = match Cube::classify(&dims, &cell.coords) {
-            CellKind::Numeric => CellValue::Number(match &cell.value {
-                CellValue::Number(n) if n.is_finite() => *n,
-                CellValue::Number(_) => return Err(Error::TypeMismatch("numeric cell values must be finite".into())),
-                CellValue::String(s) if s.trim().is_empty() => 0.0,
-                CellValue::String(s) => s
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite())
-                    .ok_or_else(|| Error::TypeMismatch(format!("cannot store {s:?} in a numeric cell")))?,
-            }),
-            CellKind::String if add => {
-                return Err(Error::TypeMismatch("string cells cannot be incremented".into()));
-            }
-            CellKind::String => {
-                let text = match &cell.value {
-                    CellValue::String(s) if model.trim_text => s.trim().to_string(),
-                    CellValue::String(s) => s.clone(),
-                    CellValue::Number(n) => format_number(*n),
-                };
-                // Process security knows only READ and NONE (the reference server).
-                if read_or_none() && !matches!(text.trim().to_ascii_uppercase().as_str(), "" | "READ" | "NONE") {
-                    return Err(Error::StringCellUpdate(text));
+        let value = (|| {
+            Ok(match Cube::classify(&dims, &cell.coords) {
+                CellKind::Numeric => CellValue::Number(match &cell.value {
+                    CellValue::Number(n) if n.is_finite() => *n,
+                    CellValue::Number(_) => {
+                        return Err(Error::TypeMismatch("numeric cell values must be finite".into()))
+                    }
+                    CellValue::String(s) if s.trim().is_empty() => 0.0,
+                    CellValue::String(s) => s
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| Error::TypeMismatch(format!("cannot store {s:?} in a numeric cell")))?,
+                }),
+                CellKind::String if add => {
+                    return Err(Error::TypeMismatch("string cells cannot be incremented".into()));
                 }
-                if text.len() > crate::value::MAX_STRING_CELL_BYTES {
-                    return Err(Error::TypeMismatch(format!(
-                        "a string cell holds at most {} bytes: {} were given",
-                        crate::value::MAX_STRING_CELL_BYTES,
-                        text.len()
-                    )));
+                CellKind::String => {
+                    let text = match &cell.value {
+                        CellValue::String(s) if model.trim_text => s.trim().to_string(),
+                        CellValue::String(s) => s.clone(),
+                        CellValue::Number(n) => format_number(*n),
+                    };
+                    // Process security knows only READ and NONE (the reference server).
+                    if read_or_none() && !matches!(text.trim().to_ascii_uppercase().as_str(), "" | "READ" | "NONE") {
+                        return Err(Error::StringCellUpdate(text));
+                    }
+                    if text.len() > crate::value::MAX_STRING_CELL_BYTES {
+                        return Err(Error::TypeMismatch(format!(
+                            "a string cell holds at most {} bytes: {} were given",
+                            crate::value::MAX_STRING_CELL_BYTES,
+                            text.len()
+                        )));
+                    }
+                    CellValue::String(text)
                 }
-                CellValue::String(text)
+                CellKind::ConsolidatedNumeric => {
+                    let names: Vec<&str> = dims.iter().zip(&cell.coords).map(|(d, &c)| d.element_name(c)).collect();
+                    return Err(Error::ConsolidatedWrite(format!("({}) in cube '{}'", names.join(", "), cube.name())));
+                }
+            })
+        })();
+        // A cell the leader took whose element has become a total or changed
+        // between number and text since, on a node that has that change
+        // already: the cell alone is left out, as the change left it out of
+        // the copies that held it. (The whole entry was refused, and the
+        // node's copy lacked its other cells.)
+        let value = match value {
+            Ok(value) => value,
+            Err(e) if accepted => {
+                super::left_out(format!("a cell of '{}': {e}", cube.name()));
+                continue;
             }
-            CellKind::ConsolidatedNumeric => {
-                let names: Vec<&str> = dims.iter().zip(&cell.coords).map(|(d, &c)| d.element_name(c)).collect();
-                return Err(Error::ConsolidatedWrite(format!("({}) in cube '{}'", names.join(", "), cube.name())));
-            }
+            Err(e) => return Err(e),
         };
         if rules.map_or(Ok(false), |c| crate::rules::applies(model, &cube, c, &dims, &cell.coords))? {
             let names: Vec<&str> = dims.iter().zip(&cell.coords).map(|(d, &c)| d.element_name(c)).collect();

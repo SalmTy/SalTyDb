@@ -12,6 +12,11 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   taken earlier refused the write, and its copy of the cube lacked those cells from then on
   while the leader held them; reads answered by that node were wrong. What a node applies
   from a shard's log is no longer asked again about rules or locks.
+- Clusters: the same for the cells of a transaction over several shards, which a node that had
+  rules or a lock set since dropped when it applied the commit.
+- Clusters: a node that had applied a change making an element a total (or changing it between
+  number and text) before a write to a cell at that element refused the whole write and lacked
+  its other cells. That cell alone is now left out.
 
 ## 0.9.0-beta.19
 

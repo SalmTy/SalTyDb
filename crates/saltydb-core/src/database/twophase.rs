@@ -88,7 +88,11 @@ fn lookup(d: &Dimension, name: &str) -> Option<ElementId> {
 
 /// Applies a prepared transaction's writes. Cells whose elements no longer
 /// exist, or that no longer take the value (an element became a
-/// consolidation), are dropped the same way on every replica.
+/// consolidation), are dropped the same way on every replica. Whether a rule
+/// gives a cell its value or a lock holds it is not asked: the transaction
+/// was taken when it was prepared, and a replica that has rules or a lock set
+/// since before it applies the commit keeps the cells as the others do (see
+/// `validate_writes_as`).
 pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<Effect>) -> Result<()> {
     for w in &p.writes {
         let Ok(c) = model.cube(&w.cube).cloned() else { continue };
@@ -106,14 +110,14 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
                 }
             }
             let cell = CellWrite { coords, value: value.clone() };
-            if validate_writes(model, c.name(), std::slice::from_ref(&cell), w.add).is_ok() {
+            if validate_writes_as(model, c.name(), std::slice::from_ref(&cell), w.add, true).is_ok() {
                 cells.push(cell);
             }
         }
         if cells.is_empty() {
             continue;
         }
-        let (cube, writes) = validate_writes(model, c.name(), &cells, w.add)?;
+        let (cube, writes) = validate_writes_as(model, c.name(), &cells, w.add, true)?;
         effects.push(if w.add { Effect::Increments { cube, writes } } else { Effect::Writes { cube, writes } });
     }
     Ok(())

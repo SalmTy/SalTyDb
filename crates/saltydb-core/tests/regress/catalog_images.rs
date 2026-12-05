@@ -337,3 +337,86 @@ fn cells_written_before_rules_are_kept_by_a_node_that_has_the_rules_first() {
         }
     }
 }
+
+/// The same of a transaction over shards: its cells were taken when it was
+/// prepared, and a node that has rules or a lock set since before it applies
+/// the commit holds them as the node that applied it first does.
+#[test]
+fn cells_of_a_transaction_are_kept_by_a_node_that_has_the_rules_first() {
+    for lock in [false, true] {
+        let mut lead = Lead::new();
+        let named = |at: [&str; 2], v: f64| (at.iter().map(|s| s.to_string()).collect(), CellValue::Number(v));
+        let writes = vec![saltydb_core::ops::NamedCells {
+            cube: "C".into(),
+            cells: vec![named(["a", "v"], 5.0), named(["b", "v"], 7.0), named(["c", "w"], 2.5)],
+            add: false,
+        }];
+        for ops in [
+            vec![Op::PrepareTx { txid: "t1".into(), shard: 0, writes }],
+            vec![Op::CommitTx { txid: "t1".into(), shard: 0 }],
+        ] {
+            let write = ShardWrite { catalog_lsn: lead.db.last_lsn(), incarnations: Vec::new() };
+            let (lsn, at) = (lead.db.applied_lsn(Some(0)) + 1, lead.tick());
+            lead.db.apply_shard_entry(0, lsn, at, &write, &ops).unwrap().unwrap();
+            lead.fed.push(Record::Shard(0, lsn, at, write, ops));
+        }
+        match lock {
+            false => lead.catalog(vec![Op::SetRules {
+                cube: "C".into(),
+                rules: Some("['v'] = N: IF(!A @= 'a', STET, ['w'] * 10);".into()),
+            }]),
+            true => lead.catalog(vec![Op::SetLock {
+                target: saltydb_core::ops::LockTarget::Cube("C".into()),
+                owner: Some("ada".into()),
+            }]),
+        }
+        let node = two_shards();
+        for record in &lead.fed {
+            if let Record::Catalog(lsn, at, ops) = record {
+                node.apply_catalog_entry(*lsn, *at, ops).unwrap().unwrap();
+            }
+        }
+        for record in &lead.fed {
+            if let Record::Shard(shard, lsn, at, write, ops) = record {
+                node.apply_shard_entry(*shard, *lsn, *at, write, ops).unwrap().unwrap();
+            }
+        }
+        let held = |db: &Database| db.model().cube("C").unwrap().stored_cells_page(0, 100).unwrap().len();
+        assert_eq!((held(&lead.db), held(&node)), (3, 3), "lock {lock}");
+        for at in CELLS {
+            assert_eq!(cell(&node, "C", &at), cell(&lead.db, "C", &at), "lock {lock}: {at:?}");
+        }
+    }
+}
+
+/// And where an element of a written cell has become a total since: the
+/// node that has that change first leaves that cell out and keeps the
+/// entry's other cells, and holds what the node that took them in order
+/// holds. (It refused the whole entry.)
+#[test]
+fn cells_at_an_element_made_a_total_since_are_left_out_alone() {
+    let mut lead = Lead::new();
+    let shard = lead.db.model().cube("C").unwrap().shard();
+    let cells = [(["a", "v"], 5.0), (["b", "v"], 7.0), (["c", "w"], 2.5)]
+        .map(|(at, v)| CellWrite { coords: ids(&lead.db, "C", &at), value: CellValue::Number(v) });
+    lead.cells(shard, vec![Op::WriteCells { cube: "C".into(), cells: cells.to_vec() }]);
+    lead.catalog(elements("A", "", "a1", "a>a1"));
+    let node = two_shards();
+    for record in &lead.fed {
+        if let Record::Catalog(lsn, at, ops) = record {
+            node.apply_catalog_entry(*lsn, *at, ops).unwrap().unwrap();
+        }
+    }
+    for record in &lead.fed {
+        if let Record::Shard(shard, lsn, at, write, ops) = record {
+            let applied = node.apply_shard_entry(*shard, *lsn, *at, write, ops).unwrap();
+            assert!(applied.is_ok(), "an entry the leader took was refused: {applied:?}");
+        }
+    }
+    assert_eq!(num(&node, "C", &["b", "v"]), 7.0);
+    assert_eq!(num(&node, "C", &["c", "w"]), 2.5);
+    for at in CELLS {
+        assert_eq!(cell(&node, "C", &at), cell(&lead.db, "C", &at), "{at:?}");
+    }
+    assert_eq!(num(&node, "C", &["Tot", "v"]), num(&lead.db, "C", &["Tot", "v"]));
+}
