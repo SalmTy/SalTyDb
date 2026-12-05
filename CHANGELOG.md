@@ -6,6 +6,14 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Changed
+
+- MDX: a query's tokens are made as the parser asks for them, from the bytes of the text,
+  instead of all at once from a copy of it. Parsing a query that names 400,000 members
+  (13 MB) takes 98 MB beside the text, down from 313 MB, and 260 ms, down from 368 ms; a
+  small query parses in the time it did. What is refused, and the words it is refused with,
+  are unchanged.
+
 ## 0.9.0-beta.20
 
 2026-12-05

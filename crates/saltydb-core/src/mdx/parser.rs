@@ -19,125 +19,167 @@ fn syntax(msg: impl Into<String>) -> Error {
     Error::Invalid(format!("MDX syntax error: {}", msg.into()))
 }
 
+/// The tokens of a text, each made when it is asked for: from the bytes of
+/// the text, with nothing kept of what was read. (The text was copied a
+/// character to four bytes and listed whole as tokens before the first was
+/// parsed: a query naming 400,000 members, 13 MB, took 313 MB beside its text
+/// to parse, of which its tree is 98 MB.)
+struct Lexer<'a> {
+    src: &'a str,
+    /// Where the next token is looked for, in bytes.
+    at: usize,
+    /// The same counted in characters: what a message says a position is.
+    chars: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(src: &'a str) -> Self {
+        Lexer { src, at: 0, chars: 0 }
+    }
+
+    /// The character at a place in the text. (Nearly all of a query is
+    /// ASCII: a byte of it is its character.)
+    #[inline]
+    fn char_at(&self, at: usize) -> Option<char> {
+        match self.src.as_bytes().get(at) {
+            Some(b) if b.is_ascii() => Some(char::from(*b)),
+            Some(_) => self.src[at..].chars().next(),
+            None => None,
+        }
+    }
+
+    #[inline]
+    fn cur(&self) -> Option<char> {
+        self.char_at(self.at)
+    }
+
+    #[inline]
+    fn second(&self) -> Option<char> {
+        self.char_at(self.at + self.cur()?.len_utf8())
+    }
+
+    #[inline]
+    fn bump(&mut self) {
+        if let Some(c) = self.cur() {
+            self.at += c.len_utf8();
+            self.chars += 1;
+        }
+    }
+
+    /// The next token and the position of its first character; `None` at
+    /// the end of the text.
+    fn next(&mut self) -> Result<Option<(usize, Tok)>> {
+        const SYMS: [&str; 20] =
+            ["<>", "<=", ">=", "||", "(", ")", "{", "}", ",", ".", ":", "+", "-", "*", "/", "^", "=", "<", ">", "&"];
+        loop {
+            let Some(ch) = self.cur() else { return Ok(None) };
+            if ch.is_whitespace() {
+                self.bump();
+                continue;
+            }
+            // Comments: -- ..., // ..., /* ... */
+            let next = self.second();
+            if (ch == '-' && next == Some('-')) || (ch == '/' && next == Some('/')) {
+                while self.cur().is_some_and(|c| c != '\n') {
+                    self.bump();
+                }
+                continue;
+            }
+            if ch == '/' && next == Some('*') {
+                self.bump();
+                self.bump();
+                match self.src[self.at..].find("*/") {
+                    Some(end) => {
+                        self.chars += self.src[self.at..self.at + end].chars().count() + 2;
+                        self.at += end + 2;
+                    }
+                    None => {
+                        self.chars += self.src[self.at..].chars().count();
+                        self.at = self.src.len();
+                    }
+                }
+                continue;
+            }
+            let (start, from) = (self.chars, self.at);
+            if ch == '[' || ch == '\'' || ch == '"' {
+                // (A closing character twice is the character once.)
+                let q = if ch == '[' { ']' } else { ch };
+                let mut s = String::new();
+                self.bump();
+                loop {
+                    match self.cur() {
+                        None if ch == '[' => return Err(syntax(format!("unterminated identifier at {start}"))),
+                        None => return Err(syntax(format!("unterminated string at {start}"))),
+                        Some(x) if x == q => {
+                            self.bump();
+                            if self.cur() != Some(q) {
+                                break;
+                            }
+                            s.push(q);
+                            self.bump();
+                        }
+                        Some(_) => {
+                            // (Up to the next closing character at once.)
+                            let rest = &self.src[self.at..];
+                            let run = rest.find(q).unwrap_or(rest.len());
+                            s.push_str(&rest[..run]);
+                            self.chars += rest[..run].chars().count();
+                            self.at += run;
+                        }
+                    }
+                }
+                let tok = if ch == '[' { Tok::Bracketed(s) } else { Tok::Str(s, ch == '\x27') };
+                return Ok(Some((start, tok)));
+            }
+            if ch.is_ascii_digit() || (ch == '.' && next.is_some_and(|d| d.is_ascii_digit())) {
+                while self.cur().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+                    self.bump();
+                }
+                if matches!(self.cur(), Some('e' | 'E')) {
+                    // (All of an exponent is ASCII: looked at as bytes.)
+                    let b = &self.src.as_bytes()[self.at + 1..];
+                    let sign = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+                    let digits = b[sign..].iter().take_while(|d| d.is_ascii_digit()).count();
+                    if digits > 0 {
+                        self.at += 1 + sign + digits;
+                        self.chars += 1 + sign + digits;
+                    }
+                }
+                let text = &self.src[from..self.at];
+                let n = text.parse().map_err(|_| syntax(format!("bad number {text}")))?;
+                return Ok(Some((start, Tok::Num(n))));
+            }
+            if ch.is_alphabetic() || ch == '_' || ch == '$' || ch == '@' {
+                // (The first character is the word's whatever follows: an `@`,
+                // which no word goes on with, was looked at again and again,
+                // a word of nothing listed each time until memory ran out.)
+                self.bump();
+                while self.cur().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                    self.bump();
+                }
+                return Ok(Some((start, Tok::Word(self.src[from..self.at].to_string()))));
+            }
+            // (Two-character symbols first; all symbols are ASCII.)
+            if let Some(s) = SYMS.iter().find(|s| {
+                let b = s.as_bytes();
+                ch == char::from(b[0]) && (b.len() == 1 || next == Some(char::from(b[1])))
+            }) {
+                self.at += s.len();
+                self.chars += s.len();
+                return Ok(Some((start, Tok::Sym(s))));
+            }
+            return Err(syntax(format!("unexpected character '{ch}' at position {start}")));
+        }
+    }
+}
+
+/// Every token of a text.
+#[cfg(test)]
 fn lex(src: &str) -> Result<Vec<(usize, Tok)>> {
-    let c: Vec<char> = src.chars().collect();
+    let mut lexer = Lexer::new(src);
     let mut out = Vec::new();
-    let mut i = 0;
-    const SYMS: [&str; 20] =
-        ["<>", "<=", ">=", "||", "(", ")", "{", "}", ",", ".", ":", "+", "-", "*", "/", "^", "=", "<", ">", "&"];
-    while i < c.len() {
-        let ch = c[i];
-        if ch.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        // Comments: -- ..., // ..., /* ... */
-        if (ch == '-' && c.get(i + 1) == Some(&'-')) || (ch == '/' && c.get(i + 1) == Some(&'/')) {
-            while i < c.len() && c[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '/' && c.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-            continue;
-        }
-        let start = i;
-        if ch == '[' {
-            let mut s = String::new();
-            i += 1;
-            loop {
-                match c.get(i) {
-                    None => return Err(syntax(format!("unterminated identifier at {start}"))),
-                    Some(']') if c.get(i + 1) == Some(&']') => {
-                        s.push(']');
-                        i += 2;
-                    }
-                    Some(']') => {
-                        i += 1;
-                        break;
-                    }
-                    Some(x) => {
-                        s.push(*x);
-                        i += 1;
-                    }
-                }
-            }
-            out.push((start, Tok::Bracketed(s)));
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            let q = ch;
-            let mut s = String::new();
-            i += 1;
-            loop {
-                match c.get(i) {
-                    None => return Err(syntax(format!("unterminated string at {start}"))),
-                    Some(x) if *x == q && c.get(i + 1) == Some(&q) => {
-                        s.push(q);
-                        i += 2;
-                    }
-                    Some(x) if *x == q => {
-                        i += 1;
-                        break;
-                    }
-                    Some(x) => {
-                        s.push(*x);
-                        i += 1;
-                    }
-                }
-            }
-            out.push((start, Tok::Str(s, q == '\x27')));
-            continue;
-        }
-        if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
-            while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
-                i += 1;
-            }
-            if i < c.len() && (c[i] == 'e' || c[i] == 'E') {
-                let save = i;
-                i += 1;
-                if i < c.len() && (c[i] == '+' || c[i] == '-') {
-                    i += 1;
-                }
-                if i < c.len() && c[i].is_ascii_digit() {
-                    while i < c.len() && c[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                } else {
-                    i = save;
-                }
-            }
-            let text: String = c[start..i].iter().collect();
-            out.push((start, Tok::Num(text.parse().map_err(|_| syntax(format!("bad number {text}")))?)));
-            continue;
-        }
-        if ch.is_alphabetic() || ch == '_' || ch == '$' || ch == '@' {
-            // (The first character is the word's whatever follows: an `@`,
-            // which no word goes on with, was looked at again and again,
-            // a word of nothing listed each time until memory ran out.)
-            i += 1;
-            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$') {
-                i += 1;
-            }
-            out.push((start, Tok::Word(c[start..i].iter().collect())));
-            continue;
-        }
-        // (Two-character symbols first; all symbols are ASCII.)
-        let next = c.get(i + 1).copied();
-        if let Some(s) = SYMS.iter().find(|s| {
-            let b = s.as_bytes();
-            ch == char::from(b[0]) && (b.len() == 1 || next == Some(char::from(b[1])))
-        }) {
-            out.push((start, Tok::Sym(s)));
-            i += s.len();
-            continue;
-        }
-        return Err(syntax(format!("unexpected character '{ch}' at position {start}")));
+    while let Some(token) = lexer.next()? {
+        out.push(token);
     }
     Ok(out)
 }
@@ -195,9 +237,18 @@ const CELL_PROPERTIES: [&str; 16] = [
     "VALUE",
 ];
 
-struct P {
-    t: Vec<(usize, Tok)>,
-    i: usize,
+/// How many tokens the parser looks at before it takes one (the next and
+/// two after it).
+const AHEAD: usize = 3;
+
+struct P<'a> {
+    lexer: Lexer<'a>,
+    /// The tokens not taken yet that were read: `AHEAD` of them, fewer at
+    /// the end of the text or before what the lexer refused.
+    t: std::collections::VecDeque<(usize, Tok)>,
+    /// What the lexer refused: the text ends there for the parser, and the
+    /// refusal is the answer whatever the parser made of the rest.
+    refused: Option<Error>,
     /// How deep the expression being read is nested.
     depth: usize,
     /// How many operators deep the expression just read is: the operators
@@ -219,17 +270,64 @@ const MAX_NESTING: usize = 512;
 /// take the thread's stack.
 const MAX_CHAIN: usize = 500;
 
-impl P {
+impl<'a> P<'a> {
+    fn new(src: &'a str) -> Self {
+        let mut p = P {
+            lexer: Lexer::new(src),
+            t: std::collections::VecDeque::with_capacity(AHEAD),
+            refused: None,
+            depth: 0,
+            height: 0,
+        };
+        p.fill();
+        p
+    }
+
+    fn fill(&mut self) {
+        while self.t.len() < AHEAD && self.refused.is_none() {
+            match self.lexer.next() {
+                Ok(Some(token)) => self.t.push_back(token),
+                Ok(None) => break,
+                Err(e) => self.refused = Some(e),
+            }
+        }
+    }
+
+    /// Takes the next token.
+    fn bump(&mut self) -> Option<Tok> {
+        let taken = self.t.pop_front().map(|(_, t)| t);
+        self.fill();
+        taken
+    }
+
+    /// What was parsed, unless the lexer refuses the text anywhere: also
+    /// after the place the parser stopped at, as when the tokens were all
+    /// made first.
+    fn checked<T>(mut self, parsed: Result<T>) -> Result<T> {
+        while self.refused.is_none() {
+            match self.lexer.next() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => self.refused = Some(e),
+            }
+        }
+        match self.refused {
+            Some(e) => Err(e),
+            None => parsed,
+        }
+    }
+
     fn peek(&self) -> Option<&Tok> {
-        self.t.get(self.i).map(|(_, t)| t)
+        self.t.front().map(|(_, t)| t)
     }
 
     fn peek_at(&self, n: usize) -> Option<&Tok> {
-        self.t.get(self.i + n).map(|(_, t)| t)
+        debug_assert!(n < AHEAD);
+        self.t.get(n).map(|(_, t)| t)
     }
 
     fn pos(&self) -> String {
-        match self.t.get(self.i) {
+        match self.t.front() {
             Some((p, _)) => format!("position {p}"),
             None => "end of query".into(),
         }
@@ -245,7 +343,7 @@ impl P {
 
     fn eat_word(&mut self, w: &str) -> bool {
         if self.is_word(w) {
-            self.i += 1;
+            self.bump();
             true
         } else {
             false
@@ -254,7 +352,7 @@ impl P {
 
     fn eat_sym(&mut self, s: &str) -> bool {
         if self.is_sym(s) {
-            self.i += 1;
+            self.bump();
             true
         } else {
             false
@@ -278,23 +376,21 @@ impl P {
     }
 
     fn id_part(&mut self) -> Result<IdPart> {
-        match self.t.get(self.i).map(|(_, t)| t.clone()) {
-            Some(Tok::Bracketed(n)) => {
-                self.i += 1;
-                Ok(IdPart { name: n, bracketed: true })
-            }
-            Some(Tok::Word(n)) => {
-                self.i += 1;
-                Ok(IdPart { name: n, bracketed: false })
-            }
-            _ => Err(syntax(format!("expected an identifier at {}", self.pos()))),
+        // (The name is taken, not copied.)
+        if !matches!(self.peek(), Some(Tok::Bracketed(_) | Tok::Word(_))) {
+            return Err(syntax(format!("expected an identifier at {}", self.pos())));
+        }
+        match self.bump() {
+            Some(Tok::Bracketed(name)) => Ok(IdPart { name, bracketed: true }),
+            Some(Tok::Word(name)) => Ok(IdPart { name, bracketed: false }),
+            _ => unreachable!("looked at above"),
         }
     }
 
     fn id_path(&mut self) -> Result<Vec<IdPart>> {
         let mut parts = vec![self.id_part()?];
         while self.is_sym(".") && matches!(self.peek_at(1), Some(Tok::Bracketed(_) | Tok::Word(_))) {
-            self.i += 1;
+            self.bump();
             parts.push(self.id_part()?);
         }
         Ok(parts)
@@ -342,7 +438,7 @@ impl P {
         if !self.is_word("FROM") {
             loop {
                 let non_empty = if self.is_word("NON") {
-                    self.i += 1;
+                    self.bump();
                     self.expect_word("EMPTY")?;
                     true
                 } else {
@@ -350,7 +446,7 @@ impl P {
                 };
                 let ignore_bad_tuples = self.is_word("TM1IGNORE_BADTUPLES");
                 if ignore_bad_tuples {
-                    self.i += 1;
+                    self.bump();
                 }
                 let set = self.expr()?;
                 let properties = self.dimension_properties()?;
@@ -408,7 +504,7 @@ impl P {
         if self.is_word("DIMENSION")
             && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("PROPERTIES"))
         {
-            self.i += 1;
+            self.bump();
         } else if !self.is_word("PROPERTIES") {
             return Ok(None);
         }
@@ -436,7 +532,7 @@ impl P {
                     _ => true,
                 };
                 if followed_by_kw {
-                    self.i += 1;
+                    self.bump();
                     return parse_expression(&s);
                 }
             }
@@ -445,8 +541,8 @@ impl P {
     }
 
     fn axis_name(&mut self) -> Result<usize> {
-        let t = self.t.get(self.i).map(|(_, t)| t.clone());
-        self.i += 1;
+        let t = self.peek().cloned();
+        self.bump();
         Ok(match t {
             Some(Tok::Num(n)) => n as usize,
             Some(Tok::Word(w)) => match w.to_ascii_uppercase().as_str() {
@@ -457,11 +553,11 @@ impl P {
                 "CHAPTERS" => 4,
                 "AXIS" => {
                     self.expect_sym("(")?;
-                    let n = match self.t.get(self.i).map(|(_, t)| t.clone()) {
+                    let n = match self.peek().cloned() {
                         Some(Tok::Num(n)) => n as usize,
                         _ => return Err(syntax("AXIS() expects a number")),
                     };
-                    self.i += 1;
+                    self.bump();
                     self.expect_sym(")")?;
                     n
                 }
@@ -557,7 +653,7 @@ impl P {
             Some(Tok::Sym(">=")) => BinOp::Ge,
             _ => return Ok(l),
         };
-        self.i += 1;
+        self.bump();
         Ok(Expr::Binary { op, left: Box::new(l), right: Box::new(self.right(&mut h, Self::add)?) })
     }
 
@@ -571,7 +667,7 @@ impl P {
                 Some(Tok::Sym("||")) | Some(Tok::Sym("&")) => BinOp::Concat,
                 _ => break,
             };
-            self.i += 1;
+            self.bump();
             l = Expr::Binary { op, left: Box::new(l), right: Box::new(self.right(&mut h, Self::mul)?) };
         }
         Ok(l)
@@ -597,7 +693,7 @@ impl P {
                 Some(Tok::Sym("/")) => BinOp::Div,
                 _ => break,
             };
-            self.i += 1;
+            self.bump();
             l = Expr::Binary { op, left: Box::new(l), right: Box::new(self.right(&mut h, Self::pow)?) };
         }
         Ok(l)
@@ -645,7 +741,7 @@ impl P {
     fn postfix(&mut self) -> Result<Expr> {
         let mut e = self.primary()?;
         while self.is_sym(".") {
-            self.i += 1;
+            self.bump();
             // `[cube].(tuple)`
             if self.is_sym("(") {
                 let (database, cube) = match &e {
@@ -683,18 +779,18 @@ impl P {
     }
 
     fn primary(&mut self) -> Result<Expr> {
-        let t = self.t.get(self.i).map(|(_, t)| t.clone());
+        let t = self.peek().cloned();
         match t {
             Some(Tok::Num(n)) => {
-                self.i += 1;
+                self.bump();
                 Ok(Expr::Number(n))
             }
             Some(Tok::Str(s, _)) => {
-                self.i += 1;
+                self.bump();
                 Ok(Expr::Str(s))
             }
             Some(Tok::Sym("(")) => {
-                self.i += 1;
+                self.bump();
                 // `()`: the empty tuple (an axis without dimensions).
                 if self.eat_sym(")") {
                     return Ok(Expr::Tuple(Vec::new()));
@@ -707,7 +803,7 @@ impl P {
                 Ok(if items.len() == 1 { items.pop().unwrap() } else { Expr::Tuple(items) })
             }
             Some(Tok::Sym("{")) => {
-                self.i += 1;
+                self.bump();
                 let mut items = Vec::new();
                 if !self.is_sym("}") {
                     loop {
@@ -721,11 +817,11 @@ impl P {
                 Ok(Expr::Set(items))
             }
             Some(Tok::Word(w)) if w.eq_ignore_ascii_case("NULL") => {
-                self.i += 1;
+                self.bump();
                 Ok(Expr::Null)
             }
             Some(Tok::Word(w)) if w.eq_ignore_ascii_case("CASE") => {
-                self.i += 1;
+                self.bump();
                 let operand = if self.is_word("WHEN") { None } else { Some(Box::new(self.expr()?)) };
                 let mut whens = Vec::new();
                 while self.eat_word("WHEN") {
@@ -738,7 +834,7 @@ impl P {
                 Ok(Expr::Case { operand, whens, otherwise })
             }
             Some(Tok::Word(w)) if matches!(self.peek_at(1), Some(Tok::Sym("("))) => {
-                self.i += 1;
+                self.bump();
                 let args = self.args()?;
                 Ok(Expr::Call { name: w.into(), args })
             }
@@ -749,14 +845,14 @@ impl P {
                 while self.is_sym(".") {
                     match self.peek_at(1) {
                         Some(Tok::Bracketed(_)) => {
-                            self.i += 1;
+                            self.bump();
                             parts.push(self.id_part()?);
                         }
                         Some(Tok::Word(w))
                             if !PROPERTIES.contains(&w.to_ascii_lowercase().as_str())
                                 && !matches!(self.peek_at(2), Some(Tok::Sym("("))) =>
                         {
-                            self.i += 1;
+                            self.bump();
                             parts.push(self.id_part()?);
                         }
                         _ => break,
@@ -771,18 +867,19 @@ impl P {
 
 /// Parses a complete MDX `SELECT` statement.
 pub fn parse_query(src: &str) -> Result<Query> {
-    let mut p = P { t: lex(src)?, i: 0, depth: 0, height: 0 };
-    p.query()
+    let mut p = P::new(src);
+    let parsed = p.query();
+    p.checked(parsed)
 }
 
 /// Parses a standalone MDX expression (e.g. a set expression).
 pub fn parse_expression(src: &str) -> Result<Expr> {
-    let mut p = P { t: lex(src)?, i: 0, depth: 0, height: 0 };
-    let e = p.expr()?;
-    if p.peek().is_some() {
-        return Err(syntax(format!("unexpected input at {}", p.pos())));
-    }
-    Ok(e)
+    let mut p = P::new(src);
+    let parsed = p.expr().and_then(|e| match p.peek() {
+        Some(_) => Err(syntax(format!("unexpected input at {}", p.pos()))),
+        None => Ok(e),
+    });
+    p.checked(parsed)
 }
 
 #[cfg(test)]
@@ -813,6 +910,195 @@ mod tests {
             let _ = parse_expression(&text);
             let _ = parse_query(&format!("SELECT {{{text}}} ON 0 FROM [c]"));
         }
+    }
+
+    /// The tokens of a text made all at once from its characters, as they
+    /// were before they were made one at a time: what the lexer is held to.
+    fn lex_whole(src: &str) -> Result<Vec<(usize, Tok)>> {
+        let c: Vec<char> = src.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        const SYMS: [&str; 20] =
+            ["<>", "<=", ">=", "||", "(", ")", "{", "}", ",", ".", ":", "+", "-", "*", "/", "^", "=", "<", ">", "&"];
+        while i < c.len() {
+            let ch = c[i];
+            if ch.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            // Comments: -- ..., // ..., /* ... */
+            if (ch == '-' && c.get(i + 1) == Some(&'-')) || (ch == '/' && c.get(i + 1) == Some(&'/')) {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if ch == '/' && c.get(i + 1) == Some(&'*') {
+                i += 2;
+                while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            let start = i;
+            if ch == '[' {
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    match c.get(i) {
+                        None => return Err(syntax(format!("unterminated identifier at {start}"))),
+                        Some(']') if c.get(i + 1) == Some(&']') => {
+                            s.push(']');
+                            i += 2;
+                        }
+                        Some(']') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(x) => {
+                            s.push(*x);
+                            i += 1;
+                        }
+                    }
+                }
+                out.push((start, Tok::Bracketed(s)));
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                let q = ch;
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    match c.get(i) {
+                        None => return Err(syntax(format!("unterminated string at {start}"))),
+                        Some(x) if *x == q && c.get(i + 1) == Some(&q) => {
+                            s.push(q);
+                            i += 2;
+                        }
+                        Some(x) if *x == q => {
+                            i += 1;
+                            break;
+                        }
+                        Some(x) => {
+                            s.push(*x);
+                            i += 1;
+                        }
+                    }
+                }
+                out.push((start, Tok::Str(s, q == '\x27')));
+                continue;
+            }
+            if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+                while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
+                    i += 1;
+                }
+                if i < c.len() && (c[i] == 'e' || c[i] == 'E') {
+                    let save = i;
+                    i += 1;
+                    if i < c.len() && (c[i] == '+' || c[i] == '-') {
+                        i += 1;
+                    }
+                    if i < c.len() && c[i].is_ascii_digit() {
+                        while i < c.len() && c[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    } else {
+                        i = save;
+                    }
+                }
+                let text: String = c[start..i].iter().collect();
+                out.push((start, Tok::Num(text.parse().map_err(|_| syntax(format!("bad number {text}")))?)));
+                continue;
+            }
+            if ch.is_alphabetic() || ch == '_' || ch == '$' || ch == '@' {
+                // (The first character is the word's whatever follows: an `@`,
+                // which no word goes on with, was looked at again and again,
+                // a word of nothing listed each time until memory ran out.)
+                i += 1;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$') {
+                    i += 1;
+                }
+                out.push((start, Tok::Word(c[start..i].iter().collect())));
+                continue;
+            }
+            // (Two-character symbols first; all symbols are ASCII.)
+            let next = c.get(i + 1).copied();
+            if let Some(s) = SYMS.iter().find(|s| {
+                let b = s.as_bytes();
+                ch == char::from(b[0]) && (b.len() == 1 || next == Some(char::from(b[1])))
+            }) {
+                out.push((start, Tok::Sym(s)));
+                i += s.len();
+                continue;
+            }
+            return Err(syntax(format!("unexpected character '{ch}' at position {start}")));
+        }
+        Ok(out)
+    }
+
+    /// The tokens made one at a time are the tokens made at once, with the
+    /// same positions (counted in characters, also after letters of several
+    /// bytes), and a text refused is refused with the same words.
+    #[test]
+    fn tokens_made_as_asked_for_are_the_tokens_made_at_once() {
+        let same = |text: &str| match (lex(text), lex_whole(text)) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "{text:?}"),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{text:?}"),
+            (a, b) => panic!("{text:?}: {a:?} against {b:?}"),
+        };
+        for text in [
+            "SELECT {[a].[b]]c], [\u{e9}t\u{e9}].[\u{2603}]} ON 0 FROM [c] -- end",
+            "\u{e9} /* \u{2603} */ 'it''s' \"a\"\"b\" 1.5e+3 2e 3e- .5 1..2 <> <= || x$y @z // \u{e9}\n+",
+            "/* never closed \u{e9}",
+            "/*/ [a",
+            "\u{e9} 'open",
+            "\u{2603}\u{2603} [open]]",
+            "a \u{e9}\u{e9} #",
+            "1e5.e 12.3.4 9e99999",
+        ] {
+            same(text);
+        }
+        let alphabet: Vec<char> = "@$_.[]{}()'\"!,;:*/+-<>=&|^%#~?\\ \t\n09eEaZ\u{e9}\u{2603}\u{0}".chars().collect();
+        let mut seed = 0x0BAD_5EED_1234_5678u64;
+        for _ in 0..40_000 {
+            let mut text = String::new();
+            for _ in 0..1 + seed % 30 {
+                seed = crate::xorshift(seed);
+                text.push(alphabet[(seed % alphabet.len() as u64) as usize]);
+            }
+            same(&text);
+        }
+    }
+
+    /// What the lexer refuses is the answer wherever it is in the text: also
+    /// after a place the parser refuses first, as when every token was made
+    /// before any was parsed.
+    #[test]
+    fn a_character_refused_is_said_before_what_the_parser_refuses() {
+        let said = |text: &str| parse_query(text).unwrap_err().to_string();
+        assert!(said("SELECT ) ON 0 FROM [c] WHERE #").contains("unexpected character '#' at position 29"));
+        assert!(said("SELECT {[a]} ON 0 FROM [c] [open").contains("unterminated identifier at 27"));
+        assert!(said("SELECT {[\u{e9}]} ON 0 FROM [c] WHERE ~").contains("unexpected character '~' at position 33"));
+        assert!(parse_expression("{[a]} } 'open").unwrap_err().to_string().contains("unterminated string at 8"));
+        // (And without one, what the parser refuses.)
+        assert!(said("SELECT ) ON 0 FROM [c]").contains("position 7"));
+    }
+
+    /// The parser holds the tokens it looks at and no more, however long
+    /// the text.
+    #[test]
+    fn the_parser_holds_a_few_tokens_of_a_long_text() {
+        let names: Vec<String> = (0..5_000).map(|i| format!("[d].[h].[e{i}]")).collect();
+        let text = format!("{{{}}}", names.join(","));
+        let mut p = P::new(&text);
+        let mut most = p.t.len();
+        while p.bump().is_some() {
+            most = most.max(p.t.len());
+        }
+        assert_eq!(most, AHEAD);
+        let Expr::Set(members) = parse_expression(&text).unwrap() else { panic!("a set") };
+        assert_eq!(members.len(), 5_000);
     }
 
     #[test]
