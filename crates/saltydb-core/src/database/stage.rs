@@ -1649,6 +1649,7 @@ pub(super) fn validate_writes_as(
         })
     };
     let mut out = Vec::with_capacity(cells.len());
+    let mut skipped = 0usize;
     for cell in cells {
         if cell.coords.len() != dims.len() {
             return Err(Error::WrongArity { expected: dims.len(), got: cell.coords.len() });
@@ -1709,7 +1710,13 @@ pub(super) fn validate_writes_as(
         let value = match value {
             Ok(value) => value,
             Err(e) if accepted => {
-                super::left_out(format!("a cell of '{}': {e}", cube.name()));
+                // (Said once for the cells of a write: a load of a million
+                // cells at such elements is not a million lines made under
+                // one lock.)
+                if skipped == 0 {
+                    super::left_out(format!("cells of '{}', the first: {e}", cube.name()));
+                }
+                skipped += 1;
                 continue;
             }
             Err(e) => return Err(e),

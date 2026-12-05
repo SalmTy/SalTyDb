@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.20
+
+2026-12-05
+
 ### Fixed
 
 - Clusters: a node that applied a rule change (or a lock) before a cell write the leader had
