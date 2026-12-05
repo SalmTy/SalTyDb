@@ -60,3 +60,85 @@ pub fn xorshift(mut seed: u64) -> u64 {
     seed ^= seed << 17;
     seed
 }
+
+/// Bytes changed at random, the same on every run from one seed (which is
+/// moved on): one to three of a byte changed, a stretch taken out, a
+/// stretch written twice, bytes put in, the end cut off. What the tests
+/// give the readers of files that may be damaged.
+#[doc(hidden)]
+pub fn garbled(seed: &mut u64, bytes: &[u8]) -> Vec<u8> {
+    let mut next = |below: usize| {
+        *seed = xorshift(*seed);
+        (*seed % below.max(1) as u64) as usize
+    };
+    let mut out = bytes.to_vec();
+    for _ in 0..1 + next(3) {
+        if out.is_empty() {
+            out.push(next(256) as u8);
+            continue;
+        }
+        let at = next(out.len());
+        let len = (1 + next(16)).min(out.len() - at);
+        match next(5) {
+            0 => out[at] ^= 1 << next(8),
+            1 => drop(out.drain(at..at + len)),
+            2 => {
+                let again = out[at..at + len].to_vec();
+                out.splice(at..at, again);
+            }
+            3 => {
+                let put: Vec<u8> = (0..len).map(|_| next(256) as u8).collect();
+                out.splice(at..at, put);
+            }
+            _ => out.truncate(at),
+        }
+    }
+    out
+}
+
+/// A text changed at random, word by word and sign by sign, the same on
+/// every run from one seed (which is moved on): one to three of a word or
+/// sign taken out, written twice, exchanged with another, replaced by a
+/// sign, or written some thousand times over (what is nested then is
+/// nested deep). What the tests give the parsers.
+#[doc(hidden)]
+pub fn garbled_text(seed: &mut u64, text: &str) -> String {
+    const SIGNS: &[&str] = &[
+        "(", ")", "[", "]", "{", "}", "'", "\"", ",", ";", ".", "!", "@", "$", "&", "|", "~", "%", "\\", "/", "*", "+",
+        "-", "<", ">", "=", ":", "#", "^", "?", " ", "\n", "0", "9e999", "-0", "\u{e9}", "\u{2603}", "\u{0}",
+    ];
+    let mut next = |below: usize| {
+        *seed = xorshift(*seed);
+        (*seed % below.max(1) as u64) as usize
+    };
+    // Words (letters, digits, `_`) and single signs.
+    let mut parts: Vec<String> = Vec::new();
+    for c in text.chars() {
+        let word = c.is_alphanumeric() || c == '_';
+        match parts.last_mut() {
+            Some(last) if word && last.chars().all(|l| l.is_alphanumeric() || l == '_') => last.push(c),
+            _ => parts.push(c.to_string()),
+        }
+    }
+    for _ in 0..1 + next(3) {
+        if parts.is_empty() {
+            parts.push(SIGNS[next(SIGNS.len())].to_string());
+            continue;
+        }
+        let at = next(parts.len());
+        match next(16) {
+            0..=3 => drop(parts.remove(at)),
+            4..=6 => parts.insert(at, parts[at].clone()),
+            7..=9 => {
+                let other = next(parts.len());
+                parts.swap(at, other);
+            }
+            10..=14 => parts[at] = SIGNS[next(SIGNS.len())].to_string(),
+            // (A word that is long already is not made longer: a text
+            // changed twice stays some tens of thousands of characters.)
+            _ if parts[at].len() <= 16 => parts[at] = parts[at].repeat(500 + next(3000)),
+            _ => drop(parts.remove(at)),
+        }
+    }
+    parts.concat()
+}

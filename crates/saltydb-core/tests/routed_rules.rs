@@ -277,3 +277,40 @@ fn the_cubes_of_other_nodes_are_asked_for_together() {
     assert!(router.trips.load(SeqCst) >= 2, "a request for each cube");
     assert_eq!(router.most_under_way.load(SeqCst), 2, "both under way at once");
 }
+
+/// Work handed to another thread runs without its thread's router. Where
+/// nothing was asked of the router first (whether the cubes read are on
+/// this node), a rule's read of another cube there is refused: it would
+/// read this node's copy of a cube that another node may hold. (It read
+/// the copy, without a sign.) Work that comes from no router reads as a
+/// database on its own does.
+#[test]
+fn a_rule_on_another_thread_does_not_read_a_cube_it_cannot_place() {
+    let (_d, db) = build();
+    let model = db.model();
+    let big = model.cube("Big").unwrap();
+    let cell = model.resolve(big, &["e3".into(), "e0".into(), "Revenue".into()]).unwrap();
+    let alone = model.read_cell(big, &cell).unwrap();
+    assert!(matches!(alone, CellValue::Number(x) if x > 0.0), "{alone:?}");
+    let on_another_thread = |carried: saltydb_core::context::Carried| {
+        std::thread::scope(|s| s.spawn(|| carried.run(|| model.read_cell(big, &cell))).join())
+    };
+    // From a thread without a router: read.
+    let carried = saltydb_core::context::Carried::capture();
+    assert_eq!(on_another_thread(carried).unwrap().unwrap(), alone);
+    // From under a router that was asked nothing: refused (in a build
+    // with assertions, loudly).
+    let router = Router::of(&["Rates"]);
+    let carried = rules::with_router(&router, saltydb_core::context::Carried::capture);
+    let read = on_another_thread(carried);
+    assert!(read.is_err() || read.as_ref().is_ok_and(|r| r.is_err()), "{read:?}");
+    assert_eq!(router.asked(), 0);
+    // The reads of a query under the router go on as they did: the paths
+    // that hand work over ask first.
+    let (values, _) = read_under(&model, &router);
+    assert!(values.iter().all(|v| matches!(v, CellValue::Number(x) if *x > 0.0)));
+}
+
+fn read_under(model: &Model, router: &Router) -> (Vec<CellValue>, rules::stats::Stats) {
+    read(model, &totals(model), Some(router))
+}

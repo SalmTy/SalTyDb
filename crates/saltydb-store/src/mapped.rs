@@ -237,3 +237,60 @@ impl<T: Plain> Buf<T> {
         self.vec_mut().extend_from_slice(s);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes of plain values are theirs, of each kind, and an array on
+    /// the heap is read and grown as a vector is. (Also what Miri runs of
+    /// this module: it maps no files.)
+    #[test]
+    fn plain_values_as_bytes_and_arrays_on_the_heap() {
+        assert_eq!(bytes_of(&[1u8, 2, 3]), [1, 2, 3]);
+        assert_eq!(bytes_of(&[0x0403_0201u32, 0x0807_0605]), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(bytes_of(&[1u64 << 56]), [0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(bytes_of(&[1u128 << 120])[15], 1);
+        assert_eq!(bytes_of(&[1.0f64]), 1.0f64.to_le_bytes());
+        assert!(bytes_of::<u64>(&[]).is_empty());
+        let mut buf: Buf<u32> = vec![1, 2, 3].into();
+        assert!(!buf.is_mapped());
+        buf.push(4);
+        buf.extend_from_slice(&[5, 6]);
+        buf.reserve(100);
+        buf.shrink_to_fit();
+        assert_eq!(&buf[..], [1, 2, 3, 4, 5, 6]);
+        assert_eq!(format!("{buf:?}"), "Vec[6]");
+        assert!(Buf::<f64>::default().is_empty());
+    }
+
+    /// An array of a mapped file is the file's bytes at its place, and is
+    /// refused where it does not fit, is not whole values or is not
+    /// aligned; grown, it is copied to the heap first.
+    #[cfg(not(miri))]
+    #[test]
+    fn arrays_of_a_mapped_file() {
+        let dir = std::env::temp_dir().join(format!("saltydb-mapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("values");
+        let values: Vec<u64> = (1..=8).collect();
+        std::fs::write(&path, bytes_of(&values)).unwrap();
+        {
+            let map = Arc::new(Mapping::open(&path).unwrap());
+            let mut all = Buf::<u64>::mapped(&map, 0, 64).unwrap();
+            assert!(all.is_mapped());
+            assert_eq!(&all[..], &values[..]);
+            assert_eq!(&Buf::<u64>::mapped(&map, 16, 16).unwrap()[..], [3, 4]);
+            assert!(Buf::<u64>::mapped(&map, 0, 0).is_some_and(|b| b.is_empty() && !b.is_mapped()));
+            // Past the end, half a value, off its alignment.
+            assert!(Buf::<u64>::mapped(&map, 8, 64).is_none());
+            assert!(Buf::<u64>::mapped(&map, 0, 12).is_none());
+            assert!(Buf::<u64>::mapped(&map, 4, 8).is_none());
+            assert!(Buf::<u64>::mapped(&map, usize::MAX, 8).is_none());
+            all.push(9);
+            assert!(!all.is_mapped());
+            assert_eq!(all.len(), 9);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

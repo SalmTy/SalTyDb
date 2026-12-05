@@ -726,11 +726,9 @@ impl<'db> Run<'db, '_> {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&p)
+            let file = self
+                .env
+                .open_write(&p)
                 .map_err(|e| Signal::Minor(format!("Unable to open file \"{}\": {e}", p.display())))?;
             f.files.insert(p.clone(), BufWriter::new(file));
         }

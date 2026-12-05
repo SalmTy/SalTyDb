@@ -644,6 +644,31 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Filters changed at random (`saltydb_core::garbled_text`, the same on
+    /// every run) are parsed or refused: none stops the parser, however
+    /// deep what a change nests.
+    #[test]
+    fn filters_changed_at_random_are_parsed_or_refused() {
+        let corpus = [
+            "Name eq 'Q1' and (Level gt 0 or not startswith(Name, 'x'))",
+            "Parents/any(p: p/Name eq 'Total' and p/Level ge 1) or Components/$count gt 1",
+            "contains(tolower(Attributes/Caption), 'north') and length(trim(Name)) le 12",
+            "Type eq 3 and indexof(Name, 'a') ne -1 and (Index add 1) mul 2 div 3 mod 5 lt 4.5e2",
+            "substring(Name, 1, 2) eq concat('a', 'b') or endswith(toupper(Name), 'Z') or substringof('q', Name)",
+        ];
+        for text in corpus {
+            parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+        let mut seed = 0x51A7_5EED_0000_0005u64;
+        for n in 0..30_000 {
+            let mut text = saltydb_core::garbled_text(&mut seed, corpus[n % corpus.len()]);
+            if n % 5 == 0 {
+                text = saltydb_core::garbled_text(&mut seed, &text);
+            }
+            let _ = parse(&text);
+        }
+    }
+
     struct T(Value, Vec<T>);
 
     impl Target for T {

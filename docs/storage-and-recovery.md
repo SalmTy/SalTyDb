@@ -250,6 +250,12 @@ and let it join again. Runs built after startup live on the heap until the next 
 file cannot be deleted on Windows while a reader still holds its run; the next checkpoint
 removes it.
 
+A disk that fails to read a page of a mapped file does not give the server an error to answer
+with: the operating system ends the process there (a bus error on Linux, an in-page error on
+Windows). The server starts again as after any stop, replays its log, and the background check
+of the run files then finds whether the file is damaged. Treat such a stop as a failing disk:
+look at the system's log before the server is started again on the same volume.
+
 Checkpoints are written automatically after `CheckpointAfterLogBytes` of log. Writers are
 paused only while cube storage is copied in memory; serialization to disk runs alongside
 normal traffic.

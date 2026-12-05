@@ -161,7 +161,26 @@ thread_local! {
     };
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The locks this thread reads now (by address), in a build with
+    /// assertions: a lock read again by the thread that reads it waits for
+    /// ever once a writer has come between the two (a reader does not pass
+    /// a waiting writer, and the writer waits for the first read). Nothing
+    /// shows it until then; here the second read stops the program at once.
+    static READING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl<T> ReadMostly<T> {
+    /// (In a build with assertions.) Stops the program where this thread
+    /// reads the lock already.
+    #[cfg(debug_assertions)]
+    fn not_read_here(&self, what: &str) {
+        let me = self as *const Self as usize;
+        let nested = READING.with(|r| r.borrow().contains(&me));
+        assert!(!nested, "a lock {what} by the thread that reads it: it waits for ever behind a writer");
+    }
+
     /// With `stripes()` stripes, or one (a value written far more often
     /// than read by others, such as a transaction's own copy of a cube).
     pub(crate) fn new(value: T, striped: bool) -> Self {
@@ -175,12 +194,26 @@ impl<T> ReadMostly<T> {
     #[inline]
     pub(crate) fn read(&self) -> ReadGuard<'_, T> {
         let i = if self.stripes.len() == 1 { 0 } else { READ_STRIPE.with(|s| *s) & (self.stripes.len() - 1) };
+        #[cfg(debug_assertions)]
+        let noted = {
+            self.not_read_here("read again");
+            let me = self as *const Self as usize;
+            READING.with(|r| r.borrow_mut().push(me));
+            Reading(me)
+        };
         let held = self.stripes[i].0.read();
-        // SAFETY: a stripe is read: no writer holds the value.
-        ReadGuard { _held: held, value: unsafe { &*self.value.get() } }
+        ReadGuard {
+            _held: held,
+            // SAFETY: a stripe is read: no writer holds the value.
+            value: unsafe { &*self.value.get() },
+            #[cfg(debug_assertions)]
+            _noted: noted,
+        }
     }
 
     pub(crate) fn write(&self) -> WriteGuard<'_, T> {
+        #[cfg(debug_assertions)]
+        self.not_read_here("written");
         let held = self.stripes.iter().map(|s| s.0.write()).collect();
         WriteGuard { _held: held, lock: self }
     }
@@ -195,6 +228,26 @@ impl<T> ReadMostly<T> {
 pub(crate) struct ReadGuard<'a, T> {
     _held: RwLockReadGuard<'a, ()>,
     value: &'a T,
+    #[cfg(debug_assertions)]
+    _noted: Reading,
+}
+
+/// A read noted in `READING`, taken out when its guard goes.
+#[cfg(debug_assertions)]
+struct Reading(usize);
+
+#[cfg(debug_assertions)]
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // (Where the guard goes on another thread than it was made on,
+        // nothing is found, and nothing taken out.)
+        let _ = READING.try_with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(at) = r.iter().rposition(|l| *l == self.0) {
+                r.swap_remove(at);
+            }
+        });
+    }
 }
 
 impl<T> std::ops::Deref for ReadGuard<'_, T> {
@@ -231,6 +284,41 @@ impl<T> std::ops::DerefMut for WriteGuard<'_, T> {
 mod tests {
     use super::*;
 
+    /// In a build with assertions, a lock read again, or written, by the
+    /// thread that reads it stops the program there; a read after the
+    /// first has gone, a read of another lock, and reads on other threads
+    /// do not.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_lock_read_again_by_its_reader_is_caught() {
+        let (a, b) = (ReadMostly::new(1, true), ReadMostly::new(2, false));
+        let caught = |f: &(dyn Fn() + Sync)| {
+            std::thread::scope(|s| {
+                s.spawn(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()).join()
+            })
+            .unwrap()
+        };
+        assert!(caught(&|| {
+            let _first = a.read();
+            let _again = a.read();
+        }));
+        assert!(caught(&|| {
+            let _first = a.read();
+            let _write = a.write();
+        }));
+        assert!(!caught(&|| {
+            drop(a.read());
+            let (_x, _y) = (a.read(), b.read());
+            std::thread::scope(|s| {
+                s.spawn(|| assert_eq!(*a.read() + *b.read(), 3));
+            });
+        }));
+        // (What was caught left nothing noted: the lock is read and written.)
+        drop(a.read());
+        *a.write() = 5;
+        assert_eq!(*a.read(), 5);
+    }
+
     #[test]
     fn cells_are_found_in_their_stripe_however_written() {
         let s: Striped<rustc_hash::FxHashMap<Vec<ElementId>, u32>> = Striped::default();
@@ -260,13 +348,15 @@ mod tests {
     /// every write is seen once all are done.
     #[test]
     fn readers_see_whole_writes_only() {
+        // (Under Miri every step is some thousand times slower: fewer.)
+        let (reads, writes) = if cfg!(miri) { (300, 100) } else { (20_000, 5_000u64) };
         for striped in [true, false] {
             let lock = std::sync::Arc::new(ReadMostly::new((0u64, 0u64), striped));
             std::thread::scope(|s| {
                 for _ in 0..8 {
                     let lock = lock.clone();
                     s.spawn(move || {
-                        for _ in 0..20_000 {
+                        for _ in 0..reads {
                             let v = lock.read();
                             assert_eq!(v.0, v.1, "a write seen half made");
                         }
@@ -275,7 +365,7 @@ mod tests {
                 for _ in 0..2 {
                     let lock = lock.clone();
                     s.spawn(move || {
-                        for _ in 0..5_000 {
+                        for _ in 0..writes {
                             let mut v = lock.write();
                             v.0 += 1;
                             std::hint::black_box(&mut *v);
@@ -284,7 +374,7 @@ mod tests {
                     });
                 }
             });
-            assert_eq!(*lock.read(), (10_000, 10_000));
+            assert_eq!(*lock.read(), (2 * writes, 2 * writes));
         }
     }
 }

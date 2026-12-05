@@ -1138,8 +1138,36 @@ fn file_functions_kept_to_the_file_directory() {
         assert!(!outer.path().join("escaped.txt").exists());
     }
 
+    // A name that led inside when it was looked at and leads outside when
+    // the file is opened (a link put in its place between the two): the
+    // open file is outside, and is neither read nor emptied.
+    let named = env.resolve("later/secret.txt").unwrap();
+    let linked = {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(outer.path(), files.join("later"));
+        // (Without the right to make links, a test machine makes none.)
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(outer.path(), files.join("later"));
+        made.is_ok()
+    };
+    if linked {
+        assert!(env.open_read(&named).is_err() && env.open_write(&named).is_err());
+        assert_eq!(std::fs::read_to_string(outer.path().join("secret.txt")).unwrap(), "kept");
+    }
+    // (By the open file itself, whatever it was named.)
+    let outside = std::fs::File::open(outer.path().join("secret.txt")).unwrap();
+    assert!(env.opened_inside(&outside, &files.join("in.txt")).is_err());
+    let inside = std::fs::File::open(files.join("in.txt")).unwrap();
+    env.opened_inside(&inside, &files.join("in.txt")).unwrap();
+    assert!(env.open_read(&files.join("in.txt")).is_ok());
+    // A file opened to write is emptied, inside.
+    std::fs::write(files.join("old.txt"), "old").unwrap();
+    drop(env.open_write(&files.join("old.txt")).unwrap());
+    assert_eq!(std::fs::read_to_string(files.join("old.txt")).unwrap(), "");
+
     // Not kept to it: as the reference server.
     env.files_anywhere = true;
+    env.opened_inside(&outside, &files.join("in.txt")).unwrap();
     let out = ti::execute_definition(&db, &prolog("p", "ASCIIOutput('../escaped.txt', 'x');"), &[], &env).unwrap();
     assert_eq!(out.status, Status::CompletedSuccessfully);
     assert!(outer.path().join("escaped.txt").exists());

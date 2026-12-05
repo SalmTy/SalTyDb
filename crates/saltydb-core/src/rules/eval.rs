@@ -854,6 +854,16 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                     }
                     routed_read(r, ctx.model, target, &k)
                 }
+                // (Work handed to this thread by one with a router that
+                // was not asked whether the cubes are here: this node's
+                // copy of the cube may not be the cube.)
+                None if reads_blind() => {
+                    debug_assert!(false, "DB() of {} on a thread without its work's router", target.name());
+                    Err(Error::invalid(format!(
+                        "internal: cube '{}' read by a rule on a thread that does not know which node holds it",
+                        target.name()
+                    )))
+                }
                 None => snapshot_read(ctx.model, target, &k),
             })?)
         }

@@ -407,6 +407,32 @@ results: `MdxOptions::cell_by_cell` (every cell through the interpreter) and
 `sparse_non_empty_equals_the_full_grid` (`tests/mdx.rs`) run each query both ways and compare
 axes and every property of every cell.
 
+## Random inputs
+
+`crates/saltydb-core/tests/random_inputs.rs` gives the parsers and the readers of files what
+nobody would write: queries, rule texts and process code changed at random, word by word and
+sign by sign (taken out, doubled, exchanged, replaced, written some thousand times over), and
+databases with a log, a checkpoint or the catalog changed at random, byte by byte. Each must be
+answered with a result or an error within 20 seconds (a database: 60); a query or a rule text
+that still parses is run against a small model. The same is done to `$filter` expressions and
+to a consensus log's folder in the server crate (`filters_changed_at_random_are_parsed_or_refused`,
+`a_log_of_damaged_files_opens_or_is_refused`). The changes come from fixed seeds
+(`saltydb_core::garbled`, `garbled_text`): every run tries the same inputs, and a failure names
+the one it failed on. `SALTYDB_RANDOM_INPUTS=20` tries twenty times as many, for a long run
+after a change to a parser or a file format.
+
+## Miri
+
+The code that is `unsafe` without calling the system (the pool's scoped tasks in `par.rs`, the
+striped lock in `striped.rs`, the buffers of `mapped.rs`, the router's pointer in
+`rules/remote.rs`) is run under Miri, which checks every access it makes for undefined
+behaviour: `tools/miri.ps1` (it needs the nightly toolchain with the `miri` component:
+`rustup toolchain install nightly --component miri,rust-src`; on Windows it runs them in a
+Linux container, since Miri does not run the system calls of the locks of Windows). It runs the unit tests of
+those modules alone; Miri runs no system calls of files mapped, and is some hundred times
+slower than a build, so the rest of the suite is not for it. Run it after a change to one of
+those modules.
+
 ## Measurements in CI
 
 `.github/workflows/measurements.yml` runs every ignored test once a week (and on demand) in a
@@ -430,6 +456,7 @@ Read by tests and measurements only (none changes what a server does):
 | Variables | Test | Meaning |
 | --- | --- | --- |
 | `SALTYDB_BLACKBOX`, `SALTYDB_BLESS`, `SALTYDB_REBLESS` | `blackbox` | A scenario prefix to run; record or re-record expectations |
+| `SALTYDB_RANDOM_INPUTS` | `random_inputs` | How many times the usual number of inputs to try (1) |
 | `SALTYDB_LOAD_SECONDS`, `_WRITERS`, `_READERS`, `_PROCESSES`, `_CLUSTER`, `_NODES`, `_SPREAD`, `_PRELOAD`, `_CHURN`, `_URL`, `_AUTH`, `_RESET` | `load` | The load test's shape and target (see Load test above) |
 | `SALTYDB_LOAD_REPLICAS`, `SALTYDB_LOAD_FOLLOWER_READS` | `load` | Replicas per shard of the load test's cluster; `0` turns reads from followers off |
 | `SALTYDB_LOCAL_MDX`, `_RULES`, `_LEAVES`, `_CELLS`, `_STATS`, `_UNSETTLED` | `local_cases` | Private model files to check, and what to print about them |

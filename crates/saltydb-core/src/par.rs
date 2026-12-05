@@ -325,7 +325,9 @@ mod tests {
     }
 
     /// One work after another runs on the threads the first one made.
+    /// (Not under Miri: it tells by the time parts take which threads wait.)
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn threads_are_kept_between_works() {
         let pool = pool(8);
         let ids = |pool| {

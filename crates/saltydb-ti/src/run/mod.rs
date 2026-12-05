@@ -200,6 +200,87 @@ impl Env {
         }
         Ok(plain)
     }
+
+    /// Opens a file `resolve` gave, to read.
+    pub fn open_read(&self, path: &Path) -> std::io::Result<File> {
+        let file = File::open(path)?;
+        self.opened_inside(&file, path)?;
+        Ok(file)
+    }
+
+    /// Opens a file `resolve` gave, to write it afresh. (Emptied once it is
+    /// known where it is, not as it is opened.)
+    pub fn open_write(&self, path: &Path) -> std::io::Result<File> {
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        self.opened_inside(&file, path)?;
+        file.set_len(0)?;
+        Ok(file)
+    }
+
+    /// Whether the file that was opened is in the directory processes are
+    /// kept to, by where the open file is, not by its name: `resolve`
+    /// looks at the name before the file is opened, and a link put in the
+    /// name's place between the two led out of the directory (by anything
+    /// that can make links there). An open file is where it is whatever
+    /// its name becomes.
+    pub fn opened_inside(&self, file: &File, named: &Path) -> std::io::Result<()> {
+        if self.files_anywhere {
+            return Ok(());
+        }
+        let refused = || {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("\"{}\" is outside the directory processes may use", named.display()),
+            )
+        };
+        let root = std::fs::canonicalize(&self.file_root).map_err(|_| refused())?;
+        let real = match opened_path(file) {
+            Some(real) => real,
+            // (A system that does not say where an open file is: the name
+            // again, as it leads now.)
+            None => std::fs::canonicalize(named).map_err(|_| refused())?,
+        };
+        match real.starts_with(&root) {
+            true => Ok(()),
+            false => Err(refused()),
+        }
+    }
+}
+
+/// Where an open file is, links followed (`None` where the system does not
+/// say).
+#[cfg(target_os = "linux")]
+fn opened_path(file: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(windows)]
+fn opened_path(file: &File) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let handle = file.as_raw_handle();
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: the handle is the open file's for the length of the call,
+        // and the buffer is as long as the length passed with it.
+        // (0: the path with its drive letter, as `canonicalize` gives it.)
+        let n = unsafe { GetFinalPathNameByHandleW(handle as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+        }
+        // (Too short: the length needed, with its end.)
+        buf.resize(n + 1, 0);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn opened_path(_file: &File) -> Option<PathBuf> {
+    None
 }
 
 /// The first compile error of a process, if any.

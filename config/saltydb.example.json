@@ -20,12 +20,20 @@
         "LogSegmentBytes": 268435456,
         "CheckpointAfterLogBytes": 1073741824
       },
-      "Engine": { "ConsolidationCacheEntries": 1048576 }
+      "Engine": { "ConsolidationCacheEntries": 1048576 },
+      "Processes": {
+        "AllowExecuteCommand": false,
+        "AllowFilesOutsideDirectory": false
+      }
     },
     {
       "Name": "Actuals",
       "Storage": {
         "DataDirectory": "../data/Actuals"
+      },
+      "Processes": {
+        "AllowExecuteCommand": false,
+        "AllowFilesOutsideDirectory": false
       }
     }
   ]

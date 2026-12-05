@@ -853,12 +853,60 @@ async fn authenticate(
     if open || !headers.contains_key(header::AUTHORIZATION) {
         return crate::auth::authenticate(&hosted.db, &hosted.sessions, &hosted.jwks, headers, peer);
     }
+    // A turn first, waited for here: a credential check waits on its
+    // thread for a turn at the hash, and threads of the blocking pool are
+    // what queries run on too.
+    static TURNS: std::sync::LazyLock<Turns> =
+        std::sync::LazyLock::new(|| Turns::new(saltydb_core::numa::cores().max(2) * 2, 4096));
+    let Some(_turn) = TURNS.enter().await else {
+        let mut busy = Reply::error(503, "503", "too many sign-ins are waiting to be checked");
+        busy.headers.push(("Retry-After", "1".into()));
+        return crate::auth::Outcome::Denied(busy);
+    };
     let (hosted, headers) = (hosted.clone(), headers.clone());
     tokio::task::spawn_blocking(move || {
         crate::auth::authenticate(&hosted.db, &hosted.sessions, &hosted.jwks, &headers, peer)
     })
     .await
     .unwrap_or_else(|e| crate::auth::Outcome::Denied(Reply::error(500, "500", format!("request failed: {e}"))))
+}
+
+/// Turns at work done on the blocking pool, waited for without a thread:
+/// `most` at once, up to `waiting` more in line, and none for the rest.
+/// (Every request with credentials took a thread of the pool and waited
+/// on it for its turn at the password hash: logins sent by the thousand
+/// held the pool's threads, and the queries that run on them waited.)
+struct Turns {
+    free: tokio::sync::Semaphore,
+    waiting: std::sync::atomic::AtomicUsize,
+    most_waiting: usize,
+}
+
+impl Turns {
+    fn new(most: usize, most_waiting: usize) -> Turns {
+        Turns { free: tokio::sync::Semaphore::new(most), waiting: Default::default(), most_waiting }
+    }
+
+    /// A turn, when one is free; `None` when too many wait already.
+    async fn enter(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Ok(turn) = self.free.try_acquire() {
+            return Some(turn);
+        }
+        if self.waiting.fetch_add(1, Relaxed) >= self.most_waiting {
+            self.waiting.fetch_sub(1, Relaxed);
+            return None;
+        }
+        // (Counted down also where the request is dropped while it waits.)
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+        let _waiting = Waiting(&self.waiting);
+        self.free.acquire().await.ok()
+    }
 }
 
 fn log_response(response: Response<AxumBody>, method: &str, path: &str, started: Instant) -> Response<AxumBody> {
@@ -1848,6 +1896,42 @@ mod compression_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Turns are given up to the most at once; those past it wait in line
+    /// without a thread, up to the most waiting, and the rest are refused.
+    /// A turn given back goes to one that waits, and one that stops waiting
+    /// leaves the line.
+    #[test]
+    fn turns_are_waited_for_in_a_line_of_bounded_length() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let turns = std::sync::Arc::new(Turns::new(2, 2));
+            let (a, b) = (turns.enter().await.unwrap(), turns.enter().await.unwrap());
+            let wait = |turns: std::sync::Arc<Turns>| {
+                tokio::spawn(async move {
+                    let turn = turns.enter().await;
+                    turn.is_some()
+                })
+            };
+            let (c, d) = (wait(turns.clone()), wait(turns.clone()));
+            tokio::task::yield_now().await;
+            assert_eq!(turns.waiting.load(std::sync::atomic::Ordering::Relaxed), 2);
+            // The line is full: no turn, and at once.
+            assert!(turns.enter().await.is_none());
+            assert!(!c.is_finished() && !d.is_finished());
+            // One that stops waiting leaves the line; another may join it.
+            d.abort();
+            let _ = d.await;
+            assert_eq!(turns.waiting.load(std::sync::atomic::Ordering::Relaxed), 1);
+            let e = wait(turns.clone());
+            tokio::task::yield_now().await;
+            drop(a);
+            drop(b);
+            assert!(c.await.unwrap() && e.await.unwrap());
+            assert_eq!(turns.waiting.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(turns.enter().await.is_some());
+        });
+    }
 
     /// A body of the pieces given, which then says nothing more, or ends.
     fn body(pieces: &[&'static str], ends: bool) -> AxumBody {

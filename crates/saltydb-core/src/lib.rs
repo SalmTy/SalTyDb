@@ -41,7 +41,7 @@ pub mod ti;
 pub mod time;
 pub use saltydb_store::value;
 #[doc(hidden)]
-pub use saltydb_store::xorshift;
+pub use saltydb_store::{garbled, garbled_text, xorshift};
 pub mod view;
 pub mod wal;
 

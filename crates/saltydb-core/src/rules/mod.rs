@@ -208,6 +208,11 @@ thread_local! {
     /// Whether `SCRATCH` holds anything.
     static SCRATCH_USED: Cell<bool> = const { Cell::new(false) };
     static ROUTER: Cell<Option<*const (dyn CellRouter + 'static)>> = const { Cell::new(None) };
+    /// Where this thread's work stands to a router (see `remote::Hop`).
+    static HOP: Cell<remote::Hop> = const { Cell::new(remote::Hop::Here) };
+    /// Under this thread's router, some cube's reads were found to be all
+    /// on this node (`reads_here`).
+    static CHECKED_HERE: Cell<bool> = const { Cell::new(false) };
 }
 
 mod remote;

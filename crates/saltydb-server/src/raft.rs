@@ -449,6 +449,19 @@ pub fn group_dir(db: &Database, group: Group) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 const LOG_FILE: &str = "raft.log";
+/// What a file of the log's folder keeps (the vote, the purged index):
+/// `None` where there is no such file, and only there. A file that is
+/// there and cannot be read stops the node from starting: read as nothing
+/// kept, a vote given would be given again in the same term, to another
+/// candidate (two leaders of one term), and a purged index forgotten.
+fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(ciborium::from_reader(&b[..]).map_err(io)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
 const VOTE_FILE: &str = "vote";
 const MEMBERSHIP_FILE: &str = "membership";
 const PURGED_FILE: &str = "purged";
@@ -593,14 +606,8 @@ impl LogStore {
             tracing::warn!(path = %path.display(), offset = pos, "truncating damaged raft log tail");
             set_len(&path, pos)?;
         }
-        let vote = match std::fs::read(dir.join(VOTE_FILE)) {
-            Ok(b) => Some(ciborium::from_reader(&b[..]).map_err(io)?),
-            Err(_) => None,
-        };
-        let last_purged: Option<LogId<NodeId>> = match std::fs::read(dir.join(PURGED_FILE)) {
-            Ok(b) => Some(ciborium::from_reader(&b[..]).map_err(io)?),
-            Err(_) => None,
-        };
+        let vote = read_kept(&dir.join(VOTE_FILE))?;
+        let last_purged: Option<LogId<NodeId>> = read_kept(&dir.join(PURGED_FILE))?;
         if last_log_id.is_none() {
             last_log_id = last_purged;
         }
@@ -1233,6 +1240,84 @@ mod tests {
 
     fn indexes(v: &[Entry<TypeConfig>]) -> Vec<(u64, u64)> {
         v.iter().map(|e| (e.log_id.leader_id.term, e.log_id.index)).collect()
+    }
+
+    /// A log folder whose files were changed at random (the log, the vote,
+    /// the purged index; `saltydb_core::garbled`, the same on every run)
+    /// opens or is refused, and one that opens gives its entries or an
+    /// error: nothing stops the node.
+    #[test]
+    fn a_log_of_damaged_files_opens_or_is_refused() {
+        use saltydb_core::{CellValue, CellWrite, Op};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+            for index in 1..=30u64 {
+                let cells = (0..20u32)
+                    .map(|i| CellWrite { coords: vec![i, 7], value: CellValue::Number(f64::from(i) + index as f64) })
+                    .collect();
+                log.append_entries([Entry {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+                    payload: EntryPayload::Normal(Cmd {
+                        timestamp_us: index,
+                        ops: vec![Op::WriteCells { cube: "C".into(), cells }],
+                        shard: None,
+                        batch: Vec::new(),
+                        part: None,
+                        user: None,
+                    }),
+                }])
+                .unwrap();
+            }
+            let vote = openraft::Vote::<NodeId>::new(3, 1);
+            let mut buf = Vec::new();
+            ciborium::into_writer(&vote, &mut buf).unwrap();
+            write_atomic(dir.path(), VOTE_FILE, &buf, false).unwrap();
+            let mut buf = Vec::new();
+            ciborium::into_writer(&LogId::<NodeId>::new(openraft::CommittedLeaderId::new(1, 1), 4), &mut buf).unwrap();
+            write_atomic(dir.path(), PURGED_FILE, &buf, false).unwrap();
+        }
+        let files: Vec<std::path::PathBuf> = {
+            let mut files: Vec<_> =
+                std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+            files.sort();
+            files
+        };
+        assert!(files.len() >= 3, "{files:?}");
+        let whole: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        let (mut seed, mut opened) = (0x51A7_5EED_0000_0006u64, 0);
+        for n in 0..600 {
+            let copy = tempfile::tempdir().unwrap();
+            for (i, (file, bytes)) in files.iter().zip(&whole).enumerate() {
+                let bytes = if i == n % files.len() { saltydb_core::garbled(&mut seed, bytes) } else { bytes.clone() };
+                std::fs::write(copy.path().join(file.file_name().unwrap()), bytes).unwrap();
+            }
+            if let Ok(log) = LogStore::open(copy.path(), SyncMode::Never) {
+                opened += 1;
+                let _ = log.read_range(1, 40);
+            }
+        }
+        assert!(opened > 0 && opened < 600, "{opened} of 600 opened");
+    }
+
+    /// A vote or a purged index that is kept and cannot be read stops the
+    /// log from opening; neither file there, nothing is kept. (Either read
+    /// as nothing kept before: a node could vote twice in a term.)
+    #[test]
+    fn a_vote_that_cannot_be_read_is_not_no_vote() {
+        for name in [VOTE_FILE, PURGED_FILE] {
+            let dir = tempfile::tempdir().unwrap();
+            drop(LogStore::open(dir.path(), SyncMode::Never).unwrap());
+            // (A folder of the file's name: what reading it gives is an
+            // error that is not "no such file", on every system.)
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            let refused = LogStore::open(dir.path(), SyncMode::Never).err().expect("opened");
+            assert!(refused.to_string().contains(name), "{refused}");
+            std::fs::remove_dir(dir.path().join(name)).unwrap();
+            // And one that is not what was written (cut short).
+            std::fs::write(dir.path().join(name), [0x9f]).unwrap();
+            assert!(LogStore::open(dir.path(), SyncMode::Never).is_err(), "{name}");
+        }
     }
 
     /// Large entries leave the in-memory tail by their size, not their

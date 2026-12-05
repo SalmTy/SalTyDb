@@ -24,14 +24,69 @@ pub fn with_router<R>(router: &dyn CellRouter, f: impl FnOnce() -> R) -> R {
     // is borrowed here (the previous value is restored before returning).
     let ptr: *const (dyn CellRouter + 'static) = unsafe { std::mem::transmute(router as *const dyn CellRouter) };
     let prev = ROUTER.with(|r| r.replace(Some(ptr)));
-    struct Restore(Option<*const (dyn CellRouter + 'static)>);
+    let checked = CHECKED_HERE.with(|c| c.replace(false));
+    struct Restore(Option<*const (dyn CellRouter + 'static)>, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             ROUTER.with(|r| r.set(self.0));
+            CHECKED_HERE.with(|c| c.set(self.1));
+        }
+    }
+    let _restore = Restore(prev, checked);
+    f()
+}
+
+/// Where a thread's work stands to the router that serves `DB()`.
+///
+/// The router stays on the thread `with_router` was called on: work handed
+/// to another thread (`context::Carried`) runs without it, and reads the
+/// cubes of this node's copy as a database on its own does. That is right
+/// where everything the work reads is on this node, which `reads_here`
+/// answers and every parallel path asks first; it is wrong, without a
+/// sign, anywhere else (another node's cube read from this node's copy of
+/// it). The rule held by convention: here it is carried along and checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hop {
+    /// This thread's own work: its router, if any, is the one to ask.
+    Here,
+    /// Handed over from a thread with a router, after a cube's reads were
+    /// found to be on this node.
+    CheckedHere,
+    /// Handed over from a thread with a router, and nothing was asked of
+    /// it first: a read of another cube here would not know where the
+    /// cube is.
+    Unchecked,
+}
+
+/// What work handed over from this thread is to run as.
+pub(crate) fn hop_from_here() -> Hop {
+    if ROUTER.with(|r| r.get()).is_none() {
+        // (Handed on: as it came.)
+        return HOP.with(|h| h.get());
+    }
+    match CHECKED_HERE.with(|c| c.get()) {
+        true => Hop::CheckedHere,
+        false => Hop::Unchecked,
+    }
+}
+
+/// Runs `f` as work handed over with `hop`.
+pub(crate) fn hopped<R>(hop: Hop, f: impl FnOnce() -> R) -> R {
+    let prev = HOP.with(|h| h.replace(hop));
+    struct Restore(Hop);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOP.with(|h| h.set(self.0));
         }
     }
     let _restore = Restore(prev);
     f()
+}
+
+/// Whether this thread reads another cube without knowing where it is:
+/// its work came from a thread with a router that was never asked.
+pub(super) fn reads_blind() -> bool {
+    ROUTER.with(|r| r.get()).is_none() && HOP.with(|h| h.get()) == Hop::Unchecked
 }
 
 thread_local! {
@@ -124,7 +179,13 @@ pub(super) fn reaches_remote(r: &dyn CellRouter, model: &Model, cube: &Cube, com
 pub(super) fn reads_here(model: &Model, cube: &Cube, compiled: Option<&Compiled>) -> bool {
     routed(|r| match r {
         None => true,
-        Some(r) => r.local(cube) && compiled.is_none_or(|c| !reaches_remote(r, model, cube, c)),
+        Some(r) => {
+            let here = r.local(cube) && compiled.is_none_or(|c| !reaches_remote(r, model, cube, c));
+            if here {
+                CHECKED_HERE.with(|c| c.set(true));
+            }
+            here
+        }
     })
 }
 

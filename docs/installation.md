@@ -20,7 +20,7 @@ free and the remote within reach. An archive holds:
 | `COMMERCIAL-LICENSE.md` | the commercial license offered for uses the GNU Affero General Public License does not suit |
 | `THIRD-PARTY-NOTICES.txt` | the open-source components linked into the server, with their license texts and copyright notices |
 | `sbom.cdx.json` | the software bill of materials (CycloneDX 1.5): the open-source crates the server is built from (those only used by the build marked as excluded), the standard library and the bundled C sources, with versions, licenses and checksums |
-| `config\saltydb.example.json` | a configuration with every section, for reference |
+| `config\saltydb.example.json` | a configuration to start from. Its databases' processes start no programs and keep to their file directory (`Processes.AllowExecuteCommand` and `AllowFilesOutsideDirectory` are off there; the server's own defaults are on, as on TM1) |
 | `docs\` | this documentation |
 
 The migration tool (which copies a running TM1 model into SalTyDB and compares the two servers)

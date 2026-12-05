@@ -694,7 +694,11 @@ impl<'db> Run<'db, '_> {
                 Ok(Val::Str(out))
             }
             Builtin::RuleLoadFromFile => {
-                let text = std::fs::read_to_string(self.path(&s(1))?)
+                let path = self.path(&s(1))?;
+                let text = self
+                    .env
+                    .open_read(&path)
+                    .and_then(std::io::read_to_string)
                     .map_err(|e| Signal::Minor(format!("Unable to open file \"{}\": {e}", s(1))))?;
                 self.direct(f, vec![Op::SetRules { cube: s(0), rules: Some(text) }])
             }

@@ -238,6 +238,15 @@ not tell which names exist. The address is the connection's: behind a reverse pr
 comes from the proxy's address and the count is per name alone. Password checks are also
 limited to as many at once as the machine has cores.
 
+What a sender of logins can use up is bounded too. Requests with credentials wait for their
+check in a line that holds no thread (twice as many are checked at once as the machine has
+cores); past 4,096 waiting, a request is answered `503` with `Retry-After`, and requests of
+sessions already open are not held up by the line. A refused sign-in is written to the audit
+log with the name that was sent, up to ten a minute for one address; the rest of that minute
+are counted, and the count is written (`490 more sign-ins refused from 10.0.0.1, not written
+one by one`). The table of slowed-down names holds 100,000: full, it lets go of those that
+guessed longest ago, and a hold in force stays.
+
 REST resources are described in [rest-api.md](rest-api.md#users-groups-and-sessions).
 
 ## Object security

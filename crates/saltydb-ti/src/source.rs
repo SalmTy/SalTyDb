@@ -106,8 +106,8 @@ pub(crate) fn open(
             let path = env.resolve(&name).map_err(|_| format!("Unable to open data source \"{name}\"."))?;
             // Read a line at a time: the process holds one record of the
             // file, whatever its size.
-            let file = std::fs::File::open(&path)
-                .map_err(|_| format!("Unable to open data source \"{}\".", path.display()))?;
+            let file =
+                env.open_read(&path).map_err(|_| format!("Unable to open data source \"{}\".", path.display()))?;
             let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
             let delimiter = var_text(vars, program, "DatasourceASCIIDelimiter");
             let quote = var_text(vars, program, "DatasourceASCIIQuoteCharacter");

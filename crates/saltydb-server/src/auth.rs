@@ -563,14 +563,43 @@ fn held_off(who: &Guesser) -> bool {
     GUESSES.lock().get(who).is_some_and(|g| g.last.elapsed() < hold_after(g.wrong))
 }
 
+/// Room for one more guesser among `most`: those forgotten by now go, and
+/// if that is not enough, the tenth that guessed longest ago. (All of them
+/// went before: a flood of names from one sender let go of every hold, the
+/// one on the account it was guessing at among them.)
+fn make_room(all: &mut std::collections::HashMap<Guesser, Guesses>, most: usize) {
+    if all.len() < most {
+        return;
+    }
+    all.retain(|_, g| g.last.elapsed() < GUESSES_KEPT);
+    if all.len() < most {
+        return;
+    }
+    let mut times: Vec<std::time::Instant> = all.values().map(|g| g.last).collect();
+    let go = (times.len() / 10).max(1);
+    let (_, newest_going, _) = times.select_nth_unstable(go - 1);
+    let newest_going = *newest_going;
+    // (Held-off guessers stay while any other can go: a hold is what the
+    // table is for.)
+    let mut left = go;
+    all.retain(|_, g| {
+        let goes = left > 0 && g.last <= newest_going && g.last.elapsed() >= hold_after(g.wrong);
+        left -= usize::from(goes);
+        !goes
+    });
+    if all.len() >= most {
+        let mut left = go;
+        all.retain(|_, g| {
+            let goes = left > 0 && g.last <= newest_going;
+            left -= usize::from(goes);
+            !goes
+        });
+    }
+}
+
 fn guessed_wrong(who: Guesser) {
     let mut all = GUESSES.lock();
-    if all.len() >= MOST_GUESSERS {
-        all.retain(|_, g| g.last.elapsed() < GUESSES_KEPT);
-        if all.len() >= MOST_GUESSERS {
-            all.clear();
-        }
-    }
+    make_room(&mut all, MOST_GUESSERS);
     let g = all.entry(who).or_insert(Guesses { wrong: 0, last: std::time::Instant::now() });
     if g.last.elapsed() >= GUESSES_KEPT {
         g.wrong = 0;
@@ -774,7 +803,20 @@ pub fn authenticate(
                     .unwrap_or_default(),
                 _ => String::new(),
             };
-            db.audit_event(&claimed, "User", &claimed, format!("Sign-in refused ({how}) from {from}"));
+            // (By the database's folder: two databases of one name are not one.)
+            let place = db.config().storage.data_directory.to_string_lossy().into_owned();
+            let (written, before) = REFUSALS.lock().refused(&place, &from, Instant::now());
+            for (from, more) in before {
+                db.audit_event(
+                    "",
+                    "User",
+                    "",
+                    format!("{more} more sign-ins refused from {from}, not written one by one"),
+                );
+            }
+            if written {
+                db.audit_event(&claimed, "User", &claimed, format!("Sign-in refused ({how}) from {from}"));
+            }
             Outcome::Denied(unauthorized(cfg.mode))
         }
     }
@@ -820,6 +862,75 @@ static FAILED_LOGINS: std::sync::LazyLock<parking_lot::Mutex<std::collections::H
 /// means, in five minutes. A client that sends its password with every
 /// request and keeps no cookie opens a session each time: each was a line
 /// of the audit log (a thousand requests a second, 13 GB a day).
+/// Refused sign-ins of an address written to the audit log one by one in a
+/// minute; the rest of the minute are counted, and the count written.
+const REFUSALS_WRITTEN: u32 = 10;
+const REFUSALS_OVER: Duration = Duration::from_secs(60);
+/// Addresses whose refusals are counted apart; those past it share a count.
+const REFUSING_MOST: usize = 10_000;
+
+/// The refused sign-ins of the last minute, by database and address: a
+/// refusal is written to the audit log with the name that was sent, by
+/// anyone who can reach the server, so what one address has written in a
+/// minute is bounded (a sender of logins grew the log by a line each, of a
+/// name of its choosing, for as long as it went on).
+#[derive(Default)]
+struct Refusals {
+    by: HashMap<(String, String), Refused>,
+    swept: Option<Instant>,
+}
+
+struct Refused {
+    since: Instant,
+    written: u32,
+    more: u64,
+}
+
+static REFUSALS: std::sync::LazyLock<Mutex<Refusals>> = std::sync::LazyLock::new(Default::default);
+
+impl Refusals {
+    /// Notes a refused sign-in from `from` in the database kept at `place`:
+    /// whether it is written to the audit log, and the counts to write of
+    /// this database's refusals that were not, minutes that are over (an
+    /// address, how many).
+    fn refused(&mut self, place: &str, from: &str, now: Instant) -> (bool, Vec<(String, u64)>) {
+        let over = |r: &Refused| now.duration_since(r.since) >= REFUSALS_OVER;
+        let mut before = Vec::new();
+        // (Once a minute: the counts of addresses that sent nothing since.)
+        if self.swept.is_none_or(|at| now.duration_since(at) >= REFUSALS_OVER) {
+            self.swept = Some(now);
+            self.by.retain(|(of, from), r| {
+                if !over(r) {
+                    return true;
+                }
+                if r.more > 0 && of == place {
+                    before.push((from.clone(), r.more));
+                }
+                // (Another database's count waits for its next refusal.)
+                r.more > 0 && of != place
+            });
+        }
+        let mut key = (place.to_string(), from.to_string());
+        if self.by.len() >= REFUSING_MOST && !self.by.contains_key(&key) {
+            key.1 = "other addresses".to_string();
+        }
+        let r = self.by.entry(key).or_insert(Refused { since: now, written: 0, more: 0 });
+        if over(r) {
+            if r.more > 0 {
+                before.push((from.to_string(), r.more));
+            }
+            *r = Refused { since: now, written: 0, more: 0 };
+        }
+        let written = r.written < REFUSALS_WRITTEN;
+        if written {
+            r.written += 1;
+        } else {
+            r.more += 1;
+        }
+        (written, before)
+    }
+}
+
 fn first_sign_in_lately(db: &Database, user: &str, from: &str, how: &str) -> bool {
     type Key = (String, String, String, String);
     static RECENT: std::sync::LazyLock<Mutex<HashMap<Key, Instant>>> = std::sync::LazyLock::new(Default::default);
@@ -1068,6 +1179,65 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table of guessers, full, lets go of those that guessed longest
+    /// ago and keeps the rest: a hold in force stays. (All went before.)
+    #[test]
+    fn a_full_table_of_guessers_keeps_the_holds_in_force() {
+        let now = std::time::Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap();
+        let who = |n: usize| -> Guesser { ("db".into(), format!("user{n}"), None) };
+        let mut all = std::collections::HashMap::new();
+        // Names tried once each, the first the longest ago; one account
+        // guessed at twelve times (held off for 128 s) 100 s ago, older
+        // than any of them.
+        for n in 0..99 {
+            all.insert(who(n), Guesses { wrong: 1, last: ago(90 - n as u64 / 2) });
+        }
+        all.insert(who(1000), Guesses { wrong: 12, last: ago(100) });
+        make_room(&mut all, 100);
+        assert!((85..=91).contains(&all.len()), "{}", all.len());
+        assert!(all.contains_key(&who(1000)), "the hold in force was let go");
+        assert!(!all.contains_key(&who(0)) && all.contains_key(&who(98)));
+        // Room is made even where every guesser is held off.
+        let mut held: std::collections::HashMap<Guesser, Guesses> =
+            (0..50).map(|n| (who(n), Guesses { wrong: 14, last: ago(n as u64) })).collect();
+        make_room(&mut held, 50);
+        assert!(held.len() < 50 && held.contains_key(&who(0)), "{}", held.len());
+        // Below the most, nothing goes.
+        make_room(&mut held, 50);
+        make_room(&mut all, 100);
+        assert!(all.len() >= 85);
+    }
+
+    /// Refused sign-ins of one address are written one by one up to ten a
+    /// minute; the rest are counted, and the count is written with the
+    /// first refusal after the minute (from that address or another).
+    #[test]
+    fn refused_sign_ins_of_a_minute_are_written_up_to_ten() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut r = Refusals::default();
+        let mut written = 0;
+        for n in 0..500 {
+            let (w, before) = r.refused("db", "10.0.0.1", at(n / 10));
+            assert!(before.is_empty());
+            written += usize::from(w);
+        }
+        assert_eq!(written, 10);
+        // Another address, and another database, are written meanwhile.
+        assert_eq!(r.refused("db", "10.0.0.2", at(50)), (true, vec![]));
+        assert_eq!(r.refused("other", "10.0.0.1", at(50)), (true, vec![]));
+        // After the minute: the count, and the refusal itself.
+        assert_eq!(r.refused("db", "10.0.0.1", at(61)), (true, vec![("10.0.0.1".to_string(), 490)]));
+        // The count of an address that sends nothing more is written with
+        // another's refusal.
+        for _ in 0..30 {
+            r.refused("db", "10.0.0.3", at(62));
+        }
+        assert_eq!(r.refused("db", "10.0.0.2", at(200)), (true, vec![("10.0.0.3".to_string(), 20)]));
+        assert!(r.by.len() <= 2, "{}", r.by.len());
+    }
 
     #[test]
     fn wrong_passwords_hold_their_sender_off_for_longer_each_time() {

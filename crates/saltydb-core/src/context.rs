@@ -19,6 +19,9 @@ pub struct Carried {
     read_at: crate::cube::ReadAt,
     pin: Option<crate::ReadPin>,
     user: Option<String>,
+    /// Where the work stands to the router of its thread (the router
+    /// itself stays there: see `rules::Hop`).
+    hop: crate::rules::Hop,
 }
 
 impl Carried {
@@ -29,6 +32,7 @@ impl Carried {
             read_at: crate::cube::snapshot_entries(),
             pin: crate::ReadPin::current(),
             user: crate::audit::acting(),
+            hop: crate::rules::hop_from_here(),
         }
     }
 
@@ -36,12 +40,14 @@ impl Carried {
     /// snapshot and where it reads, acting for its user. What the thread
     /// was doing before is put back afterwards.
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let Carried { token, read_at, pin, user } = self;
+        let Carried { token, read_at, pin, user, hop } = self;
         let previous = crate::cancel::install(token);
         let out = crate::audit::acting_as(user, || {
-            crate::cube::reading_at(read_at, || match pin {
-                Some(pin) => pin.run(f),
-                None => f(),
+            crate::cube::reading_at(read_at, || {
+                crate::rules::hopped(hop, || match pin {
+                    Some(pin) => pin.run(f),
+                    None => f(),
+                })
             })
         });
         crate::cancel::install(previous);

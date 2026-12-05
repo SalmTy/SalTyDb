@@ -124,26 +124,67 @@ fn files_of(path: &std::path::Path) -> Vec<PathBuf> {
     aside
 }
 
+/// Takes a line that was not written whole off the end of a log's current
+/// file (a write that failed half way, a server that stopped in one): the
+/// next entry would be written onto its end, one line of two that is no
+/// entry, and the chain would be reported broken there with nothing
+/// changed. The file's length afterwards.
+fn trim_partial_line(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    // (A line is far shorter than what is read of the end.)
+    let from = len.saturating_sub(1 << 20);
+    f.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail)?;
+    let whole = match tail.iter().rposition(|b| *b == b'\n') {
+        Some(at) => from + at as u64 + 1,
+        // (No line end in a file this short: all of it is the partial line.)
+        None if from == 0 => 0,
+        None => return Ok(len),
+    };
+    if whole < len {
+        tracing::warn!(path = %path.display(), bytes = len - whole, "a partly written line taken off the end of the log");
+        f.set_len(whole)?;
+        f.sync_data()?;
+    }
+    Ok(whole)
+}
+
+/// The last entry of a log (only the end of the newest file with one is read).
+fn last_entry<T: Numbered>(path: &std::path::Path) -> Option<T> {
+    files_of(path).iter().rev().find_map(|p| {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = File::open(p).ok()?;
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(1 << 16))).ok()?;
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail).ok()?;
+        String::from_utf8_lossy(&tail).lines().rev().find_map(|l| serde_json::from_str::<T>(l).ok())
+    })
+}
+
 impl<T: Numbered> Log<T> {
     pub fn open(path: PathBuf) -> Log<T> {
         Self::open_keeping(path, Keeping::default())
     }
 
     pub fn open_keeping(path: PathBuf, keeping: Keeping) -> Log<T> {
-        // The last entry (only the end of the newest file with one is read):
-        // the next id follows its id, the next hash its hash.
-        let last = files_of(&path).iter().rev().find_map(|p| {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = File::open(p).ok()?;
-            let len = f.metadata().ok()?.len();
-            f.seek(SeekFrom::Start(len.saturating_sub(1 << 16))).ok()?;
-            let mut tail = Vec::new();
-            f.read_to_end(&mut tail).ok()?;
-            String::from_utf8_lossy(&tail).lines().rev().find_map(|l| serde_json::from_str::<T>(l).ok())
-        });
+        // (What a stop in the middle of a line left goes first.)
+        let trimmed = trim_partial_line(&path);
+        if let Err(e) = &trimmed {
+            tracing::warn!(error = %e, "the end of the audit log could not be checked");
+        }
+        // The last entry: the next id follows its id, the next hash its hash.
+        let last = last_entry::<T>(&path);
         let next = last.as_ref().map_or(0, |e| e.id() + 1);
         let hash = last.map(|e| e.hash().to_string()).unwrap_or_default();
-        let len = fs::metadata(&path).map_or(0, |m| m.len());
+        let len = trimmed.unwrap_or_else(|_| fs::metadata(&path).map_or(0, |m| m.len()));
         Log {
             path,
             keeping,
@@ -184,14 +225,34 @@ impl<T: Numbered> Log<T> {
             e.set_hash(hash.clone());
             let Ok(line) = serde_json::to_vec(&e) else { continue };
             let out = w.out.as_mut().expect("opened");
-            if out.write_all(&line).and_then(|()| out.write_all(b"\n")).is_ok() {
-                w.len += line.len() as u64 + 1;
-                w.last = hash;
+            if let Err(e) = out.write_all(&line).and_then(|()| out.write_all(b"\n")) {
+                return self.after_failed_write(&mut w, &e);
             }
+            w.len += line.len() as u64 + 1;
+            w.last = hash;
         }
-        if let Some(out) = w.out.as_mut() {
-            let _ = out.flush();
+        if let Some(Err(e)) = w.out.as_mut().map(|out| out.flush()) {
+            self.after_failed_write(&mut w, &e);
         }
+    }
+
+    /// After a write that failed: what may have reached the file of a line
+    /// is taken off it, and the chain goes on from the last entry that is
+    /// in the file (entries of this call that did not reach it are lost,
+    /// and the log says so; the next entry was chained to them before, and
+    /// written onto the end of half a line).
+    fn after_failed_write(&self, w: &mut Writer, e: &std::io::Error) {
+        tracing::warn!(error = %e, "an audit log entry could not be written");
+        // (Nothing more of the buffer is written: not flushed as it goes.)
+        if let Some(out) = w.out.take() {
+            drop(out.into_parts());
+        }
+        match trim_partial_line(&self.path) {
+            Ok(len) => w.len = len,
+            Err(e) => tracing::warn!(error = %e, "the end of the audit log could not be checked"),
+        }
+        // (An empty current file: the chain goes on from the file put aside.)
+        w.last = last_entry::<T>(&self.path).map(|e| e.hash().to_string()).unwrap_or_default();
     }
 
     /// Renames the current file with the time it was put aside (the chain
@@ -336,6 +397,47 @@ mod chain_tests {
             object_name: format!("C{n}"),
             hash: String::new(),
         }
+    }
+
+    /// A line that was not written whole is taken off the end of the log
+    /// where the server opens it and after a write that failed: the chain
+    /// holds over what was written before and what is written after. (The
+    /// next entry was written onto the end of the half line: the check
+    /// reported a break with nothing changed.)
+    #[test]
+    fn a_partly_written_line_does_not_break_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let half = |path: &std::path::Path| {
+            let mut f = OpenOptions::new().append(true).open(path).unwrap();
+            f.write_all(br#"{"ID":99,"TimeStamp":1,"User":"row"#).unwrap();
+        };
+        {
+            let log: AuditLog = Log::open(path.clone());
+            log.append((0..3).map(entry).collect());
+        }
+        // The server stopped in the middle of a line.
+        half(&path);
+        assert!(verify(&path).is_err());
+        let log: AuditLog = Log::open(path.clone());
+        log.append(vec![entry(3)]);
+        assert_eq!(verify(&path), Ok(4));
+        // A write failed half way while the log was open.
+        half(&path);
+        {
+            let mut w = log.out.lock();
+            log.after_failed_write(&mut w, &std::io::Error::other("disk full"));
+            assert_eq!(w.len, fs::metadata(&path).unwrap().len());
+        }
+        log.append(vec![entry(4), entry(5)]);
+        assert_eq!(verify(&path), Ok(6));
+        assert_eq!(log.read(|_| true).iter().map(|e| e.id).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        // A file that is half a line and nothing else.
+        let other = dir.path().join("other.ndjson");
+        fs::write(&other, b"{\"ID\":0,").unwrap();
+        let log: AuditLog = Log::open(other.clone());
+        log.append(vec![entry(0)]);
+        assert_eq!(verify(&other), Ok(1));
     }
 
     /// Entries chain by hash across the files the log is put aside into and

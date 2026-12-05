@@ -6,7 +6,25 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Fixed
+
+- Cluster: a vote or purged-index file that is there and cannot be read stops the node from
+  starting. It was read as nothing kept, and a node could then vote twice in one term.
+- Sign-ins: requests with credentials wait for their check without holding a thread of the
+  pool queries run on (`503` past 4,096 waiting); refused sign-ins of one address are written
+  to the audit log up to ten a minute, the rest counted; a full table of slowed-down names
+  keeps the holds in force (it was emptied whole).
+- Audit log: a line that was not written whole (a failed write, a stop in the middle of one) is
+  taken off before the next entry; the chain check reported a break there with nothing changed.
+- Processes kept to their file directory: a file is checked by where it is once it is open,
+  not by its name alone, and a file opened to write is emptied only after that.
+- A rule's read of another cube on a thread that does not know which node holds the cube is
+  refused where it read this node's copy (no path did; the rule is now checked).
+
 ### Changed
+
+- The example configuration switches `Processes.AllowExecuteCommand` and
+  `AllowFilesOutsideDirectory` off for its databases. The server's own defaults are unchanged.
 
 - Texts compared in MDX (`=`, `<>`, `<`, `<=`, `>`, `>=`, `CASE ... WHEN`) are told apart by
   case: `"north" = "North"` is false. A deliberate difference from TM1. The new setting

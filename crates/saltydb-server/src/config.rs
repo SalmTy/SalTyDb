@@ -899,6 +899,22 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// The example configuration that ships is read as it is, and its
+    /// databases' processes start no programs and keep to their file
+    /// directory (the server's own defaults allow both, as on the
+    /// reference server).
+    #[test]
+    fn the_example_configuration_keeps_processes_in() {
+        let cfg = Config::from_json(include_str!("../../../config/saltydb.example.json")).unwrap();
+        assert!(cfg.databases.len() >= 2);
+        for db in &cfg.databases {
+            assert!(!db.processes.allow_execute_command, "{}", db.name);
+            assert!(!db.processes.allow_files_outside_directory, "{}", db.name);
+        }
+        let defaults = saltydb_core::DatabaseConfig::in_dir("D", std::path::Path::new("d"));
+        assert!(defaults.processes.allow_execute_command && defaults.processes.allow_files_outside_directory);
+    }
+
     #[test]
     fn reporting() {
         let cfg = Config::default();
