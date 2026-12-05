@@ -6,6 +6,12 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Faster
+
+- A cube whose rules calculate nothing (feeders alone, as the cubes other cubes read have
+  them) is read as a cube without rules, its totals in one pass over its cells: 1,500 totals
+  over 130,000 stored cells take 31 ms where they took 444 ms.
+
 ## 0.9.0-beta.18
 
 2026-12-05

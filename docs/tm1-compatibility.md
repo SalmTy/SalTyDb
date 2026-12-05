@@ -314,6 +314,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | `HierarchyHasOrphanedLeaves` | 3 on the reference server, whatever the hierarchy | 1 or 0 | Unverified |
 | Rounding and number functions in queries (`Round`, `Abs`, `Format`, ...), comparisons as values | Syntax errors | Supported | Harmless superset |
 | A member named by its name alone in a formula (`Sales + 1`) | Found | Only without `Engine.MdxStrictNames` | Strict names |
+| A member function on an item of a set (`{...}.Item(0).Children`) | Syntax error: a set's item is a tuple (`.Item(0).Item(0).Children` is accepted) | Answered: a tuple of one member is read as the member | Harmless superset |
 | Texts compared in MDX (`[Region].CurrentMember.Name = "north"`, a string cell `< "M"`, `CASE x WHEN "a"`) | Without regard to case | By case: `"north" = "North"` is false. Without regard to case with `Engine.MdxCaseSensitive: false` | A deliberate difference from TM1's default: a filter matches the text that was written. Rules and processes compare texts as TM1 does (`@=` without regard to case or spaces) |
 | A comparison as a value in a rule (`['x'] > 1`, `(['x'] > 1) * 5`) | Syntax error: the rules do not compile | 1 or 0 | Harmless superset |
 | `UNDEFVALS` | Rule zeros come back as `0` (not `null`); an empty leaf's `FormattedValue` is empty; `ISUND` of an empty cell is still 0 | Rule zeros as `0`; `FormattedValue` of an empty leaf stays `0.00` | |

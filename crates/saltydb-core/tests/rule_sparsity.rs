@@ -1446,3 +1446,81 @@ fn a_cell_read_at_the_place_another_cell_holds() {
     assert_eq!(number(&db, "Book", &[&format!("l{new}"), &format!("m{}", start - 1), "Before"]), 0.0);
     assert!(number(&db, "Book", &[&format!("l{new}"), &format!("m{}", start - 1), "Balance"]) > 0.0);
 }
+
+/// A cube whose rules calculate nothing (feeders alone, as the cubes other
+/// cubes read have them, or comments alone) is read as a cube without
+/// rules: its totals are its cells' sums, made together in one pass, no
+/// cell of it is a rule's, and it can be written. With a statement added
+/// the rules calculate again. (Such a cube was read through the rule
+/// engine, each total on its own: 273 totals over 130,000 stored cells
+/// took 125 ms, where they take 3.)
+#[test]
+fn rules_that_calculate_nothing_leave_a_cube_a_plain_one() {
+    const ITEMS: usize = 60;
+    const DAYS: usize = 90;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut ops = Vec::new();
+    dimension(&mut ops, "Item", "i", ITEMS);
+    dimension(&mut ops, "Day", "d", DAYS);
+    // (The week ending at each day: totals that share their leaves.)
+    for d in 0..DAYS {
+        ops.push(add("Day", &format!("week to d{d}"), ElementType::Consolidated));
+        for k in d.saturating_sub(6)..=d {
+            ops.push(edge("Day", &format!("week to d{d}"), &format!("d{k}")));
+        }
+    }
+    measures(&mut ops, "M", &["Qty", "Twice"]);
+    ops.push(Op::CreateCube { name: "Sold".into(), dimensions: vec!["Item".into(), "Day".into(), "M".into()] });
+    db.execute(ops).unwrap();
+    let mut seed = 0x5EED_F00Du64;
+    let mut qty = vec![vec![0.0f64; DAYS]; ITEMS];
+    let mut cells = Vec::new();
+    for (i, row) in qty.iter_mut().enumerate() {
+        for (d, q) in row.iter_mut().enumerate() {
+            seed = saltydb_core::xorshift(seed);
+            if !seed.is_multiple_of(3) {
+                *q = (seed % 97) as f64 + 1.0;
+                cells.push((vec![format!("i{i}"), format!("d{d}"), "Qty".to_string()], *q));
+            }
+        }
+    }
+    write(&db, "Sold", cells);
+    let weeks = |twice: bool| -> Vec<f64> {
+        let model = db.model();
+        let cube = model.cube("Sold").unwrap();
+        let coords: Vec<Vec<u32>> = (0..DAYS)
+            .map(|d| {
+                let names =
+                    ["All Item".to_string(), format!("week to d{d}"), if twice { "Twice" } else { "Qty" }.to_string()];
+                model.resolve(cube, &names.iter().map(ElementSpec::new).collect::<Vec<_>>()).unwrap()
+            })
+            .collect();
+        let refs: Vec<&[u32]> = coords.iter().map(Vec::as_slice).collect();
+        model.read_many(cube, &refs).unwrap().into_iter().map(|v| v.as_number().unwrap()).collect()
+    };
+    let expected: Vec<f64> =
+        (0..DAYS).map(|d| (d.saturating_sub(6)..=d).map(|k| qty.iter().map(|row| row[k]).sum::<f64>()).sum()).collect();
+    let plain = weeks(false);
+    assert_eq!(plain, expected);
+    for rules in ["SKIPCHECK;\nFEEDERS;\n['Qty'] => ['Twice'];", "# Nothing is calculated here.\n", "SKIPCHECK;\n"] {
+        db.execute(vec![Op::SetRules { cube: "Sold".into(), rules: Some(rules.into()) }]).unwrap();
+        let _ = saltydb_core::rules::stats::take();
+        assert_eq!(weeks(false), expected, "{rules:?}");
+        let s = saltydb_core::rules::stats::take();
+        assert_eq!((s.reads, s.consolidations, s.nonzero_sets), (0, 0, 0), "read by the rule engine: {rules:?}");
+        let model = db.model();
+        let cube = model.cube("Sold").unwrap();
+        let cell = model.resolve(cube, &["i1".into(), "d1".into(), "Twice".into()]).unwrap();
+        assert!(!model.rule_applies(cube, &cell).unwrap(), "{rules:?}");
+        assert!(model.compiled_rules(cube).is_none(), "{rules:?}");
+        write(&db, "Sold", vec![(vec!["i1".into(), "d1".into(), "Twice".into()], 0.0)]);
+    }
+    // A statement: the rules calculate, and the cell is theirs.
+    db.execute(vec![Op::SetRules { cube: "Sold".into(), rules: Some("['Twice'] = N: ['Qty'] * 2;".into()) }]).unwrap();
+    assert_eq!(weeks(true), expected.iter().map(|v| v * 2.0).collect::<Vec<_>>());
+    let model = db.model();
+    let cube = model.cube("Sold").unwrap();
+    let cell = model.resolve(cube, &["i1".into(), "d1".into(), "Twice".into()]).unwrap();
+    assert!(model.rule_applies(cube, &cell).unwrap() && model.compiled_rules(cube).is_some());
+}

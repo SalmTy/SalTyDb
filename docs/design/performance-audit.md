@@ -406,6 +406,23 @@ faster on 170 of 171. Slower the first time on five shapes (sales by customer 2.
 against 29 to 37 ms. Private bytes at the end 2,913 MB against 980 MB, peak working set
 2,614 MB against 1,077 MB. The answers differ where they did.
 
+### A fourth model: a hotel, 2026-12-05
+
+A model made for the comparison (`tools/models/hotel`, kept outside this repository): rooms
+sold by night over two years from bookings by lead time; a day dimension of 730 dates under
+months and years, under every Monday to every Sunday, and under the week ending at each day (730
+consolidations of seven days: most days have ten parents); revenue through a price factor found
+by the night's season and weekday; ratios at every level; the same weekday a year before; the
+trailing week read as a consolidated cell of the same cube; what was on the books at each lead
+time as a chain along 31 lead times. 5 cubes, 130,000 input cells, about 2 million rule cells.
+82 requests on both servers.
+
+Every answer agrees (one request is a syntax error on the reference server and answered here).
+First reads 1.8 s against 5.9 s on the reference server, warm 0.29 s against 4.8 s. What was
+slower here the first time was the bookings cube: its rules are feeders alone, and it was read
+through the rule engine, each total on its own. Rules without a statement now leave a cube a
+plain one: all 1,522 day members 444 ms to 31 ms. Memory after the run 261 MB against 183 MB.
+
 ### A third model: a loan book, 2026-12-05
 
 A model made for the comparison (`tools/models/loan-book`, kept outside this repository): loans

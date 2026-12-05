@@ -177,9 +177,9 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 
 | | |
 | --- | --- |
-| **1,644 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 57,000 lines of integration tests beside the unit tests in the code |
+| **1,645 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 57,000 lines of integration tests beside the unit tests in the code |
 | **4,880 REST contract steps** | 49 blackbox scenarios replayed request by request against a fresh server, each with an exact expected status and body; 41 of them (4,604 steps) have expectations recorded from the reference server, not from SalTyDB |
-| **12 comparison models** | whole synthetic models built the same on the reference server and here, their answers compared one by one: a planning model, a generated stress model, a supply chain, a loan book of cohorts, three built around the rules of a ledger and its cash-flow metrics, and five around asset, lease, reconciliation and tax rules. Each audit pass adds a new one |
+| **13 comparison models** | whole synthetic models built the same on the reference server and here, their answers compared one by one: a planning model, a generated stress model, a supply chain, a loan book of cohorts, a hotel's nights and bookings, three built around the rules of a ledger and its cash-flow metrics, and five around asset, lease, reconciliation and tax rules. Each audit pass adds a new one |
 | **Crash and recovery** | torn log tails, failed writes after the cells went in, checkpoints interrupted half way, damaged files, recovery from the log and from checkpoints, verified backups taken under concurrent writes |
 | **Adversarial suites** | malformed and hostile inputs, corrupted storage, isolation between databases and users, concurrency races, pathological MDX, rules and processes, on a single server and on clusters |
 | **Cluster chaos** | a three-node cluster in containers under random faults (a leader cut off from its peers, nodes killed, frozen, dropping packets, taken off the network, two at once, rolling restarts) while clients write and read; it checks that no acknowledged write is lost, no increment is counted twice, no read comes from the past and every node agrees at the end |

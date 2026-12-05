@@ -168,6 +168,14 @@ pub(super) const UNVALIDATED: u64 = 0x5EED_0000_0000_0001;
 // Compilation
 // ---------------------------------------------------------------------------
 
+impl Compiled {
+    /// Whether the rules have no statement: no cell is given a value by
+    /// them (a text of feeders alone, or of comments).
+    pub(crate) fn calculates_nothing(&self) -> bool {
+        self.statements.is_empty()
+    }
+}
+
 #[derive(Debug)]
 pub struct Compiled {
     pub(super) statements: Vec<CStmt>,
