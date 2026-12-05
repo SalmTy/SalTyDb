@@ -103,7 +103,7 @@ impl<'db> Run<'db, '_> {
                 h.subset(&name).ok_or_else(|| Signal::Minor(no_subset(&name, d, h)))?;
                 void
             }
-            Builtin::ExecuteCommand => self.execute_command(&s(0), n(1) != 0.0),
+            Builtin::ExecuteCommand => self.execute_command(&f.process.name, &s(0), n(1) != 0.0),
             Builtin::Sleep => {
                 std::thread::sleep(std::time::Duration::from_millis(n(0).clamp(0.0, 60_000.0) as u64));
                 void

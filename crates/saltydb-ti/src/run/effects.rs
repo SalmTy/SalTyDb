@@ -39,10 +39,25 @@ impl<'db> Run<'db, '_> {
 
     /// `ExecuteCommand`: runs a command line (through the system shell),
     /// waiting for it when `wait` is set.
-    pub(super) fn execute_command(&mut self, command: &str, wait: bool) -> Flow<Val> {
+    pub(super) fn execute_command(&mut self, process: &str, command: &str, wait: bool) -> Flow<Val> {
+        // In the audit log: who had which process start which program, as
+        // the server's account, or try to. The program alone (the command
+        // line's first word) and the line's length: a command line may hold
+        // a password. (Nothing recorded it.)
+        let program: String = command.split_whitespace().next().unwrap_or("").chars().take(120).collect();
+        let note = |what: &str| {
+            self.tx.database().audit_event(
+                &self.env.user,
+                "Process",
+                process,
+                format!("ExecuteCommand {what}: {program} (a command line of {} characters)", command.chars().count()),
+            );
+        };
         if !self.env.allow_commands {
+            note("refused (switched off)");
             return minor("ExecuteCommand is switched off on this server (Processes.AllowExecuteCommand)");
         }
+        note("run");
         #[cfg(windows)]
         let mut cmd = {
             use std::os::windows::process::CommandExt;

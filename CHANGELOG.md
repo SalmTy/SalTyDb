@@ -6,6 +6,16 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.18
+
+2026-12-05
+
+### Added
+
+- The audit log records the programs processes start with `ExecuteCommand`, and the attempts
+  refused where it is switched off: the user, the process, the program and the length of the
+  command line (not the line, which may hold a password).
+
 ### Faster
 
 - Rules that read another cube at a place a cell holds (`DB('Curves', .., DIMNM('Age', ['Months
@@ -19,7 +29,6 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - `TransactionLogEntries` read while changes are written and checkpoints taken: a log segment
   that a checkpoint takes meanwhile, one that is being made and a record on its way into the
   file are no error. (The latest entries answered 500 with a gap in the log.)
-
 - Cluster: a vote or purged-index file that is there and cannot be read stops the node from
   starting. It was read as nothing kept, and a node could then vote twice in one term.
 - Sign-ins: requests with credentials wait for their check without holding a thread of the
@@ -32,18 +41,15 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   not by its name alone, and a file opened to write is emptied only after that.
 - Processes: `ProcessReturnCode`, declared with `NumericGlobalVariable`, holds what the last
   process called with `ExecuteProcess` ended with, as in TM1. It was declared and stayed 0.
-- A rule's read of another cube on a thread that does not know which node holds the cube is
-  refused where it read this node's copy (no path did; the rule is now checked).
 
 ### Changed
-
-- The example configuration switches `Processes.AllowExecuteCommand` and
-  `AllowFilesOutsideDirectory` off for its databases. The server's own defaults are unchanged.
 
 - Texts compared in MDX (`=`, `<>`, `<`, `<=`, `>`, `>=`, `CASE ... WHEN`) are told apart by
   case: `"north" = "North"` is false. A deliberate difference from TM1. The new setting
   `Engine.MdxCaseSensitive` (on by default) set to `false` compares without regard to case, as
   before and as TM1 does. `Order` and the finding of names are as they were.
+- The example configuration switches `Processes.AllowExecuteCommand` and
+  `AllowFilesOutsideDirectory` off for its databases. The server's own defaults are unchanged.
 
 ## 0.9.0-beta.17
 

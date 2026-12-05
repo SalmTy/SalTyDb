@@ -724,6 +724,30 @@ fn execute_command_runs_a_program() {
     env.allow_commands = false;
     let out = ti::execute_definition(&db, &prolog("p", &code), &[], &env).unwrap();
     assert_eq!(out.status, Status::HasMinorErrors);
+    // Both are in the audit log, for the user and the process: the program
+    // and the length of the line, not the line (it may hold a password).
+    let noted: Vec<(String, String, String)> = db
+        .audit_log(|e| e.description.starts_with("ExecuteCommand"))
+        .into_iter()
+        .map(|e| (e.user, e.object_name, e.description))
+        .collect();
+    let length = code.chars().count() - "ExecuteCommand('', 1);".len();
+    assert_eq!(
+        noted,
+        [
+            (
+                "admin".to_string(),
+                "p".to_string(),
+                format!("ExecuteCommand run: echo (a command line of {length} characters)")
+            ),
+            (
+                "admin".to_string(),
+                "p".to_string(),
+                format!("ExecuteCommand refused (switched off): echo (a command line of {length} characters)")
+            ),
+        ]
+    );
+    assert!(noted.iter().all(|(_, _, d)| !d.contains("made.txt")));
 }
 
 /// `OnMinorErrorDoItemSkip` skips the rest of a record after a minor
