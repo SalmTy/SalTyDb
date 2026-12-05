@@ -14,6 +14,14 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   small query parses in the time it did. What is refused, and the words it is refused with,
   are unchanged.
 
+### Less memory
+
+- MDX: the names of a query are kept as places in its text, not each as a string of its own,
+  and what a query keeps of a member it names is smaller: a query naming 400,000 members
+  keeps 48 MB beside its text, down from 98 MB, in a quarter of the allocations, and parses
+  in 151 ms, down from 263 ms; a small query in 3.1 µs, down from 4.2 µs. The text of an
+  `ExecuteMDX` request is shared with the query read from it instead of held a second time.
+
 ## 0.9.0-beta.20
 
 2026-12-05

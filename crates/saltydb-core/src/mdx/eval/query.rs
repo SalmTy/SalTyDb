@@ -43,7 +43,7 @@ impl<'a> Evaluator<'a> {
                         meet: None,
                         parent,
                         h,
-                        name: path.last().unwrap().name.clone(),
+                        name: path.last().unwrap().name.to_string(),
                         expr: Arc::new(expr.clone()),
                         solve_order: *solve_order,
                         format: format_string.clone(),

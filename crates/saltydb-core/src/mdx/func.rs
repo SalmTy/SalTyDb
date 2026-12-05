@@ -155,14 +155,14 @@ impl Func {
 /// (`None`: none that is called so; evaluating it says so).
 #[derive(Clone)]
 pub struct FnName {
-    text: String,
+    text: Box<str>,
     func: Option<Func>,
 }
 
 impl FnName {
     pub fn new(text: String) -> FnName {
         let func = Func::named(&text);
-        FnName { text, func }
+        FnName { text: text.into_boxed_str(), func }
     }
 
     pub fn func(&self) -> Option<Func> {

@@ -190,9 +190,9 @@ fn query_names(query: &ast::Query, f: &mut dyn FnMut(&str)) {
                 expr(inner, f);
                 expr(what, f);
             }
-            Expr::CubeTuple { database, cube, items } => {
-                database.iter().for_each(|d| f(d));
-                f(cube);
+            Expr::CubeTuple { cube, items } => {
+                cube.database.iter().for_each(|d| f(d));
+                f(&cube.cube);
                 items.iter().for_each(|i| expr(i, f));
             }
         }

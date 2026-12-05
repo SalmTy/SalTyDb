@@ -841,6 +841,7 @@ impl QSketch {
                 self.walk(what, cube);
             }
             Expr::CubeTuple { cube: other, items, .. } => {
+                let other = &other.cube;
                 if let Some(d) = other.strip_prefix("}ElementAttributes_") {
                     let d = d.to_string();
                     self.dim(&d);

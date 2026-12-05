@@ -15,10 +15,21 @@ use crate::rest::{
 };
 
 /// Executes an unbound root action.
-pub fn root_action(db: &mut dyn Backend, svc: &Services, name: &str, body: &Value, opts: &QueryOptions) -> R<Reply> {
-    let Some(text) = body.get("MDX").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-        return Err(bad_request("The request needs a query in 'MDX'."));
+pub fn root_action(
+    db: &mut dyn Backend,
+    svc: &Services,
+    name: &str,
+    body: &mut Value,
+    opts: &QueryOptions,
+) -> R<Reply> {
+    // (The text is taken out of the body, to be shared with the names of the
+    // query read from it: they are places in it. Left in the body it was
+    // held twice.)
+    let text: Arc<str> = match body.get_mut("MDX") {
+        Some(Value::String(s)) if !s.is_empty() => std::mem::take(s).into(),
+        _ => return Err(bad_request("The request needs a query in 'MDX'.")),
     };
+    let text = &text;
     // (White space alone is a statement with nothing in it.)
     if text.trim().is_empty() {
         return Err(Reply::error(400, "501", "MDX syntax error: the statement is empty"));
@@ -69,7 +80,7 @@ pub(crate) fn execute_mdx_text(
     opts: &QueryOptions,
     prefix: &str,
 ) -> R<Reply> {
-    let mut reply = root_action_inner(db, svc, "executemdx", text, opts)?;
+    let mut reply = root_action_inner(db, svc, "executemdx", &Arc::from(text), opts)?;
     if let crate::rest::Body::Json(Value::Object(m)) = &mut reply.body {
         if let Some(Value::String(c)) = m.get_mut("@odata.context") {
             *c = format!("{prefix}{c}");
@@ -78,10 +89,16 @@ pub(crate) fn execute_mdx_text(
     Ok(reply)
 }
 
-fn root_action_inner(db: &mut dyn Backend, svc: &Services, name: &str, text: &str, opts: &QueryOptions) -> R<Reply> {
+fn root_action_inner(
+    db: &mut dyn Backend,
+    svc: &Services,
+    name: &str,
+    text: &Arc<str>,
+    opts: &QueryOptions,
+) -> R<Reply> {
     match name {
         "executemdx" => {
-            let query = mdx::parse_query(text).map_err(mdx_error)?;
+            let query = mdx::parser::parse_query_of(text).map_err(mdx_error)?;
             // `FROM [database].[cube]`: runs as the caller's user in that database.
             if let Some(d) = query.cube.database.as_ref().filter(|d| NameKey::new(d) != NameKey::new(&svc.database)) {
                 let target = (svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?;

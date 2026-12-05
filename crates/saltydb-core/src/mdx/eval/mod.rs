@@ -564,7 +564,7 @@ fn hash_expr(e: &Expr, h: &mut rustc_hash::FxHasher) -> bool {
         Expr::Method { target, name, args } => {
             h.write_u8(7);
             name.hash(h);
-            h.write_usize(args.as_ref().map_or(usize::MAX, Vec::len));
+            h.write_usize(args.as_ref().map_or(usize::MAX, |a| a.len()));
             hash_expr(target, h) && args.iter().flatten().all(|a| hash_expr(a, h))
         }
         Expr::Range(a, b) => {
@@ -1487,11 +1487,10 @@ impl<'a> Evaluator<'a> {
         // expression evaluated at every cell or tuple names its hierarchies
         // each time (a dimension and a hierarchy looked up by name, the
         // hierarchy's name copied, the query's hierarchies searched).
-        let second = parts.get(1).map(|p| p.name.as_str());
-        let known = self
-            .named_hiers
-            .iter()
-            .find(|n| n.member_follows == member_follows && n.first == parts[0].name && n.second.as_deref() == second);
+        let second = parts.get(1).map(|p| &*p.name);
+        let known = self.named_hiers.iter().find(|n| {
+            n.member_follows == member_follows && *n.first == *parts[0].name && n.second.as_deref() == second
+        });
         if let Some(known) = known {
             return Ok(Some(known.found));
         }
@@ -1655,7 +1654,7 @@ impl<'a> Evaluator<'a> {
                         self.hidden_ids.insert(parts.to_vec());
                         Ok(V::Member(None))
                     }
-                    None => Err(Error::not_found("Element", name.clone())),
+                    None => Err(Error::not_found("Element", name.to_string())),
                 }
             }
             None => Err(no_object(&parts[0].name)),
@@ -2164,7 +2163,7 @@ impl<'a> Evaluator<'a> {
                     if self.sets.contains_key(&key) || self.set_exprs.contains_key(&key) {
                         return Ok(true);
                     }
-                    if !parts[0].bracketed && self.model.dimension(&parts[0].name).is_err() {
+                    if !parts[0].bracketed() && self.model.dimension(&parts[0].name).is_err() {
                         return Ok(true);
                     }
                 }
@@ -2243,7 +2242,7 @@ impl<'a> Evaluator<'a> {
                 }
                 // Bare flag words used as function arguments (ASC, SELF, ...).
                 if parts.len() == 1
-                    && !parts[0].bracketed
+                    && !parts[0].bracketed()
                     && self.model.dimension(&parts[0].name).is_err()
                     && !self.sets.contains_key(&NameKey::new(&parts[0].name))
                     && !self.set_exprs.contains_key(&NameKey::new(&parts[0].name))
@@ -2259,8 +2258,10 @@ impl<'a> Evaluator<'a> {
                 }
                 v
             }
-            Expr::CubeTuple { database: None, cube, items } => self.cube_tuple(cube, items, ctx)?,
-            Expr::CubeTuple { database: Some(d), cube, items } => self.foreign_cube_tuple(d, cube, items, ctx)?,
+            Expr::CubeTuple { cube, items } => match &cube.database {
+                None => self.cube_tuple(&cube.cube, items, ctx)?,
+                Some(d) => self.foreign_cube_tuple(d, &cube.cube, items, ctx)?,
+            },
             Expr::Tuple(items) => {
                 let mut t = Vec::new();
                 for i in items {
@@ -2782,7 +2783,7 @@ fn member_condition(e: &Expr) -> Option<Option<&[IdPart]>> {
             chain(target).map(Some)
         }
         Expr::Method { target, name, args: Some(args) }
-            if name.eq_ignore_ascii_case("properties") && matches!(args.as_slice(), [Expr::Str(_)]) =>
+            if name.eq_ignore_ascii_case("properties") && matches!(&args[..], [Expr::Str(_)]) =>
         {
             chain(target).map(Some)
         }

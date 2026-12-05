@@ -2,13 +2,14 @@
 
 use super::ast::*;
 use crate::{Error, Result};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     /// Plain identifier or keyword.
-    Word(String),
+    Word(Name),
     /// `[bracketed identifier]`
-    Bracketed(String),
+    Bracketed(Name),
     /// String literal; `true` when single-quoted.
     Str(String, bool),
     Num(f64),
@@ -25,6 +26,8 @@ fn syntax(msg: impl Into<String>) -> Error {
 /// parsed: a query naming 400,000 members, 13 MB, took 313 MB beside its text
 /// to parse, of which its tree is 98 MB.)
 struct Lexer<'a> {
+    /// The text, as the names read from it hold it.
+    text: &'a Arc<str>,
     src: &'a str,
     /// Where the next token is looked for, in bytes.
     at: usize,
@@ -33,8 +36,8 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &'a str) -> Self {
-        Lexer { src, at: 0, chars: 0 }
+    fn new(text: &'a Arc<str>) -> Self {
+        Lexer { text, src: text, at: 0, chars: 0 }
     }
 
     /// The character at a place in the text. (Nearly all of a query is
@@ -104,31 +107,41 @@ impl<'a> Lexer<'a> {
             if ch == '[' || ch == '\'' || ch == '"' {
                 // (A closing character twice is the character once.)
                 let q = if ch == '[' { ']' } else { ch };
-                let mut s = String::new();
+                // (What is between is a range of the text as it stands; a
+                // string is made of it at the first doubled character.)
+                let mut s: Option<String> = None;
                 self.bump();
-                loop {
+                let body = self.at;
+                let end = loop {
                     match self.cur() {
                         None if ch == '[' => return Err(syntax(format!("unterminated identifier at {start}"))),
                         None => return Err(syntax(format!("unterminated string at {start}"))),
                         Some(x) if x == q => {
+                            let end = self.at;
                             self.bump();
                             if self.cur() != Some(q) {
-                                break;
+                                break end;
                             }
-                            s.push(q);
+                            s.get_or_insert_with(|| self.src[body..end].to_string()).push(q);
                             self.bump();
                         }
                         Some(_) => {
                             // (Up to the next closing character at once.)
                             let rest = &self.src[self.at..];
                             let run = rest.find(q).unwrap_or(rest.len());
-                            s.push_str(&rest[..run]);
+                            if let Some(s) = &mut s {
+                                s.push_str(&rest[..run]);
+                            }
                             self.chars += rest[..run].chars().count();
                             self.at += run;
                         }
                     }
-                }
-                let tok = if ch == '[' { Tok::Bracketed(s) } else { Tok::Str(s, ch == '\x27') };
+                };
+                let tok = match (ch, s) {
+                    ('[', Some(s)) => Tok::Bracketed(Name::from(s)),
+                    ('[', None) => Tok::Bracketed(Name::within(self.text, body, end - body)),
+                    (_, s) => Tok::Str(s.unwrap_or_else(|| self.src[body..end].to_string()), ch == '\x27'),
+                };
                 return Ok(Some((start, tok)));
             }
             if ch.is_ascii_digit() || (ch == '.' && next.is_some_and(|d| d.is_ascii_digit())) {
@@ -157,7 +170,7 @@ impl<'a> Lexer<'a> {
                 while self.cur().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') {
                     self.bump();
                 }
-                return Ok(Some((start, Tok::Word(self.src[from..self.at].to_string()))));
+                return Ok(Some((start, Tok::Word(Name::within(self.text, from, self.at - from)))));
             }
             // (Two-character symbols first; all symbols are ASCII.)
             if let Some(s) = SYMS.iter().find(|s| {
@@ -176,7 +189,8 @@ impl<'a> Lexer<'a> {
 /// Every token of a text.
 #[cfg(test)]
 fn lex(src: &str) -> Result<Vec<(usize, Tok)>> {
-    let mut lexer = Lexer::new(src);
+    let text = Arc::from(src);
+    let mut lexer = Lexer::new(&text);
     let mut out = Vec::new();
     while let Some(token) = lexer.next()? {
         out.push(token);
@@ -271,9 +285,9 @@ const MAX_NESTING: usize = 512;
 const MAX_CHAIN: usize = 500;
 
 impl<'a> P<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(text: &'a Arc<str>) -> Self {
         let mut p = P {
-            lexer: Lexer::new(src),
+            lexer: Lexer::new(text),
             t: std::collections::VecDeque::with_capacity(AHEAD),
             refused: None,
             depth: 0,
@@ -381,14 +395,22 @@ impl<'a> P<'a> {
             return Err(syntax(format!("expected an identifier at {}", self.pos())));
         }
         match self.bump() {
-            Some(Tok::Bracketed(name)) => Ok(IdPart { name, bracketed: true }),
-            Some(Tok::Word(name)) => Ok(IdPart { name, bracketed: false }),
+            Some(Tok::Bracketed(name)) => Ok(IdPart::new(name, true)),
+            Some(Tok::Word(name)) => Ok(IdPart::new(name, false)),
             _ => unreachable!("looked at above"),
         }
     }
 
+    /// The parts of an identifier, in a list of their number: three most
+    /// often (a dimension, a hierarchy, an element).
+    fn parts_of(first: IdPart) -> Vec<IdPart> {
+        let mut parts = Vec::with_capacity(3);
+        parts.push(first);
+        parts
+    }
+
     fn id_path(&mut self) -> Result<Vec<IdPart>> {
-        let mut parts = vec![self.id_part()?];
+        let mut parts = Self::parts_of(self.id_part()?);
         while self.is_sym(".") && matches!(self.peek_at(1), Some(Tok::Bracketed(_) | Tok::Word(_))) {
             self.bump();
             parts.push(self.id_part()?);
@@ -426,7 +448,7 @@ impl<'a> P<'a> {
                     let path = self.id_path()?;
                     self.expect_word("AS")?;
                     let expr = self.formula()?;
-                    let name = path.last().map(|p| p.name.clone()).unwrap_or_default();
+                    let name = path.last().map(|p| p.name.to_string()).unwrap_or_default();
                     with.push(WithItem::Set { name, expr });
                 } else {
                     break;
@@ -461,8 +483,8 @@ impl<'a> P<'a> {
         self.expect_word("FROM")?;
         let cube_path = self.id_path()?;
         let cube = match cube_path.as_slice() {
-            [c] => CubeRef { database: None, cube: c.name.clone() },
-            [d, c] => CubeRef { database: Some(d.name.clone()), cube: c.name.clone() },
+            [c] => CubeRef { database: None, cube: c.name.to_string() },
+            [d, c] => CubeRef { database: Some(d.name.to_string()), cube: c.name.to_string() },
             _ => return Err(syntax("FROM expects [cube] or [database].[cube]")),
         };
         let slicer = if self.eat_word("WHERE") { Some(self.expr()?) } else { None };
@@ -474,8 +496,8 @@ impl<'a> P<'a> {
             loop {
                 let at = self.pos();
                 let name = match self.id_part()? {
-                    IdPart { name, bracketed: false } => name.to_ascii_uppercase(),
-                    IdPart { name, .. } => return Err(syntax(format!("'{name}' is not a cell property ({at})"))),
+                    part if !part.bracketed() => part.name.to_ascii_uppercase(),
+                    IdPart { name } => return Err(syntax(format!("'{name}' is not a cell property ({at})"))),
                 };
                 if !CELL_PROPERTIES.contains(&name.as_str()) {
                     return Err(syntax(format!("'{name}' is not a cell property ({at})")));
@@ -735,6 +757,7 @@ impl<'a> P<'a> {
             }
         }
         self.expect_sym(")")?;
+        args.shrink_to_fit();
         Ok(args)
     }
 
@@ -745,32 +768,37 @@ impl<'a> P<'a> {
             // `[cube].(tuple)`
             if self.is_sym("(") {
                 let (database, cube) = match &e {
-                    Expr::Id(parts) if parts.len() == 1 => (None, parts[0].name.clone()),
-                    Expr::Id(parts) if parts.len() == 2 => (Some(parts[0].name.clone()), parts[1].name.clone()),
+                    Expr::Id(parts) if parts.len() == 1 => (None, parts[0].name.to_string()),
+                    Expr::Id(parts) if parts.len() == 2 => (Some(parts[0].name.to_string()), parts[1].name.to_string()),
                     _ => return Err(syntax(format!("expected a cube name before .( at {}", self.pos()))),
                 };
                 let items = self.args()?;
-                e = Expr::CubeTuple { database, cube, items };
+                e = Expr::CubeTuple { cube: Box::new(CubeRef { database, cube }), items };
                 continue;
             }
             let part = self.id_part()?;
             if self.is_sym("(") {
                 let args = self.args()?;
                 self.deeper()?;
-                e = Expr::Method { target: Box::new(e), name: part.name, args: Some(args) };
-            } else if !part.bracketed && PROPERTIES.iter().any(|p| p.eq_ignore_ascii_case(&part.name)) {
+                e = Expr::Method {
+                    target: Box::new(e),
+                    name: (*part.name).into(),
+                    args: Some(args.into_boxed_slice()),
+                };
+            } else if !part.bracketed() && PROPERTIES.iter().any(|p| p.eq_ignore_ascii_case(&part.name)) {
                 self.deeper()?;
-                e = Expr::Method { target: Box::new(e), name: part.name, args: None };
+                e = Expr::Method { target: Box::new(e), name: (*part.name).into(), args: None };
             } else {
                 // A further name segment, e.g. ([Dim].[Hier]).[Member] or a method result path.
                 match e {
                     Expr::Id(mut parts) => {
+                        parts.reserve_exact(1);
                         parts.push(part);
                         e = Expr::Id(parts);
                     }
                     other => {
                         self.deeper()?;
-                        e = Expr::Method { target: Box::new(other), name: part.name, args: None };
+                        e = Expr::Method { target: Box::new(other), name: (*part.name).into(), args: None };
                     }
                 }
             }
@@ -800,7 +828,12 @@ impl<'a> P<'a> {
                     items.push(self.expr()?);
                 }
                 self.expect_sym(")")?;
-                Ok(if items.len() == 1 { items.pop().unwrap() } else { Expr::Tuple(items) })
+                Ok(if items.len() == 1 {
+                    items.pop().unwrap()
+                } else {
+                    items.shrink_to_fit();
+                    Expr::Tuple(items)
+                })
             }
             Some(Tok::Sym("{")) => {
                 self.bump();
@@ -814,6 +847,9 @@ impl<'a> P<'a> {
                     }
                 }
                 self.expect_sym("}")?;
+                // (No room kept for members that do not come: a long list
+                // grown by doubling held up to twice its members.)
+                items.shrink_to_fit();
                 Ok(Expr::Set(items))
             }
             Some(Tok::Word(w)) if w.eq_ignore_ascii_case("NULL") => {
@@ -836,10 +872,10 @@ impl<'a> P<'a> {
             Some(Tok::Word(w)) if matches!(self.peek_at(1), Some(Tok::Sym("("))) => {
                 self.bump();
                 let args = self.args()?;
-                Ok(Expr::Call { name: w.into(), args })
+                Ok(Expr::Call { name: w.to_string().into(), args })
             }
             Some(Tok::Word(_)) | Some(Tok::Bracketed(_)) => {
-                let mut parts = vec![self.id_part()?];
+                let mut parts = Self::parts_of(self.id_part()?);
                 // Only bracketed / plain name parts that are not properties join
                 // the identifier; properties and methods are handled in postfix.
                 while self.is_sym(".") {
@@ -858,6 +894,7 @@ impl<'a> P<'a> {
                         _ => break,
                     }
                 }
+                parts.shrink_to_fit();
                 Ok(Expr::Id(parts))
             }
             _ => Err(syntax(format!("unexpected token at {}", self.pos()))),
@@ -867,14 +904,22 @@ impl<'a> P<'a> {
 
 /// Parses a complete MDX `SELECT` statement.
 pub fn parse_query(src: &str) -> Result<Query> {
-    let mut p = P::new(src);
+    parse_query_of(&Arc::from(src))
+}
+
+/// The same of a text that is shared: the names of the query are places in
+/// it, and hold it while they are kept. (A text of many megabytes is handed
+/// over so, not copied for its names.)
+pub fn parse_query_of(text: &Arc<str>) -> Result<Query> {
+    let mut p = P::new(text);
     let parsed = p.query();
     p.checked(parsed)
 }
 
 /// Parses a standalone MDX expression (e.g. a set expression).
 pub fn parse_expression(src: &str) -> Result<Expr> {
-    let mut p = P::new(src);
+    let text = Arc::from(src);
+    let mut p = P::new(&text);
     let parsed = p.expr().and_then(|e| match p.peek() {
         Some(_) => Err(syntax(format!("unexpected input at {}", p.pos()))),
         None => Ok(e),
@@ -962,7 +1007,7 @@ mod tests {
                         }
                     }
                 }
-                out.push((start, Tok::Bracketed(s)));
+                out.push((start, Tok::Bracketed(s.into())));
                 continue;
             }
             if ch == '\'' || ch == '"' {
@@ -1019,7 +1064,7 @@ mod tests {
                 while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$') {
                     i += 1;
                 }
-                out.push((start, Tok::Word(c[start..i].iter().collect())));
+                out.push((start, Tok::Word(c[start..i].iter().collect::<String>().into())));
                 continue;
             }
             // (Two-character symbols first; all symbols are ASCII.)
@@ -1091,7 +1136,8 @@ mod tests {
     fn the_parser_holds_a_few_tokens_of_a_long_text() {
         let names: Vec<String> = (0..5_000).map(|i| format!("[d].[h].[e{i}]")).collect();
         let text = format!("{{{}}}", names.join(","));
-        let mut p = P::new(&text);
+        let shared: Arc<str> = Arc::from(text.as_str());
+        let mut p = P::new(&shared);
         let mut most = p.t.len();
         while p.bump().is_some() {
             most = most.max(p.t.len());
@@ -1099,6 +1145,88 @@ mod tests {
         assert_eq!(most, AHEAD);
         let Expr::Set(members) = parse_expression(&text).unwrap() else { panic!("a set") };
         assert_eq!(members.len(), 5_000);
+    }
+
+    /// What a query keeps of a member it names: a node of 48 bytes, three
+    /// parts of 24 and its names, in lists of their number. (A node was
+    /// 72 bytes and a part 32, in lists grown by doubling: 246 bytes a
+    /// member of a long list, of which 24 its names.)
+    #[test]
+    fn a_member_named_is_kept_in_little() {
+        assert!(std::mem::size_of::<Expr>() <= 48, "{}", std::mem::size_of::<Expr>());
+        assert!(std::mem::size_of::<IdPart>() <= 24, "{}", std::mem::size_of::<IdPart>());
+        let names: Vec<String> = (0..1_000).map(|i| format!("[d].[h].[e{i}]")).collect();
+        let text = format!("{{{}, ([a].[b], [c]), [x], f([y], 1, 2, 3, 4), [m]]n].[o].Children}}", names.join(","));
+        fn exact(e: &Expr) {
+            let list = |items: &Vec<Expr>| {
+                assert_eq!(items.capacity(), items.len(), "{items:?}");
+                items.iter().for_each(exact);
+            };
+            match e {
+                Expr::Id(parts) => {
+                    assert_eq!(parts.capacity(), parts.len(), "{parts:?}");
+                    // (A name is held in its bytes: a box has no room beside them.)
+                }
+                Expr::Set(items) | Expr::Tuple(items) => list(items),
+                Expr::Call { args, .. } => list(args),
+                Expr::Method { target, .. } => exact(target),
+                _ => {}
+            }
+        }
+        let e = parse_expression(&text).unwrap();
+        let Expr::Set(members) = &e else { panic!("a set") };
+        assert_eq!(members.len(), 1_004);
+        exact(&e);
+        // (What is written is what is read.)
+        assert!(matches!(&members[1_003], Expr::Method { target, name, args: None }
+            if &**name == "Children" && matches!(&**target, Expr::Id(p) if &*p[0].name == "m]n" && p[0].bracketed())));
+    }
+
+    /// The names of a query are places in its text: none is a string of
+    /// its own but one written with a doubled bracket, and the text is held
+    /// by them alone once whoever parsed it lets go of it.
+    #[test]
+    fn names_are_places_in_the_text() {
+        let text: Arc<str> =
+            Arc::from("SELECT {[d].[h].[\u{e9}t\u{e9} 1], [d].[h].[a]]b], d.h.plain} ON 0 FROM [db].[c\u{2603}]");
+        let q = parse_query_of(&text).unwrap();
+        let Expr::Set(members) = &q.axes[0].set else { panic!("a set") };
+        let parts = |i: usize| match &members[i] {
+            Expr::Id(parts) => parts,
+            other => panic!("{other:?}"),
+        };
+        let names: Vec<Vec<&str>> = (0..3).map(|i| parts(i).iter().map(|p| &*p.name).collect()).collect();
+        assert_eq!(names, [["d", "h", "\u{e9}t\u{e9} 1"], ["d", "h", "a]b"], ["d", "h", "plain"]]);
+        assert_eq!((q.cube.database.as_deref(), q.cube.cube.as_str()), (Some("db"), "c\u{2603}"));
+        // In the text itself, where they were written (the one with a
+        // doubled bracket apart, as it is not written so).
+        let within = |name: &str| text.as_bytes().as_ptr_range().contains(&name.as_ptr());
+        assert!(names[0].iter().chain(&names[2]).all(|n| within(n)));
+        assert!(within(names[1][0]) && within(names[1][1]) && !within(names[1][2]));
+        // Eight names hold the text beside this test; they keep it.
+        assert_eq!(Arc::strong_count(&text), 9);
+        let kept = parts(0)[2].name.clone();
+        drop(q);
+        assert_eq!(Arc::strong_count(&text), 2);
+        drop(text);
+        assert_eq!(&*kept, "\u{e9}t\u{e9} 1");
+        // A name is its letters wherever they stand, and a part its name
+        // and whether it was written in brackets.
+        let (a, b) = (parse_expression("[x].y").unwrap(), parse_expression("{ [x] . y }").unwrap());
+        let (Expr::Id(a), Expr::Set(b)) = (&a, &b) else { panic!("an identifier, a set") };
+        let Expr::Id(b) = &b[0] else { panic!("an identifier") };
+        assert_eq!(a, b);
+        assert!(a[0].bracketed() && !a[1].bracketed());
+        assert_ne!(a[0], IdPart::new(Name::new("x"), false));
+        assert_eq!(a[0], IdPart::new(Name::new("x"), true));
+        let hash = |p: &IdPart| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&a[0]), hash(&IdPart::new(Name::new("x"), true)));
+        assert_eq!(format!("{:?} {}", a[0].name, a[1].name), "\"x\" y");
     }
 
     #[test]
@@ -1121,13 +1249,13 @@ mod tests {
     #[test]
     fn methods_and_ids() {
         let e = parse_expression("[Mo].[Q1].Children").unwrap();
-        assert!(matches!(e, Expr::Method { ref name, args: None, .. } if name == "Children"));
+        assert!(matches!(e, Expr::Method { ref name, args: None, .. } if &**name == "Children"));
         let e = parse_expression("Descendants([R].[Total], 1, SELF_AND_AFTER)").unwrap();
         assert!(matches!(e, Expr::Call { ref args, .. } if args.len() == 3));
         let e = parse_expression("[R].[Total].Lag(1).Name").unwrap();
-        assert!(matches!(e, Expr::Method { ref name, .. } if name == "Name"));
+        assert!(matches!(e, Expr::Method { ref name, .. } if &**name == "Name"));
         let e = parse_expression("[a]]b].x").unwrap();
-        assert!(matches!(e, Expr::Id(ref p) if p[0].name == "a]b" && p.len() == 2));
+        assert!(matches!(e, Expr::Id(ref p) if &*p[0].name == "a]b" && p.len() == 2));
         let e = parse_expression("IIF(1 > 0 AND NOT 2 = 3, 'y''es', \"no\")").unwrap();
         assert!(matches!(e, Expr::Call { .. }));
         assert!(parse_expression("CASE WHEN 1 THEN 2 ELSE 3 END").is_ok());

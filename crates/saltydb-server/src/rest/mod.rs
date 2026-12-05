@@ -1679,8 +1679,8 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         }
         ("POST", Target2::RootAction(name)) if name.starts_with("saltydb.") => cluster_action(db, &name, &call),
         ("POST", Target2::RootAction(name)) => {
-            let body = parse_body(req.body)?;
-            crate::mdx::root_action(db, svc, &name, &body, &opts)
+            let mut body = parse_body(req.body)?;
+            crate::mdx::root_action(db, svc, &name, &mut body, &opts)
         }
         ("DELETE", Target2::Entity(Node::Cellset(cs))) => {
             svc.cellsets.remove(&cs.id);
