@@ -1883,3 +1883,61 @@ fn many_users_write_one_cube() {
     a.stop();
     b.stop();
 }
+
+/// A cube made, loaded in one request, given rules and queried at once,
+/// all through the node that does not lead its shard, many cubes in a row:
+/// every query finds the cells the load wrote (the node's own copy answers
+/// only once it holds them). What a scenario of the contract suite does on
+/// a cluster, where a query met none of a cube's stored cells.
+#[test]
+fn a_cube_loaded_through_a_replica_is_read_whole_at_once() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(2, 0);
+    let nodes: Vec<Node> = (0..2).map(|i| cl.start(i, dir.path())).collect();
+    let via = &nodes[1];
+    let regions = ["North", "South", "East", "West", "Mid"];
+    via.ok("POST", "/Dimensions", dim("Region", &regions));
+    via.ok("POST", "/Dimensions", dim("Measure", &["Sales", "Twice"]));
+    let mut replica_reads = 0;
+    for round in 0..40u32 {
+        let name = format!("L{round}");
+        via.ok("POST", "/Cubes", cube(&name));
+        let updates: Vec<Value> = regions
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                json!({ "Tuple@odata.bind": [
+                    format!("Dimensions('Region')/Hierarchies('Region')/Elements('{r}')"),
+                    "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"
+                ], "Value": f64::from(round) * 10.0 + i as f64 + 0.5 })
+            })
+            .collect();
+        via.ok("POST", &format!("/Cubes('{name}')/tm1.UpdateCells"), json!({ "Updates": updates }));
+        via.ok("PATCH", &format!("/Cubes('{name}')"), json!({ "Rules": "SKIPCHECK;\n['Twice'] = N: ['Sales'] * 2;" }));
+        via.ok("POST", &format!("/Cubes('{name}')/tm1.CheckRules"), json!({}));
+        let total: f64 = (0..regions.len()).map(|i| f64::from(round) * 10.0 + i as f64 + 0.5).sum();
+        for again in 0..3 {
+            let cells = via.mdx(&format!(
+                "SELECT {{[Measure].[Measure].[Sales], [Measure].[Measure].[Twice]}} ON 0, {{[Region].[Region].Members}} ON 1 FROM [{name}]"
+            ));
+            let got: Vec<f64> = cells.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect();
+            let model = nodes[1].db().model();
+            let held = model
+                .cube(&name)
+                .map(|c| (c.shard(), nodes[1].db().serves_reads(c), nodes[1].db().leads(c), c.stored_cells()));
+            assert_eq!(
+                // (The total's row first, then the regions'.)
+                (got[0], got[1], got[2], got[3]),
+                (total, total * 2.0, round as f64 * 10.0 + 0.5, (round as f64 * 10.0 + 0.5) * 2.0),
+                "cube {name}, query {again}: {got:?}; the node asked holds {held:?}"
+            );
+        }
+        replica_reads = nodes[1].db().reads_served_by_replicas();
+    }
+    // (The node asked answers from its own copy where it does not lead.)
+    eprintln!("reads answered by the node's copy: {replica_reads}");
+    for n in nodes {
+        n.stop();
+    }
+}

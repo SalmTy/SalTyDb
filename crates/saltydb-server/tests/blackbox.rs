@@ -365,6 +365,7 @@ async fn run_case(
                     // here did: this says which of the two it is.)
                     let mut later = String::new();
                     if let Some(body) = &again_body {
+                        // (The nodes' views first, as they are at the mismatch.)
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         let mut builder = Request::builder()
                             .method("POST")
@@ -398,6 +399,34 @@ async fn run_case(
                             }
                             Err(e) => format!("\n  asked again 0.5 s later: {e}"),
                         };
+                        // Each node's view of the query's cube: its shard,
+                        // whether the node serves and leads its reads, and
+                        // the cells it holds of it (a query worked out on
+                        // a node that does not hold the cube finds none).
+                        let text = body.get("MDX").and_then(Value::as_str).unwrap_or_default();
+                        let cube = text
+                            .rfind("FROM [")
+                            .map(|at| &text[at + 6..])
+                            .and_then(|rest| rest.split(']').next())
+                            .unwrap_or_default();
+                        for (node, registry) in deployment.registries.iter().enumerate() {
+                            for db in registry.databases() {
+                                let model = db.model();
+                                let Ok(c) = model.cube(cube) else {
+                                    later += &format!("\n  node {node}, {}: no cube '{cube}'", db.name());
+                                    continue;
+                                };
+                                later += &format!(
+                                    "\n  node {node}, {}: '{cube}' in shard {}, serves its reads {}, leads {}, holds {:?} cells (numbers, texts), catalog LSN {}",
+                                    db.name(),
+                                    c.shard(),
+                                    db.serves_reads(c),
+                                    db.leads(c),
+                                    c.stored_cells(),
+                                    db.last_lsn()
+                                );
+                            }
+                        }
                     }
                     failures.push(format!(
                         "{label}: {method} {uri}: body mismatch\n  {}{later}\n  expected: {want}\n  actual:   {actual}",
