@@ -292,6 +292,10 @@ impl crate::rules::CellRouter for Database {
         self.read_cells(model, cube, coords)
     }
 
+    fn shared(&self) -> Option<Arc<dyn crate::rules::CellRouter + Send + Sync>> {
+        Database::shared(self).map(|db| db as Arc<dyn crate::rules::CellRouter + Send + Sync>)
+    }
+
     fn local(&self, cube: &Cube) -> bool {
         self.serves_reads(cube)
     }

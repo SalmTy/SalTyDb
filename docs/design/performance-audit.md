@@ -406,6 +406,26 @@ faster on 170 of 171. Slower the first time on five shapes (sales by customer 2.
 against 29 to 37 ms. Private bytes at the end 2,913 MB against 980 MB, peak working set
 2,614 MB against 1,077 MB. The answers differ where they did.
 
+### A third model: a loan book, 2026-12-05
+
+A model made for the comparison (`tools/models/loan-book`, kept outside this repository): loans
+originated in 48 monthly cohorts, 12 products and 40 branches; their balances by months on book
+over 60 months, run off along prepayment and default curves read at the age a cell holds
+(`DB('Curves', ATTRS('Product', !Product, 'CurveSet'), DIMNM('Age', ['MoB']), 'Survival')`), the
+survival itself a chain of sixty products in the lookup cube; a quarter's or a year's balance its
+last month's; rates averaged by amount at totals; a portfolio cube of ratios over the book's
+totals. 4 cubes, 19,700 input cells, about 3 million rule cells. 71 requests on both servers.
+
+Every answer agrees. First reads took 22.5 s against 5.3 s on the reference server, warm reads
+0.10 s against 2.0 s. The reference server works the leaf cells out once and keeps them; here
+each new shape of totals worked them out again, and slowly: a `DB` argument that is `DIMNM` of a
+place a cell holds had no plan in the kernels, and every cell whose statement had one went
+through the general evaluation (1.3 µs a cell). With a plan for it (the element at the place,
+no name made and looked up) the first reads take 6.6 s; the three slowest 1.7, 0.65 and 2.6 s
+where they took 4.2, 2.6 and 5.7. Open: the leaves are still worked out again for each new shape
+(0.5 µs a leaf), and the memory after the run is 527 MB against 256 MB, most of it the sets of
+keys kept for reuse (their budget is a fixed 256 MB, whatever the model's size).
+
 ### A second model: a supply chain, 2026-12-04
 
 A bill of materials exploded into material requirements (demand times parts, a rule cube),

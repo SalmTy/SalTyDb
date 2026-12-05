@@ -22,6 +22,11 @@ pub struct Carried {
     /// Where the work stands to the router of its thread (the router
     /// itself stays there: see `rules::Hop`).
     hop: crate::rules::Hop,
+    /// The thread's router, where it can be shared: asked on the other
+    /// thread as it is here. (It stayed behind: a query of a clustered
+    /// database whose cells were worked out on the pool's threads read
+    /// this node's copy of cubes that other nodes hold.)
+    router: Option<std::sync::Arc<dyn crate::rules::CellRouter + Send + Sync>>,
 }
 
 impl Carried {
@@ -33,6 +38,7 @@ impl Carried {
             pin: crate::ReadPin::current(),
             user: crate::audit::acting(),
             hop: crate::rules::hop_from_here(),
+            router: crate::rules::router_to_carry(),
         }
     }
 
@@ -40,14 +46,19 @@ impl Carried {
     /// snapshot and where it reads, acting for its user. What the thread
     /// was doing before is put back afterwards.
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let Carried { token, read_at, pin, user, hop } = self;
+        let Carried { token, read_at, pin, user, hop, router } = self;
+        // (Under the router, the work is this thread's own: `Hop::Here`.)
+        let f = move || match router {
+            Some(router) => crate::rules::hopped(crate::rules::Hop::Here, || {
+                crate::rules::with_router(&*router, || crate::rules::with_remote_memo(f))
+            }),
+            None => crate::rules::hopped(hop, f),
+        };
         let previous = crate::cancel::install(token);
         let out = crate::audit::acting_as(user, || {
-            crate::cube::reading_at(read_at, || {
-                crate::rules::hopped(hop, || match pin {
-                    Some(pin) => pin.run(f),
-                    None => f(),
-                })
+            crate::cube::reading_at(read_at, || match pin {
+                Some(pin) => pin.run(f),
+                None => f(),
             })
         });
         crate::cancel::install(previous);

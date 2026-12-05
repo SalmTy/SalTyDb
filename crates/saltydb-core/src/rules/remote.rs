@@ -15,6 +15,16 @@ pub trait CellRouter: Sync {
     /// Whether this node holds the current data of a cube (its changes are
     /// visible to the consolidation cache).
     fn local(&self, cube: &Cube) -> bool;
+    /// The router as something work handed to another thread can keep and
+    /// ask there (`context::Carried`); `None`: it stays on its thread.
+    fn shared(&self) -> Option<Arc<dyn CellRouter + Send + Sync>> {
+        None
+    }
+}
+
+/// This thread's router, to take along with work handed to another thread.
+pub(crate) fn router_to_carry() -> Option<Arc<dyn CellRouter + Send + Sync>> {
+    routed(|r| r.and_then(|r| r.shared()))
 }
 
 /// Runs `f` with `router` serving `DB()` reads.
@@ -38,9 +48,11 @@ pub fn with_router<R>(router: &dyn CellRouter, f: impl FnOnce() -> R) -> R {
 
 /// Where a thread's work stands to the router that serves `DB()`.
 ///
-/// The router stays on the thread `with_router` was called on: work handed
-/// to another thread (`context::Carried`) runs without it, and reads the
-/// cubes of this node's copy as a database on its own does. That is right
+/// A router that can be shared (a database's) goes with work handed to
+/// another thread (`context::Carried`), and the work asks it there as on
+/// the thread it came from. One that cannot stays on the thread
+/// `with_router` was called on: the work then runs without it, and reads
+/// the cubes of this node's copy as a database on its own does. That is right
 /// where everything the work reads is on this node, which `reads_here`
 /// answers and every parallel path asks first; it is wrong, without a
 /// sign, anywhere else (another node's cube read from this node's copy of

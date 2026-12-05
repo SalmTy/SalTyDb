@@ -78,6 +78,14 @@ pub(super) enum DbArgPlan<'a> {
     /// `IF(condition, a, b)`: the condition evaluated per cell picks one
     /// (`DB('Price List', !Year, IF(closed, 'Actual', !Version), ...)`).
     Choose(&'a CExpr, Box<DbArgPlan<'a>>, Box<DbArgPlan<'a>>),
+    /// `DIMNM` of the argument's own dimension at a place worked out per
+    /// cell, from cells too (`DB('Curves', .., DIMNM('Age', ['Months on
+    /// Book']), ..)`: the curve read at the age a cell holds): the element
+    /// at that place, without its name being made and looked up. (No plan
+    /// was made for such an argument: every cell whose statement had one
+    /// was left to the general evaluation, 2.8 of the 4.3 s of a first read
+    /// of three million such cells.)
+    Place(&'a CExpr),
 }
 
 /// A `DB` reference a kernel can follow: the cube (an index into the
@@ -492,6 +500,15 @@ impl<'a> KernelTables<'a> {
                                     Box::new(arg(&xs[1], dims, tdim, last)?),
                                     Box::new(arg(&xs[2], dims, tdim, last)?),
                                 )),
+                                // (Of the dimension the argument is for, by
+                                // its default hierarchy: the element named
+                                // is the element at the place.)
+                                CExpr::Call(f, xs)
+                                    if f == "DIMNM"
+                                        && matches!(xs.as_slice(), [CExpr::Str(d), _] if NameKey::new(d) == NameKey::new(tdim.name())) =>
+                                {
+                                    Some(DbArgPlan::Place(&xs[1]))
+                                }
                                 _ => None,
                             }
                         }
@@ -1614,6 +1631,17 @@ impl<'a> Kernel<'a> {
                             // An unknown element reads as empty.
                             None => return Some(0.0),
                         },
+                        // (As `DIMNM` counts: from 1; no element at 0 or
+                        // past the last, and what is read there is empty.)
+                        DbArgPlan::Place(place) => {
+                            let place = self.expr(all, place, coords, depth)? as usize;
+                            let at =
+                                place.checked_sub(1).and_then(|at| other.dims[i].default_hierarchy()?.member_at(at));
+                            match at {
+                                Some(t) => t,
+                                None => return Some(0.0),
+                            }
+                        }
                         DbArgPlan::Choose(..) => unreachable!("chosen above"),
                     };
                 }

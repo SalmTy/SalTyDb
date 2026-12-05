@@ -1344,3 +1344,105 @@ fn stock_carried_through_months_reads_what_was_used_together() {
     assert!(st.kernel_walked < 2_000_000, "every month followed its chain down again in every round: {st:?}");
     assert!(st.nonzero_sets < 200, "the totals used were read one by one past the eighth round: {st:?}");
 }
+
+/// A cell of another cube read at the place a cell of this one holds
+/// (`DB('Curve', DIMNM('Age', ['MoB']), 'Left')`: what is left of a loan at
+/// the months it has been on the book) is read by the kernels: the element
+/// at the place, with no name made and looked up. A place of 0 or past the
+/// last element reads nothing. The totals are the sums worked out here from
+/// the inputs. (No kernel followed such a reference: every cell whose
+/// statement had one went through the general evaluation, 2.8 of 4.3 s of
+/// a first read of three million such cells.)
+#[test]
+fn a_cell_read_at_the_place_another_cell_holds() {
+    const LOANS: usize = 300;
+    const MONTHS: usize = 24;
+    const AGES: usize = 20;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut ops = Vec::new();
+    dimension(&mut ops, "Loan", "l", LOANS);
+    dimension(&mut ops, "Month", "m", MONTHS);
+    let ages: Vec<String> = (0..AGES).map(|a| format!("a{a}")).collect();
+    measures(&mut ops, "Age", &ages.iter().map(String::as_str).collect::<Vec<_>>());
+    measures(&mut ops, "LentM", &["Amount", "Start"]);
+    measures(&mut ops, "CurveM", &["Left"]);
+    measures(&mut ops, "BookM", &["MoB", "Balance", "Before"]);
+    let cube = |name: &str, dims: &[&str]| Op::CreateCube {
+        name: name.into(),
+        dimensions: dims.iter().map(|d| (*d).to_string()).collect(),
+    };
+    ops.push(cube("Lent", &["Loan", "LentM"]));
+    ops.push(cube("Curve", &["Age", "CurveM"]));
+    ops.push(cube("Book", &["Loan", "Month", "BookM"]));
+    db.execute(ops).unwrap();
+    // Two loans in three are lent, in a month of the first eighteen.
+    let mut seed = 0x10A4_B00Cu64;
+    let mut next = |below: u64| {
+        seed = saltydb_core::xorshift(seed);
+        seed % below
+    };
+    let lent: Vec<Option<(f64, usize)>> =
+        (0..LOANS).map(|_| (next(3) > 0).then(|| ((1000 + next(9000)) as f64, 1 + next(18) as usize))).collect();
+    let left: Vec<f64> = (0..AGES).map(|a| 1.0 - a as f64 * 0.04).collect();
+    let mut cells = Vec::new();
+    for (l, loan) in lent.iter().enumerate() {
+        if let Some((amount, start)) = loan {
+            cells.push((vec![format!("l{l}"), "Amount".to_string()], *amount));
+            cells.push((vec![format!("l{l}"), "Start".to_string()], *start as f64));
+        }
+    }
+    write(&db, "Lent", cells);
+    write(
+        &db,
+        "Curve",
+        left.iter().enumerate().map(|(a, v)| (vec![format!("a{a}"), "Left".to_string()], *v)).collect(),
+    );
+    // (The months come after `All Month` in their dimension: a month's
+    // number is its place less one.)
+    db.execute(vec![Op::SetRules {
+        cube: "Book".into(),
+        rules: Some(
+            "['MoB'] = N: IF(DB('Lent', !Loan, 'Start') = 0 % DIMIX('Month', !Month) - 1 < DB('Lent', !Loan, 'Start'), 0, \
+               DIMIX('Month', !Month) - DB('Lent', !Loan, 'Start'));\n\
+             ['Balance'] = N: IF(['MoB'] = 0, 0, DB('Lent', !Loan, 'Amount') * DB('Curve', DIMNM('Age', ['MoB']), 'Left'));\n\
+             ['Before'] = N: IF(['MoB'] = 0, 0, DB('Lent', !Loan, 'Amount') * DB('Curve', DIMNM('Age', ['MoB'] - 1), 'Left'));"
+                .into(),
+        ),
+    }])
+    .unwrap();
+    // What the rules say, from the inputs: a loan's months on the book in
+    // month m (1 in the month it is lent), and what is left at that place.
+    let at = |place: usize| if (1..=AGES).contains(&place) { left[place - 1] } else { 0.0 };
+    let expected = |month: usize, before: usize| -> f64 {
+        lent.iter()
+            .flatten()
+            .filter(|(_, start)| month >= *start)
+            .map(|(amount, start)| amount * at(month - start + 1 - before))
+            .sum()
+    };
+    // The totals over every month first, by the kernels: no cell of them
+    // is left to the general evaluation. (A month's own total is of fewer
+    // cells than the kernels take.)
+    let (all, all_before): (f64, f64) =
+        (1..=MONTHS).map(|m| (expected(m, 0), expected(m, 1))).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let _ = saltydb_core::rules::stats::take();
+    assert!(close(number(&db, "Book", &["All Loan", "All Month", "Balance"]), all));
+    assert!(close(number(&db, "Book", &["All Loan", "All Month", "Before"]), all_before));
+    let s = saltydb_core::rules::stats::take();
+    assert!(s.reads < 200, "{} cells read by the general evaluation", s.reads);
+    assert!(all > 0.0 && all_before > 0.0 && all_before != all, "{all} {all_before}");
+    for m in 1..=MONTHS {
+        let month = format!("m{}", m - 1);
+        let (balance, before) = (expected(m, 0), expected(m, 1));
+        assert!(close(number(&db, "Book", &["All Loan", &month, "Balance"]), balance), "{month}: {balance}");
+        assert!(close(number(&db, "Book", &["All Loan", &month, "Before"]), before), "{month} before: {before}");
+    }
+    // Past the last age (a loan lent in month 1 is at place 21 in month 21)
+    // and at place 0 (the month it is lent, one before): nothing.
+    let (old, _) = lent.iter().enumerate().find_map(|(l, x)| x.filter(|x| x.1 <= 3).map(|x| (l, x))).unwrap();
+    assert_eq!(number(&db, "Book", &[&format!("l{old}"), "m23", "Balance"]), 0.0);
+    let (new, (_, start)) = lent.iter().enumerate().find_map(|(l, x)| x.map(|x| (l, x))).unwrap();
+    assert_eq!(number(&db, "Book", &[&format!("l{new}"), &format!("m{}", start - 1), "Before"]), 0.0);
+    assert!(number(&db, "Book", &[&format!("l{new}"), &format!("m{}", start - 1), "Balance"]) > 0.0);
+}

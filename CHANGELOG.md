@@ -6,7 +6,19 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Faster
+
+- Rules that read another cube at a place a cell holds (`DB('Curves', .., DIMNM('Age', ['Months
+  on Book']), ..)`: a curve read at a loan's age) are worked out by the block evaluator: the
+  first read of three million such cells takes 1.7 s where it took 4.2 s.
+
 ### Fixed
+
+- Clusters: cells of a query worked out on the pool's threads read cubes that other nodes hold
+  through the router, as the rest of the query does. They read this node's copy of them.
+- `TransactionLogEntries` read while changes are written and checkpoints taken: a log segment
+  that a checkpoint takes meanwhile, one that is being made and a record on its way into the
+  file are no error. (The latest entries answered 500 with a gap in the log.)
 
 - Cluster: a vote or purged-index file that is there and cannot be read stops the node from
   starting. It was read as nothing kept, and a node could then vote twice in one term.

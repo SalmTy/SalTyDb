@@ -311,6 +311,52 @@ fn a_rule_on_another_thread_does_not_read_a_cube_it_cannot_place() {
     assert!(values.iter().all(|v| matches!(v, CellValue::Number(x) if *x > 0.0)));
 }
 
+/// A router that work handed to another thread can take along.
+struct Shared(std::sync::Arc<Router>);
+
+impl CellRouter for Shared {
+    fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
+        self.0.read(model, cube, coords)
+    }
+    fn read_many(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+        self.0.read_many(model, cube, coords)
+    }
+    fn local(&self, cube: &Cube) -> bool {
+        self.0.local(cube)
+    }
+    fn shared(&self) -> Option<std::sync::Arc<dyn CellRouter + Send + Sync>> {
+        Some(std::sync::Arc::new(Shared(self.0.clone())))
+    }
+}
+
+/// A router that can be shared goes with work handed to another thread:
+/// a rule's read of a cube another node holds asks it there, as on the
+/// thread the work came from. (It stayed behind, and the cells of a query
+/// worked out on the pool's threads read this node's copy of such cubes.)
+#[test]
+fn a_router_that_can_be_shared_goes_with_the_work() {
+    let (_d, db) = build();
+    let model = db.model();
+    let big = model.cube("Big").unwrap();
+    let cell = model.resolve(big, &["e3".into(), "e0".into(), "Revenue".into()]).unwrap();
+    let alone = model.read_cell(big, &cell).unwrap();
+    let router = Shared(std::sync::Arc::new(Router::of(&["Rates"])));
+    let carried = rules::with_router(&router, saltydb_core::context::Carried::capture);
+    assert_eq!(router.0.asked(), 0);
+    let read = std::thread::scope(|s| s.spawn(|| carried.run(|| model.read_cell(big, &cell))).join());
+    assert_eq!(read.unwrap().unwrap(), alone);
+    assert!(router.0.asked() > 0, "the cube of another node was not asked for through the router");
+    // (The thread is left without a router afterwards.)
+    let after = std::thread::scope(|s| {
+        s.spawn(|| {
+            let carried = saltydb_core::context::Carried::capture();
+            carried.run(|| model.read_cell(big, &cell))
+        })
+        .join()
+    });
+    assert_eq!(after.unwrap().unwrap(), alone);
+}
+
 fn read_under(model: &Model, router: &Router) -> (Vec<CellValue>, rules::stats::Stats) {
     read(model, &totals(model), Some(router))
 }

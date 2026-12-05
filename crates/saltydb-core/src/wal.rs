@@ -1024,6 +1024,9 @@ pub struct LogReader {
 struct SegmentReader {
     path: PathBuf,
     is_last: bool,
+    /// Of a log that is being written: its end is where the writer is, and
+    /// a record not whole yet is not damage (see `next_frame`).
+    live: bool,
     file_len: u64,
     reader: BufReader<File>,
     offset: u64,
@@ -1113,7 +1116,12 @@ impl LogReader {
                 let mut tries = 0;
                 self.current = loop {
                     let failed = match SegmentReader::open(path.clone(), is_last) {
-                        Ok(segment) => break segment,
+                        Ok(segment) => {
+                            break segment.map(|mut s| {
+                                s.live = true;
+                                s
+                            })
+                        }
                         Err(e) => e,
                     };
                     if fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
@@ -1175,7 +1183,7 @@ impl SegmentReader {
         if version != VERSION {
             return Err(Error::Log(format!("{}: unsupported log version {version}", path.display())));
         }
-        Ok(Some(SegmentReader { path, is_last, file_len, reader, offset: HEADER_LEN, buf: Vec::new() }))
+        Ok(Some(SegmentReader { path, is_last, live: false, file_len, reader, offset: HEADER_LEN, buf: Vec::new() }))
     }
 
     fn next_frame(&mut self) -> Result<Option<LogRecord>> {
@@ -1183,6 +1191,8 @@ impl SegmentReader {
         match read_full(&mut self.reader, &mut frame)? {
             0 => return Ok(None),
             8 => {}
+            // (Being written: the reader ends where the writer is.)
+            _ if self.live => return Ok(None),
             _ => {
                 truncate_tail(&self.path, self.is_last, self.offset, "torn frame header", false)?;
                 return Ok(None);
@@ -1190,6 +1200,18 @@ impl SegmentReader {
         }
         let len = u32::from_le_bytes(frame[0..4].try_into().unwrap());
         let crc = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+        // A log that is being written has grown since it was opened, and its
+        // last record may be on its way into the file: one that is not
+        // all there yet ends the read, as the end of the file does. (A
+        // record's number is given before the record is in the file, so a
+        // reader up to the last number met half a record: an error of a
+        // truncated record to whoever read the changes then.)
+        if self.live && len <= MAX_RECORD && self.offset + 8 + len as u64 > self.file_len {
+            self.file_len = fs::metadata(&self.path)?.len();
+            if self.offset + 8 + len as u64 > self.file_len {
+                return Ok(None);
+            }
+        }
         if len > MAX_RECORD || self.offset + 8 + len as u64 > self.file_len {
             truncate_tail(&self.path, self.is_last, self.offset, "truncated record", len > MAX_RECORD)?;
             return Ok(None);
@@ -1334,6 +1356,46 @@ fn truncate_tail(path: &Path, is_last: bool, offset: u64, why: &str, damaged: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log read while it is written ends where the writer is: a record
+    /// that is on its way into the file (its header there and half of it,
+    /// or half its header) is the end of what is read, not damage, and the
+    /// file is left as it is. Read to recover, the same file is cut back.
+    /// (A record's number is given before the record is in the file: a
+    /// reader up to the last number met half a record and answered an
+    /// error of a truncated record.)
+    #[test]
+    fn a_record_in_the_making_ends_a_live_read() {
+        for cut in [3usize, 8, 20] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
+            for name in ["a", "b", "c"] {
+                wal.append_deferred(&[op(name)], 0).unwrap();
+            }
+            drop(wal);
+            let (_, segment) = list_segments(dir.path()).unwrap().pop().unwrap();
+            let whole = fs::read(&segment).unwrap();
+            // The first record again, as far as `cut` bytes of it.
+            let again = &whole[HEADER_LEN as usize..];
+            assert!(again.len() > 60, "{}", again.len());
+            let mut file = OpenOptions::new().append(true).open(&segment).unwrap();
+            file.write_all(&again[..cut]).unwrap();
+            drop(file);
+            let mut live = LogReader::open_live(dir.path(), 0, 4).unwrap();
+            let mut seen = Vec::new();
+            while let Some(record) = live.next_record().unwrap() {
+                seen.push(record.lsn);
+            }
+            assert_eq!(seen, [1, 2, 3], "cut at {cut}");
+            let mut one = LogReader::open_segment_live(&segment, 4);
+            assert_eq!(std::iter::from_fn(|| one.next_record().unwrap()).count(), 3);
+            assert_eq!(fs::metadata(&segment).unwrap().len(), (whole.len() + cut) as u64, "left as it is");
+            // To recover, the half record is cut off.
+            let mut recovering = LogReader::open(dir.path(), 0).unwrap();
+            assert_eq!(std::iter::from_fn(|| recovering.next_record().unwrap()).count(), 3);
+            assert_eq!(fs::metadata(&segment).unwrap().len(), whole.len() as u64);
+        }
+    }
 
     /// A record whose write failed midway is not in the log, not later and
     /// not under the LSN the next record takes: what reached the file is cut
