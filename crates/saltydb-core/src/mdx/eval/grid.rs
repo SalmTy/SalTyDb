@@ -956,9 +956,7 @@ impl<'a> Evaluator<'a> {
                 .is_some_and(|c| c.as_ref().as_ref().is_ok_and(|c| c.undefvals))
         };
         let rule_derived = match (&element_coords, self.cube) {
-            (Some(ids), Some(cube))
-                if self.model.cube_rules(cube).is_some() && (self.opts.cell_flags || undefvals(self)) =>
-            {
+            (Some(ids), Some(cube)) if self.model.calculates(cube) && (self.opts.cell_flags || undefvals(self)) => {
                 self.model.rule_applies(cube, ids)?
             }
             _ => false,

@@ -325,9 +325,7 @@ impl<'a> Evaluator<'a> {
             cells,
             cell_properties: q.cell_properties.clone(),
             flags_pending: !self.opts.cell_flags
-                && self
-                    .cube
-                    .is_some_and(|c| self.model.cube_rules(c).is_some() || crate::picklist::has_sources(self.model, c)),
+                && self.cube.is_some_and(|c| self.model.calculates(c) || crate::picklist::has_sources(self.model, c)),
         })
     }
 
@@ -663,7 +661,7 @@ impl<'a> Evaluator<'a> {
         // to its tuples as it is met (every non-zero key of the region was
         // listed first, 4 bytes a position each, and walked afterwards).
         let mut scan: Option<Vec<Option<Vec<ElementId>>>> = None;
-        if self.model.cube_rules(cube).is_some() {
+        if self.model.calculates(cube) {
             let region: Vec<FxHashSet<ElementId>> = cover.iter().map(|c| c.keys().copied().collect()).collect();
             let members: Vec<FxHashSet<ElementId>> =
                 cover.iter().map(|c| c.values().flatten().copied().collect()).collect();

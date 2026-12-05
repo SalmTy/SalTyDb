@@ -487,7 +487,7 @@ impl Principal {
                 .map(|i| all.swap_remove(i).1)
         };
         let rights = kept.unwrap_or_else(|| {
-            let stored = model.cube_rules(&sec).is_none();
+            let stored = !model.calculates(&sec);
             Box::new(CellRights {
                 version,
                 stored,
@@ -604,8 +604,7 @@ impl Principal {
         rights.asked += 1;
         let read = rights.asked.saturating_mul(self.groups.len().max(1));
         let elements = model.dimension(dim).map_or(usize::MAX, |d| d.id_capacity());
-        if rights.asked > ELEMENT_SCAN_AFTER && read.saturating_mul(8) >= elements && model.cube_rules(&cube).is_some()
-        {
+        if rights.asked > ELEMENT_SCAN_AFTER && read.saturating_mul(8) >= elements && model.calculates(&cube) {
             // Rights given by rules: every element's, read in batches a group
             // at a time (an element out once a group gives it ADMIN).
             if let Some(table) = rule_rights(model, &cube, &self.group_ids(model)) {
@@ -617,7 +616,7 @@ impl Principal {
         }
         if rights.asked > ELEMENT_SCAN_AFTER
             && read.saturating_mul(8) >= cube.stored_cells().1
-            && model.cube_rules(&cube).is_none()
+            && !model.calculates(&cube)
         {
             // Many elements asked about: every element's level from one
             // pass over the stored rights (only the user's groups count).

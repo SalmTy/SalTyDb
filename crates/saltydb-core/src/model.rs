@@ -224,6 +224,16 @@ impl Model {
             .filter(|c| c.as_ref().as_ref().is_ok_and(|c| !c.calculates_nothing()))
     }
 
+    /// Whether rules give cells of the cube their values: it has rules
+    /// that compile and calculate something. What a reader asks before it
+    /// treats the cube as a rule cube (flags of rule-derived cells, lists
+    /// of what can hold something, rights worked out by rules). (Asked as
+    /// "does it have a rule text" in six places: a cube of feeders alone
+    /// was a rule cube to them.)
+    pub fn calculates(&self, cube: &Cube) -> bool {
+        self.compiled_rules(cube).is_some()
+    }
+
     /// Compiled rules of an attribute cube, if it has rules that compile.
     pub(crate) fn compiled_attribute_rules(
         &self,

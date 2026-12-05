@@ -1503,6 +1503,22 @@ fn rules_that_calculate_nothing_leave_a_cube_a_plain_one() {
         (0..DAYS).map(|d| (d.saturating_sub(6)..=d).map(|k| qty.iter().map(|row| row[k]).sum::<f64>()).sum()).collect();
     let plain = weeks(false);
     assert_eq!(plain, expected);
+    // A query that leaves out what is empty and asks for the cells' flags:
+    // its rows, its values and which cells a rule gives.
+    let asked = || {
+        use saltydb_core::mdx::{self, AllowAll, MdxOptions};
+        let q = mdx::parse_query(
+            "SELECT {[M].[M].[Qty], [M].[M].[Twice]} ON 0, NON EMPTY {[Item].[Item].Members} * {[Day].[Day].[d3], [Day].[Day].[week to d9]} ON 1 FROM [Sold]",
+        )
+        .unwrap();
+        let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll).unwrap();
+        let rows: Vec<String> = r.axes[1].tuples.iter().map(|t| format!("{}|{}", t[0].name, t[1].name)).collect();
+        let cells: Vec<(f64, bool)> =
+            r.cells.iter().map(|c| (c.value.as_number().unwrap_or(0.0), c.rule_derived)).collect();
+        (rows, cells)
+    };
+    let asked_plain = asked();
+    assert!(asked_plain.0.len() > ITEMS && asked_plain.1.iter().all(|c| !c.1));
     for rules in ["SKIPCHECK;\nFEEDERS;\n['Qty'] => ['Twice'];", "# Nothing is calculated here.\n", "SKIPCHECK;\n"] {
         db.execute(vec![Op::SetRules { cube: "Sold".into(), rules: Some(rules.into()) }]).unwrap();
         let _ = saltydb_core::rules::stats::take();
@@ -1513,7 +1529,11 @@ fn rules_that_calculate_nothing_leave_a_cube_a_plain_one() {
         let cube = model.cube("Sold").unwrap();
         let cell = model.resolve(cube, &["i1".into(), "d1".into(), "Twice".into()]).unwrap();
         assert!(!model.rule_applies(cube, &cell).unwrap(), "{rules:?}");
-        assert!(model.compiled_rules(cube).is_none(), "{rules:?}");
+        assert!(model.compiled_rules(cube).is_none() && !model.calculates(cube), "{rules:?}");
+        let _ = saltydb_core::rules::stats::take();
+        assert_eq!(asked(), asked_plain, "{rules:?}");
+        let s = saltydb_core::rules::stats::take();
+        assert_eq!((s.reads, s.nonzero_sets), (0, 0), "a query read it by the rule engine: {rules:?}");
         write(&db, "Sold", vec![(vec!["i1".into(), "d1".into(), "Twice".into()], 0.0)]);
     }
     // A statement: the rules calculate, and the cell is theirs.
@@ -1522,5 +1542,7 @@ fn rules_that_calculate_nothing_leave_a_cube_a_plain_one() {
     let model = db.model();
     let cube = model.cube("Sold").unwrap();
     let cell = model.resolve(cube, &["i1".into(), "d1".into(), "Twice".into()]).unwrap();
-    assert!(model.rule_applies(cube, &cell).unwrap() && model.compiled_rules(cube).is_some());
+    assert!(model.rule_applies(cube, &cell).unwrap() && model.compiled_rules(cube).is_some() && model.calculates(cube));
+    drop(model);
+    assert!(asked().1.iter().any(|c| c.1), "no cell of the query is a rule's");
 }

@@ -131,7 +131,7 @@ pub(super) fn kernel_sources(model: &Model, cube: &Cube, compiled: &Compiled) ->
             continue;
         }
         let Ok(dims) = model.cube_dims(other) else { continue };
-        let compiled = model.cube_rules(other).map(|r| r.compiled(model, other)).filter(|c| c.is_ok());
+        let compiled = model.compiled_rules(other);
         out.push(KernelSource {
             cube: other.clone(),
             compiled,
