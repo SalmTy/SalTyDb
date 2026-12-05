@@ -65,6 +65,7 @@ impl<'a> Evaluator<'a> {
         let expr = crate::mdx::parser::parse_expression(src)?;
         // Set expressions are not bound to a cube.
         let mut ev = Evaluator {
+            rules_kind: None,
             model,
             cube: None,
             dims: Vec::new(),

@@ -950,18 +950,22 @@ impl<'a> Evaluator<'a> {
             V::Bool(b) => (CellValue::Number(f64::from(u8::from(b))), false),
             other => (CellValue::Number(Self::num(&other)), false),
         };
-        let undefvals = |e: &Self| {
-            e.cube
-                .and_then(|c| e.model.compiled_rules(c))
-                .is_some_and(|c| c.as_ref().as_ref().is_ok_and(|c| c.undefvals))
+        let (calculates, undefvals) = match self.rules_kind {
+            Some(kind) => kind,
+            None => {
+                let rules = self.cube.and_then(|c| self.model.compiled_rules(c));
+                let kind = (rules.is_some(), rules.is_some_and(|c| c.as_ref().as_ref().is_ok_and(|c| c.undefvals)));
+                self.rules_kind = Some(kind);
+                kind
+            }
         };
         let rule_derived = match (&element_coords, self.cube) {
-            (Some(ids), Some(cube)) if self.model.calculates(cube) && (self.opts.cell_flags || undefvals(self)) => {
+            (Some(ids), Some(cube)) if calculates && (self.opts.cell_flags || undefvals) => {
                 self.model.rule_applies(cube, ids)?
             }
             _ => false,
         };
-        let is_null = is_null && !(rule_derived && undefvals(self));
+        let is_null = is_null && !(rule_derived && undefvals);
         let picklist = match (&element_coords, self.cube) {
             (Some(ids), Some(cube)) if self.opts.cell_flags && crate::picklist::has_sources(self.model, cube) => {
                 crate::picklist::picklist(self.model, cube, ids)

@@ -518,6 +518,10 @@ pub struct LogStore {
     inner: Arc<Mutex<LogInner>>,
     /// The pieces of large commands applied so far.
     staged: Arc<Staged>,
+    /// Held while the group's current snapshot is replaced: one that is
+    /// installed and one that is built here are made current one after the
+    /// other, the older never over the newer (see `save_built_snapshot`).
+    saving: Arc<Mutex<()>>,
 }
 
 fn io<E: std::fmt::Display>(e: E) -> std::io::Error {
@@ -612,6 +616,7 @@ impl LogStore {
             last_log_id = last_purged;
         }
         Ok(LogStore {
+            saving: Arc::new(Mutex::new(())),
             staged: Arc::new(Staged::new(dir.join("staged"))),
             inner: Arc::new(Mutex::new(LogInner {
                 path,
@@ -982,6 +987,37 @@ fn save_snapshot(
     Ok(path)
 }
 
+/// Makes a snapshot built on this node the group's current one, unless the
+/// current one is of a later log entry: then the built one is thrown away
+/// and the current one stands (its metadata, image and parts are given
+/// back). A snapshot is built beside what the state machine does, so one
+/// from the leader can be installed while a build is under way: the build,
+/// of where this node was before, finished last and was made current over
+/// it. The log had been purged up to the installed snapshot by then, and
+/// consensus stopped the node on finding its log purged past its snapshot
+/// (a replica that had fallen behind, catching up).
+fn save_built_snapshot(
+    dir: &Path,
+    meta: SnapshotMeta<NodeId, BasicNode>,
+    built: &Path,
+    parts: &Path,
+) -> std::io::Result<(SnapshotMeta<NodeId, BasicNode>, PathBuf, PathBuf)> {
+    if let Some((current, path, current_parts)) = current_snapshot(dir) {
+        if current.last_log_id > meta.last_log_id {
+            tracing::info!(
+                built = ?meta.last_log_id,
+                current = ?current.last_log_id,
+                "a snapshot built behind the current one is not kept"
+            );
+            let _ = std::fs::remove_file(built);
+            let _ = std::fs::remove_dir_all(parts);
+            return Ok((current, path, current_parts));
+        }
+    }
+    let path = save_snapshot(dir, &meta, built, parts)?;
+    Ok((meta, path, parts.to_path_buf()))
+}
+
 impl LogStore {
     /// How much log the group has written since its last snapshot, and
     /// that snapshot's size, in bytes.
@@ -1092,6 +1128,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let dir = self.log.dir();
         let meta = meta.clone();
         let staged = self.log.staged.clone();
+        let saving = self.log.saving.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // (No command is still coming where a snapshot was taken.)
             staged.wipe();
@@ -1108,6 +1145,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let mut buf = Vec::new();
             ciborium::into_writer(&meta.last_membership, &mut buf).map_err(io)?;
             write_atomic(&dir, MEMBERSHIP_FILE, &buf, true)?;
+            let _saving = saving.lock();
             save_snapshot(&dir, &meta, &received, &parts).map(|_| ())
         })
         .await
@@ -1167,8 +1205,12 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
             last_membership: membership,
             snapshot_id: format!("{}-{}", last_log_id.map_or(0, |l| l.leader_id.term), index),
         };
-        let path = save_snapshot(&self.log.dir(), &meta, &building, &parts)
-            .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
+        // (Not over a later one installed meanwhile.)
+        let (meta, path, parts) = {
+            let _saving = self.log.saving.lock();
+            save_built_snapshot(&self.log.dir(), meta, &building, &parts)
+                .map_err(|e| StorageIOError::write_snapshot(None, &e))?
+        };
         let data = SnapshotData::open(&path, &parts).map_err(|e| StorageIOError::read_snapshot(None, &e))?;
         Ok(Snapshot { meta, snapshot: Box::new(data) })
     }
@@ -1298,6 +1340,49 @@ mod tests {
             }
         }
         assert!(opened > 0 && opened < 600, "{opened} of 600 opened");
+    }
+
+    /// A snapshot built on this node is not made current over a later one
+    /// (one installed from the leader while it was being built): the later
+    /// one stands with its image, and the built one is gone. One built at
+    /// the same entry or a later one replaces it.
+    #[test]
+    fn a_snapshot_built_behind_the_current_one_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |index: u64| SnapshotMeta {
+            last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(2, 1), index)),
+            last_membership: StoredMembership::default(),
+            snapshot_id: format!("2-{index}"),
+        };
+        let image = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let parts = |name: &str| {
+            let path = dir.path().join(format!("{PARTS_PREFIX}{name}"));
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        // Installed from the leader, at entry 18.
+        save_snapshot(dir.path(), &at(18), &image("received", "installed"), &parts("a")).unwrap();
+        // A build of entry 5 finishes afterwards.
+        let (built, built_parts) = (image("building", "built behind"), parts("b"));
+        let (meta, path, _) = save_built_snapshot(dir.path(), at(5), &built, &built_parts).unwrap();
+        assert_eq!(meta.last_log_id.map(|l| l.index), Some(18));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "installed");
+        let (current, current_path, _) = current_snapshot(dir.path()).unwrap();
+        assert_eq!((current.last_log_id.map(|l| l.index), current_path), (Some(18), path));
+        assert!(!built.exists() && !built_parts.exists(), "the build left behind is still there");
+        // A build of a later entry replaces it.
+        let (meta, path, _) =
+            save_built_snapshot(dir.path(), at(20), &image("building", "built ahead"), &parts("c")).unwrap();
+        assert_eq!(meta.last_log_id.map(|l| l.index), Some(20));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "built ahead");
+        assert_eq!(current_snapshot(dir.path()).unwrap().0.last_log_id.map(|l| l.index), Some(20));
+        // And so does one of the same entry (the first there is, too).
+        let (meta, _, _) = save_built_snapshot(dir.path(), at(20), &image("building", "again"), &parts("d")).unwrap();
+        assert_eq!(meta.last_log_id.map(|l| l.index), Some(20));
     }
 
     /// A vote or a purged index that is kept and cannot be read stops the

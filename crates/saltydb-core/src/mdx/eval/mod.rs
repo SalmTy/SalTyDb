@@ -667,6 +667,11 @@ pub struct Evaluator<'a> {
     filter: &'a dyn MemberFilter,
     /// Whether cells of the cube may be hidden from the user (see `cell`).
     masks: bool,
+    /// Whether the cube's rules calculate, and whether they are of
+    /// `UNDEFVALS`: asked once for a query, where every cell asks. (Each
+    /// cell of a grid asked the model both, the rules found and their
+    /// structure hashed each time.)
+    rules_kind: Option<(bool, bool)>,
     hiers: Vec<HInfo>,
     calcs: Vec<Calc>,
     set_exprs: HashMap<NameKey, Expr>,
@@ -828,6 +833,7 @@ impl<'a> Evaluator<'a> {
     pub fn new(model: &'a Model, cube: &'a Cube, opts: MdxOptions, filter: &'a dyn MemberFilter) -> Result<Self> {
         let dims = model.cube_dimensions(cube)?;
         Ok(Evaluator {
+            rules_kind: None,
             model,
             cube: Some(cube),
             dims,

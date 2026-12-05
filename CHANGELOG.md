@@ -6,11 +6,21 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.19
+
+2026-12-05
+
 ### Faster
 
 - A cube whose rules calculate nothing (feeders alone, as the cubes other cubes read have
   them) is read as a cube without rules, its totals in one pass over its cells: 1,500 totals
   over 130,000 stored cells take 31 ms where they took 444 ms.
+
+### Fixed
+
+- Clusters: a replica that had fallen behind could make a snapshot it was building current
+  over a later one it had just installed from the leader, after its log was purged up to that
+  one; consensus then stopped the node. A snapshot built behind the current one is not kept.
 
 ## 0.9.0-beta.18
 
