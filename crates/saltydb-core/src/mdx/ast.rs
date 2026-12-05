@@ -47,13 +47,25 @@ impl std::ops::Deref for Name {
     type Target = str;
     #[inline]
     fn deref(&self) -> &str {
-        &self.text[self.at as usize..][..(self.len & !BRACKETED) as usize]
+        let (at, len) = (self.at as usize, (self.len & !BRACKETED) as usize);
+        // (Not looked at again at every read: a name is read for every
+        // member of every cell that names it, and the two checked ranges
+        // made 20,000 cells of 300 members named 220 ms from 153.)
+        // SAFETY: `within`, which alone makes a name, has taken this range
+        // of the text (in it, at character boundaries); a text shared is
+        // never changed, and the places are changed by nothing.
+        unsafe { self.text.get_unchecked(at..at + len) }
     }
 }
 
 impl PartialEq for Name {
+    #[inline]
     fn eq(&self, other: &Name) -> bool {
-        **self == **other
+        // (The same place in the same text is the same name, its letters
+        // not looked at: a member found before is looked up by a copy of
+        // the names it was first found by.)
+        let (a, b) = (self.len & !BRACKETED, other.len & !BRACKETED);
+        a == b && ((self.at == other.at && Arc::ptr_eq(&self.text, &other.text)) || **self == **other)
     }
 }
 

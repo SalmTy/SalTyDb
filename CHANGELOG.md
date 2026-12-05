@@ -22,6 +22,12 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   in 151 ms, down from 263 ms; a small query in 3.1 µs, down from 4.2 µs. The text of an
   `ExecuteMDX` request is shared with the query read from it instead of held a second time.
 
+### Faster
+
+- MDX: a member a query names is found again by where its name stands in the text, its
+  letters not compared: 20,000 cells of a member counting 300 members written out take
+  124 ms where they took 160 ms.
+
 ## 0.9.0-beta.20
 
 2026-12-05
