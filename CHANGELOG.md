@@ -18,6 +18,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   taken off before the next entry; the chain check reported a break there with nothing changed.
 - Processes kept to their file directory: a file is checked by where it is once it is open,
   not by its name alone, and a file opened to write is emptied only after that.
+- Processes: `ProcessReturnCode`, declared with `NumericGlobalVariable`, holds what the last
+  process called with `ExecuteProcess` ended with, as in TM1. It was declared and stayed 0.
 - A rule's read of another cube on a thread that does not know which node holds the cube is
   refused where it read this node's copy (no path did; the rule is now checked).
 

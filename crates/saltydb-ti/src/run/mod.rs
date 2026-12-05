@@ -665,10 +665,14 @@ impl Frame<'_> {
         let sym = &self.program.symbols[slot];
         match &sym.binding {
             Binding::Const(n) => Val::Num(*n),
-            Binding::Global => globals.get(&sym.name.to_lowercase()).cloned().unwrap_or(match sym.ty {
-                Ty::Num => Val::Num(0.0),
-                Ty::Str => Val::Str(String::new()),
-            }),
+            // (A global of the other kind under the name is not this one:
+            // a text declared where a number is kept reads as no text.)
+            Binding::Global => match (globals.get(&sym.name.to_lowercase()), sym.ty) {
+                (Some(Val::Num(n)), Ty::Num) => Val::Num(*n),
+                (Some(Val::Str(s)), Ty::Str) => Val::Str(s.clone()),
+                (_, Ty::Num) => Val::Num(0.0),
+                (_, Ty::Str) => Val::Str(String::new()),
+            },
             _ => self.vars[slot].clone(),
         }
     }

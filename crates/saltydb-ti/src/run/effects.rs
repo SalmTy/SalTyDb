@@ -792,6 +792,11 @@ impl<'db> Run<'db, '_> {
             self.child_logs.push(log);
         }
         let code = outcome.exit_code;
+        // The global variable of that name, for a process that declares it
+        // (`NumericGlobalVariable('ProcessReturnCode')`, before the call or
+        // after it): what the last process called ended with, as on the
+        // reference server. (It was declared and stayed 0.)
+        self.globals.insert("processreturncode".into(), Val::Num(f64::from(code)));
         if matches!(code, 5 | 7 | 9 | 11 | 20) {
             f.soft = Some(failed(&child.name));
         }

@@ -88,6 +88,9 @@ kind = IF(ELLEV('Region', name) = 0, 'leaf', 'consolidation');
     `ProcessExitSeriousError` (11), `ProcessExitOnInit` (12) and `ProcessExitByChoreQuit` (17).
 * **Global variables.** `NumericGlobalVariable('name')` and `StringGlobalVariable('name')` share
   a variable with the calling process and the processes it calls.
+  `NumericGlobalVariable('ProcessReturnCode')` declares the one the server sets itself: what the
+  last process called with `ExecuteProcess` ended with (the value the call returned), as in TM1.
+  Without the declaration the name is no variable.
 
 `tm1.Compile` and `CompileProcess` report the first compile error with its procedure, line and
 the reference server's message (`Syntax error on or before: ...`, `Variable "x" is undefined.`).

@@ -744,3 +744,99 @@ fn numbers_and_times_as_text() {
     }
     assert_eq!(shown("TIMST(22345, '\\D \\M')"), "6 MAR");
 }
+
+/// `ProcessReturnCode`, declared a numeric global variable, is what the
+/// last process called ended with (the reference server's answers): after
+/// each call what the call returned, declared before the calls or after
+/// them, in a later procedure and in a process called next; what a called
+/// process assigns to it is replaced by what that process ended with. A
+/// local variable of the name is the process's own, and a text global of
+/// the name reads as no text. Undeclared, the name is no variable.
+#[test]
+fn the_return_code_of_the_last_process_called() {
+    let db = small();
+    for (name, code) in [
+        ("RcOk", "x = 1;"),
+        ("RcMinor", "ItemReject('minor');"),
+        ("RcErr", "ProcessError;"),
+        ("RcQuit", "ProcessQuit;"),
+        ("RcBreak", "ProcessBreak;"),
+        ("RcNest", "NumericGlobalVariable('ProcessReturnCode'); r = ExecuteProcess('RcErr');"),
+        ("RcSaw5", "NumericGlobalVariable('ProcessReturnCode'); IF(ProcessReturnCode = 5); ProcessQuit; ENDIF;"),
+        ("RcSets", "NumericGlobalVariable('ProcessReturnCode'); ProcessReturnCode = 42;"),
+    ] {
+        store(&db, named(name, code));
+    }
+    let said = |code: &str| {
+        run(&db, &prolog(code));
+        text(&db, "C", &["a", "s"])
+    };
+    let n = |v: &str| format!("NumberToString({v})");
+    // After each call: what it returned, and the global.
+    let mut code = "NumericGlobalVariable('ProcessReturnCode'); s = NumberToString(ProcessReturnCode);".to_string();
+    for child in ["RcOk", "RcMinor", "RcErr", "RcQuit", "RcBreak", "RcNest"] {
+        code +=
+            &format!(" r = ExecuteProcess('{child}'); s = s | ' ' | {} | '/' | {};", n("r"), n("ProcessReturnCode"));
+    }
+    assert_eq!(said(&(code + " CellPutS(s, 'C', 'a', 's');")), "0 0/0 5/5 11/11 9/9 8/8 7/7");
+    // Assigned, it is a variable; the next call replaces what it holds.
+    assert_eq!(
+        said(&format!(
+            "NumericGlobalVariable('ProcessReturnCode'); ProcessReturnCode = 99; s = {}; r = ExecuteProcess('RcOk'); \
+             CellPutS(s | ' ' | {}, 'C', 'a', 's');",
+            n("ProcessReturnCode"),
+            n("ProcessReturnCode")
+        )),
+        "99 0"
+    );
+    // Declared after the call.
+    assert_eq!(
+        said(&format!(
+            "r = ExecuteProcess('RcMinor'); NumericGlobalVariable('ProcessReturnCode'); CellPutS({}, 'C', 'a', 's');",
+            n("ProcessReturnCode")
+        )),
+        "5"
+    );
+    // The process called next reads it (it quits where it reads 5: 9).
+    assert_eq!(
+        said(&format!(
+            "NumericGlobalVariable('ProcessReturnCode'); r = ExecuteProcess('RcMinor'); r = ExecuteProcess('RcSaw5'); \
+             CellPutS({}, 'C', 'a', 's');",
+            n("r")
+        )),
+        "9"
+    );
+    // What a called process assigns is replaced by what it ended with.
+    assert_eq!(
+        said(&format!(
+            "NumericGlobalVariable('ProcessReturnCode'); r = ExecuteProcess('RcSets'); CellPutS({} | ' ' | {}, 'C', 'a', 's');",
+            n("r"),
+            n("ProcessReturnCode")
+        )),
+        "0 0"
+    );
+    // A local variable of the name, and a text global of it.
+    assert_eq!(
+        said(&format!(
+            "ProcessReturnCode = 3; r = ExecuteProcess('RcMinor'); CellPutS({}, 'C', 'a', 's');",
+            n("ProcessReturnCode")
+        )),
+        "3"
+    );
+    assert_eq!(
+        said(
+            "StringGlobalVariable('ProcessReturnCode'); r = ExecuteProcess('RcMinor'); \
+             CellPutS('[' | ProcessReturnCode | ']', 'C', 'a', 's');"
+        ),
+        "[]"
+    );
+    // In a later procedure of the process.
+    let mut p = prolog("NumericGlobalVariable('ProcessReturnCode'); r = ExecuteProcess('RcMinor');");
+    p.epilog = "CellPutS(NumberToString(ProcessReturnCode), 'C', 'a', 's');".into();
+    run(&db, &p);
+    assert_eq!(text(&db, "C", &["a", "s"]), "5");
+    // Undeclared: no such variable.
+    let mut p = prolog("IF(ProcessReturnCode = 0); ENDIF;");
+    p.name = "undeclared".into();
+    assert!(saltydb_ti::check(&p).is_some_and(|e| e.message.contains("is undefined")));
+}
