@@ -1016,6 +1016,9 @@ pub struct LogReader {
     /// Recovery from nothing: the log must start at LSN 1 (see
     /// [`Self::from_the_start`]).
     strict: bool,
+    /// Live reading: a segment was passed over that a checkpoint had
+    /// taken, so the next record does not follow the last one read.
+    after_a_gap: bool,
 }
 
 struct SegmentReader {
@@ -1045,7 +1048,7 @@ impl LogReader {
         }
         let count = segments.len();
         let segments = segments.into_iter().enumerate().map(|(i, (_, p))| (p, i + 1 == count)).collect();
-        Ok(LogReader { segments, current: None, last: after, upto: None, strict: false })
+        Ok(LogReader { segments, current: None, last: after, upto: None, strict: false, after_a_gap: false })
     }
 
     /// Reads a log that is still being written, up to record `upto`
@@ -1055,7 +1058,22 @@ impl LogReader {
         // Only segments that can hold records after `after` are needed.
         let start = segments.iter().rposition(|(first, _)| *first <= after + 1).unwrap_or(0);
         let segments = segments.into_iter().skip(start).map(|(_, p)| (p, false)).collect();
-        Ok(LogReader { segments, current: None, last: after, upto: Some(upto), strict: false })
+        Ok(LogReader { segments, current: None, last: after, upto: Some(upto), strict: false, after_a_gap: false })
+    }
+
+    /// Reads one segment of a log that is still being written, up to record
+    /// `upto`, whatever its first record is. A segment that is gone (a
+    /// checkpoint took it meanwhile) or only now being made gives no
+    /// record. Never modifies files.
+    pub fn open_segment_live(segment: &Path, upto: u64) -> LogReader {
+        LogReader {
+            segments: std::iter::once((segment.to_path_buf(), false)).collect(),
+            current: None,
+            last: 0,
+            upto: Some(upto),
+            strict: false,
+            after_a_gap: false,
+        }
     }
 
     /// Reading to recover: from nothing (no checkpoint before it) the log
@@ -1080,7 +1098,34 @@ impl LogReader {
         loop {
             if self.current.is_none() {
                 let Some((path, is_last)) = self.segments.pop_front() else { return Ok(None) };
-                self.current = SegmentReader::open(path, is_last)?;
+                if self.upto.is_none() {
+                    self.current = SegmentReader::open(path, is_last)?;
+                    continue;
+                }
+                // A log that is being written, read beside its checkpoints:
+                // a segment that is gone since the segments were listed was
+                // taken by one (what it held is in no log any more, and the
+                // records after it do not follow those before it); one whose
+                // header is not whole yet is only now being made, and one
+                // that is refused is, on Windows, being deleted. The last
+                // two are looked at again for a moment. (Each was an error
+                // to whoever read the changes then.)
+                let mut tries = 0;
+                self.current = loop {
+                    let failed = match SegmentReader::open(path.clone(), is_last) {
+                        Ok(segment) => break segment,
+                        Err(e) => e,
+                    };
+                    if fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                        self.after_a_gap = true;
+                        break None;
+                    }
+                    tries += 1;
+                    if tries > 100 {
+                        return Err(failed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
                 continue;
             }
             let seg = self.current.as_mut().expect("checked");
@@ -1097,7 +1142,7 @@ impl LogReader {
                             record.lsn
                         )));
                     }
-                    if record.lsn != self.last + 1 && self.last != 0 {
+                    if record.lsn != self.last + 1 && self.last != 0 && !std::mem::take(&mut self.after_a_gap) {
                         return Err(Error::Log(format!(
                             "{}: LSN gap, expected {} got {}",
                             seg.path.display(),

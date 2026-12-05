@@ -130,3 +130,60 @@ fn a_model_change_with_cells_is_seen_whole_beside_other_writers() {
     let replayed: Vec<(f64, f64)> = AT.iter().map(|at| (num(&db, "C", &at[..]), num(&db, "D", &at[..]))).collect();
     assert_eq!(replayed, held);
 }
+
+/// The latest changes, and every change, are read from the logs while a
+/// writer fills segment after segment and checkpoints take them away: a
+/// segment that goes while it is read, or between being listed and being
+/// read, ends the way back and is no error. (The reader of the latest
+/// changes looked a segment up again by the LSN before its first: one a
+/// checkpoint had taken meanwhile left it at a later segment, and whoever
+/// asked got an error of a gap in the log.)
+#[test]
+fn changes_are_read_while_checkpoints_take_segments() {
+    let db = open_with(|c| c.storage.log_segment_bytes = 4096);
+    dim(&db, "A", "a b c", "");
+    dim(&db, "M", "v w", "");
+    cube(&db, "C", &["A", "M"]);
+    let stop = AtomicBool::new(false);
+    let failed: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+    let reads = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        let _stop = StopOnDrop(&stop);
+        s.spawn(|| {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                put(&db, "C", &[["a", "b", "c"][(n % 3) as usize], "v"], n as f64);
+                if n.is_multiple_of(150) {
+                    db.checkpoint().unwrap();
+                }
+            }
+        });
+        for by_time in [true, false] {
+            let (db, stop, failed, reads) = (&db, &stop, &failed, &reads);
+            s.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut seen = Vec::new();
+                    let read = db.logged_changes_latest(5, by_time, |c| {
+                        seen.push(c.lsn);
+                        true
+                    });
+                    let all = db.logged_changes(|_| true);
+                    if let Some(e) = read.err().or(all.err()) {
+                        *failed.lock() = Some(e.to_string());
+                        return;
+                    }
+                    // (Oldest first within a log.)
+                    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < until && failed.lock().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    assert_eq!(*failed.lock(), None);
+    assert!(reads.load(Ordering::Relaxed) > 20, "{} reads", reads.load(Ordering::Relaxed));
+}

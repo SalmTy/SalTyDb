@@ -780,7 +780,8 @@ impl Database {
     /// Changes to cubes or elements deleted since are passed over.
     pub fn logged_changes(&self, mut each: impl FnMut(LoggedChange) -> bool) -> Result<()> {
         for (shard, path, upto) in self.change_logs() {
-            if !self.logged_changes_of(shard, &path, 0, upto, &mut each)? {
+            let reader = LogReader::open_live(&path, 0, upto)?;
+            if !self.logged_changes_of(shard, reader, &mut each)? {
                 break;
             }
         }
@@ -809,14 +810,22 @@ impl Database {
             // (Segment by segment from the newest, each read forward.)
             let mut parts: Vec<std::collections::VecDeque<(u64, Vec<LoggedChange>)>> = Vec::new();
             let (mut found, mut upto) = (0usize, last);
-            for (first, _) in crate::wal::list_segments(&path)?.into_iter().rev() {
+            for (first, segment) in crate::wal::list_segments(&path)?.into_iter().rev() {
                 let after = first.saturating_sub(1);
                 if after >= upto {
                     continue;
                 }
+                // The segment by itself, as it is now. One that a checkpoint
+                // took since the segments were listed ends the way back:
+                // what it and those before it held is in no log any more.
+                // (Looked for again by the LSN before its first, a segment
+                // that had gone meanwhile left the reader at a later one: an
+                // error of a gap in the log, to whoever asked for the latest
+                // changes while a checkpoint was written.)
+                let reader = LogReader::open_segment_live(&segment, upto);
                 let mut part: std::collections::VecDeque<(u64, Vec<LoggedChange>)> = Default::default();
                 let (mut kept, mut let_go) = (0usize, false);
-                self.logged_changes_of(shard, &path, after, upto, &mut |c| {
+                let read = self.logged_changes_of(shard, reader, &mut |c| {
                     let key = group(&c);
                     match part.back_mut() {
                         Some((k, of)) if *k == key => {
@@ -836,7 +845,17 @@ impl Database {
                         let_go = true;
                     }
                     true
-                })?;
+                });
+                // (Taken by a checkpoint before it was read, or while.)
+                let gone = !segment.exists();
+                match read {
+                    Ok(_) => {}
+                    Err(_) if gone => break,
+                    Err(e) => return Err(e),
+                }
+                if gone && kept == 0 {
+                    break;
+                }
                 found += kept;
                 parts.push(part);
                 upto = after;
@@ -867,20 +886,17 @@ impl Database {
         logs
     }
 
-    /// The cell changes of one log's records after `after` up to `upto`.
+    /// The cell changes of the records a reader of one log gives.
     /// `false`: `each` asked for no more.
     fn logged_changes_of(
         &self,
         shard: Option<u32>,
-        path: &Path,
-        after: u64,
-        upto: u64,
+        mut reader: LogReader,
         each: &mut dyn FnMut(LoggedChange) -> bool,
     ) -> Result<bool> {
         let model = self.model();
         let dir = self.config.storage.data_directory.clone();
         {
-            let mut reader = LogReader::open_live(path, after, upto)?;
             while let Some(record) = reader.next_record()? {
                 let mut go = true;
                 let mut visit = |ops: &[Op], whose: &dyn Fn(usize) -> Option<String>| {
