@@ -260,6 +260,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | A number a rule gives where nothing feeds it (`['r6','c1'] = N: 7;`) | Shown without suppression; its row is dropped by `NON EMPTY`, `NonEmpty`, a suppressed native view and a view extract | Kept: the cell holds 7 |
 | A string a rule gives | Kept only where it is fed (`FEEDSTRINGS` and a feeder) | Kept wherever it is not empty |
 | A total a rule sets (`['RA','c3'] = C: 9;`) | Dropped by `NON EMPTY` | Kept |
+| A row whose cells are fed and come to nothing (a rule that gives 0 where its inputs are 0) | Kept by `NON EMPTY`, with empty cells | Left out: nothing in the row holds a value |
 | A total over rule cells | The fed cells only (18 where the leaves hold 25) | Every leaf |
 | A rule that gives zero where it is fed | Dropped | Dropped (both by the value here) |
 

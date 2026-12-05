@@ -406,6 +406,20 @@ faster on 170 of 171. Slower the first time on five shapes (sales by customer 2.
 against 29 to 37 ms. Private bytes at the end 2,913 MB against 980 MB, peak working set
 2,614 MB against 1,077 MB. The answers differ where they did.
 
+### A fifth model: subscriptions, 2026-12-05
+
+A model made for the comparison (`tools/models/subscriptions`, kept outside this repository):
+seats of 1,200 accounts over 36 months, priced by the account's plan and converted by its
+currency (two text attributes that name elements of a price cube and a rate cube), the recurring
+revenue's waterfall from conditions on a month and the one before, retention ratios at every
+level, year-to-date totals as consolidations, each account's share of the month's total. 4
+cubes, 30,600 input cells, about 650,000 rule cells. 67 requests on both servers.
+
+66 answers agree; the other is a `NON EMPTY` list in which the reference server keeps 32 rows of
+cells that are fed and hold nothing. First reads 0.52 s against 2.7 s on the reference server,
+warm 0.23 s against 2.2 s; nothing was slower here, the first time or warm. Memory right after
+the run 212 MB against 111 MB.
+
 ### A fourth model: a hotel, 2026-12-05
 
 A model made for the comparison (`tools/models/hotel`, kept outside this repository): rooms
