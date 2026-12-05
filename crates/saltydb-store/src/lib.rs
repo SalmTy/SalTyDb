@@ -113,12 +113,14 @@ pub fn garbled_text(seed: &mut u64, text: &str) -> String {
     };
     // Words (letters, digits, `_`) and single signs.
     let mut parts: Vec<String> = Vec::new();
+    let mut in_word = false;
     for c in text.chars() {
         let word = c.is_alphanumeric() || c == '_';
         match parts.last_mut() {
-            Some(last) if word && last.chars().all(|l| l.is_alphanumeric() || l == '_') => last.push(c),
+            Some(last) if word && in_word => last.push(c),
             _ => parts.push(c.to_string()),
         }
+        in_word = word;
     }
     for _ in 0..1 + next(3) {
         if parts.is_empty() {

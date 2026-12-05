@@ -81,20 +81,42 @@ fn db(dir: &std::path::Path) -> Arc<Database> {
     db
 }
 
+/// Said past what the test harness keeps to itself: a test that ends the
+/// program, or is ended with it, still says why.
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{text}");
+}
+
 /// Runs `each` for `count` inputs on a thread of its own; fails, naming the
-/// input, where one stops the thread or takes longer than `most`.
-fn every(count: usize, most: std::time::Duration, mut each: impl FnMut(usize, &dyn Fn(&str)) + Send) {
-    let now: parking_lot::Mutex<(String, std::time::Instant)> =
-        parking_lot::Mutex::new((String::new(), std::time::Instant::now()));
+/// input, where one stops the thread or takes longer than `most` (far
+/// longer than any takes on a slow machine in a build without
+/// optimization: what it finds is an input that is never answered). Says
+/// which input took longest.
+fn every(what: &str, count: usize, most: std::time::Duration, mut each: impl FnMut(usize, &dyn Fn(&str)) + Send) {
+    let start = std::time::Instant::now();
+    let now: parking_lot::Mutex<(String, std::time::Instant)> = parking_lot::Mutex::new((String::new(), start));
+    let longest: parking_lot::Mutex<(std::time::Duration, String)> = Default::default();
     let done = std::sync::atomic::AtomicBool::new(false);
-    let (now, done) = (&now, &done);
+    let (now, longest, done) = (&now, &longest, &done);
+    // (The input before is answered when the next is noted.)
+    let answered = move |next: &str| {
+        let mut now = now.lock();
+        let took = now.1.elapsed();
+        let mut longest = longest.lock();
+        if took > longest.0 {
+            *longest = (took, std::mem::take(&mut now.0));
+        }
+        *now = (next.to_string(), std::time::Instant::now());
+    };
     std::thread::scope(|s| {
         let work = std::thread::Builder::new()
             .stack_size(8 << 20)
             .spawn_scoped(s, move || {
                 for n in 0..count {
-                    each(n, &|input: &str| *now.lock() = (input.to_string(), std::time::Instant::now()));
+                    each(n, &answered);
                 }
+                answered("");
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
             })
             .unwrap();
@@ -103,15 +125,33 @@ fn every(count: usize, most: std::time::Duration, mut each: impl FnMut(usize, &d
             let (input, since) = now.lock().clone();
             if since.elapsed() > most {
                 // (The thread is left to run: the test ends the program.)
-                eprintln!("no answer after {most:?} to:\n{input}");
+                say(&format!(
+                    "{what}: no answer after {most:?} to:
+{input}"
+                ));
                 std::process::exit(101);
             }
         }
         if work.join().is_err() || !done.load(std::sync::atomic::Ordering::SeqCst) {
-            panic!("stopped on:\n{}", now.lock().0);
+            say(&format!(
+                "{what}: stopped on:
+{}",
+                now.lock().0
+            ));
+            panic!(
+                "stopped on:
+{}",
+                now.lock().0
+            );
         }
     });
+    let longest = longest.lock();
+    let shown: String = longest.1.chars().take(300).collect();
+    say(&format!("{what}: {count} inputs in {:.1?}, the longest {:.2?}: {shown}", start.elapsed(), longest.0));
 }
+
+/// The longest an input may take.
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn short(text: &str) -> String {
     text.chars().take(4000).collect()
@@ -142,7 +182,7 @@ fn queries_changed_at_random() {
     }
     let opts = MdxOptions { max_cells: 20_000, ..MdxOptions::default() };
     let mut seed = 0x51A7_5EED_0000_0001u64;
-    every(tries(12_000), std::time::Duration::from_secs(20), |n, note| {
+    every("queries", tries(12_000), LONGEST, |n, note| {
         let mut text = garbled_text(&mut seed, &corpus[n % corpus.len()]);
         if n % 5 == 0 {
             text = garbled_text(&mut seed, &text);
@@ -180,7 +220,7 @@ fn rules_changed_at_random() {
             .map(|(r, m, me)| vec![ElementSpec::new(*r), ElementSpec::new(*m), ElementSpec::new(*me)])
             .collect();
     let mut seed = 0x51A7_5EED_0000_0002u64;
-    every(tries(6_000), std::time::Duration::from_secs(20), |n, note| {
+    every("rules", tries(6_000), LONGEST, |n, note| {
         let mut text = garbled_text(&mut seed, corpus[n % corpus.len()]);
         if n % 5 == 0 {
             text = garbled_text(&mut seed, &text);
@@ -217,7 +257,7 @@ sName = SUBST(TRIM(pRegion), 1, LONG(pRegion) - 1);\nIF(DIMIX('Region', sName) =
         assert!(ti::check(&p).is_none(), "{code}: {:?}", ti::check(&p));
     }
     let mut seed = 0x51A7_5EED_0000_0003u64;
-    every(tries(12_000), std::time::Duration::from_secs(20), |n, note| {
+    every("processes", tries(12_000), LONGEST, |n, note| {
         let mut text = garbled_text(&mut seed, corpus[n % corpus.len()]);
         if n % 5 == 0 {
             text = garbled_text(&mut seed, &text);
@@ -285,7 +325,7 @@ fn a_database_of_damaged_files_opens_or_is_refused() {
     let mut seed = 0x51A7_5EED_0000_0004u64;
     let opened = std::sync::atomic::AtomicUsize::new(0);
     let count = tries(400);
-    every(count, std::time::Duration::from_secs(60), |n, note| {
+    every("damaged files", count, LONGEST, |n, note| {
         let copy = tempfile::tempdir().unwrap();
         copy_dir(sources[n % 2].path(), copy.path());
         let mut files = Vec::new();

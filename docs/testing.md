@@ -413,7 +413,8 @@ axes and every property of every cell.
 nobody would write: queries, rule texts and process code changed at random, word by word and
 sign by sign (taken out, doubled, exchanged, replaced, written some thousand times over), and
 databases with a log, a checkpoint or the catalog changed at random, byte by byte. Each must be
-answered with a result or an error within 20 seconds (a database: 60); a query or a rule text
+answered with a result or an error (one that is not within two minutes fails the test, which
+names it; the test also says which input took longest); a query or a rule text
 that still parses is run against a small model. The same is done to `$filter` expressions and
 to a consensus log's folder in the server crate (`filters_changed_at_random_are_parsed_or_refused`,
 `a_log_of_damaged_files_opens_or_is_refused`). The changes come from fixed seeds
