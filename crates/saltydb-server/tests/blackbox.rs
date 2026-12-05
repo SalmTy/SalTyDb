@@ -331,6 +331,11 @@ async fn run_case(
                 common::drop_error_texts(want);
             }
         }
+        // (What a query that answers otherwise than expected on a cluster is
+        // sent again with, a moment later: see below.)
+        let again_body = (cluster_entry.is_some() && method == "POST" && uri.contains("ExecuteMDX"))
+            .then(|| step.get("body").map(|b| substitute_json(b, &vars)))
+            .flatten();
         let expect = step.get_mut("expect").ok_or(format!("{label}: missing expect"))?;
         let want_status =
             expect.get("status").and_then(Value::as_u64).ok_or(format!("{label}: missing expect.status"))?;
@@ -352,8 +357,50 @@ async fn run_case(
                 Some(want) if !matches(&substitute_json(want, &vars), &actual) => {
                     let want = substitute_json(want, &vars);
                     let differences = common::differences(&want, &actual);
+                    // On a cluster, the query once more half a second later:
+                    // an answer that has become the expected one was read
+                    // from a copy that was behind (a read from the past);
+                    // one that has not is wrong where it is computed. (The
+                    // CI met such a mismatch twice in eight runs and no run
+                    // here did: this says which of the two it is.)
+                    let mut later = String::new();
+                    if let Some(body) = &again_body {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let mut builder = Request::builder()
+                            .method("POST")
+                            .uri(encode_uri(&uri))
+                            .header("Content-Type", "application/json");
+                        if case_security {
+                            builder = builder.header("Authorization", "Basic YWRtaW46YmxhY2tib3g=");
+                        }
+                        let sent = router(deployment.registry())
+                            .oneshot(builder.body(Body::from(serde_json::to_vec(body).unwrap())).unwrap())
+                            .await;
+                        later = match sent {
+                            Ok(resp) => {
+                                let status = resp.status().as_u16();
+                                let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap_or_default();
+                                match decode_body("application/json", &bytes) {
+                                    Ok(mut again) => {
+                                        if oracle_reference {
+                                            normalize_unique_names(&mut again);
+                                        }
+                                        let now = common::differences(&want, &again)
+                                            .into_iter()
+                                            .filter(|d| !d.contains("$.ID"))
+                                            .count();
+                                        format!(
+                                            "\n  asked again 0.5 s later: status {status}, {now} differences (0: the first answer was read from a copy that was behind)"
+                                        )
+                                    }
+                                    Err(e) => format!("\n  asked again 0.5 s later: {e}"),
+                                }
+                            }
+                            Err(e) => format!("\n  asked again 0.5 s later: {e}"),
+                        };
+                    }
                     failures.push(format!(
-                        "{label}: {method} {uri}: body mismatch\n  {}\n  expected: {want}\n  actual:   {actual}",
+                        "{label}: {method} {uri}: body mismatch\n  {}{later}\n  expected: {want}\n  actual:   {actual}",
                         differences.join("\n  ")
                     ))
                 }
