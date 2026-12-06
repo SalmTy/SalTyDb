@@ -160,23 +160,103 @@ fn write_filter_file(w: &mut impl Write, keys: u64, bits: &[u64]) -> std::io::Re
     Ok(28 + words.len() as u64)
 }
 
-/// Reads a filter file back: the keys counted and the words.
+/// Reads a filter file back: the keys counted and the words. The words are
+/// read into their list a piece at a time. (The file was read whole and the
+/// words then copied out of it: twice the filter of a large cube at once,
+/// when the server starts and when a snapshot is installed.)
 fn read_filter_file(path: &Path) -> Result<(u64, Vec<u64>)> {
-    let bytes = fs::read(path).map_err(|e| Error::Stored(format!("filter file {}: {e}", path.display())))?;
+    let failed = |e: std::io::Error| Error::Stored(format!("filter file {}: {e}", path.display()));
     let bad = || Error::Stored(format!("filter file {}: malformed", path.display()));
-    if bytes.len() < 28 || &bytes[..8] != FILTER_MAGIC {
+    let mismatch = || Error::Stored(format!("filter file {}: checksum mismatch", path.display()));
+    let mut file = File::open(path).map_err(failed)?;
+    let len = file.metadata().map_err(failed)?.len();
+    let mut head = [0u8; 24];
+    if len < 28 {
         return Err(bad());
     }
-    let body = &bytes[..bytes.len() - 4];
-    if crc32fast::hash(body) != u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) {
-        return Err(Error::Stored(format!("filter file {}: checksum mismatch", path.display())));
-    }
-    let keys = u64::from_le_bytes(body[8..16].try_into().unwrap());
-    let n = u64::from_le_bytes(body[16..24].try_into().unwrap()) as usize;
-    if body.len() != 24 + n * 8 {
+    file.read_exact(&mut head).map_err(failed)?;
+    if &head[..8] != FILTER_MAGIC {
         return Err(bad());
     }
-    Ok((keys, body[24..].as_chunks::<8>().0.iter().map(|x| u64::from_le_bytes(*x)).collect()))
+    let keys = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    let n = u64::from_le_bytes(head[16..24].try_into().unwrap());
+    // (Words for what the file holds, whatever it says it holds: the
+    // checksum is told first, as it was.)
+    let held = (len - 28) / 8;
+    let mut hash = crc32fast::Hasher::new();
+    hash.update(&head);
+    let mut words = vec![0u64; held as usize];
+    let mut piece = vec![0u8; (1 << 16).min(words.len() * 8)];
+    let mut at = 0;
+    while at < words.len() {
+        let bytes = piece.len().min((words.len() - at) * 8);
+        file.read_exact(&mut piece[..bytes]).map_err(failed)?;
+        hash.update(&piece[..bytes]);
+        for (w, x) in words[at..].iter_mut().zip(piece[..bytes].as_chunks::<8>().0) {
+            *w = u64::from_le_bytes(*x);
+        }
+        at += bytes / 8;
+    }
+    let mut rest = Vec::new();
+    file.read_to_end(&mut rest).map_err(failed)?;
+    let Some(sum_at) = rest.len().checked_sub(4) else { return Err(bad()) };
+    hash.update(&rest[..sum_at]);
+    if hash.finalize() != u32::from_le_bytes(rest[sum_at..].try_into().unwrap()) {
+        return Err(mismatch());
+    }
+    if sum_at != 0 || n != held {
+        return Err(bad());
+    }
+    Ok((keys, words))
+}
+
+#[cfg(test)]
+mod filter_file_tests {
+    use super::*;
+
+    /// A filter file is read back as written, also one of more words than
+    /// are read at once and one of none; one changed or cut short is
+    /// refused with the words it was refused with.
+    #[test]
+    fn a_filter_file_is_read_back_a_piece_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        for n in [0usize, 1, 8_191, 8_192, 8_193, 20_000] {
+            let words: Vec<u64> = (0..n as u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 7).collect();
+            let mut bytes = Vec::new();
+            assert_eq!(write_filter_file(&mut bytes, 42 + n as u64, &words).unwrap(), bytes.len() as u64);
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(read_filter_file(&path).unwrap(), (42 + n as u64, words), "{n} words");
+            let said = |bytes: &[u8]| {
+                fs::write(&path, bytes).unwrap();
+                read_filter_file(&path).unwrap_err().to_string()
+            };
+            // A byte changed anywhere: the checksum (the magic first).
+            for at in [8, 16, 23, bytes.len() / 2, bytes.len() - 1] {
+                let mut changed = bytes.clone();
+                changed[at] ^= 0x40;
+                assert!(said(&changed).ends_with("checksum mismatch"), "{n} words, byte {at}");
+            }
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            assert!(said(&changed).ends_with("malformed"));
+            // Cut short, or with more after it.
+            assert!(said(&bytes[..27]).ends_with("malformed"));
+            if n > 0 {
+                assert!(said(&bytes[..bytes.len() - 1]).ends_with("checksum mismatch"));
+                assert!(said(&bytes[..bytes.len() - 8]).ends_with("checksum mismatch"));
+            }
+            let mut longer = bytes.clone();
+            longer.extend([0u8; 3]);
+            assert!(said(&longer).ends_with("checksum mismatch"));
+            // A count that is not the file's, under a checksum that holds.
+            let mut miscounted = bytes[..bytes.len() - 4].to_vec();
+            miscounted[16..24].copy_from_slice(&(n as u64 + 1).to_le_bytes());
+            let sum = crc32fast::hash(&miscounted);
+            miscounted.extend(sum.to_le_bytes());
+            assert!(said(&miscounted).ends_with("malformed"));
+        }
+    }
 }
 
 /// The directory of a data directory's run files.

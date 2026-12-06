@@ -34,7 +34,7 @@ publish = false
 [workspace.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 ciborium = "0.2"
 parking_lot = "0.13"
 thiserror = "2"

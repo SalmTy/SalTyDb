@@ -31,6 +31,12 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   without listing or copying them, and `Generate` holds its result once.
 - A write into a sandbox by a user who is no administrator is checked in place, not copied
   whole to be checked.
+- `$batch`: each request of a batch reads its body from the bytes received. The payload was
+  read into a tree held until the batch ended (fifteen to twenty times the bytes of a batch of
+  cell updates) and each body written out of it again. What a batch is refused for, and when,
+  is unchanged.
+- A cube's key filter is read from its file a piece at a time when the server starts or a
+  snapshot is installed, not the file whole and then copied.
 
 ### Faster
 
