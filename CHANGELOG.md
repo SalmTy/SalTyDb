@@ -6,6 +6,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.21
+
 ### Fixed
 
 - Rules: a statement that is zero where the cells of its cube it reads are zero, as long as a
