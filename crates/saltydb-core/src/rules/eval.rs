@@ -1032,6 +1032,12 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     if named.iter().zip(dims.iter()).all(|(e, d)| d.element_type(*e) != ElementType::Consolidated) {
         return Ok(RV::Num(0.0));
     }
+    // The elements counted whatever their cells hold: no cell is read for
+    // them. (Each was, and its candidates listed: the meters under each
+    // of 1,507 totals took 2 s to count.)
+    if kind == ConsKind::CountUnique && !skip_empty {
+        return Ok(RV::Num(leaves_counted as f64));
+    }
     let total = weights.iter().fold(1.0f64, |a, w| a * w.len() as f64);
     let region: Region =
         weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect::<FxHashSet<ElementId>>()))).collect();
@@ -1130,6 +1136,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         ConsKind::Max if max.is_finite() => max,
         ConsKind::Min | ConsKind::Max => 0.0,
         ConsKind::CountUnique if skip_empty => unique.len() as f64,
+        // (Without the empty cells left out: answered above.)
         ConsKind::CountUnique => leaves_counted as f64,
     };
     if let Some(k) = kept_key {

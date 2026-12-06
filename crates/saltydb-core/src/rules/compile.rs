@@ -548,6 +548,8 @@ pub(super) enum Support {
     Pred {
         positions: Vec<usize>,
         expr: Arc<CExpr>,
+        /// Whether it reads cells (one made by `at_zero`).
+        cells: bool,
     },
 }
 
@@ -1119,6 +1121,11 @@ fn check_arguments(name: &str, args: &[CExpr]) -> std::result::Result<(), String
 
 /// Sparsity of an expression (see the module docs).
 pub(super) fn support(e: &CExpr) -> Support {
+    support_in(e, None)
+}
+
+/// `support` for a statement of the cube `own` (see `at_zero`).
+pub(super) fn support_in(e: &CExpr, own: Option<&NameKey>) -> Support {
     use Support::*;
     match e {
         CExpr::Num(n) if *n == 0.0 => Empty,
@@ -1130,48 +1137,49 @@ pub(super) fn support(e: &CExpr) -> Support {
         // A value read from dimensions only: non-zero where it evaluates so.
         e if dim_predicate(e).is_some() => dim_predicate(e).expect("checked"),
         // Comparisons and logic used as values are 1 or 0.
-        CExpr::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge | Op::And | Op::Or, ..) => condition(e),
-        CExpr::Not(x) => cond_not(x),
+        CExpr::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge | Op::And | Op::Or, ..) => condition_in(e, own),
+        CExpr::Not(x) => cond_not_in(x, own),
         CExpr::Cell(subst, _) => Gen(vec![self::Gen::Same(subst.clone())]),
-        CExpr::Neg(x) => support(x),
+        CExpr::Neg(x) => support_in(x, own),
         CExpr::Stet => Stored,
         // Cells that continue take a later statement's value or the stored
         // one; both are accounted for on their own.
         CExpr::Continue => Empty,
         CExpr::ConsolidateChildren(_) | CExpr::Consolidated(..) => All,
         CExpr::Bin(Op::Mul, a, b) => {
-            let (sa, sb) = (support(a), support(b));
+            let (sa, sb) = (support_in(a, own), support_in(b, own));
             // A product is non-zero only where both factors are.
             inter(sa, sb)
         }
         // `/`: a non-zero numerator over zero is an error cell (non-zero);
         // 0 over anything is 0 here. `\`: zero where the divisor is.
-        CExpr::Bin(Op::Div, a, _) => support(a),
-        CExpr::Bin(Op::SafeDiv, a, b) => inter(support(a), support(b)),
+        CExpr::Bin(Op::Div, a, _) => support_in(a, own),
+        CExpr::Bin(Op::SafeDiv, a, b) => inter(support_in(a, own), support_in(b, own)),
         // a ^ k with a positive constant k is zero where a is.
-        CExpr::Bin(Op::Pow, a, k) if matches!(**k, CExpr::Num(n) if n > 0.0) => support(a),
-        CExpr::Bin(Op::Add | Op::Sub, a, b) => union(support(a), support(b)),
-        CExpr::Bin(..) => at_zero(e).unwrap_or(All),
+        CExpr::Bin(Op::Pow, a, k) if matches!(**k, CExpr::Num(n) if n > 0.0) => support_in(a, own),
+        CExpr::Bin(Op::Add | Op::Sub, a, b) => union(support_in(a, own), support_in(b, own)),
+        CExpr::Bin(..) => at_zero(e, own).unwrap_or(All),
         CExpr::Call(f, args) => match f.as_str() {
-            "IF" if args.len() == 3 => {
-                union(inter(condition(&args[0]), support(&args[1])), inter(cond_not(&args[0]), support(&args[2])))
-            }
-            "ABS" | "ROUND" | "ROUNDP" | "INT" | "SIGN" | "SQRT" if !args.is_empty() => support(&args[0]),
+            "IF" if args.len() == 3 => union(
+                inter(condition_in(&args[0], own), support_in(&args[1], own)),
+                inter(cond_not_in(&args[0], own), support_in(&args[2], own)),
+            ),
+            "ABS" | "ROUND" | "ROUNDP" | "INT" | "SIGN" | "SQRT" if !args.is_empty() => support_in(&args[0], own),
             // MOD(a, 0) is an error cell where a is non-zero, 0 where a is.
-            "MOD" if args.len() == 2 => support(&args[0]),
-            "MIN" | "MAX" if args.len() == 2 => match union(support(&args[0]), support(&args[1])) {
-                All => at_zero(e).unwrap_or(All),
+            "MOD" if args.len() == 2 => support_in(&args[0], own),
+            "MIN" | "MAX" if args.len() == 2 => match union(support_in(&args[0], own), support_in(&args[1], own)) {
+                All => at_zero(e, own).unwrap_or(All),
                 // Where another cube is non-zero says little of the larger
                 // of 0 and hours less a threshold, which is there for every
                 // shift and month: both hold, and the one with less to list
                 // is listed.
-                Gen(gens) if gens.iter().any(|g| matches!(g, self::Gen::Other { .. })) => match at_zero(e) {
+                Gen(gens) if gens.iter().any(|g| matches!(g, self::Gen::Other { .. })) => match at_zero(e, own) {
                     Some(zero) => inter(Gen(gens), zero),
                     None => Gen(gens),
                 },
                 known => known,
             },
-            _ => at_zero(e).unwrap_or(All),
+            _ => at_zero(e, own).unwrap_or(All),
         },
         CExpr::Db(cube, args) => {
             let CExpr::Str(c) = &**cube else { return All };
@@ -1205,27 +1213,6 @@ pub(super) fn support(e: &CExpr) -> Support {
     }
 }
 
-thread_local! {
-    /// The cube whose rules are being compiled (see `at_zero`).
-    static COMPILING: std::cell::RefCell<Option<NameKey>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Names the cube whose rules are compiled until it is dropped.
-struct CompilingGuard(Option<NameKey>);
-
-impl CompilingGuard {
-    fn of(cube: &str) -> Self {
-        CompilingGuard(COMPILING.with(|c| c.replace(Some(NameKey::new(cube)))))
-    }
-}
-
-impl Drop for CompilingGuard {
-    fn drop(&mut self) {
-        let was = self.0.take();
-        COMPILING.with(|c| *c.borrow_mut() = was);
-    }
-}
-
 /// The sparsity of an expression that cannot be told from its parts, from
 /// what it gives where the cells of its cube it reads are all zero: it is
 /// non-zero where one of them is, and where the rest of it is, which reads
@@ -1235,9 +1222,9 @@ impl Drop for CompilingGuard {
 /// zero, which is asked once for each of them). `None` where the rest reads
 /// more than that, or is a number other than zero. (Such a statement was
 /// non-zero anywhere, and a total over it was every leaf under it worked
-/// out, or refused.)
-fn at_zero(e: &CExpr) -> Option<Support> {
-    let own = COMPILING.with(|c| c.borrow().clone())?;
+/// out, or refused.) Told for a statement of the cube `own` alone.
+fn at_zero(e: &CExpr, own: Option<&NameKey>) -> Option<Support> {
+    let own = own?;
     fn zeroed(e: &CExpr, cells: &mut Support) -> Option<CExpr> {
         Some(match e {
             CExpr::Cell(subst, _) => {
@@ -1304,7 +1291,7 @@ fn at_zero(e: &CExpr) -> Option<Support> {
         return None;
     }
     let (mut positions, mut reads) = (Vec::new(), false);
-    if !of_slices(&rest, &own, &mut positions, &mut reads) {
+    if !of_slices(&rest, own, &mut positions, &mut reads) {
         return None;
     }
     positions.sort_unstable();
@@ -1313,14 +1300,14 @@ fn at_zero(e: &CExpr) -> Option<Support> {
         // (A number other than zero: non-zero anywhere, as it was.)
         return (number(&rest)? == 0.0).then_some(cells);
     }
-    Some(union(cells, Support::Pred { positions, expr: Arc::new(rest) }))
+    Some(union(cells, Support::Pred { positions, expr: Arc::new(rest), cells: reads }))
 }
 
 /// Whether a support holds a condition that reads cells (see `at_zero`):
 /// what it leaves changes with them, as no other condition does.
 pub(super) fn reads_cells(s: &Support) -> bool {
     match s {
-        Support::Pred { expr, .. } => !dim_only(expr, &mut Vec::new()),
+        Support::Pred { cells, .. } => *cells,
         Support::Gen(gens) => gens.iter().any(|g| matches!(g, Gen::Bounded(inner) if reads_cells(inner))),
         Support::Inter(parts) => parts.iter().any(reads_cells),
         Support::Empty | Support::All | Support::Stored => false,
@@ -1399,7 +1386,7 @@ pub(super) fn dim_predicate(e: &CExpr) -> Option<Support> {
     }
     positions.sort_unstable();
     positions.dedup();
-    Some(Support::Pred { positions, expr: Arc::new(e.clone()) })
+    Some(Support::Pred { positions, expr: Arc::new(e.clone()), cells: false })
 }
 
 /// A comparison with a numeric constant, as (expression, operator, constant)
@@ -1463,6 +1450,10 @@ pub(super) fn negate(op: Op) -> Op {
 
 /// Where a condition can be true (a superset), as a support.
 pub(super) fn condition(e: &CExpr) -> Support {
+    condition_in(e, None)
+}
+
+fn condition_in(e: &CExpr, own: Option<&NameKey>) -> Support {
     if !matches!(e, CExpr::Bin(Op::And | Op::Or, ..) | CExpr::Not(_)) {
         if let Some(p) = dim_predicate(e) {
             return p;
@@ -1470,12 +1461,12 @@ pub(super) fn condition(e: &CExpr) -> Support {
     }
     if let Some((x, op, k)) = against_constant(e) {
         // A test that fails at 0 can only hold where x is non-zero.
-        return if compare(0.0, op, k) { Support::All } else { support(x) };
+        return if compare(0.0, op, k) { Support::All } else { support_in(x, own) };
     }
     match e {
-        CExpr::Bin(Op::And, a, b) => inter(condition(a), condition(b)),
-        CExpr::Bin(Op::Or, a, b) => union(condition(a), condition(b)),
-        CExpr::Not(x) => cond_not(x),
+        CExpr::Bin(Op::And, a, b) => inter(condition_in(a, own), condition_in(b, own)),
+        CExpr::Bin(Op::Or, a, b) => union(condition_in(a, own), condition_in(b, own)),
+        CExpr::Not(x) => cond_not_in(x, own),
         // Other comparisons and string tests: anywhere.
         CExpr::Bin(
             Op::SEq
@@ -1493,22 +1484,26 @@ pub(super) fn condition(e: &CExpr) -> Support {
             ..,
         ) => Support::All,
         // A value used as a condition is true where it is non-zero.
-        other => support(other),
+        other => support_in(other, own),
     }
 }
 
 /// Where a condition can be false (a superset), as a support.
 pub(super) fn cond_not(e: &CExpr) -> Support {
+    cond_not_in(e, None)
+}
+
+fn cond_not_in(e: &CExpr, own: Option<&NameKey>) -> Support {
     if !matches!(e, CExpr::Bin(Op::And | Op::Or, ..) | CExpr::Not(_)) && dim_predicate(e).is_some() {
         return dim_predicate(&CExpr::Not(Box::new(e.clone()))).unwrap_or(Support::All);
     }
     if let Some((x, op, k)) = against_constant(e) {
-        return if compare(0.0, negate(op), k) { Support::All } else { support(x) };
+        return if compare(0.0, negate(op), k) { Support::All } else { support_in(x, own) };
     }
     match e {
-        CExpr::Bin(Op::And, a, b) => union(cond_not(a), cond_not(b)),
-        CExpr::Bin(Op::Or, a, b) => inter(cond_not(a), cond_not(b)),
-        CExpr::Not(x) => condition(x),
+        CExpr::Bin(Op::And, a, b) => union(cond_not_in(a, own), cond_not_in(b, own)),
+        CExpr::Bin(Op::Or, a, b) => inter(cond_not_in(a, own), cond_not_in(b, own)),
+        CExpr::Not(x) => condition_in(x, own),
         // A value is false where it is zero: anywhere.
         _ => Support::All,
     }
@@ -1658,7 +1653,7 @@ pub(super) fn compile_statements(
     let dims = model.cube_dimensions(cube).map_err(|e| RuleError { line: 1, message: e.to_string() })?;
     let dims_read = dimensions_named(text);
     let mut c = Compiler { model, cube: cube.name(), dims, deps: Some(Vec::new()) };
-    let _compiling = CompilingGuard::of(cube.name());
+    let own = NameKey::new(cube.name());
     let mut out = Vec::with_capacity(statements.len());
     for s in &statements {
         let mut area: Vec<(usize, Vec<ElementId>)> = Vec::new();
@@ -1680,7 +1675,7 @@ pub(super) fn compile_statements(
         let expr = per_element(c.expr(&s.expr, s.line)?);
         let support = match s.qualifier {
             Qualifier::Str => text_support(&expr, model),
-            _ => support(&expr),
+            _ => support_in(&expr, Some(&own)),
         };
         let reads = references(&expr);
         let linear = linear(&expr, &c.dims);

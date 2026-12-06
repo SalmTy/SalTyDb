@@ -40,8 +40,8 @@ impl<'a> PredsHold<'a> {
             .iter()
             .filter_map(|p| match p {
                 // (Left out, it holds anywhere.)
-                Support::Pred { expr, .. } if unseen(expr) => None,
-                Support::Pred { positions, expr } => {
+                Support::Pred { cells, .. } if unseen(*cells) => None,
+                Support::Pred { positions, expr, .. } => {
                     let seen = match positions.as_slice() {
                         [q] => PredSeen::One(vec![0; dims[*q].id_capacity()]),
                         ps if ps.len() <= 4 => PredSeen::Packed(FxHashMap::default()),
@@ -127,8 +127,8 @@ impl<'a> PredsHold<'a> {
 /// Whether a condition reads cells where cells may be another node's: it
 /// is then not asked (it holds anywhere), as the cells of such a cube are
 /// not listed.
-pub(in crate::rules) fn unseen(expr: &CExpr) -> bool {
-    routed(|r| r.is_some()) && !dim_only(expr, &mut Vec::new())
+pub(in crate::rules) fn unseen(reads_cells: bool) -> bool {
+    reads_cells && routed(|r| r.is_some())
 }
 
 /// Combinations of elements a predicate is asked for before anything is
@@ -160,8 +160,8 @@ pub(in crate::rules) fn narrow_by_preds(
 ) -> Narrowed {
     let mut out: Option<Region> = None;
     for p in preds {
-        let Support::Pred { positions, expr } = p else { continue };
-        if unseen(expr) {
+        let Support::Pred { positions, expr, cells } = p else { continue };
+        if unseen(*cells) {
             continue;
         }
         let cur = out.as_ref().unwrap_or(region);
@@ -391,8 +391,8 @@ pub(in crate::rules) fn pred_keys_inner(
         }
     }
     for p in preds {
-        let Support::Pred { positions, expr } = p else { continue };
-        if positions.iter().any(|q| sets[*q].is_none()) || unseen(expr) {
+        let Support::Pred { positions, expr, cells } = p else { continue };
+        if positions.iter().any(|q| sets[*q].is_none()) || unseen(*cells) {
             return Ok(None);
         }
         let new: Vec<usize> = positions.iter().copied().filter(|q| !bound.contains(q)).collect();

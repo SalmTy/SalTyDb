@@ -68,6 +68,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   be non-zero from 16,384 tuples on (it was a million, as for a cube without rules, and under
   it every tuple's formula was worked out): a bill for each of 40,000 meters over 12 months,
   61,210 of them non-empty, takes 1.9 s and then 45 ms where it took 15.7 s every time.
+- Rules: `ConsolidatedCountUnique` without the empty cells left out reads no cell (the
+  dimension gives its answer): the meters under each of 1,507 totals took 2 s to count.
 - MDX: a member a query names is found again by where its name stands in the text, its
   letters not compared: 20,000 cells of a member counting 300 members written out take
   124 ms where they took 160 ms.
