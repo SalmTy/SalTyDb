@@ -417,6 +417,11 @@ pub(super) struct CStmt {
     /// cells, values per element and numbers alone (see `settled`): such a
     /// leaf is never remembered, and is not looked for among those that are.
     pub(super) settled: bool,
+    /// Whether it reads its own cube by name (`DB('Ledger', ..)` in the
+    /// rules of Ledger): a cell of another month, as a balance carried
+    /// forward reads the one before. The kernels keep such cells apart
+    /// (see `Kernel::chain`).
+    pub(super) chained: bool,
     pub(super) line: usize,
 }
 
@@ -1338,6 +1343,25 @@ fn at_zero(e: &CExpr, own: Option<&NameKey>) -> Option<Support> {
     Some(union(cells, Support::Pred { positions, expr: Arc::new(rest), cells: reads }))
 }
 
+/// Whether an expression reads the cube `own` through `DB` by its name.
+fn reads_by_name(e: &CExpr, own: &NameKey) -> bool {
+    match e {
+        CExpr::Db(cube, args) => {
+            matches!(&**cube, CExpr::Str(n) if NameKey::new(n) == *own) || args.iter().any(|a| reads_by_name(a, own))
+        }
+        CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => reads_by_name(x, own),
+        CExpr::Bin(_, a, b) => reads_by_name(a, own) || reads_by_name(b, own),
+        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(|a| reads_by_name(a, own)),
+        CExpr::Num(_)
+        | CExpr::Str(_)
+        | CExpr::Cell(..)
+        | CExpr::DimElem(_)
+        | CExpr::ConsolidateChildren(_)
+        | CExpr::Stet
+        | CExpr::Continue => false,
+    }
+}
+
 /// Whether a support holds a condition that reads cells (see `at_zero`):
 /// what it leaves changes with them, as no other condition does.
 pub(super) fn reads_cells(s: &Support) -> bool {
@@ -1730,8 +1754,10 @@ pub(super) fn compile_statements(
             piecewise: None,
             passes,
             settled: false,
+            chained: false,
             line: s.line,
         });
+        let chained = reads_by_name(&expr, &own);
         out.push(CStmt {
             area,
             qualifier: s.qualifier.clone(),
@@ -1742,6 +1768,7 @@ pub(super) fn compile_statements(
             piecewise,
             passes,
             settled: false,
+            chained,
             line: s.line,
         });
         out.extend(keeps_text);

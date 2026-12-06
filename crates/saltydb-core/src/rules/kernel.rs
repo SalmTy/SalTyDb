@@ -738,6 +738,16 @@ pub(super) struct Kernel<'a> {
     /// Rule cells remembered (current and previous generation).
     pub(super) memo: std::cell::RefCell<[FxHashMap<MemoKey, f64>; 2]>,
     pub(super) memo_len: Cell<usize>,
+    /// The cells of statements that read their own cube by name,
+    /// remembered apart: a balance carried forward is its opening (the
+    /// month before's closing) and what the month adds, and the next total
+    /// asked for needs every month's opening again where it needs none of
+    /// what went into a month's bill. Among the other cells they went when
+    /// those were started afresh, a million at a time, and a kernel that
+    /// had worked out more than a cube keeps left nothing: the closing
+    /// balance of 40,000 meters at each of twelve months walked the chain
+    /// back four years twelve times, 80 s each.
+    pub(super) chain: std::cell::RefCell<FxHashMap<MemoKey, f64>>,
     /// Rule cells evaluated (a clock: a cell that read others is remembered).
     pub(super) reads: Cell<u64>,
     /// A rule led back to itself: nothing more is evaluated here.
@@ -796,6 +806,10 @@ pub(super) struct KeptCells {
     pub(super) memo: Shards<MemoKey>,
     pub(super) sums: Shards<MemoKey>,
     pub(super) len: std::sync::atomic::AtomicUsize,
+    /// The cells of statements that read their own cube by name (see
+    /// `Kernel::chain`), kept when the others are started afresh.
+    pub(super) chain: Arc<Shards<MemoKey>>,
+    pub(super) chain_len: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The cells rule kernels left with a cube (see `Cube::with_kernel_cells`):
@@ -831,7 +845,20 @@ pub(crate) fn kept_cells_bytes(slot: &Option<Box<dyn std::any::Any + Send>>, ari
                 map(&m) + boxed::<ElementId>(large, arity)
             })
             .sum();
-        std::mem::size_of::<KeptCells>() + memo + sums
+        let chain: usize = k
+            .chain
+            .0
+            .iter()
+            .map(|m| {
+                let m = m.read();
+                let large = match arity > 6 {
+                    true => m.keys().filter(|key| matches!(key, MemoKey::Large(_))).count(),
+                    false => 0,
+                };
+                map(&m) + boxed::<ElementId>(large, arity)
+            })
+            .sum();
+        std::mem::size_of::<KeptCells>() + memo + sums + chain
     })
 }
 
@@ -873,7 +900,19 @@ impl<K: std::hash::Hash + Eq> Shards<K> {
 
 impl KeptCells {
     pub(super) fn new(key: (u64, u64, u64)) -> Self {
-        KeptCells { key, memo: Shards::new(), sums: Shards::new(), len: Default::default() }
+        KeptCells {
+            key,
+            memo: Shards::new(),
+            sums: Shards::new(),
+            len: Default::default(),
+            chain: Arc::new(Shards::new()),
+            chain_len: Default::default(),
+        }
+    }
+
+    /// The cells of the same snapshot started afresh: the chained ones stay.
+    fn afresh(&self) -> Self {
+        KeptCells { chain: self.chain.clone(), chain_len: self.chain_len.clone(), ..KeptCells::new(self.key) }
     }
 }
 
@@ -881,7 +920,12 @@ impl KeptCells {
 pub(super) const KEEP_GIVEN_BELOW: usize = 1 << 18;
 
 /// Cells kept with a cube; past this many they are started afresh.
-pub(super) const KEPT_CELLS: usize = 2 * KERNEL_MEMO_CELLS;
+/// (Few in the crate's own tests, which work out more than that to see
+/// what is kept then.)
+pub(super) const KEPT_CELLS: usize = if cfg!(test) { 1 << 10 } else { 2 * KERNEL_MEMO_CELLS };
+/// Chained cells a kernel holds, and a cube keeps (see `Kernel::chain`).
+pub(super) const KERNEL_CHAIN_CELLS: usize = 1 << 22;
+pub(super) const KEPT_CHAIN_CELLS: usize = 1 << 23;
 
 impl Drop for Kernel<'_> {
     fn drop(&mut self) {
@@ -892,32 +936,43 @@ impl Drop for Kernel<'_> {
         if !self.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        if self.gave_up.get() || self.memo_len.get() == 0 && self.sums.borrow().is_empty() {
+        let chain = std::mem::take(&mut *self.chain.borrow_mut());
+        if self.gave_up.get() || self.memo_len.get() == 0 && self.sums.borrow().is_empty() && chain.is_empty() {
             return;
         }
         let [memo, older] = std::mem::take(&mut *self.memo.borrow_mut());
         let sums = std::mem::take(&mut *self.sums.borrow_mut());
         let n = memo.len() + older.len() + sums.len();
         // (More than a cube keeps: not taken in whole, which held it past its
-        // bound until the next kernel; memory audit 8.)
-        if n > KEPT_CELLS {
+        // bound until the next kernel; memory audit 8. The chained cells are
+        // kept all the same.)
+        let fits = n <= KEPT_CELLS;
+        if !fits && chain.is_empty() {
             return;
         }
         // The cells of this snapshot (others are let go: started afresh).
         let shared = self.tables.cube.with_kernel_cells(|slot| {
+            use std::sync::atomic::Ordering::Relaxed;
             let current = slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).filter(|c| c.key == key);
-            match current {
-                Some(c) if c.len.load(std::sync::atomic::Ordering::Relaxed) + n <= KEPT_CELLS => c.clone(),
-                _ => {
-                    let c = Arc::new(KeptCells::new(key));
-                    *slot = Some(Box::new(c.clone()));
-                    c
-                }
-            }
+            let c = match current {
+                Some(c) if !fits || c.len.load(Relaxed) + n <= KEPT_CELLS => return c.clone(),
+                Some(c) => Arc::new(c.afresh()),
+                None => Arc::new(KeptCells::new(key)),
+            };
+            *slot = Some(Box::new(c.clone()));
+            c
         });
-        shared.len.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-        shared.memo.extend(memo.into_iter().chain(older));
-        shared.sums.extend(sums);
+        if fits {
+            shared.len.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            shared.memo.extend(memo.into_iter().chain(older));
+            shared.sums.extend(sums);
+        }
+        if !chain.is_empty()
+            && shared.chain_len.fetch_add(chain.len(), std::sync::atomic::Ordering::Relaxed) + chain.len()
+                <= KEPT_CHAIN_CELLS
+        {
+            shared.chain.extend(chain);
+        }
     }
 }
 
@@ -1141,6 +1196,7 @@ impl<'a> Kernel<'a> {
             },
             memo: std::cell::RefCell::new(memo),
             memo_len: Cell::new(memo_len),
+            chain: Default::default(),
             reads: Cell::new(reads),
             gave_up: Cell::new(false),
             sums: std::cell::RefCell::new(sums),
@@ -1418,10 +1474,13 @@ impl<'a> Kernel<'a> {
         if self.reads.get() > 0 && !s.settled {
             let memo = self.memo.borrow();
             let key = self.tables.memo_key(coords);
-            if let Some(v) = memo[0]
-                .get(&key)
-                .or_else(|| memo[1].get(&key))
-                .copied()
+            let found = if s.chained {
+                self.chain.borrow().get(&key).copied().or_else(|| self.shared_hit(|s| s.chain.get(&key)))
+            } else {
+                None
+            };
+            if let Some(v) = found
+                .or_else(|| memo[0].get(&key).or_else(|| memo[1].get(&key)).copied())
                 .or_else(|| self.shared_hit(|s| s.memo.get(&key)))
             {
                 return Some(v);
@@ -1477,7 +1536,9 @@ impl<'a> Kernel<'a> {
             waiting.insert(self.tables.memo_key(coords));
         }
         let v = v?;
-        if self.reads.get() > before {
+        if self.reads.get() > before && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
+            self.chain.borrow_mut().insert(self.tables.memo_key(coords), v);
+        } else if self.reads.get() > before {
             let mut memo = self.memo.borrow_mut();
             if self.memo_len.get() >= KERNEL_MEMO_CELLS {
                 memo.swap(0, 1);
@@ -1854,5 +1915,92 @@ mod tests {
         let few: Vec<&[ElementId]> = [&cells[0][..], &cells[1_250][..]].to_vec();
         assert_eq!(boxes(few, 0).len(), 1);
         assert!(boxes(Vec::new(), 0).is_empty());
+    }
+
+    /// A balance carried forward, asked for at one month and then at the
+    /// next: the second finds every item's opening of the months before
+    /// kept, though the first worked out more cells than a cube keeps (it
+    /// left nothing then, and the second walked every item's chain back
+    /// to the first month again).
+    #[test]
+    fn the_cells_of_a_chain_are_kept_when_the_others_are_too_many() {
+        use crate::{CellWrite, Database, DatabaseConfig, ElementSpec, ElementType, Op};
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("Chain", dir.path());
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let add = |d: &str, n: &str, t| Op::AddElement {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            name: n.into(),
+            element_type: t,
+        };
+        let (items, months) = (400usize, 12usize);
+        let mut ops = vec![
+            Op::CreateDimension { name: "Item".into() },
+            Op::CreateDimension { name: "Month".into() },
+            Op::CreateDimension { name: "Figure".into() },
+            add("Item", "All", ElementType::Consolidated),
+        ];
+        for i in 0..items {
+            ops.push(add("Item", &format!("i{i}"), ElementType::Numeric));
+            ops.push(Op::AddEdge {
+                dimension: "Item".into(),
+                hierarchy: String::new(),
+                parent: "All".into(),
+                child: format!("i{i}"),
+                weight: 1.0,
+            });
+        }
+        for m in 1..=months {
+            ops.push(add("Month", &format!("m{m}"), ElementType::Numeric));
+        }
+        for f in ["add", "open", "close"] {
+            ops.push(add("Figure", f, ElementType::Numeric));
+        }
+        ops.push(Op::CreateCube {
+            name: "Stock".into(),
+            dimensions: vec!["Item".into(), "Month".into(), "Figure".into()],
+        });
+        db.execute(ops).unwrap();
+        {
+            let model = db.model();
+            let cube = model.cube("Stock").unwrap();
+            let mut cells = Vec::new();
+            for i in 0..items {
+                for m in 1..=months {
+                    let at = [ElementSpec::new(format!("i{i}")), ElementSpec::new(format!("m{m}")), "add".into()];
+                    cells.push(CellWrite { coords: model.resolve(cube, &at).unwrap(), value: ((i + m) as f64).into() });
+                }
+            }
+            db.execute(vec![Op::WriteCells { cube: "Stock".into(), cells }]).unwrap();
+        }
+        db.execute(vec![Op::SetRules {
+            cube: "Stock".into(),
+            rules: Some(
+                "['open'] = N: IF(DIMIX('Month', !Month) = 1, 0, DB('Stock', !Item, DIMNM('Month', DIMIX('Month', !Month) - 1), 'close'));\n\
+                 ['close'] = N: ROUNDP(['open'] + ['add'], 2);"
+                    .into(),
+            ),
+        }])
+        .unwrap();
+        // (A query: read at a snapshot, which is when a cube keeps cells.)
+        let close = |m: usize| {
+            let q = format!("SELECT {{[Figure].[Figure].[close]}} ON 0 FROM [Stock] WHERE ([Item].[Item].[All], [Month].[Month].[m{m}])");
+            let q = crate::mdx::parse_query(&q).unwrap();
+            let r =
+                crate::mdx::execute(&db.model(), &q, crate::mdx::MdxOptions::default(), &crate::mdx::AllowAll).unwrap();
+            match r.cells.at(0).value {
+                crate::CellValue::Number(n) => n,
+                ref other => panic!("{other:?}"),
+            }
+        };
+        let through = |m: usize| (0..items).map(|i| (1..=m).map(|k| (i + k) as f64).sum::<f64>()).sum::<f64>();
+        // Eleven months of 400 items: 8,800 cells worked out, of the 1,024 kept here.
+        assert_eq!(close(11), through(11));
+        let _ = stats::take();
+        assert_eq!(close(12), through(12));
+        let s = stats::take();
+        assert!(s.kernel_kept_hits >= items as u64, "{s:?}");
     }
 }

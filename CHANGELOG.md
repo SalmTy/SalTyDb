@@ -19,6 +19,11 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   the meters under each substation, month by month) list and read the cells of a month once
   for all of them. Each listed its own and read them one by one: 1,537 such figures over a
   year took 116 s and take 9.7 s.
+- Rules: the cells of a balance carried forward (a statement that reads its own cube by name,
+  at the month before) are kept apart from the others a read works out, and stay when those
+  are more than a cube keeps. A read that worked out more left nothing, and the next total
+  walked every chain back to its first month: closing balances of 40,000 meters at twelve
+  months, each four years of months back, did not finish in fifteen minutes and take 136 s.
 
 ## 0.9.0-beta.21
 
