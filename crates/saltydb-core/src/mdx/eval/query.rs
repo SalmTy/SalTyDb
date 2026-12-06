@@ -604,7 +604,12 @@ impl<'a> Evaluator<'a> {
         let sizes: Vec<u128> =
             factored.iter().map(|f| f.iter().fold(1u128, |a, s| a.saturating_mul(s.len() as u128))).collect();
         let total = sizes.iter().fold(1u128, |a, s| a.saturating_mul(*s));
-        if total <= u128::from(SPARSE_NON_EMPTY_CELLS.load(std::sync::atomic::Ordering::Relaxed)) {
+        let calculated = self.model.compiled_rules(cube).is_some();
+        let mut from = SPARSE_NON_EMPTY_CELLS.load(std::sync::atomic::Ordering::Relaxed);
+        if calculated {
+            from = from.min(SPARSE_NON_EMPTY_RULE_CELLS.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        if total <= u128::from(from) {
             return Ok(None);
         }
         if sizes.iter().zip(non_empty).any(|(s, ne)| *ne && *s > u128::from(u64::MAX)) {

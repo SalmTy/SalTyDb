@@ -310,6 +310,8 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | `WHILE` whose condition fails | Goes round for ever | Ends, with a minor error | |
 | A name that the default hierarchy and another both have, unqualified in an area or a reference | The rules do not compile | The default hierarchy's | |
 | `ConsolidatedCountUnique` over an alternate hierarchy | Leaves the default hierarchy does not have are not counted | Counted | An artefact |
+| `ConsolidatedAvg`, `Min`, `Max` with weights (flag 1) where two dimensions are at a total | The weights of the last of those dimensions alone are applied: the highest of four values weighted 1, 1.25, 1.5 and 2 is weighted at a month and unweighted at a quarter | The weights of every dimension, multiplied, as in the sum of the same cells | TM1 fault, not copied |
+| `ConsolidatedAvg`, `Min`, `Count` at a total that reaches a leaf by two paths | The leaf counts as two cells, the second empty: an average divides by the paths, and a minimum is 0 | The leaf is one cell, at its weights added | TM1 fault, not copied |
 | `PATCH Hierarchies('Leaves')` with `Elements` | Ended the reference server | Replaces the leaves: the ones not named are deleted everywhere | |
 | A leaf deleted from `Leaves` and put back in one procedure | Where it comes in `Leaves` varies | Last | |
 | `HierarchyHasOrphanedLeaves` | 3 on the reference server, whatever the hierarchy | 1 or 0 | Unverified |

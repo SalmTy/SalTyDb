@@ -33,6 +33,11 @@ fn profile_query() {
     if let Some(n) = std::env::var("SALTYDB_PROFILE_KERNEL_PARALLEL").ok().and_then(|v| v.parse().ok()) {
         saltydb_core::rules::tuning::KERNEL_PARALLEL_CELLS.store(n, std::sync::atomic::Ordering::Relaxed);
     }
+    // `SALTYDB_PROFILE_SPARSE_CELLS`: the size of a grid past which NON EMPTY
+    // finds its tuples from the cells that can be non-zero (tuning).
+    if let Some(n) = std::env::var("SALTYDB_PROFILE_SPARSE_CELLS").ok().and_then(|v| v.parse().ok()) {
+        saltydb_core::mdx::eval::SPARSE_NON_EMPTY_CELLS.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
     let t = std::time::Instant::now();
     let db = Database::open(cfg).expect("open");
     println!("opened in {:?}", t.elapsed());

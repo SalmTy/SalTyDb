@@ -409,3 +409,31 @@ fn generate_gives_a_tuple_once_in_the_order_it_first_came() {
         format!("Generate({{{a}, {b}, {a}}}, CrossJoin({{[A].[A].CurrentMember}}, {{[M].[M].[w], [M].[M].[w]}}))");
     assert_eq!(axis(&db, &format!("SELECT {{{pairs}}} ON 0 FROM [C]"), 0), "a|w b|w");
 }
+
+/// NON EMPTY over a cube whose rules calculate finds its tuples from the
+/// cells that can be non-zero from a smaller grid on than over a plain
+/// cube: not every tuple's formula is worked out where few hold anything.
+#[test]
+fn non_empty_over_rule_cells_starts_from_the_cells_that_can_hold_something() {
+    let db = open();
+    let (mut a, mut b) = (String::new(), String::new());
+    for i in 0..200 {
+        a.push_str(&format!("a{i} "));
+        b.push_str(&format!("b{i} "));
+    }
+    dim(&db, "A", &a, "");
+    dim(&db, "B", &b, "");
+    dim(&db, "M", "v w", "");
+    cube(&db, "C", &["A", "B", "M"]);
+    for i in 0..200 {
+        put(&db, "C", &[&format!("a{i}"), &format!("b{}", (i * 7) % 200), "v"], i as f64 + 1.0);
+    }
+    rules(&db, "C", "['w'] = N: ['v'] * 2;");
+    let q = "SELECT {[M].[M].[w]} ON 0, NON EMPTY {CROSSJOIN({TM1SUBSETALL([A].[A])}, {TM1SUBSETALL([B].[B])})} ON 1 FROM [C]";
+    let _ = saltydb_core::rules::stats::take();
+    let r = query(&db, q);
+    let s = saltydb_core::rules::stats::take();
+    assert_eq!(r.cells.len(), 200);
+    // (40,000 tuples: listed from the 200 cells, not each worked out.)
+    assert!(s.nonzero_sets >= 1 && s.reads + s.kernel_walked < 2_000, "{s:?}");
+}

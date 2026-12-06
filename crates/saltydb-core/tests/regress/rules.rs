@@ -545,7 +545,7 @@ fn a_bare_stet_keeps_the_text_of_its_area() {
 fn elements_counted_under_a_total_include_those_of_no_weight() {
     let db = open();
     dim(&db, "A", "Net:C All:C a b c d", "Net>a Net>b*-1 Net>c*0 Net>d*0.5 All>a All>b All>c All>d");
-    dim(&db, "M", "v n", "");
+    dim(&db, "M", "v n vw:C", "vw>v vw>n");
     cube(&db, "C", &["A", "M"]);
     put(&db, "C", &["a", "v"], 2.0);
     put(&db, "C", &["c", "v"], 3.0);
@@ -555,6 +555,15 @@ fn elements_counted_under_a_total_include_those_of_no_weight() {
         "['n'] = C: ConsolidatedCountUnique(1, 'A', '', !A, 'v');\n['v'] = C: ConsolidatedCountUnique(3, 'A', '', !A, 'v');",
     );
     assert_eq!((num(&db, "C", &["Net", "n"]), num(&db, "C", &["All", "n"])), (4.0, 4.0));
+    // Under a leaf there is none to count, at a total of the measures too.
+    rules(&db, "C", "['vw'] = C: ConsolidatedCountUnique(1, 'A', '', !A, 'v');");
+    assert_eq!((num(&db, "C", &["a", "vw"]), num(&db, "C", &["Net", "vw"])), (0.0, 4.0));
+    rules(
+        &db,
+        "C",
+        "['n'] = C: ConsolidatedCountUnique(1, 'A', '', !A, 'v');
+['v'] = C: ConsolidatedCountUnique(3, 'A', '', !A, 'v');",
+    );
     // (With the empty cells left out: the ones with a value that counts.)
     assert_eq!((num(&db, "C", &["Net", "v"]), num(&db, "C", &["All", "v"])), (1.0, 2.0));
 }

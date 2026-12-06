@@ -1021,7 +1021,9 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         // on the reference server: the average of a total weighting
         // three months 1e-7, 1e7 and 0 is that of the first two.)
         if unique_at == Some(i) {
-            leaves_counted = d.leaves_beneath(e);
+            // (Under a leaf there are none, a total of the other dimensions
+            // too: a meter over a quarter counts 0 there.)
+            leaves_counted = if d.element_type(e) == ElementType::Consolidated { d.leaves_beneath(e) } else { 0 };
         }
         weights.push(d.leaf_weights(e).iter().copied().filter(|(_, w)| *w != 0.0).collect());
     }

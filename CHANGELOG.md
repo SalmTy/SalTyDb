@@ -21,7 +21,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rules: `[area] = STET;` written without `N:`, `C:` or `S:` keeps the text cells of its area
   too, as in TM1. They went on to the next statement for text.
 - Rules: `ConsolidatedCountUnique`, asked without leaving the empty cells out, counts every
-  leaf under the element, the ones the total takes at weight 0 as well, as TM1 does.
+  leaf under the element, the ones the total takes at weight 0 as well, and none where the
+  element is itself a leaf, as TM1 does.
 
 ### Changed
 
@@ -63,6 +64,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rules: the cells of text of a block read the numbers their statements use together, as a
   block of numbers is read, before each is worked out: a text over four figures that are
   totals of two other rule cubes, for 1,501 elements, takes 2.9 s where it took 31 s.
+- MDX: `NON EMPTY` over a cube whose rules calculate finds its tuples from the cells that can
+  be non-zero from 16,384 tuples on (it was a million, as for a cube without rules, and under
+  it every tuple's formula was worked out): a bill for each of 40,000 meters over 12 months,
+  61,210 of them non-empty, takes 1.9 s and then 45 ms where it took 15.7 s every time.
 - MDX: a member a query names is found again by where its name stands in the text, its
   letters not compared: 20,000 cells of a member counting 300 members written out take
   124 ms where they took 160 ms.

@@ -135,7 +135,8 @@ TM1 compatibility details (checked against the reference server):
   their rules read or the dimensions change, so a figure repeated on every row of a grid is
   worked out once. **`ConsolidatedCountUnique(flag,
   'dim', 'cube', e1, ...)`** counts the elements of one of the cube's dimensions that have a
-  non-empty leaf cell there (with flag `0`: all its leaves under the cell). They are meant for
+  non-empty leaf cell there (without `2` in the flag: all its leaves under the cell, those of
+  weight 0 too, and none where the element is itself a leaf). They are meant for
   `C:` statements, as in `['Average score'] = C: ConsolidatedAvg(2, 'Survey', !Shop, 'Score');`.
   Only the cells that can be non-zero are visited, so the cost follows the data, not the size
   of the consolidation.
