@@ -15,6 +15,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   27 meters under each of 1,365 substations for 12 months worked out 436,000 bills for the
   60,728 there are, 31.6 s where it now takes 3.8 s. Where the leaves hold something or cost
   little they are walked as before.
+- Rules: `ConsolidatedMax` and its kin asked for one total after another (the highest bill of
+  the meters under each substation, month by month) list and read the cells of a month once
+  for all of them. Each listed its own and read them one by one: 1,537 such figures over a
+  year took 116 s and take 9.7 s.
 
 ## 0.9.0-beta.21
 

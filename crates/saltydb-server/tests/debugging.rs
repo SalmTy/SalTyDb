@@ -1102,7 +1102,9 @@ fn cancelling_a_run_that_was_continued() {
                     let f = t["Function"].as_str().unwrap_or("");
                     match which {
                         "run" => f.starts_with("Debug ") && t["State"] == "Run",
-                        _ => f.contains("tm1.Continue"),
+                        // (Waiting on its run: it runs for a moment before it
+                        // does, and was once listed in that moment.)
+                        _ => f.contains("tm1.Continue") && t["State"] == "Wait",
                     }
                 })
             });

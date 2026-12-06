@@ -955,6 +955,116 @@ fn meeting(ctx: &Ctx<'_>, subst: &[(usize, ElementId)], k: &mut [ElementId]) -> 
     Ok(RV::Num(sum.value()))
 }
 
+/// The values of the cells that can hold something in a region opened
+/// around figures (see `read_around`).
+struct Around {
+    /// The position opened, and the cells by their element there.
+    at: usize,
+    by: FxHashMap<ElementId, Vec<(Box<[ElementId]>, f64)>>,
+    len: usize,
+}
+
+/// The figure worked out before this one on the thread, and the regions
+/// read around figures so far (see `read_around`).
+#[derive(Default)]
+struct FigureBefore {
+    cube: usize,
+    /// Its region, by position (`region_parts`).
+    parts: Vec<u64>,
+    /// Whether listing the cells of a figure of this cube took long enough
+    /// for a set to be kept for the regions inside its own.
+    slow: bool,
+    /// The regions read around figures, by what they are of (cube, state
+    /// of the data, the positions left as they were): their cells' values,
+    /// or `None` for one that was not read.
+    around: FxHashMap<u64, Option<Arc<Around>>>,
+    /// The cells those hold together.
+    held: usize,
+}
+
+/// Most cells a region read around a figure holds, and most held on a
+/// thread by all of them (past it they are let go and read again).
+const AROUND_MOST: usize = 1 << 18;
+const AROUND_HELD: usize = 1 << 21;
+
+thread_local! {
+    static FIGURE_BEFORE: std::cell::RefCell<FigureBefore> = std::cell::RefCell::new(FigureBefore::default());
+}
+
+/// The cells around a figure's region, read once for the figures beside
+/// it: where the figure before, of the same cube, took long to list and
+/// was of another region (the highest bill of the next substation's meters,
+/// in the same month), the cells that can hold something are listed for
+/// every leaf of one position's dimension and read as one block, and this
+/// figure and the ones after it take their cells from it. (Each listed its
+/// own, 30 ms a figure, and read its few cells one by one, each bill
+/// through every total it is made of: the highest bill of the 27 meters
+/// under each of 1,500 substations in each month of a year took 112 s,
+/// 19.8 million single reads for 86,711 bills.) One position is opened,
+/// that of the dimension with the most elements, the others kept as they
+/// are: 27 meters in a month are opened to every meter, not to every month.
+fn read_around(
+    model: &Model,
+    cube: &Cube,
+    rules: Option<&Compiled>,
+    dims: &[Arc<Dimension>],
+    region: &Region,
+    parts: &[u64],
+    version: u64,
+) -> Result<Option<Arc<Around>>> {
+    let Some(p) = (0..parts.len()).max_by_key(|p| dims[*p].id_capacity()) else { return Ok(None) };
+    let mut of = parts.to_vec();
+    of[p] = p as u64;
+    let of = region_fingerprint(&of) ^ version ^ (cube.instance() as usize as u64).rotate_left(32);
+    let (known, open) = FIGURE_BEFORE.with(|b| {
+        let b = b.borrow();
+        let beside = b.cube == cube.instance() as usize && b.slow && b.parts.as_slice() != parts;
+        (b.around.get(&of).cloned(), beside)
+    });
+    match known {
+        Some(around) => return Ok(around),
+        None if !open => return Ok(None),
+        None => {}
+    }
+    let keep = |around: Option<Arc<Around>>| {
+        FIGURE_BEFORE.with(|b| {
+            let mut b = b.borrow_mut();
+            let more = around.as_ref().map_or(0, |a| a.len);
+            if b.held + more > AROUND_HELD || b.around.len() >= 4096 {
+                b.around.clear();
+                b.held = 0;
+            }
+            b.held += more;
+            b.around.insert(of, around.clone());
+        });
+        around
+    };
+    let leaves: FxHashSet<ElementId> =
+        dims[p].hierarchies().flat_map(|h| h.members()).filter(|e| leaf_number(dims, p, *e)).collect();
+    if region[p].as_ref().is_none_or(|r| r.len() >= leaves.len()) {
+        return Ok(keep(None));
+    }
+    let mut wide = region.clone();
+    wide[p] = Some(Arc::new(leaves));
+    // (Kept for the regions inside it as any set that takes long to list is.)
+    let keys = nonzero_keys(model, cube, rules, dims, &wide, 0, true)?;
+    let Some(keys) = keys.filter(|k| k.boxes().is_empty() && k.len() >= KERNEL_MIN_GIVEN && k.len() <= AROUND_MOST)
+    else {
+        return Ok(keep(None));
+    };
+    let flat: Vec<ElementId> = keys.iter().flat_map(|k| k.to_vec()).collect();
+    let refs: Vec<&[ElementId]> = flat.chunks_exact(dims.len().max(1)).collect();
+    let mut around = Around { at: p, by: FxHashMap::default(), len: refs.len() };
+    for (k, v) in refs.iter().zip(model.read_many(cube, &refs)?) {
+        // (Text among them: not a region of numbers to stand for its cells.)
+        let CellValue::Number(v) = v else { return Ok(keep(None)) };
+        if v != 0.0 {
+            around.by.entry(k[p]).or_default().push(((*k).into(), v));
+        }
+    }
+    Ok(keep(Some(Arc::new(around))))
+}
+
 /// `ConsolidatedAvg`, `ConsolidatedCount`, `ConsolidatedMin`, `ConsolidatedMax`
 /// and `ConsolidatedCountUnique`: a figure over the leaf cells under the
 /// cell the arguments name. The flag's bit 1 weights the values as the
@@ -1067,9 +1177,32 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
             return Ok(RV::Num(v));
         }
     }
-    let Some(keys) = nonzero_keys(ctx.model, target, rules, &dims, &region, 0, true)? else {
-        return Err(Error::invalid(format!("the cells under a consolidation of '{name}' cannot be listed")));
+    let parts = region_parts(&region);
+    let around = match version {
+        Some(v) => read_around(ctx.model, target, rules, &dims, &region, &parts, v)?,
+        None => None,
     };
+    // (With the cells read around it, the figure lists none of its own.)
+    let listing = std::time::Instant::now();
+    let keys = match &around {
+        Some(_) => None,
+        None => match nonzero_keys(ctx.model, target, rules, &dims, &region, 0, true)? {
+            Some(keys) => Some(keys),
+            None => {
+                return Err(Error::invalid(format!("the cells under a consolidation of '{name}' cannot be listed")))
+            }
+        },
+    };
+    let slow = keys.is_some() && listing.elapsed() >= tuning::wide_set();
+    FIGURE_BEFORE.with(|b| {
+        let mut b = b.borrow_mut();
+        // (Slow once, the figures of the cube are taken to be: the ones
+        // that follow take their cells from the set around them and are
+        // quick for it.)
+        b.slow = slow || (b.slow && b.cube == target.instance() as usize);
+        b.cube = target.instance() as usize;
+        b.parts = parts;
+    });
     let (mut sum, mut filled, mut min, mut max) =
         (crate::value::Sum::default(), 0.0f64, f64::INFINITY, f64::NEG_INFINITY);
     let mut unique: FxHashSet<ElementId> = FxHashSet::default();
@@ -1103,6 +1236,19 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         pending.clear();
         Ok(())
     };
+    // Read around the figure already: the cells of a region around this
+    // one that hold something, each with its value. (The list of one region
+    // alone is the looser: 19 cells a figure of which 5 can hold anything,
+    // the others read one by one to find out.) In the order of their keys.
+    if let Some(around) = &around {
+        let mut mine: Vec<&(Box<[ElementId]>, f64)> =
+            region[around.at].iter().flat_map(|r| r.iter()).filter_map(|e| around.by.get(e)).flatten().collect();
+        mine.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in mine {
+            add(k, *v);
+        }
+    }
+    let keys = keys.unwrap_or_else(|| Arc::new(KeySet::empty(arity)));
     for k in keys.iter() {
         pending.extend_from_slice(&k);
         if pending.len() >= CONSOLIDATED_BLOCK * arity {
