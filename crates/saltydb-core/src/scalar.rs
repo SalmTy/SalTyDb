@@ -242,7 +242,11 @@ pub fn numeric(name: &str) -> Option<NumFn> {
         "ABS" => |a, _| a.abs(),
         // As the reference server: halves round up (-7.5 -> -7, 2.5 -> 3),
         // and ROUNDP works on the decimal value (2.345 -> 2.35, 1.005 -> 1.01).
-        "ROUND" => |a, _| round_half_up(a),
+        // So does ROUND: a half the product of two numbers came a hair
+        // under is a half (0.282 * 1.0125 * 100000 is 28552.499999999996,
+        // and rounds to 28553; it was 28552, and a rate rolled forward from
+        // it a hundred-thousandth off for the rest of its months).
+        "ROUND" => |a, _| round_half_up(a + a.abs() * 1e-12),
         "ROUNDP" => |a, b| {
             let p = 10f64.powi(b as i32);
             let scaled = a * p;
@@ -574,6 +578,23 @@ fn dates(y: i64, m: i64, d: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// ROUND takes a number for its decimal value, as ROUNDP does: a half
+    /// that multiplying left a hair under is rounded up.
+    #[test]
+    fn round_takes_a_half_a_hair_under_for_a_half() {
+        let round = super::numeric("ROUND").unwrap();
+        for (base, by, rounded) in [(0.282, 1.0125, 28553.0), (0.218, 1.0125, 22073.0), (0.174, 1.0125, 17618.0)] {
+            let x: f64 = base * by * 100000.0;
+            assert!(x.fract() < 0.5, "{x} is under the half");
+            assert_eq!(round(x, 0.0), rounded);
+        }
+        assert_eq!(round(2.5, 0.0), 3.0);
+        assert_eq!(round(-7.5, 0.0), -7.0);
+        assert_eq!(round(2.4999, 0.0), 2.0);
+        assert_eq!(round(-2.5001, 0.0), -3.0);
+        assert_eq!(round(0.0, 0.0), 0.0);
+    }
+
     /// The shortest-digits path gives what rounding to 15 digits through an
     /// exponent gives, for numbers of every size and precision.
     #[test]

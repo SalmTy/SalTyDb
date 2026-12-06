@@ -39,6 +39,8 @@ impl<'a> PredsHold<'a> {
         let preds = preds
             .iter()
             .filter_map(|p| match p {
+                // (Left out, it holds anywhere.)
+                Support::Pred { expr, .. } if unseen(expr) => None,
                 Support::Pred { positions, expr } => {
                     let seen = match positions.as_slice() {
                         [q] => PredSeen::One(vec![0; dims[*q].id_capacity()]),
@@ -122,6 +124,13 @@ impl<'a> PredsHold<'a> {
     }
 }
 
+/// Whether a condition reads cells where cells may be another node's: it
+/// is then not asked (it holds anywhere), as the cells of such a cube are
+/// not listed.
+pub(in crate::rules) fn unseen(expr: &CExpr) -> bool {
+    routed(|r| r.is_some()) && !dim_only(expr, &mut Vec::new())
+}
+
 /// Combinations of elements a predicate is asked for before anything is
 /// listed (see `narrow_by_preds`).
 pub(in crate::rules) const NARROW_COMBOS: u128 = 256;
@@ -152,6 +161,9 @@ pub(in crate::rules) fn narrow_by_preds(
     let mut out: Option<Region> = None;
     for p in preds {
         let Support::Pred { positions, expr } = p else { continue };
+        if unseen(expr) {
+            continue;
+        }
         let cur = out.as_ref().unwrap_or(region);
         let sets: Option<Vec<Vec<ElementId>>> =
             positions.iter().map(|q| cur[*q].as_ref().map(|s| s.iter().copied().collect())).collect();
@@ -380,7 +392,7 @@ pub(in crate::rules) fn pred_keys_inner(
     }
     for p in preds {
         let Support::Pred { positions, expr } = p else { continue };
-        if positions.iter().any(|q| sets[*q].is_none()) {
+        if positions.iter().any(|q| sets[*q].is_none()) || unseen(expr) {
             return Ok(None);
         }
         let new: Vec<usize> = positions.iter().copied().filter(|q| !bound.contains(q)).collect();

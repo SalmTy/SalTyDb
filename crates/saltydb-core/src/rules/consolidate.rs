@@ -61,6 +61,9 @@ pub(super) fn read_many_inner(
                 .take(KERNEL_MIN_GIVEN)
                 .count()
                 >= KERNEL_MIN_GIVEN;
+    // Cells of text a statement gives: read after the numbers their
+    // statements read, which are read together first.
+    let mut texts: Vec<usize> = Vec::new();
     let mut leaves: Vec<usize> = Vec::new();
     // (Whether each of them is a numeric leaf: asked once, here, not again
     // in every round below.)
@@ -81,9 +84,18 @@ pub(super) fn read_many_inner(
             // a ledger's 140,000 such totals took 26 s.)
             leaves.push(i);
             numeric.push(kind == CellKind::Numeric);
+        } else if kind == CellKind::String && cube.attribute_dimension().is_none() {
+            texts.push(i);
         } else {
             out[i] = read(model, cube, compiled, dims, c)?.0;
         }
+    }
+    if texts.len() >= KERNEL_MIN_GIVEN {
+        read_for_texts(model, cube, compiled, dims, coords, &texts);
+    }
+    for (n, &i) in texts.iter().enumerate() {
+        crate::cancel::check_every(n, 4096)?;
+        out[i] = read(model, cube, compiled, dims, coords[i])?.0;
     }
     if !leaves.is_empty() {
         crate::cancel::check()?;
@@ -128,6 +140,59 @@ pub(super) fn read_many_inner(
         }
     }
     Ok(out)
+}
+
+/// Most numbers read ahead for the cells of text of one block.
+const TEXT_READS_MOST: usize = 1 << 20;
+
+/// Reads the numbers of their own cube that the statements of a block's
+/// cells of text read (`['Revenue']` in `IF(['Revenue'] = 0, 'IDLE', ...)`,
+/// at each cell's own place) together, as a block of numbers is read, and
+/// keeps them for the evaluation: each cell of text then finds them. (Read
+/// by each cell on its own, the health of 1,501 substations, a text over
+/// four figures that are totals of two other rule cubes, took 31 s where
+/// the four figures take 2.9 s; a branch not taken may have its number read
+/// for nothing.) What cannot be read ahead is left to the cells.
+fn read_for_texts(
+    model: &Model,
+    cube: &Cube,
+    compiled: &Compiled,
+    dims: &[Arc<Dimension>],
+    coords: &[&[ElementId]],
+    texts: &[usize],
+) {
+    let mut wanted: FxHashSet<Box<[ElementId]>> = FxHashSet::default();
+    for &i in texts {
+        let c = coords[i];
+        let Some(s) = statement_for(compiled, c, CellKind::String) else { continue };
+        let Support::Gen(gens) = &s.reads else { continue };
+        for g in gens {
+            let Gen::Same(subst) = g else { continue };
+            if subst.is_empty() {
+                continue;
+            }
+            let mut k = c.to_vec();
+            for (p, id) in subst {
+                k[*p] = *id;
+            }
+            if matches!(Cube::classify(dims, &k), CellKind::Numeric | CellKind::ConsolidatedNumeric) {
+                wanted.insert(k.into());
+            }
+        }
+        if wanted.len() > TEXT_READS_MOST {
+            return;
+        }
+    }
+    if wanted.len() < KERNEL_MIN_GIVEN {
+        return;
+    }
+    let refs: Vec<&[ElementId]> = wanted.iter().map(|k| &**k).collect();
+    let Ok(values) = read_many_inner(model, cube, compiled, dims, &refs) else { return };
+    for (k, v) in refs.iter().zip(values) {
+        if let CellValue::Number(v) = v {
+            remember(cube, k, v);
+        }
+    }
 }
 
 /// Sums of the leaves under consolidated cells, rules included: from the

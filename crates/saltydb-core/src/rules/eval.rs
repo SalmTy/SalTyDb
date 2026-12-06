@@ -223,6 +223,26 @@ pub fn read(
     Ok(out)
 }
 
+/// Keeps a number for the cells of this evaluation that read it next (see
+/// `read`): one worked out with others in a block, for the cells read one
+/// by one that ask for it.
+pub(super) fn remember(cube: &Cube, coords: &[ElementId], v: f64) {
+    if DEPTH.with(Cell::get) == 0 || collecting() {
+        return;
+    }
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.cells_len >= MEMO_CELLS {
+            s.cells.swap(0, 1);
+            s.cells[0].clear();
+            s.cells_len = 0;
+        }
+        s.cells[0].entry(cube.instance() as usize).or_default().insert(MemoKey::of(coords), (v, true));
+        s.cells_len += 1;
+    });
+    SCRATCH_USED.with(|u| u.set(true));
+}
+
 pub(super) fn read_inner(
     model: &Model,
     cube: &Cube,
@@ -979,6 +999,11 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     // Per position: the leaves under the element, with their weights.
     let mut weights: Vec<FxHashMap<ElementId, f64>> = Vec::with_capacity(dims.len());
     let mut named: Vec<ElementId> = Vec::with_capacity(dims.len());
+    // The leaves under the element of the dimension counted, those of
+    // weight 0 too: counted as elements they are all there, as on the
+    // reference server (a total netting meters at 1, -1 and 0 counted
+    // 6,348 there and 5,284 here).
+    let mut leaves_counted = 0usize;
     for (i, (d, v)) in dims.iter().zip(elements).enumerate() {
         // `!Dim` over the same dimension: the element itself, of whichever
         // hierarchy. (A name is looked for in the other hierarchies only
@@ -995,6 +1020,9 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         // (A leaf under the element with weight 0 is not counted, as
         // on the reference server: the average of a total weighting
         // three months 1e-7, 1e7 and 0 is that of the first two.)
+        if unique_at == Some(i) {
+            leaves_counted = d.leaves_beneath(e);
+        }
         weights.push(d.leaf_weights(e).iter().copied().filter(|(_, w)| *w != 0.0).collect());
     }
     // (Nothing to consolidate where every element is a leaf: empty, as on
@@ -1100,7 +1128,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         ConsKind::Max if max.is_finite() => max,
         ConsKind::Min | ConsKind::Max => 0.0,
         ConsKind::CountUnique if skip_empty => unique.len() as f64,
-        ConsKind::CountUnique => unique_at.map_or(0.0, |p| weights[p].len() as f64),
+        ConsKind::CountUnique => leaves_counted as f64,
     };
     if let Some(k) = kept_key {
         let share = crate::striped::share(CONSOLIDATED_KEPT_MAX);

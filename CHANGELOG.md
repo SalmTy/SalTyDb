@@ -6,6 +6,23 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Fixed
+
+- Rules: a statement that is zero where the cells of its cube it reads are zero, as long as a
+  value of another cube keeps its sign, is known to be:
+  `MAX(0, ['Hours'] - DB('Rates', !Shift, !Period, 'Threshold'))` is worked out once for each
+  shift and month with no hours, and its cells are those with hours unless a threshold is
+  below zero. Such a statement counted as non-zero anywhere: a total over it worked out every
+  leaf beneath, and one over 646,704,000,000 leaves was refused after ten seconds.
+- Rules: `ROUND` takes a number for its decimal value, as `ROUNDP` does and as TM1 does: a
+  half that multiplying left a hair under (0.282 * 1.0125 * 100000 is 28552.499999999996)
+  rounds up. It rounded down, and a rate rolled forward from it was a hundred-thousandth off
+  in every month after.
+- Rules: `[area] = STET;` written without `N:`, `C:` or `S:` keeps the text cells of its area
+  too, as in TM1. They went on to the next statement for text.
+- Rules: `ConsolidatedCountUnique`, asked without leaving the empty cells out, counts every
+  leaf under the element, the ones the total takes at weight 0 as well, as TM1 does.
+
 ### Changed
 
 - MDX: a query's tokens are made as the parser asks for them, from the bytes of the text,
@@ -43,6 +60,9 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Faster
 
+- Rules: the cells of text of a block read the numbers their statements use together, as a
+  block of numbers is read, before each is worked out: a text over four figures that are
+  totals of two other rule cubes, for 1,501 elements, takes 2.9 s where it took 31 s.
 - MDX: a member a query names is found again by where its name stands in the text, its
   letters not compared: 20,000 cells of a member counting 300 members written out take
   124 ms where they took 160 ms.

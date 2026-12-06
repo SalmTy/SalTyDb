@@ -112,6 +112,9 @@ pub(in crate::rules) fn updated_set(
     if then.len() != now.len() {
         return Ok(None);
     }
+    // A condition that reads cells holds elsewhere after a cell has gone
+    // from one value to another: nothing became non-zero for it to show.
+    let conditions = compiled.is_some_and(|c| reach(model, cube, c).is_none_or(|r| r.cell_conditions));
     let mut added: FxHashMap<usize, Arc<KeySet>> = FxHashMap::default();
     for ((address, was), (c, is)) in then.iter().zip(now) {
         if *address != c.instance() as usize || is < was {
@@ -119,6 +122,9 @@ pub(in crate::rules) fn updated_set(
         }
         if is == was {
             continue;
+        }
+        if conditions {
+            return Ok(None);
         }
         let Some(changed) = c.changed_cells(*was, *is, DELTA_CELLS) else { return Ok(None) };
         let mut flat: Vec<ElementId> = Vec::new();

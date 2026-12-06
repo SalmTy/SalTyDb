@@ -1338,6 +1338,32 @@ impl Dimension {
         }
     }
 
+    /// How many numeric leaves lie beneath an element, whatever their
+    /// weights (`leaf_weights` leaves out what is reached through children
+    /// of weight 0 alone): the element itself where it is a leaf.
+    pub fn leaves_beneath(&self, id: ElementId) -> usize {
+        match self.pool[id as usize].etype {
+            ElementType::Numeric => 1,
+            ElementType::String => 0,
+            ElementType::Consolidated => {
+                let Some(h) = self.owning_hierarchy(id) else { return 0 };
+                let mut seen: FxHashSet<ElementId> = FxHashSet::default();
+                let mut leaves = 0;
+                let mut stack = vec![id];
+                while let Some(e) = stack.pop() {
+                    match self.pool[e as usize].etype {
+                        ElementType::Numeric => leaves += 1,
+                        ElementType::String => {}
+                        ElementType::Consolidated => {
+                            stack.extend(h.children(e).iter().map(|(c, _)| *c).filter(|c| seen.insert(*c)));
+                        }
+                    }
+                }
+                leaves
+            }
+        }
+    }
+
     // ----- mutations (only ever applied to a transaction-private clone) -----
 
     pub fn add_hierarchy(&mut self, name: &str) -> Result<()> {

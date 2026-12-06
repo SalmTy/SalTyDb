@@ -179,6 +179,9 @@ impl Compiled {
 #[derive(Debug)]
 pub struct Compiled {
     pub(super) statements: Vec<CStmt>,
+    /// Whether the sparsity of a statement hangs on a condition that reads
+    /// cells (see `at_zero`).
+    pub(super) cell_conditions: bool,
     /// Which statements can hold a cell, by its element at one position
     /// (rules with many statements).
     pub(super) index: Option<StatementIndex>,
@@ -538,8 +541,10 @@ pub(super) enum Support {
     Gen(Vec<Gen>),
     /// Non-zero only where every part is (`IF(a & b, v, ...)`).
     Inter(Vec<Support>),
-    /// A condition over dimension elements only (no cell data): true where
-    /// the expression, evaluated with these positions' elements, is non-zero.
+    /// A condition over dimension elements: true where the expression,
+    /// evaluated with these positions' elements, is non-zero. It reads no
+    /// cell data, but for one made by `at_zero`, which reads cells of other
+    /// cubes named by those elements (see `reads_cells`).
     Pred {
         positions: Vec<usize>,
         expr: Arc<CExpr>,
@@ -1146,7 +1151,7 @@ pub(super) fn support(e: &CExpr) -> Support {
         // a ^ k with a positive constant k is zero where a is.
         CExpr::Bin(Op::Pow, a, k) if matches!(**k, CExpr::Num(n) if n > 0.0) => support(a),
         CExpr::Bin(Op::Add | Op::Sub, a, b) => union(support(a), support(b)),
-        CExpr::Bin(..) => All,
+        CExpr::Bin(..) => at_zero(e).unwrap_or(All),
         CExpr::Call(f, args) => match f.as_str() {
             "IF" if args.len() == 3 => {
                 union(inter(condition(&args[0]), support(&args[1])), inter(cond_not(&args[0]), support(&args[2])))
@@ -1154,8 +1159,19 @@ pub(super) fn support(e: &CExpr) -> Support {
             "ABS" | "ROUND" | "ROUNDP" | "INT" | "SIGN" | "SQRT" if !args.is_empty() => support(&args[0]),
             // MOD(a, 0) is an error cell where a is non-zero, 0 where a is.
             "MOD" if args.len() == 2 => support(&args[0]),
-            "MIN" | "MAX" if args.len() == 2 => union(support(&args[0]), support(&args[1])),
-            _ => All,
+            "MIN" | "MAX" if args.len() == 2 => match union(support(&args[0]), support(&args[1])) {
+                All => at_zero(e).unwrap_or(All),
+                // Where another cube is non-zero says little of the larger
+                // of 0 and hours less a threshold, which is there for every
+                // shift and month: both hold, and the one with less to list
+                // is listed.
+                Gen(gens) if gens.iter().any(|g| matches!(g, self::Gen::Other { .. })) => match at_zero(e) {
+                    Some(zero) => inter(Gen(gens), zero),
+                    None => Gen(gens),
+                },
+                known => known,
+            },
+            _ => at_zero(e).unwrap_or(All),
         },
         CExpr::Db(cube, args) => {
             let CExpr::Str(c) = &**cube else { return All };
@@ -1186,6 +1202,128 @@ pub(super) fn support(e: &CExpr) -> Support {
             }
             Gen(vec![self::Gen::Other { cube: c.clone(), args: out }])
         }
+    }
+}
+
+thread_local! {
+    /// The cube whose rules are being compiled (see `at_zero`).
+    static COMPILING: std::cell::RefCell<Option<NameKey>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Names the cube whose rules are compiled until it is dropped.
+struct CompilingGuard(Option<NameKey>);
+
+impl CompilingGuard {
+    fn of(cube: &str) -> Self {
+        CompilingGuard(COMPILING.with(|c| c.replace(Some(NameKey::new(cube)))))
+    }
+}
+
+impl Drop for CompilingGuard {
+    fn drop(&mut self) {
+        let was = self.0.take();
+        COMPILING.with(|c| *c.borrow_mut() = was);
+    }
+}
+
+/// The sparsity of an expression that cannot be told from its parts, from
+/// what it gives where the cells of its cube it reads are all zero: it is
+/// non-zero where one of them is, and where the rest of it is, which reads
+/// the elements of a few positions and cells of other cubes by them
+/// (`MAX(0, ['Hours'] - DB('Rates', !Shift, !Period, 'Threshold'))`: where
+/// there are hours, and for the shifts and months whose threshold is below
+/// zero, which is asked once for each of them). `None` where the rest reads
+/// more than that, or is a number other than zero. (Such a statement was
+/// non-zero anywhere, and a total over it was every leaf under it worked
+/// out, or refused.)
+fn at_zero(e: &CExpr) -> Option<Support> {
+    let own = COMPILING.with(|c| c.borrow().clone())?;
+    fn zeroed(e: &CExpr, cells: &mut Support) -> Option<CExpr> {
+        Some(match e {
+            CExpr::Cell(subst, _) => {
+                let more = Support::Gen(vec![Gen::Same(subst.clone())]);
+                *cells = union(std::mem::replace(cells, Support::Empty), more);
+                CExpr::Num(0.0)
+            }
+            CExpr::Neg(x) => CExpr::Neg(Box::new(zeroed(x, cells)?)),
+            CExpr::Not(x) => CExpr::Not(Box::new(zeroed(x, cells)?)),
+            CExpr::Bin(op, a, b) => CExpr::Bin(*op, Box::new(zeroed(a, cells)?), Box::new(zeroed(b, cells)?)),
+            CExpr::Call(f, args) if f.of_elements() => {
+                CExpr::Call(*f, args.iter().map(|a| zeroed(a, cells)).collect::<Option<Vec<_>>>()?)
+            }
+            CExpr::Num(_) | CExpr::Str(_) | CExpr::DimElem(_) | CExpr::PerElement(..) | CExpr::Db(..) => e.clone(),
+            _ => return None,
+        })
+    }
+    // Whether what is left reads elements and cells of other cubes named
+    // by them alone; `reads`: whether any cell.
+    fn of_slices(e: &CExpr, own: &NameKey, positions: &mut Vec<usize>, reads: &mut bool) -> bool {
+        match e {
+            CExpr::Num(_) | CExpr::Str(_) => true,
+            CExpr::DimElem(p) | CExpr::PerElement(_, p, _) => {
+                positions.push(*p);
+                true
+            }
+            CExpr::Neg(x) | CExpr::Not(x) => of_slices(x, own, positions, reads),
+            CExpr::Bin(_, a, b) => of_slices(a, own, positions, reads) && of_slices(b, own, positions, reads),
+            CExpr::Call(f, args) => f.of_elements() && args.iter().all(|a| of_slices(a, own, positions, reads)),
+            CExpr::Db(cube, args) => {
+                let CExpr::Str(name) = &**cube else { return false };
+                *reads = true;
+                // (A cell of this cube read by name is one of the cells
+                // whose sparsity is being told.)
+                NameKey::new(name) != *own
+                    && args.iter().all(|a| match a {
+                        CExpr::Str(_) => true,
+                        CExpr::DimElem(p) => {
+                            positions.push(*p);
+                            true
+                        }
+                        other => attribute_only(other, positions),
+                    })
+            }
+            _ => false,
+        }
+    }
+    // A number put together from numbers.
+    fn number(e: &CExpr) -> Option<f64> {
+        Some(match e {
+            CExpr::Num(n) => *n,
+            CExpr::Neg(x) => -number(x)?,
+            CExpr::Bin(Op::Add, a, b) => number(a)? + number(b)?,
+            CExpr::Bin(Op::Sub, a, b) => number(a)? - number(b)?,
+            CExpr::Bin(Op::Mul, a, b) => number(a)? * number(b)?,
+            CExpr::Call(f, args) if *f == "MAX" && args.len() == 2 => number(&args[0])?.max(number(&args[1])?),
+            CExpr::Call(f, args) if *f == "MIN" && args.len() == 2 => number(&args[0])?.min(number(&args[1])?),
+            _ => return None,
+        })
+    }
+    let mut cells = Support::Empty;
+    let rest = zeroed(e, &mut cells)?;
+    if matches!(cells, Support::Empty) {
+        return None;
+    }
+    let (mut positions, mut reads) = (Vec::new(), false);
+    if !of_slices(&rest, &own, &mut positions, &mut reads) {
+        return None;
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    if positions.is_empty() && !reads {
+        // (A number other than zero: non-zero anywhere, as it was.)
+        return (number(&rest)? == 0.0).then_some(cells);
+    }
+    Some(union(cells, Support::Pred { positions, expr: Arc::new(rest) }))
+}
+
+/// Whether a support holds a condition that reads cells (see `at_zero`):
+/// what it leaves changes with them, as no other condition does.
+pub(super) fn reads_cells(s: &Support) -> bool {
+    match s {
+        Support::Pred { expr, .. } => !dim_only(expr, &mut Vec::new()),
+        Support::Gen(gens) => gens.iter().any(|g| matches!(g, Gen::Bounded(inner) if reads_cells(inner))),
+        Support::Inter(parts) => parts.iter().any(reads_cells),
+        Support::Empty | Support::All | Support::Stored => false,
     }
 }
 
@@ -1520,6 +1658,7 @@ pub(super) fn compile_statements(
     let dims = model.cube_dimensions(cube).map_err(|e| RuleError { line: 1, message: e.to_string() })?;
     let dims_read = dimensions_named(text);
     let mut c = Compiler { model, cube: cube.name(), dims, deps: Some(Vec::new()) };
+    let _compiling = CompilingGuard::of(cube.name());
     let mut out = Vec::with_capacity(statements.len());
     for s in &statements {
         let mut area: Vec<(usize, Vec<ElementId>)> = Vec::new();
@@ -1547,6 +1686,22 @@ pub(super) fn compile_statements(
         let linear = linear(&expr, &c.dims);
         let piecewise = if linear.is_none() { Piecewise::of(&expr, &c.dims) } else { None };
         let passes = may_pass(&expr);
+        // `[area] = STET;` with nothing before it keeps the text of its
+        // area too, as on the reference server: the statement once more,
+        // for text. (Its text cells went on to the next statement for
+        // text, and a closed tariff had a key and a status made for it.)
+        let keeps_text = (s.qualifier == Qualifier::Any && matches!(expr, CExpr::Stet)).then(|| CStmt {
+            area: area.clone(),
+            qualifier: Qualifier::Str,
+            expr: CExpr::Stet,
+            support: Support::Stored,
+            reads: Support::Empty,
+            linear: None,
+            piecewise: None,
+            passes,
+            settled: false,
+            line: s.line,
+        });
         out.push(CStmt {
             area,
             qualifier: s.qualifier.clone(),
@@ -1559,6 +1714,7 @@ pub(super) fn compile_statements(
             settled: false,
             line: s.line,
         });
+        out.extend(keeps_text);
     }
     // References to leaves that no numeric leaf statement can calculate.
     let areas: Vec<Vec<(usize, Vec<ElementId>)>> = out
@@ -1574,7 +1730,9 @@ pub(super) fn compile_statements(
     }
     let leaf_rules = out.iter().any(|s| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf));
     let index = index_statements(&out);
+    let cell_conditions = out.iter().any(|s| reads_cells(&s.support));
     Ok(Compiled {
+        cell_conditions,
         statements: out,
         index,
         leaf_rules,

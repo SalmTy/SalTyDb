@@ -521,3 +521,80 @@ fn areas_calculated_whatever_the_cell() {
     assert_eq!(areas("['s', 'a'] = S: 'x';"), ["S s,a"]);
     assert_eq!(areas("['w'] = N: nothing of a rule"), none);
 }
+
+/// `[area] = STET;` with no `N:`, `C:` or `S:` keeps the text of its area as
+/// it keeps its numbers: a later statement for text does not reach it. (It
+/// did: a closed tariff, kept as stored, had a key made for it.)
+#[test]
+fn a_bare_stet_keeps_the_text_of_its_area() {
+    let db = filled();
+    put_s(&db, "C", &["a", "s"], "kept");
+    rules(&db, "C", "['a'] = STET;\n['b'] = N: STET;\n['s'] = S: 'made';\n['v'] = N: 9;");
+    assert_eq!(text(&db, "C", &["a", "s"]), "kept");
+    // (For numbers alone: the text goes on to the next statement.)
+    assert_eq!(text(&db, "C", &["b", "s"]), "made");
+    assert_eq!(text(&db, "C", &["c", "s"]), "made");
+    assert_eq!(row(&db, "v"), [2.0, 3.0, 9.0, -4.0]);
+    put_s(&db, "C", &["a", "s"], "");
+    assert_eq!(text(&db, "C", &["a", "s"]), "");
+}
+
+/// The elements under a total, counted without regard to their cells, are
+/// all of its leaves: the ones it takes at weight 0 as well.
+#[test]
+fn elements_counted_under_a_total_include_those_of_no_weight() {
+    let db = open();
+    dim(&db, "A", "Net:C All:C a b c d", "Net>a Net>b*-1 Net>c*0 Net>d*0.5 All>a All>b All>c All>d");
+    dim(&db, "M", "v n", "");
+    cube(&db, "C", &["A", "M"]);
+    put(&db, "C", &["a", "v"], 2.0);
+    put(&db, "C", &["c", "v"], 3.0);
+    rules(
+        &db,
+        "C",
+        "['n'] = C: ConsolidatedCountUnique(1, 'A', '', !A, 'v');\n['v'] = C: ConsolidatedCountUnique(3, 'A', '', !A, 'v');",
+    );
+    assert_eq!((num(&db, "C", &["Net", "n"]), num(&db, "C", &["All", "n"])), (4.0, 4.0));
+    // (With the empty cells left out: the ones with a value that counts.)
+    assert_eq!((num(&db, "C", &["Net", "v"]), num(&db, "C", &["All", "v"])), (1.0, 2.0));
+}
+
+/// The cells of text of a block find the numbers their statement reads
+/// worked out together (the totals as one slice), not each by its own
+/// read; what they say is the same.
+#[test]
+fn text_over_figures_reads_the_figures_of_a_block_together() {
+    let db = open();
+    let (mut names, mut edges) = (String::new(), String::new());
+    for t in 0..40 {
+        names.push_str(&format!("T{t}:C x{t} y{t} "));
+        edges.push_str(&format!("T{t}>x{t} T{t}>y{t} "));
+    }
+    dim(&db, "A", &names, &edges);
+    dim(&db, "M", "v w t:S", "");
+    cube(&db, "C", &["A", "M"]);
+    for t in 0..40 {
+        put(&db, "C", &[&format!("x{t}"), "v"], t as f64);
+        put(&db, "C", &[&format!("y{t}"), "v"], 1.0);
+    }
+    rules(&db, "C", "['w'] = N: ['v'] * 2;\n['t'] = S: IF(['w'] > 40, 'big', IF(['v'] = 1, 'one', 'small'));");
+    let totals: Vec<String> = (0..40).map(|t| format!("[A].[A].[T{t}]")).collect();
+    let q = format!("SELECT {{[M].[M].[t]}} ON 0, {{{}}} ON 1 FROM [C]", totals.join(", "));
+    let _ = saltydb_core::rules::stats::take();
+    let got = values(&db, &q);
+    let s = saltydb_core::rules::stats::take();
+    let want: Vec<&str> = (0..40)
+        .map(|t| {
+            if (t + 1) * 2 > 40 {
+                "'big'"
+            } else if t == 0 {
+                "'one'"
+            } else {
+                "'small'"
+            }
+        })
+        .collect();
+    assert_eq!(got, want.join(" "));
+    // (One read a cell of text: the figures come from the block.)
+    assert!(s.slices_computed >= 1 && s.reads <= 40, "{s:?}");
+}

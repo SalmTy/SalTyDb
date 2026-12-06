@@ -300,7 +300,8 @@ pub(in crate::rules) fn support_keys_with(
         Support::All => None,
         Support::Stored if delta_mode() => Some(added_keys(cube, region)),
         Support::Stored => Some(stored_keys(cube, dims, region)),
-        // Dimension predicates do not depend on cells.
+        // Dimension predicates do not depend on cells (a set of rules with
+        // one that does is not brought up to date: see `updated_set`).
         Support::Pred { .. } if delta_mode() => Some(KeySet::empty(dims.len())),
         Support::Pred { .. } => pred_keys(model, cube, compiled, dims, std::slice::from_ref(support), region)?,
         Support::Inter(parts) => {
