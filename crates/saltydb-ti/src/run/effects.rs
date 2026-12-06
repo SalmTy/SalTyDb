@@ -1148,40 +1148,25 @@ impl<'db> Run<'db, '_> {
             Ok(saltydb_core::view::ViewKind::Mdx { mdx }) => Some(mdx),
             _ => None,
         };
-        let cells: Box<dyn Iterator<Item = std::result::Result<(Vec<ElementId>, CellValue), String>>> = match query {
-            Some(mdx) => Box::new(source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?),
-            None => Box::new(
-                source::view_cells(&model, cube, view, Some(extract)).map_err(Signal::Minor)?.into_iter().map(Ok),
-            ),
+        let cells: Box<dyn Iterator<Item = (Vec<ElementId>, CellValue)>> = match query {
+            Some(mdx) => Box::new(source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?.into_iter()),
+            None => Box::new(source::view_cells(&model, cube, view, Some(extract)).map_err(Signal::Minor)?.into_iter()),
         };
-        // Written a block at a time. (What the view holds is read from the
-        // model as it was before the first write, so the cells are the same.
-        // One list of every write was made first: 100 bytes a cell and more
-        // beside the 16 the view's cells are held in.) A block refused
-        // leaves the blocks before it in the process's transaction, as
-        // cells written one by one before a refused one are.
-        let mut writes: Vec<CellWrite> = Vec::new();
-        let mut cells = cells.peekable();
-        while cells.peek().is_some() {
-            for cell in cells.by_ref().take(ZERO_OUT_BLOCK) {
-                let (coords, v) = cell.map_err(Signal::Minor)?;
-                writes.push(CellWrite {
-                    coords,
-                    value: match v {
-                        CellValue::String(_) => CellValue::String(String::new()),
-                        CellValue::Number(_) => CellValue::Number(0.0),
-                    },
-                });
-            }
-            let block = std::mem::replace(&mut writes, Vec::with_capacity(ZERO_OUT_BLOCK.min(1 << 12)));
-            self.write_cells(cube.name().to_string(), block, false).map_err(|e| Signal::Minor(e.to_string()))?;
+        let writes: Vec<CellWrite> = cells
+            .map(|(coords, v)| CellWrite {
+                coords,
+                value: match v {
+                    CellValue::String(_) => CellValue::String(String::new()),
+                    CellValue::Number(_) => CellValue::Number(0.0),
+                },
+            })
+            .collect();
+        if !writes.is_empty() {
+            self.write_cells(cube.name().to_string(), writes, false).map_err(|e| Signal::Minor(e.to_string()))?;
         }
         Ok(())
     }
 }
-
-/// Cells a view zero-out writes at once.
-const ZERO_OUT_BLOCK: usize = 1 << 16;
 
 /// What becomes of a process whose dimension change is not made.
 enum Refused {

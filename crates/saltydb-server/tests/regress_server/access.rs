@@ -273,3 +273,41 @@ fn an_access_review_says_who_may_do_what() {
     assert!(r.body["CellSecurity"].as_array().unwrap().is_empty());
     assert!(s.by("u1", "POST", "saltydb.AccessReview", json!({})).status >= 400);
 }
+
+/// A write into a sandbox needs what a write to the cube needs, in a
+/// sandbox that is the user's: refused as the write to the cube is where
+/// the user may only read, and no sandbox of another's name is written.
+#[test]
+fn a_sandbox_write_is_checked_as_a_write_to_the_cube() {
+    let s = guarded();
+    for u in ["u1", "u2"] {
+        let made = s.by(u, "POST", "Sandboxes", json!({ "Name": "S", "IncludeInSandboxDimension": false }));
+        assert_eq!(made.status, 201, "{}", made.text);
+    }
+    let inside = "Cubes('C')/tm1.Update?!sandbox=S";
+    assert_eq!(s.by("u1", "POST", inside, update("a", "v", 5)).status, 204);
+    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
+    right(&s, "}CubeSecurity", "C", "G1", "READ");
+    right(&s, "}CubeSecurity", "C", "G2", "WRITE");
+    let base = s.by("u1", "POST", "Cubes('C')/tm1.Update", update("a", "v", 6));
+    let boxed = s.by("u1", "POST", inside, update("a", "v", 6));
+    assert!(base.status >= 400 && base.text.contains("No write access"), "{} {}", base.status, base.text);
+    assert_eq!(
+        (boxed.status, boxed.body["error"]["code"].clone()),
+        (base.status, base.body["error"]["code"].clone()),
+        "{}",
+        boxed.text
+    );
+    assert_eq!(s.by("u2", "POST", inside, update("a", "v", 7)).status, 204);
+    // What each sees in its own: u1 what it wrote before, u2 its 7.
+    let q = "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])";
+    let seen = |u: &str| {
+        s.by(u, "POST", "ExecuteMDX?$expand=Cells($select=Value)&!sandbox=S", json!({ "MDX": q })).body["Cells"][0]
+            ["Value"]
+            .clone()
+    };
+    assert_eq!((seen("u1"), seen("u2")), (json!(5), json!(7)));
+    // A sandbox the user has none of.
+    let none = s.by("u1", "POST", "Cubes('C')/tm1.Update?!sandbox=Other", update("a", "v", 8));
+    assert!(none.status >= 400, "{} {}", none.status, none.text);
+}

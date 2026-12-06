@@ -1422,7 +1422,10 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     assert_eq!(stored(&c), 4);
     assert!(c.db().model().dimension("D11").is_ok());
     b.ok("POST", "/Cubes('C0')/tm1.Update", update("North", 100.0));
-    assert_eq!(c.mdx(q)[0], json!(100));
+    // (Written through b: c answers from its own copy what it has seen
+    // committed, and has this write a moment after b has. Read at once it
+    // answered 13 on a busy machine.)
+    wait_until("the write to reach c", || c.mdx(q)[0] == json!(100));
     a.stop();
     b.stop();
     c.stop();

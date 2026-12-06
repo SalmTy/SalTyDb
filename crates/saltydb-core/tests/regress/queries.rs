@@ -389,3 +389,23 @@ fn non_empty_of_a_product_walked_in_blocks() {
     }
     assert_eq!(expected(&["w"], usize::MAX), "a219|b137 a300|b299");
 }
+
+/// `Generate` gives each tuple once, where it first came, unless `ALL` is
+/// said; a limit takes its first ones.
+#[test]
+fn generate_gives_a_tuple_once_in_the_order_it_first_came() {
+    let db = small();
+    let on = |set: &str| axis(&db, &format!("SELECT {{{set}}} ON 0 FROM [C] WHERE ([M].[M].[v])"), 0);
+    let (a, b, c) = ("[A].[A].[a]", "[A].[A].[b]", "[A].[A].[c]");
+    assert_eq!(on(&format!("Generate({{{a}, {b}}}, {{{c}, {a}}})")), "c a");
+    assert_eq!(on(&format!("Generate({{{a}, {b}}}, {{{c}, {a}}}, ALL)")), "c a c a");
+    let each = format!("{{{a}, {b}, {c}}}, {{[A].[A].CurrentMember, {a}}}");
+    assert_eq!(on(&format!("Generate({each})")), "a b c");
+    assert_eq!(on(&format!("Generate({each}, ALL)")), "a a b a c a");
+    assert_eq!(on(&format!("Head(Generate({each}), 2)")), "a b");
+    assert_eq!(on(&format!("Head(Generate({each}, ALL), 3)")), "a a b");
+    // Tuples of two: the same pair once.
+    let pairs =
+        format!("Generate({{{a}, {b}, {a}}}, CrossJoin({{[A].[A].CurrentMember}}, {{[M].[M].[w], [M].[M].[w]}}))");
+    assert_eq!(axis(&db, &format!("SELECT {{{pairs}}} ON 0 FROM [C]"), 0), "a|w b|w");
+}

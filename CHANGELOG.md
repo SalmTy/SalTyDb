@@ -21,20 +21,23 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   keeps 48 MB beside its text, down from 98 MB, in a quarter of the allocations, and parses
   in 151 ms, down from 263 ms; a small query in 3.1 µs, down from 4.2 µs. The text of an
   `ExecuteMDX` request is shared with the query read from it instead of held a second time.
-- Processes: `ViewZeroOut` writes a view's cells a block of 65,536 at a time instead of
-  listing every write first (100 bytes a cell and more), and an MDX view used as a data source
-  gives its records as they are read instead of all made before the first. A zero-out block
-  that is refused leaves the blocks before it in the process's transaction.
+- Processes: an MDX view used as a data source gives its records as they are read instead of
+  all made before the first: a view of 2.25 million cells takes 135 MB to read where it took
+  390 MB.
 - MDX: `NonEmpty` and `NonEmptyCrossJoin`, where the cells do not narrow the product, test it a
-  block at a time (it was made whole first, up to twenty million tuples); with a limit the walk
-  ends at the limit. `NON EMPTY` and calculated grids walk the combinations of the other axes
-  without listing or copying them, and `Generate` holds its result once.
+  block at a time (it was made whole first, up to twenty million tuples), and with a limit the
+  walk ends at the limit: the first 10 of a product of 2.25 million take 6 MB and 9 ms where
+  they took 126 MB and 200 ms; all of it, 7,500 holding a value, 204 MB where it took 295 MB.
+  `NON EMPTY` walks the combinations of the other axes without listing or copying them (235 ms
+  where 3,000 combinations against 1,500 tuples took 343 ms), and `Generate` keeps what it has
+  seen without a copy of every tuple (2.25 million tuples in 1.6 s, was 2.3 s).
 - A write into a sandbox by a user who is no administrator is checked in place, not copied
   whole to be checked.
 - `$batch`: each request of a batch reads its body from the bytes received. The payload was
   read into a tree held until the batch ended (fifteen to twenty times the bytes of a batch of
-  cell updates) and each body written out of it again. What a batch is refused for, and when,
-  is unchanged.
+  cell updates) and each body written out of it again: reading in a batch of 2,000 requests,
+  108 MB, takes 1.4 MB where it took 821 MB. What a batch is refused for, and when, is
+  unchanged.
 - A cube's key filter is read from its file a piece at a time when the server starts or a
   snapshot is installed, not the file whole and then copied.
 

@@ -165,10 +165,10 @@ fn an_mdx_view_is_zeroed_out() {
     assert_eq!(["a", "b", "c"].map(|e| num(&db, "zC", &[e, "v"])), [0.0, 12.0, 7.0]);
 }
 
-/// Views of more cells than a zero-out writes at once (65,536): zeroed out
-/// whole, as an MDX view and as a native one; and an MDX view of as many
-/// cells is read as a source record by record, each made when it is its
-/// turn. (One list of every write, and of every record, was made first.)
+/// Views of 90,000 cells: zeroed out whole, as an MDX view and as a native
+/// one; and an MDX view of as many cells is read as a source record by
+/// record, each made when it is its turn. (One list of every record was
+/// made first.)
 #[test]
 fn views_of_many_cells_are_zeroed_out_and_read() {
     let db = open();
