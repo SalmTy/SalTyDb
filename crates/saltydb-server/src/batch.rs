@@ -75,25 +75,40 @@ fn owned_requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'static>>,
             Some(v) => serde_json::to_vec(v).unwrap_or_default(),
         };
         let body = Cow::Owned(body);
-        let depends_on = match r.get("dependsOn") {
-            None => Vec::new(),
-            Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-            Some(_) => return Err(bad("'dependsOn' is a list of request ids.")),
-        };
-        let group = r.get("atomicityGroup").and_then(Value::as_str).map(String::from);
-        let header = |name: &str| {
-            let headers = r.get("headers")?.as_object()?;
-            headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str()).map(String::from)
-        };
-        let conditions = crate::rest::Conditions {
-            if_match: header("If-Match"),
-            if_none_match: header("If-None-Match"),
-            plain: false,
-            unacceptable: false,
+        let Some((depends_on, group, conditions)) =
+            written_beside(r.get("dependsOn"), r.get("atomicityGroup"), r.get("headers"))
+        else {
+            return Err(bad("'dependsOn' is a list of request ids."));
         };
         subs.push(Sub { id: id.to_string(), method, url: url.to_string(), body, depends_on, group, conditions });
     }
     Ok(subs)
+}
+
+/// What a request of a batch says beside its method, address and body: the
+/// requests it depends on, its atomicity group and its conditions. `None`
+/// where what it depends on is no list.
+fn written_beside(
+    depends_on: Option<&Value>,
+    group: Option<&Value>,
+    headers: Option<&Value>,
+) -> Option<(Vec<String>, Option<String>, crate::rest::Conditions)> {
+    let depends_on = match depends_on {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        Some(_) => return None,
+    };
+    let header = |name: &str| {
+        let headers = headers?.as_object()?;
+        headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str()).map(String::from)
+    };
+    let conditions = crate::rest::Conditions {
+        if_match: header("If-Match"),
+        if_none_match: header("If-None-Match"),
+        plain: false,
+        unacceptable: false,
+    };
+    Some((depends_on, group.and_then(Value::as_str).map(String::from), conditions))
 }
 
 /// A request of a batch as it is written, its body the bytes it stands in.
@@ -163,22 +178,8 @@ fn borrowed_requests(body: &[u8], max_requests: usize) -> Option<Vec<Sub<'_>>> {
                 }
             }
         };
-        let depends_on = match &r.depends_on {
-            None => Vec::new(),
-            Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-            Some(_) => return None,
-        };
-        let group = r.group.as_ref().and_then(Value::as_str).map(String::from);
-        let header = |name: &str| {
-            let headers = r.headers.as_ref()?.as_object()?;
-            headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str()).map(String::from)
-        };
-        let conditions = crate::rest::Conditions {
-            if_match: header("If-Match"),
-            if_none_match: header("If-None-Match"),
-            plain: false,
-            unacceptable: false,
-        };
+        let (depends_on, group, conditions) =
+            written_beside(r.depends_on.as_ref(), r.group.as_ref(), r.headers.as_ref())?;
         subs.push(Sub { id: r.id.into_owned(), method, url: r.url.into_owned(), body, depends_on, group, conditions });
     }
     Some(subs)
@@ -774,5 +775,117 @@ mod intake_tests {
         assert!(borrowed_requests(twice.as_bytes(), 2).is_none());
         let old = owned_requests(twice.as_bytes(), 2).ok().unwrap();
         assert_eq!((old.len(), old[0].id.as_str(), old[0].url.as_str()), (1, "3", "c"));
+    }
+}
+
+#[cfg(test)]
+mod intake_random_tests {
+    use super::*;
+
+    /// Whatever a batch's text is: where its bodies are taken as the bytes
+    /// received, the tree of the whole payload gives the same requests, and
+    /// reads the same from each body. (Texts made from a batch by random
+    /// changes: parts dropped, doubled, moved, characters put in.)
+    #[test]
+    fn bodies_taken_as_received_are_what_the_tree_gives() {
+        let seed_text = r#"{"requests":[{"id":"1","method":"post","url":"Cubes('c')/tm1.Update","body":{"Cells":[{"Tuple@odata.bind":["a"]}],"Value":1.50,"n":null},"headers":{"If-Match":"*"},"atomicityGroup":"g","dependsOn":[]},{"id":"2","method":"GET","url":"Cubes","dependsOn":["g","1"],"body":"te\"xté"},{"id":"3","method":"PATCH","url":"u","body":[1,-2e3,true,{"a":{"b":[]}}]},{"id":"4","method":"DELETE","url":"u","body":null}]}"#;
+        let pieces = [
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            ":",
+            "\"",
+            "\"id\"",
+            "\"body\"",
+            "\"method\"",
+            "\"url\"",
+            "\"requests\"",
+            "\"dependsOn\"",
+            "\"atomicityGroup\"",
+            "\"headers\"",
+            "null",
+            "true",
+            "1",
+            "1e999",
+            "-0",
+            "0.5",
+            "\"GET\"",
+            "\"x\"",
+            " ",
+            "\n",
+            "\\",
+            "\\u00e9",
+            "\u{e9}",
+            "[[[[",
+            "{\"a\":1}",
+            "\"If-None-Match\"",
+        ];
+        let mut seed = 0x5EED_BA7C_4000_0001u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        let (mut taken, mut refused_both, mut tree_only) = (0, 0, 0);
+        for round in 0..30_000 {
+            let mut text = seed_text.to_string();
+            for _ in 0..(round % 4) {
+                let at =
+                    |text: &str, i: usize| (0..=i.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap();
+                let (a, b) = (next(text.len() + 1), next(text.len() + 1));
+                let (a, b) = (at(&text, a.min(b)), at(&text, a.max(b)));
+                match next(4) {
+                    0 => text.insert_str(a, pieces[next(pieces.len())]),
+                    1 if b - a < 40 => text.replace_range(a..b, ""),
+                    2 if b - a < 60 => {
+                        let part = text[a..b].to_string();
+                        text.insert_str(a, &part);
+                    }
+                    _ => text.replace_range(a..at(&text, a + 1), pieces[next(pieces.len())]),
+                }
+            }
+            let old = owned_requests(text.as_bytes(), 6);
+            match (borrowed_requests(text.as_bytes(), 6), old) {
+                (Some(new), Ok(old)) => {
+                    taken += 1;
+                    assert_eq!(new.len(), old.len(), "{text}");
+                    for (a, b) in new.iter().zip(&old) {
+                        assert_eq!(
+                            (
+                                &a.id,
+                                &a.method,
+                                &a.url,
+                                &a.depends_on,
+                                &a.group,
+                                &a.conditions.if_match,
+                                &a.conditions.if_none_match
+                            ),
+                            (
+                                &b.id,
+                                &b.method,
+                                &b.url,
+                                &b.depends_on,
+                                &b.group,
+                                &b.conditions.if_match,
+                                &b.conditions.if_none_match
+                            ),
+                            "{text}"
+                        );
+                        match (serde_json::from_slice::<Value>(&a.body), serde_json::from_slice::<Value>(&b.body)) {
+                            (Ok(x), Ok(y)) => assert_eq!(x, y, "{text}"),
+                            _ => assert_eq!(a.body, b.body, "{text}"),
+                        }
+                    }
+                }
+                (Some(_), Err(_)) => panic!("taken as received what the tree refuses: {text}"),
+                (None, Ok(_)) => tree_only += 1,
+                (None, Err(_)) => refused_both += 1,
+            }
+        }
+        // (Each way was gone often: the test looks at what it says it does.)
+        assert!(taken > 3_000 && refused_both > 3_000 && tree_only > 0, "{taken} {refused_both} {tree_only}");
     }
 }
