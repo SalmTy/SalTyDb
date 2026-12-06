@@ -607,3 +607,54 @@ fn text_over_figures_reads_the_figures_of_a_block_together() {
     // (One read a cell of text: the figures come from the block.)
     assert!(s.slices_computed >= 1 && s.reads <= 40, "{s:?}");
 }
+
+/// A rule that reads small totals of another cube, whose leaves rules give
+/// from totals of a third, has them read together once that is seen (the
+/// leaves wait for those totals): from the cells that can hold something,
+/// not every leaf under each worked out, the empty ones too. (A report
+/// reading the bills of the 27 meters under each of 1,365 substations for
+/// 12 months, a bill seven totals of the readings, worked out 436,000 bills
+/// for the 60,728 there are: 31.6 s, 3.8 s read together.)
+#[test]
+fn small_totals_of_leaves_that_wait_for_totals_are_read_together() {
+    let db = open();
+    let (mut names, mut edges, mut subs) = (String::new(), String::new(), String::from("All:C "));
+    let (mut sub_edges, mut ks, mut k_edges) = (String::new(), String::from("AllK:C "), String::new());
+    for t in 0..400 {
+        names.push_str(&format!("T{t}:C "));
+        for l in 0..10 {
+            names.push_str(&format!("m{t}_{l} "));
+            edges.push_str(&format!("T{t}>m{t}_{l} "));
+        }
+        subs.push_str(&format!("{t} "));
+        sub_edges.push_str(&format!("All>{t} "));
+    }
+    for k in 0..100 {
+        ks.push_str(&format!("k{k} "));
+        k_edges.push_str(&format!("AllK>k{k} "));
+    }
+    dim(&db, "G", &names, &edges);
+    dim(&db, "K", &ks, &k_edges);
+    dim(&db, "MP", "g f", "");
+    cube(&db, "P", &["G", "K", "MP"]);
+    dim(&db, "M", "v w", "");
+    cube(&db, "A", &["G", "M"]);
+    dim(&db, "S", &subs, &sub_edges);
+    dim(&db, "N", "x", "");
+    cube(&db, "R", &["S", "N"]);
+    // One meter in ten holds something.
+    for t in 0..400 {
+        put(&db, "A", &[&format!("m{t}_3"), "v"], t as f64 + 1.0);
+        put(&db, "P", &[&format!("m{t}_3"), "k5", "g"], 1.002);
+    }
+    rules(&db, "P", "['f'] = N: ['g'] * 2;");
+    rules(&db, "A", "['w'] = N: ROUNDP(['v'] * DB('P', !G, 'AllK', 'f'), 0);");
+    rules(&db, "R", "['x'] = N: DB('A', 'T' | !S, 'w');");
+    let _ = saltydb_core::rules::stats::take();
+    let want: f64 = (1..=400).map(|v| (f64::from(v) * 2.004).round()).sum();
+    assert_eq!(num(&db, "R", &["All", "x"]), want);
+    let s = saltydb_core::rules::stats::take();
+    // (4,000 leaves under the 400 totals: a few are walked before it shows.)
+    assert!(s.kernel_walked < 1_500, "{s:?}");
+    assert_eq!(num(&db, "R", &["7", "x"]), 16.0);
+}

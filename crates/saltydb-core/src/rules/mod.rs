@@ -256,6 +256,15 @@ pub mod tuning {
         std::time::Duration::from_micros(WIDE_SET_MICROS.load(Ordering::Relaxed))
     }
 
+    /// Time (ns) a leaf under small totals of a cube takes on average from
+    /// which, most of them empty, such totals are read together (see
+    /// `Kernel::walk_pays`). 0: whatever they take (for tests).
+    pub static WALKED_LEAF_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+    pub(super) fn walked_leaf_nanos() -> u64 {
+        WALKED_LEAF_NANOS.load(Ordering::Relaxed)
+    }
+
     pub(super) fn kernel_min_cells() -> usize {
         KERNEL_MIN_CELLS.load(Ordering::Relaxed)
     }

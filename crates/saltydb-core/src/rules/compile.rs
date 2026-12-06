@@ -169,6 +169,34 @@ pub(super) const UNVALIDATED: u64 = 0x5EED_0000_0000_0001;
 // ---------------------------------------------------------------------------
 
 impl Compiled {
+    pub(super) fn walked(&self) -> (u64, u64, u64) {
+        let at = |i: usize| self.walked[i].load(std::sync::atomic::Ordering::Relaxed);
+        (at(0), at(1), at(2))
+    }
+
+    pub(super) fn waited(&self) -> u64 {
+        self.waited.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn note_waited(&self, leaves: u64) {
+        self.waited.fetch_add(leaves, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Notes leaves walked under a small total. (What was seen long ago
+    /// counts for less: past a million leaves the counts are halved.)
+    pub(super) fn note_walked(&self, leaves: u64, empty: u64, ns: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.walked[0].fetch_add(leaves, Relaxed) > 1 << 20 {
+            for n in &self.walked {
+                n.store(n.load(Relaxed) / 2, Relaxed);
+            }
+        }
+        self.walked[1].fetch_add(empty, Relaxed);
+        self.walked[2].fetch_add(ns, Relaxed);
+    }
+}
+
+impl Compiled {
     /// Whether the rules have no statement: no cell is given a value by
     /// them (a text of feeders alone, or of comments).
     pub(crate) fn calculates_nothing(&self) -> bool {
@@ -193,6 +221,13 @@ pub struct Compiled {
     /// Dimensions named literally in element and attribute functions
     /// (`None`: a dimension name is computed).
     pub(super) dims_read: Option<Vec<String>>,
+    /// The leaves that were walked under small totals of the cube: how
+    /// many, how many of them empty, and the time they took (ns). Of the
+    /// rules, for as long as they are these: what the kernels of one read
+    /// find is known to those of the next (see `Kernel::walk_pays`).
+    walked: [std::sync::atomic::AtomicU64; 3],
+    /// Such leaves that waited for a total of another cube asked for.
+    waited: std::sync::atomic::AtomicU64,
     /// See `incremental_positions` (worked out on first use).
     pub(super) incremental: std::sync::OnceLock<Option<Vec<usize>>>,
     /// `UNDEFVALS`: a zero a rule gives is a value, not an empty cell.
@@ -1733,6 +1768,8 @@ pub(super) fn compile_statements(
         leaf_rules,
         deps: c.deps,
         dims_read,
+        walked: Default::default(),
+        waited: Default::default(),
         incremental: Default::default(),
         covered: Default::default(),
         undefvals: parser::declares_undefvals(text),

@@ -6,6 +6,16 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Faster
+
+- Rules: a rule that reads small totals of another cube whose leaves are themselves worked out
+  from totals of a third has those totals read together, from the cells that can hold
+  something, once the leaves are seen to wait for them or to be mostly empty and costly. Each
+  leaf under each total was worked out, the empty ones too: a report reading the bills of the
+  27 meters under each of 1,365 substations for 12 months worked out 436,000 bills for the
+  60,728 there are, 31.6 s where it now takes 3.8 s. Where the leaves hold something or cost
+  little they are walked as before.
+
 ## 0.9.0-beta.21
 
 ### Fixed

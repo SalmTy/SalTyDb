@@ -1111,6 +1111,11 @@ pub(super) const KERNEL_SUM_CELLS: u128 = 1 << 16;
 const HELD_SUM_CELLS: u128 = 64;
 /// See `Kernels::slice_totals`.
 pub(super) const SLICE_TOTAL_CELLS: u128 = 64;
+/// The same once walking the leaves of a cube's small totals has been seen
+/// not to pay (see `Kernel::walk_pays`).
+pub(super) const SLICE_TOTAL_RULE_CELLS: u128 = 4;
+/// Leaves walked under small totals before that is judged.
+const WALKED_BEFORE_JUDGED: u64 = 256;
 
 impl<'a> Kernel<'a> {
     pub(super) fn new(tables: &'a KernelTables<'a>) -> Self {
@@ -1191,6 +1196,27 @@ impl<'a> Kernel<'a> {
         Some(given)
     }
 
+    /// Whether the leaves under a small total of this cube are worked out
+    /// one by one: until enough of them have been to tell that most are
+    /// empty and that one costs more than a cell looked up does. Then such
+    /// totals are read together, from the cells that can hold something.
+    /// (The bills of the 27 meters under each of 1,365 substations for 12
+    /// months, one in seven of them there, each empty one seven totals of
+    /// another cube to find out: 31.6 s walked, 2.7 s read together. Where
+    /// the leaves hold something or cost little the walk is the cheaper: an
+    /// allocation from totals took 607 ms read together and 182 ms walked.)
+    fn walk_pays(&self) -> bool {
+        let Some(c) = self.compiled else { return true };
+        let (n, empty, ns) = c.walked();
+        // (Leaves that wait for totals asked for: each costs those totals,
+        // which read together are asked for the leaves that can hold
+        // something alone. Seen in the first round, before any walk ends.)
+        if c.waited() >= WALKED_BEFORE_JUDGED {
+            return false;
+        }
+        n < WALKED_BEFORE_JUDGED || empty * 4 < n * 3 || ns / n < tuning::walked_leaf_nanos()
+    }
+
     /// The value of a consolidated cell: its leaves (rules included) with
     /// their weights, summed once per cell.
     pub(super) fn consolidated(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> Option<f64> {
@@ -1220,7 +1246,8 @@ impl<'a> Kernel<'a> {
                 return None;
             }
         }
-        if cells > KERNEL_SUM_CELLS || (all.slice_totals && cells > SLICE_TOTAL_CELLS && !self.tables.as_was) {
+        let together = if self.walk_pays() { SLICE_TOTAL_CELLS } else { SLICE_TOTAL_RULE_CELLS };
+        if cells > KERNEL_SUM_CELLS || (all.slice_totals && cells > together && !self.tables.as_was) {
             // Too many leaves to walk one by one (a ledger line reading the
             // sales of every product and customer: 8.4M of them, a few
             // thousand stored): the cell is consolidated as any read of it
@@ -1254,6 +1281,10 @@ impl<'a> Kernel<'a> {
         if self.compiled.is_some() {
             stats::bump(|s| s.kernel_walked += cells.min(u64::MAX as u128) as u64);
         }
+        // (Timed where rules give the leaves and the total is a small one:
+        // see `walk_pays`.)
+        let timed = (self.compiled.is_some() && cells <= SLICE_TOTAL_CELLS).then(std::time::Instant::now);
+        let mut empty = 0u64;
         let mut sum = crate::value::Sum::default();
         let outer = self.leaf_cursor.replace(1);
         struct Restore<'c>(&'c Cell<usize>, usize);
@@ -1291,6 +1322,7 @@ impl<'a> Kernel<'a> {
                 })
                 .flatten();
             let mut waits = false;
+            let mut waited = 0u64;
             let mut at = 0usize;
             let mut idx = vec![0usize; coords.len()];
             let mut leaf = vec![0 as ElementId; coords.len()];
@@ -1315,12 +1347,14 @@ impl<'a> Kernel<'a> {
                         // the totals of 36 months took 35 rounds.)
                         None if all.defer && all.deferred.get() && cells <= SLICE_TOTAL_CELLS => {
                             waits = true;
+                            waited += 1;
                             0.0
                         }
                         None => return None,
                     },
                 };
                 at += 1;
+                empty += u64::from(v == 0.0);
                 sum.add(w * v);
                 for d in 0..coords.len() {
                     idx[d] += 1;
@@ -1332,7 +1366,15 @@ impl<'a> Kernel<'a> {
                 break;
             }
             if waits {
+                if let Some(c) = self.compiled {
+                    c.note_waited(waited);
+                }
                 return None;
+            }
+        }
+        if let Some(started) = timed {
+            if let Some(c) = self.compiled {
+                c.note_walked(cells as u64, empty, started.elapsed().as_nanos() as u64);
             }
         }
         let sum = sum.value();
