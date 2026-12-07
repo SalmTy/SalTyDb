@@ -170,8 +170,29 @@ impl Node {
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
+    /// `ok` for a request that may be sent twice (cells set to values,
+    /// not added to): sent again while the answer is that the change went
+    /// to a shard's leader and was not confirmed, as when that leader gave
+    /// way to another meanwhile (a write of the setup of a test, on a slow
+    /// runner, a moment after the nodes started).
+    fn ok_again(&self, method: &str, path: &str, body: Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (s, v) = self.call(method, path, Some(body.clone()));
+            let unconfirmed = s == 503 && v["error"]["message"].as_str().is_some_and(|m| m.contains("not confirmed"));
+            if !unconfirmed || Instant::now() >= deadline {
+                return self.checked(method, path, s, v);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn ok(&self, method: &str, path: &str, body: Value) -> Value {
         let (s, v) = self.call(method, path, Some(body));
+        self.checked(method, path, s, v)
+    }
+
+    fn checked(&self, method: &str, path: &str, s: u16, v: Value) -> Value {
         // (With the node asked, its catalog position and the cubes it knows:
         // what a failure that comes and goes needs to be understood.)
         assert!(
@@ -745,7 +766,7 @@ fn rebalancing_spreads_cubes_over_shards() {
             .iter()
             .map(|r| json!({ "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('{r}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"], "Value": 1 }))
             .collect();
-        nodes[0].ok("POST", &format!("/Cubes('{c}')/tm1.UpdateCells"), json!({ "Updates": updates }));
+        nodes[0].ok_again("POST", &format!("/Cubes('{c}')/tm1.UpdateCells"), json!({ "Updates": updates }));
     }
     nodes[0].ok("POST", "/Cubes", cube("Rule6"));
     nodes[0].ok("PATCH", "/Cubes('Rule6')", json!({ "Rules": "['Sales'] = N: DB('Big6', !Region, !Measure) * 3;\n" }));
