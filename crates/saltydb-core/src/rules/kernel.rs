@@ -33,8 +33,17 @@ pub(super) const KERNEL_MIN_GIVEN: usize = 16;
 /// together (a pool read by every leaf is one total, not worth a round).
 pub(super) const KERNEL_FETCH_AFTER: u32 = 4;
 
+/// Entries that fill a hash table of `buckets` buckets: one more doubles it
+/// (a table is filled to seven eighths). A table capped at a power of two
+/// took twice the bytes for its last eighth: per thread of a year of
+/// balances, the rule cells and totals a kernel remembers were 86 MB where
+/// they are 43 MB now.
+pub(super) const fn filling(buckets: usize) -> usize {
+    buckets / 8 * 7
+}
+
 /// Values of sub-expressions over dimension elements a kernel keeps.
-pub(super) const KERNEL_FOREIGN_VALUES: usize = 1 << 18;
+pub(super) const KERNEL_FOREIGN_VALUES: usize = filling(1 << 18);
 
 /// Leaves evaluated at a time.
 pub(super) const KERNEL_BLOCK: usize = 1 << 18;
@@ -43,7 +52,7 @@ pub(super) const KERNEL_BLOCK: usize = 1 << 18;
 /// (a rule that leads back to itself). Its stack grows on the heap.
 pub(super) const KERNEL_DEPTH: u32 = 16_384;
 /// Rule cells a kernel remembers per generation (see `MEMO_CELLS`).
-pub(super) const KERNEL_MEMO_CELLS: usize = 1 << 20;
+pub(super) const KERNEL_MEMO_CELLS: usize = filling(1 << 20);
 /// Totals of a cube with rules of this many leaf combinations or more are
 /// taken from what the cube keeps when it can (see `Kernel::kept_total`).
 pub(super) const KEPT_TOTAL_CELLS: u128 = 4096;
@@ -186,7 +195,10 @@ pub(super) struct KernelTables<'a> {
     /// Totals of this cube too large for a kernel to walk that leaves
     /// asked for, and those read for them since (see `KernelSet::fetch`).
     pub(super) wanted: parking_lot::Mutex<FxHashSet<Box<[ElementId]>>>,
-    pub(super) fetched: parking_lot::RwLock<FxHashMap<Box<[ElementId]>, f64>>,
+    pub(super) fetched: parking_lot::RwLock<Fetched>,
+    /// The cube's addresses in 64 bits, where its ids fit them (see
+    /// [`Fetched`]).
+    pub(super) packing64: Option<keyset::Packing>,
     /// Totals of this cube's stored cells the kernels walked (a cube
     /// without rules, as a lookup cube is): a kernel is made for every part
     /// of a block, and each summed the totals its leaves read again. (Not
@@ -290,13 +302,18 @@ impl<'a> KernelSet<'a> {
             // rest in boxes of their own: read as one, a month's totals of
             // every material and a handful of later months' made a box of
             // all those months, three to thirteen times the cells.
-            for group in boxes(cells, 0) {
+            for group in fetch_groups(cells) {
                 // (An error is left to the read of the one cell it is in.)
-                let Ok(values) = t.model.read_many(t.cube, &group) else { continue };
+                // (The values are kept here: the slices that work out many
+                // are not kept besides. Those of a few are, to be brought
+                // up to date after a write instead of summed again.)
+                let read = || t.model.read_many(t.cube, &group);
+                let read = if keeps_slices(group.len()) { read() } else { crate::slice::keeping_none(read) };
+                let Ok(values) = read else { continue };
                 let mut fetched = t.fetched.write();
                 for (c, v) in group.iter().zip(values) {
                     if let CellValue::Number(v) = v {
-                        fetched.insert((*c).into(), v);
+                        fetched.insert(t.packing64.as_ref(), c, v);
                         any += 1;
                     }
                 }
@@ -343,6 +360,69 @@ pub(super) fn boxes<'c>(cells: Vec<&'c [ElementId]>, depth: usize) -> Vec<Vec<&'
     out
 }
 
+/// Totals the kernels fetch in one read at most. A read holds a few tables
+/// of its cells while it lasts, 16 to 24 bytes a cell each: the band totals
+/// of a year of balances, 8.3 million in one read, held 2.3 GB of them at
+/// once. In order, those after one another span a part of the box as
+/// narrow as they are few: the leaves under them are not read again.
+pub(super) const FETCH_CELLS: usize = 1 << 20;
+
+/// Totals the kernels fetched (see `KernelSet::fetch`): by their address
+/// in 64 bits where the cube's ids fit them, a box of ids otherwise. (Boxed,
+/// the 13 million band totals of a year of balances took about 700 MB, a
+/// table of 24 bytes an entry and an allocation per address; 285 MB
+/// packed.)
+#[derive(Default)]
+pub(super) struct Fetched {
+    packed: FxHashMap<u64, f64>,
+    boxed: FxHashMap<Box<[ElementId]>, f64>,
+}
+
+impl Fetched {
+    fn key(packing: Option<&keyset::Packing>, coords: &[ElementId]) -> Option<u64> {
+        let (k, over) = packing?.pack(coords);
+        (!over).then_some(k as u64)
+    }
+
+    pub(super) fn insert(&mut self, packing: Option<&keyset::Packing>, coords: &[ElementId], v: f64) {
+        match Self::key(packing, coords) {
+            Some(k) => self.packed.insert(k, v),
+            None => self.boxed.insert(coords.into(), v),
+        };
+    }
+
+    pub(super) fn get(&self, packing: Option<&keyset::Packing>, coords: &[ElementId]) -> Option<f64> {
+        match Self::key(packing, coords) {
+            Some(k) => self.packed.get(&k),
+            None => self.boxed.get(coords),
+        }
+        .copied()
+    }
+}
+
+/// The reads of cells the kernels asked for: in the boxes they about fill
+/// (see `boxes`), each in order and in parts of at most `FETCH_CELLS`.
+pub(super) fn fetch_groups(cells: Vec<&[ElementId]>) -> Vec<Vec<&[ElementId]>> {
+    let mut out = Vec::new();
+    for group in boxes(cells, 0) {
+        if group.len() <= FETCH_CELLS {
+            out.push(group);
+        } else {
+            out.extend(group.chunks(FETCH_CELLS).map(<[_]>::to_vec));
+        }
+    }
+    out
+}
+
+/// Reads of more cells than this that the kernels fetch keep no slices
+/// with the cube (see `keeping_none`).
+pub(super) const FETCH_KEPT_CELLS: usize = 1 << 16;
+
+/// Whether the slices of a read of `cells` the kernels fetch are kept.
+pub(super) const fn keeps_slices(cells: usize) -> bool {
+    cells <= FETCH_KEPT_CELLS
+}
+
 /// Fewer cells than this are not split off into a box of their own.
 const BOX_CELLS: usize = 64;
 
@@ -376,6 +456,13 @@ impl<'a> KernelTables<'a> {
             summed: Default::default(),
             kept: None,
             give: std::sync::atomic::AtomicBool::new(true),
+            packing64: {
+                let bits: Vec<u8> = dims
+                    .iter()
+                    .map(|d| (usize::BITS - d.id_capacity().saturating_sub(1).leading_zeros()).clamp(1, 32) as u8)
+                    .collect();
+                keyset::Packing::within(&bits, 64)
+            },
             packing: (dims.len() > 6)
                 .then(|| {
                     let bits: Vec<u8> = dims
@@ -924,7 +1011,7 @@ pub(super) const KEEP_GIVEN_BELOW: usize = 1 << 18;
 /// what is kept then.)
 pub(super) const KEPT_CELLS: usize = if cfg!(test) { 1 << 10 } else { 2 * KERNEL_MEMO_CELLS };
 /// Chained cells a kernel holds, and a cube keeps (see `Kernel::chain`).
-pub(super) const KERNEL_CHAIN_CELLS: usize = 1 << 22;
+pub(super) const KERNEL_CHAIN_CELLS: usize = filling(1 << 22);
 pub(super) const KEPT_CHAIN_CELLS: usize = 1 << 23;
 
 impl Drop for Kernel<'_> {
@@ -1312,7 +1399,7 @@ impl<'a> Kernel<'a> {
             if self.tables.as_was || !self.tables.local {
                 return None;
             }
-            if let Some(v) = self.tables.fetched.read().get(coords).copied() {
+            if let Some(v) = self.tables.fetched.read().get(self.tables.packing64.as_ref(), coords) {
                 self.keep_sum(coords, v);
                 return Some(v);
             }
@@ -1928,6 +2015,24 @@ mod tests {
         let few: Vec<&[ElementId]> = [&cells[0][..], &cells[1_250][..]].to_vec();
         assert_eq!(boxes(few, 0).len(), 1);
         assert!(boxes(Vec::new(), 0).is_empty());
+    }
+
+    /// Cells asked for in one box are read in parts of at most
+    /// `FETCH_CELLS`, in order, every cell once (8.3 million band totals
+    /// in one read held 2.3 GB of tables of them at once).
+    #[test]
+    fn what_is_asked_for_is_read_in_parts_of_at_most_fetch_cells() {
+        let n = FETCH_CELLS + FETCH_CELLS / 2;
+        let cells: Vec<[ElementId; 2]> = (0..n as u32).map(|i| [i % 1000, i / 1000]).collect();
+        let all: Vec<&[ElementId]> = cells.iter().map(|c| &c[..]).collect();
+        let groups = fetch_groups(all.clone());
+        let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [FETCH_CELLS, FETCH_CELLS / 2]);
+        let back: Vec<&[ElementId]> = groups.into_iter().flatten().collect();
+        assert_eq!(back, all, "in order, every cell once");
+        let few: Vec<&[ElementId]> = all[..10].to_vec();
+        assert_eq!(fetch_groups(few).len(), 1);
+        assert!(keeps_slices(10) && keeps_slices(FETCH_KEPT_CELLS) && !keeps_slices(FETCH_KEPT_CELLS + 1));
     }
 
     /// A balance carried forward, asked for at one month and then at the

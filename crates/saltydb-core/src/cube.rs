@@ -2866,7 +2866,6 @@ fn scan_region(
     region: &[Option<Vec<ElementId>>],
     targets: usize,
 ) -> Vec<Sum> {
-    let mut sums = slice.sums();
     if let Some(base) = store.plain() {
         // The cores other scans leave free (a lone scan takes them all,
         // concurrent scans share the machine), at least MIN_SCAN_THREADS;
@@ -2887,6 +2886,30 @@ fn scan_region(
             }
             let _done = Done(threads);
             let next = std::sync::atomic::AtomicUsize::new(0);
+            // Many cells: one table of them the threads add to together,
+            // not one each (see `SharedSums`).
+            if threads.saturating_mul(targets).saturating_mul(std::mem::size_of::<Sum>()) > SCAN_SUMS_EACH_BYTES {
+                let shared = slice.shared_sums();
+                crate::par::scope(|s| {
+                    let workers: Vec<_> = (0..threads)
+                        .map(|_| {
+                            crate::par::spawn(s, || {
+                                let mut sums = shared.local();
+                                loop {
+                                    let i = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&task) = tasks.get(i) else { break };
+                                    base.scan_task(task, region, &mut |k, v| sums.add(k, v));
+                                }
+                                sums.finish();
+                            })
+                        })
+                        .collect();
+                    for w in workers {
+                        w.join().expect("scan thread");
+                    }
+                });
+                return shared.finish_sums();
+            }
             // (Each thread's sums with the digits they kept: as rounded
             // values, parts that cancel between threads left a residue.)
             let parts: Vec<Vec<Sum>> = crate::par::scope(|s| {
@@ -2913,14 +2936,20 @@ fn scan_region(
             }
             return total;
         }
+        let mut sums = slice.sums();
         for task in tasks {
             base.scan_task(task, region, &mut |k, v| sums.add(k, v));
         }
         return sums.finish_sums();
     }
+    let mut sums = slice.sums();
     store.for_each_number_in(region, |k, v| sums.add(k, v));
     sums.finish_sums()
 }
+
+/// The sums of a scan's cells, over all its threads, past which the
+/// threads add to one table of them instead of one each.
+const SCAN_SUMS_EACH_BYTES: usize = 64 << 20;
 
 /// Stores at least this large are scanned without the cells' lock.
 const DETACH_CELLS: usize = 1 << 20;

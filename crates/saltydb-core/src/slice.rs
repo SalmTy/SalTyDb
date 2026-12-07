@@ -154,6 +154,19 @@ impl Slice {
         }
     }
 
+    /// One accumulator for the slice's cells that the threads of a scan add
+    /// to together (see [`SharedSums`]).
+    pub(crate) fn shared_sums(&self) -> SharedSums<'_> {
+        let stripe = self.count.div_ceil(SHARED_STRIPES).max(1);
+        let parts = (0..self.count.div_ceil(stripe))
+            .map(|s| {
+                let len = stripe.min(self.count - s * stripe);
+                parking_lot::Mutex::new(vec![crate::value::Sum::default(); len])
+            })
+            .collect();
+        SharedSums { slice: self, stripe, parts }
+    }
+
     /// An accumulator that moves the cells' kept sums forward (see
     /// [`Sums::change`]).
     pub(crate) fn moving(&self, kept: &[crate::value::Sum]) -> Sums<'_> {
@@ -305,6 +318,103 @@ impl<'a> Sums<'a> {
         }
         Some(self.finish_sums().into_iter().map(crate::value::Sum::normalized).collect())
     }
+}
+
+/// Parts the cells of [`SharedSums`] are split into, each behind a lock of
+/// its own.
+const SHARED_STRIPES: usize = 256;
+/// Terms a thread holds for one part before adding them there together.
+const SHARED_BATCH: usize = 1024;
+
+/// The sums of a slice's cells as one table the threads of a scan add to,
+/// in parts behind locks of their own, each thread handing over its terms
+/// a part at a time ([`LocalSums`]). In place of a table of every cell for
+/// each thread: 8.2 million band totals a fetch of a year of balances asked
+/// for were 131 MB a thread, 1.6 GB on twelve. (A compensated sum adds
+/// another's terms as exactly in any order: the totals are those of one
+/// pass.)
+pub(crate) struct SharedSums<'a> {
+    slice: &'a Slice,
+    /// Cells a part holds (the last one fewer).
+    stripe: usize,
+    parts: Vec<parking_lot::Mutex<Vec<crate::value::Sum>>>,
+}
+
+impl<'a> SharedSums<'a> {
+    /// A thread's way into the sums.
+    pub(crate) fn local(&'a self) -> LocalSums<'a> {
+        let n = self.slice.ids.len();
+        LocalSums {
+            shared: self,
+            held: vec![Vec::new(); self.parts.len()],
+            key: vec![0; n],
+            lists: Vec::with_capacity(n),
+            idx: vec![0; n],
+        }
+    }
+
+    /// The cells' sums with the digits they kept, once every thread's
+    /// [`LocalSums::finish`] is done.
+    pub(crate) fn finish_sums(self) -> Vec<crate::value::Sum> {
+        let mut values = Vec::with_capacity(self.slice.count);
+        // (A part let go as soon as it is copied: the table is not held
+        // twice over.)
+        for p in self.parts {
+            values.extend(p.into_inner());
+        }
+        for &(t, first) in &self.slice.repeats {
+            values[t] = values[first];
+        }
+        values
+    }
+}
+
+/// One thread's terms for [`SharedSums`], held by part until a batch is
+/// full.
+pub(crate) struct LocalSums<'a> {
+    shared: &'a SharedSums<'a>,
+    /// Per part: (cell, term).
+    held: Vec<Vec<(u32, f64)>>,
+    key: Vec<u32>,
+    lists: Vec<&'a [(u32, f64)]>,
+    idx: Vec<usize>,
+}
+
+impl LocalSums<'_> {
+    /// Adds a leaf's value into every requested cell it rolls up to.
+    #[inline]
+    pub(crate) fn add(&mut self, leaf: &[ElementId], value: f64) {
+        let LocalSums { shared, held, key, lists, idx } = self;
+        let stripe = shared.stripe;
+        each_target(shared.slice, key, lists, idx, leaf, value, |t, w| {
+            let s = t / stripe;
+            let h = &mut held[s];
+            if h.capacity() == 0 {
+                h.reserve_exact(SHARED_BATCH);
+            }
+            h.push(((t - s * stripe) as u32, w));
+            if h.len() == SHARED_BATCH {
+                hand_over(&shared.parts[s], h);
+            }
+        });
+    }
+
+    /// Hands over the terms still held.
+    pub(crate) fn finish(mut self) {
+        for (s, h) in self.held.iter_mut().enumerate() {
+            if !h.is_empty() {
+                hand_over(&self.shared.parts[s], h);
+            }
+        }
+    }
+}
+
+fn hand_over(part: &parking_lot::Mutex<Vec<crate::value::Sum>>, held: &mut Vec<(u32, f64)>) {
+    let mut part = part.lock();
+    for &(i, w) in held.iter() {
+        part[i as usize].add(w);
+    }
+    held.clear();
 }
 
 /// Recent numeric cell changes of a cube: by cell, its writes (version of
@@ -736,6 +846,31 @@ fn slice_bytes(cells: usize, arity: usize) -> usize {
 /// (they are recomputed instead of updated).
 pub(crate) const SLICE_LEAVES: usize = 1 << 20;
 
+thread_local! {
+    /// While set, slices of new cells are worked out and not kept (see
+    /// [`keeping_none`]).
+    static KEEP_NONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the slices it works out for new cells kept by nothing,
+/// and no grids of them noted as read from the cube's own sums (kept ones
+/// are still used): for reads whose values are kept by whoever
+/// asks, as the totals the kernels of a rule fetch together. (Kept, each
+/// group of a year of balances' band totals, 8.3 million cells, held its
+/// cells, tables and sums, 0.7 GB, while the next was worked out, and the
+/// last one after the query.)
+pub(crate) fn keeping_none<R>(f: impl FnOnce() -> R) -> R {
+    let before = KEEP_NONE.with(|k| k.replace(true));
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEEP_NONE.with(|k| k.set(self.0));
+        }
+    }
+    let _restore = Restore(before);
+    f()
+}
+
 /// One cached slice, locked while it is computed or brought up to date (so
 /// concurrent queries of the same cells wait for one computation instead of
 /// repeating it).
@@ -870,7 +1005,8 @@ impl SliceCache {
 
     /// Remembers that these cells are such totals.
     pub(crate) fn note_all_stored(&mut self, targets: &[&[ElementId]], structure: u64) {
-        if self.all_stored(targets, structure) {
+        // (Not while none are kept: see `keeping_none`.)
+        if KEEP_NONE.with(std::cell::Cell::get) || self.all_stored(targets, structure) {
             return;
         }
         if self.stored.len() >= STORED_GRIDS {
@@ -925,7 +1061,7 @@ impl SliceCache {
         let slot: Slot = Default::default();
         let budget = CACHE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
         let arity = targets.first().map_or(0, |t| t.len());
-        if budget > 0 && slice_bytes(targets.len(), arity) > budget / 8 {
+        if KEEP_NONE.with(std::cell::Cell::get) || (budget > 0 && slice_bytes(targets.len(), arity) > budget / 8) {
             // (Worked out in a slot of its own, kept by nothing.)
             return slot;
         }
@@ -950,6 +1086,105 @@ impl SliceCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leaves `l0..l{leaves}` under totals of ten each, all of them under
+    /// `All`.
+    fn grouped(name: &str, leaves: usize) -> Arc<Dimension> {
+        use crate::dimension::ElementType;
+        let mut d = Dimension::new(name).unwrap();
+        d.add_element(name, "All", ElementType::Consolidated).unwrap();
+        for g in 0..leaves.div_ceil(10) {
+            d.add_element(name, &format!("T{g}"), ElementType::Consolidated).unwrap();
+            d.add_edge(name, "All", &format!("T{g}"), 1.0).unwrap();
+        }
+        for l in 0..leaves {
+            d.add_element(name, &format!("l{l}"), ElementType::Numeric).unwrap();
+            d.add_edge(name, &format!("T{}", l / 10), &format!("l{l}"), 1.0).unwrap();
+        }
+        Arc::new(d)
+    }
+
+    /// The threads of a scan adding to one table of sums give the sums one
+    /// accumulator of its own gives: every cell, those asked for twice
+    /// included, terms that cancel exactly (1e16 and -1e16 around small
+    /// ones) and parts handed over in batches and at the end.
+    #[test]
+    fn shared_sums_are_the_sums_of_one_pass() {
+        let dims = [grouped("A", 400), grouped("B", 30)];
+        let id = |p: usize, n: &str| dims[p].lookup(["A", "B"][p], n).unwrap();
+        let mut cells: Vec<Vec<ElementId>> = Vec::new();
+        for a in 0..40 {
+            for b in 0..3 {
+                cells.push(vec![id(0, &format!("T{a}")), id(1, &format!("T{b}"))]);
+            }
+        }
+        // (More cells than parts: several to a part.)
+        for a in 0..40 {
+            for b in 0..30 {
+                cells.push(vec![id(0, &format!("T{a}")), id(1, &format!("l{b}"))]);
+            }
+        }
+        cells.push(vec![id(0, "All"), id(1, "All")]);
+        cells.push(vec![id(0, "T3"), id(1, "All")]);
+        cells.push(vec![id(0, "All"), id(1, "All")]);
+        let targets: Vec<&[ElementId]> = cells.iter().map(|c| &c[..]).collect();
+        let slice = Slice::new(&dims, &targets);
+        let leaves: Vec<([ElementId; 2], f64)> = (0..400)
+            .flat_map(|a| (0..30).map(move |b| (a, b)))
+            .map(|(a, b)| {
+                let v = match (a + b) % 7 {
+                    0 => 1e16,
+                    1 => -1e16,
+                    k => (a * 31 + b) as f64 * 0.25 - k as f64,
+                };
+                ([id(0, &format!("l{a}")), id(1, &format!("l{b}"))], v)
+            })
+            .collect();
+        let mut one = slice.sums();
+        for (k, v) in &leaves {
+            one.add(k, *v);
+        }
+        let want: Vec<f64> = one.finish_sums().iter().map(|s| s.value()).collect();
+        let shared = slice.shared_sums();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (shared, leaves) = (&shared, &leaves);
+                s.spawn(move || {
+                    let mut mine = shared.local();
+                    for (k, v) in leaves.iter().skip(t).step_by(4) {
+                        mine.add(k, *v);
+                    }
+                    mine.finish();
+                });
+            }
+        });
+        let got: Vec<f64> = shared.finish_sums().iter().map(|s| s.value()).collect();
+        assert_eq!(got.len(), targets.len());
+        assert_eq!(got, want);
+        assert_eq!(got[got.len() - 1], got[got.len() - 3], "a cell asked for twice");
+        // (The top cell takes every term: more than a batch on a thread.)
+        assert!(leaves.len() / 4 > SHARED_BATCH);
+        assert!(targets.len() > 2 * SHARED_STRIPES);
+    }
+
+    /// Slices of new cells worked out while none are kept are not kept;
+    /// kept ones are still found, and slices are kept again after.
+    #[test]
+    fn slices_worked_out_while_none_are_kept_are_not_kept() {
+        let cells = |i: u32| vec![vec![i, 1], vec![i, 2]];
+        let mut cache = SliceCache::default();
+        let (a, b) = (cells(0), cells(1));
+        let (a, b): (Vec<&[ElementId]>, Vec<&[ElementId]>) =
+            (a.iter().map(|c| &c[..]).collect(), b.iter().map(|c| &c[..]).collect());
+        cache.slot(&a, 1);
+        keeping_none(|| {
+            cache.slot(&b, 1);
+            assert!(cache.exact(&a, 1).is_some(), "kept ones are still found");
+        });
+        assert!(cache.exact(&b, 1).is_none());
+        cache.slot(&b, 1);
+        assert!(cache.exact(&b, 1).is_some(), "kept again after");
+    }
 
     /// A slice that alone would take more than an eighth of the caches'
     /// budget is not kept; one within it is.

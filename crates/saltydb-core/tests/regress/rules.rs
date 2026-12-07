@@ -707,60 +707,7 @@ fn cells_a_statement_before_takes_whole_are_not_listed_after_it() {
 #[test]
 fn a_factor_of_zero_leaves_the_other_unread() {
     let db = open();
-    let (items, months) = (400usize, 12usize);
-    let mut names = String::from("All:C ");
-    let mut edges = String::new();
-    for i in 0..items {
-        names.push_str(&format!("i{i} "));
-        edges.push_str(&format!("All>i{i} "));
-    }
-    dim(&db, "I", &names, &edges);
-    let mo: Vec<String> = (1..=months).map(|m| format!("m{m}")).collect();
-    dim(&db, "Mo", &mo.join(" "), "");
-    // (Totals of a cube with rules, of more sources than a kernel reads by
-    // itself: fetched in rounds.)
-    let sources: Vec<String> = (1..=100).map(|s| format!("s{s}")).collect();
-    let under: Vec<String> = sources.iter().map(|s| format!("Both>{s}")).collect();
-    dim(&db, "S", &format!("Both:C {}", sources.join(" ")), &under.join(" "));
-    dim(&db, "U", "units twice", "");
-    dim(&db, "R", "C01 C02", "");
-    dim(&db, "RM", "rate", "");
-    dim(&db, "M", "qty charge pay bal none err err2 key:S", "");
-    db.execute(vec![Op::AddAttribute { dimension: "Mo".into(), name: "Prev".into(), kind: AttributeKind::String }])
-        .unwrap();
-    for m in 2..=months {
-        db.execute(vec![Op::SetAttribute {
-            dimension: "Mo".into(),
-            hierarchy: String::new(),
-            element: format!("m{m}"),
-            attribute: "Prev".into(),
-            value: Some(AttrValue::Text(format!("m{}", m - 1))),
-        }])
-        .unwrap();
-    }
-    cube(&db, "Usage", &["I", "Mo", "S", "U"]);
-    cube(&db, "Rates", &["R", "RM"]);
-    cube(&db, "Stock", &["I", "Mo", "M"]);
-    // Each item uses something in one month, so that any may hold a
-    // balance in any month after it.
-    for i in 0..items {
-        put(&db, "Usage", &[&format!("i{i}"), &format!("m{}", i % months + 1), "s1", "units"], (i + 1) as f64);
-    }
-    put(&db, "Rates", &["C01", "rate"], 2.0);
-    rules(&db, "Usage", "['twice'] = N: ['units'] * 2;");
-    rules(
-        &db,
-        "Stock",
-        "['key'] = S: 'C01|' | !Mo;\n\
-         ['qty'] = N: DB('Usage', !I, !Mo, 'Both', 'units');\n\
-         ['charge'] = N: ['qty'] * DB('Rates', SUBST(['key'], 1, SCAN('|', ['key']) - 1), 'rate');\n\
-         ['pay'] = N: IF(ATTRS('Mo', !Mo, 'Prev') @= '', 0,\n\
-           IF(['charge'] = 0, DB('Stock', !I, ATTRS('Mo', !Mo, 'Prev'), 'bal'), 0));\n\
-         ['bal'] = N: IF(ATTRS('Mo', !Mo, 'Prev') @= '', 0, DB('Stock', !I, ATTRS('Mo', !Mo, 'Prev'), 'bal'))\n\
-           + ['charge'] - ['pay'] + ['err2'];\n\
-         ['err'] = N: ['qty'] * (1 / ['none']);\n\
-         ['err2'] = N: IF(['qty'] = 0, 1 / ['none'], 0) * ['qty'];",
-    );
+    let (items, months) = priced_stock(&db, 400);
     let _ = saltydb_core::rules::stats::take();
     // Paid off the month after: what is left at the twelfth month is the
     // charge of the items that used something in it.
@@ -775,4 +722,86 @@ fn a_factor_of_zero_leaves_the_other_unread() {
     for at in [["i0", "m2", "err"], ["i0", "m1", "err2"], ["i0", "m2", "err2"]] {
         assert_eq!(num(&db, "Stock", &at), 0.0, "{at:?}");
     }
+}
+
+/// The totals of another cube that the kernels of a rule fetch together,
+/// many of them, leave no slices kept with that cube: the kernels keep the
+/// values. A few are kept, to be brought up to date after a write. (Each
+/// group of a year of balances' band totals, 8.3 million cells, held its
+/// cells, tables and sums, 0.7 GB, while the next was worked out, and the
+/// last one after the query.)
+#[test]
+fn totals_the_kernels_fetch_leave_no_slices_kept() {
+    // (5,600 items in twelve months: 67,200 totals fetched, more than
+    // `FETCH_KEPT_CELLS`; 400: 4,800.)
+    for (items, kept) in [(5_600, false), (400, true)] {
+        let db = open();
+        let (items, months) = priced_stock(&db, items);
+        let want: f64 = (0..items).filter(|i| i % months + 1 == months).map(|i| ((i + 1) * 2) as f64).sum();
+        assert_eq!(num(&db, "Stock", &["All", "m12", "bal"]), want);
+        let model = db.model();
+        let parts = model.cube("Usage").unwrap().kept_parts();
+        let slices = parts.iter().find(|(k, _)| *k == "slices").unwrap().1;
+        assert_eq!(slices > 0, kept, "{items} items: {parts:?}");
+    }
+}
+
+/// Items, months, sources and rates; `Stock` prices each item's usage in a
+/// month through a key of text cells and carries a balance forward.
+fn priced_stock(db: &Db, items: usize) -> (usize, usize) {
+    let months = 12usize;
+    let mut names = String::from("All:C ");
+    let mut edges = String::new();
+    for i in 0..items {
+        names.push_str(&format!("i{i} "));
+        edges.push_str(&format!("All>i{i} "));
+    }
+    dim(db, "I", &names, &edges);
+    let mo: Vec<String> = (1..=months).map(|m| format!("m{m}")).collect();
+    dim(db, "Mo", &mo.join(" "), "");
+    // (Totals of a cube with rules, of more sources than a kernel reads by
+    // itself: fetched in rounds.)
+    let sources: Vec<String> = (1..=100).map(|s| format!("s{s}")).collect();
+    let under: Vec<String> = sources.iter().map(|s| format!("Both>{s}")).collect();
+    dim(db, "S", &format!("Both:C {}", sources.join(" ")), &under.join(" "));
+    dim(db, "U", "units twice", "");
+    dim(db, "R", "C01 C02", "");
+    dim(db, "RM", "rate", "");
+    dim(db, "M", "qty charge pay bal none err err2 key:S", "");
+    db.execute(vec![Op::AddAttribute { dimension: "Mo".into(), name: "Prev".into(), kind: AttributeKind::String }])
+        .unwrap();
+    for m in 2..=months {
+        db.execute(vec![Op::SetAttribute {
+            dimension: "Mo".into(),
+            hierarchy: String::new(),
+            element: format!("m{m}"),
+            attribute: "Prev".into(),
+            value: Some(AttrValue::Text(format!("m{}", m - 1))),
+        }])
+        .unwrap();
+    }
+    cube(db, "Usage", &["I", "Mo", "S", "U"]);
+    cube(db, "Rates", &["R", "RM"]);
+    cube(db, "Stock", &["I", "Mo", "M"]);
+    // Each item uses something in one month, so that any may hold a
+    // balance in any month after it.
+    for i in 0..items {
+        put(db, "Usage", &[&format!("i{i}"), &format!("m{}", i % months + 1), "s1", "units"], (i + 1) as f64);
+    }
+    put(db, "Rates", &["C01", "rate"], 2.0);
+    rules(db, "Usage", "['twice'] = N: ['units'] * 2;");
+    rules(
+        db,
+        "Stock",
+        "['key'] = S: 'C01|' | !Mo;\n\
+         ['qty'] = N: DB('Usage', !I, !Mo, 'Both', 'units');\n\
+         ['charge'] = N: ['qty'] * DB('Rates', SUBST(['key'], 1, SCAN('|', ['key']) - 1), 'rate');\n\
+         ['pay'] = N: IF(ATTRS('Mo', !Mo, 'Prev') @= '', 0,\n\
+           IF(['charge'] = 0, DB('Stock', !I, ATTRS('Mo', !Mo, 'Prev'), 'bal'), 0));\n\
+         ['bal'] = N: IF(ATTRS('Mo', !Mo, 'Prev') @= '', 0, DB('Stock', !I, ATTRS('Mo', !Mo, 'Prev'), 'bal'))\n\
+           + ['charge'] - ['pay'] + ['err2'];\n\
+         ['err'] = N: ['qty'] * (1 / ['none']);\n\
+         ['err2'] = N: IF(['qty'] = 0, 1 / ['none'], 0) * ['qty'];",
+    );
+    (items, months)
 }

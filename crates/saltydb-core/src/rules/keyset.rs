@@ -748,14 +748,19 @@ impl Packing {
             return Some(Packing { fields: (0..arity as u32).map(|p| (32 * p, 32)).collect() });
         }
         let bits = bits.filter(|b| b.len() == arity)?;
-        let mut fields = Vec::with_capacity(arity);
+        Packing::within(bits, 128)
+    }
+
+    /// For keys whose ids take `bits` each, in at most `total` bits.
+    pub(crate) fn within(bits: &[u8], total: u32) -> Option<Packing> {
+        let mut fields = Vec::with_capacity(bits.len());
         let mut shift = 0u32;
         for &b in bits {
             let b = u32::from(b).clamp(1, 32);
             fields.push((shift, b));
             shift += b;
         }
-        (shift <= 128).then_some(Packing { fields })
+        (shift <= total).then_some(Packing { fields })
     }
 
     pub(crate) fn arity(&self) -> usize {

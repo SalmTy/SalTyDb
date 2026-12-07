@@ -38,6 +38,26 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   walked every chain back to its first month: closing balances of 40,000 meters at twelve
   months, each four years of months back, did not finish in fifteen minutes and take 136 s.
 
+### Less memory
+
+- Rules: year-to-date totals of balances and bills over 40,000 meters raised the server's
+  peak from 2.6 GB to 5.6 GB; they now raise it from 2.4 GB to 3.3 GB, in 71 s where they took
+  73 s:
+  - The threads of a scan add to one table of the cells' sums, in parts behind locks of
+    their own, instead of a table of every cell each: 8.2 million band totals were 131 MB a
+    thread, 1.6 GB on twelve.
+  - The totals the kernels of a rule fetch together are read at most a million at a time:
+    a read holds a few tables of its cells while it lasts, and 8.3 million in one read held
+    2.3 GB of them at once.
+  - The slices that work out more than 65,536 of those totals at once are not kept besides
+    (the kernels keep the values): each group held its cells, tables and sums, 0.7 GB, while
+    the next was worked out, and the last one after the query. Those of fewer are kept, to
+    be brought up to date after a write.
+  - The totals the kernels fetched are kept by their address packed into 64 bits where the
+    cube's ids fit (285 MB for 13 million, about 700 MB boxed).
+  - The rule cells and totals a kernel remembers are capped at what fills a table, not at a
+    power of two: one entry more doubled it, 86 MB a thread where it is 43 MB now.
+
 ## 0.9.0-beta.21
 
 ### Fixed
