@@ -738,7 +738,12 @@ fn totals_the_kernels_fetch_leave_no_slices_kept() {
         let db = open();
         let (items, months) = priced_stock(&db, items);
         let want: f64 = (0..items).filter(|i| i % months + 1 == months).map(|i| ((i + 1) * 2) as f64).sum();
+        let _ = saltydb_core::rules::stats::take();
         assert_eq!(num(&db, "Stock", &["All", "m12", "bal"]), want);
+        // (Nor are the totals fetched copied into the kernels' sums: one an
+        // item and month.)
+        let s = saltydb_core::rules::stats::take();
+        assert!(s.kernel_sums < (items * months / 10) as u64, "{items} items: {s:?}");
         let model = db.model();
         let parts = model.cube("Usage").unwrap().kept_parts();
         let slices = parts.iter().find(|(k, _)| *k == "slices").unwrap().1;

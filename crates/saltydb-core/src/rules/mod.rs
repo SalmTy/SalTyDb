@@ -81,6 +81,9 @@ pub mod stats {
         /// Rule cells and totals a kernel found among those earlier kernels
         /// of the cube left with it.
         pub kernel_kept_hits: u64,
+        /// Totals kernels held in their sums when they were done (a total
+        /// fetched for them is read where the fetch keeps it, not copied).
+        pub kernel_sums: u64,
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,

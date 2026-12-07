@@ -41,7 +41,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ### Less memory
 
 - Rules: year-to-date totals of balances and bills over 40,000 meters raised the server's
-  peak from 2.6 GB to 5.6 GB; they now raise it from 2.4 GB to 3.3 GB, in 71 s where they took
+  peak from 2.6 GB to 5.6 GB; they now raise it from 2.4 GB to 3.0 GB, in 66 s where they took
   73 s:
   - The threads of a scan add to one table of the cells' sums, in parts behind locks of
     their own, instead of a table of every cell each: 8.2 million band totals were 131 MB a
@@ -57,6 +57,12 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
     cube's ids fit (285 MB for 13 million, about 700 MB boxed).
   - The rule cells and totals a kernel remembers are capped at what fills a table, not at a
     power of two: one entry more doubled it, 86 MB a thread where it is 43 MB now.
+  - The rule cells and totals a kernel remembers, and those a cube keeps for the next, are
+    kept by their address packed into 64 bits where the cube's ids fit: 17 bytes a slot
+    where an address of six elements took 41 (the kernels held 527 MB of rule cells and
+    369 MB of totals between them).
+  - A total the kernels fetched is read where the fetch keeps it, not copied into each
+    kernel's own totals besides.
 
 ## 0.9.0-beta.21
 

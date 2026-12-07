@@ -645,6 +645,18 @@ impl<'a> KernelTables<'a> {
         MemoKey::of(coords)
     }
 
+    /// The address a rule cell or total is kept under in the kernels' tables.
+    #[inline]
+    pub(super) fn cell_key(&self, coords: &[ElementId]) -> CellKey {
+        if let Some(p) = &self.packing64 {
+            let (k, over) = p.pack(coords);
+            if !over {
+                return CellKey::Packed(k as u64);
+            }
+        }
+        CellKey::Wide(self.memo_key(coords))
+    }
+
     pub(super) fn eval(&self, expr: &CExpr, coords: &[ElementId]) -> Option<RV> {
         let compiled = self.compiled?;
         let ctx =
@@ -727,6 +739,77 @@ impl MemoKey {
         } else {
             MemoKey::Large(coords.into())
         }
+    }
+}
+
+/// A rule cell's or a total's address as a kernel's tables keep it: packed
+/// into 64 bits where the cube's ids fit (a slot of 17 bytes, where an
+/// address of six elements in the key itself took 41: the kernels of a year
+/// of balances held 527 MB of rule cells and 369 MB of totals so), else a
+/// `MemoKey` (see `KernelTables::cell_key`).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum CellKey {
+    Packed(u64),
+    Wide(MemoKey),
+}
+
+/// Values by `CellKey`, the packed ones in a table of their own.
+#[derive(Clone, Default)]
+pub(super) struct CellMap<V> {
+    pub(super) packed: FxHashMap<u64, V>,
+    pub(super) wide: FxHashMap<MemoKey, V>,
+}
+
+impl<V: Copy> CellMap<V> {
+    pub(super) fn get(&self, k: &CellKey) -> Option<V> {
+        match k {
+            CellKey::Packed(p) => self.packed.get(p),
+            CellKey::Wide(w) => self.wide.get(w),
+        }
+        .copied()
+    }
+
+    pub(super) fn contains(&self, k: &CellKey) -> bool {
+        match k {
+            CellKey::Packed(p) => self.packed.contains_key(p),
+            CellKey::Wide(w) => self.wide.contains_key(w),
+        }
+    }
+
+    pub(super) fn insert(&mut self, k: CellKey, v: V) {
+        match k {
+            CellKey::Packed(p) => self.packed.insert(p, v),
+            CellKey::Wide(w) => self.wide.insert(w, v),
+        };
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.packed.len() + self.wide.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.packed.is_empty() && self.wide.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.packed.clear();
+        self.wide.clear();
+    }
+
+    pub(super) fn into_entries(self) -> impl Iterator<Item = (CellKey, V)> {
+        let packed = self.packed.into_iter().map(|(k, v)| (CellKey::Packed(k), v));
+        packed.chain(self.wide.into_iter().map(|(k, v)| (CellKey::Wide(k), v)))
+    }
+
+    /// The bytes its tables hold, for addresses of `arity` elements (an
+    /// address of more than six that does not pack is on the heap).
+    pub(super) fn bytes(&self, arity: usize) -> usize {
+        use crate::heap::{boxed, map};
+        let large = match arity > 6 {
+            true => self.wide.keys().filter(|key| matches!(key, MemoKey::Large(_))).count(),
+            false => 0,
+        };
+        map(&self.packed) + map(&self.wide) + boxed::<ElementId>(large, arity)
     }
 }
 
@@ -823,7 +906,7 @@ pub(super) struct Kernel<'a> {
     pub(super) dims: &'a [Arc<Dimension>],
     pub(super) view: crate::store::StoreView<'a>,
     /// Rule cells remembered (current and previous generation).
-    pub(super) memo: std::cell::RefCell<[FxHashMap<MemoKey, f64>; 2]>,
+    pub(super) memo: std::cell::RefCell<[CellMap<f64>; 2]>,
     pub(super) memo_len: Cell<usize>,
     /// The cells of statements that read their own cube by name,
     /// remembered apart: a balance carried forward is its opening (the
@@ -834,16 +917,15 @@ pub(super) struct Kernel<'a> {
     /// had worked out more than a cube keeps left nothing: the closing
     /// balance of 40,000 meters at each of twelve months walked the chain
     /// back four years twelve times, 80 s each.
-    pub(super) chain: std::cell::RefCell<FxHashMap<MemoKey, f64>>,
+    pub(super) chain: std::cell::RefCell<CellMap<f64>>,
     /// Rule cells evaluated (a clock: a cell that read others is remembered).
     pub(super) reads: Cell<u64>,
     /// A rule led back to itself: nothing more is evaluated here.
     pub(super) gave_up: Cell<bool>,
     /// Consolidated cells summed so far (a rule reading a total reads the
     /// same total for every leaf).
-    /// (Keyed as the memo is: an address of up to six elements in the key
-    /// itself, not boxed: memory audit 8.)
-    pub(super) sums: std::cell::RefCell<FxHashMap<MemoKey, f64>>,
+    /// (Keyed as the memo is, not boxed: memory audit 8.)
+    pub(super) sums: std::cell::RefCell<CellMap<f64>>,
     /// Where each stored-cell reference of the rules last found its cell:
     /// leaves are evaluated in key order, so the next one is near.
     pub(super) cursors: std::cell::RefCell<FxHashMap<usize, crate::store::ReadCursor>>,
@@ -853,7 +935,7 @@ pub(super) struct Kernel<'a> {
     /// in each round every month's cell walked down its chain to the first
     /// month still waiting for what it used, 37 million links for 172,800
     /// cells, 8 s.)
-    pub(super) waiting: std::cell::RefCell<FxHashSet<MemoKey>>,
+    pub(super) waiting: std::cell::RefCell<CellMap<()>>,
     /// Which cursor stored leaves are read through now (the leaves under a
     /// total are read in a run of their own, apart from the leaves being
     /// evaluated).
@@ -890,96 +972,55 @@ pub(super) struct Kernel<'a> {
 /// after its total took 0.46 s, the source 0.05).
 pub(super) struct KeptCells {
     pub(super) key: (u64, u64, u64),
-    pub(super) memo: Shards<MemoKey>,
-    pub(super) sums: Shards<MemoKey>,
+    pub(super) memo: Shards,
+    pub(super) sums: Shards,
     pub(super) len: std::sync::atomic::AtomicUsize,
     /// The cells of statements that read their own cube by name (see
     /// `Kernel::chain`), kept when the others are started afresh.
-    pub(super) chain: Arc<Shards<MemoKey>>,
+    pub(super) chain: Arc<Shards>,
     pub(super) chain_len: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The cells rule kernels left with a cube (see `Cube::with_kernel_cells`):
-/// the bytes they hold, for cells of `arity` elements. (An address
-/// of more than six elements that does not pack is a key on the heap of its
-/// own: those are counted, one shard at a time.)
+/// the bytes they hold, for cells of `arity` elements.
 pub(crate) fn kept_cells_bytes(slot: &Option<Box<dyn std::any::Any + Send>>, arity: usize) -> usize {
-    use crate::heap::{boxed, map};
     slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).map_or(0, |k| {
-        let memo: usize = k
-            .memo
-            .0
-            .iter()
-            .map(|m| {
-                let m = m.read();
-                let large = match arity > 6 {
-                    true => m.keys().filter(|key| matches!(key, MemoKey::Large(_))).count(),
-                    false => 0,
-                };
-                map(&m) + boxed::<ElementId>(large, arity)
-            })
-            .sum();
-        let sums: usize = k
-            .sums
-            .0
-            .iter()
-            .map(|m| {
-                let m = m.read();
-                let large = match arity > 6 {
-                    true => m.keys().filter(|key| matches!(key, MemoKey::Large(_))).count(),
-                    false => 0,
-                };
-                map(&m) + boxed::<ElementId>(large, arity)
-            })
-            .sum();
-        let chain: usize = k
-            .chain
-            .0
-            .iter()
-            .map(|m| {
-                let m = m.read();
-                let large = match arity > 6 {
-                    true => m.keys().filter(|key| matches!(key, MemoKey::Large(_))).count(),
-                    false => 0,
-                };
-                map(&m) + boxed::<ElementId>(large, arity)
-            })
-            .sum();
-        std::mem::size_of::<KeptCells>() + memo + sums + chain
+        let held = |s: &Shards| s.0.iter().map(|m| m.read().bytes(arity)).sum::<usize>();
+        std::mem::size_of::<KeptCells>() + held(&k.memo) + held(&k.sums) + held(&k.chain)
     })
 }
 
 /// A map read and added to by several threads, in parts by hash.
-pub(super) struct Shards<K>(pub(super) [RwLock<FxHashMap<K, f64>>; KEPT_SHARDS]);
+pub(super) struct Shards(pub(super) [RwLock<CellMap<f64>>; KEPT_SHARDS]);
 
 pub(super) const KEPT_SHARDS: usize = 16;
 
-impl<K: std::hash::Hash + Eq> Shards<K> {
+impl Shards {
     pub(super) fn new() -> Self {
-        Shards(std::array::from_fn(|_| RwLock::new(FxHashMap::default())))
+        Shards(std::array::from_fn(|_| RwLock::new(CellMap::default())))
     }
 
-    pub(super) fn shard<Q: std::hash::Hash + ?Sized>(k: &Q) -> usize {
+    pub(super) fn shard(k: &CellKey) -> usize {
         let mut h = rustc_hash::FxHasher::default();
-        k.hash(&mut h);
+        std::hash::Hash::hash(k, &mut h);
         (std::hash::Hasher::finish(&h) >> 59) as usize % KEPT_SHARDS
     }
 
-    pub(super) fn get<Q: std::hash::Hash + Eq + ?Sized>(&self, k: &Q) -> Option<f64>
-    where
-        K: std::borrow::Borrow<Q>,
-    {
-        self.0[Self::shard(k)].read().get(k).copied()
+    pub(super) fn get(&self, k: &CellKey) -> Option<f64> {
+        self.0[Self::shard(k)].read().get(k)
     }
 
-    pub(super) fn extend(&self, items: impl IntoIterator<Item = (K, f64)>) {
-        let mut parts: [Vec<(K, f64)>; KEPT_SHARDS] = std::array::from_fn(|_| Vec::new());
+    pub(super) fn extend(&self, items: impl IntoIterator<Item = (CellKey, f64)>) {
+        let mut parts: [Vec<(CellKey, f64)>; KEPT_SHARDS] = std::array::from_fn(|_| Vec::new());
         for (k, v) in items {
             parts[Self::shard(&k)].push((k, v));
         }
         for (shard, part) in self.0.iter().zip(parts) {
             if !part.is_empty() {
-                shard.write().extend(part);
+                let mut shard = shard.write();
+                for (k, v) in part {
+                    shard.insert(k, v);
+                }
             }
         }
     }
@@ -1019,6 +1060,10 @@ impl Drop for Kernel<'_> {
         if self.kept_hits.get() > 0 {
             stats::bump(|s| s.kernel_kept_hits += self.kept_hits.get());
         }
+        let summed = self.sums.borrow().len() as u64;
+        if summed > 0 {
+            stats::bump(|s| s.kernel_sums += summed);
+        }
         let Some(key) = self.kept else { return };
         if !self.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -1051,14 +1096,14 @@ impl Drop for Kernel<'_> {
         });
         if fits {
             shared.len.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            shared.memo.extend(memo.into_iter().chain(older));
-            shared.sums.extend(sums);
+            shared.memo.extend(memo.into_entries().chain(older.into_entries()));
+            shared.sums.extend(sums.into_entries());
         }
         if !chain.is_empty()
             && shared.chain_len.fetch_add(chain.len(), std::sync::atomic::Ordering::Relaxed) + chain.len()
                 <= KEPT_CHAIN_CELLS
         {
-            shared.chain.extend(chain);
+            shared.chain.extend(chain.into_entries());
         }
     }
 }
@@ -1224,7 +1269,7 @@ impl<'a> Kernel<'a> {
         if sums.len() >= KERNEL_MEMO_CELLS {
             sums.clear();
         }
-        sums.insert(MemoKey::of(coords), v);
+        sums.insert(self.tables.cell_key(coords), v);
     }
 }
 
@@ -1267,7 +1312,7 @@ impl<'a> Kernel<'a> {
                 slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).filter(|c| c.key == key).cloned()
             })
         });
-        let (memo, memo_len, sums): ([FxHashMap<MemoKey, f64>; 2], usize, FxHashMap<MemoKey, f64>) = Default::default();
+        let (memo, memo_len, sums): ([CellMap<f64>; 2], usize, CellMap<f64>) = Default::default();
         // (The clock starts past 0 when cells are remembered: they are looked up.)
         let reads = u64::from(shared.is_some());
         Kernel {
@@ -1363,8 +1408,8 @@ impl<'a> Kernel<'a> {
     /// The value of a consolidated cell: its leaves (rules included) with
     /// their weights, summed once per cell.
     pub(super) fn consolidated(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> Option<f64> {
-        let key = MemoKey::of(coords);
-        if let Some(v) = self.sums.borrow().get(&key).copied().or_else(|| self.shared_hit(|s| s.sums.get(&key))) {
+        let key = self.tables.cell_key(coords);
+        if let Some(v) = self.sums.borrow().get(&key).or_else(|| self.shared_hit(|s| s.sums.get(&key))) {
             return Some(v);
         }
         if let Some(v) = self.given(all, coords, depth)? {
@@ -1399,8 +1444,9 @@ impl<'a> Kernel<'a> {
             if self.tables.as_was || !self.tables.local {
                 return None;
             }
+            // (Not copied into the sums: the kernels of a year of balances
+            // held 369 MB of totals so, most of them a second copy of these.)
             if let Some(v) = self.tables.fetched.read().get(self.tables.packing64.as_ref(), coords) {
-                self.keep_sum(coords, v);
                 return Some(v);
             }
             if all.defer && self.compiled.is_some() && self.large_read.get() >= KERNEL_FETCH_AFTER {
@@ -1560,14 +1606,14 @@ impl<'a> Kernel<'a> {
         // the shared one, under its lock, to find nothing.)
         if self.reads.get() > 0 && !s.settled {
             let memo = self.memo.borrow();
-            let key = self.tables.memo_key(coords);
+            let key = self.tables.cell_key(coords);
             let found = if s.chained {
-                self.chain.borrow().get(&key).copied().or_else(|| self.shared_hit(|s| s.chain.get(&key)))
+                self.chain.borrow().get(&key).or_else(|| self.shared_hit(|s| s.chain.get(&key)))
             } else {
                 None
             };
             if let Some(v) = found
-                .or_else(|| memo[0].get(&key).or_else(|| memo[1].get(&key)).copied())
+                .or_else(|| memo[0].get(&key).or_else(|| memo[1].get(&key)))
                 .or_else(|| self.shared_hit(|s| s.memo.get(&key)))
             {
                 return Some(v);
@@ -1576,7 +1622,7 @@ impl<'a> Kernel<'a> {
         if all.defer
             && !s.settled
             && !self.waiting.borrow().is_empty()
-            && self.waiting.borrow().contains(&self.tables.memo_key(coords))
+            && self.waiting.borrow().contains(&self.tables.cell_key(coords))
         {
             all.deferred.set(true);
             return None;
@@ -1620,11 +1666,11 @@ impl<'a> Kernel<'a> {
             if waiting.len() >= KERNEL_MEMO_CELLS {
                 waiting.clear();
             }
-            waiting.insert(self.tables.memo_key(coords));
+            waiting.insert(self.tables.cell_key(coords), ());
         }
         let v = v?;
         if self.reads.get() > before && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
-            self.chain.borrow_mut().insert(self.tables.memo_key(coords), v);
+            self.chain.borrow_mut().insert(self.tables.cell_key(coords), v);
         } else if self.reads.get() > before {
             let mut memo = self.memo.borrow_mut();
             if self.memo_len.get() >= KERNEL_MEMO_CELLS {
@@ -1632,7 +1678,7 @@ impl<'a> Kernel<'a> {
                 memo[0].clear();
                 self.memo_len.set(0);
             }
-            memo[0].insert(self.tables.memo_key(coords), v);
+            memo[0].insert(self.tables.cell_key(coords), v);
             self.memo_len.set(self.memo_len.get() + 1);
         }
         Some(v)
@@ -2120,5 +2166,37 @@ mod tests {
         assert_eq!(close(12), through(12));
         let s = stats::take();
         assert!(s.kernel_kept_hits >= items as u64, "{s:?}");
+        // Kept by addresses packed into 64 bits (the cube's ids fit them).
+        let model = db.model();
+        let (packed, wide) = model.cube("Stock").unwrap().with_kernel_cells(|slot| {
+            let kept = slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).unwrap();
+            let count = |f: fn(&CellMap<f64>) -> usize| kept.chain.0.iter().map(|m| f(&m.read())).sum::<usize>();
+            (count(|m| m.packed.len()), count(|m| m.wide.len()))
+        });
+        assert!(packed >= items && wide == 0, "{packed} packed, {wide} not");
+    }
+
+    /// Packed addresses and the others are kept apart and found again.
+    #[test]
+    fn cell_maps_keep_packed_and_wide_addresses_apart() {
+        let mut m: CellMap<f64> = CellMap::default();
+        m.insert(CellKey::Packed(7), 1.0);
+        m.insert(CellKey::Wide(MemoKey::of(&[7])), 2.0);
+        m.insert(CellKey::Wide(MemoKey::of(&[1, 2, 3, 4, 5, 6, 7])), 3.0);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.get(&CellKey::Packed(7)), Some(1.0));
+        assert_eq!(m.get(&CellKey::Wide(MemoKey::of(&[7]))), Some(2.0));
+        assert!(m.contains(&CellKey::Wide(MemoKey::of(&[1, 2, 3, 4, 5, 6, 7]))));
+        assert!(!m.contains(&CellKey::Packed(8)));
+        m.insert(CellKey::Packed(7), 4.0);
+        assert_eq!((m.len(), m.get(&CellKey::Packed(7))), (3, Some(4.0)));
+        let shards = Shards::new();
+        shards.extend(m.clone().into_entries());
+        assert_eq!(shards.get(&CellKey::Packed(7)), Some(4.0));
+        assert_eq!(shards.get(&CellKey::Wide(MemoKey::of(&[1, 2, 3, 4, 5, 6, 7]))), Some(3.0));
+        assert_eq!(shards.0.iter().map(|s| s.read().len()).sum::<usize>(), 3);
+        assert!(m.bytes(7) > m.bytes(1), "a key of seven positions is on the heap");
+        m.clear();
+        assert!(m.is_empty() && m.get(&CellKey::Packed(7)).is_none());
     }
 }
