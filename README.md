@@ -107,8 +107,8 @@ Why it is faster:
 
 Every figure above comes from tests in this repository or from the measurement tools beside it;
 timings are wall-clock on a 6-core laptop and vary by 25–30% from run to run. The performance
-baseline (`tools/perf`) re-runs 73 measurement tests, tracks 1,899 figures and fails a change
-that does more than 10% more work on any of its 625 work counters.
+baseline (`tools/perf`) re-runs 73 measurement tests, tracks 1,924 figures and fails a change
+that does more than 10% more work on any of its 650 work counters.
 
 ## TM1 and SalTyDB
 
@@ -178,7 +178,7 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 
 | | |
 | --- | --- |
-| **1674 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 57,000 lines of integration tests beside the unit tests in the code |
+| **1675 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 57,000 lines of integration tests beside the unit tests in the code |
 | **4,880 REST contract steps** | 49 blackbox scenarios replayed request by request against a fresh server, each with an exact expected status and body; 41 of them (4,604 steps) have expectations recorded from the reference server, not from SalTyDB |
 | **15 comparison models** | whole synthetic models built the same on the reference server and here, their answers compared one by one: a planning model, a generated stress model, a supply chain, a loan book of cohorts, a hotel's nights and bookings, a subscription business, an electricity network settled meter by meter, three built around the rules of a ledger and its cash-flow metrics, and five around asset, lease, reconciliation and tax rules. Each audit pass adds a new one |
 | **Crash and recovery** | torn log tails, failed writes after the cells went in, checkpoints interrupted half way, damaged files, recovery from the log and from checkpoints, verified backups taken under concurrent writes |

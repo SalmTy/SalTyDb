@@ -1496,6 +1496,22 @@ pub(super) fn against_constant(e: &CExpr) -> Option<(&CExpr, Op, f64)> {
 /// is infinite (an error cell); zero over zero is zero here (the reference
 /// gives an error, but only in cells its feeders reach, which a zero
 /// numerator does not).
+/// `l * r` of the rules: 0 when either factor is, an error cell (an
+/// infinity or NaN) times 0 included. A product is non-zero only where
+/// both factors are, which is the cells sparsity finds for it (`inter`);
+/// the reference server gives an error cell there, but only where its
+/// feeders reach, which a factor of 0 does not. (So a bill's rate,
+/// looked up through a key put together from text cells, is not looked
+/// up for the meters with no energy to price: 1.9 million lookups a year
+/// of balances carried forward asked for.)
+pub(super) fn times(l: f64, r: f64) -> f64 {
+    if l == 0.0 || r == 0.0 {
+        0.0
+    } else {
+        l * r
+    }
+}
+
 pub(super) fn divide(l: f64, r: f64) -> f64 {
     if r == 0.0 && l == 0.0 {
         0.0

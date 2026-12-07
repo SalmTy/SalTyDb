@@ -7,6 +7,14 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ## Unreleased
 
 ### Faster
+- Rules: a product with a factor of 0 is 0 without the other factor worked out when it comes
+  second, and a factor still being fetched no longer has a second factor that the general
+  evaluation answers worked out beside it. A bill's rate, looked up through a key put together
+  from text cells, was looked up for every meter with no energy to price: year-to-date totals of
+  balances and bills over 40,000 meters, 149 s to 73 s; the closing balances of the first 2,000
+  meters, 7.5 s to 4.0 s. An error cell times 0 is now 0 in either order (it was an error cell
+  when it came first), a deliberate deviation listed in the compatibility notes.
+
 - Rules: a statement for leaves that names one element and hands no cell on (`['Budget'] = N:
   STET;`) leaves the statements after it none of that element's cells, so they no longer list
   them as cells that can hold something. A report's top cell over two versions of every meter

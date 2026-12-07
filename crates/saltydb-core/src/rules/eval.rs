@@ -761,12 +761,23 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                 }
                 return Ok(RV::Num(f64::from(u8::from(sub!(ctx, b).num() != 0.0))));
             }
+            // A product with a factor of 0 is 0, the other factor not
+            // worked out when it is the second (see `times`). Not while the
+            // cells of other nodes are being noted: they read as empty then,
+            // and the other factor's cells are wanted too.
+            if *op == Op::Mul {
+                let l = sub!(ctx, a).num();
+                if l == 0.0 && !super::remote::collecting() {
+                    return Ok(RV::Num(0.0));
+                }
+                return Ok(RV::Num(times(l, sub!(ctx, b).num())));
+            }
             let (l, r) = (sub!(ctx, a), sub!(ctx, b));
             let bool_num = |b: bool| RV::Num(f64::from(u8::from(b)));
             match op {
                 Op::Add => RV::Num(l.num() + r.num()),
                 Op::Sub => RV::Num(l.num() - r.num()),
-                Op::Mul => RV::Num(l.num() * r.num()),
+                Op::Mul => unreachable!("above"),
                 Op::Div => RV::Num(divide(l.num(), r.num())),
                 Op::SafeDiv => {
                     let d = r.num();

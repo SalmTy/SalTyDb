@@ -57,8 +57,10 @@ checkpointed and replicated like other model changes.
   (`'3 -8'`, `'1.2.3'`) give an infinite or NaN value: an **error cell**, shown empty, that poisons
   every consolidation holding it (the total shows empty too) and every rule reading it;
   comparisons see it as the infinity it is and `ISUND` is 1 for it. `\` gives 0 over zero, an
-  unknown element, cube or attribute reads as 0, and `NUMBR` of text without a number is 0. Zero
-  over zero is 0 here (the reference gives an error cell, but only where its feeders reach, which
+  unknown element, cube or attribute reads as 0, and `NUMBR` of text without a number is 0. A
+  product with a factor of 0 is 0, an error cell for the other factor included, and the factor
+  after a 0 is not worked out (`['Energy'] * DB('Rates', ...)` looks up no rate where there is no
+  energy). Zero over zero is 0 here (the reference gives an error cell, but only where its feeders reach, which
   a zero numerator does not), so sparsity stays exact.
 * **Circular references** (a cell whose rule leads back to the cell itself) are error cells as
   well, as on the reference server: the read succeeds and the cells of the cycle, and every total

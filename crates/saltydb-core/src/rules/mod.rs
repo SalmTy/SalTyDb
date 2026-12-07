@@ -81,6 +81,9 @@ pub mod stats {
         /// Rule cells and totals a kernel found among those earlier kernels
         /// of the cube left with it.
         pub kernel_kept_hits: u64,
+        /// Sub-expressions kernels had the general evaluation work out
+        /// (`Kernel::foreign`).
+        pub kernel_foreign: u64,
         /// Sparsity sets brought up to date from the cells changed since
         /// they were computed.
         pub nonzero_updates: u64,

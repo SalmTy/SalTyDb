@@ -1628,6 +1628,7 @@ impl<'a> Kernel<'a> {
         if let Some(v) = at.and_then(|at| self.foreign_values.borrow().get(&at).copied()) {
             return Some(v);
         }
+        stats::bump(|s| s.kernel_foreign += 1);
         let v = match self.tables.eval(e, coords)? {
             RV::Num(n) => n,
             _ => return None,
@@ -1781,10 +1782,22 @@ impl<'a> Kernel<'a> {
             }
             CExpr::Bin(op, a, b) => {
                 let l = self.expr(all, a, coords, depth);
+                // (A factor of 0: see `times`.)
+                if *op == Op::Mul && l == Some(0.0) && !super::remote::collecting() {
+                    return Some(0.0);
+                }
                 // Totals still to be fetched on the left: the right asks for
                 // its own in the same round (one round per total read, a
-                // margin of a dozen totals ran out of rounds).
-                if l.is_none() && all.deferred.get() {
+                // margin of a dozen totals ran out of rounds). Not what the
+                // general evaluation answers, which asks for none and would
+                // be worked out for nothing: a factor of 0 on the left, once
+                // fetched, leaves it unread. (A bill's rates, looked up
+                // through a key of text cells, were looked up for every meter
+                // of every month while the energy priced was being fetched.)
+                if l.is_none()
+                    && all.deferred.get()
+                    && !self.tables.foreign.contains_key(&(std::ptr::from_ref(&**b) as usize))
+                {
                     let _ = self.expr(all, b, coords, depth);
                 }
                 let (l, r) = (l?, self.expr(all, b, coords, depth)?);
@@ -1801,7 +1814,7 @@ impl<'a> Kernel<'a> {
                     Op::Ge => truth(l >= r),
                     Op::Add => l + r,
                     Op::Sub => l - r,
-                    Op::Mul => l * r,
+                    Op::Mul => times(l, r),
                     Op::Div => divide(l, r),
                     Op::SafeDiv => {
                         if r == 0.0 {
