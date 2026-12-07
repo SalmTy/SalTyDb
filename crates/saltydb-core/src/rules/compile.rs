@@ -413,6 +413,12 @@ pub(super) struct CStmt {
     /// the statement leave a cell of its area to the statements after it
     /// or to the stored value.
     pub(super) passes: bool,
+    /// Whether every leaf of its area is its own: a statement for leaves,
+    /// naming one position, that hands no cell on (no `CONTINUE`; `STET`
+    /// leaves the cell as stored, which is no later statement's either).
+    /// The statements after it then have none of those cells (see
+    /// `nonzero_keys_uncached`).
+    pub(super) takes_all: bool,
     /// Whether a kernel works a leaf of the statement out from stored
     /// cells, values per element and numbers alone (see `settled`): such a
     /// leaf is never remembered, and is not looked for among those that are.
@@ -1343,6 +1349,23 @@ fn at_zero(e: &CExpr, own: Option<&NameKey>) -> Option<Support> {
     Some(union(cells, Support::Pred { positions, expr: Arc::new(rest), cells: reads }))
 }
 
+/// Whether an expression can give `CONTINUE`.
+fn continues(e: &CExpr) -> bool {
+    match e {
+        CExpr::Continue => true,
+        CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => continues(x),
+        CExpr::Bin(_, a, b) => continues(a) || continues(b),
+        CExpr::Db(c, args) => continues(c) || args.iter().any(continues),
+        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(continues),
+        CExpr::Num(_)
+        | CExpr::Str(_)
+        | CExpr::Cell(..)
+        | CExpr::DimElem(_)
+        | CExpr::ConsolidateChildren(_)
+        | CExpr::Stet => false,
+    }
+}
+
 /// Whether an expression reads the cube `own` through `DB` by its name.
 fn reads_by_name(e: &CExpr, own: &NameKey) -> bool {
     match e {
@@ -1755,9 +1778,11 @@ pub(super) fn compile_statements(
             passes,
             settled: false,
             chained: false,
+            takes_all: false,
             line: s.line,
         });
         let chained = reads_by_name(&expr, &own);
+        let takes_all = area.len() == 1 && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf) && !continues(&expr);
         out.push(CStmt {
             area,
             qualifier: s.qualifier.clone(),
@@ -1769,6 +1794,7 @@ pub(super) fn compile_statements(
             passes,
             settled: false,
             chained,
+            takes_all,
             line: s.line,
         });
         out.extend(keeps_text);

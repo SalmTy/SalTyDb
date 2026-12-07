@@ -658,3 +658,39 @@ fn small_totals_of_leaves_that_wait_for_totals_are_read_together() {
     assert!(s.kernel_walked < 1_500, "{s:?}");
     assert_eq!(num(&db, "R", &["7", "x"]), 16.0);
 }
+
+/// A statement that takes every leaf of its area (`['B'] = N: STET;`)
+/// leaves the statements after it none of those cells: their candidates
+/// are not listed there. (The bills of 40,000 meters over the forecast and
+/// the budget listed 1.9M cells of the budget, which a statement before
+/// the bill keeps as stored: 7.3 s for nothing.)
+#[test]
+fn cells_a_statement_before_takes_whole_are_not_listed_after_it() {
+    let db = open();
+    let mut items = String::from("All:C ");
+    let mut edges = String::new();
+    for i in 0..2000 {
+        items.push_str(&format!("i{i} "));
+        edges.push_str(&format!("All>i{i} "));
+    }
+    dim(&db, "I", &items, &edges);
+    dim(&db, "V", "Both:C A B", "Both>A Both>B");
+    dim(&db, "M", "v x", "");
+    cube(&db, "C", &["V", "I", "M"]);
+    // Every item holds something in B, one in a hundred in A.
+    for i in 0..2000 {
+        put(&db, "C", &["B", &format!("i{i}"), "v"], 1.0);
+        if i % 100 == 0 {
+            put(&db, "C", &["A", &format!("i{i}"), "v"], 3.0);
+        }
+    }
+    rules(&db, "C", "['B'] = N: STET;\n['x'] = N: ROUNDP(['v'] * 2.004, 0);\n['x', 'A', 'i0'] = N: 99;");
+    let _ = saltydb_core::rules::stats::take();
+    // B's x is as stored (none); A's is 6 for each of 20 items.
+    assert_eq!(num(&db, "C", &["Both", "All", "x"]), 120.0);
+    let s = saltydb_core::rules::stats::take();
+    assert!(s.nonzero_keys < 1_000, "B's 2,000 items are not listed for x: {s:?}");
+    // A statement that may hand a cell on takes nothing whole.
+    rules(&db, "C", "['B'] = N: IF(['v'] > 5, STET, CONTINUE);\n['x'] = N: ROUNDP(['v'] * 2.004, 0);");
+    assert_eq!(num(&db, "C", &["Both", "All", "x"]), 120.0 + 2000.0 * 2.0);
+}

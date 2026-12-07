@@ -7,6 +7,11 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ## Unreleased
 
 ### Faster
+- Rules: a statement for leaves that names one element and hands no cell on (`['Budget'] = N:
+  STET;`) leaves the statements after it none of that element's cells, so they no longer list
+  them as cells that can hold something. A report's top cell over two versions of every meter
+  for 60 months listed 1.9 million cells of a version no statement after it is asked for: 52 s
+  to 37 s.
 
 - Rules: a rule that reads small totals of another cube whose leaves are themselves worked out
   from totals of a third has those totals read together, from the cells that can hold

@@ -300,7 +300,8 @@ pub(super) fn nonzero_keys_uncached(
     let stored = if delta { added_keys(cube, region) } else { stored_keys(cube, dims, region) };
     let Some(compiled) = compiled else { return Ok(Some(stored)) };
     let mut parts = vec![stored];
-    for s in compiled.overlapping(region).into_iter().map(|i| &compiled.statements[i as usize]) {
+    let overlapping = compiled.overlapping(region);
+    for (n, s) in overlapping.iter().map(|i| (*i as usize, &compiled.statements[*i as usize])) {
         if !matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf) {
             continue;
         }
@@ -323,6 +324,24 @@ pub(super) fn nonzero_keys_uncached(
             };
             empty |= allowed.is_empty();
             sub[*p] = Some(Arc::new(allowed));
+        }
+        // Less what a statement before it takes whole: `['Budget'] = N:
+        // STET;` before a bill leaves the bill no cell of the budget. (The
+        // bills of 40,000 meters over two versions listed 1.9M cells of
+        // the budget, 7.3 s, for a statement that is never asked for one.)
+        for e in overlapping.iter().map(|i| *i as usize).filter(|i| *i < n).map(|i| &compiled.statements[i]) {
+            let [(p, ids)] = e.area.as_slice() else { continue };
+            if !e.takes_all {
+                continue;
+            }
+            if let Some(r) = &sub[*p] {
+                if ids.iter().any(|i| r.contains(i)) {
+                    let left: FxHashSet<ElementId> =
+                        r.iter().copied().filter(|i| ids.binary_search(i).is_err()).collect();
+                    empty |= left.is_empty();
+                    sub[*p] = Some(Arc::new(left));
+                }
+            }
         }
         if empty {
             continue;
