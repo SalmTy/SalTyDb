@@ -910,7 +910,8 @@ pub(super) struct Kernel<'a> {
     /// Rule cells remembered (current and previous generation).
     pub(super) memo: std::cell::RefCell<[CellMap<f64>; 2]>,
     pub(super) memo_len: Cell<usize>,
-    /// The cells of statements that read their own cube by name,
+    /// The cells of chained statements (those that read their own cube by
+    /// name, and the others of their chain: see `CStmt::chained`),
     /// remembered apart: a balance carried forward is its opening (the
     /// month before's closing) and what the month adds, and the next total
     /// asked for needs every month's opening again where it needs none of
@@ -977,8 +978,8 @@ pub(super) struct KeptCells {
     pub(super) memo: Shards,
     pub(super) sums: Shards,
     pub(super) len: std::sync::atomic::AtomicUsize,
-    /// The cells of statements that read their own cube by name (see
-    /// `Kernel::chain`), kept when the others are started afresh.
+    /// The cells of chained statements (see `Kernel::chain`), kept when
+    /// the others are started afresh.
     pub(super) chain: Arc<Shards>,
     pub(super) chain_len: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1893,7 +1894,26 @@ impl<'a> Kernel<'a> {
             CExpr::Neg(x) => -self.expr(all, x, coords, depth)?,
             CExpr::Not(x) => f64::from(u8::from(self.expr(all, x, coords, depth)? == 0.0)),
             CExpr::Call(f, args) if f.kind == FuncKind::If && args.len() == 3 => {
-                let branch = if self.expr(all, &args[0], coords, depth)? != 0.0 { &args[1] } else { &args[2] };
+                let Some(test) = self.expr(all, &args[0], coords, depth) else {
+                    // A test waiting for totals still to be fetched: both
+                    // branches ask for theirs in the same round, as the
+                    // sides of an operator do, their values unused. (A
+                    // month's payment took the closing balance before it
+                    // when the month billed nothing: while the bill waited
+                    // for its energy, the months before were not gone into,
+                    // and the energy of each was asked for a round after
+                    // the next one's, 38 rounds, each working the bills out
+                    // again.)
+                    if all.deferred.get() {
+                        for b in &args[1..] {
+                            if !self.tables.foreign.contains_key(&(std::ptr::from_ref(b) as usize)) {
+                                let _ = self.expr(all, b, coords, depth);
+                            }
+                        }
+                    }
+                    return None;
+                };
+                let branch = if test != 0.0 { &args[1] } else { &args[2] };
                 self.expr(all, branch, coords, depth)?
             }
             // Numeric functions of numbers (found when the rules were
@@ -2179,6 +2199,53 @@ mod tests {
             (count(|m| m.packed.len()), count(|m| m.wide.len()))
         });
         assert!(packed >= items && wide == 0, "{packed} packed, {wide} not");
+    }
+
+    /// A closing balance that adds the month's movements to its opening,
+    /// which reads the closing of the month before by name, is a link of the
+    /// chain as the opening is: both are kept apart. What only reads the
+    /// chain (a flag on the closing) or what the chain only reads (a bill,
+    /// read by name a month later) is not.
+    #[test]
+    fn the_statements_on_the_way_round_a_chain_are_chained() {
+        use crate::{Database, DatabaseConfig, ElementType, Op};
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("Chained", dir.path());
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let add = |d: &str, n: &str| Op::AddElement {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            name: n.into(),
+            element_type: ElementType::Numeric,
+        };
+        let mut ops = vec![
+            Op::CreateDimension { name: "Item".into() },
+            Op::CreateDimension { name: "Month".into() },
+            Op::CreateDimension { name: "Figure".into() },
+            add("Item", "i0"),
+        ];
+        for m in ["m1", "m2", "m3"] {
+            ops.push(add("Month", m));
+        }
+        for f in ["open", "add", "bill", "paid", "close", "flag"] {
+            ops.push(add("Figure", f));
+        }
+        ops.push(Op::CreateCube {
+            name: "Ledger".into(),
+            dimensions: vec!["Item".into(), "Month".into(), "Figure".into()],
+        });
+        db.execute(ops).unwrap();
+        let model = db.model();
+        let cube = model.cube("Ledger").unwrap();
+        let rules = "['open'] = N: IF(DIMIX('Month', !Month) = 1, 0, DB('Ledger', !Item, DIMNM('Month', DIMIX('Month', !Month) - 1), 'close'));
+                     ['bill'] = N: ['add'] * 2;
+                     ['paid'] = N: IF(DIMIX('Month', !Month) = 1, 0, DB('Ledger', !Item, DIMNM('Month', DIMIX('Month', !Month) - 1), 'bill'));
+                     ['close'] = N: ['open'] + ['bill'] - ['paid'];
+                     ['flag'] = N: IF(['close'] > 10, 1, 0);";
+        let compiled = crate::rules::compile(rules, &model, cube).unwrap();
+        let chained: Vec<bool> = compiled.statements.iter().map(|s| s.chained).collect();
+        assert_eq!(chained, [true, false, true, true, false], "open, bill, paid, close, flag");
     }
 
     /// Packed addresses and the others are kept apart and found again.

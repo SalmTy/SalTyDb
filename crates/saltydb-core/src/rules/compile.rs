@@ -425,8 +425,9 @@ pub(super) struct CStmt {
     pub(super) settled: bool,
     /// Whether it reads its own cube by name (`DB('Ledger', ..)` in the
     /// rules of Ledger): a cell of another month, as a balance carried
-    /// forward reads the one before. The kernels keep such cells apart
-    /// (see `Kernel::chain`).
+    /// forward reads the one before; or leads round from one such to
+    /// another (see `mark_chains`). The kernels keep such cells apart (see
+    /// `Kernel::chain`).
     pub(super) chained: bool,
     pub(super) line: usize,
 }
@@ -1385,6 +1386,130 @@ fn reads_by_name(e: &CExpr, own: &NameKey) -> bool {
     }
 }
 
+/// An element of a cell of its own cube a statement reads, by position.
+#[derive(Clone, Copy)]
+enum Read {
+    /// One named.
+    Named(ElementId),
+    /// The cell's own.
+    Own,
+    /// One worked out (the month before): any.
+    Any,
+}
+
+/// The cells of its own cube an expression may read from a rule (not those
+/// read from the store alone), as the elements they are read at.
+fn own_reads(e: &CExpr, own: &NameKey, dims: &[Arc<Dimension>], out: &mut Vec<Vec<Read>>) {
+    match e {
+        CExpr::Cell(subst, how) if !how.plain => {
+            let mut at = vec![Read::Own; dims.len()];
+            for (p, id) in subst {
+                at[*p] = Read::Named(*id);
+            }
+            out.push(at);
+        }
+        CExpr::Db(cube, args) => {
+            if matches!(&**cube, CExpr::Str(n) if NameKey::new(n) == *own) && args.len() == dims.len() {
+                let at = args.iter().enumerate().map(|(i, a)| match a {
+                    CExpr::Str(n) => lookup(&dims[i], n).map_or(Read::Any, Read::Named),
+                    CExpr::DimElem(p) if *p == i => Read::Own,
+                    _ => Read::Any,
+                });
+                out.push(at.collect());
+            }
+            own_reads(cube, own, dims, out);
+            for a in args {
+                own_reads(a, own, dims, out);
+            }
+        }
+        CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => own_reads(x, own, dims, out),
+        CExpr::Bin(_, a, b) => {
+            own_reads(a, own, dims, out);
+            own_reads(b, own, dims, out);
+        }
+        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => {
+            for a in args {
+                own_reads(a, own, dims, out);
+            }
+        }
+        CExpr::Num(_)
+        | CExpr::Str(_)
+        | CExpr::Cell(..)
+        | CExpr::DimElem(_)
+        | CExpr::ConsolidateChildren(_)
+        | CExpr::Stet
+        | CExpr::Continue => {}
+    }
+}
+
+/// Marks as chained, besides the leaf statements that read their own cube
+/// by name, those on the way round from one of them back to one: a closing
+/// balance that adds a month's movements to `['Opening']` is read by the
+/// next month's opening by name, and is a link of the chain as much as the
+/// opening is. (It was remembered with the other rule cells, given up with
+/// them, and worked out again by every total read after the first: the
+/// closing balances of 40,000 meters took a round of fetched totals for
+/// each month they went back, 38 of them, the bills of every month worked
+/// out again in each.) A statement is taken to lead to another where a cell
+/// it reads can lie in the other's area.
+fn mark_chains(out: &mut [CStmt], dims: &[Arc<Dimension>], own: &NameKey) {
+    let leaf = |s: &CStmt| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf);
+    if !out.iter().any(|s| s.chained && leaf(s)) {
+        return;
+    }
+    let reads: Vec<Vec<Vec<Read>>> = out
+        .iter()
+        .map(|s| {
+            let mut r = Vec::new();
+            if leaf(s) {
+                own_reads(&s.expr, own, dims, &mut r);
+            }
+            r
+        })
+        .collect();
+    let leads = |from: usize, to: usize| {
+        let (s, t) = (&out[from], &out[to]);
+        leaf(t)
+            && reads[from].iter().any(|at| {
+                t.area.iter().all(|(p, ids)| match at[*p] {
+                    Read::Named(id) => ids.binary_search(&id).is_ok(),
+                    Read::Own => s
+                        .area
+                        .iter()
+                        .find(|(q, _)| q == p)
+                        .is_none_or(|(_, mine)| mine.iter().any(|e| ids.binary_search(e).is_ok())),
+                    Read::Any => true,
+                })
+            })
+    };
+    let n = out.len();
+    let edges: Vec<Vec<usize>> = (0..n).map(|i| (0..n).filter(|&j| leads(i, j)).collect()).collect();
+    let mut back: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, to) in edges.iter().enumerate() {
+        for &j in to {
+            back[j].push(i);
+        }
+    }
+    // Reached from a statement reading by name, and reaching one.
+    let reach = |next: &[Vec<usize>]| {
+        let mut seen: Vec<bool> = out.iter().map(|s| s.chained && leaf(s)).collect();
+        let mut stack: Vec<usize> = (0..n).filter(|&i| seen[i]).collect();
+        while let Some(i) = stack.pop() {
+            for &j in &next[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        seen
+    };
+    let (from, to) = (reach(&edges), reach(&back));
+    for (i, s) in out.iter_mut().enumerate() {
+        s.chained |= from[i] && to[i];
+    }
+}
+
 /// Whether a support holds a condition that reads cells (see `at_zero`):
 /// what it leaves changes with them, as no other condition does.
 pub(super) fn reads_cells(s: &Support) -> bool {
@@ -1827,6 +1952,7 @@ pub(super) fn compile_statements(
         mark_plain_cells(&mut s.expr, &areas, &dims);
         s.settled = settled(&s.expr);
     }
+    mark_chains(&mut out, &dims, &own);
     let leaf_rules = out.iter().any(|s| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf));
     let index = index_statements(&out);
     let cell_conditions = out.iter().any(|s| reads_cells(&s.support));

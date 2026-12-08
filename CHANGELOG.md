@@ -7,6 +7,16 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ## Unreleased
 
 ### Faster
+- Rules: an `IF` whose test waits for totals still to be fetched has the totals of both ways
+  on asked for in the same round, and the statements on the way round a chain (a closing balance
+  that adds a month's movements to its opening, which reads the closing before it by name) are
+  kept apart with it. A month's payment took the closing balance before it when the month
+  billed nothing: while the bill waited for its energy the months before were not gone into, so
+  each month back took a round of its own, 38 of them, each working the bills out again; and the
+  closing balances were given up with the other rule cells, to be worked out again by the next
+  total. Year-to-date totals of balances and bills over 40,000 meters, 65 s to 43 s, each bill
+  worked out once where it was three and a half times on average.
+
 - Rules: a product with a factor of 0 is 0 without the other factor worked out when it comes
   second, and a factor still being fetched no longer has a second factor that the general
   evaluation answers worked out beside it. A bill's rate, looked up through a key put together

@@ -84,6 +84,9 @@ pub mod stats {
         /// Totals kernels held in their sums when they were done (a total
         /// fetched for them is read where the fetch keeps it, not copied).
         pub kernel_sums: u64,
+        /// Rounds kernels went through the leaves of a block in, the totals
+        /// they asked for read between them.
+        pub kernel_rounds: u64,
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,

@@ -2019,6 +2019,7 @@ pub(super) fn kernel_rounds<'a>(
     let mut last_read = 0;
     for round in 0..KERNEL_FETCH_MOST {
         let defer = defers(round, last_read);
+        stats::bump(|s| s.kernel_rounds += 1);
         let part = |from: usize, slots: &mut [f64]| {
             let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
             for (n, slot) in slots.iter_mut().enumerate() {

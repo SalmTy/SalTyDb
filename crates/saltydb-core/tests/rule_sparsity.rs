@@ -1345,6 +1345,126 @@ fn stock_carried_through_months_reads_what_was_used_together() {
     assert!(st.nonzero_sets < 200, "the totals used were read one by one past the eighth round: {st:?}");
 }
 
+/// Stock carried through a test of a total of another cube: a month that
+/// used more than 40 closes with the month before's closing less what it
+/// used, any other with that closing and what it received (both read the
+/// month before by name). While the test waits for the total used, both
+/// ways on are gone into, so every month's total is asked for in the same
+/// round: not a round a month (the month before was asked for only once
+/// the test was known). The closing of the last month is the one worked
+/// out here.
+#[test]
+fn a_chain_through_a_test_of_a_total_asks_for_every_month_together() {
+    const MATERIALS: usize = 100;
+    const PLANTS: usize = 4;
+    const PRODUCTS: usize = 100;
+    const MONTHS: usize = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut ops = Vec::new();
+    dimension(&mut ops, "Material", "r", MATERIALS);
+    dimension(&mut ops, "Plant", "p", PLANTS);
+    dimension(&mut ops, "Product", "f", PRODUCTS);
+    dimension(&mut ops, "Month", "m", MONTHS);
+    ops.push(Op::AddAttribute { dimension: "Month".into(), name: "Before".into(), kind: AttributeKind::String });
+    for m in 1..MONTHS {
+        ops.push(Op::SetAttribute {
+            dimension: "Month".into(),
+            hierarchy: String::new(),
+            element: format!("m{m}"),
+            attribute: "Before".into(),
+            value: Some(AttrValue::Text(format!("m{}", m - 1))),
+        });
+    }
+    measures(&mut ops, "StockM", &["Receipts", "Closing"]);
+    let cube = |name: &str, dims: &[&str]| Op::CreateCube {
+        name: name.into(),
+        dimensions: dims.iter().map(|d| (*d).to_string()).collect(),
+    };
+    ops.push(cube("Demand", &["Product", "Plant", "Month"]));
+    ops.push(cube("Parts", &["Product", "Material"]));
+    ops.push(cube("Need", &["Product", "Material", "Plant", "Month"]));
+    ops.push(cube("Stock", &["Material", "Plant", "Month", "StockM"]));
+    db.execute(ops).unwrap();
+    let demand = |f: usize, p: usize, m: usize| {
+        if (f + p + m).is_multiple_of(4) {
+            0.0
+        } else {
+            (5 + (f * 3 + p * 7 + m) % 20) as f64
+        }
+    };
+    let takes = |f: usize, r: usize| if (f * 7 + r).is_multiple_of(15) { (1 + (f + r) % 5) as f64 / 2.0 } else { 0.0 };
+    let receipt =
+        |r: usize, p: usize, m: usize| if (r + p * 2 + m).is_multiple_of(5) { (100 + r * 10 + m) as f64 } else { 0.0 };
+    let (mut d, mut parts, mut receipts) = (Vec::new(), Vec::new(), Vec::new());
+    for f in 0..PRODUCTS {
+        for p in 0..PLANTS {
+            for m in 0..MONTHS {
+                if demand(f, p, m) != 0.0 {
+                    d.push((vec![format!("f{f}"), format!("p{p}"), format!("m{m}")], demand(f, p, m)));
+                }
+            }
+        }
+        for r in 0..MATERIALS {
+            if takes(f, r) != 0.0 {
+                parts.push((vec![format!("f{f}"), format!("r{r}")], takes(f, r)));
+            }
+        }
+    }
+    for r in 0..MATERIALS {
+        for p in 0..PLANTS {
+            for m in 0..MONTHS {
+                if receipt(r, p, m) != 0.0 {
+                    receipts.push((
+                        vec![format!("r{r}"), format!("p{p}"), format!("m{m}"), "Receipts".into()],
+                        receipt(r, p, m),
+                    ));
+                }
+            }
+        }
+    }
+    write(&db, "Demand", d);
+    write(&db, "Parts", parts);
+    write(&db, "Stock", receipts);
+    db.execute(vec![
+        Op::SetRules {
+            cube: "Need".into(),
+            rules: Some("[] = N: DB('Demand', !Product, !Plant, !Month) * DB('Parts', !Product, !Material);
+".into()),
+        },
+        Op::SetRules {
+            cube: "Stock".into(),
+            rules: Some(
+                "['Closing'] = N: IF(ATTRS('Month', !Month, 'Before') @= '', 100,
+    IF(DB('Need', 'All Product', !Material, !Plant, !Month) > 40,
+        DB('Stock', !Material, !Plant, ATTRS('Month', !Month, 'Before'), 'Closing') - DB('Need', 'All Product', !Material, !Plant, !Month),
+        DB('Stock', !Material, !Plant, ATTRS('Month', !Month, 'Before'), 'Closing') + ['Receipts']));
+"
+                    .into(),
+            ),
+        },
+    ])
+    .unwrap();
+    // The same, month after month, in plain arithmetic.
+    let mut expected = 0.0;
+    for r in 0..MATERIALS {
+        for p in 0..PLANTS {
+            let mut closing = 100.0;
+            for m in 1..MONTHS {
+                let used: f64 = (0..PRODUCTS).map(|f| demand(f, p, m) * takes(f, r)).sum();
+                closing = if used > 40.0 { closing - used } else { closing + receipt(r, p, m) };
+            }
+            expected += closing;
+        }
+    }
+    let _ = saltydb_core::rules::stats::take();
+    let last = format!("m{}", MONTHS - 1);
+    let got = number(&db, "Stock", &["All Material", "All Plant", &last, "Closing"]);
+    let st = saltydb_core::rules::stats::take();
+    assert!(close(got, expected), "{got} here, {expected} worked out");
+    assert!(st.kernel_rounds <= 3, "a round a month: {st:?}");
+}
+
 /// A cell of another cube read at the place a cell of this one holds
 /// (`DB('Curve', DIMNM('Age', ['MoB']), 'Left')`: what is left of a loan at
 /// the months it has been on the book) is read by the kernels: the element
