@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use argon2::password_hash::rand_core::{OsRng, RngCore};
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use axum::http::HeaderMap;
 use base64::Engine;
@@ -176,7 +176,7 @@ pub struct SessionInfo {
 impl Sessions {
     pub fn new(timeout_minutes: u64) -> Sessions {
         let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
+        random_bytes(&mut key);
         Sessions {
             open: Mutex::new(Open {
                 map: HashMap::new(),
@@ -400,9 +400,9 @@ pub const API_TOKEN_PREFIX: &str = "sdb_";
 /// (its hash). 256 random bits, so a fast hash is enough to keep it.
 pub fn new_api_token(name: &str, expires_in_days: Option<f64>) -> (String, saltydb_core::security::ApiToken) {
     let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
+    random_bytes(&mut secret);
     let mut id = [0u8; 8];
-    OsRng.fill_bytes(&mut id);
+    random_bytes(&mut id);
     let token = format!("{API_TOKEN_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret));
     let now =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -481,9 +481,15 @@ pub fn is_password_hash(text: &str) -> bool {
     PasswordHash::new(text).is_ok_and(|h| h.algorithm.as_str().starts_with("argon2"))
 }
 
+/// Random bytes from the system (keys, secrets, ids).
+fn random_bytes(out: &mut [u8]) {
+    use ring::rand::SecureRandom;
+    ring::rand::SystemRandom::new().fill(out).expect("the system's random numbers");
+}
+
+/// An Argon2id hash of a password, with a random salt of its own.
 pub fn hash_password(password: &str) -> String {
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()).unwrap_or_default()
+    Argon2::default().hash_password(password.as_bytes()).map(|h| h.to_string()).unwrap_or_default()
 }
 
 /// Whether `password` is the user's current one.
@@ -1179,6 +1185,18 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A password hashed here verifies with itself and with nothing else,
+    /// reads as a password hash, and each hash has its own salt.
+    #[test]
+    fn a_password_hashed_verifies_with_itself_alone() {
+        let h = hash_password("Tide-Pool 7");
+        assert!(h.starts_with("$argon2id$") && is_password_hash(&h), "{h}");
+        assert!(verify_password(&h, "Tide-Pool 7"));
+        assert!(!verify_password(&h, "Tide-Pool 8") && !verify_password(&h, ""));
+        assert!(!verify_password("not a hash", "Tide-Pool 7") && !is_password_hash("plain text"));
+        assert_ne!(h, hash_password("Tide-Pool 7"), "the same salt twice");
+    }
 
     /// The table of guessers, full, lets go of those that guessed longest
     /// ago and keeps the rest: a hold in force stays. (All went before.)

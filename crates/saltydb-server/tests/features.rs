@@ -169,7 +169,7 @@ fn serves_over_tls() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let (cert_file, key_file) = (dir.path().join("server.crt"), dir.path().join("server.key"));
     std::fs::write(&cert_file, cert.cert.pem()).unwrap();
-    std::fs::write(&key_file, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_file, cert.signing_key.serialize_pem()).unwrap();
     let tls = saltydb_server::config::TlsConfig {
         certificate_file: cert_file.to_string_lossy().into_owned(),
         key_file: key_file.to_string_lossy().into_owned(),
@@ -242,7 +242,7 @@ fn serves_over_tls() {
 
     // A key that is not the certificate's.
     let other = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    std::fs::write(&key_file, other.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_file, other.signing_key.serialize_pem()).unwrap();
     assert!(saltydb_server::tls::acceptor(&tls).is_err());
     let missing = saltydb_server::config::TlsConfig {
         certificate_file: "nowhere.crt".into(),
@@ -3742,7 +3742,7 @@ fn the_oldest_tls_version_can_be_set() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let (cert_file, key_file) = (dir.path().join("server.crt"), dir.path().join("server.key"));
     std::fs::write(&cert_file, cert.cert.pem()).unwrap();
-    std::fs::write(&key_file, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_file, cert.signing_key.serialize_pem()).unwrap();
     let parsed: saltydb_server::config::TlsConfig = serde_json::from_value(json!({
         "CertificateFile": cert_file.to_string_lossy(),
         "KeyFile": key_file.to_string_lossy(),

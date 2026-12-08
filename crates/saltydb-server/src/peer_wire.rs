@@ -247,13 +247,13 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
         }
         Err(e) => return Err(io("read", &ca_key_file, e)),
     };
-    let issuer = authority()?.self_signed(&ca_key).map_err(made)?;
+    let issuer = rcgen::Issuer::new(authority()?, &ca_key);
     let mut params = CertificateParams::new(vec![node.to_string()]).map_err(made)?;
     params.distinguished_name.push(DnType::CommonName, format!("SalTyDB node {node}"));
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
     let key = KeyPair::generate().map_err(made)?;
-    let cert = params.signed_by(&key, &issuer, &ca_key).map_err(made)?;
+    let cert = params.signed_by(&key, &issuer).map_err(made)?;
     let (node_pem, node_key) = (out.join("node.pem"), out.join("node.key"));
     write_private(&node_key, &key.serialize_pem()).map_err(|e| io("write", &node_key, e))?;
     std::fs::write(&node_pem, cert.pem()).map_err(|e| io("write", &node_pem, e))?;

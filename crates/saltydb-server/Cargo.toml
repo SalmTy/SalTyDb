@@ -25,7 +25,7 @@ serde_json.workspace = true
 ciborium.workspace = true
 crc32fast.workspace = true
 openraft = { version = "0.9.25", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
-argon2 = "0.5"
+argon2 = "0.6"
 # (Already built for TLS: its SHA-256 hashes application tokens.)
 ring = "0.17"
 subtle = "2"
@@ -44,7 +44,7 @@ axum.workspace = true
 http-body-util.workspace = true
 http-body = "1"
 # (The cluster's certificate authority and its nodes' certificates.)
-rcgen = "0.13"
+rcgen = "0.14"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower.workspace = true

@@ -4,6 +4,12 @@ What changed in each release, newest first. A release's section here is the text
 release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
 the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
+## Unreleased
+
+### Changed
+
+- Libraries: argon2 0.6 (password hashes: random bytes for keys, secrets and ids now come from ring's system generator), rcgen 0.14 (node certificates of a cluster), windows-sys 0.101.
+
 ## 0.9.0-beta.22
 
 ### Faster

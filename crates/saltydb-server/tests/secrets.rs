@@ -80,7 +80,7 @@ fn secrets_are_sealed_with_the_servers_key() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let (crt, pem) = (keys.join("server.crt"), keys.join("server.key.sealed"));
     std::fs::write(&crt, cert.cert.pem()).unwrap();
-    std::fs::write(&pem, secrets::seal_file_contents(cert.key_pair.serialize_pem().as_bytes()).unwrap()).unwrap();
+    std::fs::write(&pem, secrets::seal_file_contents(cert.signing_key.serialize_pem().as_bytes()).unwrap()).unwrap();
     assert!(!std::fs::read_to_string(&pem).unwrap().contains("PRIVATE KEY-----\n"));
     let tls = saltydb_server::config::TlsConfig {
         certificate_file: crt.to_string_lossy().into_owned(),
