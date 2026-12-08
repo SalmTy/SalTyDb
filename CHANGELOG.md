@@ -6,6 +6,24 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Faster
+
+- Rules: a rule that reads another cube at an element named by text cells (a tariff taken
+  from a key with `SUBST` and `SCAN`, or a code cell) is read by the kernels. The name is worked
+  out once per cell and shared by references written the same, where the whole reference went
+  to the general evaluation: 12,000 meter-months' bills and fixed charges in 0.08-0.14 s, not
+  1.65 s, on one thread.
+- Rules: a grid of rule cells that reads small totals of a cube without rules of its own
+  (stored cells, or feeders alone) sums those totals once per version of that cube, not on
+  every read: a grid of 2,400 cells over 31-day windows, read again, 5.4 ms where it was 19 ms
+  (debug build). A write to the cube gives it a new version, whose totals are summed again.
+- Rules: rules saved again with only comments, spacing within a line or the feeders changed
+  keep the totals worked out from them (the same text keeps the compiled rules too), where
+  every save let them go and the next totals took 0.65-0.85 s cold.
+- Rules: which statement covers a total is answered to many readers of one cube at once: 14 to
+  20 million answers a second from 8 or 12 threads, where one lock held them to 2 to 3 million
+  however many there were.
+
 ### Changed
 
 - Libraries: argon2 0.6 (password hashes: random bytes for keys, secrets and ids now come from ring's system generator), rcgen 0.14 (node certificates of a cluster), windows-sys 0.101.

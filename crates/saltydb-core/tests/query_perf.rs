@@ -2628,12 +2628,15 @@ fn concurrent_first_reads() {
         println!("no rules, {threads} readers of two cold totals: {:?} (their times added up: {cpu:?})", t.elapsed());
     }
     // A rule the engine sums leaf by leaf (a condition on a cell).
-    for rules in ["['Revenue'] = N: IF(['Units'] > 500, ['Units'] * ['Price'], ['Price']);\n"] {
-        for threads in [1usize, 8, 1, 8] {
-            // New rules each time: nothing kept from the run before.
+    for rules in ["['Revenue'] = N: IF(['Units'] > 500.RUN, ['Units'] * ['Price'], ['Price']);\n"] {
+        for (run, threads) in [1usize, 8, 1, 8].into_iter().enumerate() {
+            // New rules each time: nothing kept from the run before. (A
+            // threshold of its own, which whole units cannot tell from 500:
+            // a comment alone leaves the rules calculating as they did, and
+            // what was worked out from them is kept.)
             db.execute(vec![Op::SetRules {
                 cube: "Big".into(),
-                rules: Some(format!("{rules}# {threads} {:?}\n", std::time::Instant::now())),
+                rules: Some(rules.replace("RUN", &(run + 1).to_string())),
             }])
             .unwrap();
             saltydb_core::rules::stats::take();
