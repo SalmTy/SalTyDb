@@ -734,54 +734,50 @@ pub(super) enum Covered<'a> {
 /// time (113 ms of a query of 0.33 s), for a few hundred cells so masked.
 pub(super) fn covering<'a>(compiled: &'a Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> Covered<'a> {
     let structure = crate::model::structure_stamp(dims);
-    // (Looked up where it is made: a block was allocated for the key of
-    // every cell asked about, whether or not its answer was known.)
-    let masked: smallvec::SmallVec<[ElementId; 16]> = {
-        let mut memo = compiled.covered.lock();
-        if memo.structure != structure {
-            memo.structure = structure;
-            memo.answers.clear();
-        }
-        let named = memo.named.get_or_insert_with(|| {
-            let mut named = vec![FxHashSet::default(); dims.len()];
-            for s in &compiled.statements {
-                for (p, ids) in &s.area {
-                    if let Some(n) = named.get_mut(*p) {
-                        n.extend(ids.iter().copied());
-                    }
+    let named = compiled.named_at.get_or_init(|| {
+        let mut named = vec![FxHashSet::default(); dims.len()];
+        for s in &compiled.statements {
+            for (p, ids) in &s.area {
+                if let Some(n) = named.get_mut(*p) {
+                    n.extend(ids.iter().copied());
                 }
             }
-            named
-        });
-        let masked: smallvec::SmallVec<[ElementId; 16]> = coords
-            .iter()
-            .zip(dims)
-            .zip(named.iter())
-            .map(|((&c, d), n)| if d.element_type(c).is_leaf() && !n.contains(&c) { UNNAMED_LEAF } else { c })
-            .collect();
-        if let Some(at) = memo.answers.get(&masked[..]) {
-            return match *at {
-                CoveredAt::Stored => Covered::Stored,
-                CoveredAt::Statement(i) => Covered::Statement(&compiled.statements[i as usize]),
-                CoveredAt::Partly(p) => Covered::Partly(p),
-            };
         }
-        masked
-    };
-    let at = covering_cell(compiled, dims, coords);
-    let found = match at {
+        named
+    });
+    // (Masked outside any lock, and looked up where it is made: a block
+    // was allocated for the key of every cell asked about, whether or not
+    // its answer was known.)
+    let masked: smallvec::SmallVec<[ElementId; 16]> = coords
+        .iter()
+        .zip(dims)
+        .zip(named.iter())
+        .map(|((&c, d), n)| if d.element_type(c).is_leaf() && !n.contains(&c) { UNNAMED_LEAF } else { c })
+        .collect();
+    let as_covered = |at: CoveredAt| match at {
         CoveredAt::Stored => Covered::Stored,
         CoveredAt::Statement(i) => Covered::Statement(&compiled.statements[i as usize]),
         CoveredAt::Partly(p) => Covered::Partly(p),
     };
-    let mut memo = compiled.covered.lock();
-    if memo.structure == structure {
-        if memo.answers.len() >= COVERED_MEMO {
+    // A stripe keeps the answers of one structure: those of another are
+    // never given (a total a statement covered whole is covered partly once
+    // a leaf it does not name is added under it, the masked cell the same).
+    let kept = compiled
+        .covered
+        .read(&masked, |memo| if memo.structure == structure { memo.answers.get(&masked[..]).copied() } else { None })
+        .flatten();
+    if let Some(at) = kept {
+        return as_covered(at);
+    }
+    let at = covering_cell(compiled, dims, coords);
+    compiled.covered.write(&masked, |memo| {
+        if memo.structure != structure || memo.answers.len() >= crate::striped::share(COVERED_MEMO) {
+            memo.structure = structure;
             memo.answers.clear();
         }
         memo.answers.insert(masked.as_slice().into(), at);
-    }
-    found
+    });
+    as_covered(at)
 }
 
 pub(super) fn covering_cell(compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> CoveredAt {
@@ -2105,4 +2101,221 @@ pub(super) fn leaf_values(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod covering_tests {
+    use super::*;
+    use crate::{Database, DatabaseConfig, ElementSpec, ElementType};
+
+    fn add(d: &str, n: &str, t: ElementType) -> crate::Op {
+        crate::Op::AddElement { dimension: d.into(), hierarchy: String::new(), name: n.into(), element_type: t }
+    }
+
+    fn edge(d: &str, parent: &str, child: &str) -> crate::Op {
+        crate::Op::AddEdge {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            parent: parent.into(),
+            child: child.into(),
+            weight: 1.0,
+        }
+    }
+
+    fn open(name: &str, dir: &std::path::Path) -> Arc<Database> {
+        let mut c = DatabaseConfig::in_dir(name, dir);
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        Database::open(c).unwrap()
+    }
+
+    /// What `covering` answered, comparable: the statement by its place.
+    fn tag(compiled: &Compiled, c: Covered<'_>) -> (u8, usize) {
+        match c {
+            Covered::Stored => (0, 0),
+            Covered::Statement(s) => (1, compiled.statements.iter().position(|t| std::ptr::eq(t, s)).unwrap()),
+            Covered::Partly(p) => (2, p),
+        }
+    }
+
+    /// A shipment cube whose rules name one carrier and some measures:
+    /// carriers under depots under one total, so that most totals are
+    /// answered for the cell with its unnamed carriers put together.
+    fn shipments(dir: &std::path::Path, carriers: usize) -> Arc<Database> {
+        let db = open("Freight", dir);
+        let mut ops = vec![
+            crate::Op::CreateDimension { name: "Carrier".into() },
+            crate::Op::CreateDimension { name: "Week".into() },
+            crate::Op::CreateDimension { name: "Measure".into() },
+            add("Carrier", "Every", ElementType::Consolidated),
+        ];
+        for g in 0..carriers / 20 {
+            ops.push(add("Carrier", &format!("d{g}"), ElementType::Consolidated));
+            ops.push(edge("Carrier", "Every", &format!("d{g}")));
+        }
+        for i in 0..carriers {
+            ops.push(add("Carrier", &format!("c{i}"), ElementType::Numeric));
+            ops.push(edge("Carrier", &format!("d{}", i / 20), &format!("c{i}")));
+        }
+        ops.push(add("Week", "Year", ElementType::Consolidated));
+        for w in 1..=12 {
+            ops.push(add("Week", &format!("w{w}"), ElementType::Numeric));
+            ops.push(edge("Week", "Year", &format!("w{w}")));
+        }
+        for m in ["crates", "rate", "charge"] {
+            ops.push(add("Measure", m, ElementType::Numeric));
+        }
+        ops.push(crate::Op::CreateCube {
+            name: "Haul".into(),
+            dimensions: vec!["Carrier".into(), "Week".into(), "Measure".into()],
+        });
+        ops.push(crate::Op::SetRules {
+            cube: "Haul".into(),
+            rules: Some("['c5', 'rate'] = N: 3;\n['charge'] = N: ['crates'] * ['rate'];".into()),
+        });
+        db.execute(ops).unwrap();
+        db
+    }
+
+    /// Every cell of the shipment cube, leaves and totals.
+    fn every_cell(model: &Model, cube: &Cube, carriers: usize) -> Vec<Vec<ElementId>> {
+        let mut names: Vec<String> = vec!["Every".into()];
+        names.extend((0..carriers / 20).map(|g| format!("d{g}")));
+        names.extend((0..carriers).map(|i| format!("c{i}")));
+        let mut weeks: Vec<String> = vec!["Year".into()];
+        weeks.extend((1..=12).map(|w| format!("w{w}")));
+        let mut out = Vec::new();
+        for c in &names {
+            for w in &weeks {
+                for m in ["crates", "rate", "charge"] {
+                    let at = [ElementSpec::new(c.as_str()), ElementSpec::new(w.as_str()), ElementSpec::new(m)];
+                    out.push(model.resolve(cube, &at).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// An answer kept for one structure of the dimensions is not given for
+    /// another: a total whose leaves a statement covered whole covers them
+    /// only partly once a leaf the statement does not name is added under
+    /// it, though the cell, masked, is the same.
+    #[test]
+    fn an_answer_is_not_kept_past_a_change_of_structure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open("Moorings", dir.path());
+        db.execute(vec![
+            crate::Op::CreateDimension { name: "Berth".into() },
+            crate::Op::CreateDimension { name: "Gauge".into() },
+            add("Berth", "Harbour", ElementType::Consolidated),
+            add("Berth", "b1", ElementType::Numeric),
+            edge("Berth", "Harbour", "b1"),
+            add("Gauge", "draft", ElementType::Numeric),
+            add("Gauge", "tide", ElementType::Numeric),
+            crate::Op::CreateCube { name: "Tides".into(), dimensions: vec!["Berth".into(), "Gauge".into()] },
+            crate::Op::SetRules { cube: "Tides".into(), rules: Some("['b1', 'draft'] = N: 4;".into()) },
+        ])
+        .unwrap();
+        let before = db.model();
+        let cube = before.cube("Tides").unwrap();
+        let held = before.cube_rules(cube).unwrap().compiled(&before, cube);
+        let compiled = held.as_ref().as_ref().unwrap();
+        let total = before.resolve(cube, &["Harbour".into(), "draft".into()]).unwrap();
+        let dims = before.cube_dims(cube).unwrap();
+        assert_eq!(tag(compiled, covering(compiled, &dims, &total)), (1, 0));
+        // (Asked again: kept.)
+        assert_eq!(tag(compiled, covering(compiled, &dims, &total)), (1, 0));
+        db.execute(vec![add("Berth", "b2", ElementType::Numeric), edge("Berth", "Harbour", "b2")]).unwrap();
+        let after = db.model();
+        let dims = after.cube_dims(after.cube("Tides").unwrap()).unwrap();
+        assert_eq!(tag(compiled, covering(compiled, &dims, &total)), (2, 0), "b2 is stored, b1 is not");
+        assert!(matches!(covering_cell(compiled, &dims, &total), CoveredAt::Partly(0)));
+        // And back to the first structure's dimensions: their answer.
+        let dims = before.cube_dims(cube).unwrap();
+        assert_eq!(tag(compiled, covering(compiled, &dims, &total)), (1, 0));
+    }
+
+    /// Readers on many threads asking for the same cells of one cube get
+    /// what each cell works out to by itself.
+    #[test]
+    fn readers_at_once_get_the_answers_worked_out_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let carriers = 200;
+        let db = shipments(dir.path(), carriers);
+        let model = db.model();
+        let cube = model.cube("Haul").unwrap();
+        let held = model.cube_rules(cube).unwrap().compiled(&model, cube);
+        let compiled = held.as_ref().as_ref().unwrap();
+        let cells = every_cell(&model, cube, carriers);
+        let dims: Vec<Arc<Dimension>> = model.cube_dims(cube).unwrap().to_vec();
+        let want: Vec<(u8, usize)> = cells
+            .iter()
+            .map(|c| match covering_cell(compiled, &dims, c) {
+                CoveredAt::Stored => (0, 0),
+                CoveredAt::Statement(i) => (1, i as usize),
+                CoveredAt::Partly(p) => (2, p),
+            })
+            .collect();
+        assert!(want.contains(&(0, 0)) && want.contains(&(1, 1)) && want.contains(&(2, 0)), "every kind of answer");
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (cells, want, dims) = (&cells, &want, &dims);
+                s.spawn(move || {
+                    for round in 0..3 {
+                        for k in 0..cells.len() {
+                            let i = (k * 7 + t * 131 + round) % cells.len();
+                            assert_eq!(tag(compiled, covering(compiled, dims, &cells[i])), want[i], "{:?}", cells[i]);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// `covering` from many threads at once over the cells of one cube.
+    #[test]
+    #[ignore = "performance measurement"]
+    fn covering_from_many_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let carriers = 2_000;
+        let db = shipments(dir.path(), carriers);
+        let model = db.model();
+        let cube = model.cube("Haul").unwrap();
+        let held = model.cube_rules(cube).unwrap().compiled(&model, cube);
+        let compiled = held.as_ref().as_ref().unwrap();
+        let cells = every_cell(&model, cube, carriers);
+        let dims: Vec<Arc<Dimension>> = model.cube_dims(cube).unwrap().to_vec();
+        for c in &cells {
+            covering(compiled, &dims, c);
+        }
+        let per_thread = 400_000usize;
+        // (The best of five runs: other work on the machine only slows one.)
+        for threads in [1usize, 2, 4, 8, 12] {
+            let took = (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    std::thread::scope(|s| {
+                        for t in 0..threads {
+                            let (cells, dims) = (&cells, &dims);
+                            s.spawn(move || {
+                                let mut stored = 0usize;
+                                for k in 0..per_thread {
+                                    let i = (k.wrapping_mul(2_654_435_761) + t * 977) % cells.len();
+                                    stored += matches!(covering(compiled, dims, &cells[i]), Covered::Stored) as usize;
+                                }
+                                std::hint::black_box(stored);
+                            });
+                        }
+                    });
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
+            let calls = (threads * per_thread) as f64;
+            println!(
+                "{threads:>2} threads: {:>7.1} ns a call per thread, {:>6.1} M calls/s in all",
+                took.as_nanos() as f64 / per_thread as f64,
+                calls / took.as_secs_f64() / 1e6
+            );
+        }
+    }
 }

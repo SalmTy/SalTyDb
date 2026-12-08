@@ -29,6 +29,12 @@ impl<T> Default for Striped<T> {
     }
 }
 
+impl<T> std::fmt::Debug for Striped<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Striped({} stripes)", self.stripes.get().map_or(0, |s| s.len()))
+    }
+}
+
 /// Stripes per value: a quarter of the cores, from 8 to 64.
 pub(crate) fn stripes() -> usize {
     static N: OnceLock<usize> = OnceLock::new();

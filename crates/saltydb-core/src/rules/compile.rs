@@ -232,17 +232,21 @@ pub struct Compiled {
     pub(super) incremental: std::sync::OnceLock<Option<Vec<usize>>>,
     /// `UNDEFVALS`: a zero a rule gives is a value, not an empty cell.
     pub undefvals: bool,
+    /// The elements the statements name at each position (worked out on
+    /// first use; of the statements alone, so read without a lock).
+    pub(super) named_at: std::sync::OnceLock<Vec<FxHashSet<ElementId>>>,
     /// What `covering` found, by the cell with its leaves that no statement
-    /// names put together (see `covering`).
-    pub(super) covered: parking_lot::Mutex<CoveredMemo>,
+    /// names put together (see `covering`), striped by that cell. (One
+    /// mutex, held over the masking and the lookup, was taken by every
+    /// reader of the cube: 2 to 3 million answers a second from 2 threads
+    /// to 12 alike; striped, 14 to 20 million from 8 or 12.)
+    pub(super) covered: crate::striped::Striped<CoveredMemo>,
 }
 
-/// See `Compiled::covered`: the elements the statements name at each
-/// position (worked out on first use), and the answers by masked cell for
-/// one structure of the cube's dimensions.
+/// One stripe of `Compiled::covered`: the answers by masked cell for one
+/// structure of the cube's dimensions.
 #[derive(Default, Debug)]
 pub(super) struct CoveredMemo {
-    pub(super) named: Option<Vec<FxHashSet<ElementId>>>,
     pub(super) structure: u64,
     pub(super) answers: FxHashMap<Box<[ElementId]>, CoveredAt>,
 }
@@ -255,7 +259,8 @@ pub(super) enum CoveredAt {
     Partly(usize),
 }
 
-/// Answers `covering` keeps before it starts afresh.
+/// Answers `covering` keeps before it starts afresh (each stripe its
+/// share).
 pub(super) const COVERED_MEMO: usize = 1 << 16;
 /// Stands for every leaf no statement names, in a masked cell.
 pub(super) const UNNAMED_LEAF: ElementId = ElementId::MAX;
@@ -1966,6 +1971,7 @@ pub(super) fn compile_statements(
         walked: Default::default(),
         waited: Default::default(),
         incremental: Default::default(),
+        named_at: Default::default(),
         covered: Default::default(),
         undefvals: parser::declares_undefvals(text),
     })
