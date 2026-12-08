@@ -41,14 +41,14 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ### Less memory
 
 - Rules: year-to-date totals of balances and bills over 40,000 meters raised the server's
-  peak from 2.6 GB to 5.6 GB; they now raise it from 2.4 GB to 3.0 GB, in 66 s where they took
-  73 s:
+  peak from 2.6 GB to 5.6 GB; they now raise it from 2.3 GB to 2.5 GB (the reference server
+  peaks at 2.3 GB), in 65 s where they took 73 s:
   - The threads of a scan add to one table of the cells' sums, in parts behind locks of
     their own, instead of a table of every cell each: 8.2 million band totals were 131 MB a
     thread, 1.6 GB on twelve.
-  - The totals the kernels of a rule fetch together are read at most a million at a time:
+  - The totals the kernels of a rule fetch together are read at most 262,144 at a time:
     a read holds a few tables of its cells while it lasts, and 8.3 million in one read held
-    2.3 GB of them at once.
+    2.3 GB of them at once (in parts of a million the peak was 90 MB higher).
   - The slices that work out more than 65,536 of those totals at once are not kept besides
     (the kernels keep the values): each group held its cells, tables and sums, 0.7 GB, while
     the next was worked out, and the last one after the query. Those of fewer are kept, to

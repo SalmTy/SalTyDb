@@ -363,9 +363,11 @@ pub(super) fn boxes<'c>(cells: Vec<&'c [ElementId]>, depth: usize) -> Vec<Vec<&'
 /// Totals the kernels fetch in one read at most. A read holds a few tables
 /// of its cells while it lasts, 16 to 24 bytes a cell each: the band totals
 /// of a year of balances, 8.3 million in one read, held 2.3 GB of them at
-/// once. In order, those after one another span a part of the box as
-/// narrow as they are few: the leaves under them are not read again.
-pub(super) const FETCH_CELLS: usize = 1 << 20;
+/// once; in parts of a million, a year of balances peaked at 1.75 GB, in
+/// parts of 262,144 at 1.66 GB in the same time (fewer gain nothing more).
+/// In order, those after one another span a part of the box as narrow as
+/// they are few: the leaves under them are not read again.
+pub(super) const FETCH_CELLS: usize = 1 << 18;
 
 /// Totals the kernels fetched (see `KernelSet::fetch`): by their address
 /// in 64 bits where the cube's ids fit them, a box of ids otherwise. (Boxed,
@@ -2078,6 +2080,9 @@ mod tests {
         assert_eq!(back, all, "in order, every cell once");
         let few: Vec<&[ElementId]> = all[..10].to_vec();
         assert_eq!(fetch_groups(few).len(), 1);
+        // A read's tables are of a quarter of a million cells at most (in
+        // parts of a million, a year of balances peaked 90 MB higher).
+        assert!(FETCH_CELLS <= 1 << 18 && !keeps_slices(FETCH_CELLS));
         assert!(keeps_slices(10) && keeps_slices(FETCH_KEPT_CELLS) && !keeps_slices(FETCH_KEPT_CELLS + 1));
     }
 
