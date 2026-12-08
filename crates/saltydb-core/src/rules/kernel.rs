@@ -95,6 +95,62 @@ pub(super) enum DbArgPlan<'a> {
     /// was left to the general evaluation, 2.8 of the 4.3 s of a first read
     /// of three million such cells.)
     Place(&'a CExpr),
+    /// A name the general evaluation works out from text cells and
+    /// dimension elements (`DB('Rates', SUBST(DB(.., 'Rate Key'), 1,
+    /// SCAN('|', DB(.., 'Rate Key')) - 1), ..)`: the tariff taken from a
+    /// key), looked up as the general evaluation looks it up; the cell is
+    /// read by the kernel. The name is worked out once per `shape` (the
+    /// same text for every sub-expression written the same) and the
+    /// elements of the `positions` it reads (`None`: more than four; once
+    /// per cell then), where the cell's elements at `leaves` are leaves (see
+    /// `named_positions`). `cells`: it reads text cells. (Without a plan
+    /// the whole reference went to the general evaluation, the tariff's
+    /// rule cells with it, for every cell, and two such references to a
+    /// bill each worked the key out again: the bills and fixed charges of
+    /// 12,000 meter-months took 1.65 s on one thread, 0.08 to 0.14 s now.)
+    Named { expr: &'a CExpr, shape: u32, positions: Option<Box<[usize]>>, leaves: Box<[usize]>, cells: bool },
+}
+
+/// Whether the value of a `DB` argument is fixed for the cell's elements
+/// at some positions (`lookup_only`), cells of the reading cube included:
+/// a reference `[..]` reads the cell at the elements it does not name. That
+/// holds where the cell's elements at those it names (`leaves`) are leaves:
+/// at a total of one hierarchy, an element of another is the leaves under
+/// both, which depends on the total.
+fn named_positions(e: &CExpr, dims: usize, positions: &mut Vec<usize>, leaves: &mut Vec<usize>) -> bool {
+    match e {
+        CExpr::Cell(subst, _) => {
+            positions.extend((0..dims).filter(|p| subst.iter().all(|(q, _)| q != p)));
+            leaves.extend(subst.iter().map(|(p, _)| *p));
+            true
+        }
+        CExpr::Db(cube, args) => {
+            matches!(**cube, CExpr::Str(_)) && args.iter().all(|a| named_positions(a, dims, positions, leaves))
+        }
+        CExpr::Neg(x) | CExpr::Not(x) => named_positions(x, dims, positions, leaves),
+        CExpr::Bin(_, a, b) => {
+            named_positions(a, dims, positions, leaves) && named_positions(b, dims, positions, leaves)
+        }
+        CExpr::Call(f, _) if !f.of_elements() => false,
+        CExpr::Call(_, args) => args.iter().all(|a| named_positions(a, dims, positions, leaves)),
+        _ => dim_only(e, positions),
+    }
+}
+
+impl DbPlan<'_> {
+    /// Whether a reference with an argument naming no element reads 0, as
+    /// the general evaluation answers (the empty text where the last
+    /// argument names an element of text, which it looks up even after the
+    /// unknown one): `false` where that cannot be told without it.
+    fn unknown_reads_zero(&self, at: usize, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
+        let last = self.args.len() - 1;
+        at == last
+            || match &self.args[last] {
+                DbArgPlan::Fixed(_) => true,
+                DbArgPlan::Keep(p) => dims[last].element_type(coords[*p]) != ElementType::String,
+                _ => false,
+            }
+    }
 }
 
 /// A `DB` reference a kernel can follow: the cube (an index into the
@@ -188,6 +244,9 @@ pub(super) struct KernelTables<'a> {
     /// address: text and functions over dimension elements (`false`), or
     /// over text cells too (`true`). See [`KernelTables::foreign`].
     pub(super) foreign: FxHashMap<usize, bool>,
+    /// The shapes of the names `DB` arguments work out (see
+    /// [`DbArgPlan::Named`]): a number for each way of writing one.
+    pub(super) shapes: FxHashMap<String, u32>,
     /// Every cube is read here (no router to other nodes): cells may be
     /// left to the general evaluation, which the kernels' threads run
     /// without the router.
@@ -473,6 +532,7 @@ impl<'a> KernelTables<'a> {
             values: FxHashMap::default(),
             db: FxHashMap::default(),
             foreign: FxHashMap::default(),
+            shapes: FxHashMap::default(),
             local: reads_here(model, cube, compiled),
             wanted: Default::default(),
             fetched: Default::default(),
@@ -606,6 +666,8 @@ impl<'a> KernelTables<'a> {
                     if args.len() == tdims.len() {
                         let dims = self.dims;
                         fn arg<'a>(
+                            t: &KernelTables<'a>,
+                            shapes: &mut FxHashMap<String, u32>,
                             a: &'a CExpr,
                             dims: &[Arc<Dimension>],
                             tdim: &Arc<Dimension>,
@@ -613,15 +675,17 @@ impl<'a> KernelTables<'a> {
                         ) -> Option<DbArgPlan<'a>> {
                             match a {
                                 CExpr::DimElem(p) if Arc::ptr_eq(&dims[*p], tdim) => Some(DbArgPlan::Keep(*p)),
-                                // A leaf or a consolidation (summed from its leaves).
+                                // A leaf or a consolidation (summed from its
+                                // leaves). (One naming no element is left to
+                                // the general evaluation, as before.)
                                 CExpr::Str(n) => lookup(tdim, n)
                                     .filter(|id| !last || tdim.element_type(*id) != ElementType::String)
                                     .map(DbArgPlan::Fixed),
                                 CExpr::PerElement(id, ..) => Some(DbArgPlan::Table(*id, Default::default())),
                                 CExpr::Call(f, xs) if f == "IF" && xs.len() == 3 => Some(DbArgPlan::Choose(
                                     &xs[0],
-                                    Box::new(arg(&xs[1], dims, tdim, last)?),
-                                    Box::new(arg(&xs[2], dims, tdim, last)?),
+                                    Box::new(arg(t, shapes, &xs[1], dims, tdim, last)?),
+                                    Box::new(arg(t, shapes, &xs[2], dims, tdim, last)?),
                                 )),
                                 // (Of the dimension the argument is for, by
                                 // its default hierarchy: the element named
@@ -632,14 +696,33 @@ impl<'a> KernelTables<'a> {
                                 {
                                     Some(DbArgPlan::Place(&xs[1]))
                                 }
-                                _ => None,
+                                _ => {
+                                    let cells = t.foreign(a)?;
+                                    // (Written the same, the same text: the
+                                    // derived form spells out every node.)
+                                    let next = shapes.len() as u32;
+                                    let shape = *shapes.entry(format!("{a:?}")).or_insert(next);
+                                    // (Counted once each: a key taken apart
+                                    // reads its three positions twice.)
+                                    let (mut positions, mut leaves) = (Vec::new(), Vec::new());
+                                    let only = named_positions(a, t.dims.len(), &mut positions, &mut leaves);
+                                    positions.sort_unstable();
+                                    positions.dedup();
+                                    leaves.sort_unstable();
+                                    leaves.dedup();
+                                    let positions =
+                                        (only && positions.len() <= 4).then(|| positions.into_boxed_slice());
+                                    Some(DbArgPlan::Named { expr: a, shape, positions, leaves: leaves.into(), cells })
+                                }
                             }
                         }
+                        let mut shapes = std::mem::take(&mut self.shapes);
                         let plan: Option<Vec<DbArgPlan<'a>>> = args
                             .iter()
                             .enumerate()
-                            .map(|(i, a)| arg(a, dims, &tdims[i], i + 1 == tdims.len()))
+                            .map(|(i, a)| arg(self, &mut shapes, a, dims, &tdims[i], i + 1 == tdims.len()))
                             .collect();
+                        self.shapes = shapes;
                         if let Some(args) = plan {
                             self.db.insert(std::ptr::from_ref(e) as usize, DbPlan { target, args });
                         }
@@ -994,6 +1077,12 @@ pub(super) struct Kernel<'a> {
     pub(super) foreign_values: std::cell::RefCell<FxHashMap<(usize, u128), f64>>,
     /// The positions such a node reads (`None`: more than four, not kept).
     pub(super) foreign_positions: std::cell::RefCell<FxHashMap<usize, Option<Box<[usize]>>>>,
+    /// The elements the names of `DB` arguments named (see [`DbArgPlan::Named`]),
+    /// by shape, the dimension and the elements of the positions read
+    /// (`TARGET_NONE`: none) ...
+    pub(super) named: std::cell::RefCell<FxHashMap<(u32, usize, u128), u32>>,
+    /// ... and those of names read at every position, for the last cell.
+    pub(super) named_here: std::cell::RefCell<(Vec<ElementId>, Vec<(u32, usize, u32)>)>,
 }
 
 /// The rule cells and totals the kernels of a cube remembered, left with
@@ -1376,6 +1465,8 @@ impl<'a> Kernel<'a> {
             large_read: Cell::new(0),
             foreign_values: Default::default(),
             foreign_positions: Default::default(),
+            named: Default::default(),
+            named_here: Default::default(),
         }
     }
 
@@ -1819,6 +1910,75 @@ impl<'a> Kernel<'a> {
         Some(v)
     }
 
+    /// The element of `dim` a `DB` argument names at a cell (see
+    /// [`DbArgPlan::Named`]): `Some(None)` when it names none, `None` when
+    /// the general evaluation is to read the reference (text cells read as
+    /// they were, or a name it could not work out).
+    pub(super) fn named(
+        &self,
+        dim: &Arc<Dimension>,
+        e: &CExpr,
+        shape: u32,
+        positions: Option<&[usize]>,
+        leaves: &[usize],
+        cells: bool,
+        coords: &[ElementId],
+    ) -> Option<Option<ElementId>> {
+        // (As `foreign`: the general evaluation reads text cells as they
+        // are, and the rule cell asking is remembered.)
+        if cells && (self.tables.as_was || !self.tables.local) {
+            return None;
+        }
+        if cells {
+            self.reads.set(self.reads.get() + 1);
+        }
+        let d = Arc::as_ptr(dim) as usize;
+        let positions = positions.filter(|_| leaves.iter().all(|p| self.dims[*p].element_type(coords[*p]).is_leaf()));
+        let at = positions.map(|ps| (shape, d, ps.iter().fold(0u128, |t, p| (t << 32) | u128::from(coords[*p]))));
+        let known = match at {
+            Some(at) => self.named.borrow().get(&at).copied(),
+            None => {
+                let here = self.named_here.borrow();
+                (here.0 == coords)
+                    .then(|| here.1.iter().find(|(s, dd, _)| *s == shape && *dd == d).map(|(.., f)| *f))
+                    .flatten()
+            }
+        };
+        let found = match known {
+            Some(found) => found,
+            None => {
+                stats::bump(|s| s.kernel_named += 1);
+                // Looked up as the general evaluation looks a `DB`
+                // argument up: the text it gives, by name, alias, or
+                // `Hierarchy:Element`.
+                let found = match self.tables.eval(e, coords)? {
+                    RV::Continue | RV::Stet => return None,
+                    v => lookup(dim, &v.as_text()).unwrap_or(TARGET_NONE),
+                };
+                match at {
+                    Some(at) => {
+                        let mut named = self.named.borrow_mut();
+                        if named.len() >= KERNEL_FOREIGN_VALUES {
+                            named.clear();
+                        }
+                        named.insert(at, found);
+                    }
+                    None => {
+                        let mut here = self.named_here.borrow_mut();
+                        if here.0 != coords {
+                            here.0.clear();
+                            here.0.extend_from_slice(coords);
+                            here.1.clear();
+                        }
+                        here.1.push((shape, d, found));
+                    }
+                }
+                found
+            }
+        };
+        Some((found != TARGET_NONE).then_some(found))
+    }
+
     pub(super) fn expr(&self, all: &Kernels<'a>, e: &CExpr, coords: &[ElementId], depth: u32) -> Option<f64> {
         // Operators in a row are as deep as the row is long, a ladder of
         // conditions as deep as it has steps.
@@ -1920,6 +2080,21 @@ impl<'a> Kernel<'a> {
                             match at {
                                 Some(t) => t,
                                 None => return Some(0.0),
+                            }
+                        }
+                        DbArgPlan::Named { expr, shape, positions, leaves, cells } => {
+                            match self.named(
+                                &other.dims[i],
+                                expr,
+                                *shape,
+                                positions.as_deref(),
+                                leaves,
+                                *cells,
+                                coords,
+                            )? {
+                                Some(t) => t,
+                                None if plan.unknown_reads_zero(i, other.dims, coords) => return Some(0.0),
+                                None => return None,
                             }
                         }
                         DbArgPlan::Choose(..) => unreachable!("chosen above"),

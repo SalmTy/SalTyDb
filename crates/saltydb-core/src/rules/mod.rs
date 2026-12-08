@@ -90,6 +90,9 @@ pub mod stats {
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,
+        /// Names of `DB` arguments kernels had the general evaluation work
+        /// out (`DbArgPlan::Named`), each looked up once.
+        pub kernel_named: u64,
         /// Sparsity sets brought up to date from the cells changed since
         /// they were computed.
         pub nonzero_updates: u64,

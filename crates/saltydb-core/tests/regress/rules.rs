@@ -2,7 +2,7 @@
 //! tests do not have; totals over them checked against the arithmetic;
 //! structure and other cubes changing beneath them.
 
-use saltydb_core::{AttrValue, AttributeKind, Op};
+use saltydb_core::{AttrValue, AttributeKind, CellValue, CellWrite, Op};
 
 use crate::*;
 
@@ -715,8 +715,11 @@ fn a_factor_of_zero_leaves_the_other_unread() {
     assert_eq!(num(&db, "Stock", &["All", "m12", "bal"]), want);
     let s = saltydb_core::rules::stats::take();
     // 400 items and months to price; 4,800 balances.
-    assert!(s.kernel_foreign <= 600, "the rate is looked up for the items with a quantity only: {s:?}");
-    assert!(s.kernel_foreign >= 300, "the rates went through the kernels: {s:?}");
+    // (The rate's name worked out by the general evaluation, the rate read
+    // by the kernels.)
+    let asked = s.kernel_foreign + s.kernel_named;
+    assert!(asked <= 600, "the rate is looked up for the items with a quantity only: {s:?}");
+    assert!(asked >= 300, "the rates went through the kernels: {s:?}");
     // (An error cell times a quantity of 0, as each balance above reads it.)
     assert!(!num(&db, "Stock", &["i0", "m1", "err"]).is_finite());
     for at in [["i0", "m2", "err"], ["i0", "m1", "err2"], ["i0", "m2", "err2"]] {
@@ -865,4 +868,150 @@ fn stored_totals_a_rule_reads_are_kept_with_their_cube() {
     put(&db, "A", &["i7", "d3"], 703.0 + 1_000.0);
     check(&db, 1_000);
     assert_eq!(walked(), 2_400 * 31, "the windows of the new version");
+}
+
+/// Bills over meters, each priced by a tariff named by a key of text cells
+/// (`SUBST(DB(.., 'key'), 1, SCAN('|', DB(.., 'key')) - 1)`, twice over in
+/// the same rule) and by a text cell itself: `GK` meters `k0..`, under
+/// `All`; tariffs `t0..t7` with an alias `Code` (`T-0..`). A meter's tariff
+/// is by its number: the name, the alias, the name in other case with
+/// spaces round it, a name of no tariff, or nothing.
+fn keyed_bills(db: &Db, meters: usize) {
+    let months = 12usize;
+    dim(db, "GV", "Actual", "");
+    let mo: Vec<String> = (1..=months).map(|m| format!("p{m}")).collect();
+    let under: Vec<String> = mo.iter().map(|m| format!("Year>{m}")).collect();
+    dim(db, "GP", &format!("Year:C {}", mo.join(" ")), &under.join(" "));
+    let mut names = String::from("All:C ");
+    let mut edges = String::new();
+    for i in 0..meters {
+        names.push_str(&format!("k{i} "));
+        edges.push_str(&format!("All>k{i} "));
+    }
+    dim(db, "GK", &names, &edges);
+    dim(db, "GM", "e1 e2 code:S key:S charge fixed", "");
+    dim(db, "GT", "t0 t1 t2 t3 t4 t5 t6 t7", "");
+    dim(db, "GB", "b1 b2", "");
+    dim(db, "GR", "rate eff fix", "");
+    let mut ops = vec![
+        Op::AddAttribute { dimension: "GT".into(), name: "Code".into(), kind: AttributeKind::Alias },
+        Op::AddAttribute { dimension: "GK".into(), name: "Tariff".into(), kind: AttributeKind::String },
+    ];
+    let attr = |dimension: &str, element: String, attribute: &str, v: String| Op::SetAttribute {
+        dimension: dimension.into(),
+        hierarchy: String::new(),
+        element,
+        attribute: attribute.into(),
+        value: Some(AttrValue::Text(v)),
+    };
+    for t in 0..8 {
+        ops.push(attr("GT", format!("t{t}"), "Code", format!("T-{t}")));
+    }
+    for i in 0..meters {
+        let t = i % 8;
+        let tariff = match i % 10 {
+            0..=5 => format!("t{t}"),
+            6 => format!("T-{t}"),
+            7 => format!(" T{t} "),
+            8 => "zz".to_string(),
+            _ => continue,
+        };
+        ops.push(attr("GK", format!("k{i}"), "Tariff", tariff));
+    }
+    db.execute(ops).unwrap();
+    cube(db, "Tar", &["GT", "GP", "GB", "GR"]);
+    cube(db, "Bill", &["GV", "GP", "GK", "GM"]);
+    // (Quarters and halves: every product and sum is exact.)
+    let mut cells = Vec::new();
+    for t in 0..8 {
+        for p in 1..=months {
+            for b in 1..=2 {
+                let at = [format!("t{t}"), format!("p{p}"), format!("b{b}"), "rate".to_string()];
+                let at: Vec<&str> = at.iter().map(String::as_str).collect();
+                let v = (t + 1) as f64 * 0.25 + p as f64 * 0.5 + b as f64;
+                cells.push(CellWrite { coords: ids(db, "Tar", &at), value: CellValue::Number(v) });
+            }
+            let at = [format!("t{t}"), format!("p{p}"), "b1".to_string(), "fix".to_string()];
+            let at: Vec<&str> = at.iter().map(String::as_str).collect();
+            let v = t as f64 + p as f64 * 0.25;
+            cells.push(CellWrite { coords: ids(db, "Tar", &at), value: CellValue::Number(v) });
+        }
+    }
+    db.execute(vec![Op::WriteCells { cube: "Tar".into(), cells }]).unwrap();
+    let mut cells = Vec::new();
+    for i in 0..meters {
+        for p in 1..=months {
+            for (m, v) in [("e1", (i + p) % 7 + 1), ("e2", (i * 3 + p) % 5)] {
+                if v == 0 {
+                    continue;
+                }
+                let at = ["Actual".to_string(), format!("p{p}"), format!("k{i}"), m.to_string()];
+                let at: Vec<&str> = at.iter().map(String::as_str).collect();
+                cells.push(CellWrite { coords: ids(db, "Bill", &at), value: CellValue::Number(v as f64) });
+            }
+        }
+    }
+    db.execute(vec![Op::WriteCells { cube: "Bill".into(), cells }]).unwrap();
+    rules(db, "Tar", "['eff'] = N: ['rate'] * 2;");
+    let key = "DB('Bill', !GV, !GP, !GK, 'key')";
+    let tariff = format!("SUBST({key}, 1, SCAN('|', {key}) - 1)");
+    rules(
+        db,
+        "Bill",
+        &format!(
+            "['code'] = S: ATTRS('GK', !GK, 'Tariff');\n\
+             ['key'] = S: DB('Bill', !GV, !GP, !GK, 'code') | '|' | !GP;\n\
+             ['charge'] = N: ['e1'] * DB('Tar', {tariff}, !GP, 'b1', 'eff')\n\
+               + ['e2'] * DB('Tar', {tariff}, !GP, 'b2', 'eff');\n\
+             ['fixed'] = N: DB('Tar', DB('Bill', !GV, !GP, !GK, 'code'), !GP, 'b1', 'fix');"
+        ),
+    );
+}
+
+/// The totals of rule cells that read another cube at an element named by
+/// text cells (a key taken apart, a code as it is) are the sums of the
+/// cells read one by one: tariffs by name, by alias, in other case with
+/// spaces round, unknown or none. The kernels look the names up once per
+/// meter and month, not once per reference, and read the tariffs' rule
+/// cells themselves.
+#[test]
+fn kernels_read_cubes_at_elements_named_by_text_cells() {
+    const METERS: usize = 1_000;
+    let one_by_one = open();
+    keyed_bills(&one_by_one, METERS);
+    let mut want = [[0.0f64; 13]; 2];
+    for (m, measure) in ["charge", "fixed"].iter().enumerate() {
+        for p in 1..=12usize {
+            for i in 0..METERS {
+                let v = num(&one_by_one, "Bill", &["Actual", &format!("p{p}"), &format!("k{i}"), measure]);
+                want[m][p] += v;
+                want[m][0] += v;
+            }
+        }
+    }
+    // (Some of each: none is 0 for every meter. Read one by one, by the
+    // general evaluation.)
+    assert!(want[0][0] > 0.0 && want[1][0] > 0.0, "{want:?}");
+    let s = saltydb_core::rules::stats::take();
+    assert_eq!(s.kernel_named + s.kernel_foreign, 0, "{s:?}");
+    let db = open();
+    keyed_bills(&db, METERS);
+    let _ = saltydb_core::rules::stats::take();
+    let started = std::time::Instant::now();
+    for (m, measure) in ["charge", "fixed"].iter().enumerate() {
+        assert_eq!(num(&db, "Bill", &["Actual", "Year", "All", measure]), want[m][0], "{measure}");
+    }
+    let took = started.elapsed();
+    let s = saltydb_core::rules::stats::take();
+    eprintln!("totals of {METERS} meters: {took:?} {s:?}");
+    // A name per meter and month for each total: the two references of a
+    // charge share theirs. None of the references is left to the general
+    // evaluation.
+    assert_eq!(s.kernel_foreign, 0, "{s:?}");
+    assert_eq!(s.kernel_named, (2 * METERS * 12) as u64, "{s:?}");
+    for (m, measure) in ["charge", "fixed"].iter().enumerate() {
+        for p in 1..=12usize {
+            assert_eq!(num(&db, "Bill", &["Actual", &format!("p{p}"), "All", measure]), want[m][p], "{measure} p{p}");
+        }
+    }
 }
