@@ -231,7 +231,7 @@ cellset routing. JSON REST stays the client-facing API.
   connections. Messages: `Execute` (transaction on the catalog or a shard owner), `ReadCells`,
   `ExecuteMdx` (pushdown), lock and two-phase-commit messages, and the Raft messages of each
   consensus group (the catalog is a Raft group of its own; transactions over several shards
-  commit by two-phase commit). See the `Msg` enum in `server/src/cluster.rs`.
+  commit by two-phase commit). See the `Msg` enum in `server/src/cluster/mod.rs`.
 * The engine routes in `Database::execute` through the `Remote` trait; MDX reads foreign cubes
   through `CellSource`. A grid's cells are read from another node in batches; a rule batch that
   reads cubes led elsewhere (`DB()`) is evaluated once with those cells reading as empty while
