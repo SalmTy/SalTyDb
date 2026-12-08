@@ -2324,7 +2324,10 @@ impl Cube {
         if is_private_version(state.1) {
             return;
         }
-        let limit = crate::striped::share(self.cache_limit);
+        // (An eighth of what the cube's other caches may hold each: these
+        // are the small totals rule cells read, a grid's worth, and a whole
+        // allowance more would let what each cube keeps grow by half.)
+        let limit = crate::striped::share(self.cache_limit / 8);
         let mut cells = cells.peekable();
         while cells.peek().is_some() {
             let part = cells.by_ref().take(RULE_CACHE_BATCH);

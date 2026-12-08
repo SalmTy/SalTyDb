@@ -572,10 +572,10 @@ impl<'a> KernelTables<'a> {
             let stamp = dependency_stamp(self.model, self.cube, compiled);
             cacheable(stamp).then(|| (snapshot, stamp, rules_structure(self.model, self.cube, compiled)))
         })();
-        // (A cube whose rules do not compile has no kernel rules either,
-        // but its cells are not its stored ones alone.)
+        // (A cube whose rules calculate nothing, or do not compile, is read
+        // as its stored cells, and so are the totals kept for it.)
         self.stored_at = (|| {
-            if self.compiled.is_some() || self.model.compiled_rules(self.cube).is_some() {
+            if self.compiled.is_some() {
                 return None;
             }
             let snapshot = self.cube.snapshot_version()?;
