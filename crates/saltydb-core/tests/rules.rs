@@ -2039,3 +2039,62 @@ fn leaves_a_closed_form_reads_are_read_together() {
         assert_eq!(v, values[y], "y{y}");
     }
 }
+
+/// Rules set again to a text that calculates the same (a comment, spacing
+/// or the feeders edited) keep what was worked out from them: a total read
+/// again is answered from the cache of rule totals, not summed again. The
+/// text read back is the new one, and an edit to the calculation, or to
+/// the feeders that stops the rules compiling, is worked out afresh.
+#[test]
+fn rules_set_again_without_a_calculation_change_keep_their_totals() {
+    use saltydb_core::rules::stats;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(cfg(dir.path())).unwrap();
+    let n = 30;
+    build(&db, n);
+    for i in 0..n {
+        write(&db, "Sales", &format!("i{i}"), "Units", (i + 1) as f64);
+        write(&db, "Sales", &format!("i{i}"), "Price", 2.0);
+    }
+    let rules = "SKIPCHECK;\n['Revenue'] = N: ['Units'] * ['Price'];\nFEEDERS;\n['Units'] => ['Revenue'];\n";
+    set_rules(&db, Some(rules));
+    let expected: f64 = (1..=n).map(|u| u as f64 * 2.0).sum();
+    assert_eq!(num(&db, "Total", "Revenue"), expected);
+    let text = |db: &Database| {
+        let model = db.model();
+        model.cube_rules(model.cube("Sales").unwrap()).map(|r| r.text.clone())
+    };
+    // (Whether the total was answered from the cache or summed again.)
+    let read_again = |db: &Database| {
+        let _ = stats::take();
+        let v = num(db, "Total", "Revenue");
+        let s = stats::take();
+        (v, s.consolidation_hits, s.consolidations)
+    };
+    for same in [
+        rules.to_string(),
+        "SKIPCHECK;\n['Revenue'] = N: ['Units']*['Price'];   # units by price\nFEEDERS;\n['Units'] => ['Revenue'];\n"
+            .to_string(),
+        "SKIPCHECK;\n['Revenue'] = N: ['Units'] * ['Price'];\nFEEDERS;\n['Price'] => ['Revenue'];\n# fed by price\n"
+            .to_string(),
+    ] {
+        set_rules(&db, Some(&same));
+        assert_eq!(text(&db).as_deref(), Some(same.as_str()));
+        let (v, hits, summed) = read_again(&db);
+        assert_eq!(v, expected);
+        assert!(hits >= 1 && summed <= hits, "{same:?}: {hits} hits of {summed} consolidations");
+    }
+    // The calculation changed: summed again, to the new value.
+    let doubled = "SKIPCHECK;\n['Revenue'] = N: ['Units'] * ['Price'] * 2;\nFEEDERS;\n['Units'] => ['Revenue'];\n";
+    set_rules(&db, Some(doubled));
+    let (v, hits, _) = read_again(&db);
+    assert_eq!((v, hits), (expected * 2.0, 0));
+    // A character the rule language does not have, among the feeders: the
+    // rules no longer compile (they never did, whatever was kept) and give
+    // nothing.
+    set_rules(
+        &db,
+        Some("SKIPCHECK;\n['Revenue'] = N: ['Units'] * ['Price'] * 2;\nFEEDERS;\n['Units'] => ['Revenue'] $;\n"),
+    );
+    assert_eq!(num(&db, "Total", "Revenue"), 0.0);
+}

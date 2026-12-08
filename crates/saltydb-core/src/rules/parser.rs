@@ -619,20 +619,46 @@ pub fn parse(src: &str) -> std::result::Result<Vec<Statement>, RuleError> {
 /// The statements of a rules text, and the most operators it stacks on one
 /// operand (how deep its deepest expression is, see `MAX_CHAIN`).
 pub fn parse_measured(src: &str) -> std::result::Result<(Vec<Statement>, usize), RuleError> {
-    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    // Rule files (.RUX) start with a `FORMAT==100` header line; keep the line
-    // numbering by blanking it.
-    let stripped;
-    let src = if src.starts_with("FORMAT==") {
-        stripped = src.find('\n').map_or(String::new(), |i| src[i..].to_string());
-        stripped.as_str()
-    } else {
-        src
-    };
-    let t = lex(src)?;
+    let t = lex(&source(src))?;
     let mut p = P { t, i: 0, depth: 0, height: 0, tallest: 0 };
     let statements = p.statements()?;
     Ok((statements, p.tallest))
+}
+
+/// A rules text as it is read: without a byte order mark, and with the
+/// `FORMAT==100` header line rule files (.RUX) start with blanked, which
+/// keeps the line numbering.
+fn source(src: &str) -> std::borrow::Cow<'_, str> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    if src.starts_with("FORMAT==") {
+        std::borrow::Cow::Owned(src.find('\n').map_or(String::new(), |i| src[i..].to_string()))
+    } else {
+        std::borrow::Cow::Borrowed(src)
+    }
+}
+
+/// Whether two rules texts calculate the same: the same tokens on the same
+/// lines up to `FEEDERS`, where `statements` stops reading, so comments,
+/// spacing within a line and the feeders may differ. (Lines count: compiled
+/// statements carry them, and what is kept by the rules' identity, such as
+/// the areas a statement was found dense over, names the statement by its
+/// line in errors.) A text that does not lex is never the same as another:
+/// its rules do not compile, and an edit to the feeders can be what broke it.
+/// (Whether they declare `UNDEFVALS` is compared too: `declares_undefvals`
+/// reads the text as written, a rule file's header line included.)
+pub fn same_calculation(a: &str, b: &str) -> bool {
+    fn calculation(src: &str) -> Option<(Vec<(usize, Tok)>, bool)> {
+        let mut t = lex(&source(src)).ok()?;
+        let mut at_start = true;
+        let end = t.iter().position(|(_, tok)| {
+            let feeders = at_start && matches!(tok, Tok::Ident(w) if w.eq_ignore_ascii_case("FEEDERS"));
+            at_start = matches!(tok, Tok::Sym(";"));
+            feeders
+        });
+        t.truncate(end.unwrap_or(t.len()));
+        Some((t, declares_undefvals(src)))
+    }
+    matches!((calculation(a), calculation(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Whether the rules declare `UNDEFVALS` (before `FEEDERS`).
@@ -717,5 +743,36 @@ mod tests {
             .line,
             3
         );
+    }
+
+    /// What the rules calculate is read up to `FEEDERS`, token by token and
+    /// line by line: comments, spacing within a line and the feeders do not
+    /// count, a moved line, a changed literal or a text that does not lex do.
+    #[test]
+    fn the_same_calculation() {
+        let a = "SKIPCHECK;\n['a'] = N: ['b'] * 2;\nFEEDERS;\n['b'] => ['a'];";
+        for same in [
+            "SKIPCHECK;\n['a']=N:['b']*2.0; # twice\nFEEDERS;\n['b'] => ['a'];",
+            "SKIPCHECK;\n['a'] = N: ['b'] * 2;\nFEEDERS;\n['c'] => ['a'];\n# more",
+            "SKIPCHECK;\n['a'] = N: ['b'] * 2;\nfeeders;",
+            "\u{feff}SKIPCHECK;\n['a'] = N: ['b'] * 2;",
+        ] {
+            assert!(same_calculation(a, same), "{same:?}");
+        }
+        for other in [
+            "SKIPCHECK;\n['a'] = N: ['b'] * 3;\nFEEDERS;\n['b'] => ['a'];",
+            "SKIPCHECK;\n['A'] = N: ['b'] * 2;\nFEEDERS;\n['b'] => ['a'];",
+            "SKIPCHECK;\n# moved\n['a'] = N: ['b'] * 2;\nFEEDERS;\n['b'] => ['a'];",
+            "SKIPCHECK;\n['a'] = N: ['b'] * 2;\nFEEDERS;\n['b'] => ['a'] $;",
+            "SKIPCHECK;\n['a'] = N: ['b'] * 2;\n['c'] = N: 1;",
+        ] {
+            assert!(!same_calculation(a, other), "{other:?}");
+        }
+        // (The header of a rule file is blanked as `parse` blanks it.)
+        assert!(same_calculation("FORMAT==100\n['a'] = N: 1;", "\n['a'] = N: 1;"));
+        // (Which `declares_undefvals` does not do: the declaration after
+        // the header is not seen, and these two do not calculate the same.)
+        assert_ne!(declares_undefvals("FORMAT==100\nUNDEFVALS;"), declares_undefvals("\nUNDEFVALS;"));
+        assert!(!same_calculation("FORMAT==100\nUNDEFVALS;\n['a'] = N: 1;", "\nUNDEFVALS;\n['a'] = N: 1;"));
     }
 }

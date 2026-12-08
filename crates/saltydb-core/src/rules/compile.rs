@@ -23,7 +23,30 @@ pub struct CubeRules {
 impl CubeRules {
     pub fn new(text: String) -> Arc<CubeRules> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::with_id(text, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The rules a cube with these rules is given in their place. The same
+    /// text keeps them as they are, compiled; a text that calculates the
+    /// same (comments, spacing or feeders edited: see
+    /// `parser::same_calculation`) keeps their identity, so the totals and
+    /// everything else worked out from them and kept by it stay valid. Each
+    /// new identity made every cache of the cube's rules, and of the rules
+    /// of cubes that read it, start again: totals read after such an edit
+    /// took 0.65 to 0.85 s, as the first time. (The text is the new one,
+    /// compiled again when it is asked for: what is read from it, such as
+    /// the rules a client is given, is what was written.)
+    pub fn revised(self: &Arc<CubeRules>, text: &str) -> Arc<CubeRules> {
+        if self.text == text {
+            self.clone()
+        } else if parser::same_calculation(&self.text, text) {
+            Self::with_id(text.to_string(), self.id)
+        } else {
+            Self::new(text.to_string())
+        }
+    }
+
+    fn with_id(text: String, id: u64) -> Arc<CubeRules> {
         Arc::new(CubeRules {
             text,
             compiled: RwLock::new(None),

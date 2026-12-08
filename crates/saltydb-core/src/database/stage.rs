@@ -972,7 +972,11 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 // Like the reference server, rules are stored even when they do not compile
                 // (they are then inactive; tm1.CheckRules reports why).
                 Some(text) => {
-                    model.rules.insert(key, crate::rules::CubeRules::new(text.to_string()));
+                    let rules = match model.rules.get(&key) {
+                        Some(old) => old.revised(text),
+                        None => crate::rules::CubeRules::new(text.to_string()),
+                    };
+                    model.rules.insert(key, rules);
                 }
                 None => {
                     model.rules.shift_remove(&key);
