@@ -112,6 +112,16 @@ pub enum DrillReturn {
     Rows { columns: Vec<String>, rows: Vec<Vec<CellValue>> },
 }
 
+/// The variables a program `ExecuteCommand` starts keeps of the server's
+/// environment where it does not inherit the rest
+/// (`Processes.ExecuteCommandInheritsEnvironment` off): what the shell
+/// needs to find and run programs.
+#[cfg(windows)]
+pub const COMMAND_ENVIRONMENT: &[&str] =
+    &["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP"];
+#[cfg(not(windows))]
+pub const COMMAND_ENVIRONMENT: &[&str] = &["PATH", "LANG", "TMPDIR"];
+
 /// Execution settings.
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -134,6 +144,9 @@ pub struct Env {
     pub hooks: Option<Arc<dyn Hooks>>,
     /// Whether `ExecuteCommand` may start programs.
     pub allow_commands: bool,
+    /// Whether the programs it starts have the server's environment (else
+    /// only [`COMMAND_ENVIRONMENT`]).
+    pub commands_inherit_environment: bool,
     /// Whether the file functions and file data sources may name files
     /// outside `file_root` (see [`Env::resolve`]).
     pub files_anywhere: bool,
@@ -151,6 +164,7 @@ impl Env {
             sandbox: None,
             hooks: None,
             allow_commands: true,
+            commands_inherit_environment: true,
             files_anywhere: true,
         }
     }

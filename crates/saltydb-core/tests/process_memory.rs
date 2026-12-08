@@ -62,6 +62,7 @@ fn memory_per_cell_written() {
         sandbox: None,
         hooks: None,
         allow_commands: true,
+        commands_inherit_environment: true,
         files_anywhere: true,
     };
     let n = 1_000_000;
@@ -119,6 +120,7 @@ fn memory_of_data_sources() {
         sandbox: None,
         hooks: None,
         allow_commands: true,
+        commands_inherit_environment: true,
         files_anywhere: true,
     };
     let n = 1_000_000usize;
@@ -334,6 +336,7 @@ fn memory_of_zero_out_and_rule_extract() {
         sandbox: None,
         hooks: None,
         allow_commands: true,
+        commands_inherit_environment: true,
         files_anywhere: true,
     };
     let measure = |label: &str, p: &ti::Process| {

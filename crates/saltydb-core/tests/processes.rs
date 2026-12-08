@@ -56,6 +56,7 @@ fn env(dir: &std::path::Path) -> ti::Env {
         sandbox: None,
         hooks: None,
         allow_commands: true,
+        commands_inherit_environment: true,
         files_anywhere: true,
     }
 }
@@ -748,6 +749,46 @@ fn execute_command_runs_a_program() {
         ]
     );
     assert!(noted.iter().all(|(_, _, d)| !d.contains("made.txt")));
+}
+
+/// A program `ExecuteCommand` starts has the server's whole environment, as
+/// on the reference server; with `commands_inherit_environment` off it has
+/// only the variables a shell needs to find programs (`PATH` among them):
+/// one the server was started with is not handed on.
+#[test]
+fn execute_command_hands_on_the_environment_only_where_it_may() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    // A variable of this process's own that no shell sets by itself.
+    let kept: Vec<String> = ti::COMMAND_ENVIRONMENT.iter().map(|n| n.to_ascii_uppercase()).collect();
+    let shells = ["PROMPT", "PWD", "OLDPWD", "SHLVL", "_"];
+    let server = std::env::vars()
+        .map(|(n, _)| n)
+        .find(|n| {
+            let up = n.to_ascii_uppercase();
+            !kept.contains(&up) && !shells.contains(&up.as_str()) && !n.starts_with('=')
+        })
+        .expect("a variable of the test's own");
+    let names = |inherit: bool| -> Vec<String> {
+        let dump = dir.path().join(format!("env-{inherit}.txt"));
+        let lister = if cfg!(windows) { "set" } else { "env" };
+        let code = format!("ExecuteCommand('{lister} > \"{}\"', 1);", dump.display());
+        let mut env = env(dir.path());
+        env.commands_inherit_environment = inherit;
+        let out = ti::execute_definition(&db, &prolog("p", &code), &[], &env).unwrap();
+        assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log);
+        std::fs::read_to_string(&dump)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(n, _)| n.to_ascii_uppercase()))
+            .collect()
+    };
+    let all = names(true);
+    assert!(all.contains(&server.to_ascii_uppercase()), "{server} not handed on: {all:?}");
+    let few = names(false);
+    assert!(!few.contains(&server.to_ascii_uppercase()), "{server} handed on: {few:?}");
+    assert!(few.contains(&"PATH".to_string()), "{few:?}");
+    assert!(few.len() < all.len(), "{} of {}", few.len(), all.len());
 }
 
 /// `OnMinorErrorDoItemSkip` skips the rest of a record after a minor

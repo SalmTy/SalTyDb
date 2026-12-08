@@ -239,6 +239,7 @@ pub fn env(dir: &Path) -> ti::Env {
         sandbox: None,
         hooks: None,
         allow_commands: false,
+        commands_inherit_environment: true,
         files_anywhere: false,
     }
 }

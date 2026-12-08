@@ -1416,6 +1416,7 @@ fn process_loops() {
         sandbox: None,
         hooks: None,
         allow_commands: true,
+        commands_inherit_environment: true,
         files_anywhere: true,
     };
     // A process called for every iteration: twenty lines of its own.
@@ -1909,6 +1910,7 @@ fn process_builds_a_dimension() {
             sandbox: None,
             hooks: None,
             allow_commands: true,
+            commands_inherit_environment: true,
             files_anywhere: true,
         };
         let mut p = saltydb_ti::Process::new("Build");
@@ -3606,6 +3608,7 @@ fn slice_rollforward_in_a_process() {
         sandbox: None,
         hooks: None,
         allow_commands: false,
+        commands_inherit_environment: true,
         files_anywhere: false,
     };
     let expected: f64 = (0..ITEMS * DAYS).map(|n| (n % 97 + 1) as f64).sum();
@@ -3708,6 +3711,7 @@ fn spread_and_view_extract_of_a_slice() {
         sandbox: None,
         hooks: None,
         allow_commands: false,
+        commands_inherit_environment: true,
         files_anywhere: false,
     };
     let run = |p: &ti::Process| {
@@ -4304,6 +4308,7 @@ fn process_env(dir: &std::path::Path) -> saltydb_ti::Env {
         sandbox: None,
         hooks: None,
         allow_commands: false,
+        commands_inherit_environment: true,
         files_anywhere: false,
     }
 }

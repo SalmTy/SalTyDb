@@ -97,6 +97,12 @@ pub struct ProcessConfig {
     /// Whether `ExecuteCommand` may start programs on the server (through
     /// the system shell, as the server's own account).
     pub allow_execute_command: bool,
+    /// Whether a program `ExecuteCommand` starts has the server's whole
+    /// environment, as on the reference server, or only what a shell needs
+    /// to find and run programs (`ti::COMMAND_ENVIRONMENT`): the server's
+    /// own variables (credentials it was started with among them) are then
+    /// not handed to whatever a process starts.
+    pub execute_command_inherits_environment: bool,
     /// Whether the file functions of processes (`ASCIIOutput`,
     /// `ASCIIDelete`, `FileExists`, `WildcardFileSearch`,
     /// `RuleLoadFromFile`) and their file data sources may name files
@@ -115,6 +121,7 @@ impl Default for ProcessConfig {
             max_error_logs: 1000,
             debug_timeout_seconds: 600,
             allow_execute_command: true,
+            execute_command_inherits_environment: true,
             allow_files_outside_directory: true,
             startup_chores: Vec::new(),
         }

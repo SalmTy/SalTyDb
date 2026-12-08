@@ -72,6 +72,14 @@ impl<'db> Run<'db, '_> {
             c
         };
         cmd.current_dir(&self.env.file_root).stdin(std::process::Stdio::null());
+        if !self.env.commands_inherit_environment {
+            cmd.env_clear();
+            for name in super::COMMAND_ENVIRONMENT {
+                if let Some(value) = std::env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+        }
         if !wait {
             cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             return match cmd.spawn() {

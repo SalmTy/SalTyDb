@@ -95,6 +95,7 @@ pub(crate) fn run_env(db: &Database, logs: &ErrorLogs, user: &str, security_acce
             database: db.name().to_string(),
         })),
         allow_commands: cfg.processes.allow_execute_command,
+        commands_inherit_environment: cfg.processes.execute_command_inherits_environment,
         files_anywhere: cfg.processes.allow_files_outside_directory,
     }
 }

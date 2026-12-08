@@ -192,6 +192,7 @@ fn processes(dir: &std::path::Path) {
         sandbox: None,
         hooks: None,
         allow_commands: true,
+        commands_inherit_environment: true,
         files_anywhere: true,
     };
     let n = sized(300_000, 3_000);
