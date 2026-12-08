@@ -310,16 +310,7 @@ pub(in crate::rules) fn support_keys_with(
             // generate the cells themselves when nothing else is bounded.
             let (preds, others): (Vec<&Support>, Vec<&Support>) =
                 parts.iter().partition(|p| matches!(p, Support::Pred { .. }));
-            // Any one bounded part is a valid superset: materialize the most
-            // selective one (fewest free cells) instead of every part.
-            let mut ranked: Vec<(u128, &Support)> =
-                others.into_iter().map(|p| (estimated_cells(model, cube, compiled, dims, p, region), p)).collect();
-            // (Parts that open the region as far as each other go by what
-            // each has to list: what a product takes of a material against
-            // what is demanded of every product, read for one material,
-            // open one cell each; the first lists three products, the
-            // second, written first, sixty.)
-            ranked.sort_by_cached_key(|(n, p)| (*n, listed_cells(model, dims, p, region)));
+            let ranked = rank_parts(model, cube, compiled, dims, others, region);
             let preds: Vec<Support> = preds.into_iter().cloned().collect();
             if delta_mode() {
                 // Whichever part bounded the set before: the additions of
@@ -344,143 +335,19 @@ pub(in crate::rules) fn support_keys_with(
                 Narrowed::Same => None,
             };
             let region: &Region = narrowed.as_ref().unwrap_or(region);
-            // Within one computation (its fixpoint rounds included) the same
-            // parts are chosen every time: the rounds' results are
-            // accumulated, which needs one consistent choice.
-            let choice = (std::ptr::from_ref(support) as usize, region_fingerprint(&region_parts(region)));
-            let chosen: Option<u64> = CHOICES.with(|c| c.borrow().get(&choice).copied());
-            let index = |p: &Support| parts.iter().position(|q| std::ptr::eq(q, p)).filter(|i| *i < 64);
-            if let Some(mask) = chosen {
-                ranked.retain(|(_, p)| index(p).is_some_and(|i| mask & (1 << i) != 0));
+            let started = stats::tracing().then(std::time::Instant::now);
+            let choice =
+                choose_parts(model, cube, compiled, dims, support, parts, ranked, &preds, region, depth, filter)?;
+            if let Some(started) = started.filter(|t| t.elapsed() > std::time::Duration::from_millis(2)) {
+                crate::diag!(
+                    "[inter] {:?} on {} depth {depth}, parts used {:#b}: {}",
+                    started.elapsed(),
+                    cube.name(),
+                    choice.used,
+                    choice.explain()
+                );
             }
-            let mut acc: Option<KeySet> = None;
-            let mut used = 0u64;
-            // What the parts that gave up under the cap would have made
-            // (see `KeyFilter::over`), by part.
-            let mut known: FxHashMap<usize, (usize, bool)> = FxHashMap::default();
-            // (An enclosing intersection trying its parts limits this one.)
-            let outer_cap = filter.as_ref().map_or(usize::MAX, |f| f.cap);
-            // The predicates narrow the keys as they are listed.
-            let mut own = KeyFilter::new(
-                (!preds.is_empty()).then(|| PredsHold::new(model, cube, compiled, dims, &preds)),
-                outer_cap,
-            );
-            // First each part is listed only while it stays small, so a part
-            // that would list millions of cells is not listed while another
-            // lists a few (estimates go by average density: an IT pool read
-            // by year and period, spread over every entity and cost center,
-            // gave 843,000 cells where the allocation drivers it is
-            // multiplied by hold a few thousand); when none stays small,
-            // they are listed in full.
-            let passes: &[usize] =
-                if chosen.is_none() && ranked.len() >= 2 { &[INTERSECT_CAP, usize::MAX] } else { &[usize::MAX] };
-            for &cap in passes {
-                let cap = cap.min(outer_cap);
-                // No part stayed small: one that surely makes no more than
-                // any other is listed first, whatever the estimates said.
-                // (Units times a total of a lookup cube by item: the total,
-                // estimated at 200 cells, made 4 million, one for every
-                // combination of the item's cells; the units held 571,000.)
-                if cap == usize::MAX && chosen.is_none() && !known.is_empty() {
-                    let bound = |p: &Support| index(p).and_then(|i| known.get(&i).copied());
-                    let best =
-                        ranked.iter().enumerate().filter_map(|(n, (_, p))| bound(p).map(|(most, _)| (most, n))).min();
-                    if let Some((most, best)) = best {
-                        let sure = ranked
-                            .iter()
-                            .enumerate()
-                            .all(|(n, (_, p))| n == best || matches!(bound(p), Some((least, true)) if least >= most));
-                        if sure && best != 0 {
-                            let first = ranked.remove(best);
-                            ranked.insert(0, first);
-                        }
-                    }
-                }
-                // (The first part tried is listed in full whatever the cap:
-                // its listing is kept and serves the pass without one.)
-                let mut tried = 0usize;
-                for (_, p) in &ranked {
-                    let probe = cap < usize::MAX && tried > 0;
-                    // The most selective part is usually enough; when what
-                    // it gives is large, the next one is listed too and the
-                    // two intersected.
-                    if chosen.is_none()
-                        && acc.as_ref().is_some_and(|a| a.len() <= INTERSECT_ABOVE || used.count_ones() >= 2)
-                    {
-                        break;
-                    }
-                    let Some(i) = index(p) else {
-                        if acc.is_some() {
-                            break;
-                        }
-                        continue;
-                    };
-                    if used & (1 << i) != 0 {
-                        continue;
-                    }
-                    // A second part is listed only unless a sample of what
-                    // the first gave lies mostly inside it too: parts over
-                    // the same cells (`['Units'] * ['Price']`) would list
-                    // them twice for nothing.
-                    if let Some(a) = acc.as_ref() {
-                        if !a.boxes().is_empty()
-                            || sampled_inside(model, cube, compiled, dims, p, region, a) == Some(true)
-                        {
-                            break;
-                        }
-                    }
-                    // A part made of this cube's own cells is applied to the
-                    // keys listed so far without being listed itself.
-                    if let Some(a) = acc.as_mut() {
-                        if retain_projected(model, cube, compiled, dims, p, region, depth, a)? {
-                            used |= 1 << i;
-                            tried += 1;
-                            continue;
-                        }
-                    }
-                    // Listing a part that makes at least as many keys as
-                    // there are to narrow costs more than it can save.
-                    if let (Some(a), Some(&(least, true))) = (acc.as_ref(), known.get(&i)) {
-                        if least >= a.len() {
-                            continue;
-                        }
-                    }
-                    let (keys, over) = if own.holds.is_none() && filter.is_some() {
-                        // The enclosing predicates narrow these keys too.
-                        let f = filter.as_deref_mut().expect("filter");
-                        let saved = (f.cap, f.probe);
-                        (f.cap, f.probe, f.over) = (cap, probe, None);
-                        let keys = support_keys_with(model, cube, compiled, dims, p, region, depth, Some(&mut *f));
-                        (f.cap, f.probe) = saved;
-                        (keys?, f.over.take())
-                    } else {
-                        (own.cap, own.probe, own.over) = (cap, probe, None);
-                        let keys = support_keys_with(model, cube, compiled, dims, p, region, depth, Some(&mut own))?;
-                        (keys, own.over.take())
-                    };
-                    if let (None, Some(over)) = (&keys, over) {
-                        known.insert(i, over);
-                    }
-                    tried += 1;
-                    if let Some(keys) = keys {
-                        used |= 1 << i;
-                        acc = Some(match acc {
-                            None => keys,
-                            Some(a) => match a.intersection(&keys) {
-                                Some(both) => both,
-                                None => a,
-                            },
-                        });
-                    }
-                }
-                if acc.is_some() {
-                    break;
-                }
-            }
-            if chosen.is_none() && used != 0 && IN_PROGRESS.with(|f| !f.borrow().is_empty()) {
-                CHOICES.with(|c| c.borrow_mut().insert(choice, used));
-            }
-            match acc {
+            match choice.keys {
                 Some(mut keys) if !preds.is_empty() => {
                     let mut holds = PredsHold::new(model, cube, compiled, dims, &preds);
                     keys.retain(|k| holds.at(k));

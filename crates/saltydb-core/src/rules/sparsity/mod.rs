@@ -6,12 +6,14 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod expand;
+mod inter;
 pub(crate) mod kept;
 mod preds;
 pub(crate) mod stored;
 mod support;
 
 pub(in crate::rules) use expand::*;
+pub(in crate::rules) use inter::*;
 pub(in crate::rules) use kept::*;
 pub(in crate::rules) use preds::*;
 pub(in crate::rules) use stored::*;
