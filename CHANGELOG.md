@@ -4,7 +4,7 @@ What changed in each release, newest first. A release's section here is the text
 release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
 the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
-## Unreleased
+## 0.9.0-beta.22
 
 ### Faster
 - Rules: an `IF` whose test waits for totals still to be fetched has the totals of both ways
