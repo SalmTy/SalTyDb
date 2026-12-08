@@ -204,7 +204,15 @@ pub(super) struct KernelTables<'a> {
     /// of a block, and each summed the totals its leaves read again. (Not
     /// those of a cube with rules: which kernel works a total out would
     /// then show in the work counted.)
-    pub(super) summed: parking_lot::RwLock<FxHashMap<Box<[ElementId]>, f64>>,
+    /// Whether each was summed here (to be kept with the cube when the
+    /// kernels are done) or found kept with it.
+    pub(super) summed: parking_lot::RwLock<FxHashMap<Box<[ElementId]>, (f64, bool)>>,
+    /// What those totals are kept with the cube under (see
+    /// `Cube::stored_sum`): its structure and the version of the snapshot
+    /// read, where the cube has no rules that calculate, its cells are read
+    /// as they are, here, with nothing written over them. They outlast the
+    /// evaluation: a grid read again sums none of them.
+    pub(super) stored_at: Option<(u64, u64)>,
     /// What the kernels' cells are kept with the cube under (see
     /// `KeptCells`), worked out here, on the thread that reads at the
     /// snapshot: the kernels of large blocks run on threads of their own,
@@ -251,6 +259,7 @@ impl<'a> KernelSet<'a> {
             if before.is_some() {
                 t.as_was = true;
                 t.kept = None;
+                t.stored_at = None;
             }
             t.then = before.and(s.then.as_ref()).map(|(v, d)| (*v, &d[..]));
             t.changed = was.and(s.changed.as_deref());
@@ -428,6 +437,18 @@ pub(super) const fn keeps_slices(cells: usize) -> bool {
 /// Fewer cells than this are not split off into a box of their own.
 const BOX_CELLS: usize = 64;
 
+/// The totals of stored cells the kernels summed are kept with the cube
+/// when they are done, in one batch (see `KernelTables::stored_at`).
+impl Drop for KernelTables<'_> {
+    fn drop(&mut self) {
+        let Some(at) = self.stored_at else { return };
+        let summed = self.summed.get_mut();
+        if summed.values().any(|(_, new)| *new) {
+            self.cube.keep_stored_sums(at, summed.iter().filter(|(_, (_, new))| *new).map(|(k, (v, _))| (&**k, *v)));
+        }
+    }
+}
+
 impl<'a> KernelTables<'a> {
     pub(super) fn new(
         model: &'a Model,
@@ -456,6 +477,7 @@ impl<'a> KernelTables<'a> {
             wanted: Default::default(),
             fetched: Default::default(),
             summed: Default::default(),
+            stored_at: None,
             kept: None,
             give: std::sync::atomic::AtomicBool::new(true),
             packing64: {
@@ -489,6 +511,18 @@ impl<'a> KernelTables<'a> {
             }
             let stamp = dependency_stamp(self.model, self.cube, compiled);
             cacheable(stamp).then(|| (snapshot, stamp, rules_structure(self.model, self.cube, compiled)))
+        })();
+        // (A cube whose rules do not compile has no kernel rules either,
+        // but its cells are not its stored ones alone.)
+        self.stored_at = (|| {
+            if self.compiled.is_some() || self.model.compiled_rules(self.cube).is_some() {
+                return None;
+            }
+            let snapshot = self.cube.snapshot_version()?;
+            if self.as_was || !self.local || self.detached.has_overlay() {
+                return None;
+            }
+            Some((crate::model::structure_stamp(self.dims), snapshot))
         })();
         self
     }
@@ -1465,13 +1499,19 @@ impl<'a> Kernel<'a> {
             return Some(v);
         }
         if self.compiled.is_none() {
-            if let Some(v) = self.tables.summed.read().get(coords).copied() {
+            if let Some((v, _)) = self.tables.summed.read().get(coords).copied() {
+                self.keep_sum(coords, v);
+                return Some(v);
+            }
+            if let Some(v) = self.tables.stored_at.and_then(|at| self.tables.cube.stored_sum(at, coords)) {
+                self.tables.summed.write().insert(coords.into(), (v, false));
                 self.keep_sum(coords, v);
                 return Some(v);
             }
         }
-        if self.compiled.is_some() {
-            stats::bump(|s| s.kernel_walked += cells.min(u64::MAX as u128) as u64);
+        match self.compiled {
+            Some(_) => stats::bump(|s| s.kernel_walked += cells.min(u64::MAX as u128) as u64),
+            None => stats::bump(|s| s.kernel_stored_walked += cells.min(u64::MAX as u128) as u64),
         }
         // (Timed where rules give the leaves and the total is a small one:
         // see `walk_pays`.)
@@ -1572,7 +1612,7 @@ impl<'a> Kernel<'a> {
         let sum = sum.value();
         self.keep_sum(coords, sum);
         if self.compiled.is_none() {
-            self.tables.summed.write().insert(coords.into(), sum);
+            self.tables.summed.write().insert(coords.into(), (sum, true));
         }
         Some(sum)
     }

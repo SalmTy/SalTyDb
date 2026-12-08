@@ -69,6 +69,9 @@ pub struct Cube {
     /// Consolidations of a cube with rules (valid for one model generation
     /// and one state of the cubes the rules read).
     rule_cache: Striped<Versioned>,
+    /// Totals of the cube's stored cells that rule kernels of other cubes
+    /// summed, by (structure, data version): see `Cube::stored_sum`.
+    stored_sums: Striped<Versioned>,
     /// The scan a cube move is reading its pages from (see
     /// `stored_cells_page`).
     pages: Mutex<Option<CellPages>>,
@@ -589,6 +592,7 @@ impl Cube {
             attribute_dimension: None,
             moved: None,
             rule_cache: Striped::default(),
+            stored_sums: Striped::default(),
             pages: Mutex::new(None),
             latest: Striped::default(),
             rule_latest: Striped::default(),
@@ -2297,6 +2301,38 @@ impl Cube {
         self.used();
     }
 
+    /// A total of the cube's stored cells that rule kernels summed at
+    /// `state` (structure, data version), if one is kept. Not with the
+    /// consolidations a read of the cube keeps: a kernel adds the leaves up
+    /// in an order of its own, and either taking the other's value could
+    /// differ from what it gave before in the last digit. (A grid of 58,400
+    /// rule cells each reading a window of 31 days of a cube without rules
+    /// summed every window again whenever it was read: 45 ms each time.)
+    pub(crate) fn stored_sum(&self, state: (u64, u64), coords: &[ElementId]) -> Option<f64> {
+        let hit = self.stored_sums.read(coords, |c| c.get(state, coords)).flatten();
+        if hit.is_some() {
+            self.used();
+        }
+        hit
+    }
+
+    /// Keeps totals of the cube's stored cells that rule kernels summed at
+    /// `state` (see `stored_sum`), within the limit of the cube's caches.
+    pub(crate) fn keep_stored_sums<'a>(&self, state: (u64, u64), cells: impl Iterator<Item = (&'a [ElementId], f64)>) {
+        // (Not what a transaction or a sandbox sees: its versions are its
+        // own, and no one else reads them.)
+        if is_private_version(state.1) {
+            return;
+        }
+        let limit = crate::striped::share(self.cache_limit);
+        let mut cells = cells.peekable();
+        while cells.peek().is_some() {
+            let part = cells.by_ref().take(RULE_CACHE_BATCH);
+            self.stored_sums.write_many(part, |c, k, v| c.put(state, k, v, limit));
+        }
+        self.used();
+    }
+
     /// Totals remembered by the rule cache.
     pub(crate) fn rule_cache_len(&self) -> usize {
         self.rule_cache.sum(Versioned::len)
@@ -2331,7 +2367,7 @@ impl Cube {
 
     /// What each kind of the cube's caches holds, in bytes (measurements).
     #[doc(hidden)]
-    pub fn kept_parts(&self) -> [(&'static str, usize); 6] {
+    pub fn kept_parts(&self) -> [(&'static str, usize); 7] {
         // (Worked out from the maps' capacities and the cube's arity, each
         // key a cell's coordinates: no entry is visited. A flat 90 bytes an
         // entry said 1.2 to 3.2 times what the caches held.)
@@ -2340,6 +2376,7 @@ impl Cube {
         [
             ("consolidations", self.cache.bytes(|c| c.bytes(arity))),
             ("rule consolidations", self.rule_cache.bytes(|c| c.bytes(arity))),
+            ("stored sums", self.stored_sums.bytes(|c| c.bytes(arity))),
             ("kept totals", latest),
             ("kept rule totals", self.rule_latest.bytes(|l| l.bytes(arity))),
             ("slices", self.slices.lock().bytes(arity)),
@@ -2352,6 +2389,7 @@ impl Cube {
     pub fn drop_kept(&self) {
         self.cache.clear();
         self.rule_cache.clear();
+        self.stored_sums.clear();
         // (Emptied maps keep their tables: replaced, they let them go. A
         // cube told to give its caches up kept the tables of its kept
         // totals, some 60 MB for a million of them.)

@@ -105,6 +105,9 @@ pub mod stats {
         /// Leaf combinations kernels walked one by one for the totals of
         /// cubes with rules that rule cells read.
         pub kernel_walked: u64,
+        /// Leaf combinations kernels walked for the totals of cubes without
+        /// rules that rule cells read (stored cells alone).
+        pub kernel_stored_walked: u64,
         /// Consolidations answered in closed form (no leaves visited).
         pub closed_forms: u64,
         /// Leaf cells enumerated densely.

@@ -810,3 +810,59 @@ fn priced_stock(db: &Db, items: usize) -> (usize, usize) {
     );
     (items, months)
 }
+
+/// A rule leaf reading a small total of a cube without rules of its own
+/// (stored cells alone, its rule text feeders) has the totals the kernels
+/// summed kept with that cube, by its version: a grid read again sums none
+/// of them, and after a write to the cube they are summed afresh. (A grid
+/// of 58,400 cells each reading a window of 31 days took 45 ms every time
+/// it was read.)
+#[test]
+fn stored_totals_a_rule_reads_are_kept_with_their_cube() {
+    let db = open();
+    let (mut days, mut windows, mut edges) = (String::new(), String::new(), String::new());
+    for d in 0..60 {
+        days.push_str(&format!("d{d} "));
+        windows.push_str(&format!("wd{d}:C "));
+        for k in d..d + 31 {
+            edges.push_str(&format!("wd{d}>d{} ", k % 60));
+        }
+    }
+    let items: String = (0..40).map(|i| format!("i{i} ")).collect();
+    dim(&db, "Day", &format!("{days}{windows}"), &edges);
+    dim(&db, "Days", &days, "");
+    dim(&db, "Item", &items, "");
+    dim(&db, "Q", "x", "");
+    cube(&db, "A", &["Item", "Day"]);
+    cube(&db, "R", &["Item", "Days", "Q"]);
+    for i in 0..40 {
+        for d in 0..60 {
+            put(&db, "A", &[&format!("i{i}"), &format!("d{d}")], f64::from(i * 100 + d));
+        }
+    }
+    rules(&db, "A", "SKIPCHECK;\nFEEDERS;\n");
+    rules(&db, "R", "['x'] = N: DB('A', !Item, 'w' | !Days);");
+    // Item i, window d: the days d..d+31 (round the 60), each i*100 + day.
+    let want = |i: i32, d: i32| f64::from((d..d + 31).map(|k| i * 100 + k % 60).sum::<i32>());
+    let q = "SELECT {[Item].[Item].Members} ON 0, {[Days].[Days].Members} ON 1 FROM [R] WHERE ([Q].[Q].[x])";
+    let check = |db: &Database, bump: i32| {
+        let grid = query(db, q);
+        assert_eq!(grid.cells.len(), 2_400);
+        for (n, c) in grid.cells.iter().enumerate() {
+            let (i, d) = ((n % 40) as i32, (n / 40) as i32);
+            let more = if i == 7 && (d..d + 31).any(|k| k % 60 == 3) { bump } else { 0 };
+            assert_eq!(c.value, CellValue::Number(want(i, d) + f64::from(more)), "i{i} d{d}");
+        }
+    };
+    let walked = || saltydb_core::rules::stats::take().kernel_stored_walked;
+    let _ = saltydb_core::rules::stats::take();
+    check(&db, 0);
+    assert_eq!(walked(), 2_400 * 31, "every window summed once the first time");
+    check(&db, 0);
+    assert_eq!(walked(), 0, "the windows summed again");
+    // A write to the cube read: a new version, whose windows are summed
+    // afresh (and the grid shows the write).
+    put(&db, "A", &["i7", "d3"], 703.0 + 1_000.0);
+    check(&db, 1_000);
+    assert_eq!(walked(), 2_400 * 31, "the windows of the new version");
+}
