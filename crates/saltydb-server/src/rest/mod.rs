@@ -1903,13 +1903,7 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         out.insert("@odata.count".into(), total.into());
     }
     let shown = total.saturating_sub(opts.skip.unwrap_or(0)).min(opts.top.unwrap_or(usize::MAX));
-    let views = matches!(items.first(), Some(Node::View(..)));
-    let mut budget = STREAM_PROBE;
-    let deep = !views && !opts.expand.is_empty() && items.iter().any(|n| big_expansion(model, n, opts, &mut budget));
-    // (Written as it is sent only where none of its expansions can fail
-    // half way.)
-    let settled = opts.expand.is_empty() || items.first().is_some_and(|n| expansions_settled(n.type_name(), opts));
-    let reply = if !views && settled && (deep || many_enough(&items, shown, opts)) {
+    let reply = if written_as_sent(model, &items, shown, opts) {
         stream_items(model, items, opts, Value::Object(out))?
     } else {
         out.insert("value".into(), Value::Array(render_filtered(model, &items, opts)?));
@@ -2543,6 +2537,65 @@ mod tests {
         assert!(parse_body(b"{").is_err());
         // Strict JSON: no raw line break inside a string.
         assert!(parse_body(b"{\"a\":\"x\ny\"}").is_err());
+    }
+
+    /// A collection and a single entity decide alike whether they are
+    /// written as they are sent, on each of the conditions (they asked it
+    /// in their own words, the same conditions in another order).
+    #[test]
+    fn written_as_sent_decides_for_collections_and_entities_alike() {
+        let model = Model::default();
+        let dim = |name: &str, n: usize| {
+            let mut d = Dimension::new(name).unwrap();
+            for i in 0..n {
+                d.add_element(name, &format!("e{i}"), ElementType::Numeric).unwrap();
+            }
+            Arc::new(d)
+        };
+        let (wide, narrow) = (dim("Wide", DIRECT_ELEMENTS + 500), dim("Narrow", 10));
+        let q = |s: &str| QueryOptions::parse_query(Some(s)).unwrap().0;
+        let entity = |node: &Node, opts: &QueryOptions| {
+            let one = written_as_sent(&model, std::slice::from_ref(node), 1, opts);
+            let streamed = matches!(stream_entity(&Arc::new(model.clone()), node, opts, String::new()), Ok(Some(_)));
+            assert_eq!(one, streamed, "a single entity decides as written_as_sent does");
+            one
+        };
+        let hierarchy = |d: &Arc<Dimension>| Node::Hierarchy(d.clone(), d.name().to_string());
+
+        // Nothing listed: nothing to write.
+        assert!(!written_as_sent(&model, &[], 0, &q("")));
+        // A hierarchy expanding its many elements, as an entity and as a
+        // collection of one.
+        let all = q("$expand=Elements");
+        assert!(entity(&hierarchy(&wide), &all));
+        assert!(written_as_sent(&model, &[hierarchy(&wide)], 1, &all));
+        // Two levels down.
+        let deep = q("$expand=Hierarchies($expand=Elements)");
+        assert!(entity(&Node::Dimension(wide.clone()), &deep));
+        assert!(written_as_sent(&model, &[Node::Dimension(wide.clone())], 1, &deep));
+        // Few elements: made whole.
+        assert!(!entity(&hierarchy(&narrow), &all));
+        assert!(!written_as_sent(&model, &[hierarchy(&narrow)], 1, &all));
+        // The same many elements filtered on the way: an expansion that
+        // could fail half way is made whole, large or not.
+        let filtered = q("$expand=Elements($filter=Name eq 'e1')");
+        assert!(!entity(&hierarchy(&wide), &filtered));
+        assert!(!written_as_sent(&model, &[hierarchy(&wide)], 1, &filtered));
+
+        // Many elements listed by themselves.
+        let elements = match hierarchy(&wide).nav(&model, "Elements") {
+            Some(Nav::Many(list)) => list,
+            _ => panic!("elements"),
+        };
+        let n = elements.len();
+        assert!(written_as_sent(&model, &elements, n, &q("")));
+        assert!(written_as_sent(&model, &elements, n, &q("$expand=Parents")));
+        // Not after a `$top` leaves few of them.
+        assert!(!written_as_sent(&model, &elements, 10, &q("")));
+        // Not where an expansion is filtered, however many there are.
+        assert!(!written_as_sent(&model, &elements, n, &q("$expand=Parents($filter=Name eq 'x')")));
+        // Nor where an expansion names nothing there is.
+        assert!(!written_as_sent(&model, &elements, n, &q("$expand=Nothing")));
     }
 
     #[test]

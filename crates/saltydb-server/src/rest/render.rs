@@ -821,6 +821,33 @@ pub(super) fn big_expansion(model: &Model, node: &Node, opts: &QueryOptions, bud
     false
 }
 
+/// Whether a response is written as it is sent: a collection listing
+/// `items` (`shown` of them after `$skip` and `$top`), or a single entity
+/// (`items` that one, `shown` 1). Never for views (their type-cast
+/// expansions are rendered whole), never where one of the expansions,
+/// not the large one alone, could fail half way (see
+/// `expansions_settled`: a hierarchy asked for with its edges and with
+/// elements expanding what they do not have was answered 200 and broken
+/// off); otherwise where the list is long enough by itself (`many_enough`)
+/// or one of its entities expands a large collection (`big_expansion`,
+/// looking at no more than `STREAM_PROBE` entities). (A collection and a
+/// single entity each asked it in their own words, the same conditions in
+/// another order.)
+pub(super) fn written_as_sent(model: &Model, items: &[Node], shown: usize, opts: &QueryOptions) -> bool {
+    let Some(first) = items.first() else { return false };
+    if matches!(first, Node::View(..)) {
+        return false;
+    }
+    if !opts.expand.is_empty() && !expansions_settled(first.type_name(), opts) {
+        return false;
+    }
+    if many_enough(items, shown, opts) {
+        return true;
+    }
+    let mut budget = STREAM_PROBE;
+    !opts.expand.is_empty() && items.iter().any(|n| big_expansion(model, n, opts, &mut budget))
+}
+
 /// A single entity whose `$expand` yields a large collection (e.g. a
 /// hierarchy with its elements): the entity is written first, then each
 /// large expansion entity by entity (after the entity's other properties).
@@ -831,14 +858,7 @@ pub(super) fn stream_entity(model: &Arc<Model>, node: &Node, opts: &QueryOptions
     }
     // Errors in the request show before anything is sent.
     expand_items(node, opts)?;
-    let mut budget = STREAM_PROBE;
-    if !big_expansion(model, node, opts, &mut budget) {
-        return Ok(None);
-    }
-    // (Any of its expansions, not the large one alone: a hierarchy asked
-    // for with its edges and with elements expanding what they do not
-    // have was answered 200 and broken off.)
-    if !expansions_settled(node.type_name(), opts) {
+    if !written_as_sent(model, std::slice::from_ref(node), 1, opts) {
         return Ok(None);
     }
     let (model, node, opts) = (model.clone(), node.clone(), opts.clone());
