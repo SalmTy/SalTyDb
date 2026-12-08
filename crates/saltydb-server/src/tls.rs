@@ -16,6 +16,19 @@ use tokio::sync::mpsc;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
+/// The cryptography every TLS connection of the server is made with (the
+/// HTTPS listener, the peers of a cluster, connections it opens itself):
+/// ring, the one provider the server builds. rustls deprecated it in
+/// 0.23.48 for its want of post-quantum key exchange; it stays for now, as
+/// the provider of fewest dependencies, mostly Rust, where the others are a
+/// C library built with CMake (aws-lc-rs) or pure Rust but unaudited,
+/// experimental or bound to CPU features. To be looked at again when rustls
+/// 0.24 comes, or a pure-Rust provider with ML-KEM is audited.
+#[expect(deprecated, reason = "ring is kept as the provider until a pure-Rust one with ML-KEM is ready")]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A client gets this long to finish its handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -36,7 +49,7 @@ pub fn acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, String> {
             PrivateKeyDer::from_pem_slice(&pem)
                 .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file))
         })?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crypto_provider());
     let versions: &[&'static rustls::SupportedProtocolVersion] = match tls.min_version {
         crate::config::TlsVersion::V12 => &[&rustls::version::TLS13, &rustls::version::TLS12],
         crate::config::TlsVersion::V13 => &[&rustls::version::TLS13],

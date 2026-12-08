@@ -205,7 +205,7 @@ pub mod http {
         ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::from([root]))
-            .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .unversioned_rustls_crypto_provider(std::sync::Arc::new(crate::tls::crypto_provider()))
             .build()
     }
 

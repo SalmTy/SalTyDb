@@ -3779,7 +3779,7 @@ fn the_oldest_tls_version_can_be_set() {
         use std::io::{Read, Write};
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(saltydb_server::tls::crypto_provider()))
             .with_protocol_versions(&[version])
             .unwrap()
             .with_root_certificates(roots)

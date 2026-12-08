@@ -146,7 +146,7 @@ impl PeerTls {
             roots.add(ca).map_err(|e| bad("certificate authority file", &cfg.ca_file, e))?;
         }
         let roots = Arc::new(roots);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls::crypto_provider());
         let wrong = |e: rustls::Error| format!("Cluster.Tls: {e}");
         let client = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()

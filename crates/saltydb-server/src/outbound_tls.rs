@@ -35,7 +35,7 @@ pub fn client_config() -> Arc<rustls::ClientConfig> {
             if ignored > 0 {
                 tracing::debug!(added, ignored, "system certificates that could not be read were left out");
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(crate::tls::crypto_provider());
             let config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("the default protocol versions")
@@ -56,7 +56,7 @@ fn http_tls() -> TlsConfig {
             TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
                 .root_certs(RootCerts::from(roots))
-                .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .unversioned_rustls_crypto_provider(Arc::new(crate::tls::crypto_provider()))
                 .build()
         })
         .clone()
