@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Less memory
+
+- Server: the memory the rule engine keeps its sets of non-zero cells and of single statements in follows what the databases hold (16 and 8 bytes for each stored cell, at least 64 MB and 32 MB, worked out again every 10 seconds) where it was a fixed 256 MB and 128 MB: a small model with large rule cubes was held to twice the reference server's memory. `Server.RuleSetCacheMb` and `Server.StatementSetCacheMb` still fix them when set.
+
 ### Faster
 
 - Rules: a rule that reads another cube at an element named by text cells (a tariff taken

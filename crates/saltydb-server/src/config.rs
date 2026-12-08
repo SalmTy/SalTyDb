@@ -352,10 +352,12 @@ pub struct ServerConfig {
     /// ago give theirs up first. 0: no limit.
     pub cache_memory_mb: usize,
     /// Memory, in MB, the rule engine keeps the sets of non-zero cells it
-    /// has listed in (every cube of every database together).
-    pub rule_set_cache_mb: usize,
-    /// Memory, in MB, it keeps the sets of single rule statements in.
-    pub statement_set_cache_mb: usize,
+    /// has listed in (every cube of every database together). Not set: as
+    /// much as the databases hold (see `server::rule_set_budgets`).
+    pub rule_set_cache_mb: Option<usize>,
+    /// Memory, in MB, it keeps the sets of single rule statements in. Not
+    /// set: as much as the databases hold.
+    pub statement_set_cache_mb: Option<usize>,
     /// Most requests one user runs at once in a database with security;
     /// the user's others wait for one of them to end. 0: no limit.
     pub max_requests_per_user: usize,
@@ -447,8 +449,8 @@ impl Default for ServerConfig {
             user_queries_memory_mb: 8192,
             max_requests_per_user: 64,
             cache_memory_mb: 4096,
-            rule_set_cache_mb: 256,
-            statement_set_cache_mb: 128,
+            rule_set_cache_mb: None,
+            statement_set_cache_mb: None,
             allowed_origins: Vec::new(),
             cellset_retention_seconds: 1200,
             max_cellsets: 10_000,

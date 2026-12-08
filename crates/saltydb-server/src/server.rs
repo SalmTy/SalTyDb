@@ -46,6 +46,62 @@ pub struct Hosted {
 /// caches were used longest ago give them up until nine tenths of it are
 /// left (memory audit 1, 2, 8: each cache was bounded per cube by entries,
 /// none across cubes). Runs while the databases do.
+/// The memory the rule engine keeps its sets of non-zero cells and of
+/// single statements in, for databases holding `stored` cells between
+/// them: room for an address of each (16 bytes, 8 for the statements'), at
+/// least 64 MB and 32 MB. A fixed 256 MB and 128 MB held a small model to
+/// twice the reference server's memory (a loan book of 527 MB against
+/// 256 MB, 120 MB of it these sets) and a large one to sets listed again
+/// and again.
+pub(crate) fn rule_set_budgets(stored: usize) -> (usize, usize) {
+    (stored.saturating_mul(16).max(64 << 20), stored.saturating_mul(8).max(32 << 20))
+}
+
+/// How often the budgets that follow the databases are worked out again.
+const BUDGETS_EVERY: Duration = Duration::from_secs(10);
+
+/// Sets the rule engine's budgets: those given in MB as they are, the
+/// others from what the databases hold (`rule_set_budgets`), now and every
+/// `BUDGETS_EVERY` after (a load makes a model larger; counting the cells
+/// of every cube is a length read each).
+fn follow_databases(registry: &Registry, sets_mb: Option<usize>, statements_mb: Option<usize>) {
+    use saltydb_core::rules::tuning::{NZ_CACHE_BYTES, STATEMENT_SETS_BYTES};
+    use std::sync::atomic::Ordering::Relaxed;
+    let fixed = |mb: Option<usize>| mb.map(|mb| mb.max(1) << 20);
+    let apply = move |stored: usize| {
+        let (sets, statements) = rule_set_budgets(stored);
+        NZ_CACHE_BYTES.store(fixed(sets_mb).unwrap_or(sets), Relaxed);
+        STATEMENT_SETS_BYTES.store(fixed(statements_mb).unwrap_or(statements), Relaxed);
+    };
+    let databases: Vec<std::sync::Weak<Database>> = registry.databases().map(Arc::downgrade).collect();
+    let stored = move || -> Option<usize> {
+        let live: Vec<Arc<Database>> = databases.iter().filter_map(std::sync::Weak::upgrade).collect();
+        (!live.is_empty()).then(|| {
+            live.iter()
+                .flat_map(|db| db.model().cubes().cloned().collect::<Vec<_>>())
+                .map(|c| {
+                    let (numbers, texts) = c.stored_cells();
+                    numbers + texts
+                })
+                .sum()
+        })
+    };
+    apply(stored().unwrap_or(0));
+    if sets_mb.is_some() && statements_mb.is_some() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("saltydb-rule-budgets".into()).spawn(move || loop {
+        std::thread::sleep(BUDGETS_EVERY);
+        match stored() {
+            Some(n) => apply(n),
+            None => return,
+        }
+    });
+    if let Err(e) = started {
+        tracing::warn!(error = %e, "no thread to follow the databases with the rule engine's budgets");
+    }
+}
+
 fn keep_caches_within(registry: &Registry, budget: usize) {
     saltydb_core::cube::set_cache_budget(budget);
     if budget == 0 {
@@ -218,11 +274,7 @@ impl Registry {
             users: Arc::new(UserLines::new(config.server.max_requests_per_user)),
         })
         .inspect(|registry| {
-            use std::sync::atomic::Ordering::Relaxed;
-            let tuning =
-                (&saltydb_core::rules::tuning::NZ_CACHE_BYTES, &saltydb_core::rules::tuning::STATEMENT_SETS_BYTES);
-            tuning.0.store(config.server.rule_set_cache_mb.max(1) << 20, Relaxed);
-            tuning.1.store(config.server.statement_set_cache_mb.max(1) << 20, Relaxed);
+            follow_databases(registry, config.server.rule_set_cache_mb, config.server.statement_set_cache_mb);
             saltydb_core::mdx::query_memory()
                 .set_limits(config.server.query_memory_mb << 20, config.server.queries_memory_mb << 20);
             saltydb_core::mdx::query_memory().set_user_limit(config.server.user_queries_memory_mb << 20);
@@ -1681,6 +1733,27 @@ impl AsyncJobs {
             }
             m => response_of(&Reply::error(405, "278", format!("{m} not allowed on _async resources."))),
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// The rule engine's budgets follow what the databases hold: an address
+    /// of each stored cell, at least 64 MB and 32 MB; and are not set in
+    /// the configuration unless given there, in MB.
+    #[test]
+    fn the_rule_engine_budgets_follow_the_cells_held() {
+        assert_eq!(rule_set_budgets(0), (64 << 20, 32 << 20));
+        assert_eq!(rule_set_budgets(1_000_000), (64 << 20, 32 << 20));
+        assert_eq!(rule_set_budgets(10_000_000), (160_000_000, 80_000_000));
+        assert_eq!(rule_set_budgets(100_000_000), (1_600_000_000, 800_000_000));
+        assert_eq!(rule_set_budgets(usize::MAX).0, usize::MAX);
+        let cfg = Config::from_json(r#"{"Server": {"Port": 1}}"#).unwrap();
+        assert_eq!((cfg.server.rule_set_cache_mb, cfg.server.statement_set_cache_mb), (None, None));
+        let cfg = Config::from_json(r#"{"Server": {"Port": 1, "RuleSetCacheMb": 300}}"#).unwrap();
+        assert_eq!((cfg.server.rule_set_cache_mb, cfg.server.statement_set_cache_mb), (Some(300), None));
     }
 }
 
