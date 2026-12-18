@@ -607,6 +607,39 @@ pub(super) mod expand_tests {
         assert_eq!((cache.len(), cache.bytes()), (6, each * 6));
     }
 
+    /// A cube that keeps many wide sets does not push out another cube's
+    /// while the cache still holds them: they are bounded per cube (one
+    /// bound for the process had a busy cube's sets push out another's, and
+    /// its regions inside them were listed again: the work counters' store
+    /// groups after the product groups, with another test's cube busy
+    /// meanwhile). Those the cache let go of go, of every cube.
+    #[test]
+    fn a_busy_cube_leaves_the_wide_sets_of_another() {
+        let key = |cube: usize, region: u64| NzKey { cube, generation: 1, stamp: 1, region, dense: false };
+        let region: Region = vec![set(4), set(4)];
+        let mut cache = NzCache::default();
+        let mine = Arc::new(KeySet::from_flat(2, vec![1, 1]));
+        cache.keep_wide(&key(1, 7), vec![1, 2], &region, &mine);
+        let theirs: Vec<Arc<KeySet>> =
+            (0..2 * NZ_WIDE_SETS as u32).map(|i| Arc::new(KeySet::from_flat(2, vec![i, 0]))).collect();
+        for (i, keys) in theirs.iter().enumerate() {
+            cache.keep_wide(&key(2, i as u64), vec![3, i as u64], &region, keys);
+        }
+        let found = cache.wide_of(&key(1, 8));
+        assert_eq!(found.len(), 1);
+        assert!(Arc::ptr_eq(&found[0].0, &mine));
+        drop(found);
+        // The busy cube keeps its newest, as many as are kept per cube.
+        let busy = cache.wide_of(&key(2, 0));
+        assert_eq!(busy.len(), NZ_WIDE_SETS);
+        assert!(busy.iter().all(|(keys, ..)| theirs[NZ_WIDE_SETS..].iter().any(|t| Arc::ptr_eq(t, keys))));
+        drop(busy);
+        // Let go of by the cache: gone from the wide sets at the next one kept.
+        drop(mine);
+        cache.keep_wide(&key(2, 1000), vec![3, 1000], &region, &theirs[0]);
+        assert!(!cache.wide.contains_key(&1));
+    }
+
     /// A set kept for the versions before is given up to be brought up to
     /// date in place where nothing but the cache holds it (it was copied at
     /// every update, both versions kept: memory audit 26), and kept where a
