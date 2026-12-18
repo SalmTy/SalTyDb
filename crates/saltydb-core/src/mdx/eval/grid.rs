@@ -927,13 +927,40 @@ impl<'a> Evaluator<'a> {
             CellValue::Number(x) => V::Num(*x),
             CellValue::String(s) => V::Str(s.clone()),
         };
-        // Cache calculated cells evaluated during the NON EMPTY pass so the
-        // output assembly pass never evaluates a kept calculated cell twice.
         let mut keep: Vec<Option<Vec<bool>>> =
             axes.iter().zip(non_empty).map(|(a, ne)| ne.then(|| vec![false; a.len()])).collect();
+        // The calculated cells worked out to find what NON EMPTY keeps, kept
+        // for the result so none is worked out twice: a place for each
+        // calculated cell of the grid (its calculated tuple's rank, then the
+        // other axes' cells), none for an element cell, taken (and counted
+        // in the query's memory) at the first calculated cell worked out.
+        let calc_rank: Vec<u32> = {
+            let mut next = 0u32;
+            calc_of
+                .iter()
+                .map(|c| match c {
+                    Some(_) => {
+                        next += 1;
+                        next - 1
+                    }
+                    None => u32::MAX,
+                })
+                .collect()
+        };
+        let calc_tuples = calc_of.iter().filter(|c| c.is_some()).count();
+        let calc_stride: usize = axes[..calc_axis].iter().map(Vec::len).product();
+        let calc_span = calc_stride * axes[calc_axis].len();
+        let others_total = total / axes[calc_axis].len().max(1);
+        let cache_slots = calc_tuples * others_total;
         const CALC_CACHE_MAX: usize = 2_000_000;
-        let use_calc_cache = keep.iter().any(Option::is_some) && total <= CALC_CACHE_MAX;
-        let mut calc_cache: Vec<Option<V>> = if use_calc_cache { vec![None; total] } else { Vec::new() };
+        let mut use_calc_cache =
+            keep.iter().any(Option::is_some) && cache_slots <= CALC_CACHE_MAX && calc_cache_allowed();
+        let mut calc_cache: Vec<Option<V>> = Vec::new();
+        // The place of the grid's cell `i` (`idx` its tuples) among the calculated cells.
+        let cache_slot = |i: usize, idx: &[usize]| -> usize {
+            let other = i % calc_stride + (i / calc_span) * calc_stride;
+            calc_rank[idx[calc_axis]] as usize * others_total + other
+        };
         let axis_strides: Vec<usize> = {
             let mut s = Vec::with_capacity(axes.len());
             let mut acc = 1usize;
@@ -971,8 +998,18 @@ impl<'a> Evaluator<'a> {
                     let counts = match make(&idx, &read) {
                         Cell::Calculated(v, _) => {
                             let non_empty = !Self::is_empty(&v);
+                            if use_calc_cache && calc_cache.is_empty() {
+                                let bytes = cache_slots.saturating_mul(std::mem::size_of::<Option<V>>());
+                                // (Past the query's memory: worked out again where kept instead.)
+                                if self.holding.take(bytes).is_ok() {
+                                    calc_cache = vec![None; cache_slots];
+                                    note_calc_cache(cache_slots);
+                                } else {
+                                    use_calc_cache = false;
+                                }
+                            }
                             if use_calc_cache {
-                                calc_cache[i] = Some(v);
+                                calc_cache[cache_slot(i, &idx)] = Some(v);
                             }
                             non_empty
                         }
@@ -1082,8 +1119,8 @@ impl<'a> Evaluator<'a> {
                     *at = orig;
                     flat_grid_idx += orig * s;
                 }
-                let cell = match (use_calc_cache, calc_of[idx[calc_axis]]) {
-                    (true, Some(c)) => match &calc_cache[flat_grid_idx] {
+                let cell = match (calc_cache.is_empty(), calc_of[idx[calc_axis]]) {
+                    (false, Some(c)) => match &calc_cache[cache_slot(flat_grid_idx, &idx)] {
                         Some(v) => Cell::Calculated(v.clone(), c),
                         None => make(&idx, &read),
                     },
@@ -1136,8 +1173,10 @@ impl<'a> Evaluator<'a> {
                         if rule_derived {
                             fl |= crate::mdx::cells::RULE_DERIVED;
                         }
-                        if n <= u8::MAX as usize {
-                            at_col[i] = part_coords.len() as u32;
+                        // (Coordinates longer than the column can say, or past
+                        // what it can address, are not kept, as `Cells::push`.)
+                        if let Some(at) = coord_place(part_coords.len(), n) {
+                            at_col[i] = at;
                             len_col[i] = n as u8;
                             part_coords.extend_from_slice(ids);
                         }
@@ -1181,6 +1220,7 @@ impl<'a> Evaluator<'a> {
         const GRID_CELLS_PARALLEL: usize = 1 << 16;
         let busy = (out_total >= GRID_CELLS_PARALLEL && picklists.is_none()).then(crate::cube::take_threads);
         let threads = busy.as_ref().map_or(1, |b| b.0.min(out_total / 16_384).max(1));
+        let threads = calc_grid_threads(picklists.is_none()).unwrap_or(threads);
         let per = out_total.div_ceil(threads).max(1);
         let parts: Vec<Result<PartOut>> = if threads > 1 {
             let mut of_at = at_col.chunks_mut(per);
@@ -1230,9 +1270,12 @@ impl<'a> Evaluator<'a> {
             if coord_offset > 0 && !p_coords.is_empty() {
                 let c_start = part_idx * per;
                 let c_end = ((part_idx + 1) * per).min(out_total);
-                for slot in &mut at_col[c_start..c_end] {
+                for (slot, len) in at_col[c_start..c_end].iter_mut().zip(&mut len_col[c_start..c_end]) {
                     if *slot != u32::MAX {
-                        *slot = u32::try_from(*slot as usize + coord_offset).unwrap_or(u32::MAX);
+                        match coord_place(*slot as usize + coord_offset, *len as usize) {
+                            Some(at) => *slot = at,
+                            None => (*slot, *len) = (u32::MAX, 0),
+                        }
                     }
                 }
             }
@@ -1252,6 +1295,7 @@ impl<'a> Evaluator<'a> {
             all_picklists,
         );
         cells.shrink();
+        note_calc_grid();
         Ok(Some(cells))
     }
 
@@ -1505,6 +1549,59 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+/// Where coordinates of `len` ids begin in a column of them that holds
+/// `start` ids, if the column can address them (`u32::MAX` says a cell
+/// has none; a cell has at most `u8::MAX` ids), as `Cells::push` keeps them.
+fn coord_place(start: usize, len: usize) -> Option<u32> {
+    if len > u8::MAX as usize || start.saturating_add(len) >= u32::MAX as usize {
+        return None;
+    }
+    u32::try_from(start).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the places of calculated cells last taken on this thread.
+    static CALC_CACHE_TAKEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tests: no calculated cell kept between NON EMPTY and the result.
+    static CALC_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the grids with calculated members made on this thread.
+    static CALC_GRIDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the threads a grid with calculated members is made on.
+    static CALC_GRID_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn note_calc_cache(_slots: usize) {
+    #[cfg(test)]
+    CALC_CACHE_TAKEN.with(|c| c.set(Some(_slots)));
+}
+
+#[inline]
+fn note_calc_grid() {
+    #[cfg(test)]
+    CALC_GRIDS.with(|c| c.set(c.get() + 1));
+}
+
+#[inline]
+fn calc_cache_allowed() -> bool {
+    #[cfg(test)]
+    if CALC_CACHE_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
+    true
+}
+
+/// (Tests: the threads to make a grid on, where nothing keeps it on one.)
+#[inline]
+fn calc_grid_threads(_free: bool) -> Option<usize> {
+    #[cfg(test)]
+    if _free {
+        return CALC_GRID_THREADS.with(std::cell::Cell::get);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,6 +1647,267 @@ mod tests {
                     done += count;
                 }
                 assert_eq!(made, expect, "{} axes, {batch} at a time", sets.len());
+            }
+        }
+    }
+
+    /// A cell's place in the column of coordinates: kept while the column
+    /// can address it and the cell's ids fit its length byte, as
+    /// `Cells::push` keeps them (`u32::MAX`: the cell has none).
+    #[test]
+    fn coordinates_past_the_column_are_not_kept() {
+        let max = u32::MAX as usize;
+        assert_eq!(coord_place(0, 3), Some(0));
+        assert_eq!(coord_place(max - 4, 3), Some(u32::MAX - 4));
+        assert_eq!(coord_place(max - 3, 3), None, "ends at u32::MAX");
+        assert_eq!(coord_place(max, 3), None);
+        assert_eq!(coord_place(max + 7, 3), None, "would wrap to 6");
+        assert_eq!(coord_place(1 << 33, 3), None, "would wrap to 0");
+        assert_eq!(coord_place(usize::MAX, 3), None);
+        assert_eq!(coord_place(10, 255), Some(10));
+        assert_eq!(coord_place(10, 256), None, "longer than the length byte says");
+    }
+
+    mod grids {
+        use crate::mdx::{self, AllowAll, CellsetResult, MdxOptions};
+        use crate::{CellValue, Database, DatabaseConfig, ElementType, Op};
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        use super::super::{CALC_CACHE_OFF, CALC_CACHE_TAKEN, CALC_GRIDS, CALC_GRID_THREADS};
+
+        /// Rg: Tot over r0..r{rows}; Mo: Jan, Feb; Ms: Sales, Units, Note
+        /// (text). Sales of r{i} in Jan i % 7, Units i % 3, Feb Sales
+        /// i % 4, a Note on every fifth.
+        fn model(rows: usize) -> (tempfile::TempDir, Arc<Database>) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = DatabaseConfig::in_dir("G", dir.path());
+            c.storage.sync_mode = crate::config::SyncMode::Never;
+            let db = Database::open(c).unwrap();
+            let add = |d: &str, n: &str, t| Op::AddElement {
+                dimension: d.into(),
+                hierarchy: String::new(),
+                name: n.into(),
+                element_type: t,
+            };
+            let mut ops = vec![
+                Op::CreateDimension { name: "Rg".into() },
+                Op::CreateDimension { name: "Mo".into() },
+                Op::CreateDimension { name: "Ms".into() },
+                add("Rg", "Tot", ElementType::Consolidated),
+                add("Mo", "Jan", ElementType::Numeric),
+                add("Mo", "Feb", ElementType::Numeric),
+                add("Ms", "Sales", ElementType::Numeric),
+                add("Ms", "Units", ElementType::Numeric),
+                add("Ms", "Note", ElementType::String),
+            ];
+            for i in 0..rows {
+                ops.push(add("Rg", &format!("r{i}"), ElementType::Numeric));
+                ops.push(Op::AddEdge {
+                    dimension: "Rg".into(),
+                    hierarchy: String::new(),
+                    parent: "Tot".into(),
+                    child: format!("r{i}"),
+                    weight: 1.0,
+                });
+            }
+            ops.push(Op::CreateCube { name: "K".into(), dimensions: vec!["Rg".into(), "Mo".into(), "Ms".into()] });
+            db.execute(ops).unwrap();
+            for i in 0..rows {
+                let r = format!("r{i}");
+                let at = |m: &str, me: &str| [r.as_str().into(), m.into(), me.into()];
+                db.write_cell("K", &at("Jan", "Sales"), (i % 7) as f64).unwrap();
+                db.write_cell("K", &at("Jan", "Units"), (i % 3) as f64).unwrap();
+                db.write_cell("K", &at("Feb", "Sales"), (i % 4) as f64).unwrap();
+                if i % 5 == 0 {
+                    db.write_cell("K", &at("Jan", "Note"), CellValue::String(format!("n{i}"))).unwrap();
+                }
+            }
+            (dir, db)
+        }
+
+        const WITH: &str =
+            "WITH MEMBER [Ms].[Ms].[Ratio] AS [Ms].[Ms].[Sales] / [Ms].[Ms].[Units], FORMAT_STRING = '0.0' \
+             MEMBER [Ms].[Ms].[Both] AS [Ms].[Ms].[Sales] + [Ms].[Ms].[Units] \
+             MEMBER [Ms].[Ms].[Feb] AS ([Ms].[Ms].[Sales], [Mo].[Mo].[Feb]) - [Ms].[Ms].[Sales] ";
+
+        fn run(db: &Database, q: &str) -> CellsetResult {
+            mdx::execute(&db.model(), &mdx::parse_query(q).unwrap(), MdxOptions::default(), &AllowAll).unwrap()
+        }
+
+        /// Each cell as text: value, flags, format and coordinates.
+        fn cells(r: &CellsetResult) -> Vec<String> {
+            r.cells
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{:?} null={} calc={} cons={} fmt={} at={:?}",
+                        c.value,
+                        c.is_null,
+                        c.calculated,
+                        c.consolidated,
+                        c.format_string,
+                        c.coords.as_deref()
+                    )
+                })
+                .collect()
+        }
+
+        fn names(r: &CellsetResult, axis: usize) -> Vec<String> {
+            r.axes[axis].tuples.iter().map(|t| t.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(".")).collect()
+        }
+
+        fn with<T>(setting: &'static std::thread::LocalKey<Cell<T>>, value: T, f: impl FnOnce()) {
+            let was = setting.with(|c| c.replace(value));
+            f();
+            setting.with(|c| c.set(was));
+        }
+
+        fn grids_made() -> usize {
+            CALC_GRIDS.with(Cell::get)
+        }
+
+        /// Repeated tuples on both axes (an element and calculated members
+        /// reading the same leaves, a member twice) give a cell each, and
+        /// each is the cell asked for alone (a grid of one cell is worked
+        /// out cell by cell, not as a grid).
+        #[test]
+        fn repeated_tuples_give_the_cells_asked_for_alone() {
+            let (_dir, db) = model(6);
+            let cols = ["Sales", "Ratio", "Sales", "Note", "Both", "Ratio", "Feb", "Units"];
+            let rows = ["r0", "r1", "r1", "r5", "r3", "Tot", "r0"];
+            let set = |d: &str, names: &[&str]| {
+                names.iter().map(|n| format!("[{d}].[{d}].[{n}]")).collect::<Vec<_>>().join(", ")
+            };
+            for (on0, on1, d0, d1) in [(&cols[..], &rows[..], "Ms", "Rg"), (&rows[..], &cols[..], "Rg", "Ms")] {
+                let before = grids_made();
+                let q = format!(
+                    "{WITH}SELECT {{{}}} ON 0, {{{}}} ON 1 FROM [K] WHERE ([Mo].[Mo].[Jan])",
+                    set(d0, on0),
+                    set(d1, on1)
+                );
+                let grid = run(&db, &q);
+                assert_eq!(grids_made(), before + 1, "made as a grid: {q}");
+                let got = cells(&grid);
+                assert_eq!(got.len(), on0.len() * on1.len());
+                for (j, b) in on1.iter().enumerate() {
+                    for (i, a) in on0.iter().enumerate() {
+                        let alone = run(
+                            &db,
+                            &format!(
+                                "{WITH}SELECT {{[{d0}].[{d0}].[{a}]}} ON 0, {{[{d1}].[{d1}].[{b}]}} ON 1 FROM [K] WHERE ([Mo].[Mo].[Jan])"
+                            ),
+                        );
+                        assert_eq!(got[j * on0.len() + i], cells(&alone)[0], "{a} x {b}");
+                    }
+                }
+                // A tuple repeated gives the same cells as its first.
+                let first = |names: &[&str], at: usize| names.iter().position(|n| *n == names[at]).unwrap();
+                for (j, _) in on1.iter().enumerate() {
+                    for (i, _) in on0.iter().enumerate() {
+                        let k = first(on1, j) * on0.len() + first(on0, i);
+                        assert_eq!(got[j * on0.len() + i], got[k]);
+                    }
+                }
+            }
+        }
+
+        /// NON EMPTY keeps the calculated cells it worked out for the result
+        /// in a place for each calculated cell only (none for an element
+        /// cell), takes none where it worked out none, and the answers are
+        /// those worked out without anything kept.
+        #[test]
+        fn non_empty_keeps_calculated_cells_only() {
+            let (_dir, db) = model(40);
+            let q = |non_empty_on: usize, cols: &str| {
+                let ne = |k| if k == non_empty_on { "NON EMPTY " } else { "" };
+                format!(
+                    "{WITH}SELECT {}{{{cols}}} ON 0, {}{{[Rg].[Rg].Members}} ON 1 FROM [K] WHERE ([Mo].[Mo].[Jan])",
+                    ne(0),
+                    ne(1)
+                )
+            };
+            let cols = "[Ms].[Ms].[Sales], [Ms].[Ms].[Ratio], [Ms].[Ms].[Units], [Ms].[Ms].[Feb], [Ms].[Ms].[Note]";
+            // (41 rows, 5 columns: 2 calculated columns of 41 cells.)
+            // (The same with the calculated members on the rows: their
+            // cells are not side by side in the grid.)
+            let q_rows = |non_empty_on: usize| {
+                let ne = |k| if k == non_empty_on { "NON EMPTY " } else { "" };
+                format!(
+                    "{WITH}SELECT {}{{[Rg].[Rg].Members}} ON 0, {}{{{cols}}} ON 1 FROM [K] WHERE ([Mo].[Mo].[Jan])",
+                    ne(0),
+                    ne(1)
+                )
+            };
+            for (query, taken) in [
+                (q(0, cols), Some(2 * 41)),
+                (q(1, cols), Some(2 * 41)),
+                (q(2, cols), None),
+                (q_rows(0), Some(2 * 41)),
+                (q_rows(1), Some(2 * 41)),
+            ] {
+                CALC_CACHE_TAKEN.with(|c| c.set(None));
+                let before = grids_made();
+                let kept = run(&db, &query);
+                assert_eq!(grids_made(), before + 1, "{query}");
+                assert_eq!(CALC_CACHE_TAKEN.with(Cell::get), taken, "{query}");
+                let mut plain = None;
+                with(&CALC_CACHE_OFF, true, || plain = Some(run(&db, &query)));
+                let plain = plain.unwrap();
+                assert_eq!(cells(&kept), cells(&plain), "{query}");
+                assert_eq!((names(&kept, 0), names(&kept, 1)), (names(&plain, 0), names(&plain, 1)));
+            }
+            // The rows kept by a calculated first column: the cells it
+            // worked out are kept.
+            let first_decides = q(1, "[Ms].[Ms].[Feb], [Ms].[Ms].[Ratio]");
+            CALC_CACHE_TAKEN.with(|c| c.set(None));
+            let kept = run(&db, &first_decides);
+            assert_eq!(CALC_CACHE_TAKEN.with(Cell::get), Some(2 * 41), "the first column is calculated");
+            let mut plain = None;
+            with(&CALC_CACHE_OFF, true, || plain = Some(run(&db, &first_decides)));
+            assert_eq!(cells(&kept), cells(&plain.unwrap()));
+            // An element column first that has a value on every row: no
+            // calculated cell is worked out to find what is kept, and no
+            // place is taken.
+            let rows_with_units =
+                (0..40).filter(|i| i % 3 != 0).map(|i| format!("[Rg].[Rg].[r{i}]")).collect::<Vec<_>>();
+            let element_only = format!(
+                "{WITH}SELECT {{[Ms].[Ms].[Units], [Ms].[Ms].[Ratio]}} ON 0, NON EMPTY {{{}}} ON 1 FROM [K] WHERE ([Mo].[Mo].[Jan])",
+                rows_with_units.join(", ")
+            );
+            CALC_CACHE_TAKEN.with(|c| c.set(None));
+            let before = grids_made();
+            let kept = run(&db, &element_only);
+            assert_eq!(grids_made(), before + 1);
+            assert_eq!(CALC_CACHE_TAKEN.with(Cell::get), None, "the element cells kept every row");
+            assert_eq!(kept.cells.len(), 2 * rows_with_units.len());
+        }
+
+        /// A grid made on several threads is the grid made on one: values,
+        /// texts, flags, formats and coordinates, with NON EMPTY and without.
+        #[test]
+        fn a_grid_made_on_several_threads_is_the_one_made_on_one() {
+            let (_dir, db) = model(300);
+            for non_empty in ["", "NON EMPTY "] {
+                let q = format!(
+                    "{WITH}SELECT {{[Ms].[Ms].[Sales], [Ms].[Ms].[Ratio], [Ms].[Ms].[Note], \
+                     [Ms].[Ms].[Sales], [Ms].[Ms].[Feb]}} * {{[Mo].[Mo].[Jan], [Mo].[Mo].[Feb]}} ON 0, \
+                     {non_empty}{{[Rg].[Rg].Members}} ON 1 FROM [K]"
+                );
+                let mut one = None;
+                with(&CALC_GRID_THREADS, Some(1), || one = Some(run(&db, &q)));
+                let one = one.unwrap();
+                for threads in [2, 3, 7] {
+                    let before = grids_made();
+                    let mut many = None;
+                    with(&CALC_GRID_THREADS, Some(threads), || many = Some(run(&db, &q)));
+                    assert_eq!(grids_made(), before + 1);
+                    let many = many.unwrap();
+                    assert_eq!(cells(&many), cells(&one), "{threads} threads, {non_empty}");
+                    assert_eq!(names(&many, 1), names(&one, 1));
+                }
+                assert!(one.cells.len() > 2000, "{}", one.cells.len());
+                assert!(cells(&one).iter().any(|c| c.contains("\"n5\"")), "texts are in it");
             }
         }
     }

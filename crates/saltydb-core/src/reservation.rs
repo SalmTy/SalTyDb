@@ -155,8 +155,16 @@ impl Model {
     /// of cell writes can be checked by `ElementId` without per-cell control
     /// cube reads, dimension lookups, or string hashing. Returns `None` when
     /// `DATARESERVATIONMODE` is `Off` (or `Allowed` with no other user's
-    /// reservations).
-    pub fn reservation_checker(&self, cube: &str, dims: &[Arc<Dimension>], user: &str) -> Option<ReservationChecker> {
+    /// reservations). It covers exactly the cells `reservation_conflict`
+    /// does: an address shorter or longer than the cube's dimensions is
+    /// matched on the dimensions they share (the rest any element), and an
+    /// element outside the default hierarchy is matched by its name.
+    pub fn reservation_checker<'a>(
+        &self,
+        cube: &str,
+        dims: &'a [Arc<Dimension>],
+        user: &str,
+    ) -> Option<ReservationChecker<'a>> {
         let mode = self.reservation_mode(cube);
         if mode == Mode::Off {
             return None;
@@ -171,45 +179,8 @@ impl Model {
             if mode == Mode::RequiredShared && !own {
                 continue;
             }
-            if r.address.len() != dims.len() {
-                continue;
-            }
-            let mut matchers = Vec::with_capacity(dims.len());
-            let mut valid = true;
-            for (a, d) in r.address.iter().zip(dims) {
-                if a.is_empty() {
-                    matchers.push(DimCover::Any);
-                    continue;
-                }
-                if let Some(h) = d.default_hierarchy() {
-                    if let Ok(id) = d.lookup_in(h, a) {
-                        if h.children(id).is_empty() {
-                            matchers.push(DimCover::Exact(id));
-                        } else {
-                            let mut set = rustc_hash::FxHashSet::default();
-                            let mut stack = vec![id];
-                            while let Some(cur) = stack.pop() {
-                                if set.insert(cur) {
-                                    for &(child, _) in h.children(cur) {
-                                        stack.push(child);
-                                    }
-                                }
-                            }
-                            matchers.push(DimCover::Subtree(set));
-                        }
-                        continue;
-                    }
-                }
-                if let Some(id) = d.other_leaf(a) {
-                    matchers.push(DimCover::Exact(id));
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                entries.push((own, matchers));
-            }
+            let matchers = r.address.iter().zip(dims).map(|(a, d)| DimCover::new(d, a)).collect();
+            entries.push((own, matchers));
         }
         if mode == Mode::Allowed && entries.is_empty() {
             return None;
@@ -218,36 +189,80 @@ impl Model {
     }
 }
 
-enum DimCover {
+/// What one dimension's part of a reservation's address covers.
+enum DimCover<'a> {
     Any,
-    Exact(ElementId),
-    Subtree(rustc_hash::FxHashSet<ElementId>),
+    Element {
+        d: &'a Dimension,
+        /// The default hierarchy: an element in it is covered when it is
+        /// in `within`; one outside it is looked at by its name.
+        home: Option<&'a crate::dimension::Hierarchy>,
+        within: Within,
+        name: String,
+    },
 }
 
-impl DimCover {
+/// The elements of the default hierarchy an address part covers.
+enum Within {
+    Nothing,
+    One(ElementId),
+    Many(rustc_hash::FxHashSet<ElementId>),
+}
+
+impl<'a> DimCover<'a> {
+    fn new(d: &'a Dimension, a: &str) -> DimCover<'a> {
+        if a.is_empty() {
+            return DimCover::Any;
+        }
+        let home = d.default_hierarchy();
+        let within = match home.map(|h| (h, d.lookup_in(h, a))) {
+            Some((h, Ok(id))) if h.children(id).is_empty() => Within::One(id),
+            Some((h, Ok(id))) => {
+                let mut set = rustc_hash::FxHashSet::default();
+                let mut stack = vec![id];
+                while let Some(cur) = stack.pop() {
+                    if set.insert(cur) {
+                        stack.extend(h.children(cur).iter().map(|&(child, _)| child));
+                    }
+                }
+                Within::Many(set)
+            }
+            _ => Within::Nothing,
+        };
+        DimCover::Element { d, home, within, name: a.to_string() }
+    }
+
     #[inline]
     fn covers(&self, id: ElementId) -> bool {
         match self {
             DimCover::Any => true,
-            DimCover::Exact(e) => *e == id,
-            DimCover::Subtree(s) => s.contains(&id),
+            DimCover::Element { d, home, within, name } => match home {
+                Some(h) if h.contains(id) => match within {
+                    Within::Nothing => false,
+                    Within::One(e) => *e == id,
+                    Within::Many(s) => s.contains(&id),
+                },
+                // (An element outside the default hierarchy, rare in a write.)
+                _ => element_covers(d, name, d.element_name(id)),
+            },
         }
     }
 }
 
 /// Pre-resolved data reservation checker for a batch of cell writes on one cube.
-pub struct ReservationChecker {
+pub struct ReservationChecker<'a> {
     mode: Mode,
-    entries: Vec<(bool, Vec<DimCover>)>,
+    entries: Vec<(bool, Vec<DimCover<'a>>)>,
 }
 
-impl ReservationChecker {
+impl ReservationChecker<'_> {
+    /// The same answer as `Model::reservation_conflict` for the cell.
     #[inline]
     pub fn conflict(&self, coords: &[ElementId]) -> Option<&'static str> {
         let mut own = false;
         let mut other = false;
         for (is_own, matchers) in &self.entries {
-            if matchers.len() == coords.len() && matchers.iter().zip(coords).all(|(m, &c)| m.covers(c)) {
+            if matchers.iter().zip(coords).all(|(m, &c)| m.covers(c)) {
                 if *is_own {
                     own = true;
                 } else {
@@ -266,5 +281,182 @@ impl ReservationChecker {
             Mode::Required if other => Some("239"),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dimension::{AttrValue, AttributeKind};
+    use crate::security::{CUBES, CUBE_PROPERTIES};
+    use crate::{Database, DatabaseConfig, ElementSpec, ElementType, Op};
+
+    fn add(dim: &str, hier: &str, name: &str, t: ElementType) -> Op {
+        Op::AddElement { dimension: dim.into(), hierarchy: hier.into(), name: name.into(), element_type: t }
+    }
+
+    fn edge(dim: &str, hier: &str, parent: &str, child: &str) -> Op {
+        Op::AddEdge {
+            dimension: dim.into(),
+            hierarchy: hier.into(),
+            parent: parent.into(),
+            child: child.into(),
+            weight: 1.0,
+        }
+    }
+
+    /// Cube K over Rg (Tot = a + b, Sub = c, alias A1 of a; a second
+    /// hierarchy Alt with Grp = a + c and a Sub of its own), Ms (vw = v + w)
+    /// and Yr (y1, y2).
+    fn model(dir: &std::path::Path) -> Arc<Database> {
+        use ElementType::{Consolidated as C, Numeric as N};
+        let db = Database::open(DatabaseConfig::in_dir("R", dir)).unwrap();
+        let mut ops = vec![Op::CreateDimension { name: "Rg".into() }];
+        for (n, t) in [("Tot", C), ("a", N), ("b", N), ("c", N), ("Sub", C)] {
+            ops.push(add("Rg", "", n, t));
+        }
+        ops.extend([edge("Rg", "", "Tot", "a"), edge("Rg", "", "Tot", "b"), edge("Rg", "", "Sub", "c")]);
+        ops.push(Op::CreateDimension { name: "Ms".into() });
+        for (n, t) in [("v", N), ("w", N), ("vw", C)] {
+            ops.push(add("Ms", "", n, t));
+        }
+        ops.extend([edge("Ms", "", "vw", "v"), edge("Ms", "", "vw", "w")]);
+        ops.push(Op::CreateDimension { name: "Yr".into() });
+        ops.extend([add("Yr", "", "y1", N), add("Yr", "", "y2", N)]);
+        // (A user: the security objects, among them the cubes' properties.)
+        ops.push(Op::CreateUser { name: "u1".into(), friendly_name: None, password_hash: None, enabled: true });
+        db.execute(ops).unwrap();
+        db.execute(vec![
+            Op::CreateHierarchy { dimension: "Rg".into(), name: "Alt".into() },
+            add("Rg", "Alt", "Grp", C),
+            add("Rg", "Alt", "a", N),
+            add("Rg", "Alt", "c", N),
+            add("Rg", "Alt", "Sub", C),
+            edge("Rg", "Alt", "Grp", "a"),
+            edge("Rg", "Alt", "Grp", "c"),
+            edge("Rg", "Alt", "Sub", "a"),
+            Op::AddAttribute { dimension: "Rg".into(), name: "Code".into(), kind: AttributeKind::Alias },
+            Op::SetAttribute {
+                dimension: "Rg".into(),
+                hierarchy: String::new(),
+                element: "a".into(),
+                attribute: "Code".into(),
+                value: Some(AttrValue::Text("A1".into())),
+            },
+            Op::CreateCube { name: "K".into(), dimensions: vec!["Rg".into(), "Ms".into(), "Yr".into()] },
+        ])
+        .unwrap();
+        db
+    }
+
+    fn set_mode(db: &Database, mode: &str) {
+        db.write_cell(
+            CUBE_PROPERTIES,
+            &[ElementSpec::new("K"), ElementSpec::new("DATARESERVATIONMODE")],
+            CellValue::String(mode.into()),
+        )
+        .unwrap();
+    }
+
+    fn reservation(user: &str, address: &[&str]) -> Reservation {
+        Reservation {
+            cube: "K".into(),
+            user: user.into(),
+            address: address.iter().map(|s| (*s).to_string()).collect(),
+            time: 1,
+        }
+    }
+
+    /// Every element of every hierarchy of each dimension.
+    fn all_ids(d: &Dimension) -> Vec<ElementId> {
+        let mut ids: Vec<ElementId> = d.hierarchies().flat_map(|h| h.members()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn conflict(m: &Model, dims: &[Arc<Dimension>], user: &str, coords: &[ElementId]) -> Option<&'static str> {
+        m.reservation_checker("K", dims, user).and_then(|c| c.conflict(coords))
+    }
+
+    /// The checker gives `reservation_conflict`'s answer for every cell of
+    /// the cube (every element of every hierarchy), every mode, several
+    /// users and reservations short of the cube's dimensions, longer than
+    /// them, on consolidations, on an alias, on another hierarchy's
+    /// consolidation and on a name the dimension does not have.
+    #[test]
+    fn the_checker_covers_the_cells_reservation_conflict_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = model(dir.path());
+        let held = [
+            reservation("u1", &["a", "", ""]),
+            reservation("u2", &["Tot", "v"]),
+            reservation("u1", &["", "vw"]),
+            reservation("u2", &["Sub", "w", "y2"]),
+            reservation("u2", &["A1", "", ""]),
+            reservation("u1", &["nope", "", ""]),
+            reservation("u1", &["Grp", "v", "y1", "extra"]),
+            reservation("U2", &["Tot", "vw", "y1"]),
+            reservation("u1", &[]),
+        ];
+        let mut sets: Vec<Vec<Reservation>> = held.iter().map(|r| vec![r.clone()]).collect();
+        sets.push(held.to_vec());
+        sets.push(vec![held[1].clone(), held[2].clone()]);
+        let mut compared = 0usize;
+        for mode in ["ALLOWED", "REQUIRED", "REQUIREDSHARED", ""] {
+            set_mode(&db, mode);
+            let base = db.model();
+            assert!(base.dimension(CUBES).is_ok());
+            for set in &sets {
+                let mut m = (*base).clone();
+                m.reservations = Arc::new(set.clone());
+                let dims = m.cube_dimensions(m.cube("K").unwrap()).unwrap();
+                let ids: Vec<Vec<ElementId>> = dims.iter().map(|d| all_ids(d)).collect();
+                for &r in &ids[0] {
+                    for &s in &ids[1] {
+                        for &y in &ids[2] {
+                            let coords = [r, s, y];
+                            let names: Vec<&str> = dims.iter().zip(&coords).map(|(d, &e)| d.element_name(e)).collect();
+                            for user in ["u1", "u2", "U1", "u3"] {
+                                assert_eq!(
+                                    conflict(&m, &dims, user, &coords),
+                                    m.reservation_conflict("K", user, &names),
+                                    "mode {mode:?}, user {user}, cell {names:?}, reservations {set:?}"
+                                );
+                                compared += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    /// A reservation shorter than the cube's dimensions covers every element
+    /// of the dimensions it leaves out, and one on a consolidation covers
+    /// the elements beneath it (worked out by hand).
+    #[test]
+    fn short_reservations_and_consolidations_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = model(dir.path());
+        set_mode(&db, "REQUIRED");
+        let mut m = (*db.model()).clone();
+        m.reservations = Arc::new(vec![reservation("u2", &["Tot", "v"])]);
+        let dims = m.cube_dimensions(m.cube("K").unwrap()).unwrap();
+        let id = |d: usize, n: &str| dims[d].lookup_in(dims[d].default_hierarchy().unwrap(), n).unwrap();
+        let (a, c, v, w, y2) = (id(0, "a"), id(0, "c"), id(1, "v"), id(1, "w"), id(2, "y2"));
+        assert_eq!(conflict(&m, &dims, "u2", &[a, v, y2]), None, "u2's own reservation, any year");
+        assert_eq!(conflict(&m, &dims, "u1", &[a, v, y2]), Some("238"), "u1 has none");
+        assert_eq!(conflict(&m, &dims, "u2", &[c, v, y2]), Some("238"), "c is not under Tot");
+        assert_eq!(conflict(&m, &dims, "u2", &[a, w, y2]), Some("238"), "w is not v");
+        m.reservations = Arc::new(vec![reservation("u2", &["Tot", "v"]), reservation("u1", &["a"])]);
+        assert_eq!(conflict(&m, &dims, "u1", &[a, v, y2]), Some("239"), "u2's covers it too");
+        assert_eq!(conflict(&m, &dims, "u1", &[a, w, y2]), None, "only u1's covers it");
+        set_mode(&db, "ALLOWED");
+        let mut m = (*db.model()).clone();
+        m.reservations = Arc::new(vec![reservation("u2", &["Tot"])]);
+        assert_eq!(conflict(&m, &dims, "u1", &[a, w, y2]), Some("239"));
+        assert_eq!(conflict(&m, &dims, "u1", &[c, w, y2]), None);
     }
 }
