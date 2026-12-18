@@ -1830,6 +1830,49 @@ fn a_leader_cut_off_answers_no_read_from_the_past() {
     fleet.all_read("K0", "R1", "Units", json!(2));
 }
 
+/// A cube owned at its shard's leader by a transaction of a node that is
+/// then cut off from the others is let go of once the leader has heard
+/// nothing from that node for 3 s, not held for the rest of its 15 s
+/// lease: the node can neither renew it nor have a write taken, and every
+/// writer of the cube through the nodes still up waited for it (here
+/// 15.0 s, now 3.0 s). A cube owned by a transaction of a node still in
+/// touch is kept.
+#[test]
+fn a_cube_owned_by_a_node_cut_off_is_let_go_of_before_its_lease_runs_out() {
+    let fleet = Fleet::new(3, 3);
+    // (Four cubes over three shards: two share one.)
+    fleet.model(3, 4, 10);
+    let names = ["K0", "K1", "K2", "K3"];
+    let (gone, kept) = names
+        .iter()
+        .enumerate()
+        .find_map(|(i, x)| names[i + 1..].iter().find(|y| fleet.shard(x) == fleet.shard(y)).map(|y| (*x, *y)))
+        .unwrap();
+    let shard = fleet.shard(gone);
+    let (leader, cat) = (fleet.leader(Some(shard)), fleet.leader(None));
+    let away = (0..3).rev().find(|i| *i != leader && *i != cat).unwrap();
+    let near = (0..3).find(|i| *i != leader && *i != away).unwrap();
+    let db = fleet.n(leader).db();
+    let model = db.model();
+    // Transactions of the two other nodes (a node's number is its place in
+    // the configuration, from 1; it prefixes its transactions' numbers).
+    let holder = |node: usize| ((node as u64 + 1) << 48) | 77;
+    let lease = Duration::from_secs(15);
+    db.own_cube(model.cube(gone).unwrap(), holder(away), Duration::from_secs(1), Some(lease)).unwrap();
+    db.own_cube(model.cube(kept).unwrap(), holder(near), Duration::from_secs(1), Some(lease)).unwrap();
+    let owner = |cube: &str| db.owners_of_shard(shard).owned.iter().find(|(c, _, _)| c == cube).map(|(_, tx, _)| *tx);
+    assert_eq!(owner(gone), Some(holder(away)));
+    let began = Instant::now();
+    fleet.isolate(away);
+    let (s, v) = fleet.n(near).write(gone, "R1", "Sales", 5.0);
+    let took = began.elapsed();
+    assert!((200..300).contains(&s), "the write through {}: {s} {v}", IDS[near]);
+    assert!(took < Duration::from_secs(9), "the write waited {took:?} for the cube of the node cut off");
+    assert_eq!(owner(kept), Some(holder(near)), "the cube of a node in touch was let go of");
+    fleet.rejoin(away);
+    fleet.all_read(gone, "R1", "Sales", json!(5));
+}
+
 /// A follower cut off from the others: a second after it last heard of
 /// its leader it answers no read from its own copy (the majority has
 /// replaced the value meanwhile), and a write through it is answered

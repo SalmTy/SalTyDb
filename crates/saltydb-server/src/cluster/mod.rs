@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -274,6 +274,7 @@ enum Msg {
 
 mod frame;
 mod net;
+mod resolve;
 mod serve;
 mod wire;
 use frame::*;
@@ -296,6 +297,9 @@ struct Peer {
     /// meanwhile go on to another node quickly instead of each waiting for
     /// a connection of its own to time out.
     down_until: Mutex<Option<Instant>>,
+    /// Where its address leads (looked up within the time a connection is
+    /// given: see `resolve`).
+    resolver: Arc<resolve::Resolver>,
 }
 
 /// How long a connection to another node may take to open (they are on one
@@ -567,6 +571,12 @@ const CONTACT_FRESH: Duration = Duration::from_secs(1);
 const LEADER_LEASE_SHARE: (u64, u64) = (3, 5);
 /// How long a read waits for a leader's lease to be renewed.
 const LEASE_WAIT: Duration = Duration::from_millis(600);
+/// A node a shard's leader has had no answer from for this long (it sends
+/// it a heartbeat every 100 ms, and the node calls an election after 250 to
+/// 500 ms without one) is cut off from it: the cubes its transactions own
+/// at the leader are let go of (see `Cluster::release_cut_off`), as their
+/// lease would be at its end.
+const OUT_OF_TOUCH: Duration = Duration::from_secs(3);
 
 impl Cluster {
     /// Cells of a cube from the leader of its shard, as they are or as a
@@ -633,6 +643,7 @@ impl Cluster {
                         address: n.address.clone(),
                         pool: Mutex::new(Vec::new()),
                         down_until: Mutex::new(None),
+                        resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
                     }),
                 )
             })
@@ -701,6 +712,7 @@ impl Cluster {
                             address: n.address.clone(),
                             pool: Mutex::new(Vec::new()),
                             down_until: Mutex::new(None),
+                            resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
                         }),
                     );
                 }
@@ -983,15 +995,12 @@ impl Cluster {
         }
         let down = peer.down_until.lock().is_some_and(|until| Instant::now() < until);
         let timeout = if down { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
-        let opened = peer
-            .address
-            .to_socket_addrs()
-            .map_err(|e| io_err(format!("cannot resolve {}: {e}", peer.address)))
-            .and_then(|mut a| a.next().ok_or_else(|| io_err(format!("cannot resolve {}", peer.address))))
-            .and_then(|addr| {
-                TcpStream::connect_timeout(&addr, timeout)
-                    .map_err(|e| io_err(format!("node {} ({}) unreachable: {e}", peer.id, peer.address)))
-            });
+        // (The name looked up within the same time: a lookup has no limit
+        // of its own, and one of a node gone from its network took 16 s.)
+        let opened = peer.resolver.resolve(timeout).map_err(|e| io_err(e.to_string())).and_then(|addr| {
+            TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| io_err(format!("node {} ({}) unreachable: {e}", peer.id, peer.address)))
+        });
         let s = match opened {
             Ok(s) => s,
             Err(e) => {
@@ -1254,6 +1263,46 @@ impl Cluster {
             .collect();
         for (db, shard) in led {
             let _ = self.settle_owners(&db, shard);
+            self.release_cut_off(&db, shard);
+        }
+    }
+
+    /// Lets go of the cubes of a shard this node leads that transactions of
+    /// a node cut off from it own (see `OUT_OF_TOUCH`). Held to the end of
+    /// their lease, every writer of such a cube through the nodes still up
+    /// waited for it, up to 15 s. Only while a majority acknowledges this
+    /// leader: one
+    /// cut off itself hears from nobody, and leads no write meanwhile.
+    fn release_cut_off(&self, database: &str, shard: u32) {
+        use openraft::Instant as _;
+        let Some(raft) = self.raft(database, Some(shard)) else { return };
+        let away: Vec<NodeId> = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            let fresh = acknowledged_for(&m, self.me).is_some_and(|age| age <= CONTACT_FRESH);
+            if m.current_leader != Some(self.me) || !fresh {
+                return;
+            }
+            let Some(heard) = m.heartbeat.as_ref() else { return };
+            heard
+                .iter()
+                .filter(|(n, at)| **n != self.me && at.as_ref().is_some_and(|at| at.elapsed() > OUT_OF_TOUCH))
+                .map(|(n, _)| *n)
+                .collect()
+        };
+        if away.is_empty() {
+            return;
+        }
+        let Ok(db) = self.database(&self.registry_hint(), database) else { return };
+        for node in away {
+            for cube in db.release_owners_of_node(shard, node) {
+                tracing::info!(
+                    group = %group_name(database, Some(shard)),
+                    node,
+                    cube = %cube,
+                    "a cube owned by a transaction of a node cut off from this leader is let go of"
+                );
+            }
         }
     }
 

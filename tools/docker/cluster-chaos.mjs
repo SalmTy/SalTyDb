@@ -29,8 +29,7 @@
 // network, two nodes killed at once (no majority), delay with jitter, and
 // every node restarted one after another. The seed makes a run repeatable
 // in its choice of faults.
-import { execFileSync } from 'node:child_process';
-import { ensureCluster, options, removeCluster, saveLogs } from './daemon.mjs';
+import { command, ensureCluster, options, removeCluster, saveLogs } from './daemon.mjs';
 import { Phases } from './phases.mjs';
 
 const { build, down, plain, required, logs } = options();
@@ -49,9 +48,10 @@ const nodes = { a: 18081, b: 18082, c: 18083 };
 const ids = Object.keys(nodes);
 const container = n => `saltydb-cluster-node-${n}-1`;
 const network = 'saltydb-cluster_cluster';
-// (No call to Docker waits without end: one that gives no answer fails its step.)
-const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 }).trim();
-const quiet = (...args) => { try { return docker(...args); } catch (e) { return String(e.stderr ?? e); } };
+// (No call to Docker waits without end: one that gives no answer fails its
+// step. None holds the clients up either: see `command`.)
+const docker = (...args) => command('docker', args, 120000);
+const quiet = async (...args) => { try { return await docker(...args); } catch (e) { return String(e.stderr ?? e); } };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const now = () => performance.now();
 const CLIENT_TIMEOUT = 20000;
@@ -227,81 +227,81 @@ const faults = {
   async 'node killed'() {
     const n = ids[random(3)];
     atFault([n]);
-    docker('kill', container(n));
+    await docker('kill', container(n));
     await sleep(4000 + random(4000));
-    docker('start', container(n));
+    await docker('start', container(n));
     return n;
   },
   async 'node frozen'() {
     const n = ids[random(3)];
     atFault([n]);
-    docker('pause', container(n));
+    await docker('pause', container(n));
     await sleep(5000 + random(4000));
-    docker('unpause', container(n));
+    await docker('unpause', container(n));
     return n;
   },
   async 'node drops every packet'() {
     const n = ids[random(3)];
     atFault([n]);
-    docker('exec', container(n), 'tc', 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'loss', '100%');
+    await docker('exec', container(n), 'tc', 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'loss', '100%');
     await sleep(5000 + random(4000));
-    quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
+    await quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
     return n;
   },
   async 'node off the network'() {
     const n = ids[random(3)];
     atFault([n]);
-    docker('network', 'disconnect', network, container(n));
+    await docker('network', 'disconnect', network, container(n));
     await sleep(5000 + random(4000));
-    docker('network', 'connect', '--alias', `node-${n}`, network, container(n));
-    docker('restart', '-t', '20', container(n));
+    await docker('network', 'connect', '--alias', `node-${n}`, network, container(n));
+    await docker('restart', '-t', '20', container(n));
     return n;
   },
   async 'two nodes killed'() {
     const keep = ids[random(3)];
     const down = ids.filter(n => n !== keep);
     atFault(down);
-    for (const n of down) docker('kill', container(n));
+    for (const n of down) await docker('kill', container(n));
     await sleep(4000 + random(3000));
-    for (const n of down) docker('start', container(n));
+    for (const n of down) await docker('start', container(n));
     return down.join('+');
   },
   async 'delay with jitter'() {
     const n = ids[random(3)];
     atFault([n]);
-    docker('exec', container(n), 'tc', 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'delay', '120ms', '80ms');
+    await docker('exec', container(n), 'tc', 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'delay', '120ms', '80ms');
     await sleep(6000);
-    quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
+    await quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
     return n;
   },
   async 'leader cut off from its peers, its clients still reach it'() {
     const n = await busiest();
     atFault([n]);
     // Everything to and from the peer port is dropped on its way out.
-    docker('exec', container(n), 'sh', '-c',
+    await docker('exec', container(n), 'sh', '-c',
       'tc qdisc add dev eth0 root handle 1: prio && tc qdisc add dev eth0 parent 1:3 handle 30: netem loss 100% && ' +
       'tc filter add dev eth0 protocol ip parent 1:0 prio 3 u32 match ip dport 7101 0xffff flowid 1:3 && ' +
       'tc filter add dev eth0 protocol ip parent 1:0 prio 3 u32 match ip sport 7101 0xffff flowid 1:3');
     await sleep(8000 + random(4000));
-    quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
+    await quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
     return n;
   },
   async 'every node restarted in turn'() {
     atFault(ids);
     for (const n of ids) {
-      docker('restart', '-t', '20', container(n));
+      await docker('restart', '-t', '20', container(n));
       await sleep(1500);
     }
     return 'a, b, c';
   },
 };
 
-function heal() {
+async function heal() {
   for (const n of ids) {
-    quiet('unpause', container(n));
-    quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
-    quiet('network', 'connect', '--alias', `node-${n}`, network, container(n));
-    quiet('start', container(n));
+    await quiet('unpause', container(n));
+    await quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
+    await quiet('network', 'connect', '--alias', `node-${n}`, network, container(n));
+    await quiet('start', container(n));
   }
 }
 
@@ -322,7 +322,7 @@ async function nemesis(until) {
       who = await faults[name]();
     } catch (e) {
       console.log(`  (fault '${name}' could not be applied: ${String(e.stderr ?? e.message).trim().slice(0, 120)})`);
-      heal();
+      await heal();
     }
     console.log(`fault  ${name} (${who}) for ${((now() - t) / 1000).toFixed(1)}s`);
     // What follows a fault (elections, catching up) still counts as it.
@@ -370,7 +370,7 @@ async function readAll(n) {
 }
 
 async function verify() {
-  heal();
+  await heal();
   let views;
   const t = now();
   for (;;) {
@@ -420,7 +420,7 @@ try {
   const clients = [...Array(workers).keys()].map(worker);
   const watching = watch();
   await nemesis(end);
-  heal();
+  await heal();
   await sleep(5000);
   stop = true;
   await Promise.all(clients);

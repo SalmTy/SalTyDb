@@ -3,7 +3,7 @@
 // engine (starting Docker Desktop from a script has left it unable to start
 // the next time), so a run needs no one at the keyboard either way. The
 // three-node cluster is brought up when it is not there.
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +52,22 @@ export function ensureCluster({ build = false, plain = false, required = false }
   const args = ['compose', '-f', compose, 'up', '-d'];
   if (build) args.push('--build');
   execFileSync('docker', args, { stdio: ['ignore', 'ignore', 'inherit'], timeout: 60 * 60000, env: { ...process.env, SALTYDB_PGO: plain ? '0' : (process.env.SALTYDB_PGO ?? '1') } });
+}
+
+/// Runs a program to its end and gives what it printed (trimmed), without
+/// holding the script up meanwhile: the chaos run's clients go on sending
+/// and timing their requests. (Run synchronously, a `docker restart` held
+/// every answer that came meanwhile until it was over, and a request
+/// answered in a moment was timed at the restart's 5 to 15 s.) Fails with
+/// the error, its `stderr` on it, when the program fails or takes longer
+/// than `timeout`.
+export function command(program, args, timeout = 120000) {
+  return new Promise((resolve, reject) => {
+    execFile(program, args, { encoding: 'utf8', timeout, windowsHide: true }, (error, stdout, stderr) => {
+      if (error) reject(Object.assign(error, { stderr }));
+      else resolve(stdout.trim());
+    });
+  });
 }
 
 /// Removes the cluster and its data.

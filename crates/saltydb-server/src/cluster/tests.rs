@@ -180,6 +180,35 @@ fn a_saved_member_on_another_machine_is_not_spoken_to_in_clear() {
     assert!(!tried.contains("Cluster.Tls"), "{tried}");
 }
 
+/// A node whose name does not resolve in time is not reached, within the
+/// time a connection is given: the lookup has no limit of its own (a node
+/// taken off its network: 16 s, while every request to it waited, a leader
+/// search of 10 s answered after 16), and the next attempt, the node taken
+/// for down, waits a probe's time only.
+#[test]
+fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
+    fn stalled(_: &str) -> std::io::Result<std::net::SocketAddr> {
+        std::thread::sleep(Duration::from_secs(4));
+        Err(std::io::Error::other("Temporary failure in name resolution"))
+    }
+    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let peer = Arc::new(Peer {
+        id: "b".into(),
+        address: "localhost:2".into(),
+        pool: Mutex::new(Vec::new()),
+        down_until: Mutex::new(None),
+        resolver: resolve::Resolver::new("localhost:2", stalled),
+    });
+    cluster.peers.write().insert("b".into(), peer.clone());
+    let began = Instant::now();
+    let e = cluster.call("b", &Msg::Clock, true, Wait::For(Duration::from_secs(1))).unwrap_err();
+    assert!(is_unsent(&e), "{e}");
+    assert!(began.elapsed() < CONNECT_TIMEOUT * 2, "the first attempt waited {:?}", began.elapsed());
+    let began = Instant::now();
+    assert!(cluster.connect(&peer).is_err());
+    assert!(began.elapsed() < PROBE_TIMEOUT * 5, "the next attempt waited {:?}", began.elapsed());
+}
+
 /// A result sent to another node arrives as it was: the same axes,
 /// tuple for tuple and flag for flag, with each member written once
 /// however many tuples it is in; and one whose rows do not fit its

@@ -375,4 +375,25 @@ impl Database {
     pub fn release_cube(&self, cube: &Cube, holder: u64) {
         cube.release_owner(holder);
     }
+
+    /// Lets go, here (the leader of `shard`), of the cubes of the shard
+    /// that transactions begun on cluster node `node` own for a lease: the
+    /// node is cut off from this leader, and its transactions can neither
+    /// renew them nor have a write taken here. Their writers waited for the
+    /// rest of the lease (15 s) instead. Safe as a lapsed lease is: a write
+    /// of such a transaction that comes later is refused (see
+    /// [`Database::admit_write`]), and its renewal does not take the cube
+    /// again. Returns the cubes let go of.
+    pub fn release_owners_of_node(&self, shard: u32, node: u64) -> Vec<String> {
+        let mut released = Vec::new();
+        for c in self.model().cubes().filter(|c| c.shard() == shard) {
+            if let Some((tx, Some(_))) = c.owner_lease() {
+                if tx >> 48 == node {
+                    c.release_owner(tx);
+                    released.push(c.name().to_string());
+                }
+            }
+        }
+        released
+    }
 }

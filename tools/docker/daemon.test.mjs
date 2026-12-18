@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { SKIPPED, capture, options } from './daemon.mjs';
+import { SKIPPED, capture, command, options } from './daemon.mjs';
 
 const script = name => fileURLToPath(new URL(`./${name}`, import.meta.url));
 // (Windows names the variable `Path`: every spelling goes, one is set.)
@@ -55,4 +55,18 @@ test('a log is kept whole, however long, both streams in it', () => {
   assert.equal(status, 0);
   assert.equal(statSync(file).size, (3 << 20) + 7);
   assert.ok(readFileSync(file, 'utf8').endsWith('the end'));
+});
+
+test('a command run for a chaos run holds nothing else up meanwhile', async () => {
+  // (Run synchronously, the restart of a node held every client's answer
+  // until it was over: requests answered in a moment were timed at 5 to
+  // 15 s, as hangs through healthy nodes.)
+  const began = performance.now();
+  let late = null;
+  const tick = new Promise(resolve => setTimeout(() => { late = performance.now() - began - 50; resolve(); }, 50));
+  const out = await command(process.execPath, ['-e', "setTimeout(() => process.stdout.write(' done \\n'), 1500)"]);
+  await tick;
+  assert.equal(out, 'done');
+  assert.ok(late < 700, `a timer of 50 ms fired ${Math.round(late)} ms late while the command ran`);
+  await assert.rejects(command(process.execPath, ['-e', "process.stderr.write('refused'); process.exit(3)"]), e => e.stderr === 'refused');
 });
