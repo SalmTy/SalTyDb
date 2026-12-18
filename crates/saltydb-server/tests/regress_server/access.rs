@@ -418,7 +418,7 @@ fn drill_through_respects_process_and_cell_security() {
     assert_eq!(cs.body["Cells"][0]["HasDrillthrough"], json!(false), "{}", cs.text);
     assert_eq!(cs.body["Cells"][1]["HasDrillthrough"], json!(true), "{}", cs.text);
     let scripts0 = s.by("u1", "GET", &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts"), Value::Null);
-    assert_eq!(scripts0.body["value"], json!([]), "{}", scripts0.text);
+    assert_eq!(scripts0.status, 204, "no scripts, no content: {}", scripts0.text);
     let exec0 = s.by(
         "u1",
         "POST",
@@ -763,48 +763,133 @@ fn a_drill_process_name_of_wide_characters_is_refused_cleanly() {
     assert_eq!(s.by("u1", "GET", "Cubes('C')?$select=Name", Value::Null).status, 200);
 }
 
-/// A drill process is run as any process is: by an administrator, or by a
-/// user whose group has `READ` on it in `}ProcessSecurity`; without that
-/// cube by no other user. The cell's scripts (and `HasDrillthrough`) and
-/// the unbound `ExecuteCubeDrillthrough` follow the one rule.
+/// What each user gets of a drill, as the reference server answers (probed
+/// there with the same model, rights and calls): a drill process is run as
+/// any process is, by an administrator or by a user one of whose groups has
+/// `READ` on it in `}ProcessSecurity`. Without that cube (A), with it but no
+/// entry for the user's groups (B) or with `NONE` (D) no other user drills:
+/// the cell shows no drill, its scripts are no content (204), executing one
+/// is a resource that is not there (400), the unbound drill, the process's own
+/// run and the process itself are not found (404), and so is an ordinary
+/// process. `READ` (C) gives all of it. A user of no group reads no cell of
+/// a cube under cube security and runs no process.
 #[test]
 fn both_ways_to_drill_follow_process_security_with_and_without_its_cube() {
     let s = guarded();
+    add_user(&s, "u3", &[]);
     drill_process(&s);
+    admin(&s, "POST", "Processes", json!({ "Name": "Plain", "PrologProcedure": "x = 1;" }));
+    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
+    right(&s, "}CubeSecurity", "C", "G1", "READ");
+    right(&s, "}CubeSecurity", "C", "G2", "READ");
+    #[derive(Debug, PartialEq)]
+    struct Got {
+        mdx: u16,
+        has: Option<bool>,
+        listed: Option<(u16, Vec<String>)>,
+        cell: Option<u16>,
+        unbound: u16,
+        run: u16,
+        get: u16,
+        plain: u16,
+        processes: Vec<String>,
+    }
     let q = json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])" });
-    let ways = |who: &str| -> (bool, bool, u16, u16) {
+    let args = json!({ "Parameters": [
+        { "Name": "cube", "Value": "C" }, { "Name": "A", "Value": "a" }, { "Name": "M", "Value": "v" }
+    ] });
+    let got = |who: &str| -> Got {
         let cs = s.by(who, "POST", "ExecuteMDX?$expand=Cells($select=Ordinal,HasDrillthrough)", q.clone());
-        assert_eq!(cs.status, 201, "{}", cs.text);
-        let id = cs.body["ID"].as_str().unwrap();
-        let has = cs.body["Cells"][0]["HasDrillthrough"] == json!(true);
-        let listed = s.by(who, "GET", &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts"), Value::Null);
-        let cell = s.by(
-            who,
-            "POST",
-            &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts('Detail')/{SCHEMA_ALIAS}.Execute"),
-            json!({}),
-        );
-        let unbound = s.by(
-            who,
-            "POST",
-            "ExecuteCubeDrillthrough",
-            json!({ "DrillthroughProcess@odata.bind": "Processes('}Drill_Detail')", "Parameters": [] }),
-        );
-        (has, listed.body["value"].as_array().is_some_and(|v| !v.is_empty()), cell.status, unbound.status)
+        let (mut has, mut listed, mut cell) = (None, None, None);
+        if let Some(id) = cs.body["ID"].as_str() {
+            has = cs.body["Cells"][0]["HasDrillthrough"].as_bool();
+            let l = s.by(who, "GET", &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts"), Value::Null);
+            let names = l.body["value"]
+                .as_array()
+                .map_or(vec![], |v| v.iter().map(|x| x["Name"].as_str().unwrap_or_default().to_string()).collect());
+            listed = Some((l.status, names));
+            let path = format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts('Detail')/{SCHEMA_ALIAS}.Execute");
+            cell = Some(s.by(who, "POST", &path, json!({})).status);
+        }
+        let mut bound = args.clone();
+        bound["DrillthroughProcess@odata.bind"] = json!("Processes('}Drill_Detail')");
+        let unbound = s.by(who, "POST", "ExecuteCubeDrillthrough", bound).status;
+        let run =
+            s.by(who, "POST", &format!("Processes('}}Drill_Detail')/{SCHEMA_ALIAS}.ExecuteWithReturn"), args.clone());
+        let get = s.by(who, "GET", "Processes('}Drill_Detail')?$select=Name", Value::Null).status;
+        let plain = s.by(who, "POST", &format!("Processes('Plain')/{SCHEMA_ALIAS}.ExecuteWithReturn"), json!({}));
+        let all = s.by(who, "GET", "Processes?$select=Name", Value::Null);
+        let mut processes: Vec<String> = all.body["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["Name"].as_str().map(str::to_string))
+            .collect();
+        processes.sort();
+        Got { mdx: cs.status, has, listed, cell, unbound, run: run.status, get, plain: plain.status, processes }
     };
-    // Without }ProcessSecurity: the administrator only.
-    assert_eq!(ways("Admin"), (true, true, 201, 201));
-    let (has, listed, cell, unbound) = ways("u1");
-    assert_eq!((has, listed), (false, false), "u1 sees no drill without process security");
-    assert!(cell >= 400 && unbound >= 400, "u1 drilled without process security: cell {cell}, unbound {unbound}");
-    // With it: whom it gives READ.
+    let all = || vec!["Plain".to_string(), "}Drill_Detail".to_string()];
+    let drills = || Got {
+        mdx: 201,
+        has: Some(true),
+        listed: Some((200, vec!["Detail".to_string()])),
+        cell: Some(201),
+        unbound: 201,
+        run: 201,
+        get: 200,
+        plain: 201,
+        processes: all(),
+    };
+    let reads_only = || Got {
+        mdx: 201,
+        has: Some(false),
+        listed: Some((204, vec![])),
+        cell: Some(400),
+        unbound: 404,
+        run: 404,
+        get: 404,
+        plain: 404,
+        processes: vec![],
+    };
+    let no_group = || Got {
+        mdx: 400,
+        has: None,
+        listed: None,
+        cell: None,
+        unbound: 404,
+        run: 404,
+        get: 404,
+        plain: 404,
+        processes: vec![],
+    };
+    let check = |case: &str, u1: Got| {
+        assert_eq!(got("Admin"), drills(), "{case}: Admin");
+        assert_eq!(got("u1"), u1, "{case}: u1");
+        assert_eq!(got("u2"), reads_only(), "{case}: u2");
+        assert_eq!(got("u3"), no_group(), "{case}: u3");
+    };
+    // (A) No }ProcessSecurity: the administrator only.
+    check("A", reads_only());
+    // (B) The cube, no entry.
     sec_cube(&s, "}ProcessSecurity", &["}Processes", "}Groups"]);
+    check("B", reads_only());
+    // (C) READ for G1.
     right(&s, "}ProcessSecurity", "}Drill_Detail", "G1", "READ");
-    assert_eq!(ways("u1"), (true, true, 201, 201));
-    let (has, listed, cell, unbound) = ways("u2");
-    assert_eq!((has, listed), (false, false), "u2 has no right on the process");
-    assert!(cell >= 400 && unbound >= 400, "u2 drilled without a right: cell {cell}, unbound {unbound}");
-    assert_eq!(ways("Admin"), (true, true, 201, 201));
+    right(&s, "}ProcessSecurity", "Plain", "G1", "READ");
+    check("C", drills());
+    // (D) NONE for G1.
+    right(&s, "}ProcessSecurity", "}Drill_Detail", "G1", "NONE");
+    right(&s, "}ProcessSecurity", "Plain", "G1", "NONE");
+    check("D", reads_only());
+    // A cell that offers scripts has no other: not found (404), where a cell
+    // that offers none is no resource (400, above).
+    let cs = s.by("Admin", "POST", "ExecuteMDX", q.clone());
+    let id = cs.body["ID"].as_str().unwrap();
+    for (method, tail) in [("GET", String::new()), ("POST", format!("/{SCHEMA_ALIAS}.Execute"))] {
+        let path = format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts('Nope'){tail}");
+        let r = s.by("Admin", method, &path, if method == "POST" { json!({}) } else { Value::Null });
+        assert_eq!(r.status, 404, "{method} {path}: {}", r.text);
+    }
 }
 
 /// A copy of a sandbox for a user who is not there: that user is not found

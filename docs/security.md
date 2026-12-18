@@ -449,6 +449,11 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
 * `}Processes` lists the processes once security objects exist.
 * Users outside `ADMIN` see and run only processes with `READ` for one of their groups. Without
   `}ProcessSecurity`, they see none: other processes answer `404`, as if they did not exist.
+* Drill processes (`}Drill_<name>`) follow the same rule: a user outside `ADMIN` sees a cell's drill
+  (`HasDrillthrough`, `DrillthroughScripts`) and runs it (the cell's `Execute`,
+  `ExecuteCubeDrillthrough`, `ExecuteRelationalDrillthrough`) only with `READ` on its process, so
+  without `}ProcessSecurity` only administrators drill. SalTyDB also gives no drill on a cell the
+  user may not read by cell security (the reference server offers and runs it there).
 * Only `READ` and `NONE` are valid in `}ProcessSecurity` (other values: `400`, code 285).
 * Only administrators create, change or delete processes (`400`, codes 63 and 67).
 * What a process does is for `ADMIN` and `DataAdmin`: users who may only run it see its name,

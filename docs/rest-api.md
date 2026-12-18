@@ -215,7 +215,7 @@ As on the reference server:
 | Request | Description |
 | --- | --- |
 | `HasDrillthrough` (cell property) | Whether the cell has a drill whose process exists |
-| `GET Cellsets('id')/Cells(n)/DrillthroughScripts` | The cell's drills: `Name` and `@odata.type` `CubeDrillthrough` or `RelationalDrillthrough` |
+| `GET Cellsets('id')/Cells(n)/DrillthroughScripts` | The cell's drills the user may run (see [process security](security.md#process-security)): `Name` and `@odata.type` `CubeDrillthrough` or `RelationalDrillthrough`; none: `204`, and a script of such a cell is `400` (code 278) |
 | `POST Cellsets('id')/Cells(n)/DrillthroughScripts('name')/tm1.Execute` | Runs the drill process for the cell. A cube drill answers with the view's cellset (`$expand` as for `ExecuteMDX`), a relational drill with `{"value": [{"<variable>": value, ...}, ...]}` |
 | `POST ExecuteCubeDrillthrough`, `POST ExecuteRelationalDrillthrough` | `{"DrillthroughProcess@odata.bind": "Processes('}Drill_x')", "Parameters": [{"Name": ..., "Value": ...}]}`: the same, with the parameters given |
 

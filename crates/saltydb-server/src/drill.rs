@@ -140,7 +140,26 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         _ => Vec::new(),
     };
     let ctx = format!("{prefix}$metadata#Cellsets('{}')/Cells({i})/DrillthroughScripts", cs.id);
+    // A script the cell does not offer the user: as on the reference server,
+    // a cell that offers none is no resource to address (400), a cell that
+    // offers others has no such script (404).
+    let find = |s: &Segment| -> R<&drill::Script> {
+        let name = s.key_text().unwrap_or_default();
+        if scripts.is_empty() {
+            let mut path = format!("Cellsets('{}')/Cells({i})/DrillthroughScripts('{name}')", cs.id);
+            for more in &segs[3..] {
+                path = format!("{path}/{}", more.name);
+            }
+            return Err(Reply::error(400, "278", format!("Resource \"{path}\" invalid.")));
+        }
+        scripts
+            .iter()
+            .find(|x| x.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| Reply::from(saltydb_core::Error::not_found("Drillthrough", name)))
+    };
     match (method, &segs[2..]) {
+        // (No scripts: no content, as on the reference server.)
+        ("GET", [s]) if s.key.is_none() && scripts.is_empty() => Ok(Reply::no_content()),
         ("GET", [s]) if s.key.is_none() => {
             let value: Vec<Value> = scripts
                 .iter()
@@ -152,11 +171,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })))
         }
         ("GET", [s]) => {
-            let name = s.key_text().unwrap_or_default();
-            let found = scripts
-                .iter()
-                .find(|x| x.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| Reply::error(404, "278", format!("Drillthrough '{name}' does not exist.")))?;
+            let found = find(s)?;
             let ty = script_type(found.relational);
             Ok(Reply::json(
                 200,
@@ -164,11 +179,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             ))
         }
         ("POST", [s, action]) if is(action, "execute") || is(action, "executewithrowset") => {
-            let name = s.key_text().unwrap_or_default();
-            let found = scripts
-                .iter()
-                .find(|x| x.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| Reply::error(404, "278", format!("Drillthrough '{name}' does not exist.")))?;
+            let found = find(s)?.clone();
             let process =
                 model.process(&format!("{}{}", drill::PROCESS_PREFIX, found.name)).map_err(Reply::from)?.clone();
             let cube = model.cube(&cs.cube).map_err(Reply::from)?;
