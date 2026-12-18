@@ -1335,3 +1335,48 @@ fn logged_changes_carry_the_old_values_when_asked() {
         })
         .unwrap();
 }
+
+/// A process or chore whose name begins with `}` (a drill process,
+/// `}Drill_<name>`) is listed in `}Processes` / `}Chores` like any other, so
+/// `}ProcessSecurity` and `}ChoreSecurity` can give rights on it: when it is
+/// made, after the log is read again at the next open, and it goes when it
+/// is deleted.
+#[test]
+fn processes_and_chores_named_with_a_brace_are_listed_for_security() {
+    use saltydb_core::security::{CHORES, PROCESSES};
+    use saltydb_core::ti::{Chore, ChoreTask};
+    let dir = tempfile::tempdir().unwrap();
+    let listed = |db: &Database, dim: &str, name: &str| {
+        let m = db.model();
+        let d = m.dimension(dim).unwrap();
+        let h = d.default_hierarchy().unwrap();
+        d.lookup_in(h, name).is_ok()
+    };
+    {
+        let db = db(dir.path());
+        // (Security objects first: `}Processes` and `}Chores` come with them.)
+        db.execute(vec![Op::CreateGroup { name: "Readers".into() }]).unwrap();
+        let mut p = Process::new("}Drill_Detail");
+        p.prolog = "x = 1;".into();
+        db.execute(vec![Op::SetProcess { process: p }]).unwrap();
+        let mut c = Chore::new("}Nightly", 0);
+        c.tasks.push(ChoreTask { process: "}Drill_Detail".into(), parameters: Vec::new() });
+        db.execute(vec![Op::SetChore { chore: c }]).unwrap();
+        assert!(listed(&db, PROCESSES, "}Drill_Detail"), "the process is listed once made");
+        assert!(listed(&db, CHORES, "}Nightly"), "the chore is listed once made");
+    }
+    {
+        let db = Database::open({
+            let mut c = DatabaseConfig::in_dir("P", dir.path());
+            c.storage.sync_mode = SyncMode::Never;
+            c
+        })
+        .unwrap();
+        assert!(listed(&db, PROCESSES, "}Drill_Detail"), "the process is listed after the log is read again");
+        assert!(listed(&db, CHORES, "}Nightly"), "the chore is listed after the log is read again");
+        db.execute(vec![Op::DeleteChore { name: "}Nightly".into() }]).unwrap();
+        db.execute(vec![Op::DeleteProcess { name: "}Drill_Detail".into() }]).unwrap();
+        assert!(!listed(&db, CHORES, "}Nightly"), "a deleted chore is not listed");
+        assert!(!listed(&db, PROCESSES, "}Drill_Detail"), "a deleted process is not listed");
+    }
+}

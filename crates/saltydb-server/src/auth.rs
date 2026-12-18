@@ -679,8 +679,17 @@ pub(crate) fn is_password_of(model: &saltydb_core::Model, user: &str, password: 
 }
 
 pub fn verify_password(hash: &str, password: &str) -> bool {
+    #[cfg(test)]
+    CHECKS_SPENT.with(|n| n.set(n.get() + 1));
     let _turn = Verifying::enter();
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The password checks made on this thread (tests count them: a check
+    /// spent where no password is compared takes the time one takes).
+    static CHECKS_SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A turn at checking a password: each check takes a core and some 19 MiB
@@ -1717,9 +1726,11 @@ mod tests {
         assert!(!verify_password("not a hash", "s3cret") && !verify_password("", ""));
     }
 
-    /// Regression [Sec-S7]: Basic authentication spends a dummy Argon2 check
-    /// (`spend_a_check`) for disabled accounts and passwordless (OAuth) accounts
-    /// so response timing does not distinguish them from unknown users.
+    /// Regression [Sec-S7]: Basic sign-in spends a password check
+    /// (`spend_a_check`) for a disabled account and for one without a
+    /// password (single sign-on), as for a wrong password of an account
+    /// that has one and for a user who is not there, so the time of the
+    /// answer does not tell them apart: counted, one check each.
     #[test]
     fn basic_auth_spends_hash_check_on_disabled_and_passwordless_accounts() {
         let dir = tempfile::tempdir().unwrap();
@@ -1735,24 +1746,21 @@ mod tests {
                 password_hash: Some(hash_password("correct-pw-123")),
                 enabled: false,
             },
+            Op::CreateUser {
+                name: "password_user".into(),
+                friendly_name: None,
+                password_hash: Some(hash_password("correct-pw-123")),
+                enabled: true,
+            },
             Op::CreateUser { name: "oauth_user".into(), friendly_name: None, password_hash: None, enabled: true },
         ])
         .unwrap();
-
         let cred = |u: &str, p: &str| base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-        // Warm up DUMMY_HASH LazyLock first so initialization time isn't measured.
-        assert!(basic(&db, &cred("nobody_warmup", "pw"), None).is_none());
-
-        for who in ["disabled_user", "oauth_user"] {
-            let t0 = Instant::now();
-            assert!(basic(&db, &cred(who, "wrong-pw"), None).is_none());
-            let elapsed = t0.elapsed();
-            // Without spend_a_check, disabled/passwordless return in < 0.2ms;
-            // Argon2id check takes >= 3ms even on fast hardware.
-            assert!(
-                elapsed >= Duration::from_millis(2),
-                "{who} returned too fast ({elapsed:?}), leaking account state"
-            );
+        let spent = || CHECKS_SPENT.with(|n| n.get());
+        for who in ["disabled_user", "oauth_user", "password_user", "nobody_at_all"] {
+            let before = spent();
+            assert!(basic(&db, &cred(who, "wrong-pw"), None).is_none(), "{who} is not let in");
+            assert_eq!(spent() - before, 1, "{who}: the password checks spent");
         }
     }
 }

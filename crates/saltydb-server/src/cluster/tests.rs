@@ -770,7 +770,7 @@ fn a_peer_stalled_mid_frame_after_first_byte_is_dropped() {
     let weak = Arc::downgrade(&registry);
     let c = cluster.clone();
     let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-    let peers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peers = Arc::new(PeerSlots::default());
     let peers2 = peers.clone();
     let server = std::thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
@@ -785,7 +785,66 @@ fn a_peer_stalled_mid_frame_after_first_byte_is_dropped() {
     let started = Instant::now();
     server.join().expect("peer server thread terminated on mid-frame stall");
     assert!(started.elapsed() < Duration::from_secs(2), "stalled too long: {:?}", started.elapsed());
-    assert_eq!(peers.load(Ordering::Acquire), 0);
+    assert_eq!(peers.active(), 0);
+    drop(client);
+    drop(registry);
+}
+
+/// At most `MAX_PEER_CONNECTIONS` peer connections are served at once:
+/// the next is refused (and counted) until one ends, and a burst of
+/// refusals is one warning in `PEER_REFUSALS_WARN_EVERY`.
+#[test]
+fn peer_connections_past_the_cap_are_refused_and_warned_of_once_a_burst() {
+    let slots = Arc::new(PeerSlots::default());
+    let t0 = Instant::now();
+    let held: Vec<_> = (0..MAX_PEER_CONNECTIONS).map(|_| slots.take(t0).expect("a slot under the cap")).collect();
+    assert_eq!(slots.active(), MAX_PEER_CONNECTIONS);
+    assert!(slots.take(t0).is_none(), "connection {} is refused", MAX_PEER_CONNECTIONS + 1);
+    assert_eq!(slots.active(), MAX_PEER_CONNECTIONS, "a refusal holds no slot");
+    // (The refusal just made warned: those after it, within the time, do not.)
+    assert!(!slots.refuse(t0 + Duration::from_secs(1)));
+    assert!(!slots.refuse(t0 + PEER_REFUSALS_WARN_EVERY - Duration::from_millis(1)));
+    assert!(slots.refuse(t0 + PEER_REFUSALS_WARN_EVERY), "warned again once the time has passed");
+    drop(held);
+    assert_eq!(slots.active(), 0, "slots are given back as connections end");
+    assert!(slots.take(t0).is_some());
+}
+
+/// A peer that shows the secret while `MAX_PEER_CONNECTIONS` others are
+/// being served is let go at once, not served (its thread ends).
+#[test]
+fn the_peer_connection_past_the_cap_is_let_go_after_its_handshake() {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
+    let cfg = crate::config::Config::from_json(&format!(
+        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"{SECRET}","Shards":1,"Replicas":1,
+                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
+    ))
+    .unwrap();
+    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+    let cluster = registry.cluster().unwrap().clone();
+    let slots = Arc::new(PeerSlots::default());
+    let held: Vec<_> = (0..MAX_PEER_CONNECTIONS).map(|_| slots.take(Instant::now()).unwrap()).collect();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (weak, c, served) = (Arc::downgrade(&registry), cluster.clone(), slots.clone());
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        serve_with_timeout(s, None, weak, c, handshakes, served, Duration::from_secs(30));
+        let _ = done.send(());
+    });
+    let mut client = Wire::Plain(TcpStream::connect(addr).unwrap());
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(introduce(&mut client, &handshake_config("b", SECRET)).is_ok(), "the secret is accepted");
+    assert!(ended.recv_timeout(Duration::from_secs(5)).is_ok(), "connection 513 was served");
+    assert_eq!(slots.active(), MAX_PEER_CONNECTIONS);
+    let mut byte = [0u8; 1];
+    assert!(matches!(client.read(&mut byte), Ok(0) | Err(_)), "the connection is closed");
+    drop(held);
     drop(client);
     drop(registry);
 }

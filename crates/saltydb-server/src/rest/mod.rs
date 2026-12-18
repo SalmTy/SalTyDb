@@ -682,7 +682,8 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     if is_admin(to_owner) {
                         return Err(admins_only());
                     }
-                    if !Principal::for_user(model, to_owner).is_some_and(|t| t.capability(model, "UseSandbox")) {
+                    let to = Principal::for_user(model, to_owner).ok_or_else(|| Error::not_found("User", to_owner))?;
+                    if !to.capability(model, "UseSandbox") {
                         return Err(denied("63", "CapabilityDenied: UseSandbox"));
                     }
                 }

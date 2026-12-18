@@ -54,7 +54,7 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     let weak = Arc::downgrade(registry);
     let c = cluster.clone();
     let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let peers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peers = Arc::new(PeerSlots::default());
     std::thread::Builder::new()
         .name("saltydb-peer-listener".into())
         .spawn(move || loop {
@@ -65,9 +65,12 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
                 Ok((stream, _)) => {
                     // (Connections that have not shown the secret yet are
                     // few at once: each holds a thread.)
-                    if handshakes.load(Ordering::Acquire) >= MAX_HANDSHAKES
-                        || peers.load(Ordering::Acquire) >= MAX_PEER_CONNECTIONS
-                    {
+                    if peers.full() {
+                        peers.refuse(Instant::now());
+                        drop(stream);
+                        continue;
+                    }
+                    if handshakes.load(Ordering::Acquire) >= MAX_HANDSHAKES {
                         drop(stream);
                         continue;
                     }
@@ -433,12 +436,63 @@ pub(super) fn raft_for(
 
 pub(super) const MAX_PEER_CONNECTIONS: usize = 512;
 pub(super) const PEER_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often at most a warning says peer connections were refused for
+/// being past `MAX_PEER_CONNECTIONS` (a burst of them is one warning).
+pub(super) const PEER_REFUSALS_WARN_EVERY: Duration = Duration::from_secs(60);
 
-struct ActivePeer(Arc<std::sync::atomic::AtomicUsize>);
+/// The peer connections being served (each holds a thread), and those
+/// refused for being past `MAX_PEER_CONNECTIONS`.
+#[derive(Default)]
+pub(super) struct PeerSlots {
+    active: std::sync::atomic::AtomicUsize,
+    /// Refused since the last warning, and when that was.
+    refused: Mutex<(u64, Option<Instant>)>,
+}
+
+impl PeerSlots {
+    pub(super) fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn full(&self) -> bool {
+        self.active() >= MAX_PEER_CONNECTIONS
+    }
+
+    /// A slot for a connection that has shown the secret, kept while the
+    /// answer lives; `None` (counted as refused) past the cap.
+    pub(super) fn take(self: &Arc<Self>, now: Instant) -> Option<ActivePeer> {
+        if self.active.fetch_add(1, Ordering::AcqRel) >= MAX_PEER_CONNECTIONS {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.refuse(now);
+            return None;
+        }
+        Some(ActivePeer(self.clone()))
+    }
+
+    /// Counts a connection refused for the cap and warns of it, once in
+    /// `PEER_REFUSALS_WARN_EVERY` with the number refused since the last
+    /// warning. Whether it warned.
+    pub(super) fn refuse(&self, now: Instant) -> bool {
+        let mut refused = self.refused.lock();
+        refused.0 += 1;
+        if refused.1.is_some_and(|at| now.saturating_duration_since(at) < PEER_REFUSALS_WARN_EVERY) {
+            return false;
+        }
+        tracing::warn!(
+            refused = refused.0,
+            limit = MAX_PEER_CONNECTIONS,
+            "peer connections refused: this node serves this many other-node connections at once already (each holds a thread); a node that opens connections without end, or a cluster that needs more, is worth a look"
+        );
+        *refused = (0, Some(now));
+        true
+    }
+}
+
+pub(super) struct ActivePeer(Arc<PeerSlots>);
 
 impl Drop for ActivePeer {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -448,7 +502,7 @@ pub(super) fn serve(
     registry: Weak<Registry>,
     cluster: Arc<Cluster>,
     handshakes: Arc<std::sync::atomic::AtomicUsize>,
-    peers: Arc<std::sync::atomic::AtomicUsize>,
+    peers: Arc<PeerSlots>,
 ) {
     serve_with_timeout(s, tls, registry, cluster, handshakes, peers, PEER_FRAME_TIMEOUT);
 }
@@ -459,7 +513,7 @@ pub(super) fn serve_with_timeout(
     registry: Weak<Registry>,
     cluster: Arc<Cluster>,
     handshakes: Arc<std::sync::atomic::AtomicUsize>,
-    peers: Arc<std::sync::atomic::AtomicUsize>,
+    peers: Arc<PeerSlots>,
     frame_timeout: Duration,
 ) {
     let _ = s.set_nonblocking(false);
@@ -477,11 +531,7 @@ pub(super) fn serve_with_timeout(
     };
     handshakes.fetch_sub(1, Ordering::AcqRel);
     let Some(mut s) = admitted else { return };
-    if peers.fetch_add(1, Ordering::AcqRel) >= MAX_PEER_CONNECTIONS {
-        peers.fetch_sub(1, Ordering::AcqRel);
-        return;
-    }
-    let _active = ActivePeer(peers);
+    let Some(_active) = peers.take(Instant::now()) else { return };
     loop {
         let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
         let mut len = [0u8; 4];

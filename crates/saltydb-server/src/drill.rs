@@ -56,9 +56,25 @@ pub(crate) fn cell_readable(
     p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
 }
 
+/// Whether `name` names a drill process: `}Drill_` and more, compared as
+/// names are (case and spaces aside; by characters, so a name with
+/// characters of several bytes is no slice out of the middle of one).
+pub(crate) fn is_drill_process(name: &str) -> bool {
+    let key = saltydb_core::NameKey::new(name);
+    let prefix = saltydb_core::NameKey::new(drill::PROCESS_PREFIX);
+    key.as_str().strip_prefix(prefix.as_str()).is_some_and(|rest| !rest.is_empty())
+}
+
+/// Whether the current principal may run a drill process: as any process,
+/// `READ` on it in `}ProcessSecurity` (administrators always; without
+/// that cube no one else, as for every other process).
+fn may_run(model: &saltydb_core::Model, p: &saltydb_core::security::Principal, process: &str) -> bool {
+    p.process_level(model, process) >= saltydb_core::security::Level::Read
+}
+
 /// The drill scripts on `cube` at `coords` that the current principal may see
 /// and execute (`READ` on the cell, its elements, and each `}Drill_<name>`
-/// process when `}ProcessSecurity` governs processes).
+/// process, see `may_run`).
 pub(crate) fn allowed_scripts(
     model: &saltydb_core::Model,
     cube: &saltydb_core::Cube,
@@ -71,12 +87,7 @@ pub(crate) fn allowed_scripts(
     }
     drill::scripts(model, cube, coords)
         .into_iter()
-        .filter(|s| {
-            p.admin
-                || model.cube(saltydb_core::security::PROCESS_SECURITY).is_err()
-                || p.process_level(model, &format!("{}{}", drill::PROCESS_PREFIX, s.name))
-                    >= saltydb_core::security::Level::Read
-        })
+        .filter(|s| may_run(model, &p, &format!("{}{}", drill::PROCESS_PREFIX, s.name)))
         .collect()
 }
 
@@ -97,12 +108,10 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             .and_then(|r| r.strip_suffix("')"))
             .map(|n| n.replace("''", "'"))
             .ok_or_else(|| bad_request(format!("'{bind}' is not a process")))?;
-        let is_drill = name.len() > drill::PROCESS_PREFIX.len()
-            && name[..drill::PROCESS_PREFIX.len()].eq_ignore_ascii_case(drill::PROCESS_PREFIX);
-        if !is_drill {
+        if !is_drill_process(&name) {
             return Err(bad_request(format!("'{name}' is not a drill-through process")));
         }
-        if principal().process_level(&model, &name) < saltydb_core::security::Level::Read {
+        if !may_run(&model, &principal(), &name) {
             return Err(Reply::from(saltydb_core::Error::not_found("Process", name)));
         }
         let process = model.process(&name).map_err(Reply::from)?.clone();
