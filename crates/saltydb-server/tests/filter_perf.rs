@@ -453,14 +453,14 @@ fn filter_property_times() {
                     call(&base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
                 }
                 // One cell written through a new cellset (a leaf no rule
-                // gives: R0, C1), as an administrator.
+                // gives and with no picklist: R1, C1), as an administrator.
                 let label = format!("cells {grid} {who} k update one cell");
                 if *who == "admin" && wanted(&label) {
                     let (s, v, _) = call(&base, auth, "POST", "ExecuteMDX?$select=ID", Some(&json!({ "MDX": mdx })));
                     assert_eq!(s, 201, "{label}: {v}");
                     let id = v["ID"].as_str().unwrap().to_string();
                     let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells");
-                    let body = json!({ "Updates": [{ "Ordinal": 1, "Value": run as i64 + 1 }] });
+                    let body = json!({ "Updates": [{ "Ordinal": COLS + 1, "Value": run as i64 + 1 }] });
                     let f = figures.entry(format!("{label} fresh")).or_default();
                     timed_call(&base, auth, "POST", &path, Some(&body), 204, measure, f);
                     call(&base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
