@@ -348,7 +348,7 @@ impl Transaction<'_> {
             false => ops,
         };
         let plain_clears = !self.keep_effects
-            && (!self.staged_model || self.ops.iter().all(|o| o.leaves_cells() || o.cell_writes().is_some()))
+            && !self.staged_model
             && !ops.is_empty()
             && ops
                 .iter()

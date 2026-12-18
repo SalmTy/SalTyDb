@@ -1335,3 +1335,29 @@ fn logged_changes_carry_the_old_values_when_asked() {
         })
         .unwrap();
 }
+
+/// A process defined on a view that reads a text file instead (its Prolog
+/// sets the source) has the last field as the view's cell value in
+/// `NValue`, `SValue` and `Value_Is_String`, for a line read without
+/// copying its fields and for one with quotes (read field by field) alike.
+#[test]
+fn a_view_process_reading_a_file_has_the_last_field_as_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    std::fs::write(dir.path().join("vals.csv"), "a1,plain\na2,\"quoted\"\n").unwrap();
+    let mut p = prolog(
+        "p",
+        "DatasourceType = 'CHARACTERDELIMITED'; DatasourceNameForServer = 'vals.csv'; DatasourceASCIIDelimiter = ',';",
+    );
+    p.data_source = DataSource { kind: "VIEW".into(), properties: Vec::new() };
+    p.variables = vec![
+        Variable { name: "vE".into(), kind: VarKind::String, position: 1, start_byte: 0, end_byte: 0 },
+        Variable { name: "vT".into(), kind: VarKind::String, position: 2, start_byte: 0, end_byte: 0 },
+    ];
+    p.data = "CellPutS(SValue | ':' | NumberToString(Value_Is_String) | ':' | NumberToString(NValue) | ':' | vT, 'C', vE, 's');"
+        .into();
+    let out = run(&db, dir.path(), &p);
+    assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log);
+    assert_eq!(cell(&db, "a1", "s"), CellValue::String("plain:1:0:plain".into()));
+    assert_eq!(cell(&db, "a2", "s"), CellValue::String("quoted:1:0:quoted".into()));
+}
