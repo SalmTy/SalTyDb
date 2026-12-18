@@ -302,18 +302,21 @@ pub(super) struct KernelTables<'a> {
     /// `memo_key`).
     pub(super) packing: Option<keyset::Packing>,
     /// Chained cells the kernels of one consolidation worked out, left to
-    /// the kernels of its later blocks (`share_run_chain`): a series's
+    /// the kernels of its later blocks (`run_chain_room`): a series's
     /// earlier periods are then not worked out again where it goes on in a
     /// later block. For as long as the tables (one consolidation, one
     /// snapshot), and only values final when worked out (`Kernel::leaf`
     /// keeps none that waited for a total or gave up).
     pub(super) run_chain: kept::Shards,
-    /// Room taken in `run_chain` (at most `KEPT_CHAIN_CELLS`), and so
+    /// Room taken in `run_chain` (at most `run_chain_room`), and so
     /// whether it holds any.
     pub(super) run_chain_len: std::sync::atomic::AtomicUsize,
-    /// Whether kernels leave their chained cells in `run_chain` when they
-    /// are done (see `consolidate::share_chains`), `give` or not.
-    pub(super) share_run_chain: std::sync::atomic::AtomicBool,
+    /// Cells `run_chain` may hold, 0 where kernels keep their chained
+    /// cells to themselves (see `consolidate::share_chains`): the
+    /// consolidation's leaves times its chained statements, so it grows
+    /// with what is consolidated, as the listing of the leaves does, not to
+    /// a fixed count.
+    pub(super) run_chain_room: std::sync::atomic::AtomicUsize,
 }
 
 /// The tables of a cube and of every cube its rules lead to (index 0: the
@@ -591,7 +594,7 @@ impl<'a> KernelTables<'a> {
                 .flatten(),
             run_chain: kept::Shards::new(),
             run_chain_len: Default::default(),
-            share_run_chain: std::sync::atomic::AtomicBool::new(false),
+            run_chain_room: Default::default(),
         }
         .with_kept()
     }
@@ -1214,15 +1217,16 @@ impl Kernel<'_> {
     /// Leaves the chained cells this kernel worked out to the later blocks
     /// of its consolidation (`KernelTables::run_chain`), when it shares
     /// them and did not give up. Room is taken only where all of them fit
-    /// (`KEPT_CHAIN_CELLS` in all): a chain refused takes none.
+    /// (`KernelTables::run_chain_room` in all): a chain refused takes none.
     fn spill_run_chain(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.gave_up.get() || !self.tables.share_run_chain.load(Relaxed) {
+        let most = self.tables.run_chain_room.load(Relaxed);
+        if self.gave_up.get() || most == 0 {
             return;
         }
         let chain = std::mem::take(&mut *self.chain.borrow_mut());
         let n = chain.len();
-        let room = |held: usize| (held + n <= KEPT_CHAIN_CELLS).then_some(held + n);
+        let room = |held: usize| (held + n <= most).then_some(held + n);
         if n > 0 && self.tables.run_chain_len.try_update(Relaxed, Relaxed, room).is_ok() {
             self.tables.run_chain.extend(chain.into_entries());
             stats::bump(|s| s.kernel_run_chain_cells += n as u64);
@@ -1836,7 +1840,7 @@ impl<'a> Kernel<'a> {
             waiting.insert(self.tables.cell_key(coords), ());
         }
         let v = v?;
-        if (self.reads.get() > before || depth > 0) && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
+        if self.reads.get() > before && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
             self.chain.borrow_mut().insert(self.tables.cell_key(coords), v);
         } else if self.reads.get() > before && kept_top {
             let mut top = self.top.borrow_mut();

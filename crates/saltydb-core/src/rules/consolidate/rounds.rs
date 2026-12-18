@@ -57,11 +57,17 @@ pub(in crate::rules) fn series_end(
 
 /// Lets the kernels of a consolidation of more than one block share the
 /// chained cells they work out (`KernelTables::run_chain`): a later block
-/// reads the chains of the series an earlier one went through.
+/// reads the chains of the series an earlier one went through. As many as
+/// the leaves times the chained statements (a cell of each at each leaf's
+/// place): where a consolidation's leaves are a few places of long series
+/// (the last period alone), every series lies in one block and there is
+/// nothing to share; where they hold whole series, room for each.
 pub(in crate::rules) fn share_chains(tables: Option<&KernelSet<'_>>, compiled: &Compiled, keys: &KeySet) {
     if let (Some(t), Some(s)) = (tables, compiled.series()) {
         if s.pos > 0 && keys.cells() > tuning::kernel_block() as u128 {
-            t.tables[0].share_run_chain.store(true, std::sync::atomic::Ordering::Relaxed);
+            let chained = compiled.statements.iter().filter(|s| s.chained).count();
+            let room = usize::try_from(keys.cells()).unwrap_or(usize::MAX).saturating_mul(chained);
+            t.tables[0].run_chain_room.store(room, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }

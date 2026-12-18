@@ -262,14 +262,38 @@ fn chained_cells_are_left_to_later_blocks_and_found_there() {
         assert!(s.kernel_rounds > 0, "kernels ran: {order:?}");
         if m.shape.pos(D::Period) != Some(0) {
             assert!(s.kernel_run_chain_hits > 0, "{order:?}: {s:?}");
-            // Every chained cell worked out is left, those the chain reads
-            // through as well: Closing of each item and period, Opening of
-            // each but the first (230; 120 if only cells that read others
-            // through no kernel's memo were kept).
-            assert_eq!(s.kernel_run_chain_cells, 10 * 12 + 10 * 11, "{order:?}");
+            // The chained cells a kernel keeps apart are left: those that
+            // read others through no kernel's memo, one per item and period
+            // (also keeping those the chain is read through, 230 here, took
+            // longer and more memory on long chains).
+            assert_eq!(s.kernel_run_chain_cells, 10 * 12, "{order:?}");
         } else {
             assert_eq!(s.kernel_run_chain_cells, 0, "{order:?}");
         }
+        m.check(true, 30, &format!("{order:?}"));
+    }
+}
+
+/// The chained cells left to later blocks take no more room than the
+/// consolidation's leaves times its chained statements: a total of the
+/// last period alone (a leaf per item, each the end of a chain of twelve
+/// periods, which no other block reads) leaves none, every kernel's chain
+/// being longer than that room. The totals are the leaves' sums all the
+/// same.
+#[test]
+fn chained_cells_left_to_later_blocks_take_room_by_the_leaves() {
+    let _one = serial();
+    for order in [[D::Item, D::Period, D::Measure], [D::Measure, D::Item, D::Period]] {
+        let _held = Mode::blocks(4).hold();
+        let m = Model::build(&Shape { density: 100, ..Shape::new(&order, 10, 12) }, Rules::Classic);
+        stats::take();
+        let at = [(D::Period, "p11")];
+        assert_eq!(m.read_one(&m.cell("Closing", &at)), m.sum("Closing", &at));
+        let s = stats::take();
+        assert!(s.kernel_rounds > 0, "kernels ran: {order:?}");
+        // (10 leaves, Opening and Closing chained: room for 20 cells, fewer
+        // than the chains of the four items of a block.)
+        assert!(s.kernel_run_chain_cells <= 10 * 2, "{order:?}: {s:?}");
         m.check(true, 30, &format!("{order:?}"));
     }
 }
