@@ -3,8 +3,8 @@
 // engine (starting Docker Desktop from a script has left it unable to start
 // the next time), so a run needs no one at the keyboard either way. The
 // three-node cluster is brought up when it is not there.
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { closeSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -54,6 +54,22 @@ export function ensureCluster({ build = false, plain = false, required = false }
   execFileSync('docker', args, { stdio: ['ignore', 'ignore', 'inherit'], timeout: 60 * 60000, env: { ...process.env, SALTYDB_PGO: plain ? '0' : (process.env.SALTYDB_PGO ?? '1') } });
 }
 
+/// Runs a program to its end and gives what it printed (trimmed), without
+/// holding the script up meanwhile: the chaos run's clients go on sending
+/// and timing their requests. (Run synchronously, a `docker restart` held
+/// every answer that came meanwhile until it was over, and a request
+/// answered in a moment was timed at the restart's 5 to 15 s.) Fails with
+/// the error, its `stderr` on it, when the program fails or takes longer
+/// than `timeout`.
+export function command(program, args, timeout = 120000) {
+  return new Promise((resolve, reject) => {
+    execFile(program, args, { encoding: 'utf8', timeout, windowsHide: true }, (error, stdout, stderr) => {
+      if (error) reject(Object.assign(error, { stderr }));
+      else resolve(stdout.trim());
+    });
+  });
+}
+
 /// Removes the cluster and its data.
 export function removeCluster() {
   run('docker', ['compose', '-f', compose, 'down', '-v'], 120000);
@@ -64,13 +80,23 @@ export function removeCluster() {
 /// an unattended run cannot ask anyone to fetch.
 export function saveLogs(folder) {
   mkdirSync(folder, { recursive: true });
-  for (const n of ['a', 'b', 'c']) {
-    const logs = run('docker', ['logs', '--timestamps', `saltydb-cluster-node-${n}-1`], 120000);
-    writeFileSync(join(folder, `node-${n}.log`), `${logs.stdout ?? ''}${logs.stderr ?? ''}`);
-  }
+  for (const n of ['a', 'b', 'c']) capture('docker', ['logs', '--timestamps', `saltydb-cluster-node-${n}-1`], join(folder, `node-${n}.log`), 120000);
   const ps = run('docker', ['compose', '-f', compose, 'ps', '--all'], 60000);
   writeFileSync(join(folder, 'containers.txt'), `${ps.stdout ?? ''}${ps.stderr ?? ''}`);
   console.log(`the nodes' logs are in ${folder}`);
+}
+
+/// Writes what a program prints, both streams as they come, into `file`,
+/// however much it is: a node's log runs to many megabytes, and what is
+/// read into memory is cut off at one (the end of a run, where a failure
+/// is, went missing).
+export function capture(program, args, file, timeout = 60000) {
+  const fd = openSync(file, 'w');
+  try {
+    return spawnSync(program, args, { timeout, stdio: ['ignore', fd, fd] }).status;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /// The scripts' own options, taken out of the arguments: `--name` (there

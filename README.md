@@ -19,11 +19,81 @@ logic, its reports and its integrations. Underneath is a new engine: rules are e
 feeders, readers never wait for writers, every change is durable before it is acknowledged, and a
 database can span a cluster.
 
+## Download
+
+Prebuilt servers for Windows and Linux (x64) are on the
+[Releases page](https://github.com/SalmTy/SalTyDb/releases/latest). Each archive holds the
+server, an example configuration and the documentation, with its SHA-256 in a `.sha256` file
+beside it.
+
+### Quick start
+
+Download the archive for your system, check it, unpack it and start the server:
+
+```powershell
+# Windows
+Get-FileHash saltydb-<version>-windows-x64.zip -Algorithm SHA256   # compare with the .sha256 file
+Expand-Archive saltydb-<version>-windows-x64.zip -DestinationPath .
+cd saltydb-<version>-windows-x64
+.\bin\saltydb.exe --config config\saltydb.example.json
+```
+
+```bash
+# Linux
+sha256sum -c saltydb-<version>-linux-x64.tar.gz.sha256
+tar -xzf saltydb-<version>-linux-x64.tar.gz
+cd saltydb-<version>-linux-x64
+bin/saltydb --config config/saltydb.example.json
+```
+
+The example configuration serves its databases on `http://127.0.0.1:8080`, without sign-in,
+for a trial on your own machine. Ask it for its cubes:
+
+```bash
+curl http://127.0.0.1:8080/api/v1/Cubes
+```
+
+[Getting started](docs/getting-started.md) builds a first cube, writes to it and reads it back.
+
+The Windows server is not yet code-signed, so SmartScreen may name an unknown publisher the first
+time it runs; unblock the archive (its Properties, or `Unblock-File`) before unpacking.
+
+### Ways to install
+
+| Method | Needs | How |
+| --- | --- | --- |
+| Windows release | Windows x64 | Unpack `saltydb-<version>-windows-x64.zip` from the [Releases page](https://github.com/SalmTy/SalTyDb/releases/latest) ([quick start](#quick-start)) |
+| Linux release | Linux x64 | Unpack `saltydb-<version>-linux-x64.tar.gz` from the [Releases page](https://github.com/SalmTy/SalTyDb/releases/latest) ([quick start](#quick-start)) |
+| Docker image | Docker | Build the image from the repository's `Dockerfile` and run it ([below](#docker)) |
+| From source | Rust 1.99 or later (on Windows, the MSVC build tools) | `cargo build --release` ([below](#from-source)) |
+
+Running a server for real use, as a service, with users, TLS and backups, or as a cluster, is in
+[installation](docs/installation.md).
+
+#### Docker
+
+```bash
+docker build -t saltydb .
+docker run -p 8080:8080 -e SALTYDB_ADMIN_PASSWORD=choose-one -v saltydb-data:/var/lib/saltydb saltydb
+```
+
+The container serves one database, `SalTyDB`, on port 8080, with sign-in: the administrator
+`Admin` signs in first with the password `SALTYDB_ADMIN_PASSWORD` gives (change it afterwards).
+Data and logs are kept in the `saltydb-data` volume. The image is built profile-guided, as a
+release is; `--build-arg PGO=0` builds it plainly in a third of the time. Mounting a
+configuration, secrets and a three-node cluster are in
+[installation](docs/installation.md#containers).
+
+#### From source
+
 ```bash
 cargo build --release
 target/release/saltydb --config config/saltydb.example.json
 cargo test --workspace
 ```
+
+This is a plain build. A release is built profile-guided by `tools/release.ps1`, which is not
+needed to install one ([installation](docs/installation.md)).
 
 ## Performance
 

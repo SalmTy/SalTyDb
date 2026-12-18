@@ -362,7 +362,7 @@ pub(crate) fn forget_cubes(cubes: &FxHashSet<usize>) {
         cache.sets.retain(|k, _| !cubes.contains(&k.cube));
         cache.bytes = cache.sets.values().filter_map(|(set, _)| set.as_ref()).map(|k| k.bytes()).sum();
         cache.stamps.retain(|k, _| !cubes.contains(&k.0));
-        cache.wide.retain(|w| !cubes.contains(&w.key.cube));
+        cache.wide.retain(|cube, _| !cubes.contains(cube));
     }
     NZ_LATEST.write().retain(|k, _| !cubes.contains(&k.0));
     STATEMENT_SETS.write().forget(cubes);
@@ -394,11 +394,15 @@ pub(in crate::rules) struct NzCache {
     /// The versions (stamps) each set is kept for, oldest first, by cube,
     /// structure, region and `dense`.
     pub(in crate::rules) stamps: FxHashMap<(usize, u64, u64, bool), Vec<u64>>,
-    /// The sets that took long to list, with their regions, newest last: a
-    /// set of a region inside one of them is its cells there (the years of
-    /// a total were each listed again from the sources, a quarter of a
-    /// second apiece, where the total's set held all of them).
-    pub(in crate::rules) wide: std::collections::VecDeque<WideSet>,
+    /// The sets that took long to list, with their regions, by cube
+    /// (instance), newest last: a set of a region inside one of them is its
+    /// cells there (the years of a total were each listed again from the
+    /// sources, a quarter of a second apiece, where the total's set held all
+    /// of them). Bounded per cube, as they are only gone through per cube:
+    /// one bound for the process let a busy cube push out the wide sets of
+    /// every other while the cache still held them, and their regions were
+    /// listed again.
+    pub(in crate::rules) wide: FxHashMap<usize, std::collections::VecDeque<WideSet>>,
 }
 
 /// A set of `NzCache::sets` with its region (see `NzCache::wide`). It does
@@ -410,7 +414,7 @@ pub(in crate::rules) struct WideSet {
     pub(in crate::rules) keys: std::sync::Weak<KeySet>,
 }
 
-/// Wide sets kept (each is tested position by position).
+/// Wide sets kept per cube (each is tested position by position).
 pub(in crate::rules) const NZ_WIDE_SETS: usize = 64;
 /// Tests of a cell at a position a wide set is gone through with for any
 /// region inside it (a fraction of a millisecond).
@@ -470,11 +474,16 @@ impl NzCache {
     }
 
     pub(in crate::rules) fn keep_wide(&mut self, key: &NzKey, parts: Vec<u64>, region: &Region, keys: &Arc<KeySet>) {
-        self.wide.retain(|w| w.keys.strong_count() > 0);
-        if self.wide.len() >= NZ_WIDE_SETS {
-            self.wide.pop_front();
+        // (Those the cache let go of go, of every cube: they hold regions.)
+        self.wide.retain(|_, sets| {
+            sets.retain(|w| w.keys.strong_count() > 0);
+            !sets.is_empty()
+        });
+        let sets = self.wide.entry(key.cube).or_default();
+        if sets.len() >= NZ_WIDE_SETS {
+            sets.pop_front();
         }
-        self.wide.push_back(WideSet { key: key.clone(), parts, region: region.clone(), keys: Arc::downgrade(keys) });
+        sets.push_back(WideSet { key: key.clone(), parts, region: region.clone(), keys: Arc::downgrade(keys) });
     }
 
     /// The smallest kept set of the same cube, rules and data whose region
@@ -526,14 +535,9 @@ impl NzCache {
     /// The wide sets kept of a cube's rules and data (see `around`), with
     /// their regions: taken under the cache's lock, gone through after it.
     pub(in crate::rules) fn wide_of(&self, key: &NzKey) -> Vec<(Arc<KeySet>, Region, Vec<u64>)> {
-        self.wide
-            .iter()
-            .filter(|w| {
-                w.key.cube == key.cube
-                    && w.key.generation == key.generation
-                    && w.key.stamp == key.stamp
-                    && w.key.dense == key.dense
-            })
+        let Some(sets) = self.wide.get(&key.cube) else { return Vec::new() };
+        sets.iter()
+            .filter(|w| w.key.generation == key.generation && w.key.stamp == key.stamp && w.key.dense == key.dense)
             .filter_map(|w| w.keys.upgrade().map(|keys| (keys, w.region.clone(), w.parts.clone())))
             .collect()
     }

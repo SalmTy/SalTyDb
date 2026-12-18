@@ -827,14 +827,30 @@ pub struct Jwks {
     /// When the keys were last fetched because a token named a key that is
     /// not among them.
     refetched: Mutex<Option<Instant>>,
-    /// When a fetch last failed, and why.
-    failed: Mutex<Option<(Instant, String)>>,
+    /// When a fetch last failed, why, and how long to wait before asking
+    /// again.
+    failed: Mutex<Option<(Instant, String, Duration)>>,
 }
 
 /// A token naming an unknown key has the keys fetched again (keys rotate),
 /// but not more often than this: anyone can send such a token, and each
 /// fetch is a request to the identity provider.
 const JWKS_REFETCH_EVERY: Duration = Duration::from_secs(30);
+
+/// After a failed fetch the provider is asked again after this, then after
+/// twice as long with each failure that follows, up to
+/// `JWKS_REFETCH_EVERY`: a provider that failed once (a moment's network
+/// trouble at start) is not taken for gone for half a minute, with every
+/// token refused meanwhile, and one that stays down is asked once in
+/// `JWKS_REFETCH_EVERY` after a few tries.
+const JWKS_RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// How long a fetch of the keys may take, a second try after a failure of
+/// the connection included.
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The pause before that second try.
+const JWKS_FETCH_PAUSE: Duration = Duration::from_millis(250);
 
 impl Jwks {
     fn load(&self, cfg: &crate::config::OAuthConfig, force: bool) -> Result<jsonwebtoken::jwk::JwkSet, String> {
@@ -851,13 +867,20 @@ impl Jwks {
         // A provider that does not answer is not asked again with every
         // token sent meanwhile (each such request waited for it, on a
         // thread of its own; security L7). (A file is read every time.)
-        if let Some((at, why)) = self.failed.lock().as_ref() {
-            if cfg.jwks_file.is_none() && at.elapsed() < JWKS_REFETCH_EVERY {
-                return Err(why.clone());
+        let waited = match self.failed.lock().as_ref() {
+            Some((at, why, wait)) if cfg.jwks_file.is_none() => {
+                if at.elapsed() < *wait {
+                    return Err(why.clone());
+                }
+                Some(*wait)
             }
-        }
+            _ => None,
+        };
         let fetched = self.fetch(cfg);
-        *self.failed.lock() = fetched.as_ref().err().map(|why| (Instant::now(), why.clone()));
+        *self.failed.lock() = fetched.as_ref().err().map(|why| {
+            let wait = waited.map_or(JWKS_RETRY_FIRST, |w| (w * 2).min(JWKS_REFETCH_EVERY));
+            (Instant::now(), why.clone(), wait)
+        });
         let set = fetched?;
         *self.keys.write() = Some(set.clone());
         Ok(set)
@@ -867,8 +890,24 @@ impl Jwks {
         let text = if let Some(f) = &cfg.jwks_file {
             std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?
         } else if let Some(url) = &cfg.jwks_url {
-            let agent = crate::outbound_tls::agent(Duration::from_secs(10));
-            agent.get(url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?
+            let get = |timeout: Duration| -> Result<String, ureq::Error> {
+                crate::outbound_tls::agent(timeout).get(url).call()?.body_mut().read_to_string()
+            };
+            // A connection that failed (refused, reset, closed before the
+            // answer, no socket to be had) is tried once more within the
+            // same time: a moment's trouble does not refuse the token that
+            // asked. (An answer, an error status or a timeout is final.)
+            let start = Instant::now();
+            match get(JWKS_FETCH_TIMEOUT) {
+                Err(ureq::Error::Io(_) | ureq::Error::ConnectionFailed)
+                    if start.elapsed() + JWKS_FETCH_PAUSE < JWKS_FETCH_TIMEOUT / 2 =>
+                {
+                    std::thread::sleep(JWKS_FETCH_PAUSE);
+                    get(JWKS_FETCH_TIMEOUT - start.elapsed())
+                }
+                first => first,
+            }
+            .map_err(|e| e.to_string())?
         } else {
             return Err("OAuth needs JwksUrl or JwksFile".into());
         };
@@ -1699,14 +1738,101 @@ mod tests {
         let cfg = crate::config::OAuthConfig { jwks_url: Some("http://127.0.0.1:9/keys".into()), ..Default::default() };
         let jwks = Jwks::default();
         let first = jwks.load(&cfg, false).unwrap_err();
-        let asked = jwks.failed.lock().as_ref().map(|(at, _)| *at).expect("the failure is kept");
+        let asked = jwks.failed.lock().as_ref().map(|(at, ..)| *at).expect("the failure is kept");
         assert_eq!(jwks.load(&cfg, false).unwrap_err(), first);
-        assert_eq!(jwks.failed.lock().as_ref().map(|(at, _)| *at), Some(asked), "not asked again a moment later");
+        assert_eq!(jwks.failed.lock().as_ref().map(|(at, ..)| *at), Some(asked), "not asked again a moment later");
         if let Some(earlier) = Instant::now().checked_sub(JWKS_REFETCH_EVERY) {
             jwks.failed.lock().as_mut().unwrap().0 = earlier;
             assert!(jwks.load(&cfg, false).is_err());
-            assert!(jwks.failed.lock().as_ref().is_some_and(|(at, _)| *at > earlier), "asked again after a while");
+            assert!(jwks.failed.lock().as_ref().is_some_and(|(at, ..)| *at > earlier), "asked again after a while");
         }
+    }
+
+    /// A key set's address on this machine that gives `answers` in turn to
+    /// the connections made to it (`None`: closed without an answer), and
+    /// the count of connections made.
+    fn provider(answers: Vec<Option<(u16, &'static str)>>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/keys", listener.local_addr().unwrap());
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = made.clone();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // (The request read whole: closed at once, not reset.)
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                if let Some((status, body)) = answer {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        });
+        (url, made)
+    }
+
+    const KEYS: &str = r#"{"keys":[{"kty":"oct","kid":"one","k":"c2VjcmV0"}]}"#;
+
+    /// A connection that fails (here closed before the answer, as a
+    /// connection reset or a moment without sockets fails) is tried again
+    /// at once: the token that asked is not refused for it. An answer is
+    /// not asked for twice, an error status included.
+    #[test]
+    fn a_connection_that_fails_is_tried_once_more() {
+        let (url, made) = provider(vec![None, Some((200, KEYS))]);
+        let cfg = crate::config::OAuthConfig { jwks_url: Some(url), ..Default::default() };
+        let jwks = Jwks::default();
+        assert!(jwks.load(&cfg, false).unwrap().find("one").is_some());
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(jwks.failed.lock().is_none());
+
+        let (url, made) = provider(vec![Some((503, "")), Some((200, KEYS))]);
+        let cfg = crate::config::OAuthConfig { jwks_url: Some(url), ..Default::default() };
+        assert!(Jwks::default().load(&cfg, false).is_err());
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "an answer is final");
+    }
+
+    /// After a failed fetch the provider is asked again a second later, then
+    /// after twice as long with each failure, up to the half minute; the
+    /// keys, once fetched, end the waiting.
+    #[test]
+    fn a_provider_that_failed_is_asked_again_sooner_at_first() {
+        let unavailable = Some((503, ""));
+        let (url, made) = provider(vec![unavailable, unavailable, unavailable, unavailable, Some((200, KEYS))]);
+        let made = || made.load(std::sync::atomic::Ordering::SeqCst);
+        let cfg = crate::config::OAuthConfig { jwks_url: Some(url), ..Default::default() };
+        let jwks = Jwks::default();
+        let ago = |d: Duration| Instant::now().checked_sub(d).unwrap();
+        let rewind = |by: Duration| jwks.failed.lock().as_mut().unwrap().0 = ago(by);
+        let wait = || jwks.failed.lock().as_ref().map(|(.., w)| *w);
+        assert!(jwks.load(&cfg, false).is_err());
+        assert_eq!((made(), wait()), (1, Some(JWKS_RETRY_FIRST)));
+        assert!(jwks.load(&cfg, false).is_err());
+        assert_eq!(made(), 1, "not asked again at once");
+        rewind(JWKS_RETRY_FIRST + Duration::from_millis(100));
+        assert!(jwks.load(&cfg, false).is_err());
+        assert_eq!((made(), wait()), (2, Some(JWKS_RETRY_FIRST * 2)), "asked again after a second");
+        rewind(JWKS_RETRY_FIRST + Duration::from_millis(100));
+        assert!(jwks.load(&cfg, false).is_err());
+        assert_eq!(made(), 2, "the second failure waits twice as long");
+        rewind(JWKS_RETRY_FIRST * 2 + Duration::from_millis(100));
+        assert!(jwks.load(&cfg, false).is_err());
+        assert_eq!((made(), wait()), (3, Some(JWKS_RETRY_FIRST * 4)));
+        jwks.failed.lock().as_mut().unwrap().2 = Duration::from_secs(20);
+        rewind(Duration::from_secs(21));
+        assert!(jwks.load(&cfg, false).is_err());
+        assert_eq!((made(), wait()), (4, Some(JWKS_REFETCH_EVERY)), "no longer than the half minute");
+        rewind(JWKS_REFETCH_EVERY + Duration::from_millis(100));
+        assert!(jwks.load(&cfg, false).unwrap().find("one").is_some());
+        assert_eq!((made(), wait()), (5, None));
     }
 
     #[test]

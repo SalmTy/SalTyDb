@@ -3,12 +3,12 @@
 // needed, the scripts are run with a PATH that has no `docker` on it.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { SKIPPED, options } from './daemon.mjs';
+import { SKIPPED, capture, command, options } from './daemon.mjs';
 
 const script = name => fileURLToPath(new URL(`./${name}`, import.meta.url));
 // (Windows names the variable `Path`: every spelling goes, one is set.)
@@ -45,4 +45,28 @@ test('the options are taken out of the arguments, what is left keeps its order',
   assert.deepEqual(argv, ['node', 'script', '120', '7', 'node killed']);
   assert.deepEqual(options(['node', 'script', '--build', '--plain']), { build: true, down: false, plain: true, required: false, logs: null });
   assert.throws(() => options(['node', 'script', '--logs']), /--logs needs a value/);
+});
+
+test('a log is kept whole, however long, both streams in it', () => {
+  // (A node's log of a chaos run runs past a megabyte: the end, where the
+  // failure was, was cut off.)
+  const file = join(mkdtempSync(join(tmpdir(), 'logs-')), 'node.log');
+  const status = capture(process.execPath, ['-e', "process.stdout.write('x'.repeat(3 << 20)); process.stderr.write('the end')"], file);
+  assert.equal(status, 0);
+  assert.equal(statSync(file).size, (3 << 20) + 7);
+  assert.ok(readFileSync(file, 'utf8').endsWith('the end'));
+});
+
+test('a command run for a chaos run holds nothing else up meanwhile', async () => {
+  // (Run synchronously, the restart of a node held every client's answer
+  // until it was over: requests answered in a moment were timed at 5 to
+  // 15 s, as hangs through healthy nodes.)
+  const began = performance.now();
+  let late = null;
+  const tick = new Promise(resolve => setTimeout(() => { late = performance.now() - began - 50; resolve(); }, 50));
+  const out = await command(process.execPath, ['-e', "setTimeout(() => process.stdout.write(' done \\n'), 1500)"]);
+  await tick;
+  assert.equal(out, 'done');
+  assert.ok(late < 700, `a timer of 50 ms fired ${Math.round(late)} ms late while the command ran`);
+  await assert.rejects(command(process.execPath, ['-e', "process.stderr.write('refused'); process.exit(3)"]), e => e.stderr === 'refused');
 });
