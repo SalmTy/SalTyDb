@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Less memory
+
+- Picklists: the cells given the same picklist definition share one list (each cell of a cellset, or of a query's result, held a copy of its values), every definition's list is made once for a request (one written out was split again for every cell), and the list an element's `Picklist` attribute gives is looked up once an element. On a cellset of 1M cells, a fifth of them with a picklist (best of 5, interleaved, release): the picklists held 79.2 MB, now 4.3 MB; a first `$filter=HasPicklist` 570 → 362 ms, a first page with `$select=*` 438 → 256 ms. Tests `mdx::cells::tests::a_list_shared_by_cells_is_counted_once`, `picklist` `picklists_from_attributes_and_control_cube`, `cellset::tests::each_part_left_out_of_the_cells_is_worked_out_alone`, `regress_server filters::picklists_are_the_lists_their_definitions_give`.
+
 ### Faster
 
 - Cellsets: whether a rule gives each cell and the cells' picklists, which a query leaves out unless they are shown, are worked out apart, each by its own first reader: a reader of `Updateable` or `RuleDerived` works out no picklist, and a write through a cellset works out neither (nothing it does reads them: a cell a rule gives is refused by the write itself, a value checked against its cell's picklist as it is). On a cellset of 1M cells (best of 5, interleaved, release): a first page with `Updateable` 463 → 55 ms, a first `$filter=RuleDerived` 590 → 145 ms, each holding 79.2 MB less; one cell written through a new cellset 868 → 240 ms, its peak 117 → 38 MB and 79.2 MB less held. Tests `cellset::tests::each_part_left_out_of_the_cells_is_worked_out_alone`, `regress_server filters::a_reader_of_the_rules_works_out_no_picklist`.

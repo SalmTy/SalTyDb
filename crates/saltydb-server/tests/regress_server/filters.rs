@@ -378,3 +378,40 @@ fn a_reader_of_the_rules_works_out_no_picklist() {
         assert_eq!(picklists(id), after, "{id}");
     }
 }
+
+/// The picklists of the cells, as their definitions give them, for an
+/// administrator and for a user with a row hidden, worked out by the
+/// listing and by a filter: a row's attribute (a static list, a
+/// dimension's elements), the control cube (a static list), none.
+#[test]
+fn picklists_are_the_lists_their_definitions_give() {
+    let s = model();
+    let lists = |who: &str, id: &str| -> Vec<(u64, Value)> {
+        let r = by(&s, who, "GET", &format!("Cellsets('{id}')/Cells?$select=Ordinal,PicklistValues"), Value::Null);
+        assert_eq!(r.status, 200, "{}", r.text);
+        let cells = r.body["value"].as_array().unwrap().clone();
+        cells.iter().map(|c| (c["Ordinal"].as_u64().unwrap(), c["PicklistValues"].clone())).collect()
+    };
+    for who in ["Admin", "viewer"] {
+        let want: Vec<(u64, Value)> = (0..if who == "Admin" { 35 } else { 30 })
+            .map(|o| {
+                let (row, column) = (o / 5, o % 5);
+                let list = match (row, column) {
+                    // (The calculated member's cells have none.)
+                    (_, 4) => json!([]),
+                    (2, _) => json!(["Yes", "No"]),
+                    (3, _) => json!(["v", "w", "x", "s"]),
+                    (5, 1) => json!(["P", "Q"]),
+                    _ => json!([]),
+                };
+                (o, list)
+            })
+            .collect();
+        assert_eq!(lists(who, &cellset(&s, who)), want, "{who}");
+        // Worked out by a filter first: the same.
+        let id = cellset(&s, who);
+        let listed: Vec<u64> = want.iter().filter(|(_, l)| l != &json!([])).map(|(o, _)| *o).collect();
+        assert_eq!(ordinals(&s, who, &id, "$filter=HasPicklist"), listed, "{who}");
+        assert_eq!(lists(who, &id), want, "{who}");
+    }
+}

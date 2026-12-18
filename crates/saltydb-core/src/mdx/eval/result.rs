@@ -271,9 +271,9 @@ pub struct CellResult {
     /// Calculated by a cube rule.
     pub rule_derived: bool,
     /// Picklist values offered for the cell (few cells have one: a
-    /// pointer in each, not a vector's three words).
-    #[allow(clippy::box_collection)]
-    pub picklist: Option<Box<Vec<String>>>,
+    /// pointer in each, not a vector's three words; one list for the cells
+    /// given the same definition).
+    pub picklist: Option<crate::picklist::List>,
     pub format_string: Arc<str>,
     /// Security hides the cell from the user: it reads as empty, and its
     /// formatted value is empty too.

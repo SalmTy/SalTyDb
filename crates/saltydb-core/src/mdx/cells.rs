@@ -59,7 +59,7 @@ pub struct Cells {
     /// empty one, is in neither).
     text: String,
     ends: Vec<usize>,
-    picklists: HashMap<u32, Vec<String>>,
+    picklists: HashMap<u32, crate::picklist::List>,
 }
 
 /// The columns of [`Cells`] as they are read, before they are known to
@@ -74,7 +74,7 @@ struct Columns {
     formats: Vec<Arc<str>>,
     text: String,
     ends: Vec<usize>,
-    picklists: HashMap<u32, Vec<String>>,
+    picklists: HashMap<u32, crate::picklist::List>,
 }
 
 impl TryFrom<Columns> for Cells {
@@ -172,7 +172,7 @@ impl Cells {
         coords: Vec<ElementId>,
         format: Arc<str>,
         strings: impl IntoIterator<Item = (usize, String)>,
-        picklists: impl IntoIterator<Item = (usize, Vec<String>)>,
+        picklists: impl IntoIterator<Item = (usize, crate::picklist::List)>,
     ) -> Cells {
         debug_assert!(values.len() == flags.len() && coords.len() == values.len() * width);
         let mut out = Cells { formats: vec![format], places: Places::Uniform(width), ..Cells::default() };
@@ -261,7 +261,7 @@ impl Cells {
         mut flags: u8,
         coords: Option<&[ElementId]>,
         format: &Arc<str>,
-        picklist: Option<Vec<String>>,
+        picklist: Option<crate::picklist::List>,
     ) {
         let i = self.values.len();
         match value {
@@ -346,7 +346,7 @@ impl Cells {
             CellValue::Number(x) => ValueView::Number(*x),
             CellValue::String(s) => ValueView::String(s),
         };
-        self.push_parts(value, flags, c.coords.as_deref(), &c.format_string, c.picklist.map(|p| *p));
+        self.push_parts(value, flags, c.coords.as_deref(), &c.format_string, c.picklist);
     }
 
     /// Adds cell `i` of other cells (column to column: no cell is put
@@ -396,7 +396,7 @@ impl Cells {
             consolidated: flags & CONSOLIDATED != 0,
             calculated: flags & CALCULATED != 0,
             rule_derived: flags & RULE_DERIVED != 0,
-            picklist: self.picklists.get(&(i as u32)).cloned().map(Box::new),
+            picklist: self.picklists.get(&(i as u32)).cloned(),
             format_string: self.formats[self.format.get(i).map_or(0, |f| *f as usize)].clone(),
             hidden: flags & HIDDEN != 0,
             restricted: flags & RESTRICTED != 0,
@@ -430,7 +430,7 @@ impl Cells {
             consolidated: flags & CONSOLIDATED != 0,
             calculated: flags & CALCULATED != 0,
             rule_derived: flags & RULE_DERIVED != 0,
-            picklist: if self.picklists.is_empty() { None } else { self.picklists.get(&(i as u32)) },
+            picklist: if self.picklists.is_empty() { None } else { self.picklists.get(&(i as u32)).map(|p| &**p) },
             format_string: &self.formats[if self.format.is_empty() { 0 } else { self.format[i] as usize }],
             hidden: flags & HIDDEN != 0,
             restricted: flags & RESTRICTED != 0,
@@ -487,7 +487,7 @@ impl Cells {
 
     /// Sets, for every cell with coordinates that no calculated member is
     /// part of, its picklist, as `list` says.
-    pub fn fill_picklists(&mut self, mut list: impl FnMut(&[ElementId]) -> Option<Vec<String>>) {
+    pub fn fill_picklists(&mut self, mut list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>) {
         for i in 0..self.len() {
             if self.flags[i] & CALCULATED != 0 {
                 continue;
@@ -518,11 +518,25 @@ impl Cells {
             + self.text.capacity()
             + self.ends.capacity() * std::mem::size_of::<usize>()
             + self.formats.iter().map(|f| f.len() + 16).sum::<usize>()
-            + self
-                .picklists
-                .values()
-                .map(|p| 48 + p.iter().map(|s| s.len() + std::mem::size_of::<String>()).sum::<usize>())
-                .sum::<usize>()
+            + self.picklists_bytes()
+    }
+}
+
+impl Cells {
+    /// The picklists: an entry a cell, and each list once however many
+    /// cells share it.
+    fn picklists_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        self.picklists
+            .values()
+            .map(|p| {
+                24 + if seen.insert(Arc::as_ptr(p)) {
+                    40 + p.iter().map(|s| s.len() + std::mem::size_of::<String>()).sum::<usize>()
+                } else {
+                    0
+                }
+            })
+            .sum()
     }
 }
 
@@ -562,7 +576,7 @@ mod tests {
             consolidated: i.is_multiple_of(2),
             calculated: i % 11 == 3,
             rule_derived: i.is_multiple_of(3),
-            picklist: i.is_multiple_of(13).then(|| Box::new(vec!["a".to_string(), format!("b{i}")])),
+            picklist: i.is_multiple_of(13).then(|| Arc::new(vec!["a".to_string(), format!("b{i}")])),
             format_string: Arc::from(if i.is_multiple_of(9) { "#,##0" } else { "0.00" }),
             hidden: i.is_multiple_of(17),
             restricted: i.is_multiple_of(19),
@@ -656,7 +670,7 @@ mod tests {
             |c| c.format = vec![0; 3],
             |c| c.ends.push(c.text.len() + 1),
             |c| {
-                c.picklists.insert(c.values.len() as u32, Vec::new());
+                c.picklists.insert(c.values.len() as u32, Arc::new(Vec::new()));
             },
             |c| {
                 if let Places::Indexed { at, .. } = &mut c.places {
@@ -696,6 +710,24 @@ mod tests {
         assert!(cells.bytes() <= 1000 * (8 + 1 + 12) + 64, "{} bytes", cells.bytes());
     }
 
+    /// Cells given the same list share it, and it is counted once: 10,000
+    /// cells of three lists take an entry each and the three lists, not
+    /// 10,000 copies.
+    #[test]
+    fn a_list_shared_by_cells_is_counted_once() {
+        let mut cells: Cells = (0..10_000).map(|i| CellResult { picklist: None, ..cell(i * 5 + 2) }).collect();
+        let lists: Vec<crate::picklist::List> =
+            (0..3).map(|k| Arc::new((0..20).map(|v| format!("value {k}.{v}")).collect())).collect();
+        let before = cells.bytes();
+        cells.fill_picklists(|ids| Some(lists[ids[0] as usize % 3].clone()));
+        let with = cells.len() - (0..cells.len()).filter(|i| cells.coords(*i).is_none()).count();
+        let one = 40 + lists[0].iter().map(|s| s.len() + std::mem::size_of::<String>()).sum::<usize>();
+        assert_eq!(cells.bytes() - before, with * 24 + 3 * one);
+        let of = |i: usize| cells.coords(i).map(|k| k[0] % 3);
+        let same: Vec<usize> = (0..cells.len()).filter(|i| of(*i) == Some(0)).take(2).collect();
+        assert!(Arc::ptr_eq(&cells.at(same[0]).picklist.unwrap(), &cells.at(same[1]).picklist.unwrap()));
+    }
+
     #[test]
     fn cells_are_marked_where_they_are() {
         let mut cells: Cells = (0..50).map(|i| cell(i * 5 + 2)).collect();
@@ -719,7 +751,7 @@ mod tests {
             let Some(k) = &c.coords else { continue };
             assert_eq!(c.rule_derived, k[0] % 2 == 0);
         }
-        cells.fill_picklists(|k| (k[0] == 12).then(|| vec!["x".to_string()]));
+        cells.fill_picklists(|k| (k[0] == 12).then(|| Arc::new(vec!["x".to_string()])));
         for i in 0..50 {
             let c = cells.at(i);
             let Some(k) = &c.coords else { continue };

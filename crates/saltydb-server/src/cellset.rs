@@ -412,10 +412,14 @@ mod tests {
             }
         }
         ops.push(Op::CreateCube { name: "K".into(), dimensions: vec!["R".into(), "C".into()] });
-        ops.push(Op::AddAttribute { dimension: "R".into(), name: "Picklist".into(), kind: AttributeKind::String });
-        for (e, def) in [("r0", "static:A:B"), ("r3", "dimension:C")] {
+        // (Elements of R and of C are numbered alike: a list known by the
+        // element alone would be another dimension's.)
+        for d in ["R", "C"] {
+            ops.push(Op::AddAttribute { dimension: d.into(), name: "Picklist".into(), kind: AttributeKind::String });
+        }
+        for (d, e, def) in [("R", "r0", "static:A:B"), ("R", "r3", "dimension:C"), ("C", "c4", "static:Z")] {
             ops.push(Op::SetAttribute {
-                dimension: "R".into(),
+                dimension: d.into(),
                 hierarchy: String::new(),
                 element: e.into(),
                 attribute: "Picklist".into(),
@@ -438,7 +442,19 @@ mod tests {
         assert_eq!(eager.len(), 50);
         let ruled = eager.iter().filter(|c| c.as_ref().unwrap().0).count();
         let listed = eager.iter().filter(|c| c.as_ref().unwrap().1.is_some()).count();
-        assert_eq!((ruled, listed), (14, 10));
+        assert_eq!((ruled, listed), (14, 18));
+        // Cells given the same definition share one list.
+        let list = |cells: &Cells, i: usize| cells.get(i).unwrap().picklist.unwrap();
+        let shared = |cells: &Cells| {
+            // r0's row (0..5), r3's (15..20), c4's column of the others.
+            for (a, b) in [(0, 4), (15, 19), (9, 49)] {
+                assert!(Arc::ptr_eq(&list(cells, a), &list(cells, b)), "{a} {b}");
+            }
+            assert_eq!((*list(cells, 0)).clone(), ["A", "B"]);
+            assert_eq!((*list(cells, 15)).clone(), ["c0", "c1", "c2", "c3", "c4"]);
+            assert_eq!((*list(cells, 49)).clone(), ["Z"]);
+        };
+        shared(&run(true).cells);
         let store = CellsetStore::new(Duration::from_secs(60), 100, 0);
         let lazy = |store: &CellsetStore| {
             let r = run(false);
@@ -456,6 +472,7 @@ mod tests {
             assert_eq!(one.bytes(), bytes, "the rules take no more memory");
             one.complete_flags(&model, Need::PICKLISTS);
             assert_eq!(parts(&one.cells.read()), eager);
+            shared(&one.cells.read());
             assert!(one.bytes() > bytes);
             // A part worked out is not worked out again.
             let done = one.bytes();

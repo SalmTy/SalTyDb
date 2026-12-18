@@ -27,6 +27,10 @@ use crate::value::CellValue;
 
 const ATTRIBUTE: &str = "Picklist";
 
+/// A picklist's values: one list for every cell given the same definition
+/// (each cell of a cellset held a copy: 80 MB for a million cells).
+pub type List = Arc<Vec<String>>;
+
 fn control_cube(cube: &str) -> String {
     format!("}}PickList_{cube}")
 }
@@ -39,7 +43,7 @@ pub fn has_sources(model: &Model, cube: &Cube) -> bool {
 
 /// The picklist values of a cell, if it has a picklist, as the user
 /// `filter` answers for may see them.
-pub fn picklist(model: &Model, cube: &Cube, coords: &[ElementId], filter: &dyn MemberFilter) -> Option<Vec<String>> {
+pub fn picklist(model: &Model, cube: &Cube, coords: &[ElementId], filter: &dyn MemberFilter) -> Option<List> {
     Sources::new(model, cube, filter)?.at(coords)
 }
 
@@ -59,9 +63,13 @@ pub struct Sources<'a> {
     dims: Vec<Arc<Dimension>>,
     /// The cube's dimensions that have the attribute, by position.
     with_attribute: Vec<usize>,
-    /// The lists of the definitions naming a dimension or a subset, by the
-    /// definition as written: the same for as long as the model is.
-    lists: Mutex<FxHashMap<Box<str>, Option<Arc<Vec<String>>>>>,
+    /// The lists of the definitions, by the definition as written: the
+    /// same for as long as the model is.
+    lists: Mutex<FxHashMap<Box<str>, Option<List>>>,
+    /// The list an element's attribute gives, by the position of its
+    /// dimension in the cube and the element (its attribute was read, and
+    /// its definition looked up, for every cell).
+    attributes: Mutex<FxHashMap<(usize, ElementId), Option<List>>>,
 }
 
 impl<'a> Sources<'a> {
@@ -82,11 +90,19 @@ impl<'a> Sources<'a> {
         if control.is_none() && with_attribute.is_empty() {
             return None;
         }
-        Some(Sources { model, filter, control, dims, with_attribute, lists: Mutex::new(FxHashMap::default()) })
+        Some(Sources {
+            model,
+            filter,
+            control,
+            dims,
+            with_attribute,
+            lists: Mutex::new(FxHashMap::default()),
+            attributes: Mutex::new(FxHashMap::default()),
+        })
     }
 
     /// The picklist values of the cell at `coords`, if it has a picklist.
-    pub fn at(&self, coords: &[ElementId]) -> Option<Vec<String>> {
+    pub fn at(&self, coords: &[ElementId]) -> Option<List> {
         if let Some((pc, value)) = self.control {
             let mut k = Vec::with_capacity(coords.len() + 1);
             k.extend_from_slice(coords);
@@ -99,28 +115,34 @@ impl<'a> Sources<'a> {
         }
         for &p in &self.with_attribute {
             let (Some(d), Some(&e)) = (self.dims.get(p), coords.get(p)) else { break };
-            if let Some(AttrValue::Text(def)) = self.model.attribute(d, ATTRIBUTE, e).ok().flatten().as_deref() {
-                if let Some(v) = self.list(def) {
-                    return Some(v);
+            let known = self.attributes.lock().get(&(p, e)).cloned();
+            let list = match known {
+                Some(list) => list,
+                None => {
+                    let list = match self.model.attribute(d, ATTRIBUTE, e).ok().flatten().as_deref() {
+                        Some(AttrValue::Text(def)) => self.list(def),
+                        _ => None,
+                    };
+                    self.attributes.lock().insert((p, e), list.clone());
+                    list
                 }
+            };
+            if list.is_some() {
+                return list;
             }
         }
         None
     }
 
-    fn list(&self, def: &str) -> Option<Vec<String>> {
+    fn list(&self, def: &str) -> Option<List> {
         let def = def.trim();
-        // (A list written out is as soon split as looked up.)
-        if def.get(..6).is_none_or(|start| start.eq_ignore_ascii_case("static")) {
-            return parse(self.model, def, self.filter);
-        }
         if let Some(known) = self.lists.lock().get(def) {
-            return known.as_deref().cloned();
+            return known.clone();
         }
         // (Outside the lock: a dynamic subset's members are a query.)
         let made = parse(self.model, def, self.filter).map(Arc::new);
         self.lists.lock().insert(def.into(), made.clone());
-        made.as_deref().cloned()
+        made
     }
 }
 
