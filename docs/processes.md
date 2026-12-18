@@ -193,8 +193,14 @@ Behaviors worth knowing:
   skipped and consolidations kept, a consolidation is the sum of the stored cells beneath it.
 * **`ViewZeroOut`** empties the stored leaf cells of the view, numbers and strings (a string
   stored at a consolidated coordinate too); cells a rule gives stay, and a consolidated
-  element in the view empties nothing beneath it. `ViewDestroy` of a view that does not
-  exist is not an error.
+  element in the view empties nothing beneath it. The cells are written in one write: a cell
+  that cannot be written (a lock) refuses the whole of it, and nothing is emptied. A native
+  view of every element of the default hierarchy of each dimension, of a cube no rule
+  calculates, whose dimensions have no element outside their default hierarchies, outside a
+  sandbox, with no lock and `Engine.LogOldValues` off, empties the cube at once as
+  `CubeClearData` does, and is logged as a cube clear: like `CubeClearData`, it shows no
+  entry in `TransactionLogEntries` (any other `ViewZeroOut` shows one per cell it emptied).
+  `ViewDestroy` of a view that does not exist is not an error.
 * **ODBC** (see below).
 
 ## ODBC

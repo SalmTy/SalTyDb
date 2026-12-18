@@ -1208,7 +1208,11 @@ impl<'db> Run<'db, '_> {
         }
     }
 
-    /// Clears the leaf cells of a view.
+    /// Clears the leaf cells of a view: one all-or-nothing write of the
+    /// cells it holds (a cell that cannot be written, a lock, refuses the
+    /// whole of it), or, for a native view of every cell a cube can hold,
+    /// the cube cleared at once, as `CubeClearData` does (logged as a cube
+    /// clear: no cell of it shows in the transaction log).
     pub(super) fn zero_out(&mut self, cube: &Arc<Cube>, view: &str) -> Flow<()> {
         let model = self.data_model();
         let cube = &model.cube(cube.name()).map_err(|e| Signal::Minor(e.to_string()))?.clone();
@@ -1216,64 +1220,41 @@ impl<'db> Run<'db, '_> {
             Ok(saltydb_core::view::ViewKind::Mdx { mdx }) => Some(mdx),
             _ => None,
         };
-        if let Some(mdx) = query {
-            let cells = source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?;
-            drop(model);
-            if self.working().is_none() {
-                for (coords, v) in cells {
-                    let zero = match v {
-                        CellValue::String(_) => CellValue::String(String::new()),
-                        CellValue::Number(_) => CellValue::Number(0.0),
-                    };
-                    self.tx.write_one(cube.name(), coords, zero, false).map_err(|e| Signal::Minor(e.to_string()))?;
-                }
-            } else {
-                let writes: Vec<CellWrite> = cells
-                    .into_iter()
-                    .map(|(coords, v)| CellWrite {
-                        coords,
-                        value: match v {
-                            CellValue::String(_) => CellValue::String(String::new()),
-                            CellValue::Number(_) => CellValue::Number(0.0),
-                        },
-                    })
-                    .collect();
-                if !writes.is_empty() {
-                    self.write_cells(cube.name().to_string(), writes, false)
-                        .map_err(|e| Signal::Minor(e.to_string()))?;
-                }
-            }
-            return Ok(());
-        }
-
-        // Fast path: an unfiltered native view over a rule-free data cube
-        // outside a sandbox clears the entire cube in O(1) memory via
-        // `Op::ClearCube` (unless old-value transaction logging is enabled
-        // or the cube is locked).
-        if self.working().is_none()
+        // (Not in a sandbox, nor with old values logged, a lock anywhere,
+        // or any cell of the cube left out of the view or given by a rule:
+        // there the cells it holds are written at once, as below.)
+        let whole = query.is_none()
+            && self.working().is_none()
             && !self.tx.database().config().engine.log_old_values
             && !model.has_locks()
-            && source::native_view_covers_entire_unruled_cube(&model, cube, view)
-        {
+            && source::native_view_covers_entire_unruled_cube(&model, cube, view);
+        if whole {
             let name = cube.name().to_string();
             drop(model);
-            self.tx.execute(vec![Op::ClearCube { cube: name }]).map_err(|e| Signal::Minor(e.to_string()))?;
-            return Ok(());
+            return self.tx.execute(vec![Op::ClearCube { cube: name }]).map_err(|e| Signal::Minor(e.to_string()));
         }
-
-        let cube_name = cube.name().to_string();
-        let in_sandbox = self.working().is_some();
-        source::for_each_native_zero_out_block(&model, cube, view, |block| {
-            if in_sandbox {
-                self.write_cells(cube_name.clone(), block, false).map_err(|e| e.to_string())
-            } else {
-                for w in block {
-                    self.tx.write_one(&cube_name, w.coords, w.value, false).map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            }
-        })
-        .map_err(Signal::Minor)?;
+        let extract = saltydb_core::view::ViewExtract {
+            skip_zeroes: true,
+            skip_calcs: true,
+            skip_rule_values: true,
+            skip_consolidated_strings: false,
+        };
+        let cells: Box<dyn Iterator<Item = (Vec<ElementId>, CellValue)>> = match query {
+            Some(mdx) => Box::new(source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?.into_iter()),
+            None => Box::new(source::view_cells(&model, cube, view, Some(extract)).map_err(Signal::Minor)?.into_iter()),
+        };
+        let writes: Vec<CellWrite> = cells
+            .map(|(coords, v)| CellWrite {
+                coords,
+                value: match v {
+                    CellValue::String(_) => CellValue::String(String::new()),
+                    CellValue::Number(_) => CellValue::Number(0.0),
+                },
+            })
+            .collect();
+        if !writes.is_empty() {
+            self.write_cells(cube.name().to_string(), writes, false).map_err(|e| Signal::Minor(e.to_string()))?;
+        }
         Ok(())
     }
 }
