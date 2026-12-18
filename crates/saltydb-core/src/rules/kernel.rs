@@ -301,6 +301,15 @@ pub(super) struct KernelTables<'a> {
     /// 128 bits, where the ids of the cube's dimensions fit (see
     /// `memo_key`).
     pub(super) packing: Option<keyset::Packing>,
+    /// Shared chained-cell cache across blocks of a single consolidation run
+    /// (so blocks past `KERNEL_BLOCK` reuse earlier periods' chained cells
+    /// even when `give` is false).
+    pub(super) run_chain: kept::Shards,
+    pub(super) run_chain_len: std::sync::atomic::AtomicUsize,
+    /// When `true`, blocks of this consolidation share independent series
+    /// across blocks (e.g. `Period` is not dimension 0), so kernels spill
+    /// their `chain` into `run_chain` on drop even when `give` is false.
+    pub(super) share_run_chain: std::sync::atomic::AtomicBool,
 }
 
 /// The tables of a cube and of every cube its rules lead to (index 0: the
@@ -576,6 +585,9 @@ impl<'a> KernelTables<'a> {
                     keyset::Packing::new(dims.len(), Some(&bits))
                 })
                 .flatten(),
+            run_chain: kept::Shards::new(),
+            run_chain_len: Default::default(),
+            share_run_chain: std::sync::atomic::AtomicBool::new(false),
         }
         .with_kept()
     }
@@ -1133,15 +1145,39 @@ impl Drop for Kernel<'_> {
         if summed > 0 {
             stats::bump(|s| s.kernel_sums += summed);
         }
-        let Some(key) = self.kept else { return };
-        let top = std::mem::take(&mut *self.top.borrow_mut());
-        if !top.is_empty() {
-            self.tables.top_given.extend(top.into_entries());
-            self.tables.top_given_any.store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.kept.is_some() {
+            let top = std::mem::take(&mut *self.top.borrow_mut());
+            if !top.is_empty() {
+                self.tables.top_given.extend(top.into_entries());
+                self.tables.top_given_any.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if !self.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
+            if !self.gave_up.get() && self.tables.share_run_chain.load(std::sync::atomic::Ordering::Relaxed) {
+                let chain = std::mem::take(&mut *self.chain.borrow_mut());
+                if !chain.is_empty()
+                    && self.tables.run_chain_len.fetch_add(chain.len(), std::sync::atomic::Ordering::Relaxed)
+                        + chain.len()
+                        <= KEPT_CHAIN_CELLS
+                {
+                    self.tables.run_chain.extend(chain.into_entries());
+                }
+            }
             return;
         }
+        let Some(key) = self.kept else {
+            if !self.gave_up.get() && self.tables.share_run_chain.load(std::sync::atomic::Ordering::Relaxed) {
+                let chain = std::mem::take(&mut *self.chain.borrow_mut());
+                if !chain.is_empty()
+                    && self.tables.run_chain_len.fetch_add(chain.len(), std::sync::atomic::Ordering::Relaxed)
+                        + chain.len()
+                        <= KEPT_CHAIN_CELLS
+                {
+                    self.tables.run_chain.extend(chain.into_entries());
+                }
+            }
+            return;
+        };
         let chain = std::mem::take(&mut *self.chain.borrow_mut());
         if self.gave_up.get() || self.memo_len.get() == 0 && self.sums.borrow().is_empty() && chain.is_empty() {
             return;
@@ -1388,7 +1424,8 @@ impl<'a> Kernel<'a> {
         let (memo, memo_len, sums): ([CellMap<f64>; 2], usize, CellMap<f64>) = Default::default();
         // (The clock starts past 0 when cells are remembered: they are looked up.)
         let given = tables.top_given_any.load(std::sync::atomic::Ordering::Relaxed);
-        let reads = u64::from(shared.is_some() || kept_leaves.is_some() || given);
+        let has_run_chain = tables.run_chain_len.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let reads = u64::from(shared.is_some() || kept_leaves.is_some() || given || has_run_chain);
         Kernel {
             kept,
             shared,
@@ -1709,7 +1746,15 @@ impl<'a> Kernel<'a> {
             let memo = self.memo.borrow();
             let key = self.tables.cell_key(coords);
             let found = if s.chained {
-                self.chain.borrow().get(&key).or_else(|| self.shared_hit(|s| s.chain.get(&key)))
+                self.chain
+                    .borrow()
+                    .get(&key)
+                    .or_else(|| {
+                        (self.tables.run_chain_len.load(std::sync::atomic::Ordering::Relaxed) > 0)
+                            .then(|| self.tables.run_chain.get(&key))
+                            .flatten()
+                    })
+                    .or_else(|| self.shared_hit(|s| s.chain.get(&key)))
             } else {
                 None
             };
@@ -1776,7 +1821,7 @@ impl<'a> Kernel<'a> {
             waiting.insert(self.tables.cell_key(coords), ());
         }
         let v = v?;
-        if self.reads.get() > before && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
+        if (self.reads.get() > before || depth > 0) && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
             self.chain.borrow_mut().insert(self.tables.cell_key(coords), v);
         } else if self.reads.get() > before && kept_top {
             let mut top = self.top.borrow_mut();
