@@ -38,6 +38,9 @@ Contributed by Dariusz Danielewski (pull request 4). The times of the speed-ups 
 - Configuration: a relative `Server.Tls` `CertificateFile` or `KeyFile` is read from the configuration file's folder, as the data folders are; a server started as a Windows service, in the system's folder, did not find them.
 - Engine: a cost that is not a number in planning moves of shards, and in MDX `Rank`, no longer stops the server, a user disabled after too many failed sign-ins is audited as disabled only once the change has been made, and an audit log that cannot be written out before it is put aside is logged.
 - REST: requests in a database with security, and requests in a sandbox, keep their sandbox and their session's subsets wherever they are read (two of the layers a request passes through gave none).
+- REST: `$filter` and `$orderby` over a cellset's cells read `HasDrillthrough` as the cell shows it (a filter read it as false for every cell), and a cell property read under the filter's pass no longer takes the cells' lock again (a second read of the lock on one thread could wait without end behind a queued writer, such as an update of the cellset).
+- REST: the members of an axis kept to be written again in a response stay within 128 KiB; past it a member is written each time it shows (every member was kept for the whole response, so a long axis was held whole while it was sent).
+- REST: a value written to a cell of a cellset that is no spreading command with directions is refused or written as when the cell's whole page was laid out for it (a text that is no command, such as `1 234` written to a total, was written as that text instead of refused), and an attribute named as the caption in another case (`caption`) listed by `DIMENSION PROPERTIES` shows as null, as it did.
 
 ## 0.9.0-beta.25
 

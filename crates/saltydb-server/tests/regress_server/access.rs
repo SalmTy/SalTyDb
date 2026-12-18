@@ -771,3 +771,52 @@ fn a_sandbox_copied_to_no_user_finds_no_user() {
     let r = s.by("u1", "POST", "Sandboxes('Draft')/saltydb.CopyTo", json!({ "User": "u2", "Name": "Copy" }));
     assert_eq!(r.status, 204, "{}", r.text);
 }
+
+/// A cell's `HasDrillthrough` filters and orders the cells as it shows:
+/// true where a drill rule names a process there is, false elsewhere, and
+/// as `$filter=HasDrillthrough eq true` and `eq false` (a filter read it as
+/// false for every cell while the cell showed true). A path into a cell
+/// property is refused, not waited on.
+#[test]
+fn cells_are_filtered_by_their_drill_as_they_show_it() {
+    let s = serve();
+    small(&s);
+    s.ok(
+        "POST",
+        "Processes",
+        json!({
+            "Name": "}Drill_Detail",
+            "Parameters": [{ "Name": "cube", "Value": "", "Type": "String" }],
+            "EpilogProcedure": "ReturnViewHandle('C', 'dv');"
+        }),
+    );
+    s.ok("PATCH", "Cubes('C')", json!({ "DrillthroughRules": "['v'] = S: 'Detail';" }));
+    let cs = s.ok(
+        "POST",
+        "ExecuteMDX?$expand=Cells($select=Ordinal,HasDrillthrough)",
+        json!({ "MDX": "SELECT {[M].[M].[v], [M].[M].[w]} ON 0, {[A].[A].[a], [A].[A].[b]} ON 1 FROM [C]" }),
+    );
+    let shown: Vec<bool> =
+        cs["Cells"].as_array().unwrap().iter().map(|c| c["HasDrillthrough"].as_bool().unwrap()).collect();
+    assert_eq!(shown, [true, false, true, false], "{cs}");
+    let id = cs["ID"].as_str().unwrap().to_string();
+    let ordinals = |query: &str| -> Vec<u64> {
+        let v = s.ok("GET", &format!("Cellsets('{id}')/Cells?$select=Ordinal&{query}"), Value::Null);
+        v["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(ordinals("$filter=HasDrillthrough%20eq%20true"), [0, 2]);
+    assert_eq!(ordinals("$filter=HasDrillthrough%20eq%20false"), [1, 3]);
+    assert_eq!(ordinals("$filter=HasDrillthrough"), [0, 2]);
+    assert_eq!(ordinals("$orderby=HasDrillthrough%20desc"), [0, 2, 1, 3]);
+    assert_eq!(ordinals("$orderby=HasDrillthrough"), [1, 3, 0, 2]);
+    // The same through the cellset's expansion.
+    let v = s.ok(
+        "GET",
+        &format!("Cellsets('{id}')?$expand=Cells($select=Ordinal;$filter=HasDrillthrough%20eq%20false)"),
+        Value::Null,
+    );
+    assert_eq!(v["Cells"], json!([{ "Ordinal": 1 }, { "Ordinal": 3 }]), "{v}");
+    // A path into a cell property names nothing.
+    let a = s.get(&format!("Cellsets('{id}')/Cells?$filter=Value/Amount%20eq%201"));
+    assert_eq!(a.status, 400, "{}", a.text);
+}

@@ -295,3 +295,494 @@ fn a_sandbox_copied_to_no_user_is_not_found_at_the_gate() {
     }
     copy("u2").unwrap();
 }
+
+/// Cells of a cellset as a test lays them out: numbers, a string, an
+/// empty cell, a consolidation, cells a rule or a calculation gives, one
+/// the caller may not write and one hidden from them, in formats plain,
+/// grouped and percent.
+pub(super) fn sample_cells() -> crate::cellset::Cells {
+    use saltydb_core::mdx::CellResult;
+    let cell = |value: CellValue, format: &str| CellResult {
+        value,
+        is_null: false,
+        coords: None,
+        consolidated: false,
+        calculated: false,
+        rule_derived: false,
+        picklist: None,
+        format_string: format.into(),
+        hidden: false,
+        restricted: false,
+        annotated: false,
+    };
+    let n = |x: f64, format: &str| cell(CellValue::Number(x), format);
+    let mut out = vec![
+        n(0.0, ""),
+        n(1234.5, "#,##0.00"),
+        n(-0.125, "0.0"),
+        n(0.375, "0%"),
+        n(42.0, "0"),
+        n(1e20, ""),
+        n(f64::NAN, "#,##0"),
+        n(7.25, "0.000"),
+        cell(CellValue::String("Tide \"pool\" east".into()), ""),
+        cell(CellValue::String(String::new()), ""),
+    ];
+    let mut empty = n(0.0, "#,##0.00");
+    empty.is_null = true;
+    out.push(empty);
+    let mut total = n(99.5, "#,##0.0");
+    total.consolidated = true;
+    out.push(total);
+    let mut ruled = n(3.0, "0.00");
+    ruled.rule_derived = true;
+    out.push(ruled);
+    let mut calculated = n(8.0, "");
+    calculated.calculated = true;
+    out.push(calculated);
+    let mut restricted = n(5.0, "");
+    restricted.restricted = true;
+    out.push(restricted);
+    let mut hidden = n(11.0, "0.00");
+    hidden.hidden = true;
+    out.push(hidden);
+    let mut noted = n(2.5, "");
+    noted.annotated = true;
+    noted.picklist = Some(Box::new(vec!["low".to_string(), "high".to_string()]));
+    out.push(noted);
+    out.into_iter().collect()
+}
+
+/// A filter or an order over a cellset's cells holds the cells for the
+/// pass; a cell's property read under it, along any path, never takes the
+/// cells' lock again: a second read of the lock on the same thread waits
+/// behind a writer that waits for the first (the lock is fair and not
+/// reentrant), and a path into a cell property (`Value/x`) read the
+/// cell's properties through `Node::props`, which took it. A writer is
+/// queued while the cells are held; every filter must still answer, and
+/// as a cell rendered says (`HasDrillthrough` included).
+#[test]
+fn a_cell_read_under_the_held_cells_never_takes_their_lock_again() {
+    let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
+    let cs = store.insert("u", None, "Nowhere".into(), Vec::new(), sample_cells(), None, false);
+    let filters = [
+        "Value/Amount eq 1",
+        "Status/Name eq 'Data'",
+        "Ordinal/Value eq 0",
+        "HasDrillthrough eq false",
+        "HasDrillthrough eq true",
+        "Value eq 1234.5",
+        "Status eq 'Null'",
+        "Updateable eq 268435716",
+        "Consolidated eq true",
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let held_cs = cs.clone();
+    std::thread::spawn(move || {
+        let model = Model::default();
+        let held = held_cs.cells.read();
+        let writer_cs = held_cs.clone();
+        let writer = std::thread::spawn(move || drop(writer_cs.cells.write()));
+        // (Long enough for the writer to be queued behind the read.)
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut answers = Vec::new();
+        for f in filters {
+            let expr = filter::parse(f).unwrap();
+            let kept: Vec<usize> = (0..held.len())
+                .filter(|i| {
+                    let target =
+                        FilterNode::with_cells(&model, Node::Cell(held_cs.clone(), *i), Some((&held_cs, &held)));
+                    filter::evaluate(&expr, &target).unwrap_or(false)
+                })
+                .collect();
+            let order = filter::parse("Value").unwrap();
+            let keys: Vec<filter::Val> = (0..held.len())
+                .map(|i| {
+                    let target =
+                        FilterNode::with_cells(&model, Node::Cell(held_cs.clone(), i), Some((&held_cs, &held)));
+                    assert!(target.property(&["Value".to_string(), "x".to_string()]).is_none());
+                    filter::evaluate_value(&order, &target).ok().unwrap()
+                })
+                .collect();
+            answers.push((kept, keys.len()));
+        }
+        drop(held);
+        writer.join().unwrap();
+        let _ = tx.send(answers);
+    });
+    let answers = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a cell's property read under the held cells waited for the queued writer");
+    let model = Model::default();
+    // The answers are those of each cell rendered whole.
+    for (f, (kept, _)) in filters.iter().zip(&answers) {
+        let expr = filter::parse(f).unwrap();
+        let rendered: Vec<usize> = (0..cs.cells.read().len())
+            .filter(|i| {
+                let v = render_entity(
+                    &model,
+                    &Node::Cell(cs.clone(), *i),
+                    &QueryOptions::parse_query(Some("$select=*")).unwrap().0,
+                )
+                .ok()
+                .unwrap();
+                rendered_matches(&expr, &v)
+            })
+            .collect();
+        assert_eq!(kept, &rendered, "{f}");
+    }
+    assert_eq!(answers[4].0, Vec::<usize>::new(), "no cell of a cube not there has a drill");
+    assert_eq!(answers[3].0.len(), cs.cells.read().len());
+}
+
+/// Whether a cell rendered whole (as JSON) passes a filter.
+fn rendered_matches(expr: &filter::Expr, v: &Value) -> bool {
+    struct Rendered<'a>(&'a Value);
+    impl Target for Rendered<'_> {
+        fn property(&self, path: &[String]) -> Option<Value> {
+            let mut v = self.0.get(&path[0])?.clone();
+            for p in &path[1..] {
+                v = match v {
+                    Value::Object(m) => m.get(p).cloned().unwrap_or(Value::Null),
+                    _ => return None,
+                };
+            }
+            Some(v)
+        }
+        fn navigate(&self, _: &str) -> Option<Vec<Self>> {
+            None
+        }
+    }
+    filter::evaluate(expr, &Rendered(v)).unwrap_or(false)
+}
+
+/// A database for rendering members: Place (a, b, c and d under All,
+/// attributes Caption, Code, Size, Label (an alias), Tag and Rank, the last
+/// two given by rules of the attribute cube; some elements without a value
+/// of some), Measure (m1 to m3, its caption spelt `caption`), cube Stock.
+fn members_database(dir: &std::path::Path, places: usize) -> Arc<Database> {
+    use saltydb_core::config::SyncMode;
+    let mut c = saltydb_core::DatabaseConfig::in_dir("Members", dir);
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let add = |d: &str, name: &str, t: ElementType| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: name.into(),
+        element_type: t,
+    };
+    let attribute =
+        |name: &str, kind: AttributeKind| Op::AddAttribute { dimension: "Place".into(), name: name.into(), kind };
+    let set = |e: &str, a: &str, v: AttrValue| Op::SetAttribute {
+        dimension: "Place".into(),
+        hierarchy: String::new(),
+        element: e.into(),
+        attribute: a.into(),
+        value: Some(v),
+    };
+    let mut ops = vec![
+        Op::CreateDimension { name: "Place".into() },
+        Op::CreateDimension { name: "Measure".into() },
+        add("Place", "All", ElementType::Consolidated),
+    ];
+    let names: Vec<String> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain((4..places).map(|i| format!("place number {i:06}")))
+        .collect();
+    for e in &names {
+        ops.push(add("Place", e, ElementType::Numeric));
+        ops.push(Op::AddEdge {
+            dimension: "Place".into(),
+            hierarchy: String::new(),
+            parent: "All".into(),
+            child: e.clone(),
+            weight: 1.0,
+        });
+    }
+    for m in ["m1", "m2", "m3"] {
+        ops.push(add("Measure", m, ElementType::Numeric));
+    }
+    ops.push(Op::CreateCube { name: "Stock".into(), dimensions: vec!["Place".into(), "Measure".into()] });
+    for (a, kind) in [
+        ("Caption", AttributeKind::String),
+        ("Code", AttributeKind::String),
+        ("Size", AttributeKind::Numeric),
+        ("Label", AttributeKind::Alias),
+        ("Tag", AttributeKind::String),
+        ("Rank", AttributeKind::Numeric),
+    ] {
+        ops.push(attribute(a, kind));
+    }
+    // (Measure's caption spelt in lower case.)
+    ops.push(Op::AddAttribute { dimension: "Measure".into(), name: "caption".into(), kind: AttributeKind::String });
+    ops.push(Op::SetAttribute {
+        dimension: "Measure".into(),
+        hierarchy: String::new(),
+        element: "m1".into(),
+        attribute: "caption".into(),
+        value: Some(AttrValue::Text("first".into())),
+    });
+    ops.push(set("a", "Caption", AttrValue::Text("The \"a\" place".into())));
+    ops.push(set("a", "Code", AttrValue::Text("A-1".into())));
+    ops.push(set("a", "Size", AttrValue::Number(2.5)));
+    ops.push(set("a", "Label", AttrValue::Text("Alpha".into())));
+    ops.push(set("b", "Size", AttrValue::Number(-4.0)));
+    ops.push(set("c", "Code", AttrValue::Text(String::new())));
+    ops.push(set("All", "Label", AttrValue::Text("Everywhere".into())));
+    for (i, e) in names.iter().enumerate().skip(4) {
+        ops.push(set(e, "Code", AttrValue::Text(format!("code of {e}, a long one to fill the members' budget"))));
+        ops.push(set(e, "Size", AttrValue::Number(i as f64)));
+    }
+    saltydb_core::Database::execute(&db, ops).unwrap();
+    saltydb_core::Database::execute(
+        &db,
+        vec![Op::SetRules {
+            cube: "}ElementAttributes_Place".into(),
+            rules: Some("['Tag'] = S: 'leaf ' | !Place;\n['Rank'] = N: 3;".into()),
+        }],
+    )
+    .unwrap();
+    db
+}
+
+/// The axes of a query of the members database.
+fn query_axes(db: &Database, mdx: &str) -> Vec<Arc<AxisResult>> {
+    let q = saltydb_core::mdx::parse_query(mdx).unwrap();
+    let r = saltydb_core::mdx::execute(&db.model(), &q, Default::default(), &saltydb_core::mdx::AllowAll).unwrap();
+    r.axes.into_iter().map(Arc::new).collect()
+}
+
+/// Renders with the attribute rules of `db` in force, as a request does.
+fn with_attribute_rules<T>(db: &Arc<Database>, f: impl FnOnce() -> T) -> T {
+    let before = ATTRIBUTES.with(|l| l.replace(Some(Attributes { model: db.model(), db: None })));
+    let out = f();
+    ATTRIBUTES.with(|l| *l.borrow_mut() = before);
+    out
+}
+
+/// An attribute of a member read alone (`element_attribute_value`) is the
+/// one the member's attributes read whole show (`element_attributes`, as a
+/// member listed with `DIMENSION PROPERTIES` showed it before): the caption
+/// (its name where it has none), an alias (the name where it has none), a
+/// number or a string without a value (null), one a rule gives, a name
+/// spelt otherwise or not an attribute (null); with the rules in force and
+/// without.
+#[test]
+fn an_attribute_read_alone_is_the_one_read_with_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = members_database(dir.path(), 4);
+    let model = db.model();
+    let names = ["Caption", "caption", "CAPTION", "Code", "code", "Size", "Label", "Tag", "Rank", "Nothing", ""];
+    let mut seen = std::collections::HashSet::new();
+    for ruled in [false, true] {
+        let mut check = || {
+            for (dim, e) in [
+                ("Place", "a"),
+                ("Place", "b"),
+                ("Place", "c"),
+                ("Place", "d"),
+                ("Place", "All"),
+                ("Measure", "m1"),
+                ("Measure", "m2"),
+            ] {
+                let d = model.dimension(dim).unwrap();
+                let id = d.lookup_in(d.default_hierarchy().unwrap(), e).unwrap();
+                let all = element_attributes(d, id);
+                for a in names {
+                    let alone = element_attribute_value(d, id, a);
+                    assert_eq!(alone, all.get(a).cloned().unwrap_or(Value::Null), "{e} {a} (rules in force: {ruled})");
+                    seen.insert(alone.to_string());
+                }
+            }
+        };
+        if ruled {
+            with_attribute_rules(&db, check);
+        } else {
+            check();
+        }
+    }
+    // (The cases above are all there.)
+    for v in [
+        "\"The \\\"a\\\" place\"",
+        "\"b\"",
+        "\"Alpha\"",
+        "\"Everywhere\"",
+        "2.5",
+        "-4",
+        "null",
+        "\"leaf a\"",
+        "\"first\"",
+    ] {
+        assert!(seen.contains(v), "{v} not among {seen:?}");
+    }
+}
+
+/// The members of tuples written from the members kept for the response
+/// are those written each time, and those `tuple_members` builds (the
+/// members written one by one before they were kept), with every budget:
+/// none kept, a few kept and the rest written each time, all kept. A
+/// crossjoin repeats its members; attributes read whole, listed by
+/// `DIMENSION PROPERTIES`, and with the rules of attributes in force.
+#[test]
+fn members_written_from_the_cache_are_those_written_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = members_database(dir.path(), 4);
+    let queries = [
+        "SELECT {[Place].[Place].Members} * {[Measure].[Measure].Members} ON 0 FROM [Stock]",
+        "SELECT {[Measure].[Measure].[m2], [Measure].[Measure].[m1]} * {[Place].[Place].[All].Children} ON 0 FROM [Stock]",
+        "SELECT {[Place].[Place].Members} * {[Measure].[Measure].Members} DIMENSION PROPERTIES [Place].[Place].[Caption], [Place].[Place].[Size], [Place].[Place].[Label], [Place].[Place].[Tag] ON 0 FROM [Stock]",
+    ];
+    let selects = [
+        "$expand=Members",
+        "$expand=Members($select=Name,UniqueName,Attributes,DisplayInfo,DisplayInfoAbove)",
+        "$expand=Members($select=Attributes)",
+        "$expand=Members($select=DisplayInfo)",
+        "$expand=Members($select=Ordinal,Weight,Type,IsPlaceholder,Name)",
+    ];
+    let mut kept_some = false;
+    for ruled in [false, true] {
+        let mut check = || {
+            for mdx in queries {
+                for axis in query_axes(&db, mdx) {
+                    for select in selects {
+                        // (A member without its name shows no id where no metadata is asked for.)
+                        let plain = select.contains("$select") && !select.contains("Name");
+                        let _plain = PlainMetadata::set(plain);
+                        let opts = QueryOptions::parse_query(Some(select)).unwrap().0;
+                        let wanted = member_props(&opts.expand[0].options).unwrap();
+                        let written = |budget: usize| {
+                            let mut cache = MemberCache::new(budget);
+                            let mut out = Vec::new();
+                            for at in 0..axis.tuples.len() {
+                                let mut w = Vec::new();
+                                write_tuple_members_cached(&mut w, &axis, at, &wanted, &mut cache).unwrap();
+                                out.push(serde_json::from_slice::<Value>(&w).unwrap());
+                            }
+                            assert!(cache.bytes() <= budget);
+                            (out, cache.len())
+                        };
+                        let built: Vec<Value> = (0..axis.tuples.len())
+                            .map(|at| tuple_members(axis.tuples.at(at), &opts.expand[0].options).unwrap())
+                            .collect();
+                        let (none, kept) = written(0);
+                        assert_eq!(kept, 0);
+                        assert_eq!(none, built, "{mdx} {select}");
+                        let (few, kept) = written(MEMBER_CACHE_ENTRY * 3 + 40);
+                        kept_some |= kept > 0 && kept < axis.tuples.members().len();
+                        assert_eq!(few, built, "{mdx} {select}");
+                        let (all, kept) = written(MEMBER_CACHE_BYTES);
+                        assert_eq!(kept, axis.tuples.members().len());
+                        assert_eq!(all, built, "{mdx} {select}");
+                    }
+                }
+            }
+        };
+        if ruled {
+            with_attribute_rules(&db, &mut check);
+        } else {
+            check();
+        }
+    }
+    assert!(kept_some, "a budget that keeps some members and not others was tried");
+}
+
+/// The members kept for a response stay within their budget, however
+/// long the axis: past it a member is written each time it shows (every
+/// member of an axis was kept for the whole response, and a long axis
+/// was held whole while it was sent). What is written is the same.
+#[test]
+fn the_members_kept_for_a_response_stay_within_their_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let places = 6_000;
+    let db = members_database(dir.path(), places);
+    let axis =
+        query_axes(&db, "SELECT {[Place].[Place].Members} * {[Measure].[Measure].Members} ON 0 FROM [Stock]").remove(0);
+    let opts = QueryOptions::parse_query(Some("$expand=Members")).unwrap().0;
+    let wanted = member_props(&opts.expand[0].options).unwrap();
+    let mut cache = MemberCache::new(MEMBER_CACHE_BYTES);
+    let (mut most, mut whole) = (0, 0);
+    for at in 0..axis.tuples.len() {
+        let mut w = Vec::new();
+        write_tuple_members_cached(&mut w, &axis, at, &wanted, &mut cache).unwrap();
+        most = most.max(cache.bytes());
+        whole += w.len();
+        assert!(cache.bytes() <= MEMBER_CACHE_BYTES, "{} bytes kept", cache.bytes());
+        if at % 997 == 0 {
+            let built = tuple_members(axis.tuples.at(at), &opts.expand[0].options).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&w).unwrap(), built);
+        }
+    }
+    let members = axis.tuples.members().len();
+    assert!(members > places, "{members}");
+    assert!(cache.len() < members / 2, "{} of {members} members kept", cache.len());
+    assert!(most > MEMBER_CACHE_BYTES / 2, "the budget is used: {most}");
+    assert!(whole > 4 * MEMBER_CACHE_BYTES, "the axis is longer than the budget: {whole}");
+}
+
+/// Cells written straight from their columns (`write_cells_picked`: the
+/// default three properties walked column by column, the formats' decimals
+/// worked out once per format, `Updateable` written as bytes) are the
+/// cells rendered one by one (`render_entity`), for every kind of cell
+/// (numbers in plain, grouped and percent formats, a number past what a
+/// whole number holds, not a number, strings, an empty cell, a
+/// consolidation, cells a rule or a calculation gives, one the caller may
+/// not write, one hidden from them, one with a picklist), whole and from a
+/// list of cells picked, in the full and the compact format.
+#[test]
+fn cells_written_from_their_columns_are_the_cells_rendered() {
+    let model = Model::default();
+    let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
+    let cs = store.insert("u", None, "Nowhere".into(), Vec::new(), sample_cells(), None, false);
+    let n = cs.cells.read().len();
+    let picked: Vec<usize> = (0..n).rev().step_by(2).collect();
+    for select in [
+        "",
+        "$select=Ordinal,Value,FormattedValue",
+        "$select=*",
+        "$select=Value,FormattedValue",
+        "$select=Ordinal,Status,Value,FormatString,FormattedValue,Updateable,RuleDerived,Annotated,Consolidated,NullIntersected,Language,HasPicklist,PicklistValues,HasDrillthrough",
+        "$select=FormattedValue,Updateable",
+    ] {
+        let opts = QueryOptions::parse_query(Some(select)).unwrap().0;
+        for compact in [false, true] {
+            for pick in [None, Some(&picked)] {
+                let mut w = Vec::new();
+                with_compact(compact, || {
+                    let at = pick.map_or(n, |p| p.len());
+                    write_cells_picked(&mut w, &model, &cs, &opts, 0, at, pick.map(|p| Pick::List(p))).unwrap()
+                });
+                let written: Value = serde_json::from_slice(&[b"[", &w[..], b"]"].concat()).unwrap();
+                let rendered: Vec<Value> = pick
+                    .map_or_else(|| (0..n).collect(), |p| p.clone())
+                    .into_iter()
+                    .map(|i| {
+                        let v = render_entity(&model, &Node::Cell(cs.clone(), i), &opts).ok().unwrap();
+                        match (compact, v) {
+                            (true, Value::Object(m)) => {
+                                Value::Array(m.into_iter().filter(|(k, _)| !k.starts_with('@')).map(|(_, v)| v).collect())
+                            }
+                            (_, v) => v,
+                        }
+                    })
+                    .collect();
+                assert_eq!(written, Value::Array(rendered), "{select:?}, compact {compact}, picked {}", pick.is_some());
+            }
+        }
+    }
+}
+
+/// Plain metadata (`odata.metadata=none`) on this thread while held.
+struct PlainMetadata(bool);
+
+impl PlainMetadata {
+    fn set(plain: bool) -> PlainMetadata {
+        PlainMetadata(PLAIN.with(|p| p.replace(plain)))
+    }
+}
+
+impl Drop for PlainMetadata {
+    fn drop(&mut self) {
+        PLAIN.with(|p| p.set(self.0));
+    }
+}
