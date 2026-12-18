@@ -8,6 +8,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Fixed
 
+- Single sign-on: a fetch of the identity provider's key set that fails for a moment no longer refuses every token for half a minute. A failed fetch was remembered for 30 s and every token met it meanwhile, so one failed connection to the provider at start (refused, reset, or no socket to be had on a busy machine) locked out every user who signs in with a token for 30 s; the provider is now asked again after a second, then after twice as long with each failure that follows, up to the 30 s (a provider that stays down, with tokens coming all the while, is asked six times in its first half minute, 1, 2, 4, 8 and 16 s apart, and then once in 30 s, as before; security L7). A fetch whose connection fails is tried once more after a quarter of a second within the same 10 s, so the token that asked is not refused for it; an answer, an error status included, and a timeout are not tried again. Tests `a_connection_that_fails_is_tried_once_more`, `a_provider_that_failed_is_asked_again_sooner_at_first`.
+
 - Tests: the chaos run in containers (`tools/docker/cluster-chaos.mjs`) judges a request by every fault in force while it ran, not by the one in force when its answer came: a write sent to a node as that node began to drop every packet, answered 15 s later just after the fault and the six seconds after it were over, was reported as a hang through a healthy node in a calm cluster and failed the run. `--logs` keeps the nodes' logs whole: they were cut off at a megabyte, before the chaos run began. Tests in `phases.test.mjs` and `daemon.test.mjs`, run in CI.
 
 ## 0.9.0-beta.25
