@@ -186,8 +186,8 @@ pub struct SessionInfo {
 impl Sessions {
     pub fn new(timeout_minutes: u64) -> Sessions {
         crate::jwt::install();
-        let mut key = zeroize::Zeroizing::new([0u8; 32]);
-        random_bytes(&mut *key);
+        let mut key = [0u8; 32];
+        random_bytes(&mut key);
         Sessions {
             open: Mutex::new(Open {
                 map: HashMap::new(),
@@ -203,8 +203,8 @@ impl Sessions {
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
             lifetime: None,
             next: std::sync::atomic::AtomicU64::new(1),
-            encoding: jsonwebtoken::EncodingKey::from_secret(&*key).expect("a key of 32 bytes"),
-            decoding: jsonwebtoken::DecodingKey::from_secret(&*key).expect("a key of 32 bytes"),
+            encoding: jsonwebtoken::EncodingKey::from_secret(&key).expect("a key of 32 bytes"),
+            decoding: jsonwebtoken::DecodingKey::from_secret(&key).expect("a key of 32 bytes"),
         }
     }
 

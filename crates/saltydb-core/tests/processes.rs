@@ -822,6 +822,48 @@ fn execute_command_hands_on_the_environment_only_where_it_may() {
     assert!(few.len() < all.len(), "{} of {}", few.len(), all.len());
 }
 
+/// A program `ExecuteCommand` starts never has the server's own
+/// `SALTYDB_*` variables, whatever their case, even where it inherits the
+/// rest of the environment. The test runs itself again as a child process
+/// with the variables set (setting them here would race the other tests
+/// that read the environment).
+#[test]
+fn execute_command_never_hands_on_the_servers_own_variables() {
+    const OWN: [&str; 2] = ["SALTYDB_SCRUB_PROBE_UPPER", "saltydb_scrub_probe_lower"];
+    const KEPT: &str = "SCRUB_PROBE_KEPT";
+    if std::env::var_os(KEPT).is_none() {
+        let me = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(me);
+        child.args(["--exact", "execute_command_never_hands_on_the_servers_own_variables", "--test-threads=1"]);
+        for name in OWN {
+            child.env(name, "secret");
+        }
+        let out = child.env(KEPT, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    let dump = dir.path().join("env.txt");
+    let lister = if cfg!(windows) { "set" } else { "env" };
+    let code = format!("ExecuteCommand('{lister} > \"{}\"', 1);", dump.display());
+    let env = env(dir.path());
+    assert!(env.commands_inherit_environment);
+    let out = ti::execute_definition(&db, &prolog("p", &code), &[], &env).unwrap();
+    assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log);
+    let names: Vec<String> = std::fs::read_to_string(&dump)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(n, _)| n.to_ascii_uppercase()))
+        .collect();
+    assert!(names.contains(&KEPT.to_string()), "{names:?}");
+    for name in OWN {
+        assert!(!names.contains(&name.to_ascii_uppercase()), "{name} handed on: {names:?}");
+    }
+}
+
 /// `OnMinorErrorDoItemSkip` skips the rest of a record after a minor
 /// error; `MinorErrorLogMax` caps the lines logged (the run goes on); a
 /// `DatasourceType` set in the Prolog decides the data source, as on the

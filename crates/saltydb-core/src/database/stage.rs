@@ -930,13 +930,6 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             if model.sandboxes.contains_key(&key) {
                 return Err(Error::exists("Sandbox", name.clone()));
             }
-            let owned = model.sandboxes.keys().filter(|(o, _)| *o == key.0).count();
-            if owned >= crate::sandbox::MAX_SANDBOXES_PER_USER {
-                return Err(Error::invalid(format!(
-                    "a user may have at most {} sandboxes",
-                    crate::sandbox::MAX_SANDBOXES_PER_USER
-                )));
-            }
             Arc::make_mut(&mut model.sandboxes).insert(key, Arc::new(crate::sandbox::Sandbox::new(owner, name)));
         }
         Op::DeleteSandbox { owner, name } => {
@@ -986,13 +979,6 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             let key = (NameKey::new(to_owner), NameKey::new(to_name));
             if model.sandboxes.contains_key(&key) {
                 return Err(Error::exists("Sandbox", to_name.clone()));
-            }
-            let owned = model.sandboxes.keys().filter(|(o, _)| *o == key.0).count();
-            if owned >= crate::sandbox::MAX_SANDBOXES_PER_USER {
-                return Err(Error::invalid(format!(
-                    "a user may have at most {} sandboxes",
-                    crate::sandbox::MAX_SANDBOXES_PER_USER
-                )));
             }
             let held = crate::sandbox::held_cells(model, to_owner);
             crate::sandbox::check_share(model, to_owner, held, source.changed_cells())?;

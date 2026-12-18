@@ -188,7 +188,6 @@ pub struct Registry {
     cluster: Option<Arc<crate::cluster::Cluster>>,
     default: NameKey,
     max_request_bytes: usize,
-    max_upload_bytes: usize,
     /// A body that stops arriving for this long ends its request.
     body_idle: Option<Duration>,
     /// The server speaks HTTPS: its cookies are for HTTPS only.
@@ -304,7 +303,6 @@ impl Registry {
             cluster,
             default,
             max_request_bytes: config.server.max_request_bytes,
-            max_upload_bytes: config.server.max_upload_bytes,
             body_idle: Some(config.server.request_body_idle_seconds).filter(|s| *s > 0).map(Duration::from_secs),
             secure_cookies: config.server.tls.is_some(),
             allowed_origins: config
@@ -799,27 +797,10 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         return log_response(discarding(body, response_of(reply)).await, &method, &raw_path, &access);
                     }
                     Some(Ok(file)) => {
-                        let limit = registry.max_upload_bytes;
-                        if limit > 0 && body_length.is_some_and(|len| len > limit) {
-                            return log_response(
-                                closing(response_of(Reply::error(413, "278", "Request body too large."))),
-                                &method,
-                                &raw_path,
-                                &access,
-                            );
-                        }
                         let upload = Upload(file);
-                        if let Err(e) = receive_into(body, &upload.0, limit, registry.body_idle).await {
+                        if let Err(e) = receive_into(body, &upload.0, registry.body_idle).await {
                             if e.kind() == std::io::ErrorKind::TimedOut {
                                 return log_response(closing(response_of(stalled())), &method, &raw_path, &access);
-                            }
-                            if e.kind() == std::io::ErrorKind::FileTooLarge {
-                                return log_response(
-                                    closing(response_of(Reply::error(413, "278", "Request body too large."))),
-                                    &method,
-                                    &raw_path,
-                                    &access,
-                                );
                             }
                             return log_response(
                                 closing(response_of(Reply::error(
@@ -950,26 +931,13 @@ impl Drop for Upload {
     }
 }
 
-/// Writes a request body to `path` as it arrives, up to `limit` bytes (`0`: no limit).
-async fn receive_into(
-    body: AxumBody,
-    path: &std::path::Path,
-    limit: usize,
-    idle: Option<Duration>,
-) -> std::io::Result<()> {
+/// Writes a request body to `path` as it arrives.
+async fn receive_into(body: AxumBody, path: &std::path::Path, idle: Option<Duration>) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::File::create(path).await?;
     let mut body = body;
-    let mut written = 0usize;
     while let Some(frame) = next_frame(&mut body, idle).await? {
         if let Ok(data) = frame.map_err(std::io::Error::other)?.into_data() {
-            written = written.saturating_add(data.len());
-            if limit > 0 && written > limit {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::FileTooLarge,
-                    "upload exceeds Server.MaxUploadBytes",
-                ));
-            }
             file.write_all(&data).await?;
         }
     }

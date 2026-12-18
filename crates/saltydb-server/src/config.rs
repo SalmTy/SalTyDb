@@ -618,9 +618,6 @@ pub struct ServerConfig {
     pub request_threads: usize,
     /// Maximum accepted request body size in bytes.
     pub max_request_bytes: usize,
-    /// Maximum accepted document upload size in bytes (`Contents('Blobs')/.../Content`).
-    /// 0: no limit.
-    pub max_upload_bytes: usize,
     /// A request whose body stops arriving for this long is answered 408
     /// and its connection closed. 0: never.
     pub request_body_idle_seconds: u64,
@@ -774,7 +771,6 @@ impl Default for ServerConfig {
             worker_threads: 0,
             request_threads: 2048,
             max_request_bytes: 64 * 1024 * 1024,
-            max_upload_bytes: 1024 * 1024 * 1024,
             request_body_idle_seconds: 60,
             request_header_seconds: 30,
             shutdown_seconds: 30,
@@ -1263,31 +1259,26 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// Regression [Sec-S8 & Sec-S12]: `ProcessConfig::default()` and
-    /// `tools/docker/single.json` default to secure sandboxed settings
-    /// (`allow_execute_command = false`, `execute_command_inherits_environment = false`,
-    /// `allow_files_outside_directory = false`), and `Config::resolve_paths`
-    /// resolves relative `Server.Tls` certificate/key files against the config directory.
+    /// The example configuration that ships is read as it is, and its
+    /// databases' processes start no programs and keep to their file
+    /// directory (the server's own defaults allow both, as on the
+    /// reference server).
     #[test]
     fn the_example_configuration_keeps_processes_in() {
-        for raw in
-            [include_str!("../../../config/saltydb.example.json"), include_str!("../../../tools/docker/single.json")]
-        {
-            let cfg = Config::from_json(raw).unwrap();
-            assert!(!cfg.databases.is_empty());
-            for db in &cfg.databases {
-                assert!(!db.processes.allow_execute_command, "{}", db.name);
-                assert!(!db.processes.execute_command_inherits_environment, "{}", db.name);
-                assert!(!db.processes.allow_files_outside_directory, "{}", db.name);
-            }
+        let cfg = Config::from_json(include_str!("../../../config/saltydb.example.json")).unwrap();
+        assert!(cfg.databases.len() >= 2);
+        for db in &cfg.databases {
+            assert!(!db.processes.allow_execute_command, "{}", db.name);
+            assert!(!db.processes.allow_files_outside_directory, "{}", db.name);
         }
         let defaults = saltydb_core::DatabaseConfig::in_dir("D", std::path::Path::new("d"));
-        assert!(
-            !defaults.processes.allow_execute_command
-                && !defaults.processes.execute_command_inherits_environment
-                && !defaults.processes.allow_files_outside_directory
-        );
+        assert!(defaults.processes.allow_execute_command && defaults.processes.allow_files_outside_directory);
+    }
 
+    /// Relative `Server.Tls` certificate and key files are read from the
+    /// configuration's folder, as the data directories are.
+    #[test]
+    fn relative_tls_files_are_read_from_the_configuration_folder() {
         let mut tls_cfg = Config::from_json(
             r#"{"Server":{"Tls":{"CertificateFile":"certs/server.pem","KeyFile":"certs/server.key"}},
                 "Databases":[{"Name":"D","Storage":{"DataDirectory":"data"}}]}"#,

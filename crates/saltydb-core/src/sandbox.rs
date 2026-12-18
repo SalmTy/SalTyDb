@@ -59,9 +59,6 @@ use crate::ops::CellWrite;
 use crate::store::{CellStore, Overlay};
 use crate::value::CellValue;
 
-/// Maximum sandboxes one user may own at once.
-pub const MAX_SANDBOXES_PER_USER: usize = 128;
-
 /// One user's sandbox.
 #[derive(Debug, Default)]
 pub struct Sandbox {

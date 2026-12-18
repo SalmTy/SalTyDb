@@ -527,15 +527,17 @@ fn dynamic_subset_materialization_respects_cube_cell_and_element_security() {
     assert_eq!(elems, vec!["a"]);
 }
 
-/// Regression [Sec-S3]: unauthorized `Contents('Blobs')/Contents('<id>')/Content`
-/// uploads are rejected before touching disk, and oversized uploads exceeding
-/// `Server.MaxUploadBytes` fail with `413` and leave no `.upload-*.part` files.
+/// A document upload (`Contents('Blobs')/Contents('<id>')/Content`) is
+/// checked before its body is written anywhere: a user who may not change
+/// documents is refused without a file left behind, and the document keeps
+/// its content. The refusal does not wait for the body: with the body
+/// stalled, it comes as a refusal, not as `408` once the body's idle time
+/// has run out (as when the body was written to disk first).
 #[test]
-fn blob_uploads_check_rights_and_size_before_filling_disk() {
+fn blob_uploads_check_rights_before_filling_disk() {
     let dir = tempfile::tempdir().unwrap();
     let db_dir = dir.path().join("db");
     let mut cfg = Config {
-        server: saltydb_server::config::ServerConfig { max_upload_bytes: 128, ..Default::default() },
         databases: vec![{
             let mut d = database(dir.path(), "db");
             d.security.mode = saltydb_server::config::SecurityMode::Basic;
@@ -545,6 +547,7 @@ fn blob_uploads_check_rights_and_size_before_filling_disk() {
         ..Default::default()
     };
     cfg.server.port = 0;
+    cfg.server.request_body_idle_seconds = 5;
     let s = serve_config(dir, &cfg);
     add_user(&s, "u1", &[]);
     admin(
@@ -553,21 +556,6 @@ fn blob_uploads_check_rights_and_size_before_filling_disk() {
         "Contents('Blobs')/Contents",
         json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "doc.bin" }),
     );
-
-    // Remove write permission on a fresh non-existent or read-only check? Better:
-    // Verify u1 gets 403 and NO .upload-* file exists, AND verify even if u1 sends
-    // an upload larger than MaxUploadBytes, u1 gets 403 (auth checked before streaming!).
-    let big = "x".repeat(512);
-    let u1_auth = basic("u1", "pw");
-    let denied = s.send_text(
-        "PUT",
-        "Contents('Blobs')/Contents('doc.bin')/Content",
-        &[("Authorization", &u1_auth), ("Content-Type", "application/octet-stream")],
-        Some(&big),
-    );
-    assert_eq!(denied.status, 403, "expected 403 pre-auth rejection, got {} {}", denied.status, denied.text);
-
-    // Admin uploading within MaxUploadBytes succeeds (204).
     let admin_auth = basic("Admin", ADMIN_PASSWORD);
     let ok = s.send_text(
         "PUT",
@@ -576,15 +564,14 @@ fn blob_uploads_check_rights_and_size_before_filling_disk() {
         Some("hello"),
     );
     assert_eq!(ok.status, 204, "{} {}", ok.status, ok.text);
-
-    // Admin uploading beyond MaxUploadBytes fails with 413 and leaves original file intact and no .upload-* behind.
-    let too_big = s.send_text(
+    let u1_auth = basic("u1", "pw");
+    let denied = s.send_text(
         "PUT",
         "Contents('Blobs')/Contents('doc.bin')/Content",
-        &[("Authorization", &admin_auth), ("Content-Type", "application/octet-stream")],
-        Some(&big),
+        &[("Authorization", &u1_auth), ("Content-Type", "application/octet-stream")],
+        Some(&"x".repeat(512)),
     );
-    assert_eq!(too_big.status, 413, "expected 413 for oversized upload, got {} {}", too_big.status, too_big.text);
+    assert_eq!(denied.status, 403, "{} {}", denied.status, denied.text);
     let got =
         s.send_text("GET", "Contents('Blobs')/Contents('doc.bin')/Content", &[("Authorization", &admin_auth)], None);
     assert_eq!(got.text, "hello");
@@ -594,14 +581,28 @@ fn blob_uploads_check_rights_and_size_before_filling_disk() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with(".upload-"))
         .collect();
-    assert!(leftovers.is_empty(), "leftover upload temp files: {leftovers:?}");
+    assert!(leftovers.is_empty(), "leftover upload files: {leftovers:?}");
+    use std::io::{Read, Write};
+    let url = format!("{}/Contents('Blobs')/Contents('doc.bin')/Content", s.base);
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    let mut sock = std::net::TcpStream::connect(host).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+    write!(
+        sock,
+        "PUT {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {u1_auth}\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\npart of it"
+    )
+    .unwrap();
+    let mut head = [0u8; 12];
+    sock.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 403", "{}", String::from_utf8_lossy(&head));
 }
 
-/// Regression [Sec-S6]: `saltydb.CopyTo` checks `UseSandbox` on the recipient,
-/// prohibits copying sandboxes into an administrator's namespace, and enforces
-/// a per-user sandbox cap.
+/// `saltydb.CopyTo` checks `UseSandbox` on the recipient and refuses to
+/// copy a sandbox into an administrator's namespace.
 #[test]
-fn sandbox_copy_to_checks_capability_admin_isolation_and_quota() {
+fn sandbox_copy_to_checks_capability_and_admin_isolation() {
     let s = guarded();
     assert_eq!(
         s.by("u1", "POST", "Sandboxes", json!({ "Name": "Draft", "IncludeInSandboxDimension": false })).status,
@@ -613,8 +614,7 @@ fn sandbox_copy_to_checks_capability_admin_isolation_and_quota() {
     assert!(to_admin.status >= 400, "copied sandbox to Admin: {} {}", to_admin.status, to_admin.text);
     assert_eq!(admin(&s, "GET", "Sandboxes", Value::Null).body["value"], json!([]));
 
-    // 2. When UseSandbox is denied to G2 (u2's group), u1 cannot copy a sandbox to u2,
-    //    and when denied to G1 (u1's group), u1 cannot copy a sandbox to themselves either.
+    // 2. When UseSandbox is denied to G2 (u2's group), u1 cannot copy a sandbox to u2.
     admin(
         &s,
         "POST",
@@ -633,27 +633,6 @@ fn sandbox_copy_to_checks_capability_admin_isolation_and_quota() {
         to_denied_u2.status,
         to_denied_u2.text
     );
-
-    // 3. Per-user sandbox count quota prevents unbounded sandbox multiplication.
-    //    (Use session cookie after first login so 128 requests don't re-run Argon2id 128 times.)
-    let login = s.by("u1", "GET", "Sandboxes", Value::Null);
-    let cookie = login.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string();
-    for i in 0..saltydb_core::sandbox::MAX_SANDBOXES_PER_USER - 1 {
-        let r = s.send(
-            "POST",
-            "Sandboxes('Draft')/saltydb.CopyTo",
-            &[("Cookie", &cookie)],
-            &json!({ "User": "u1", "Name": format!("Copy_{i}") }),
-        );
-        assert_eq!(r.status, 204, "copy {i}: {} {}", r.status, r.text);
-    }
-    let over_cap = s.send(
-        "POST",
-        "Sandboxes('Draft')/saltydb.CopyTo",
-        &[("Cookie", &cookie)],
-        &json!({ "User": "u1", "Name": "TooMany" }),
-    );
-    assert!(over_cap.status >= 400, "exceeded per-user sandbox cap: {} {}", over_cap.status, over_cap.text);
 }
 
 /// Publishing a sandbox needs what writes of its changes to the cube need:
