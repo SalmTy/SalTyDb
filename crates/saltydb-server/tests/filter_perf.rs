@@ -338,20 +338,35 @@ impl Figures {
 
 /// Times a request; on `measure`, also the memory it took.
 fn timed(base: &str, auth: &str, path: &str, measure: bool, f: &mut Figures) {
+    timed_call(base, auth, "GET", path, None, 200, measure, f)
+}
+
+/// [`timed`] for any call, answered with `status`.
+#[allow(clippy::too_many_arguments)]
+fn timed_call(
+    base: &str,
+    auth: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    status: u16,
+    measure: bool,
+    f: &mut Figures,
+) {
     let before = if measure { settled() } else { 0 };
     if measure {
         PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
         TRACK.store(true, Ordering::Relaxed);
     }
     let t = Instant::now();
-    let (s, v, n) = call(base, auth, "GET", path, None);
+    let (s, v, n) = call(base, auth, method, path, body);
     let took = t.elapsed();
     if measure {
         TRACK.store(false, Ordering::Relaxed);
         f.peak = Some(PEAK.load(Ordering::Relaxed).saturating_sub(before));
         f.kept = Some(settled() as isize - before as isize);
     }
-    assert_eq!(s, 200, "{path}: {v}");
+    assert_eq!(s, status, "{path}: {v}");
     f.times.push(took);
     f.bytes = n;
     if let Some(m) = v.get("@odata.count").and_then(Value::as_u64) {
@@ -397,6 +412,7 @@ fn filter_property_times() {
         ("g orderby Value", "$orderby=Value desc&$select=Ordinal,Value&$top=100".into()),
         ("h select *, page", "$select=*&$top=100".into()),
         ("i Value gt 0 and HasPicklist", format!("$filter=Value gt 0 and HasPicklist&{page}")),
+        ("j select Updateable, page", "$select=Ordinal,Value,Updateable&$top=100".into()),
     ];
     let elements = "Dimensions('Item')/Hierarchies('Item')/Elements";
     let element_cases: Vec<(&str, String)> = vec![
@@ -434,6 +450,19 @@ fn filter_property_times() {
                     let path = format!("Cellsets('{id}')/Cells?{query}");
                     timed(&base, auth, &path, measure, figures.entry(format!("{label} fresh")).or_default());
                     timed(&base, auth, &path, measure, figures.entry(format!("{label} again")).or_default());
+                    call(&base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
+                }
+                // One cell written through a new cellset (a leaf no rule
+                // gives: R0, C1), as an administrator.
+                let label = format!("cells {grid} {who} k update one cell");
+                if *who == "admin" && wanted(&label) {
+                    let (s, v, _) = call(&base, auth, "POST", "ExecuteMDX?$select=ID", Some(&json!({ "MDX": mdx })));
+                    assert_eq!(s, 201, "{label}: {v}");
+                    let id = v["ID"].as_str().unwrap().to_string();
+                    let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells");
+                    let body = json!({ "Updates": [{ "Ordinal": 1, "Value": run as i64 + 1 }] });
+                    let f = figures.entry(format!("{label} fresh")).or_default();
+                    timed_call(&base, auth, "POST", &path, Some(&body), 204, measure, f);
                     call(&base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
                 }
             }
