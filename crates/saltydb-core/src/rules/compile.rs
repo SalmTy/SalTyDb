@@ -239,6 +239,8 @@ pub struct Compiled {
     /// Which statements can hold a cell, by its element at one position
     /// (rules with many statements).
     pub(super) index: Option<StatementIndex>,
+    /// See `Series` (`None`: no chain, or one that does not keep to one).
+    pub(super) series: Option<Series>,
     /// Whether any statement can apply to leaf numeric cells.
     pub(super) leaf_rules: bool,
     /// Cubes read through `DB` with a literal name (`None`: a cube name is
@@ -288,6 +290,32 @@ impl Compiled {
         let room = (self.tallest * EVAL_STACK_PER_OPERATOR).max(crate::PART_ROOM);
         (room, room * 2)
     }
+
+    /// How the leaves of these rules fall into series (see `Series`).
+    pub(super) fn series(&self) -> Option<Series> {
+        self.series
+    }
+
+    /// The position the chained statements step along and the positions
+    /// left out of a series' identity (one bit each), if their cells fall
+    /// into series (see `Series`; for tests).
+    #[doc(hidden)]
+    pub fn chain_series(&self) -> Option<(usize, u64)> {
+        self.series.map(|s| (s.pos, s.skip))
+    }
+}
+
+/// How the cells of a cube whose rules chain fall into series: the cells
+/// that differ only at `pos` (the period stepped along) and at the positions
+/// in `skip` (those the chained statements pin, as the measure, and `pos`)
+/// are of one series, and a chained cell reads only cells of its own series
+/// in its own cube. Only where every chained read keeps the others: a hint
+/// for the work split (`KeySet::series_hash`), never a value's source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Series {
+    pub(super) pos: usize,
+    /// Bit `p` set: position `p` is left out of the series' identity.
+    pub(super) skip: u64,
 }
 
 /// The stack an evaluation keeps for each operator of the rules' longest
@@ -1582,10 +1610,10 @@ fn own_reads(e: &CExpr, own: &NameKey, dims: &[Arc<Dimension>], out: &mut Vec<Ve
 /// each month they went back, 38 of them, the bills of every month worked
 /// out again in each.) A statement is taken to lead to another where a cell
 /// it reads can lie in the other's area.
-fn mark_chains(out: &mut [CStmt], dims: &[Arc<Dimension>], own: &NameKey) {
+fn mark_chains(out: &mut [CStmt], dims: &[Arc<Dimension>], own: &NameKey) -> Option<Series> {
     let leaf = |s: &CStmt| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf);
     if !out.iter().any(|s| s.chained && leaf(s)) {
-        return;
+        return None;
     }
     let reads: Vec<Vec<Vec<Read>>> = out
         .iter()
@@ -1638,6 +1666,49 @@ fn mark_chains(out: &mut [CStmt], dims: &[Arc<Dimension>], own: &NameKey) {
     for (i, s) in out.iter_mut().enumerate() {
         s.chained |= from[i] && to[i];
     }
+    chain_series(out, &reads, dims.len())
+}
+
+/// The series of chained statements (see `Series`): the one position their
+/// reads of their own cube work out (`Read::Any`, the month before), with
+/// every other position either the cell's own or one the chained statements
+/// pin (their areas: the measure, a version). `None` when the reads step
+/// along two positions, read a named element where no chained statement
+/// pins one (another item's or version's series: `DB('Bal', 'i1', ...)`),
+/// or leave nothing to tell series apart.
+fn chain_series(out: &[CStmt], reads: &[Vec<Vec<Read>>], arity: usize) -> Option<Series> {
+    if arity > 64 {
+        return None;
+    }
+    let chained =
+        || out.iter().enumerate().filter(|(_, s)| s.chained && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf));
+    let mut pinned = 0u64;
+    for (_, s) in chained() {
+        for (p, _) in &s.area {
+            pinned |= 1 << p;
+        }
+    }
+    let mut stepped: Option<usize> = None;
+    for (i, _) in chained() {
+        for at in &reads[i] {
+            for (p, r) in at.iter().enumerate() {
+                match r {
+                    Read::Own => {}
+                    Read::Named(_) if pinned & (1 << p) != 0 => {}
+                    Read::Named(_) => return None,
+                    Read::Any if stepped.is_none_or(|s| s == p) => stepped = Some(p),
+                    Read::Any => return None,
+                }
+            }
+        }
+    }
+    let pos = stepped?;
+    let skip = pinned | 1 << pos;
+    // (Every position skipped: every cell would be of one series.)
+    if (0..arity).all(|p| skip & (1 << p) != 0) {
+        return None;
+    }
+    Some(Series { pos, skip })
 }
 
 /// Whether a support holds a condition that reads cells (see `at_zero`):
@@ -2091,7 +2162,7 @@ pub(super) fn compile_statements(
         mark_plain_cells(&mut s.expr, &areas, &dims);
         s.settled = settled(&s.expr);
     }
-    mark_chains(&mut out, &dims, &own);
+    let series = mark_chains(&mut out, &dims, &own);
     let leaf_rules = out.iter().any(|s| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf));
     let index = index_statements(&out);
     let cell_conditions = out.iter().any(|s| reads_cells(&s.support));
@@ -2101,6 +2172,7 @@ pub(super) fn compile_statements(
         clock,
         statements: out,
         index,
+        series,
         leaf_rules,
         deps: c.deps,
         dims_read,

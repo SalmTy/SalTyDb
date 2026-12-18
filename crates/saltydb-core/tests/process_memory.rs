@@ -825,6 +825,96 @@ fn memory_of_totals_over_every_rule_leaf() {
     );
 }
 
+/// What a balance carried forward holds while its total is worked out
+/// cold over many blocks of leaves: 1,000 periods of 2,000 accounts, the
+/// period the second dimension, so each block holds a part of every
+/// account's series and the chained cells of the blocks before are left to
+/// the later ones (see `KernelTables::run_chain`, as many as the leaves
+/// times the chained statements at most).
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_a_balance_carried_forward_over_many_blocks() {
+    use saltydb_core::{CellValue, CellWrite, ElementType};
+    let (periods, accounts) = (1000usize, 2000usize);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("R", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let add = |d: &str, n: &str, t| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type: t,
+    };
+    let edge = |d: &str, p: &str, n: &str| Op::AddEdge {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        parent: p.into(),
+        child: n.into(),
+        weight: 1.0,
+    };
+    let mut ops = vec![
+        Op::CreateDimension { name: "Acc".into() },
+        Op::CreateDimension { name: "Period".into() },
+        Op::CreateDimension { name: "Bm".into() },
+    ];
+    // (Periods first: p0 is element 1, which the rule starts the chain at.)
+    for i in 0..periods {
+        ops.push(add("Period", &format!("p{i}"), ElementType::Numeric));
+    }
+    ops.push(add("Period", "All", ElementType::Consolidated));
+    ops.push(add("Acc", "TA", ElementType::Consolidated));
+    for i in 0..periods {
+        ops.push(edge("Period", "All", &format!("p{i}")));
+    }
+    for a in 0..accounts {
+        ops.push(add("Acc", &format!("a{a}"), ElementType::Numeric));
+        ops.push(edge("Acc", "TA", &format!("a{a}")));
+    }
+    for m in ["Opening", "Move", "Closing"] {
+        ops.push(add("Bm", m, ElementType::Numeric));
+    }
+    ops.push(Op::CreateCube { name: "Roll".into(), dimensions: vec!["Acc".into(), "Period".into(), "Bm".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Roll").unwrap();
+    let id = |a: usize, p: usize| {
+        model.resolve(cube, &[format!("a{a}").as_str().into(), format!("p{p}").as_str().into(), "Move".into()]).unwrap()
+    };
+    let mut cells = Vec::new();
+    let mut expected = 0.0;
+    for a in 0..accounts {
+        for p in (a % 10..periods).step_by(10) {
+            cells.push(CellWrite { coords: id(a, p), value: CellValue::Number(1.0) });
+            expected += (periods - p) as f64;
+        }
+    }
+    drop(model);
+    db.execute(vec![Op::WriteCells { cube: "Roll".into(), cells }]).unwrap();
+    db.execute(vec![Op::SetRules {
+        cube: "Roll".into(),
+        rules: Some(
+            "['Closing'] = N: ['Opening'] + ['Move'];\n\
+             ['Opening'] = N: IF(DIMIX('Period', !Period) = 1, 0, DB('Roll', !Acc, DIMNM('Period', DIMIX('Period', !Period) - 1), 'Closing'));"
+                .into(),
+        ),
+    }])
+    .unwrap();
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let v = db.read_cell("Roll", &["TA".into(), "All".into(), "Closing".into()]).unwrap();
+    let took = t.elapsed();
+    let peak = PEAK.load(Ordering::Relaxed) - before;
+    assert_eq!(v, CellValue::Number(expected));
+    let leaves = periods * accounts;
+    println!(
+        "a balance carried forward over {periods} periods of {accounts} accounts, cold: peak {} MB over the start, {} bytes per leaf, in {took:?}",
+        peak >> 20,
+        peak / leaves
+    );
+}
+
 /// What a large dimension holds per element: 200,000 leaves, named as
 /// people name them (capitals and a space), under 2,000 groups in each of
 /// two hierarchies (memory audit 12).

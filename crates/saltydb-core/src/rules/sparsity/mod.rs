@@ -32,6 +32,9 @@ pub(super) fn nonzero_keys(
     depth: u32,
     dense: bool,
 ) -> Result<Option<Arc<KeySet>>> {
+    if depth == 0 && tuning::unbounded_sets() {
+        return Ok(None);
+    }
     // Consolidations of one query (and of later queries until data changes)
     // ask for the same source sets over and over: memoize them.
     let stamp = match compiled {
@@ -137,10 +140,17 @@ pub(super) fn nonzero_keys(
     let owned = |a: Arc<KeySet>| Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
     let mut used_outer = false;
     let mut rounds = 0;
+    let single: Vec<bool> = region.iter().map(|r| r.as_ref().is_some_and(|s| s.len() <= 1)).collect();
     let out = loop {
         rounds += 1;
         IN_PROGRESS.with(|p| {
-            p.borrow_mut().push(Frame { key: busy, parts: parts.clone(), approx: fresh.clone(), reentered: false })
+            p.borrow_mut().push(Frame {
+                key: busy,
+                parts: parts.clone(),
+                single: single.clone(),
+                approx: fresh.clone(),
+                reentered: false,
+            })
         });
         let mark = FRAMES_USED.with(|u| u.borrow().len());
         let r = nonzero_keys_uncached(model, cube, compiled, dims, region, depth, dense);
@@ -441,6 +451,9 @@ pub(super) fn nonzero_keys_uncached(
     }
     Ok(Some(KeySet::union_all(dims.len(), parts)))
 }
+
+#[cfg(test)]
+mod presorted_tests;
 
 #[cfg(test)]
 pub(super) mod expand_tests {

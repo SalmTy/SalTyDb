@@ -301,6 +301,22 @@ pub(super) struct KernelTables<'a> {
     /// 128 bits, where the ids of the cube's dimensions fit (see
     /// `memo_key`).
     pub(super) packing: Option<keyset::Packing>,
+    /// Chained cells the kernels of one consolidation worked out, left to
+    /// the kernels of its later blocks (`run_chain_room`): a series's
+    /// earlier periods are then not worked out again where it goes on in a
+    /// later block. For as long as the tables (one consolidation, one
+    /// snapshot), and only values final when worked out (`Kernel::leaf`
+    /// keeps none that waited for a total or gave up).
+    pub(super) run_chain: kept::Shards,
+    /// Room taken in `run_chain` (at most `run_chain_room`), and so
+    /// whether it holds any.
+    pub(super) run_chain_len: std::sync::atomic::AtomicUsize,
+    /// Cells `run_chain` may hold, 0 where kernels keep their chained
+    /// cells to themselves (see `consolidate::share_chains`): the
+    /// consolidation's leaves times its chained statements, so it grows
+    /// with what is consolidated, as the listing of the leaves does, not to
+    /// a fixed count.
+    pub(super) run_chain_room: std::sync::atomic::AtomicUsize,
 }
 
 /// The tables of a cube and of every cube its rules lead to (index 0: the
@@ -360,7 +376,7 @@ impl<'a> KernelSet<'a> {
     /// shared maps (a running balance's 2.85M leaves on 11 threads: 121
     /// kernels, up to a million cells each) took 0.43 s of 2.0.
     pub(super) fn giving(self, leaves: usize) -> Self {
-        if leaves >= KEEP_GIVEN_BELOW {
+        if leaves >= tuning::keep_given_below() {
             for t in &self.tables {
                 t.give.store(false, std::sync::atomic::Ordering::Relaxed);
             }
@@ -576,6 +592,9 @@ impl<'a> KernelTables<'a> {
                     keyset::Packing::new(dims.len(), Some(&bits))
                 })
                 .flatten(),
+            run_chain: kept::Shards::new(),
+            run_chain_len: Default::default(),
+            run_chain_room: Default::default(),
         }
         .with_kept()
     }
@@ -1089,6 +1108,9 @@ pub(super) struct Kernel<'a> {
     /// What earlier kernels of the cube left, and how often it answered.
     pub(super) shared: Option<Arc<KeptCells>>,
     pub(super) kept_hits: Cell<u64>,
+    /// Chained cells found among those earlier blocks' kernels left
+    /// (`KernelTables::run_chain`).
+    pub(super) run_chain_hits: Cell<u64>,
     /// The rule leaves kept of the cube for the snapshot's stamp (see
     /// `leaves::KeptView`), looked up after `shared`.
     pub(super) kept_leaves: Option<super::leaves::KeptView>,
@@ -1129,19 +1151,28 @@ impl Drop for Kernel<'_> {
         if self.kept_hits.get() > 0 {
             stats::bump(|s| s.kernel_kept_hits += self.kept_hits.get());
         }
+        if self.run_chain_hits.get() > 0 {
+            stats::bump(|s| s.kernel_run_chain_hits += self.run_chain_hits.get());
+        }
         let summed = self.sums.borrow().len() as u64;
         if summed > 0 {
             stats::bump(|s| s.kernel_sums += summed);
         }
-        let Some(key) = self.kept else { return };
-        let top = std::mem::take(&mut *self.top.borrow_mut());
-        if !top.is_empty() {
-            self.tables.top_given.extend(top.into_entries());
-            self.tables.top_given_any.store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.kept.is_some() {
+            let top = std::mem::take(&mut *self.top.borrow_mut());
+            if !top.is_empty() {
+                self.tables.top_given.extend(top.into_entries());
+                self.tables.top_given_any.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if !self.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
+            self.spill_run_chain();
             return;
         }
+        let Some(key) = self.kept else {
+            self.spill_run_chain();
+            return;
+        };
         let chain = std::mem::take(&mut *self.chain.borrow_mut());
         if self.gave_up.get() || self.memo_len.get() == 0 && self.sums.borrow().is_empty() && chain.is_empty() {
             return;
@@ -1178,6 +1209,27 @@ impl Drop for Kernel<'_> {
                 <= KEPT_CHAIN_CELLS
         {
             shared.chain.extend(chain.into_entries());
+        }
+    }
+}
+
+impl Kernel<'_> {
+    /// Leaves the chained cells this kernel worked out to the later blocks
+    /// of its consolidation (`KernelTables::run_chain`), when it shares
+    /// them and did not give up. Room is taken only where all of them fit
+    /// (`KernelTables::run_chain_room` in all): a chain refused takes none.
+    fn spill_run_chain(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let most = self.tables.run_chain_room.load(Relaxed);
+        if self.gave_up.get() || most == 0 {
+            return;
+        }
+        let chain = std::mem::take(&mut *self.chain.borrow_mut());
+        let n = chain.len();
+        let room = |held: usize| (held + n <= most).then_some(held + n);
+        if n > 0 && self.tables.run_chain_len.try_update(Relaxed, Relaxed, room).is_ok() {
+            self.tables.run_chain.extend(chain.into_entries());
+            stats::bump(|s| s.kernel_run_chain_cells += n as u64);
         }
     }
 }
@@ -1388,11 +1440,13 @@ impl<'a> Kernel<'a> {
         let (memo, memo_len, sums): ([CellMap<f64>; 2], usize, CellMap<f64>) = Default::default();
         // (The clock starts past 0 when cells are remembered: they are looked up.)
         let given = tables.top_given_any.load(std::sync::atomic::Ordering::Relaxed);
-        let reads = u64::from(shared.is_some() || kept_leaves.is_some() || given);
+        let has_run_chain = tables.run_chain_len.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let reads = u64::from(shared.is_some() || kept_leaves.is_some() || given || has_run_chain);
         Kernel {
             kept,
             shared,
             kept_hits: Cell::new(0),
+            run_chain_hits: Cell::new(0),
             kept_leaves,
             top: Default::default(),
             tables,
@@ -1709,7 +1763,17 @@ impl<'a> Kernel<'a> {
             let memo = self.memo.borrow();
             let key = self.tables.cell_key(coords);
             let found = if s.chained {
-                self.chain.borrow().get(&key).or_else(|| self.shared_hit(|s| s.chain.get(&key)))
+                self.chain
+                    .borrow()
+                    .get(&key)
+                    .or_else(|| {
+                        let v = (self.tables.run_chain_len.load(std::sync::atomic::Ordering::Relaxed) > 0)
+                            .then(|| self.tables.run_chain.get(&key))
+                            .flatten();
+                        self.run_chain_hits.set(self.run_chain_hits.get() + u64::from(v.is_some()));
+                        v
+                    })
+                    .or_else(|| self.shared_hit(|s| s.chain.get(&key)))
             } else {
                 None
             };
@@ -2242,227 +2306,4 @@ pub(super) fn dimensions_named(text: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Totals asked for together are read in boxes they about fill: a
-    /// month's totals of every material and plant, and the few a later
-    /// month asked for, are two boxes, not one of both months.
-    #[test]
-    fn what_is_asked_for_is_read_in_boxes_it_fills() {
-        let mut cells: Vec<Vec<ElementId>> = Vec::new();
-        for material in 0..100 {
-            for plant in 0..12 {
-                cells.push(vec![7, material, plant, 5]);
-            }
-        }
-        for material in 0..70 {
-            cells.push(vec![7, material, 3, 9]);
-        }
-        let all: Vec<&[ElementId]> = cells.iter().map(|c| &c[..]).collect();
-        let groups = boxes(all.clone(), 0);
-        let mut sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
-        sizes.sort_unstable();
-        assert_eq!(sizes, [70, 1_200]);
-        assert!(groups.iter().all(|g| g.iter().all(|c| c[3] == g[0][3])), "a month a box");
-        // Every cell once, in one group or another.
-        let mut seen: Vec<&[ElementId]> = groups.into_iter().flatten().collect();
-        seen.sort_unstable();
-        let mut want = all;
-        want.sort_unstable();
-        assert_eq!(seen, want);
-        // A box that is full, or a handful of cells, is left as it is.
-        let full: Vec<&[ElementId]> = cells[..1_200].iter().map(|c| &c[..]).collect();
-        assert_eq!(boxes(full, 0).len(), 1);
-        let few: Vec<&[ElementId]> = [&cells[0][..], &cells[1_250][..]].to_vec();
-        assert_eq!(boxes(few, 0).len(), 1);
-        assert!(boxes(Vec::new(), 0).is_empty());
-    }
-
-    /// Cells asked for in one box are read in parts of at most
-    /// `FETCH_CELLS`, in order, every cell once (8.3 million band totals
-    /// in one read held 2.3 GB of tables of them at once).
-    #[test]
-    fn what_is_asked_for_is_read_in_parts_of_at_most_fetch_cells() {
-        let n = FETCH_CELLS + FETCH_CELLS / 2;
-        let cells: Vec<[ElementId; 2]> = (0..n as u32).map(|i| [i % 1000, i / 1000]).collect();
-        let all: Vec<&[ElementId]> = cells.iter().map(|c| &c[..]).collect();
-        let groups = fetch_groups(all.clone());
-        let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
-        assert_eq!(sizes, [FETCH_CELLS, FETCH_CELLS / 2]);
-        let back: Vec<&[ElementId]> = groups.into_iter().flatten().collect();
-        assert_eq!(back, all, "in order, every cell once");
-        let few: Vec<&[ElementId]> = all[..10].to_vec();
-        assert_eq!(fetch_groups(few).len(), 1);
-        // A read's tables are of a quarter of a million cells at most (in
-        // parts of a million, a year of balances peaked 90 MB higher).
-        assert!(FETCH_CELLS <= 1 << 18 && !keeps_slices(FETCH_CELLS));
-        assert!(keeps_slices(10) && keeps_slices(FETCH_KEPT_CELLS) && !keeps_slices(FETCH_KEPT_CELLS + 1));
-    }
-
-    /// A balance carried forward, asked for at one month and then at the
-    /// next: the second finds every item's opening of the months before
-    /// kept, though the first worked out more cells than a cube keeps (it
-    /// left nothing then, and the second walked every item's chain back
-    /// to the first month again).
-    #[test]
-    fn the_cells_of_a_chain_are_kept_when_the_others_are_too_many() {
-        use crate::{CellWrite, Database, DatabaseConfig, ElementSpec, ElementType, Op};
-        let dir = tempfile::tempdir().unwrap();
-        let mut c = DatabaseConfig::in_dir("Chain", dir.path());
-        c.storage.sync_mode = crate::config::SyncMode::Never;
-        let db = Database::open(c).unwrap();
-        let add = |d: &str, n: &str, t| Op::AddElement {
-            dimension: d.into(),
-            hierarchy: String::new(),
-            name: n.into(),
-            element_type: t,
-        };
-        let (items, months) = (400usize, 12usize);
-        let mut ops = vec![
-            Op::CreateDimension { name: "Item".into() },
-            Op::CreateDimension { name: "Month".into() },
-            Op::CreateDimension { name: "Figure".into() },
-            add("Item", "All", ElementType::Consolidated),
-        ];
-        for i in 0..items {
-            ops.push(add("Item", &format!("i{i}"), ElementType::Numeric));
-            ops.push(Op::AddEdge {
-                dimension: "Item".into(),
-                hierarchy: String::new(),
-                parent: "All".into(),
-                child: format!("i{i}"),
-                weight: 1.0,
-            });
-        }
-        for m in 1..=months {
-            ops.push(add("Month", &format!("m{m}"), ElementType::Numeric));
-        }
-        for f in ["add", "open", "close"] {
-            ops.push(add("Figure", f, ElementType::Numeric));
-        }
-        ops.push(Op::CreateCube {
-            name: "Stock".into(),
-            dimensions: vec!["Item".into(), "Month".into(), "Figure".into()],
-        });
-        db.execute(ops).unwrap();
-        {
-            let model = db.model();
-            let cube = model.cube("Stock").unwrap();
-            let mut cells = Vec::new();
-            for i in 0..items {
-                for m in 1..=months {
-                    let at = [ElementSpec::new(format!("i{i}")), ElementSpec::new(format!("m{m}")), "add".into()];
-                    cells.push(CellWrite { coords: model.resolve(cube, &at).unwrap(), value: ((i + m) as f64).into() });
-                }
-            }
-            db.execute(vec![Op::WriteCells { cube: "Stock".into(), cells }]).unwrap();
-        }
-        db.execute(vec![Op::SetRules {
-            cube: "Stock".into(),
-            rules: Some(
-                "['open'] = N: IF(DIMIX('Month', !Month) = 1, 0, DB('Stock', !Item, DIMNM('Month', DIMIX('Month', !Month) - 1), 'close'));\n\
-                 ['close'] = N: ROUNDP(['open'] + ['add'], 2);"
-                    .into(),
-            ),
-        }])
-        .unwrap();
-        // (A query: read at a snapshot, which is when a cube keeps cells.)
-        let close = |m: usize| {
-            let q = format!("SELECT {{[Figure].[Figure].[close]}} ON 0 FROM [Stock] WHERE ([Item].[Item].[All], [Month].[Month].[m{m}])");
-            let q = crate::mdx::parse_query(&q).unwrap();
-            let r =
-                crate::mdx::execute(&db.model(), &q, crate::mdx::MdxOptions::default(), &crate::mdx::AllowAll).unwrap();
-            match r.cells.at(0).value {
-                crate::CellValue::Number(n) => n,
-                ref other => panic!("{other:?}"),
-            }
-        };
-        let through = |m: usize| (0..items).map(|i| (1..=m).map(|k| (i + k) as f64).sum::<f64>()).sum::<f64>();
-        // Eleven months of 400 items: 8,800 cells worked out, of the 1,024 kept here.
-        assert_eq!(close(11), through(11));
-        let _ = stats::take();
-        assert_eq!(close(12), through(12));
-        let s = stats::take();
-        assert!(s.kernel_kept_hits >= items as u64, "{s:?}");
-        // Kept by addresses packed into 64 bits (the cube's ids fit them).
-        let model = db.model();
-        let (packed, wide) = model.cube("Stock").unwrap().with_kernel_cells(|slot| {
-            let kept = slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).unwrap();
-            let count = |f: fn(&CellMap<f64>) -> usize| kept.chain.0.iter().map(|m| f(&m.read())).sum::<usize>();
-            (count(|m| m.packed.len()), count(|m| m.wide.len()))
-        });
-        assert!(packed >= items && wide == 0, "{packed} packed, {wide} not");
-    }
-
-    /// A closing balance that adds the month's movements to its opening,
-    /// which reads the closing of the month before by name, is a link of the
-    /// chain as the opening is: both are kept apart. What only reads the
-    /// chain (a flag on the closing) or what the chain only reads (a bill,
-    /// read by name a month later) is not.
-    #[test]
-    fn the_statements_on_the_way_round_a_chain_are_chained() {
-        use crate::{Database, DatabaseConfig, ElementType, Op};
-        let dir = tempfile::tempdir().unwrap();
-        let mut c = DatabaseConfig::in_dir("Chained", dir.path());
-        c.storage.sync_mode = crate::config::SyncMode::Never;
-        let db = Database::open(c).unwrap();
-        let add = |d: &str, n: &str| Op::AddElement {
-            dimension: d.into(),
-            hierarchy: String::new(),
-            name: n.into(),
-            element_type: ElementType::Numeric,
-        };
-        let mut ops = vec![
-            Op::CreateDimension { name: "Item".into() },
-            Op::CreateDimension { name: "Month".into() },
-            Op::CreateDimension { name: "Figure".into() },
-            add("Item", "i0"),
-        ];
-        for m in ["m1", "m2", "m3"] {
-            ops.push(add("Month", m));
-        }
-        for f in ["open", "add", "bill", "paid", "close", "flag"] {
-            ops.push(add("Figure", f));
-        }
-        ops.push(Op::CreateCube {
-            name: "Ledger".into(),
-            dimensions: vec!["Item".into(), "Month".into(), "Figure".into()],
-        });
-        db.execute(ops).unwrap();
-        let model = db.model();
-        let cube = model.cube("Ledger").unwrap();
-        let rules = "['open'] = N: IF(DIMIX('Month', !Month) = 1, 0, DB('Ledger', !Item, DIMNM('Month', DIMIX('Month', !Month) - 1), 'close'));
-                     ['bill'] = N: ['add'] * 2;
-                     ['paid'] = N: IF(DIMIX('Month', !Month) = 1, 0, DB('Ledger', !Item, DIMNM('Month', DIMIX('Month', !Month) - 1), 'bill'));
-                     ['close'] = N: ['open'] + ['bill'] - ['paid'];
-                     ['flag'] = N: IF(['close'] > 10, 1, 0);";
-        let compiled = crate::rules::compile(rules, &model, cube).unwrap();
-        let chained: Vec<bool> = compiled.statements.iter().map(|s| s.chained).collect();
-        assert_eq!(chained, [true, false, true, true, false], "open, bill, paid, close, flag");
-    }
-
-    /// Packed addresses and the others are kept apart and found again.
-    #[test]
-    fn cell_maps_keep_packed_and_wide_addresses_apart() {
-        let mut m: CellMap<f64> = CellMap::default();
-        m.insert(CellKey::Packed(7), 1.0);
-        m.insert(CellKey::Wide(MemoKey::of(&[7])), 2.0);
-        m.insert(CellKey::Wide(MemoKey::of(&[1, 2, 3, 4, 5, 6, 7])), 3.0);
-        assert_eq!(m.len(), 3);
-        assert_eq!(m.get(&CellKey::Packed(7)), Some(1.0));
-        assert_eq!(m.get(&CellKey::Wide(MemoKey::of(&[7]))), Some(2.0));
-        assert!(m.contains(&CellKey::Wide(MemoKey::of(&[1, 2, 3, 4, 5, 6, 7]))));
-        assert!(!m.contains(&CellKey::Packed(8)));
-        m.insert(CellKey::Packed(7), 4.0);
-        assert_eq!((m.len(), m.get(&CellKey::Packed(7))), (3, Some(4.0)));
-        let shards = kept::Shards::new();
-        shards.extend(m.clone().into_entries());
-        assert_eq!(shards.get(&CellKey::Packed(7)), Some(4.0));
-        assert_eq!(shards.get(&CellKey::Wide(MemoKey::of(&[1, 2, 3, 4, 5, 6, 7]))), Some(3.0));
-        assert_eq!(shards.0.iter().map(|s| s.read().len()).sum::<usize>(), 3);
-        assert!(m.bytes(7) > m.bytes(1), "a key of seven positions is on the heap");
-        m.clear();
-        assert!(m.is_empty() && m.get(&CellKey::Packed(7)).is_none());
-    }
-}
+mod tests;

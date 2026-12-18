@@ -360,6 +360,41 @@ impl KeySet {
         }
     }
 
+    /// A hash of key `i` over the positions whose bit is not set in `skip`
+    /// (see `compile::Series`): keys equal at those positions hash alike,
+    /// whatever they hold at the others. Compared only between keys of one
+    /// set (flat and packed keys of the same address hash apart). The work
+    /// split of a consolidation's leaves keeps the keys of one series
+    /// together by it; values never depend on it.
+    #[inline]
+    pub(crate) fn series_hash(&self, i: usize, skip: u64) -> u64 {
+        let kept = |p: usize| p >= 64 || skip & (1 << p) == 0;
+        match &self.keys {
+            Keys::Flat(flat) => {
+                let k = &flat[i * self.arity..(i + 1) * self.arity];
+                let mut h = 0x517c_c1b7_2722_0a95u64;
+                for (p, &e) in k.iter().enumerate() {
+                    if kept(p) {
+                        h = h.wrapping_add(u64::from(e)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    }
+                }
+                h ^ (h >> 32)
+            }
+            Keys::Packed(packing, keys) => {
+                let mut mask = !0u128;
+                for (p, (shift, bits)) in packing.fields.iter().enumerate() {
+                    if !kept(p) && *bits > 0 {
+                        mask &= !((u128::MAX >> (128 - bits)) << shift);
+                    }
+                }
+                let masked = keys[i] & mask;
+                let mut h = (masked as u64) ^ ((masked >> 64) as u64).rotate_left(29);
+                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^ (h >> 32)
+            }
+        }
+    }
+
     /// Keeps the listed addresses `f` accepts (the order is kept).
     pub(crate) fn retain(&mut self, mut f: impl FnMut(&[ElementId]) -> bool) {
         let a = self.arity;
@@ -955,6 +990,7 @@ fn sort_dedup(arity: usize, mut flat: Vec<ElementId>) -> Keys {
     if strictly_sorted {
         return settle(arity, Keys::Flat(flat));
     }
+    super::stats::bump(|s| s.listings_sorted += 1);
     if arity <= 4 {
         // Packed: position p in bits 32p.., so u128 order is the store's order.
         let mut packed: Vec<u128> = flat
@@ -1183,5 +1219,88 @@ mod tests {
         assert_eq!(unique.len(), cells.len());
         // Each box in the store's order (the first position turns fastest).
         assert!(cells[..6].windows(2).all(|w| key_cmp(&w[0], &w[1]) == Ordering::Less));
+    }
+
+    /// Keys of arity `arity` over small ids, many enough to be kept
+    /// packed from arity 5 (`packed`), as a set.
+    fn series_keys(arity: usize, packed: bool) -> KeySet {
+        let n = if packed { PACK_FROM + 999 } else { 3000 };
+        let mut flat = Vec::with_capacity(n * arity);
+        for k in 0..n as u32 {
+            let mut x = k;
+            for p in 0..arity {
+                // Position p over 3 + 2p ids: every combination, in turn.
+                let m = 3 + 2 * p as u32;
+                flat.push(if p + 1 == arity { x } else { x % m });
+                x /= m;
+            }
+        }
+        KeySet::from_flat(arity, flat)
+    }
+
+    /// The series hash is the same for keys equal outside the skipped
+    /// positions (whatever the period and the measure there), for flat and
+    /// packed keys, skipping one position, several, the first and the last;
+    /// and keys of different series hash apart all but rarely.
+    #[test]
+    fn series_hash_is_one_per_series_and_tells_series_apart() {
+        for arity in 2..=8 {
+            let packed_too: &[bool] = if packs(arity) { &[false, true] } else { &[false] };
+            for &packed in packed_too {
+                let keys = series_keys(arity, packed);
+                assert_eq!(matches!(keys.keys, Keys::Packed(..)), packed, "arity {arity}");
+                let skips: Vec<u64> = vec![1, 1 << (arity - 1), 1 | 1 << (arity - 1), 0b10 | 1 << (arity - 1), 0b11];
+                // (Every position skipped: one series, nothing to tell apart.)
+                for skip in skips.into_iter().filter(|s| (0..arity).any(|p| s & (1 << p) == 0)) {
+                    let id = |k: &[ElementId]| -> Vec<ElementId> {
+                        k.iter().enumerate().filter(|(p, _)| skip & (1 << p) == 0).map(|(_, e)| *e).collect()
+                    };
+                    let mut by_series: std::collections::HashMap<Vec<ElementId>, u64> = Default::default();
+                    let mut hashes: std::collections::HashMap<u64, Vec<ElementId>> = Default::default();
+                    let mut clashes = 0;
+                    for i in 0..keys.len() {
+                        let k = keys.key(i);
+                        let h = keys.series_hash(i, skip);
+                        let series = id(&k);
+                        assert_eq!(
+                            *by_series.entry(series.clone()).or_insert(h),
+                            h,
+                            "arity {arity} skip {skip:#b} {k:?}"
+                        );
+                        if let Some(other) = hashes.insert(h, series.clone()) {
+                            clashes += usize::from(other != series);
+                        }
+                    }
+                    assert!(by_series.len() > 1, "arity {arity} skip {skip:#b}");
+                    assert!(
+                        clashes * 100 <= by_series.len(),
+                        "arity {arity} skip {skip:#b}: {clashes} of {}",
+                        by_series.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A key's series hash ignores the skipped positions alone: changing
+    /// the period or the measure of a key keeps it, changing anything else
+    /// (the item) changes it; with nothing skipped every key is a series.
+    #[test]
+    fn series_hash_follows_the_positions_kept_alone() {
+        let flat = vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 2, 0, 1];
+        let keys = KeySet::from_flat(3, flat);
+        let h = |i: usize, skip: u64| keys.series_hash(i, skip);
+        // (0,0,0) (1,0,0) (0,1,0) (0,0,1) (1,1,1) (2,0,1) in key order:
+        let at = |k: [ElementId; 3]| (0..keys.len()).find(|i| *keys.key(*i) == k).unwrap();
+        // Period at 0 and measure at 2 skipped: the item at 1 decides.
+        let skip = 0b101;
+        assert_eq!(h(at([0, 0, 0]), skip), h(at([1, 0, 0]), skip));
+        assert_eq!(h(at([0, 0, 0]), skip), h(at([2, 0, 1]), skip));
+        assert_ne!(h(at([0, 0, 0]), skip), h(at([0, 1, 0]), skip));
+        // Nothing skipped: every key apart.
+        let all: std::collections::HashSet<u64> = (0..keys.len()).map(|i| h(i, 0)).collect();
+        assert_eq!(all.len(), keys.len());
+        // Positions past the arity (or past 64) skip nothing.
+        assert_eq!(h(at([0, 1, 0]), 0b101 | 1 << 40), h(at([0, 1, 0]), 0b101));
     }
 }
