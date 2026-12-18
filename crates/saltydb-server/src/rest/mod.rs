@@ -1146,7 +1146,7 @@ fn model_props(model: &Model, node: &Node, props: &mut Map<String, Value>) {
             );
         }
         Node::Cell(cs, i) if props.contains_key("HasDrillthrough") => {
-            let has = cs.cells.read().get(*i).is_some_and(|c| has_drillthrough(model, cs, c.coords.as_deref()));
+            let has = has_drillthrough(model, cs, cs.cells.read().coords(*i));
             props.insert("HasDrillthrough".into(), has.into());
         }
         _ => {}
@@ -1156,7 +1156,7 @@ fn model_props(model: &Model, node: &Node, props: &mut Map<String, Value>) {
 /// Whether a cell of a cellset has a drill whose process exists.
 fn has_drillthrough(model: &Model, cs: &crate::cellset::Cellset, coords: Option<&[ElementId]>) -> bool {
     match (&cs.database, coords, model.cube(&cs.cube)) {
-        (None, Some(coords), Ok(cube)) => !saltydb_core::drill::scripts(model, cube, coords).is_empty(),
+        (None, Some(coords), Ok(cube)) => saltydb_core::drill::has_scripts(model, cube, coords),
         _ => false,
     }
 }

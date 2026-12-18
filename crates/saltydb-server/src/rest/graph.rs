@@ -1315,6 +1315,14 @@ impl Target for FilterNode<'_> {
                 return Some((hier(d, h).index_of(*id).unwrap_or(0) + 1).into());
             }
         }
+        // Whether a cell has a drill is asked of the model, as where the
+        // cell is shown (its properties have it false: see `model_props`).
+        if let (Node::Cell(cs, i), [name]) = (&self.node, path) {
+            if name.eq_ignore_ascii_case("HasDrillthrough") {
+                let cells = cs.cells.read();
+                return Some(super::has_drillthrough(self.model, cs, cells.coords(*i)).into());
+            }
+        }
         // A member's level: `Level/Number` (its depth), `Level/Name`.
         if let (Node::Member(m, _), [level, part]) = (&self.node, path) {
             if level.eq_ignore_ascii_case("Level") {
