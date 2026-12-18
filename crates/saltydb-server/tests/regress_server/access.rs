@@ -331,7 +331,7 @@ fn a_sandbox_write_is_checked_as_a_write_to_the_cube() {
     assert!(none.status >= 400, "{} {}", none.status, none.text);
 }
 
-/// Regression [Sec-S1]: drill-through endpoints enforce `}ProcessSecurity`,
+/// Drill-through endpoints enforce `}ProcessSecurity`,
 /// reject non-`}Drill_` processes on unbound actions, and hide drill scripts
 /// on cells masked by `}CellSecurity`.
 #[test]
@@ -437,9 +437,10 @@ fn drill_through_respects_process_and_cell_security() {
     assert_eq!(exec1.status, 201, "{}", exec1.text);
 }
 
-/// Regression [Sec-S2]: converting a dynamic subset to static (via `PATCH`
-/// with `Elements@odata.bind` or `DELETE .../Elements(...)`) evaluates MDX
-/// under the caller's security filter instead of `AllowAll`.
+/// Converting a private dynamic subset to static (via `PATCH` with
+/// `Elements@odata.bind` or `DELETE .../Elements(...)`) evaluates its
+/// expression under the caller's security: no cube, cell or element the
+/// caller may not read shows through the list it becomes.
 #[test]
 fn dynamic_subset_materialization_respects_cube_cell_and_element_security() {
     let s = guarded();
@@ -525,6 +526,55 @@ fn dynamic_subset_materialization_respects_cube_cell_and_element_security() {
     let elems: Vec<&str> = got.body["Elements"].as_array().unwrap().iter().filter_map(|e| e["Name"].as_str()).collect();
     assert!(!elems.contains(&"b"), "leaked hidden element 'b' via DELETE materialization: {elems:?}");
     assert_eq!(elems, vec!["a"]);
+}
+
+/// A public dynamic subset made a list by a data administrator under
+/// element security (by `DELETE` of one of its elements, or by binding
+/// elements to it) keeps the members that administrator cannot see: the
+/// subset is shared, and they were dropped for everyone. A cell its
+/// expression reads through an element hidden from the administrator is
+/// still empty to it: the list tells nothing of that cell.
+#[test]
+fn a_public_subset_made_a_list_keeps_the_members_its_writer_cannot_see() {
+    let s = guarded();
+    add_user(&s, "da", &["DataAdmin", "G1"]);
+    admin(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("b", "v", 555));
+    sec_cube(&s, "}ElementSecurity_A", &["A", "}Groups"]);
+    right(&s, "}ElementSecurity_A", "a", "G1", "READ");
+    right(&s, "}ElementSecurity_A", "c", "G1", "READ");
+    // ("b" is NONE for G1.)
+    let h = "Dimensions('A')/Hierarchies('A')";
+    let names = |who: &str, subset: &str| -> Vec<String> {
+        let got = s.by(who, "GET", &format!("{h}/Subsets('{subset}')?$expand=Elements($select=Name)"), Value::Null);
+        assert_eq!(got.status, 200, "{}", got.text);
+        got.body["Elements"].as_array().unwrap().iter().filter_map(|e| e["Name"].as_str().map(String::from)).collect()
+    };
+    for name in ["by delete", "by bind"] {
+        admin(&s, "POST", &format!("{h}/Subsets"), json!({ "Name": name, "Expression": "{[A].[A].Members}" }));
+    }
+    let every = names("Admin", "by delete");
+    assert!(every.iter().any(|e| e == "b") && every.iter().any(|e| e == "c"), "{every:?}");
+
+    let del = s.by("da", "DELETE", &format!("{h}/Subsets('by delete')/Elements('c')"), Value::Null);
+    assert_eq!(del.status, 204, "{}", del.text);
+    let without_c: Vec<String> = every.iter().filter(|e| *e != "c").cloned().collect();
+    assert_eq!(names("Admin", "by delete"), without_c, "the members da cannot see stay");
+    assert!(!names("da", "by delete").iter().any(|e| e == "b"), "da is still not sent b");
+
+    let bind = s.by("da", "PATCH", &format!("{h}/Subsets('by bind')"), json!({ "Elements@odata.bind": [] }));
+    assert_eq!(bind.status, 200, "{}", bind.text);
+    assert_eq!(names("Admin", "by bind"), every, "the members da cannot see stay");
+
+    admin(
+        &s,
+        "POST",
+        &format!("{h}/Subsets"),
+        json!({ "Name": "probe", "Expression": "Filter({[A].[A].[a]}, [C].([A].[A].[b], [M].[M].[v]) > 100)" }),
+    );
+    assert_eq!(names("Admin", "probe"), ["a"]);
+    let bind = s.by("da", "PATCH", &format!("{h}/Subsets('probe')"), json!({ "Elements@odata.bind": [] }));
+    assert_eq!(bind.status, 200, "{}", bind.text);
+    assert_eq!(names("Admin", "probe"), Vec::<String>::new(), "b's cell is empty to da");
 }
 
 /// A document upload (`Contents('Blobs')/Contents('<id>')/Content`) is

@@ -1726,7 +1726,7 @@ mod tests {
         assert!(!verify_password("not a hash", "s3cret") && !verify_password("", ""));
     }
 
-    /// Regression [Sec-S7]: Basic sign-in spends a password check
+    /// Basic sign-in spends a password check
     /// (`spend_a_check`) for a disabled account and for one without a
     /// password (single sign-on), as for a wrong password of an account
     /// that has one and for a user who is not there, so the time of the

@@ -55,7 +55,7 @@ fn notes_go_with_what_they_are_about() {
     assert_eq!(s.get("Annotations/$count").text, "0");
 }
 
-/// Regression [Sec-S4]: annotations obey `}ElementSecurity`, `}CellSecurity`,
+/// Annotations obey `}ElementSecurity`, `}CellSecurity`,
 /// and `ReadOnlyUser` in `}ClientProperties`.
 #[test]
 fn notes_respect_element_cell_security_and_read_only_users() {

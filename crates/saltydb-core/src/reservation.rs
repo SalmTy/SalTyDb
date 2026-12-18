@@ -206,7 +206,11 @@ enum DimCover<'a> {
 enum Within {
     Nothing,
     One(ElementId),
-    Many(rustc_hash::FxHashSet<ElementId>),
+    /// A consolidation: an element is covered when it is the consolidation
+    /// or beneath it, found by walking up from the element (no set of its
+    /// descendants is built: a reservation on a total over a million leaves
+    /// would hold them all, once per reservation, for every write).
+    Under(ElementId),
 }
 
 impl<'a> DimCover<'a> {
@@ -217,16 +221,7 @@ impl<'a> DimCover<'a> {
         let home = d.default_hierarchy();
         let within = match home.map(|h| (h, d.lookup_in(h, a))) {
             Some((h, Ok(id))) if h.children(id).is_empty() => Within::One(id),
-            Some((h, Ok(id))) => {
-                let mut set = rustc_hash::FxHashSet::default();
-                let mut stack = vec![id];
-                while let Some(cur) = stack.pop() {
-                    if set.insert(cur) {
-                        stack.extend(h.children(cur).iter().map(|&(child, _)| child));
-                    }
-                }
-                Within::Many(set)
-            }
+            Some((_, Ok(id))) => Within::Under(id),
             _ => Within::Nothing,
         };
         DimCover::Element { d, home, within, name: a.to_string() }
@@ -240,7 +235,7 @@ impl<'a> DimCover<'a> {
                 Some(h) if h.contains(id) => match within {
                     Within::Nothing => false,
                     Within::One(e) => *e == id,
-                    Within::Many(s) => s.contains(&id),
+                    Within::Under(e) => h.is_ancestor(*e, id),
                 },
                 // (An element outside the default hierarchy, rare in a write.)
                 _ => element_covers(d, name, d.element_name(id)),

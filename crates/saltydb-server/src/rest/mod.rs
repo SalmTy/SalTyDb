@@ -1898,7 +1898,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         }
     }
     if req.method == "DELETE" {
-        if let Some(reply) = delete_listed_element(db, svc, &model, &segs)? {
+        if let Some(reply) = writes::delete_listed_element(db, svc, &model, &segs)? {
             return Ok(reply);
         }
     }
@@ -2057,95 +2057,6 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         }
         (m, _) => Err(Reply::error(405, "278", format!("This resource does not take {m} requests."))),
     }
-}
-
-/// `DELETE` of the elements a subset lists: `Subsets('s')/Elements('e')`
-/// (with `/$ref` or without) takes the element out of the subset, as on
-/// the reference server, never out of its dimension; `Elements/$ref` takes
-/// out all of them. A subset of an expression
-/// is a list of its members from then on. `None`: not such a request.
-fn delete_listed_element(db: &mut dyn Backend, svc: &Services, model: &Model, segs: &[Segment]) -> R<Option<Reply>> {
-    let by_ref = segs.last().is_some_and(|s| s.name == "$ref" && s.key.is_none());
-    let segs = &segs[..segs.len() - usize::from(by_ref)];
-    let Some((last, parent)) = segs.split_last() else { return Ok(None) };
-    if !last.name.eq_ignore_ascii_case("Elements") || parent.is_empty() {
-        return Ok(None);
-    }
-    let Target2::Entity(of) = resolve(model, svc, parent)? else { return Ok(None) };
-    let (d, h, s, owner) = match of {
-        Node::Subset(d, h, s, owner @ (SubsetOwner::Public | SubsetOwner::Private)) => (d, h, s, owner),
-        Node::Hierarchy(..) if !by_ref => return Ok(None),
-        // (An element is deleted from its hierarchy alone.)
-        _ => return Err(Reply::error(405, "278", "This resource does not take DELETE requests.")),
-    };
-    let hh = hier(&d, &h);
-    let listed: Vec<String> = match &s.expression {
-        None => s.elements.clone(),
-        Some(e) => {
-            let p = principal();
-            let filter = saltydb_core::security::ElementFilter::new(model, &p);
-            let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
-            saltydb_core::mdx::execute_set_with(model, e, svc.mdx, &filter, source)?
-                .tuples
-                .iter()
-                .filter_map(|t| t.first().map(|m| m.name.to_string()))
-                .collect()
-        }
-    };
-    let named = |name: &str| -> R<saltydb_core::ElementId> {
-        d.lookup_in(hh, name).map_err(|_| Reply::from(Error::not_found("Element", name.to_string())))
-    };
-    let out = match &last.key {
-        Some(Key::Single(name)) => Some(named(name)?),
-        Some(_) => return Err(bad_request("an element is named by its name")),
-        None if !by_ref => return Ok(None),
-        // (`?$id=` too: the reference server takes them all out then.)
-        None => None,
-    };
-    let elements: Vec<String> = match out {
-        None => Vec::new(),
-        Some(id) => {
-            let kept: Vec<String> = listed.iter().filter(|e| d.lookup_in(hh, e).ok() != Some(id)).cloned().collect();
-            if kept.len() == listed.len() {
-                return Err(Error::not_found("Element", d.element_name(id).to_string()).into());
-            }
-            kept
-        }
-    };
-    let (dimension, hierarchy, name) = (d.name().to_string(), hh.name().to_string(), s.name.clone());
-    // A static subset: the element (or all of them) taken out of the subset
-    // as the catalog holds it when the change lands. (The list made here,
-    // from this node's copy, dropped what others added meanwhile.) A
-    // dynamic one becomes the list of what it holds here, less the element.
-    if s.expression.is_none() {
-        let elements = out.map(|id| vec![d.element_name(id).to_string()]);
-        db.execute(vec![match owner {
-            SubsetOwner::Private => {
-                Op::RemovePrivateSubsetElements { user: principal().user.clone(), dimension, hierarchy, name, elements }
-            }
-            _ => Op::RemoveSubsetElements { dimension, hierarchy, name, elements, at: None },
-        }])?;
-        return Ok(Some(Reply::no_content()));
-    }
-    db.execute(match owner {
-        SubsetOwner::Private => {
-            let user = principal().user.clone();
-            vec![
-                Op::DeletePrivateSubset {
-                    user: user.clone(),
-                    dimension: dimension.clone(),
-                    hierarchy: hierarchy.clone(),
-                    name: name.clone(),
-                },
-                Op::CreatePrivateSubset { user, dimension, hierarchy, name, expression: None, elements },
-            ]
-        }
-        _ => vec![
-            Op::DeleteSubset { dimension: dimension.clone(), hierarchy: hierarchy.clone(), name: name.clone() },
-            Op::CreateSubset { dimension, hierarchy, name, expression: None, elements },
-        ],
-    })?;
-    Ok(Some(Reply::no_content()))
 }
 
 /// A collection read: counted, streamed, or a page of it.

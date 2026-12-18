@@ -38,6 +38,8 @@ pub(crate) fn cell_readable(
     cube: &saltydb_core::Cube,
     coords: &[saltydb_core::ElementId],
 ) -> bool {
+    #[cfg(test)]
+    tests::READABLE_ASKED.with(|n| n.set(n.get() + 1));
     if p.admin {
         return true;
     }
@@ -74,21 +76,28 @@ fn may_run(model: &saltydb_core::Model, p: &saltydb_core::security::Principal, p
 
 /// The drill scripts on `cube` at `coords` that the current principal may see
 /// and execute (`READ` on the cell, its elements, and each `}Drill_<name>`
-/// process, see `may_run`).
+/// process, see `may_run`). The scripts are looked up first: a cell
+/// with none (every cell of a cube without drill rules) costs no security
+/// lookup, which for a restricted user means the cube's, each element's
+/// and the cell security cube's, per cell of a cellset.
 pub(crate) fn allowed_scripts(
     model: &saltydb_core::Model,
     cube: &saltydb_core::Cube,
     coords: &[saltydb_core::ElementId],
     hidden: bool,
 ) -> Vec<drill::Script> {
-    let p = principal();
-    if hidden || !cell_readable(model, &p, cube, coords) {
+    if hidden {
         return Vec::new();
     }
-    drill::scripts(model, cube, coords)
-        .into_iter()
-        .filter(|s| may_run(model, &p, &format!("{}{}", drill::PROCESS_PREFIX, s.name)))
-        .collect()
+    let scripts = drill::scripts(model, cube, coords);
+    if scripts.is_empty() {
+        return scripts;
+    }
+    let p = principal();
+    if !cell_readable(model, &p, cube, coords) {
+        return Vec::new();
+    }
+    scripts.into_iter().filter(|s| may_run(model, &p, &format!("{}{}", drill::PROCESS_PREFIX, s.name))).collect()
 }
 
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
@@ -245,4 +254,52 @@ fn reply(
 
 fn script_type(relational: bool) -> String {
     format!("#{}", crate::compat::type_name(if relational { "RelationalDrillthrough" } else { "CubeDrillthrough" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use saltydb_core::{Database, DatabaseConfig, ElementType, Op};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many times `cell_readable` was asked on this thread.
+        pub(super) static READABLE_ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A cell of a cube without drill rules has no drill scripts, and
+    /// telling so asks no security of the cell (a restricted user's
+    /// HasDrillthrough over a large cellset paid the cube's, each element's
+    /// and the cell security lookups for every cell, to find no script).
+    #[test]
+    fn a_cell_without_drill_rules_asks_no_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(DatabaseConfig::in_dir("D", dir.path())).unwrap();
+        let add = |dim: &str, name: &str| Op::AddElement {
+            dimension: dim.into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: ElementType::Numeric,
+        };
+        db.execute(vec![
+            Op::CreateDimension { name: "Store".into() },
+            add("Store", "s1"),
+            add("Store", "s2"),
+            Op::CreateDimension { name: "Hour".into() },
+            add("Hour", "h9"),
+            Op::CreateCube { name: "Footfall".into(), dimensions: vec!["Store".into(), "Hour".into()] },
+        ])
+        .unwrap();
+        let model = db.model();
+        let cube = model.cube("Footfall").unwrap();
+        let d = model.dimension("Store").unwrap();
+        let h = d.default_hierarchy().unwrap();
+        let hour = model.dimension("Hour").unwrap();
+        let h9 = hour.lookup_in(hour.default_hierarchy().unwrap(), "h9").unwrap();
+        READABLE_ASKED.with(|n| n.set(0));
+        for name in ["s1", "s2"] {
+            let id = d.lookup_in(h, name).unwrap();
+            assert!(super::allowed_scripts(&model, cube, &[id, h9], false).is_empty());
+        }
+        assert_eq!(READABLE_ASKED.with(Cell::get), 0, "security asked for cells that have no drill script");
+    }
 }

@@ -221,7 +221,7 @@ fn keys_are_escaped() {
     assert_eq!(key("it's"), "('it''s')");
 }
 
-/// Regression [Bug-C2]: `Backend` decorators (`Secured` and `Sandboxed`)
+/// `Backend` decorators (`Secured` and `Sandboxed`)
 /// forward `sandbox()` and `session_subsets()` regardless of decorator order.
 #[test]
 fn backend_decorators_forward_sandbox_and_session_subsets() {

@@ -884,7 +884,8 @@ pub(super) fn patch_ops(
                             expression.take().filter(|_| !body.get("Expression").is_some_and(Value::is_string))
                         {
                             let p = principal();
-                            let filter = saltydb_core::security::ElementFilter::new(model, &p);
+                            let own = saltydb_core::security::ElementFilter::new(model, &p);
+                            let filter = listing_filter(owner, &own, model);
                             let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
                             let axis = saltydb_core::mdx::execute_set_with(model, &set, svc.mdx, &filter, source)?;
                             elements =
@@ -1006,4 +1007,163 @@ pub(crate) fn refuse_signs(name: &str) -> R<()> {
         return Err(Reply::error(400, "54", "The name is not valid."));
     }
     Ok(())
+}
+
+/// How a dynamic subset's expression is evaluated when the subset is made
+/// a list of its members (see `listing_filter`).
+pub(crate) struct ListingFilter<'f, 'a> {
+    own: &'f saltydb_core::security::ElementFilter<'a>,
+    model: &'a Model,
+    public: bool,
+}
+
+/// The filter a dynamic subset's expression is evaluated under when the
+/// subset is made a list of its members. A private subset: the caller's
+/// own security. A public one is shared: every member of its dimension
+/// may be in it (the members the caller cannot see stay in it for those
+/// who can; what anyone is sent of it is filtered when it is read), while
+/// a cell the expression reads is empty where the caller may not read it,
+/// by cube, cell or element security (so the list tells the caller
+/// nothing of a cell they cannot read).
+pub(crate) fn listing_filter<'f, 'a>(
+    owner: &SubsetOwner,
+    own: &'f saltydb_core::security::ElementFilter<'a>,
+    model: &'a Model,
+) -> ListingFilter<'f, 'a> {
+    ListingFilter { own, model, public: !matches!(owner, SubsetOwner::Private) }
+}
+
+impl ListingFilter<'_, '_> {
+    /// Whether one of the cell's elements is hidden from the caller.
+    fn hidden_element(&self, cube: &saltydb_core::Cube, coords: &[saltydb_core::ElementId]) -> bool {
+        use saltydb_core::mdx::MemberFilter;
+        let Ok(dims) = self.model.cube_dimensions(cube) else { return true };
+        dims.iter().zip(coords).any(|(d, &e)| !self.own.visible(d.name(), "", e))
+    }
+}
+
+impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
+    fn visible(&self, dimension: &str, hierarchy: &str, element: saltydb_core::ElementId) -> bool {
+        self.public || self.own.visible(dimension, hierarchy, element)
+    }
+    fn restricts_elements(&self) -> bool {
+        !self.public && self.own.restricts_elements()
+    }
+    fn restricts_dimension(&self, dimension: &str) -> bool {
+        !self.public && self.own.restricts_dimension(dimension)
+    }
+    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
+        self.own.private_subset(dimension, hierarchy, name)
+    }
+    fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
+        self.own.cube_readable(cube)
+    }
+    fn hides_cells(&self, cube: &saltydb_core::Cube) -> bool {
+        self.own.hides_cells(cube)
+            || (self.public
+                && self
+                    .model
+                    .cube_dimensions(cube)
+                    .map_or(true, |dims| dims.iter().any(|d| self.own.restricts_dimension(d.name()))))
+    }
+    fn user(&self) -> &str {
+        self.own.user()
+    }
+    fn cell_hidden(&self, cube: &saltydb_core::Cube, coords: &[saltydb_core::ElementId]) -> bool {
+        self.own.cell_hidden(cube, coords) || (self.public && self.hidden_element(cube, coords))
+    }
+}
+
+/// `DELETE` of the elements a subset lists: `Subsets('s')/Elements('e')`
+/// (with `/$ref` or without) takes the element out of the subset, as on
+/// the reference server, never out of its dimension; `Elements/$ref` takes
+/// out all of them. A subset of an expression
+/// is a list of its members from then on. `None`: not such a request.
+pub(super) fn delete_listed_element(
+    db: &mut dyn Backend,
+    svc: &Services,
+    model: &Model,
+    segs: &[Segment],
+) -> R<Option<Reply>> {
+    let by_ref = segs.last().is_some_and(|s| s.name == "$ref" && s.key.is_none());
+    let segs = &segs[..segs.len() - usize::from(by_ref)];
+    let Some((last, parent)) = segs.split_last() else { return Ok(None) };
+    if !last.name.eq_ignore_ascii_case("Elements") || parent.is_empty() {
+        return Ok(None);
+    }
+    let Target2::Entity(of) = resolve(model, svc, parent)? else { return Ok(None) };
+    let (d, h, s, owner) = match of {
+        Node::Subset(d, h, s, owner @ (SubsetOwner::Public | SubsetOwner::Private)) => (d, h, s, owner),
+        Node::Hierarchy(..) if !by_ref => return Ok(None),
+        // (An element is deleted from its hierarchy alone.)
+        _ => return Err(Reply::error(405, "278", "This resource does not take DELETE requests.")),
+    };
+    let hh = hier(&d, &h);
+    let listed: Vec<String> = match &s.expression {
+        None => s.elements.clone(),
+        Some(e) => {
+            let p = principal();
+            let own = saltydb_core::security::ElementFilter::new(model, &p);
+            let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
+            saltydb_core::mdx::execute_set_with(model, e, svc.mdx, &listing_filter(&owner, &own, model), source)?
+                .tuples
+                .iter()
+                .filter_map(|t| t.first().map(|m| m.name.to_string()))
+                .collect()
+        }
+    };
+    let named = |name: &str| -> R<saltydb_core::ElementId> {
+        d.lookup_in(hh, name).map_err(|_| Reply::from(Error::not_found("Element", name.to_string())))
+    };
+    let out = match &last.key {
+        Some(Key::Single(name)) => Some(named(name)?),
+        Some(_) => return Err(bad_request("an element is named by its name")),
+        None if !by_ref => return Ok(None),
+        // (`?$id=` too: the reference server takes them all out then.)
+        None => None,
+    };
+    let elements: Vec<String> = match out {
+        None => Vec::new(),
+        Some(id) => {
+            let kept: Vec<String> = listed.iter().filter(|e| d.lookup_in(hh, e).ok() != Some(id)).cloned().collect();
+            if kept.len() == listed.len() {
+                return Err(Error::not_found("Element", d.element_name(id).to_string()).into());
+            }
+            kept
+        }
+    };
+    let (dimension, hierarchy, name) = (d.name().to_string(), hh.name().to_string(), s.name.clone());
+    // A static subset: the element (or all of them) taken out of the subset
+    // as the catalog holds it when the change lands. (The list made here,
+    // from this node's copy, dropped what others added meanwhile.) A
+    // dynamic one becomes the list of what it holds here, less the element.
+    if s.expression.is_none() {
+        let elements = out.map(|id| vec![d.element_name(id).to_string()]);
+        db.execute(vec![match owner {
+            SubsetOwner::Private => {
+                Op::RemovePrivateSubsetElements { user: principal().user.clone(), dimension, hierarchy, name, elements }
+            }
+            _ => Op::RemoveSubsetElements { dimension, hierarchy, name, elements, at: None },
+        }])?;
+        return Ok(Some(Reply::no_content()));
+    }
+    db.execute(match owner {
+        SubsetOwner::Private => {
+            let user = principal().user.clone();
+            vec![
+                Op::DeletePrivateSubset {
+                    user: user.clone(),
+                    dimension: dimension.clone(),
+                    hierarchy: hierarchy.clone(),
+                    name: name.clone(),
+                },
+                Op::CreatePrivateSubset { user, dimension, hierarchy, name, expression: None, elements },
+            ]
+        }
+        _ => vec![
+            Op::DeleteSubset { dimension: dimension.clone(), hierarchy: hierarchy.clone(), name: name.clone() },
+            Op::CreateSubset { dimension, hierarchy, name, expression: None, elements },
+        ],
+    })?;
+    Ok(Some(Reply::no_content()))
 }

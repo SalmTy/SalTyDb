@@ -461,7 +461,7 @@ impl Iterator for Rows {
 mod tests {
     use super::*;
 
-    /// Regression [Sec-S10]: ODBC connection strings brace-escape `UID` and `PWD`
+    /// ODBC connection strings brace-escape `UID` and `PWD`
     /// (`}` -> `}}`), reject embedded NUL bytes, and reject UTF-16 buffers that
     /// would overflow `SQLSMALLINT` (`i16`).
     #[test]

@@ -749,7 +749,7 @@ fn a_cube_let_go_while_a_new_leader_asks_the_other_nodes_stays_let_go() {
     drop(registry);
 }
 
-/// Regression [Sec-S5]: a peer connection that stalls mid-frame after the
+/// A peer connection that stalls mid-frame after the
 /// first length byte is dropped within the frame read timeout instead of
 /// parking a peer thread indefinitely.
 #[test]

@@ -1101,7 +1101,7 @@ mod message_tests {
         assert_eq!(seen, [(0, "a".to_string()), (1, "b".to_string())]);
     }
 
-    /// Regression [Sec-S12]: filtering `MessageLogEntries` for a non-default
+    /// Filtering `MessageLogEntries` for a non-default
     /// database matches the structured JSON `fields.database` attribute (case-insensitively,
     /// including names with hyphens/spaces) and cannot be spoofed by `database=<target>`
     /// embedded inside another database's message or object name.
