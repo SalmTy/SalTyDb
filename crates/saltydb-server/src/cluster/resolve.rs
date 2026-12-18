@@ -80,7 +80,7 @@ impl Resolver {
             state.begun += 1;
             let number = state.begun;
             let me = self.clone();
-            let started = std::thread::Builder::new().name("saltydb-resolve".into()).spawn(move || {
+            let started = std::thread::Builder::new().name("saltydb-lookup".into()).spawn(move || {
                 let found = (me.lookup)(&me.address);
                 let mut state = me.state.lock();
                 state.asking -= 1;
