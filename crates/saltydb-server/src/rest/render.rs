@@ -108,9 +108,7 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
     }
     if let Node::Cell(cs, _) = node {
         // (What the query left out of its cells, where it is shown.)
-        if crate::cellset::Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties) {
-            cs.complete_flags(model);
-        }
+        cs.complete_flags(model, crate::cellset::Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties));
     }
     // (A cell without a selection shows the cellset's own properties.)
     let own: Option<Vec<String>> = match (node, &opts.select) {

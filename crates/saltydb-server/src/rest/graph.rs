@@ -1398,9 +1398,7 @@ impl Target for FilterNode<'_> {
                 let cells = cs.cells.read();
                 return Some(super::has_drillthrough(self.model, cs, cells.coords(*i)).into());
             }
-            if crate::cellset::Cellset::LAZY_PROPERTIES.contains(&name) {
-                cs.complete_flags(self.model);
-            }
+            cs.complete_flags(self.model, crate::cellset::Need::of(name));
             let cells = cs.cells.read();
             return cells.view(*i).map(|c| cell_property(&c, *i, name));
         }

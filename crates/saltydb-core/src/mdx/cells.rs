@@ -470,20 +470,30 @@ impl Cells {
     }
 
     /// Sets, for every cell with coordinates that no calculated member is
-    /// part of, whether a rule gives it and its picklist, as `flags` says.
-    pub fn fill_flags(&mut self, mut flags: impl FnMut(&[ElementId]) -> (bool, Option<Vec<String>>)) {
+    /// part of, whether a rule gives it, as `rule` says.
+    pub fn fill_rule_derived(&mut self, mut rule: impl FnMut(&[ElementId]) -> bool) {
         for i in 0..self.len() {
             if self.flags[i] & CALCULATED != 0 {
                 continue;
             }
             let Some(coords) = self.coords(i) else { continue };
-            let (rule_derived, picklist) = flags(coords);
-            if rule_derived {
+            if rule(coords) {
                 self.flags[i] |= RULE_DERIVED;
             } else {
                 self.flags[i] &= !RULE_DERIVED;
             }
-            match picklist {
+        }
+    }
+
+    /// Sets, for every cell with coordinates that no calculated member is
+    /// part of, its picklist, as `list` says.
+    pub fn fill_picklists(&mut self, mut list: impl FnMut(&[ElementId]) -> Option<Vec<String>>) {
+        for i in 0..self.len() {
+            if self.flags[i] & CALCULATED != 0 {
+                continue;
+            }
+            let Some(coords) = self.coords(i) else { continue };
+            match list(coords) {
                 Some(p) => {
                     self.picklists.insert(i as u32, p);
                 }
@@ -698,7 +708,18 @@ mod tests {
         assert!(cells.at(5).restricted && cells.at(6).annotated);
         assert_eq!(&*cells.at(7).format_string, "0%");
         assert_eq!(&*cells.at(8).format_string, &*cell(42).format_string);
-        cells.fill_flags(|k| (k[0] % 2 == 0, (k[0] == 12).then(|| vec!["x".to_string()])));
+        // Each part alone: the rules leave the picklists, the picklists the
+        // rules.
+        let lists: Vec<_> = (0..50).map(|i| cells.at(i).picklist).collect();
+        assert!(lists.iter().any(Option::is_some));
+        cells.fill_rule_derived(|k| k[0] % 2 == 0);
+        for i in 0..50 {
+            let c = cells.at(i);
+            assert_eq!(c.picklist, lists[i]);
+            let Some(k) = &c.coords else { continue };
+            assert_eq!(c.rule_derived, k[0] % 2 == 0);
+        }
+        cells.fill_picklists(|k| (k[0] == 12).then(|| vec!["x".to_string()]));
         for i in 0..50 {
             let c = cells.at(i);
             let Some(k) = &c.coords else { continue };

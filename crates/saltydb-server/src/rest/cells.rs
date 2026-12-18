@@ -421,9 +421,9 @@ pub(super) fn write_cells_picked(
         _ => (0..CELL_PROPS.len()).collect(),
     };
     // (What the query left out of its cells, where it is shown.)
-    if chosen.iter().any(|p| Cellset::LAZY_PROPERTIES.contains(&CELL_PROPS[*p])) {
-        cs.complete_flags(model);
-    }
+    let need =
+        chosen.iter().fold(crate::cellset::Need::NOTHING, |n, p| n.and(crate::cellset::Need::of(CELL_PROPS[*p])));
+    cs.complete_flags(model, need);
     // An entity whose key is not selected is identified by `@odata.id`.
     let with_id = !plain_metadata()
         && !compact

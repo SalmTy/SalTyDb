@@ -335,3 +335,46 @@ fn a_filter_reads_every_element_attribute_as_the_listing_shows_it() {
         assert_eq!(names(who, "$filter=Attributes/size eq null").len(), shown.len());
     }
 }
+
+/// A reader of whether a rule gives a cell (a listing of `Updateable`, a
+/// filter by `RuleDerived`, a write through the cellset) works out no
+/// picklist: a picklist given after it is the one the cellset shows,
+/// while a cell a rule gives is still refused a value.
+#[test]
+fn a_reader_of_the_rules_works_out_no_picklist() {
+    let s = model();
+    let picklists = |id: &str| ordinals(&s, "Admin", id, "$filter=HasPicklist");
+    let before = picklists(&cellset(&s, "Admin"));
+    let listed = cellset(&s, "Admin");
+    let r = by(&s, "Admin", "GET", &format!("Cellsets('{listed}')/Cells?$select=Ordinal,Updateable"), Value::Null);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let filtered = cellset(&s, "Admin");
+    assert!(!ordinals(&s, "Admin", &filtered, "$filter=RuleDerived").is_empty());
+    let written = cellset(&s, "Admin");
+    let update = |ordinal: u64| {
+        by(
+            &s,
+            "Admin",
+            "POST",
+            &format!("Cellsets('{written}')/{SCHEMA_ALIAS}.UpdateCells"),
+            json!({ "Updates": [{ "Ordinal": ordinal, "Value": 4 }] }),
+        )
+    };
+    // (r0, x) is given by a rule; (r5, v) is not.
+    let refused = update(7);
+    assert_eq!((refused.status, refused.code()), (400, "278"), "{}", refused.text);
+    assert!(refused.text.contains("A rule calculates this cell"), "{}", refused.text);
+    assert_eq!(update(30).status, 204);
+    // Row r5 is given a picklist.
+    admin(
+        &s,
+        "POST",
+        &format!("Cubes('}}ElementAttributes_R')/{SCHEMA_ALIAS}.Update"),
+        json!({ "Cells": [{ "Tuple": ["r5", "Picklist"] }], "Value": "static:New:Old" }),
+    );
+    let after = picklists(&cellset(&s, "Admin"));
+    assert_eq!(after.iter().filter(|o| !before.contains(o)).copied().collect::<Vec<_>>(), [30, 31, 32, 33]);
+    for id in [&listed, &filtered, &written] {
+        assert_eq!(picklists(id), after, "{id}");
+    }
+}

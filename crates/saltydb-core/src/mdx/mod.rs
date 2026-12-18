@@ -9,8 +9,8 @@ pub mod parser;
 
 pub use cells::{CellView, Cells, ValueView};
 pub use eval::{
-    query_memory, AllowAll, AxisMember, AxisResult, CellFlags, CellResult, CellSource, CellsetResult, Databases,
-    Evaluator, ForeignCube, MdxOptions, MemberFilter, TupleMember, TupleRef, Tuples,
+    query_memory, AllowAll, AxisMember, AxisResult, CellResult, CellSource, CellsetResult, Databases, Evaluator,
+    ForeignCube, MdxOptions, MemberFilter, RuleFlags, TupleMember, TupleRef, Tuples,
 };
 pub use parser::{parse_expression, parse_query};
 
