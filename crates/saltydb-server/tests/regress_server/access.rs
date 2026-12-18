@@ -530,7 +530,9 @@ fn dynamic_subset_materialization_respects_cube_cell_and_element_security() {
 /// A document upload (`Contents('Blobs')/Contents('<id>')/Content`) is
 /// checked before its body is written anywhere: a user who may not change
 /// documents is refused without a file left behind, and the document keeps
-/// its content.
+/// its content. The refusal does not wait for the body: with the body
+/// stalled, it comes as a refusal, not as `408` once the body's idle time
+/// has run out (as when the body was written to disk first).
 #[test]
 fn blob_uploads_check_rights_before_filling_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -545,6 +547,7 @@ fn blob_uploads_check_rights_before_filling_disk() {
         ..Default::default()
     };
     cfg.server.port = 0;
+    cfg.server.request_body_idle_seconds = 5;
     let s = serve_config(dir, &cfg);
     add_user(&s, "u1", &[]);
     admin(
@@ -579,6 +582,21 @@ fn blob_uploads_check_rights_before_filling_disk() {
         .filter(|n| n.starts_with(".upload-"))
         .collect();
     assert!(leftovers.is_empty(), "leftover upload files: {leftovers:?}");
+    use std::io::{Read, Write};
+    let url = format!("{}/Contents('Blobs')/Contents('doc.bin')/Content", s.base);
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    let mut sock = std::net::TcpStream::connect(host).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+    write!(
+        sock,
+        "PUT {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {u1_auth}\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\npart of it"
+    )
+    .unwrap();
+    let mut head = [0u8; 12];
+    sock.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 403", "{}", String::from_utf8_lossy(&head));
 }
 
 /// `saltydb.CopyTo` checks `UseSandbox` on the recipient and refuses to
