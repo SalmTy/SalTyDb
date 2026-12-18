@@ -764,7 +764,8 @@ impl<'db> Run<'db, '_> {
         let elems = &a[at + 1..];
         let of = (std::ptr::from_ref(model) as usize, model.generation);
         let mut held = self.cell_cube.borrow_mut();
-        if !held.as_ref().is_some_and(|c| c.model == of && c.name == *name) {
+        // (A sandbox's view of the model is made anew for every call.)
+        if self.working().is_some() || !held.as_ref().is_some_and(|c| c.model == of && c.name == *name) {
             *held = None;
             let cube = model.cube(&name).map_err(|_| Signal::Fatal(format!("Cube \"{name}\" Not Found")))?.clone();
             if elems.len() != cube.dimensions().len() {
@@ -785,8 +786,7 @@ impl<'db> Run<'db, '_> {
                 Val::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
                 v => std::borrow::Cow::Owned(v.text()),
             };
-            let id =
-                d.default_hierarchy().and_then(|h| element_named(d, h, &ename)).or_else(|| d.other_leaf(&ename));
+            let id = d.default_hierarchy().and_then(|h| element_named(d, h, &ename)).or_else(|| d.other_leaf(&ename));
             coords.push(id.ok_or_else(|| self.bad_key(d, &ename))?);
         }
         Ok((cube, dims_rc, coords))
@@ -1069,8 +1069,9 @@ impl<'db> Run<'db, '_> {
                             dimension: d.clone(),
                             hierarchy: d.clone(),
                             subset: SubsetRef::Expression(format!(
-                                "{{TM1SUBSETALL([{0}].[{0}])}}",
-                                d.replace(']', "]]")
+                                "{{{1}SUBSETALL([{0}].[{0}])}}",
+                                d.replace(']', "]]"),
+                                saltydb_core::compat::NAME_PREFIX
                             )),
                         },
                         selected: None,

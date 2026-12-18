@@ -127,7 +127,7 @@ pub const COMMAND_ENVIRONMENT: &[&str] = &["PATH", "LANG", "TMPDIR"];
 pub struct Env {
     /// Relative file names (data sources, `ASCIIOutput`) resolve here.
     pub file_root: PathBuf,
-    /// The user the process runs for (`TM1User()`).
+    /// The user the process runs for (`compat::CLIENT_USER`).
     pub user: String,
     /// Deepest `ExecuteProcess` nesting.
     pub max_depth: usize,
@@ -761,9 +761,9 @@ impl<'db> Run<'db, '_> {
 
     /// Reads a cell: as the run's sandbox shows it, if it works in one.
     fn read_value(&self, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        let Some((owner, name)) = self.working() else {
+        if self.working().is_none() {
             return self.tx.read_cell(cube, coords);
-        };
+        }
         // The sandbox lies over the cube's cells: they have to be here.
         if !self.tx.database().serves_reads(cube) {
             return Err(Error::invalid(format!(
@@ -771,11 +771,8 @@ impl<'db> Run<'db, '_> {
                 cube.name()
             )));
         }
-        let model = self.tx.model();
-        match model.sandbox(owner, name) {
-            Some(s) => s.read_cell(&model, cube.name(), coords),
-            None => model.read_cell(model.cube(cube.name())?, coords),
-        }
+        let model = self.data_model();
+        model.read_cell(model.cube(cube.name())?, coords)
     }
 
     /// Writes cells: into the run's sandbox, if it works in one (an
