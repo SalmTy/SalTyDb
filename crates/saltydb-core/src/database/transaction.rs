@@ -120,6 +120,15 @@ impl Transaction<'_> {
         self.db
     }
 
+    /// Snapshot of the transaction's catalog structure without allocating a
+    /// fresh `Model` when no private base-cube overlays exist (for example,
+    /// during sandbox-only runs, where `Transaction::model()` stays cached
+    /// even across `SandboxWrite`s when `read_model` is only invalidated on
+    /// structural changes or when `self.private` changes).
+    pub fn catalog_model(&self) -> &Model {
+        &self.model
+    }
+
     /// Snapshot of the model including this transaction's changes so far,
     /// staged cell writes included.
     pub fn model(&self) -> Arc<Model> {
@@ -348,7 +357,7 @@ impl Transaction<'_> {
             false => ops,
         };
         let plain_clears = !self.keep_effects
-            && !self.staged_model
+            && (!self.staged_model || self.ops.iter().all(|o| o.leaves_cells() || o.cell_writes().is_some()))
             && !ops.is_empty()
             && ops
                 .iter()
@@ -470,17 +479,58 @@ impl Transaction<'_> {
                 // fails). On a copy of the model every write copied the
                 // cells the sandbox held of the cube (a sandbox of a
                 // million cells: 12 ms a write of one cell); in place they
-                // are copied once, at the transaction's first write. (What
-                // reads were given of the model is let go of first: the
-                // sandbox is then the model's alone.)
-                *self.read_model.lock() = None;
+                // are copied once, at the transaction's first write.
+                // Validate before touching `read_model`, then preserve
+                // `read_model` when uniquely owned so mixed `CellGet*` /
+                // `CellPut*` TI loops do not re-clone `Model` per cell.
                 for op in &ops {
                     let Op::SandboxWrite { owner, name, cube, cells } = op else { unreachable!("checked above") };
                     stage::check_sandbox_write(&self.model, owner, name, cube, cells)?;
                 }
                 crate::sandbox::check_shares(&self.model, &ops)?;
+                let mut cached = self.read_model.lock();
+                if cached.as_ref().is_some_and(|m| Arc::strong_count(m) > 1) {
+                    *cached = None;
+                }
+                let mut held_sb = Vec::new();
+                let mut cached_shared_sandboxes = false;
+                if let Some(m) = cached.as_mut() {
+                    if let Some(inner) = Arc::get_mut(m) {
+                        cached_shared_sandboxes = Arc::ptr_eq(&inner.sandboxes, &self.model.sandboxes);
+                        for op in &ops {
+                            if let Op::SandboxWrite { owner, name, .. } = op {
+                                let k = (NameKey::new(owner), NameKey::new(name));
+                                if let Some(sb) = inner.sandboxes.get(&k) {
+                                    sb.clear_seen();
+                                }
+                                if !cached_shared_sandboxes {
+                                    if let Some(sb) = Arc::make_mut(&mut inner.sandboxes).shift_remove(&k) {
+                                        held_sb.push(k);
+                                        drop(sb);
+                                    }
+                                }
+                            }
+                        }
+                        if cached_shared_sandboxes {
+                            inner.sandboxes = Arc::default();
+                        }
+                    }
+                }
                 for op in &ops {
                     stage(&mut self.model, op, &mut effects, cache_limit, self.now)?;
+                }
+                if let Some(m) = cached.as_mut() {
+                    if let Some(inner) = Arc::get_mut(m) {
+                        if cached_shared_sandboxes {
+                            inner.sandboxes = self.model.sandboxes.clone();
+                        } else {
+                            for k in held_sb {
+                                if let Some(sb) = self.model.sandboxes.get(&k) {
+                                    Arc::make_mut(&mut inner.sandboxes).insert(k, sb.clone());
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
                 let mut scratch = self.model.clone();
@@ -554,6 +604,10 @@ impl Transaction<'_> {
                 {
                     into.extend(cells)
                 }
+                (
+                    Some(Op::SandboxWrite { owner: lo, name: ln, cube: lc, cells: into }),
+                    Op::SandboxWrite { owner, name, cube, cells },
+                ) if *lo == owner && *ln == name && *lc == cube => into.extend(cells),
                 (_, op) => self.ops.push(op),
             }
         }

@@ -59,6 +59,9 @@ use crate::ops::CellWrite;
 use crate::store::{CellStore, Overlay};
 use crate::value::CellValue;
 
+/// Maximum sandboxes one user may own at once.
+pub const MAX_SANDBOXES_PER_USER: usize = 128;
+
 /// One user's sandbox.
 #[derive(Debug, Default)]
 pub struct Sandbox {
@@ -342,6 +345,11 @@ impl Sandbox {
         self.state.lock().cubes.contains_key(&NameKey::new(cube))
     }
 
+    /// Clears the cached `Seen` model view (if any).
+    pub(crate) fn clear_seen(&self) {
+        *self.seen.lock() = None;
+    }
+
     /// How many of `cells` the sandbox does not hold for the cube yet (a
     /// cell named twice counts once). `at_most`: once the count passes it,
     /// any count past it will do.
@@ -424,6 +432,64 @@ impl Sandbox {
     /// The names of the cubes the sandbox has changed.
     pub fn cubes(&self) -> Vec<String> {
         self.state.lock().cubes.values().map(|c| c.cube.clone()).collect()
+    }
+
+    /// Reads a single cell through the sandbox: when the cube has no rules
+    /// (and thus cannot depend on other cubes' sandbox overlays), reads
+    /// straight from the cube's sandbox overlay without cloning the catalog
+    /// `Model`.
+    pub fn read_cell(
+        &self,
+        model: &Arc<Model>,
+        cube_name: &str,
+        coords: &[crate::dimension::ElementId],
+    ) -> crate::Result<crate::CellValue> {
+        let key = NameKey::new(cube_name);
+        let base = model.cubes.get(&key).ok_or_else(|| crate::Error::not_found("Cube", cube_name))?;
+        if model.cube_rules(base).is_none() && base.attribute_dimension().is_none() {
+            let overlay_cube = {
+                let state = self.state.lock();
+                match state.cubes.get(&key) {
+                    Some(sc) => {
+                        let as_is = !model.has_locks()
+                            && sc
+                                .checked
+                                .as_ref()
+                                .zip(Checked::of(model, base))
+                                .is_some_and(|(then, now)| then.same(&now));
+                        let fitted = (!as_is).then_some(model.generation);
+                        let (written, built_arc) = (sc.written, sc.built.clone());
+                        let fast = {
+                            let slot = built_arc.lock();
+                            slot.as_ref().and_then(|b| {
+                                if !Arc::ptr_eq(&b.base, base) || b.base_version != base.data_version() {
+                                    return None;
+                                }
+                                match &b.cube {
+                                    Some((w, f, cube)) if *w == written && *f == fitted => Some(cube.clone()),
+                                    _ => None,
+                                }
+                            })
+                        };
+                        match fast {
+                            Some(cube) => Some(cube),
+                            None => {
+                                let sc = sc.clone();
+                                drop(state);
+                                Some(sc.overlay_over(base, model).0)
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            };
+            return match overlay_cube {
+                Some(overlay_cube) => model.read_cell(&overlay_cube, coords),
+                None => model.read_cell(base, coords),
+            };
+        }
+        let view = self.view(model);
+        view.read_cell(view.cube(cube_name)?, coords)
     }
 
     /// The model as seen through the sandbox: the cubes it has changed are

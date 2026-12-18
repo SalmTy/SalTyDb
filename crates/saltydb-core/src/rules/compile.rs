@@ -270,6 +270,10 @@ pub struct Compiled {
     /// The longest row of operators in the rules (see
     /// `Compiled::stack_room`).
     pub(super) tallest: usize,
+    /// Number of flat read-cursor slots needed by `Kernel` (slots `0` and `1`
+    /// are reserved for `leaf_cursor`; `2..` are assigned to `how.plain` cell
+    /// references).
+    pub(super) cursor_slots: u32,
 }
 
 impl Compiled {
@@ -287,6 +291,26 @@ impl Compiled {
         }
         let room = (self.tallest * EVAL_STACK_PER_OPERATOR).max(crate::PART_ROOM);
         (room, room * 2)
+    }
+
+    /// When all chained leaf statements step along a single common dimension
+    /// position (e.g. `Period` / `Month`) and keep all other unpinned
+    /// positions unchanged, returns that stepped position.
+    pub(super) fn chain_pos(&self) -> Option<usize> {
+        let mut found = None;
+        for s in &self.statements {
+            if s.chained && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf) {
+                let p = s.chain_pos?;
+                if let Some(prev) = found {
+                    if prev != p {
+                        return None;
+                    }
+                } else {
+                    found = Some(p);
+                }
+            }
+        }
+        found
     }
 }
 
@@ -486,6 +510,10 @@ pub(super) struct CStmt {
     /// another (see `mark_chains`). The kernels keep such cells apart (see
     /// `Kernel::chain`).
     pub(super) chained: bool,
+    /// When `chained`, the dimension position whose element is stepped
+    /// across the chain (e.g. `Period` / `Month`), if all chained statements
+    /// step the same single dimension and keep all other unpinned positions.
+    pub(super) chain_pos: Option<usize>,
     pub(super) line: usize,
 }
 
@@ -606,6 +634,8 @@ pub(super) struct CellRef {
     /// A `DB`: an element of another hierarchy than the cell's total takes
     /// its place. (A `[...]` keeps the total: see `Dimension::meets`.)
     pub(super) whole: bool,
+    /// Pre-assigned slot index into `Kernel::cursors` when `plain` is true.
+    pub(super) cursor: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1130,7 +1160,7 @@ impl Compiler<'_> {
                             // kept: the same as a `[...]` reference.
                             if NameKey::new(target.name()) == NameKey::new(self.cube) {
                                 if let Some(subst) = self.own_reference(rest) {
-                                    return Ok(CExpr::Cell(subst, CellRef { plain: false, whole: true }));
+                                    return Ok(CExpr::Cell(subst, CellRef { plain: false, whole: true, cursor: 0 }));
                                 }
                             }
                             if let Some(d) = self.deps.as_mut() {
@@ -1638,6 +1668,35 @@ fn mark_chains(out: &mut [CStmt], dims: &[Arc<Dimension>], own: &NameKey) {
     for (i, s) in out.iter_mut().enumerate() {
         s.chained |= from[i] && to[i];
     }
+    // Check whether all chained statements step along a single common
+    // dimension position (e.g. `Period` / `Month`) while keeping all other
+    // unpinned positions as `Read::Own`.
+    let mut stepped: Option<usize> = None;
+    let mut single_dim = true;
+    'scan: for (i, s) in out.iter().enumerate().filter(|(_, s)| s.chained && leaf(s)) {
+        for at in &reads[i] {
+            for (p, r) in at.iter().enumerate() {
+                if matches!(r, Read::Any) {
+                    match stepped {
+                        None => stepped = Some(p),
+                        Some(prev) if prev == p => {}
+                        Some(_) => {
+                            single_dim = false;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = s;
+    }
+    if single_dim {
+        if let Some(p) = stepped {
+            for s in out.iter_mut().filter(|s| s.chained && leaf(s)) {
+                s.chain_pos = Some(p);
+            }
+        }
+    }
 }
 
 /// Whether a support holds a condition that reads cells (see `at_zero`):
@@ -2058,6 +2117,7 @@ pub(super) fn compile_statements(
             passes,
             settled: false,
             chained: false,
+            chain_pos: None,
             takes_all: false,
             line: s.line,
         });
@@ -2074,6 +2134,7 @@ pub(super) fn compile_statements(
             passes,
             settled: false,
             chained,
+            chain_pos: None,
             takes_all,
             line: s.line,
         });
@@ -2086,9 +2147,10 @@ pub(super) fn compile_statements(
         .map(|s| s.area.clone())
         .collect();
     let dims = c.dims.clone();
+    let mut cursor_slots: u32 = 2;
     // (An attribute cube has no store of its own to read cells from.)
     for s in out.iter_mut().filter(|_| cube.attribute_dimension().is_none()) {
-        mark_plain_cells(&mut s.expr, &areas, &dims);
+        mark_plain_cells(&mut s.expr, &areas, &dims, &mut cursor_slots);
         s.settled = settled(&s.expr);
     }
     mark_chains(&mut out, &dims, &own);
@@ -2111,6 +2173,7 @@ pub(super) fn compile_statements(
         covered: Default::default(),
         undefvals: parser::declares_undefvals(text),
         tallest: 0,
+        cursor_slots,
     })
 }
 
@@ -2288,7 +2351,12 @@ pub(super) fn leaf_number(dims: &[Arc<Dimension>], p: usize, id: ElementId) -> b
 
 /// Marks cell references whose substituted elements are leaves outside
 /// every leaf statement's area: at a leaf they are plain stored cells.
-pub(super) fn mark_plain_cells(e: &mut CExpr, areas: &[Vec<(usize, Vec<ElementId>)>], dims: &[Arc<Dimension>]) {
+pub(super) fn mark_plain_cells(
+    e: &mut CExpr,
+    areas: &[Vec<(usize, Vec<ElementId>)>],
+    dims: &[Arc<Dimension>],
+    next_cursor: &mut u32,
+) {
     match e {
         CExpr::Cell(subst, how) => {
             how.plain = !subst.is_empty()
@@ -2296,21 +2364,25 @@ pub(super) fn mark_plain_cells(e: &mut CExpr, areas: &[Vec<(usize, Vec<ElementId
                 && areas
                     .iter()
                     .all(|area| area.iter().any(|(p, ids)| subst.iter().any(|(q, id)| q == p && !ids.contains(id))));
+            if how.plain {
+                how.cursor = *next_cursor;
+                *next_cursor += 1;
+            }
         }
-        CExpr::Neg(x) | CExpr::Not(x) => mark_plain_cells(x, areas, dims),
+        CExpr::Neg(x) | CExpr::Not(x) => mark_plain_cells(x, areas, dims, next_cursor),
         CExpr::Bin(_, a, b) => {
-            mark_plain_cells(a, areas, dims);
-            mark_plain_cells(b, areas, dims);
+            mark_plain_cells(a, areas, dims, next_cursor);
+            mark_plain_cells(b, areas, dims, next_cursor);
         }
         CExpr::Db(c, args) => {
-            mark_plain_cells(c, areas, dims);
+            mark_plain_cells(c, areas, dims, next_cursor);
             for a in args {
-                mark_plain_cells(a, areas, dims);
+                mark_plain_cells(a, areas, dims, next_cursor);
             }
         }
         CExpr::Call(_, args) => {
             for a in args {
-                mark_plain_cells(a, areas, dims);
+                mark_plain_cells(a, areas, dims, next_cursor);
             }
         }
         _ => {}

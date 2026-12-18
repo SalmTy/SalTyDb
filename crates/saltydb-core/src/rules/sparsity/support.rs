@@ -512,7 +512,14 @@ pub(in crate::rules) fn support_keys_with(
         Support::Gen(gens) => {
             let delta = delta_mode();
             let mut parts = Vec::with_capacity(gens.len());
+            let mut seen_same: Vec<&[(usize, ElementId)]> = Vec::new();
             for g in gens {
+                if let Gen::Same(s) = g {
+                    if seen_same.contains(&s.as_slice()) {
+                        continue;
+                    }
+                    seen_same.push(s.as_slice());
+                }
                 match gen_keys(model, cube, compiled, dims, g, region, depth, filter.as_deref_mut())? {
                     Some(keys) => parts.push(keys),
                     // A source that is not bounded adds nothing new.
@@ -558,11 +565,11 @@ pub(in crate::rules) fn gen_keys(
                         // first, up to the cap, instead of listed in full
                         // to be dropped (`['Units'] * ['Price']`: the second
                         // part, as large as the first, was listed for nothing).
+                        let plain_src = !subst.is_empty()
+                            && subst.iter().all(|(p, id)| leaf_number(dims, *p, *id))
+                            && rule_free(compiled, dims, &src_region);
                         let cap = filter.as_ref().filter(|f| f.probe).map_or(usize::MAX, |f| f.cap);
-                        if cap < usize::MAX
-                            && rule_free(compiled, dims, &src_region)
-                            && stored_exceed(cube, &src_region, cap)
-                        {
+                        if cap < usize::MAX && plain_src && stored_exceed(cube, &src_region, cap) {
                             // At most what the stretch of the store holds,
                             // for every element of the positions replaced.
                             let each = subst
@@ -581,9 +588,16 @@ pub(in crate::rules) fn gen_keys(
                         else {
                             return Ok(None);
                         };
-                        let positions: Vec<usize> = subst.iter().map(|(p, _)| *p).collect();
+                        let mut positions: Vec<usize> = subst.iter().map(|(p, _)| *p).collect();
+                        positions.sort_unstable();
+                        positions.dedup();
                         // Source cells lie in the region everywhere else.
-                        let Some(mapped) = expand(&src, &positions, region, false, filter) else { return Ok(None) };
+                        let Some(mut mapped) = expand(&src, &positions, region, false, filter) else {
+                            return Ok(None);
+                        };
+                        if plain_src && positions.len() == subst.len() {
+                            mapped.set_carried_subst(subst.clone().into_boxed_slice());
+                        }
                         mapped
                     }
                     Gen::Other { cube: name, args } => {
@@ -612,6 +626,16 @@ pub(in crate::rules) fn gen_keys(
                         // chains of sources are left open too.
                         let computed: Vec<usize> =
                             (0..args.len()).filter(|i| matches!(args[*i], DbArg::Map { .. })).collect();
+                        let self_chained = std::ptr::eq(&**other, cube)
+                            && compiled.overlapping(&src_region).into_iter().any(|idx| {
+                                let st = &compiled.statements[idx as usize];
+                                st.chained
+                                    && matches!(st.qualifier, Qualifier::Any | Qualifier::Leaf)
+                                    && st.area.iter().all(|(p, ids)| match &src_region[*p] {
+                                        Some(r) => ids.iter().any(|id| r.contains(id)),
+                                        None => ids.iter().any(|id| dims[*p].element_type(*id).is_leaf()),
+                                    })
+                            });
                         let exact = !computed.is_empty() && depth < MAP_DEPTH && {
                             let parts = region_parts(&src_region);
                             let address = other.instance() as usize;
@@ -619,7 +643,11 @@ pub(in crate::rules) fn gen_keys(
                                 p.borrow().iter().any(|f| {
                                     f.key.0 == address
                                         && f.parts.len() == parts.len()
-                                        && (0..parts.len()).all(|i| computed.contains(&i) || f.parts[i] == parts[i])
+                                        && (0..parts.len()).all(|i| {
+                                            computed.contains(&i)
+                                                || f.parts[i] == parts[i]
+                                                || (self_chained && matches!(args[i], DbArg::Lit(_)) && f.single[i])
+                                        })
                                 })
                             })
                         };

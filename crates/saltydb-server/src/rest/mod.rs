@@ -536,11 +536,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     }
                     let dims = model.cube_dimensions(c)?;
                     // Data reservations (administrators write anyway, as on the reference server).
-                    if model.reservation_mode(c.name()) != saltydb_core::reservation::Mode::Off {
+                    if let Some(checker) = model.reservation_checker(c.name(), &dims, &p.user) {
                         for cell in cells {
-                            let names: Vec<&str> =
-                                dims.iter().zip(&cell.coords).map(|(d, &e)| d.element_name(e)).collect();
-                            match model.reservation_conflict(c.name(), &p.user, &names) {
+                            match checker.conflict(&cell.coords) {
                                 Some("238") => {
                                     return Err(denied(
                                         "238",
@@ -576,15 +574,39 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     }
                 }
             }
-            // Annotations: for whoever may read the cube.
+            // Annotations: for whoever may read the cell (and is not read-only).
             Op::SetAnnotation { annotation } => {
-                if !p.cube_level(model, &annotation.cube).can_read() {
+                if read_only_user(model, &p.user) {
+                    return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+                }
+                let Ok(cube) = model.cube(&annotation.cube) else {
                     return Err(Error::not_found("Cube", annotation.cube.clone()));
+                };
+                if !p.cube_level(model, cube.name()).can_read() {
+                    return Err(Error::not_found("Cube", annotation.cube.clone()));
+                }
+                let dims = model.cube_dimensions(cube)?;
+                if dims.len() != annotation.coords.len() {
+                    return Err(Error::invalid("annotation coordinate count mismatch"));
+                }
+                for (d, &e) in dims.iter().zip(&annotation.coords) {
+                    if !p.element_allows(model, d.name(), e, saltydb_core::security::Level::Read) {
+                        return Err(Error::not_found("Element", d.element_name(e)));
+                    }
+                }
+                if p.cell_level(model, cube, &annotation.coords).is_some_and(|l| !l.can_read()) {
+                    return Err(denied("149", "No access to the cell."));
                 }
             }
             Op::DeleteAnnotation { id } => {
+                if read_only_user(model, &p.user) {
+                    return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+                }
                 if let Some(a) = model.annotations().get(id) {
-                    if !p.cube_level(model, &a.cube).can_read() {
+                    let Ok(cube) = model.cube(&a.cube) else {
+                        return Err(Error::not_found("Annotation", id.clone()));
+                    };
+                    if !crate::drill::cell_readable(model, p, cube, &a.coords) {
                         return Err(Error::not_found("Annotation", id.clone()));
                     }
                 }
@@ -644,9 +666,25 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     return Err(denied("63", "CapabilityDenied: UseSandbox"));
                 }
             }
-            Op::DiscardSandbox { owner, name, .. } | Op::CopySandbox { owner, name, .. } => {
+            Op::DiscardSandbox { owner, name, .. } => {
                 if !model.sandbox(owner, name).is_some_and(|s| s.open_to(&p.user)) {
                     return Err(Error::not_found("Sandbox", name.clone()));
+                }
+            }
+            Op::CopySandbox { owner, name, to_owner, .. } => {
+                if !model.sandbox(owner, name).is_some_and(|s| s.open_to(&p.user)) {
+                    return Err(Error::not_found("Sandbox", name.clone()));
+                }
+                if !p.capability(model, "UseSandbox") {
+                    return Err(denied("63", "CapabilityDenied: UseSandbox"));
+                }
+                if !to_owner.eq_ignore_ascii_case(&p.user) {
+                    if is_admin(to_owner) {
+                        return Err(admins_only());
+                    }
+                    if !Principal::for_user(model, to_owner).is_some_and(|t| t.capability(model, "UseSandbox")) {
+                        return Err(denied("63", "CapabilityDenied: UseSandbox"));
+                    }
                 }
             }
             Op::SetHolds { user, cube, .. } => {
@@ -719,6 +757,12 @@ impl Backend for Secured<'_> {
     }
     fn database(&self) -> Option<&Arc<Database>> {
         self.inner.database()
+    }
+    fn sandbox(&self) -> Option<(String, String)> {
+        self.inner.sandbox()
+    }
+    fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
+        self.inner.session_subsets()
     }
 }
 
@@ -1146,17 +1190,18 @@ fn model_props(model: &Model, node: &Node, props: &mut Map<String, Value>) {
             );
         }
         Node::Cell(cs, i) if props.contains_key("HasDrillthrough") => {
-            let has = cs.cells.read().get(*i).is_some_and(|c| has_drillthrough(model, cs, c.coords.as_deref()));
+            let has =
+                cs.cells.read().get(*i).is_some_and(|c| has_drillthrough(model, cs, c.coords.as_deref(), c.hidden));
             props.insert("HasDrillthrough".into(), has.into());
         }
         _ => {}
     }
 }
 
-/// Whether a cell of a cellset has a drill whose process exists.
-fn has_drillthrough(model: &Model, cs: &crate::cellset::Cellset, coords: Option<&[ElementId]>) -> bool {
+/// Whether a cell of a cellset has a drill whose process exists and is allowed.
+fn has_drillthrough(model: &Model, cs: &crate::cellset::Cellset, coords: Option<&[ElementId]>, hidden: bool) -> bool {
     match (&cs.database, coords, model.cube(&cs.cube)) {
-        (None, Some(coords), Ok(cube)) => !saltydb_core::drill::scripts(model, cube, coords).is_empty(),
+        (None, Some(coords), Ok(cube)) => !crate::drill::allowed_scripts(model, cube, coords, hidden).is_empty(),
         _ => false,
     }
 }
@@ -1599,6 +1644,9 @@ impl Backend for Sandboxed<'_> {
     fn sandbox(&self) -> Option<(String, String)> {
         Some((self.owner.clone(), self.name.clone()))
     }
+    fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
+        self.inner.session_subsets()
+    }
 }
 
 fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
@@ -2032,11 +2080,16 @@ fn delete_listed_element(db: &mut dyn Backend, svc: &Services, model: &Model, se
     let hh = hier(&d, &h);
     let listed: Vec<String> = match &s.expression {
         None => s.elements.clone(),
-        Some(e) => saltydb_core::mdx::execute_set(model, e, Default::default(), &saltydb_core::mdx::AllowAll)?
-            .tuples
-            .iter()
-            .filter_map(|t| t.first().map(|m| m.name.to_string()))
-            .collect(),
+        Some(e) => {
+            let p = principal();
+            let filter = saltydb_core::security::ElementFilter::new(model, &p);
+            let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
+            saltydb_core::mdx::execute_set_with(model, e, svc.mdx, &filter, source)?
+                .tuples
+                .iter()
+                .filter_map(|t| t.first().map(|m| m.name.to_string()))
+                .collect()
+        }
     };
     let named = |name: &str| -> R<saltydb_core::ElementId> {
         d.lookup_in(hh, name).map_err(|_| Reply::from(Error::not_found("Element", name.to_string())))
@@ -2290,7 +2343,7 @@ fn post_create(db: &mut dyn Backend, parent: Option<Node>, name: &str, call: &Ca
 
 /// A hierarchy changed.
 fn patch_hierarchy(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
-    let Call { prefix, body, .. } = *call;
+    let Call { svc, prefix, body, .. } = *call;
     // The reference server answers with the hierarchy as it was before the change,
     // with Structure 0.
     let body = parse_body(body)?;
@@ -2300,7 +2353,7 @@ fn patch_hierarchy(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &
             m.insert("Structure".into(), 0.into());
         }
     }
-    db.execute(patch_ops(model, &node, &body, earlier_kept(&*db))?)?;
+    db.execute(patch_ops(&*db, svc, model, &node, &body, earlier_kept(&*db))?)?;
     prepend_context(&mut v, format!("{prefix}$metadata#{}/$entity", node.context_path()));
     Ok(Reply::json(200, v))
 }
@@ -2324,7 +2377,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
             }
         }
     }
-    db.execute(patch_ops(model, &node, &body, earlier_kept(&*db))?)?;
+    db.execute(patch_ops(&*db, svc, model, &node, &body, earlier_kept(&*db))?)?;
     // The reference server answers a PATCH with the updated entity.
     let model = db.model();
     // (A user's other sessions end with a change of their password; the

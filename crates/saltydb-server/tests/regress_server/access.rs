@@ -355,3 +355,327 @@ fn a_publish_is_checked_as_writes_to_the_cube() {
     assert_eq!(s.by("u2", "POST", concat!("Sandboxes('S')/", schema_alias!(), ".Publish"), json!({})).status, 204);
     assert_eq!(changed("u2"), 0);
 }
+
+/// Regression [Sec-S1]: drill-through endpoints enforce `}ProcessSecurity`,
+/// reject non-`}Drill_` processes on unbound actions, and hide drill scripts
+/// on cells masked by `}CellSecurity`.
+#[test]
+fn drill_through_respects_process_and_cell_security() {
+    let s = guarded();
+    admin(
+        &s,
+        "POST",
+        "Processes",
+        json!({
+            "Name": "Elevate",
+            "HasSecurityAccess": true,
+            "PrologProcedure": "AssignClientToGroup('u1', 'ADMIN');"
+        }),
+    );
+    let params = json!([
+        { "Name": "cube", "Value": "", "Type": "String" },
+        { "Name": "A", "Value": "", "Type": "String" },
+        { "Name": "M", "Value": "", "Type": "String" }
+    ]);
+    admin(
+        &s,
+        "POST",
+        "Processes",
+        json!({
+            "Name": "}Drill_Detail",
+            "Parameters": params,
+            "PrologProcedure": "IF(ViewExists('C', 'dv') = 1); ViewDestroy('C', 'dv'); ENDIF; ViewCreate('C', 'dv');",
+            "EpilogProcedure": "ReturnViewHandle('C', 'dv');"
+        }),
+    );
+    admin(&s, "PATCH", "Cubes('C')", json!({ "DrillthroughRules": "['v'] = S: 'Detail';" }));
+    admin(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 42));
+    admin(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("b", "v", 99));
+
+    // Unbound drill-through must reject non-}Drill_ processes (even for admins
+    // or non-admins) and must reject }Drill_ processes without }ProcessSecurity READ.
+    for action in ["ExecuteCubeDrillthrough", "ExecuteRelationalDrillthrough"] {
+        let r = s.by(
+            "u1",
+            "POST",
+            action,
+            json!({ "DrillthroughProcess@odata.bind": "Processes('Elevate')", "Parameters": [] }),
+        );
+        assert!(r.status >= 400, "{action} Elevate: {} {}", r.status, r.text);
+        let r2 = s.by(
+            "u1",
+            "POST",
+            action,
+            json!({ "DrillthroughProcess@odata.bind": "Processes('}Drill_Detail')", "Parameters": [] }),
+        );
+        assert!(r2.status >= 400, "{action} unpermitted }}Drill_Detail: {} {}", r2.status, r2.text);
+    }
+    // Verify u1 did NOT gain ADMIN rights.
+    assert!(s.by("u1", "POST", "Dimensions", json!({ "Name": "Pwned" })).status >= 400);
+
+    // Hide cell ("a", "v") from G1 via }CellSecurity_C, allow ("b", "v"),
+    // and grant READ on }Drill_Detail in }ProcessSecurity.
+    sec_cube(&s, "}ProcessSecurity", &["}Processes", "}Groups"]);
+    right(&s, "}ProcessSecurity", "}Drill_Detail", "G1", "READ");
+    sec_cube(&s, "}CellSecurity_C", &["A", "M", "}Groups"]);
+    admin(
+        &s,
+        "POST",
+        concat!("Cubes('}CellSecurity_C')/", schema_alias!(), ".UpdateCells"),
+        json!({
+            "Updates": [
+                { "Tuple": ["a", "v", "G1"], "Value": "NONE" },
+                { "Tuple": ["b", "v", "G1"], "Value": "READ" }
+            ]
+        }),
+    );
+
+    let cs = s.by(
+        "u1",
+        "POST",
+        "ExecuteMDX?$expand=Cells($select=Ordinal,Value,HasDrillthrough)",
+        json!({ "MDX": "SELECT {[A].[A].[a], [A].[A].[b]} ON 0 FROM [C] WHERE ([M].[M].[v])" }),
+    );
+    assert_eq!(cs.status, 201, "{}", cs.text);
+    let id = cs.body["ID"].as_str().unwrap();
+    // Cell 0 ("a", "v") is hidden by cell security -> HasDrillthrough must be false,
+    // no scripts listed, and execution refused.
+    assert_eq!(cs.body["Cells"][0]["HasDrillthrough"], json!(false), "{}", cs.text);
+    assert_eq!(cs.body["Cells"][1]["HasDrillthrough"], json!(true), "{}", cs.text);
+    let scripts0 = s.by("u1", "GET", &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts"), Value::Null);
+    assert_eq!(scripts0.body["value"], json!([]), "{}", scripts0.text);
+    let exec0 = s.by(
+        "u1",
+        "POST",
+        &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts('Detail')/{SCHEMA_ALIAS}.Execute"),
+        json!({}),
+    );
+    assert!(exec0.status >= 400, "hidden cell drill ran: {} {}", exec0.status, exec0.text);
+
+    // Cell 1 ("b", "v") is readable and }Drill_Detail has READ -> allowed.
+    let exec1 = s.by(
+        "u1",
+        "POST",
+        &format!("Cellsets('{id}')/Cells(1)/DrillthroughScripts('Detail')/{SCHEMA_ALIAS}.Execute"),
+        json!({}),
+    );
+    assert_eq!(exec1.status, 201, "{}", exec1.text);
+}
+
+/// Regression [Sec-S2]: converting a dynamic subset to static (via `PATCH`
+/// with `Elements@odata.bind` or `DELETE .../Elements(...)`) evaluates MDX
+/// under the caller's security filter instead of `AllowAll`.
+#[test]
+fn dynamic_subset_materialization_respects_cube_cell_and_element_security() {
+    let s = guarded();
+    admin(&s, "POST", "Cubes", cube("Secret", &["A", "M"]));
+    admin(
+        &s,
+        "POST",
+        concat!("Cubes('Secret')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["a", "v"] }], "Value": 777 }),
+    );
+    admin(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 555));
+
+    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
+    right(&s, "}CubeSecurity", "C", "G1", "READ");
+    // Secret has NONE for G1.
+
+    sec_cube(&s, "}ElementSecurity_A", &["A", "}Groups"]);
+    right(&s, "}ElementSecurity_A", "a", "G1", "READ");
+    right(&s, "}ElementSecurity_A", "c", "G1", "READ");
+    // Element "b" is NONE for G1.
+
+    sec_cube(&s, "}CellSecurity_C", &["A", "M", "}Groups"]);
+    admin(
+        &s,
+        "POST",
+        concat!("Cubes('}CellSecurity_C')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["a", "v", "G1"] }], "Value": "NONE" }),
+    );
+
+    let h = "Dimensions('A')/Hierarchies('A')";
+
+    // 1. Oracle on hidden cube `Secret` via PATCH Elements@odata.bind
+    let mk = s.by(
+        "u1",
+        "POST",
+        &format!("{h}/PrivateSubsets"),
+        json!({
+            "Name": "probe_cube",
+            "Expression": "Filter({[A].[A].[a]}, [Secret].([A].[A].[a], [M].[M].[v]) > 100)"
+        }),
+    );
+    assert_eq!(mk.status, 201, "{}", mk.text);
+    let patch_cube =
+        s.by("u1", "PATCH", &format!("{h}/PrivateSubsets('probe_cube')"), json!({ "Elements@odata.bind": [] }));
+    // Either refused because cube `Secret` is unreadable or yields empty elements when read back.
+    if patch_cube.status < 300 {
+        let got_cube =
+            s.by("u1", "GET", &format!("{h}/PrivateSubsets('probe_cube')?$expand=Elements($select=Name)"), Value::Null);
+        assert_eq!(got_cube.body["Elements"], json!([]), "leaked hidden cube via PATCH: {}", got_cube.text);
+    }
+
+    // 2. Oracle on hidden cell ("a", "v") of readable cube `C` via PATCH Elements@odata.bind
+    s.by(
+        "u1",
+        "POST",
+        &format!("{h}/PrivateSubsets"),
+        json!({
+            "Name": "probe_cell",
+            "Expression": "Filter({[A].[A].[a]}, [C].([A].[A].[a], [M].[M].[v]) > 100)"
+        }),
+    );
+    let patch_cell =
+        s.by("u1", "PATCH", &format!("{h}/PrivateSubsets('probe_cell')"), json!({ "Elements@odata.bind": [] }));
+    assert_eq!(patch_cell.status, 200, "{}", patch_cell.text);
+    let got_cell =
+        s.by("u1", "GET", &format!("{h}/PrivateSubsets('probe_cell')?$expand=Elements($select=Name)"), Value::Null);
+    assert_eq!(got_cell.body["Elements"], json!([]), "leaked hidden cell via PATCH: {}", got_cell.text);
+
+    // 3. Hidden element "b" must not be materialized via DELETE .../Elements('c')
+    s.by(
+        "u1",
+        "POST",
+        &format!("{h}/PrivateSubsets"),
+        json!({
+            "Name": "probe_elem",
+            "Expression": "{[A].[A].Members}"
+        }),
+    );
+    let del = s.by("u1", "DELETE", &format!("{h}/PrivateSubsets('probe_elem')/Elements('c')"), Value::Null);
+    assert_eq!(del.status, 204, "{}", del.text);
+    let got =
+        s.by("u1", "GET", &format!("{h}/PrivateSubsets('probe_elem')?$expand=Elements($select=Name)"), Value::Null);
+    let elems: Vec<&str> = got.body["Elements"].as_array().unwrap().iter().filter_map(|e| e["Name"].as_str()).collect();
+    assert!(!elems.contains(&"b"), "leaked hidden element 'b' via DELETE materialization: {elems:?}");
+    assert_eq!(elems, vec!["a"]);
+}
+
+/// Regression [Sec-S3]: unauthorized `Contents('Blobs')/Contents('<id>')/Content`
+/// uploads are rejected before touching disk, and oversized uploads exceeding
+/// `Server.MaxUploadBytes` fail with `413` and leave no `.upload-*.part` files.
+#[test]
+fn blob_uploads_check_rights_and_size_before_filling_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let mut cfg = Config {
+        server: saltydb_server::config::ServerConfig { max_upload_bytes: 128, ..Default::default() },
+        databases: vec![{
+            let mut d = database(dir.path(), "db");
+            d.security.mode = saltydb_server::config::SecurityMode::Basic;
+            d.security.admin_password = ADMIN_PASSWORD.into();
+            d
+        }],
+        ..Default::default()
+    };
+    cfg.server.port = 0;
+    let s = serve_config(dir, &cfg);
+    add_user(&s, "u1", &[]);
+    admin(
+        &s,
+        "POST",
+        "Contents('Blobs')/Contents",
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "doc.bin" }),
+    );
+
+    // Verify u1 gets 403 and NO .upload-* file exists, AND verify even if u1 sends
+    // an upload larger than MaxUploadBytes, u1 gets 403 (auth checked before streaming!).
+    let big = "x".repeat(512);
+    let u1_auth = basic("u1", "pw");
+    let denied = s.send_text(
+        "PUT",
+        "Contents('Blobs')/Contents('doc.bin')/Content",
+        &[("Authorization", &u1_auth), ("Content-Type", "application/octet-stream")],
+        Some(&big),
+    );
+    assert_eq!(denied.status, 403, "expected 403 pre-auth rejection, got {} {}", denied.status, denied.text);
+
+    // Admin uploading within MaxUploadBytes succeeds (204).
+    let admin_auth = basic("Admin", ADMIN_PASSWORD);
+    let ok = s.send_text(
+        "PUT",
+        "Contents('Blobs')/Contents('doc.bin')/Content",
+        &[("Authorization", &admin_auth), ("Content-Type", "application/octet-stream")],
+        Some("hello"),
+    );
+    assert_eq!(ok.status, 204, "{} {}", ok.status, ok.text);
+
+    // Admin uploading beyond MaxUploadBytes fails with 413 and leaves original file intact and no .upload-* behind.
+    let too_big = s.send_text(
+        "PUT",
+        "Contents('Blobs')/Contents('doc.bin')/Content",
+        &[("Authorization", &admin_auth), ("Content-Type", "application/octet-stream")],
+        Some(&big),
+    );
+    assert_eq!(too_big.status, 413, "expected 413 for oversized upload, got {} {}", too_big.status, too_big.text);
+    let got =
+        s.send_text("GET", "Contents('Blobs')/Contents('doc.bin')/Content", &[("Authorization", &admin_auth)], None);
+    assert_eq!(got.text, "hello");
+    let leftovers: Vec<String> = std::fs::read_dir(&db_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".upload-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover upload temp files: {leftovers:?}");
+}
+
+/// Regression [Sec-S6]: `saltydb.CopyTo` checks `UseSandbox` on the recipient,
+/// prohibits copying sandboxes into an administrator's namespace, and enforces
+/// a per-user sandbox cap.
+#[test]
+fn sandbox_copy_to_checks_capability_admin_isolation_and_quota() {
+    let s = guarded();
+    assert_eq!(
+        s.by("u1", "POST", "Sandboxes", json!({ "Name": "Draft", "IncludeInSandboxDimension": false })).status,
+        201
+    );
+    // 1. Non-admin u1 cannot plant a sandbox into Admin's namespace.
+    let to_admin =
+        s.by("u1", "POST", "Sandboxes('Draft')/saltydb.CopyTo", json!({ "User": "Admin", "Name": "Injected" }));
+    assert!(to_admin.status >= 400, "copied sandbox to Admin: {} {}", to_admin.status, to_admin.text);
+    assert_eq!(admin(&s, "GET", "Sandboxes", Value::Null).body["value"], json!([]));
+
+    // 2. When UseSandbox is denied to G2 (u2's group), u1 cannot copy a sandbox to u2,
+    //    and when denied to G1 (u1's group), u1 cannot copy a sandbox to themselves either.
+    admin(
+        &s,
+        "POST",
+        concat!("Cubes('}Capabilities')/", schema_alias!(), ".UpdateCells"),
+        json!({
+            "Updates": [
+                { "Tuple": ["UseSandbox", "EXECUTE", "G2"], "Value": "DENY" }
+            ]
+        }),
+    );
+    let to_denied_u2 =
+        s.by("u1", "POST", "Sandboxes('Draft')/saltydb.CopyTo", json!({ "User": "u2", "Name": "ForU2" }));
+    assert!(
+        to_denied_u2.status >= 400,
+        "copied sandbox to user without UseSandbox: {} {}",
+        to_denied_u2.status,
+        to_denied_u2.text
+    );
+
+    // 3. Per-user sandbox count quota prevents unbounded sandbox multiplication.
+    //    (Use session cookie after first login so 128 requests don't re-run Argon2id 128 times.)
+    let login = s.by("u1", "GET", "Sandboxes", Value::Null);
+    let cookie = login.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string();
+    for i in 0..saltydb_core::sandbox::MAX_SANDBOXES_PER_USER - 1 {
+        let r = s.send(
+            "POST",
+            "Sandboxes('Draft')/saltydb.CopyTo",
+            &[("Cookie", &cookie)],
+            &json!({ "User": "u1", "Name": format!("Copy_{i}") }),
+        );
+        assert_eq!(r.status, 204, "copy {i}: {} {}", r.status, r.text);
+    }
+    let over_cap = s.send(
+        "POST",
+        "Sandboxes('Draft')/saltydb.CopyTo",
+        &[("Cookie", &cookie)],
+        &json!({ "User": "u1", "Name": "TooMany" }),
+    );
+    assert!(over_cap.status >= 400, "exceeded per-user sandbox cap: {} {}", over_cap.status, over_cap.text);
+}

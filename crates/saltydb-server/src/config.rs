@@ -618,6 +618,9 @@ pub struct ServerConfig {
     pub request_threads: usize,
     /// Maximum accepted request body size in bytes.
     pub max_request_bytes: usize,
+    /// Maximum accepted document upload size in bytes (`Contents('Blobs')/.../Content`).
+    /// 0: no limit.
+    pub max_upload_bytes: usize,
     /// A request whose body stops arriving for this long is answered 408
     /// and its connection closed. 0: never.
     pub request_body_idle_seconds: u64,
@@ -771,6 +774,7 @@ impl Default for ServerConfig {
             worker_threads: 0,
             request_threads: 2048,
             max_request_bytes: 64 * 1024 * 1024,
+            max_upload_bytes: 1024 * 1024 * 1024,
             request_body_idle_seconds: 60,
             request_header_seconds: 30,
             shutdown_seconds: 30,
@@ -1211,6 +1215,13 @@ impl Config {
         if let Some(f) = self.server.secret_key_file.as_mut().filter(|f| f.is_relative()) {
             *f = base.join(&*f);
         }
+        if let Some(tls) = self.server.tls.as_mut() {
+            for file in [&mut tls.certificate_file, &mut tls.key_file] {
+                if !file.is_empty() && Path::new(file.as_str()).is_relative() {
+                    *file = base.join(file.as_str()).to_string_lossy().into_owned();
+                }
+            }
+        }
         for db in &mut self.databases {
             if db.storage.data_directory.is_relative() {
                 db.storage.data_directory = base.join(&db.storage.data_directory);
@@ -1252,20 +1263,41 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// The example configuration that ships is read as it is, and its
-    /// databases' processes start no programs and keep to their file
-    /// directory (the server's own defaults allow both, as on the
-    /// reference server).
+    /// Regression [Sec-S8 & Sec-S12]: `ProcessConfig::default()` and
+    /// `tools/docker/single.json` default to secure sandboxed settings
+    /// (`allow_execute_command = false`, `execute_command_inherits_environment = false`,
+    /// `allow_files_outside_directory = false`), and `Config::resolve_paths`
+    /// resolves relative `Server.Tls` certificate/key files against the config directory.
     #[test]
     fn the_example_configuration_keeps_processes_in() {
-        let cfg = Config::from_json(include_str!("../../../config/saltydb.example.json")).unwrap();
-        assert!(cfg.databases.len() >= 2);
-        for db in &cfg.databases {
-            assert!(!db.processes.allow_execute_command, "{}", db.name);
-            assert!(!db.processes.allow_files_outside_directory, "{}", db.name);
+        for raw in
+            [include_str!("../../../config/saltydb.example.json"), include_str!("../../../tools/docker/single.json")]
+        {
+            let cfg = Config::from_json(raw).unwrap();
+            assert!(!cfg.databases.is_empty());
+            for db in &cfg.databases {
+                assert!(!db.processes.allow_execute_command, "{}", db.name);
+                assert!(!db.processes.execute_command_inherits_environment, "{}", db.name);
+                assert!(!db.processes.allow_files_outside_directory, "{}", db.name);
+            }
         }
         let defaults = saltydb_core::DatabaseConfig::in_dir("D", std::path::Path::new("d"));
-        assert!(defaults.processes.allow_execute_command && defaults.processes.allow_files_outside_directory);
+        assert!(
+            !defaults.processes.allow_execute_command
+                && !defaults.processes.execute_command_inherits_environment
+                && !defaults.processes.allow_files_outside_directory
+        );
+
+        let mut tls_cfg = Config::from_json(
+            r#"{"Server":{"Tls":{"CertificateFile":"certs/server.pem","KeyFile":"certs/server.key"}},
+                "Databases":[{"Name":"D","Storage":{"DataDirectory":"data"}}]}"#,
+        )
+        .unwrap();
+        let base = Path::new("/etc/saltydb");
+        tls_cfg.resolve_paths(base);
+        let tls = tls_cfg.server.tls.unwrap();
+        assert_eq!(Path::new(&tls.certificate_file), base.join("certs/server.pem"));
+        assert_eq!(Path::new(&tls.key_file), base.join("certs/server.key"));
     }
 
     #[test]

@@ -79,6 +79,12 @@ impl<'db> Run<'db, '_> {
                     cmd.env(name, value);
                 }
             }
+        } else {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().to_ascii_uppercase().starts_with("SALTYDB_") {
+                    cmd.env_remove(name);
+                }
+            }
         }
         if !wait {
             cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -740,58 +746,84 @@ impl<'db> Run<'db, '_> {
 
     /// Resolves `cube, e1, ..., en` starting at argument `at`.
     pub(super) fn cell(&self, model: &Model, a: &[Val], at: usize) -> Flow<(Arc<Cube>, Vec<ElementId>)> {
-        let name = a.get(at).map(Val::text).unwrap_or_default();
+        let (cube, _, coords) = self.cell_with_dims(model, a, at)?;
+        Ok((cube, coords))
+    }
+
+    pub(super) fn cell_with_dims(
+        &self,
+        model: &Model,
+        a: &[Val],
+        at: usize,
+    ) -> Flow<(Arc<Cube>, std::rc::Rc<[Arc<Dimension>]>, Vec<ElementId>)> {
+        let name: std::borrow::Cow<'_, str> = match a.get(at) {
+            Some(Val::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+            Some(v) => std::borrow::Cow::Owned(v.text()),
+            None => std::borrow::Cow::Borrowed(""),
+        };
         let elems = &a[at + 1..];
         let of = (std::ptr::from_ref(model) as usize, model.generation);
         let mut held = self.cell_cube.borrow_mut();
-        // (A sandbox's view of the model is made anew for every call.)
-        if self.working().is_some() || !held.as_ref().is_some_and(|c| c.model == of && c.name == *name) {
+        if !held.as_ref().is_some_and(|c| c.model == of && c.name == *name) {
             *held = None;
             let cube = model.cube(&name).map_err(|_| Signal::Fatal(format!("Cube \"{name}\" Not Found")))?.clone();
             if elems.len() != cube.dimensions().len() {
                 return Err(Signal::Fatal("Wrong Number of Dimension Elements.".into()));
             }
-            let dims = cube
-                .dimensions()
-                .iter()
-                .map(|d| model.dimension(d).cloned())
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| Signal::Minor(e.to_string()))?;
-            *held = Some(CellCube { name: name.to_string(), model: of, cube, dims });
+            let dims = model.cube_dims(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
+            *held = Some(CellCube { name: name.into_owned(), model: of, cube, dims });
         }
         let CellCube { cube, dims, .. } = held.as_ref().expect("set above");
         if elems.len() != dims.len() {
             return Err(Signal::Fatal("Wrong Number of Dimension Elements.".into()));
         }
         let cube = cube.clone();
+        let dims_rc = dims.clone();
         let mut coords = Vec::with_capacity(elems.len());
         for (d, e) in dims.iter().zip(elems) {
-            let name = e.text();
-            let id = d.default_hierarchy().and_then(|h| element_named(d, h, &name)).or_else(|| d.other_leaf(&name));
-            coords.push(id.ok_or_else(|| self.bad_key(d, &name))?);
+            let ename: std::borrow::Cow<'_, str> = match e {
+                Val::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                v => std::borrow::Cow::Owned(v.text()),
+            };
+            let id = d.default_hierarchy().and_then(|h| element_named(d, h, &ename)).or_else(|| d.other_leaf(&ename));
+            coords.push(id.ok_or_else(|| self.bad_key(d, &ename))?);
         }
-        Ok((cube, coords))
+        Ok((cube, dims_rc, coords))
     }
 
     pub(super) fn path(&self, file: &str) -> Flow<PathBuf> {
         self.env.resolve(file).map_err(Signal::Minor)
     }
 
-    /// Appends a line to an output file; the first write of a procedure
-    /// starts the file afresh.
-    pub(super) fn write_line(&mut self, f: &mut Frame<'_>, file: &str, line: &str) -> Flow<()> {
-        let p = self.path(file)?;
+    /// Returns the buffered writer for `file`, opening and caching its
+    /// resolved path on the first write of the procedure.
+    pub(super) fn file_writer<'a>(&self, f: &'a mut Frame<'_>, file: &str) -> Flow<&'a mut BufWriter<File>> {
+        let p = match f.file_paths.get(file) {
+            Some(p) => p.clone(),
+            None => {
+                let p = self.path(file)?;
+                f.file_paths.insert(file.to_string(), p.clone());
+                p
+            }
+        };
         if !f.files.contains_key(&p) {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let file = self
+            let opened = self
                 .env
                 .open_write(&p)
                 .map_err(|e| Signal::Minor(format!("Unable to open file \"{}\": {e}", p.display())))?;
-            f.files.insert(p.clone(), BufWriter::new(file));
+            f.files.insert(p.clone(), BufWriter::with_capacity(1 << 16, opened));
         }
-        let w = f.files.get_mut(&p).expect("opened above");
+        Ok(f.files.get_mut(&p).expect("opened above"))
+    }
+
+    /// Appends a line to an output file; the first write of a procedure
+    /// starts the file afresh.
+    #[allow(dead_code)]
+    pub(super) fn write_line(&mut self, f: &mut Frame<'_>, file: &str, line: &str) -> Flow<()> {
+        let w = self.file_writer(f, file)?;
         w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\r\n")).map_err(|e| Signal::Minor(e.to_string()))
     }
 
@@ -1178,33 +1210,69 @@ impl<'db> Run<'db, '_> {
     /// Clears the leaf cells of a view.
     pub(super) fn zero_out(&mut self, cube: &Arc<Cube>, view: &str) -> Flow<()> {
         let model = self.data_model();
-        let extract = saltydb_core::view::ViewExtract {
-            skip_zeroes: true,
-            skip_calcs: true,
-            skip_rule_values: true,
-            skip_consolidated_strings: false,
-        };
         let cube = &model.cube(cube.name()).map_err(|e| Signal::Minor(e.to_string()))?.clone();
         let query = match model.view(cube, view).map(|v| v.kind.clone()) {
             Ok(saltydb_core::view::ViewKind::Mdx { mdx }) => Some(mdx),
             _ => None,
         };
-        let cells: Box<dyn Iterator<Item = (Vec<ElementId>, CellValue)>> = match query {
-            Some(mdx) => Box::new(source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?.into_iter()),
-            None => Box::new(source::view_cells(&model, cube, view, Some(extract)).map_err(Signal::Minor)?.into_iter()),
-        };
-        let writes: Vec<CellWrite> = cells
-            .map(|(coords, v)| CellWrite {
-                coords,
-                value: match v {
-                    CellValue::String(_) => CellValue::String(String::new()),
-                    CellValue::Number(_) => CellValue::Number(0.0),
-                },
-            })
-            .collect();
-        if !writes.is_empty() {
-            self.write_cells(cube.name().to_string(), writes, false).map_err(|e| Signal::Minor(e.to_string()))?;
+        if let Some(mdx) = query {
+            let cells = source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?;
+            drop(model);
+            if self.working().is_none() {
+                for (coords, v) in cells {
+                    let zero = match v {
+                        CellValue::String(_) => CellValue::String(String::new()),
+                        CellValue::Number(_) => CellValue::Number(0.0),
+                    };
+                    self.tx.write_one(cube.name(), coords, zero, false).map_err(|e| Signal::Minor(e.to_string()))?;
+                }
+            } else {
+                let writes: Vec<CellWrite> = cells
+                    .into_iter()
+                    .map(|(coords, v)| CellWrite {
+                        coords,
+                        value: match v {
+                            CellValue::String(_) => CellValue::String(String::new()),
+                            CellValue::Number(_) => CellValue::Number(0.0),
+                        },
+                    })
+                    .collect();
+                if !writes.is_empty() {
+                    self.write_cells(cube.name().to_string(), writes, false)
+                        .map_err(|e| Signal::Minor(e.to_string()))?;
+                }
+            }
+            return Ok(());
         }
+
+        // Fast path: an unfiltered native view over a rule-free data cube
+        // outside a sandbox clears the entire cube in O(1) memory via
+        // `Op::ClearCube` (unless old-value transaction logging is enabled
+        // or the cube is locked).
+        if self.working().is_none()
+            && !self.tx.database().config().engine.log_old_values
+            && !model.has_locks()
+            && source::native_view_covers_entire_unruled_cube(&model, cube, view)
+        {
+            let name = cube.name().to_string();
+            drop(model);
+            self.tx.execute(vec![Op::ClearCube { cube: name }]).map_err(|e| Signal::Minor(e.to_string()))?;
+            return Ok(());
+        }
+
+        let cube_name = cube.name().to_string();
+        let in_sandbox = self.working().is_some();
+        source::for_each_native_zero_out_block(&model, cube, view, |block| {
+            if in_sandbox {
+                self.write_cells(cube_name.clone(), block, false).map_err(|e| e.to_string())
+            } else {
+                for w in block {
+                    self.tx.write_one(&cube_name, w.coords, w.value, false).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+        })
+        .map_err(Signal::Minor)?;
         Ok(())
     }
 }

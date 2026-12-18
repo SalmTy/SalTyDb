@@ -63,8 +63,13 @@ pub fn kind(method: &str, resource: &str, body: usize) -> Kind {
         return Kind::Read;
     }
     let r = resource.to_ascii_lowercase();
-    let runs =
-        r.contains("processes(") || r.contains("chores(") || r.contains("executeprocess") || r.contains("executechore");
+    let runs = r.contains("processes(")
+        || r.contains("chores(")
+        || r.contains("executeprocess")
+        || r.contains("executechore")
+        || r.contains("executecubedrillthrough")
+        || r.contains("executerelationaldrillthrough")
+        || r.contains("drillthroughscripts(");
     if (runs && method.eq_ignore_ascii_case("POST")) || body >= LONG_BODY {
         Kind::Long
     } else {
@@ -265,6 +270,17 @@ mod tests {
         );
         assert_eq!(kind("POST", "ExecuteProcessWithReturn", 900), Kind::Long);
         assert_eq!(kind("POST", concat!("Chores('c')/", crate::schema_alias!(), ".Execute"), 0), Kind::Long);
+        assert_eq!(kind("POST", "ExecuteCubeDrillthrough", 100), Kind::Long);
+        assert_eq!(kind("POST", "ExecuteRelationalDrillthrough", 100), Kind::Long);
+        assert_eq!(
+            kind(
+                "POST",
+                concat!("Cellsets('x')/Cells(0)/DrillthroughScripts('d')/", crate::schema_alias!(), ".Execute"),
+                0
+            ),
+            Kind::Long
+        );
+        assert_eq!(kind("GET", "Cellsets('x')/Cells(0)/DrillthroughScripts", 0), Kind::Read);
         assert_eq!(kind("PATCH", "Processes('p')", 900), Kind::Write);
         assert_eq!(kind("POST", concat!("Cubes('c')/", crate::schema_alias!(), ".Update"), 300), Kind::Write);
         assert_eq!(kind("POST", concat!("Cubes('c')/", crate::schema_alias!(), ".UpdateCells"), 1 << 20), Kind::Long);

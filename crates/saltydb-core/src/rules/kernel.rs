@@ -301,6 +301,15 @@ pub(super) struct KernelTables<'a> {
     /// 128 bits, where the ids of the cube's dimensions fit (see
     /// `memo_key`).
     pub(super) packing: Option<keyset::Packing>,
+    /// Shared chained-cell cache across blocks of a single consolidation run
+    /// (so blocks past `KERNEL_BLOCK` reuse earlier periods' chained cells
+    /// even when `give` is false).
+    pub(super) run_chain: kept::Shards,
+    pub(super) run_chain_len: std::sync::atomic::AtomicUsize,
+    /// When `true`, blocks of this consolidation share independent series
+    /// across blocks (e.g. `Period` is not dimension 0), so kernels spill
+    /// their `chain` into `run_chain` on drop even when `give` is false.
+    pub(super) share_run_chain: std::sync::atomic::AtomicBool,
 }
 
 /// The tables of a cube and of every cube its rules lead to (index 0: the
@@ -576,6 +585,9 @@ impl<'a> KernelTables<'a> {
                     keyset::Packing::new(dims.len(), Some(&bits))
                 })
                 .flatten(),
+            run_chain: kept::Shards::new(),
+            run_chain_len: Default::default(),
+            share_run_chain: std::sync::atomic::AtomicBool::new(false),
         }
         .with_kept()
     }
@@ -1028,6 +1040,22 @@ impl<'a> Kernels<'a> {
     pub(super) fn leaf(&self, coords: &[ElementId], depth: u32) -> Option<f64> {
         self.kernels[0].leaf(self, coords, depth)
     }
+
+    /// The value of a numeric leaf cell of the cube being consolidated, with
+    /// a plain stored source value carried alongside it from the sparsity scan.
+    pub(super) fn leaf_with_carried(
+        &self,
+        coords: &[ElementId],
+        subst: &[(usize, ElementId)],
+        val: f64,
+    ) -> Option<f64> {
+        let k0 = &self.kernels[0];
+        if k0.tables.as_was || k0.tables.detached.has_overlay() {
+            return k0.leaf(self, coords, 0);
+        }
+        let _guard = Reset(&k0.carried_top, k0.carried_top.replace(Some((subst as *const [(usize, ElementId)], val))));
+        k0.leaf(self, coords, 0)
+    }
 }
 
 /// Evaluates rule leaves of one cube against one view of its cells, on one
@@ -1067,8 +1095,13 @@ pub(super) struct Kernel<'a> {
     /// (Keyed as the memo is, not boxed: memory audit 8.)
     pub(super) sums: std::cell::RefCell<CellMap<f64>>,
     /// Where each stored-cell reference of the rules last found its cell:
-    /// leaves are evaluated in key order, so the next one is near.
-    pub(super) cursors: std::cell::RefCell<FxHashMap<usize, crate::store::ReadCursor>>,
+    /// leaves are evaluated in key order, so the next one is near. Indexed
+    /// directly by pre-assigned slot (`0..=1` for `leaf_cursor`, `2..` for
+    /// `CellRef::cursor`).
+    pub(super) cursors: std::cell::RefCell<Vec<crate::store::ReadCursor>>,
+    /// Plain stored cell value carried alongside the outer (`depth == 0`) leaf
+    /// from the sparsity scan, avoiding re-probing `StoreView`.
+    pub(super) carried_top: Cell<Option<(*const [(usize, ElementId)], f64)>>,
     /// Rule leaves found, in this round, to wait for a total that was asked
     /// for: the next cell that reads one of them waits too, without
     /// following it to the total again. (Stock carried through 36 months:
@@ -1133,13 +1166,28 @@ impl Drop for Kernel<'_> {
         if summed > 0 {
             stats::bump(|s| s.kernel_sums += summed);
         }
-        let Some(key) = self.kept else { return };
+        let spill_run_chain = |s: &mut Self| {
+            if !s.gave_up.get() && s.tables.share_run_chain.load(std::sync::atomic::Ordering::Relaxed) {
+                let chain = std::mem::take(&mut *s.chain.borrow_mut());
+                if !chain.is_empty()
+                    && s.tables.run_chain_len.fetch_add(chain.len(), std::sync::atomic::Ordering::Relaxed) + chain.len()
+                        <= KEPT_CHAIN_CELLS
+                {
+                    s.tables.run_chain.extend(chain.into_entries());
+                }
+            }
+        };
+        let Some(key) = self.kept else {
+            spill_run_chain(self);
+            return;
+        };
         let top = std::mem::take(&mut *self.top.borrow_mut());
         if !top.is_empty() {
             self.tables.top_given.extend(top.into_entries());
             self.tables.top_given_any.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if !self.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
+            spill_run_chain(self);
             return;
         }
         let chain = std::mem::take(&mut *self.chain.borrow_mut());
@@ -1387,8 +1435,10 @@ impl<'a> Kernel<'a> {
             kept.and_then(|(_, stamp, structure)| super::leaves::kept_view(tables.cube.instance(), structure, stamp));
         let (memo, memo_len, sums): ([CellMap<f64>; 2], usize, CellMap<f64>) = Default::default();
         // (The clock starts past 0 when cells are remembered: they are looked up.)
+        let has_run_chain = tables.run_chain_len.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let given = tables.top_given_any.load(std::sync::atomic::Ordering::Relaxed);
-        let reads = u64::from(shared.is_some() || kept_leaves.is_some() || given);
+        let reads = u64::from(shared.is_some() || kept_leaves.is_some() || given || has_run_chain);
+        let cursor_slots = tables.compiled.map_or(2, |c| (c.cursor_slots as usize).max(2));
         Kernel {
             kept,
             shared,
@@ -1408,7 +1458,8 @@ impl<'a> Kernel<'a> {
             reads: Cell::new(reads),
             gave_up: Cell::new(false),
             sums: std::cell::RefCell::new(sums),
-            cursors: Default::default(),
+            cursors: std::cell::RefCell::new(vec![crate::store::ReadCursor::default(); cursor_slots]),
+            carried_top: Cell::new(None),
             waiting: Default::default(),
             leaf_cursor: Cell::new(0),
             at_total: Cell::new(false),
@@ -1608,7 +1659,7 @@ impl<'a> Kernel<'a> {
                 }
                 let v = match &held {
                     Some(table) => table[at],
-                    None => match self.leaf(all, &leaf, depth) {
+                    None => match self.leaf(all, &leaf, depth + 1) {
                         Some(v) => v,
                         // A leaf of a small total that waits for a total
                         // asked for: the other leaves are gone through all
@@ -1691,9 +1742,18 @@ impl<'a> Kernel<'a> {
         let mut matching =
             self.compiled.map(|c| c.matching(coords).filter(|s| qualifier_applies(&s.qualifier, CellKind::Numeric)));
         let Some(s) = matching.as_mut().and_then(Iterator::next) else {
+            if depth == 0 {
+                if let Some((c_ptr, val)) = self.carried_top.get() {
+                    // SAFETY: `carried_top` is scoped to `leaf_with_carried` via `Reset`.
+                    if unsafe { (&*c_ptr).is_empty() } {
+                        return Some(val);
+                    }
+                }
+            }
             // A stored cell: leaves come in key order, so near the last one.
             let mut cursors = self.cursors.borrow_mut();
-            return Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords));
+            let slot = self.leaf_cursor.get();
+            return Some(self.view.get_number_near(&mut cursors[slot], coords));
         };
         if self.gave_up.get() {
             return None;
@@ -1709,7 +1769,15 @@ impl<'a> Kernel<'a> {
             let memo = self.memo.borrow();
             let key = self.tables.cell_key(coords);
             let found = if s.chained {
-                self.chain.borrow().get(&key).or_else(|| self.shared_hit(|s| s.chain.get(&key)))
+                self.chain
+                    .borrow()
+                    .get(&key)
+                    .or_else(|| {
+                        (self.tables.run_chain_len.load(std::sync::atomic::Ordering::Relaxed) > 0)
+                            .then(|| self.tables.run_chain.get(&key))
+                            .flatten()
+                    })
+                    .or_else(|| self.shared_hit(|s| s.chain.get(&key)))
             } else {
                 None
             };
@@ -1752,8 +1820,17 @@ impl<'a> Kernel<'a> {
                     Flow::Stet => break,
                 }
             }
+            if depth == 0 {
+                if let Some((c_ptr, val)) = self.carried_top.get() {
+                    // SAFETY: `carried_top` is scoped to `leaf_with_carried` via `Reset`.
+                    if unsafe { (&*c_ptr).is_empty() } {
+                        return Some(val);
+                    }
+                }
+            }
             let mut cursors = self.cursors.borrow_mut();
-            Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords))
+            let slot = self.leaf_cursor.get();
+            Some(self.view.get_number_near(&mut cursors[slot], coords))
         });
         if v.is_none() && stats::tracing() && !all.deferred.get() {
             // (The first few: which statements send their leaves to the
@@ -1776,7 +1853,7 @@ impl<'a> Kernel<'a> {
             waiting.insert(self.tables.cell_key(coords), ());
         }
         let v = v?;
-        if self.reads.get() > before && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
+        if (self.reads.get() > before || depth > 0) && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
             self.chain.borrow_mut().insert(self.tables.cell_key(coords), v);
         } else if self.reads.get() > before && kept_top {
             let mut top = self.top.borrow_mut();
@@ -1971,6 +2048,25 @@ impl<'a> Kernel<'a> {
         Some(match e {
             CExpr::Num(n) => *n,
             CExpr::Cell(subst, how) => {
+                if !self.at_total.get() && how.plain {
+                    if depth == 0 {
+                        if let Some((c_ptr, val)) = self.carried_top.get() {
+                            // SAFETY: `carried_top` is scoped to `leaf_with_carried` via `Reset`.
+                            let c_subst = unsafe { &*c_ptr };
+                            if !c_subst.is_empty() && subst.as_slice() == c_subst {
+                                return Some(val);
+                            }
+                        }
+                    }
+                    let mut buf = KeyBuf::new(coords);
+                    let k = buf.key();
+                    for (p, id) in subst {
+                        k[*p] = *id;
+                    }
+                    let mut cursors = self.cursors.borrow_mut();
+                    let cur = &mut cursors[how.cursor as usize];
+                    return Some(self.view.get_number_near(cur, k));
+                }
                 let mut buf = KeyBuf::new(coords);
                 let k = buf.key();
                 for (p, id) in subst {
@@ -1990,10 +2086,6 @@ impl<'a> Kernel<'a> {
                     } else {
                         self.leaf(all, k, depth + 1)?
                     }
-                } else if how.plain {
-                    let mut cursors = self.cursors.borrow_mut();
-                    let cur = cursors.entry(std::ptr::from_ref(e) as usize).or_default();
-                    self.view.get_number_near(cur, k)
                 } else if subst.iter().all(|(p, id)| leaf_number(self.dims, *p, *id)) {
                     self.leaf(all, k, depth + 1)?
                 } else if self.tables.to_text(subst) {

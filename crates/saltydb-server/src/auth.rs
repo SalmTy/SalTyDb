@@ -80,6 +80,8 @@ struct Open {
     /// its own, kept until the idle timeout: a thousand requests a second
     /// were millions of sessions an hour.
     by_credential: HashMap<String, (u64, String)>,
+    /// Session numbers currently tracked in `by_credential`, for `O(1)` lookup.
+    credential_sids: std::collections::HashSet<u64>,
     /// What a session's identity was last read from (see `Stamp`): read
     /// again when the users or their groups have changed since.
     read_at: HashMap<u64, Stamp>,
@@ -160,6 +162,7 @@ impl Open {
         self.proved.retain(|sid, _| map.contains_key(sid));
         unconfirmed.retain(|sid| map.contains_key(sid));
         self.by_credential.retain(|_, (sid, _)| map.contains_key(sid));
+        self.credential_sids.retain(|sid| map.contains_key(sid));
         self.read_at.retain(|sid, _| map.contains_key(sid));
         self.password_at.retain(|sid, _| map.contains_key(sid));
     }
@@ -183,12 +186,13 @@ pub struct SessionInfo {
 impl Sessions {
     pub fn new(timeout_minutes: u64) -> Sessions {
         crate::jwt::install();
-        let mut key = [0u8; 32];
-        random_bytes(&mut key);
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        random_bytes(&mut *key);
         Sessions {
             open: Mutex::new(Open {
                 map: HashMap::new(),
                 by_credential: HashMap::new(),
+                credential_sids: std::collections::HashSet::new(),
                 read_at: HashMap::new(),
                 password_at: HashMap::new(),
                 unconfirmed: std::collections::HashSet::new(),
@@ -199,8 +203,8 @@ impl Sessions {
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
             lifetime: None,
             next: std::sync::atomic::AtomicU64::new(1),
-            encoding: jsonwebtoken::EncodingKey::from_secret(&key).expect("a key of 32 bytes"),
-            decoding: jsonwebtoken::DecodingKey::from_secret(&key).expect("a key of 32 bytes"),
+            encoding: jsonwebtoken::EncodingKey::from_secret(&*key).expect("a key of 32 bytes"),
+            decoding: jsonwebtoken::DecodingKey::from_secret(&*key).expect("a key of 32 bytes"),
         }
     }
 
@@ -254,45 +258,66 @@ impl Sessions {
     /// every request keeps that credential's groups, which are read with
     /// each of its requests.)
     fn current(&self, token: &str, db: &Database) -> Option<Identity> {
-        let identity = self.get(token)?;
-        let (sid, _) = self.decode(token)?;
+        let (sid, user) = self.decode(token)?;
         let model = db.model();
-        // (No users yet: nothing to have changed.)
-        let Ok(clients) = model.dimension(saltydb_core::security::CLIENTS) else { return Some(identity) };
-        let known = clients.default_hierarchy().is_some_and(|h| clients.lookup_in(h, &identity.user).is_ok());
-        if !known || model.user(&identity.user).is_some_and(|u| !u.enabled) {
-            self.open.lock().map.remove(&sid);
-            return None;
+        let clients = model.dimension(saltydb_core::security::CLIENTS).ok();
+        if let Some(clients) = clients {
+            let known = clients.default_hierarchy().is_some_and(|h| clients.lookup_in(h, &user).is_ok());
+            if !known || model.user(&user).is_some_and(|u| !u.enabled) {
+                self.open.lock().map.remove(&sid);
+                return None;
+            }
         }
-        {
-            let password = password_print(&model, &identity.user);
+        let password = clients.is_some().then(|| password_print(&model, &user));
+        let stamp = clients.map(|c| Stamp::of(&model, c));
+        let identity = {
             let mut open = self.open.lock();
-            match open.password_at.get(&sid) {
-                Some(known) if *known != password => {
-                    open.map.remove(&sid);
-                    return None;
-                }
-                Some(_) => {}
-                None => {
-                    open.password_at.insert(sid, password);
+            let now = Instant::now();
+            open.sweep(self.timeout, self.lifetime, now, false);
+            if past(&open.opened, sid, self.lifetime, now) {
+                open.map.remove(&sid);
+                return None;
+            }
+            let (held, last) = open.map.get_mut(&sid)?;
+            if now.duration_since(*last) >= self.timeout {
+                open.map.remove(&sid);
+                return None;
+            }
+            if !held.user.eq_ignore_ascii_case(&user) {
+                return None;
+            }
+            *last = now;
+            let current = held.clone();
+            open.unconfirmed.remove(&sid);
+            if let Some(password) = password {
+                match open.password_at.get(&sid) {
+                    Some(known) if *known != password => {
+                        open.map.remove(&sid);
+                        return None;
+                    }
+                    Some(_) => {}
+                    None => {
+                        open.password_at.insert(sid, password);
+                    }
                 }
             }
-        }
-        let stamp = Stamp::of(&model, clients);
-        {
-            let open = self.open.lock();
-            if open.by_credential.values().any(|(s, _)| *s == sid)
-                || open.read_at.get(&sid).is_some_and(|read| read.same(&stamp))
-            {
-                return Some(identity);
+            match stamp {
+                None => return Some(current),
+                Some(ref s)
+                    if open.credential_sids.contains(&sid)
+                        || open.read_at.get(&sid).is_some_and(|read| read.same(s)) =>
+                {
+                    return Some(current);
+                }
+                Some(s) => (current.user, s),
             }
-        }
-        let fresh = Principal::for_user(&model, &identity.user).map(|p| Identity::from_principal(&p))?;
+        };
+        let fresh = Principal::for_user(&model, &identity.0).map(|p| Identity::from_principal(&p))?;
         let mut open = self.open.lock();
         if let Some((held, _)) = open.map.get_mut(&sid) {
             *held = fresh.clone();
         }
-        open.read_at.insert(sid, stamp);
+        open.read_at.insert(sid, identity.1);
         Some(fresh)
     }
 
@@ -345,7 +370,10 @@ impl Sessions {
         open.map.insert(sid, (identity.clone(), now));
         open.opened.insert(sid, now);
         open.proved.insert(sid, now);
-        open.by_credential.insert(key.to_string(), (sid, token.clone()));
+        if let Some((old_sid, _)) = open.by_credential.insert(key.to_string(), (sid, token.clone())) {
+            open.credential_sids.remove(&old_sid);
+        }
+        open.credential_sids.insert(sid);
         (token, true)
     }
 
@@ -523,20 +551,32 @@ fn may_sign_in(db: &Arc<Database>, user: &saltydb_core::security::UserInfo, from
             );
         } else {
             let n = cfg.max_inactive_days;
-            tracing::warn!(
-                database = db.name(),
-                user = user.name,
-                days = n,
-                "account disabled: not used for longer than Security.MaxInactiveDays"
-            );
-            db.audit_event(&user.name, "User", &user.name, format!("Disabled after {n} days unused"));
-            let _ = db.execute(vec![Op::UpdateUser {
+            match db.execute(vec![Op::UpdateUser {
                 name: user.name.clone(),
                 friendly_name: None,
                 password_hash: None,
                 enabled: Some(false),
                 earlier_kept: 0,
-            }]);
+            }]) {
+                Ok(_) => {
+                    tracing::warn!(
+                        database = db.name(),
+                        user = user.name,
+                        days = n,
+                        "account disabled: not used for longer than Security.MaxInactiveDays"
+                    );
+                    db.audit_event(&user.name, "User", &user.name, format!("Disabled after {n} days unused"));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        database = db.name(),
+                        user = user.name,
+                        days = n,
+                        error = %e,
+                        "could not disable account after Security.MaxInactiveDays"
+                    );
+                }
+            }
             return false;
         }
     }
@@ -1151,16 +1191,28 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
             FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), user.to_lowercase()));
             return;
         }
-        tracing::warn!(database = db.name(), user, attempts = n, "account disabled after failed logins");
-        db.audit_event(user, "User", user, format!("Disabled after {n} failed sign-ins"));
-        FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), user.to_lowercase()));
-        let _ = db.execute(vec![Op::UpdateUser {
+        match db.execute(vec![Op::UpdateUser {
             name: user.to_string(),
             friendly_name: None,
             password_hash: None,
             enabled: Some(false),
             earlier_kept: 0,
-        }]);
+        }]) {
+            Ok(_) => {
+                tracing::warn!(database = db.name(), user, attempts = n, "account disabled after failed logins");
+                db.audit_event(user, "User", user, format!("Disabled after {n} failed sign-ins"));
+                FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), user.to_lowercase()));
+            }
+            Err(e) => {
+                tracing::error!(
+                    database = db.name(),
+                    user,
+                    attempts = n,
+                    error = %e,
+                    "could not disable account after failed logins"
+                );
+            }
+        }
     }
 }
 
@@ -1177,9 +1229,17 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
     match model.user(user) {
         Some(u) => {
             if !u.enabled {
+                spend_a_check(password);
                 return None;
             }
-            if !u.password_hash.as_deref().is_some_and(|h| verify_password(h, password)) {
+            let verified = match u.password_hash.as_deref() {
+                Some(h) => verify_password(h, password),
+                None => {
+                    spend_a_check(password);
+                    false
+                }
+            };
+            if !verified {
                 guessed_wrong(who);
                 failed_login(db, &u.name, cfg.maximum_login_attempts);
                 return None;
@@ -1655,5 +1715,44 @@ mod tests {
         let hash = hash_password("s3cret");
         assert!(verify_password(&hash, "s3cret") && !verify_password(&hash, "S3cret"));
         assert!(!verify_password("not a hash", "s3cret") && !verify_password("", ""));
+    }
+
+    /// Regression [Sec-S7]: Basic authentication spends a dummy Argon2 check
+    /// (`spend_a_check`) for disabled accounts and passwordless (OAuth) accounts
+    /// so response timing does not distinguish them from unknown users.
+    #[test]
+    fn basic_auth_spends_hash_check_on_disabled_and_passwordless_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::DatabaseConfig::in_dir("auth_timing", dir.path().join("db"));
+        cfg.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        cfg.security.mode = crate::config::SecurityMode::Mixed;
+        cfg.security.admin_password = "initial-admin-password".into();
+        let db = Arc::new(Database::open(cfg.engine()).unwrap());
+        db.execute(vec![
+            Op::CreateUser {
+                name: "disabled_user".into(),
+                friendly_name: None,
+                password_hash: Some(hash_password("correct-pw-123")),
+                enabled: false,
+            },
+            Op::CreateUser { name: "oauth_user".into(), friendly_name: None, password_hash: None, enabled: true },
+        ])
+        .unwrap();
+
+        let cred = |u: &str, p: &str| base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+        // Warm up DUMMY_HASH LazyLock first so initialization time isn't measured.
+        assert!(basic(&db, &cred("nobody_warmup", "pw"), None).is_none());
+
+        for who in ["disabled_user", "oauth_user"] {
+            let t0 = Instant::now();
+            assert!(basic(&db, &cred(who, "wrong-pw"), None).is_none());
+            let elapsed = t0.elapsed();
+            // Without spend_a_check, disabled/passwordless return in < 0.2ms;
+            // Argon2id check takes >= 3ms even on fast hardware.
+            assert!(
+                elapsed >= Duration::from_millis(2),
+                "{who} returned too fast ({elapsed:?}), leaking account state"
+            );
+        }
     }
 }

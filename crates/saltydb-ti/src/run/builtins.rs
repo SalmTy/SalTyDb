@@ -113,15 +113,31 @@ impl<'db> Run<'db, '_> {
             | Builtin::NumericSessionVariable
             | Builtin::StringSessionVariable => void,
             Builtin::AsciiOutput | Builtin::TextOutput => {
-                let file = s(0);
+                use std::io::Write;
+                let file: std::borrow::Cow<'_, str> = match a.first() {
+                    Some(Val::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+                    Some(v) => std::borrow::Cow::Owned(v.text()),
+                    None => std::borrow::Cow::Borrowed(""),
+                };
                 let delim = f.var_text("DatasourceASCIIDelimiter");
                 let quote = f.var_text("DatasourceASCIIQuoteCharacter");
-                let line = a[1..]
-                    .iter()
-                    .map(|v| format!("{quote}{}{quote}", v.text()))
-                    .collect::<Vec<_>>()
-                    .join(if delim.is_empty() { "," } else { &delim });
-                self.write_line(f, &file, &line)?;
+                let sep = if delim.is_empty() { "," } else { &delim };
+                let w = self.file_writer(f, &file)?;
+                let write_res: std::io::Result<()> = (|| {
+                    for (idx, v) in a[1..].iter().enumerate() {
+                        if idx > 0 {
+                            w.write_all(sep.as_bytes())?;
+                        }
+                        w.write_all(quote.as_bytes())?;
+                        match v {
+                            Val::Str(s) => w.write_all(s.as_bytes())?,
+                            Val::Num(x) => w.write_all(format_number(*x).as_bytes())?,
+                        }
+                        w.write_all(quote.as_bytes())?;
+                    }
+                    w.write_all(b"\r\n")
+                })();
+                write_res.map_err(|e| Signal::Minor(e.to_string()))?;
                 void
             }
             Builtin::LogOutput => {
@@ -129,8 +145,10 @@ impl<'db> Run<'db, '_> {
                 void
             }
             Builtin::AsciiDelete => {
-                let p = self.path(&s(0))?;
+                let name = s(0);
+                let p = self.path(&name)?;
                 f.files.remove(&p);
+                f.file_paths.retain(|_, cached| *cached != p);
                 let _ = std::fs::remove_file(p);
                 void
             }
@@ -257,8 +275,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::CellPutN | Builtin::CellPutS | Builtin::CellIncrementN => {
                 let model = self.model();
-                let (cube, coords) = self.cell(&model, &a, 1)?;
-                let dims = model.cube_dims(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
+                let (cube, dims, coords) = self.cell_with_dims(&model, &a, 1)?;
                 // An attribute cube's cell is the attribute's kind: a
                 // consolidated element holds its attributes like any other.
                 let kind = match cube.attribute_dimension() {
@@ -298,6 +315,7 @@ impl<'db> Run<'db, '_> {
                     return minor("Rule applies to cell");
                 }
                 let increment = spec.op == Builtin::CellIncrementN;
+                drop(model);
                 if self.working().is_none() {
                     self.tx
                         .write_one(cube.name(), coords, value, increment)
@@ -313,8 +331,7 @@ impl<'db> Run<'db, '_> {
             // to what they hold (a leaf takes it as it is).
             Builtin::CellPutProportionalSpread => {
                 let model = self.model();
-                let (cube, coords) = self.cell(&model, &a, 1)?;
-                let dims = model.cube_dims(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
+                let (cube, dims, coords) = self.cell_with_dims(&model, &a, 1)?;
                 let x = n(0);
                 if !x.is_finite() {
                     return minor("Invalid real number \"nullptr\" ");
@@ -1406,15 +1423,7 @@ impl<'db> Run<'db, '_> {
                 let mut rows = Vec::new();
                 for rec in records.take(DRILL_ROWS) {
                     let rec = rec.map_err(Signal::Minor)?;
-                    rows.push(
-                        rec.values
-                            .into_iter()
-                            .map(|v| match v {
-                                source::Field::Text(t) => CellValue::String(t),
-                                source::Field::Number(n) => CellValue::Number(n),
-                            })
-                            .collect(),
-                    );
+                    rows.push(rec.data.into_cell_values());
                 }
                 self.drill = Some(DrillReturn::Rows { columns, rows });
                 void

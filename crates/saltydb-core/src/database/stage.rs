@@ -48,8 +48,12 @@ pub(super) fn purge_dead(model: &Model, dimension: &str, dead: Vec<ElementId>, e
 fn forget_attribute_cube(model: &mut Model, key: &NameKey) {
     model.cubes.shift_remove(key);
     model.dimensions.shift_remove(key);
-    model.views.shift_remove(key);
-    model.private_views.retain(|(_, c), _| c != key);
+    if model.views.contains_key(key) {
+        Arc::make_mut(&mut model.views).shift_remove(key);
+    }
+    if model.private_views.keys().any(|(_, c)| c == key) {
+        Arc::make_mut(&mut model.private_views).retain(|(_, c), _| c != key);
+    }
     if model.rules.shift_remove(key).is_some() {
         model.note_attribute_rules();
     }
@@ -281,8 +285,12 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
                 .shift_remove(&NameKey::new(name))
                 .ok_or_else(|| Error::not_found("Dimension", name.clone()))?;
             let dkey = NameKey::new(d.name());
-            model.private_subsets.retain(|(_, dim, _), _| *dim != dkey);
-            model.locks.retain(|(k, a, _), _| !(*k > 0 && *a == dkey));
+            if model.private_subsets.keys().any(|(_, dim, _)| *dim == dkey) {
+                Arc::make_mut(&mut model.private_subsets).retain(|(_, dim, _), _| *dim != dkey);
+            }
+            if model.locks.keys().any(|(k, a, _)| *k > 0 && *a == dkey) {
+                Arc::make_mut(&mut model.locks).retain(|(k, a, _), _| !(*k > 0 && *a == dkey));
+            }
             let ctrl = NameKey::new(&format!("{ATTRIBUTES_PREFIX}{}", d.name()));
             forget_attribute_cube(model, &ctrl);
             track_control_element(model, crate::security::DIMENSIONS, name, false, effects, cache_limit, now)?;
@@ -290,7 +298,9 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         Op::CreateHierarchy { dimension, name } => dim_mut(model, dimension)?.add_hierarchy(name)?,
         Op::DeleteHierarchy { dimension, name } => {
             let (dk, hk) = (NameKey::new(dimension), NameKey::new(name));
-            model.private_subsets.retain(|(_, d, h), _| !(*d == dk && *h == hk));
+            if model.private_subsets.keys().any(|(_, d, h)| *d == dk && *h == hk) {
+                Arc::make_mut(&mut model.private_subsets).retain(|(_, d, h), _| !(*d == dk && *h == hk));
+            }
             let dead = dim_mut(model, dimension)?.remove_hierarchy(name)?;
             purge_dead(model, dimension, dead, effects);
         }
@@ -315,7 +325,9 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             let names: Vec<NameKey> = dead.iter().map(|id| NameKey::new(d.element_name(*id))).collect();
             purge_dead(model, dimension, dead, effects);
             let dk = NameKey::new(dimension);
-            model.locks.retain(|(k, a, b), _| !(*k == 2 && *a == dk && names.contains(b)));
+            if !model.locks.is_empty() && model.locks.keys().any(|(k, a, b)| *k == 2 && *a == dk && names.contains(b)) {
+                Arc::make_mut(&mut model.locks).retain(|(k, a, b), _| !(*k == 2 && *a == dk && names.contains(b)));
+            }
         }
         Op::DeleteElement { dimension, hierarchy, name } => {
             let d = dim_mut(model, dimension)?;
@@ -323,7 +335,9 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             if let Some(dead) = d.remove_element(&h, name)? {
                 purge_dead(model, dimension, vec![dead], effects);
                 let (dk, ek) = (NameKey::new(dimension), NameKey::new(name));
-                model.locks.retain(|(k, a, b), _| !(*k == 2 && *a == dk && *b == ek));
+                if !model.locks.is_empty() && model.locks.contains_key(&(2, dk.clone(), ek.clone())) {
+                    Arc::make_mut(&mut model.locks).retain(|(k, a, b), _| !(*k == 2 && *a == dk && *b == ek));
+                }
             }
         }
         Op::SetHierarchyProperties { dimension, hierarchy, level_names, default_member } => {
@@ -513,17 +527,29 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             if is_attribute_object(name) {
                 return Err(Error::invalid("attribute control cubes are deleted with their dimension"));
             }
-            model.cubes.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("Cube", name.clone()))?;
-            model.rules.shift_remove(&NameKey::new(name));
-            model.views.shift_remove(&NameKey::new(name));
             let key = NameKey::new(name);
-            model.holds.retain(|(_, c), _| *c != key);
-            for s in model.sandboxes.values_mut().filter(|s| s.has_cube(name)) {
-                Arc::make_mut(s).forget_cube(name);
+            model.cubes.shift_remove(&key).ok_or_else(|| Error::not_found("Cube", name.clone()))?;
+            model.rules.shift_remove(&key);
+            if model.views.contains_key(&key) {
+                Arc::make_mut(&mut model.views).shift_remove(&key);
             }
-            model.locks.retain(|(k, a, _), _| !(*k == 0 && *a == key));
-            model.reservations.retain(|r| NameKey::new(&r.cube) != key);
-            model.private_views.retain(|(_, c), _| *c != key);
+            if model.holds.keys().any(|(_, c)| *c == key) {
+                Arc::make_mut(&mut model.holds).retain(|(_, c), _| *c != key);
+            }
+            if model.sandboxes.values().any(|s| s.has_cube(name)) {
+                for s in Arc::make_mut(&mut model.sandboxes).values_mut().filter(|s| s.has_cube(name)) {
+                    Arc::make_mut(s).forget_cube(name);
+                }
+            }
+            if model.locks.keys().any(|(k, a, _)| *k == 0 && *a == key) {
+                Arc::make_mut(&mut model.locks).retain(|(k, a, _), _| !(*k == 0 && *a == key));
+            }
+            if model.reservations.iter().any(|r| NameKey::new(&r.cube) == key) {
+                Arc::make_mut(&mut model.reservations).retain(|r| NameKey::new(&r.cube) != key);
+            }
+            if model.private_views.keys().any(|(_, c)| *c == key) {
+                Arc::make_mut(&mut model.private_views).retain(|(_, c), _| *c != key);
+            }
             if model.annotations.any_in(name) {
                 Arc::make_mut(&mut model.annotations).remove_cube(name);
             }
@@ -560,7 +586,7 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
                 cache_limit,
                 now,
             )?;
-            model.users.insert(
+            Arc::make_mut(&mut model.users).insert(
                 NameKey::new(name),
                 crate::security::UserInfo {
                     name: name.clone(),
@@ -583,7 +609,9 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             }
         }
         Op::UpdateUser { name, friendly_name, password_hash, enabled, earlier_kept } => {
-            let u = model.users.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("User", name.clone()))?;
+            let u = Arc::make_mut(&mut model.users)
+                .get_mut(&NameKey::new(name))
+                .ok_or_else(|| Error::not_found("User", name.clone()))?;
             if let Some(f) = friendly_name {
                 u.friendly_name = f.clone();
             }
@@ -618,11 +646,15 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             }
         }
         Op::UserSignedIn { name } => {
-            let u = model.users.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("User", name.clone()))?;
+            let u = Arc::make_mut(&mut model.users)
+                .get_mut(&NameKey::new(name))
+                .ok_or_else(|| Error::not_found("User", name.clone()))?;
             u.last_active_ms = u.last_active_ms.max(now);
         }
         Op::CreateApiToken { user, token } => {
-            let u = model.users.get_mut(&NameKey::new(user)).ok_or_else(|| Error::not_found("User", user.clone()))?;
+            let u = Arc::make_mut(&mut model.users)
+                .get_mut(&NameKey::new(user))
+                .ok_or_else(|| Error::not_found("User", user.clone()))?;
             if token.name.trim().is_empty() {
                 return Err(Error::invalid("a token needs a name"));
             }
@@ -632,7 +664,9 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             u.tokens.push(token.clone());
         }
         Op::DeleteApiToken { user, id } => {
-            let u = model.users.get_mut(&NameKey::new(user)).ok_or_else(|| Error::not_found("User", user.clone()))?;
+            let u = Arc::make_mut(&mut model.users)
+                .get_mut(&NameKey::new(user))
+                .ok_or_else(|| Error::not_found("User", user.clone()))?;
             let before = u.tokens.len();
             u.tokens.retain(|t| t.id != *id);
             if u.tokens.len() == before {
@@ -640,14 +674,25 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             }
         }
         Op::DeleteUser { name } => {
-            let u =
-                model.users.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("User", name.clone()))?;
             let key = NameKey::new(name);
-            model.holds.retain(|(u, _), _| *u != key);
-            model.sandboxes.retain(|(u, _), _| *u != key);
-            model.private_views.retain(|(u, _), _| *u != key);
-            model.private_subsets.retain(|(u, _, _), _| *u != key);
-            model.reservations.retain(|r| NameKey::new(&r.user) != key);
+            let u = Arc::make_mut(&mut model.users)
+                .shift_remove(&key)
+                .ok_or_else(|| Error::not_found("User", name.clone()))?;
+            if model.holds.keys().any(|(u, _)| *u == key) {
+                Arc::make_mut(&mut model.holds).retain(|(u, _), _| *u != key);
+            }
+            if model.sandboxes.keys().any(|(u, _)| *u == key) {
+                Arc::make_mut(&mut model.sandboxes).retain(|(u, _), _| *u != key);
+            }
+            if model.private_views.keys().any(|(u, _)| *u == key) {
+                Arc::make_mut(&mut model.private_views).retain(|(u, _), _| *u != key);
+            }
+            if model.private_subsets.keys().any(|(u, _, _)| *u == key) {
+                Arc::make_mut(&mut model.private_subsets).retain(|(u, _, _), _| *u != key);
+            }
+            if model.reservations.iter().any(|r| NameKey::new(&r.user) == key) {
+                Arc::make_mut(&mut model.reservations).retain(|r| NameKey::new(&r.user) != key);
+            }
             stage(
                 model,
                 &Op::DeleteElement {
@@ -885,11 +930,17 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             if model.sandboxes.contains_key(&key) {
                 return Err(Error::exists("Sandbox", name.clone()));
             }
-            model.sandboxes.insert(key, Arc::new(crate::sandbox::Sandbox::new(owner, name)));
+            let owned = model.sandboxes.keys().filter(|(o, _)| *o == key.0).count();
+            if owned >= crate::sandbox::MAX_SANDBOXES_PER_USER {
+                return Err(Error::invalid(format!(
+                    "a user may have at most {} sandboxes",
+                    crate::sandbox::MAX_SANDBOXES_PER_USER
+                )));
+            }
+            Arc::make_mut(&mut model.sandboxes).insert(key, Arc::new(crate::sandbox::Sandbox::new(owner, name)));
         }
         Op::DeleteSandbox { owner, name } => {
-            model
-                .sandboxes
+            Arc::make_mut(&mut model.sandboxes)
                 .shift_remove(&(NameKey::new(owner), NameKey::new(name)))
                 .ok_or_else(|| Error::not_found("Sandbox", name.clone()))?;
         }
@@ -901,13 +952,12 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             let adding = target.new_cells(cube.name(), &writes, crate::sandbox::room(model, held));
             crate::sandbox::check_share(model, owner, held, adding)?;
             // (Taken out while it is written: the model is read meanwhile.)
-            let mut s = std::mem::take(model.sandboxes.get_mut(&key).expect("checked above"));
+            let mut s = std::mem::take(Arc::make_mut(&mut model.sandboxes).get_mut(&key).expect("checked above"));
             Arc::make_mut(&mut s).write(model, &cube, &writes);
-            model.sandboxes[&key] = s;
+            Arc::make_mut(&mut model.sandboxes)[&key] = s;
         }
         Op::DiscardSandbox { owner, name, at_revision } => {
-            let s = model
-                .sandboxes
+            let s = Arc::make_mut(&mut model.sandboxes)
                 .get_mut(&(NameKey::new(owner), NameKey::new(name)))
                 .ok_or_else(|| Error::not_found("Sandbox", name.clone()))?;
             if at_revision.is_some_and(|at| at != s.revision()) {
@@ -921,8 +971,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                     return Err(Error::not_found("User", u.clone()));
                 }
             }
-            let s = model
-                .sandboxes
+            let s = Arc::make_mut(&mut model.sandboxes)
                 .get_mut(&(NameKey::new(owner), NameKey::new(name)))
                 .ok_or_else(|| Error::not_found("Sandbox", name.clone()))?;
             Arc::make_mut(s).shared_with = users.clone();
@@ -938,9 +987,16 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             if model.sandboxes.contains_key(&key) {
                 return Err(Error::exists("Sandbox", to_name.clone()));
             }
+            let owned = model.sandboxes.keys().filter(|(o, _)| *o == key.0).count();
+            if owned >= crate::sandbox::MAX_SANDBOXES_PER_USER {
+                return Err(Error::invalid(format!(
+                    "a user may have at most {} sandboxes",
+                    crate::sandbox::MAX_SANDBOXES_PER_USER
+                )));
+            }
             let held = crate::sandbox::held_cells(model, to_owner);
             crate::sandbox::check_share(model, to_owner, held, source.changed_cells())?;
-            model.sandboxes.insert(key, Arc::new(source.copy_for(to_owner, to_name)));
+            Arc::make_mut(&mut model.sandboxes).insert(key, Arc::new(source.copy_for(to_owner, to_name)));
         }
         Op::CreatePrivateView { user, cube, view } => {
             let c = model.cube(cube)?.clone();
@@ -951,8 +1007,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             if let crate::view::ViewKind::Native(n) = &view.kind {
                 n.check(model, &c)?;
             }
-            model
-                .private_views
+            Arc::make_mut(&mut model.private_views)
                 .entry((NameKey::new(user), NameKey::new(c.name())))
                 .or_default()
                 .insert(NameKey::new(&view.name), Arc::new(view.clone()));
@@ -960,8 +1015,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
         Op::PatchPrivateView { user, cube, name, patch } => {
             let c = model.cube(cube)?.clone();
             let view = patched_view(model, &c, &*model.private_view(user, &c, name)?, patch)?;
-            model
-                .private_views
+            Arc::make_mut(&mut model.private_views)
                 .entry((NameKey::new(user), NameKey::new(c.name())))
                 .or_default()
                 .insert(NameKey::new(&view.name), Arc::new(view));
@@ -969,10 +1023,11 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
         Op::DeletePrivateView { user, cube, name } => {
             let c = model.cube(cube)?.clone();
             let key = (NameKey::new(user), NameKey::new(c.name()));
-            let views = model.private_views.get_mut(&key).ok_or_else(|| Error::not_found("View", name.clone()))?;
+            let pv = Arc::make_mut(&mut model.private_views);
+            let views = pv.get_mut(&key).ok_or_else(|| Error::not_found("View", name.clone()))?;
             views.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("View", name.clone()))?;
             if views.is_empty() {
-                model.private_views.shift_remove(&key);
+                pv.shift_remove(&key);
             }
         }
         Op::CreatePrivateSubset { user, dimension, hierarchy, name, expression, elements } => {
@@ -982,8 +1037,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             for e in elements {
                 d.lookup_in(h, e)?;
             }
-            let map = model
-                .private_subsets
+            let map = Arc::make_mut(&mut model.private_subsets)
                 .entry((NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name())))
                 .or_default();
             if map.contains_key(&NameKey::new(name)) {
@@ -1002,10 +1056,11 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             let d = model.dimension(dimension)?.clone();
             let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
-            let map = model.private_subsets.get_mut(&key).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            let ps = Arc::make_mut(&mut model.private_subsets);
+            let map = ps.get_mut(&key).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
             map.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
             if map.is_empty() {
-                model.private_subsets.shift_remove(&key);
+                ps.shift_remove(&key);
             }
         }
         Op::AddPrivateSubsetElements { user, dimension, hierarchy, name, elements } => {
@@ -1015,8 +1070,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 d.lookup_in(h, e)?;
             }
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
-            let sub = model
-                .private_subsets
+            let sub = Arc::make_mut(&mut model.private_subsets)
                 .get_mut(&key)
                 .and_then(|m| m.get_mut(&NameKey::new(name)))
                 .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
@@ -1026,8 +1080,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             let d = model.dimension(dimension)?.clone();
             let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
-            let sub = model
-                .private_subsets
+            let sub = Arc::make_mut(&mut model.private_subsets)
                 .get_mut(&key)
                 .and_then(|m| m.get_mut(&NameKey::new(name)))
                 .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
@@ -1057,10 +1110,12 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             record_lock(model, &target, owner.as_deref(), effects, cache_limit, now)?;
             match owner {
                 Some(o) => {
-                    model.locks.insert(target.key(), (target, o.clone()));
+                    Arc::make_mut(&mut model.locks).insert(target.key(), (target, o.clone()));
                 }
                 None => {
-                    model.locks.shift_remove(&target.key());
+                    if model.locks.contains_key(&target.key()) {
+                        Arc::make_mut(&mut model.locks).shift_remove(&target.key());
+                    }
                 }
             }
         }
@@ -1114,7 +1169,7 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                 if !*force {
                     return Err(Error::invalid("the slice is reserved by another user"));
                 }
-                model.reservations.retain(|r| !theirs(r));
+                Arc::make_mut(&mut model.reservations).retain(|r| !theirs(r));
             }
             let mine = |r: &crate::reservation::Reservation| {
                 NameKey::new(&r.cube) == NameKey::new(&c)
@@ -1122,7 +1177,8 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                     && r.same_address(&address)
             };
             if !model.reservations.iter().any(mine) {
-                model.reservations.insert(0, crate::reservation::Reservation { cube: c, user, address, time: *time });
+                Arc::make_mut(&mut model.reservations)
+                    .insert(0, crate::reservation::Reservation { cube: c, user, address, time: *time });
             }
         }
         Op::ReleaseData { cube, user, address, all } => {
@@ -1130,11 +1186,17 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             let ck = NameKey::new(model.cube(cube)?.name());
             let uk = NameKey::new(user);
             if *all {
-                model.reservations.retain(|r| {
-                    !(NameKey::new(&r.cube) == ck
+                if model.reservations.iter().any(|r| {
+                    NameKey::new(&r.cube) == ck
                         && (user.is_empty() || NameKey::new(&r.user) == uk)
-                        && r.within(&address))
-                });
+                        && r.within(&address)
+                }) {
+                    Arc::make_mut(&mut model.reservations).retain(|r| {
+                        !(NameKey::new(&r.cube) == ck
+                            && (user.is_empty() || NameKey::new(&r.user) == uk)
+                            && r.within(&address))
+                    });
+                }
             } else {
                 let exact =
                     |r: &crate::reservation::Reservation| NameKey::new(&r.cube) == ck && r.same_address(&address);
@@ -1144,7 +1206,7 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                     .position(|r| exact(r) && NameKey::new(&r.user) == uk)
                     .or_else(|| model.reservations.iter().position(exact))
                     .ok_or_else(|| Error::not_found("Reservation", address.join("|")))?;
-                model.reservations.remove(at);
+                Arc::make_mut(&mut model.reservations).remove(at);
             }
         }
         Op::SetHolds { user, cube, change } => {
@@ -1154,9 +1216,11 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             let mut holds = model.holds.get(&key).map(|h| (**h).clone()).unwrap_or_default();
             crate::spread::apply_holds(&dims, &mut holds, change)?;
             if holds.is_empty() {
-                model.holds.shift_remove(&key);
+                if model.holds.contains_key(&key) {
+                    Arc::make_mut(&mut model.holds).shift_remove(&key);
+                }
             } else {
-                model.holds.insert(key, Arc::new(holds));
+                Arc::make_mut(&mut model.holds).insert(key, Arc::new(holds));
             }
         }
         _ => unreachable!("stage_locks is given only its own operations"),
@@ -1194,8 +1258,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             if let crate::view::ViewKind::Native(n) = &view.kind {
                 n.check(model, &c)?;
             }
-            model
-                .views
+            Arc::make_mut(&mut model.views)
                 .entry(NameKey::new(c.name()))
                 .or_default()
                 .insert(NameKey::new(&view.name), Arc::new(view.clone()));
@@ -1203,11 +1266,14 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
         Op::PatchView { cube, name, patch } => {
             let c = model.cube(cube)?.clone();
             let view = patched_view(model, &c, &*model.view(&c, name)?, patch)?;
-            model.views.entry(NameKey::new(c.name())).or_default().insert(NameKey::new(&view.name), Arc::new(view));
+            Arc::make_mut(&mut model.views)
+                .entry(NameKey::new(c.name()))
+                .or_default()
+                .insert(NameKey::new(&view.name), Arc::new(view));
         }
         Op::SetProcess { process } => {
             validate_name("Process", &process.name)?;
-            model.processes.insert(NameKey::new(&process.name), Arc::new(process.clone()));
+            Arc::make_mut(&mut model.processes).insert(NameKey::new(&process.name), Arc::new(process.clone()));
             ensure_processes_dimension(model, effects, cache_limit, now)?;
             ensure_chores_dimension(model, effects, cache_limit, now)?;
             track_control_element(model, crate::security::PROCESSES, &process.name, true, effects, cache_limit, now)?;
@@ -1215,11 +1281,10 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
         Op::PatchProcess { name, patch } => {
             let mut p = (**model.process(name)?).clone();
             patch.apply(&mut p);
-            model.processes.insert(NameKey::new(&p.name), Arc::new(p));
+            Arc::make_mut(&mut model.processes).insert(NameKey::new(&p.name), Arc::new(p));
         }
         Op::DeleteProcess { name } => {
-            model
-                .processes
+            Arc::make_mut(&mut model.processes)
                 .shift_remove(&NameKey::new(name))
                 .ok_or_else(|| Error::not_found("Process", name.clone()))?;
             track_control_element(model, crate::security::PROCESSES, name, false, effects, cache_limit, now)?;
@@ -1229,7 +1294,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             for t in &chore.tasks {
                 model.process(&t.process)?;
             }
-            model.chores.insert(NameKey::new(&chore.name), Arc::new(chore.clone()));
+            Arc::make_mut(&mut model.chores).insert(NameKey::new(&chore.name), Arc::new(chore.clone()));
             ensure_chores_dimension(model, effects, cache_limit, now)?;
             track_control_element(model, crate::security::CHORES, &chore.name, true, effects, cache_limit, now)?;
         }
@@ -1239,16 +1304,19 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 model.process(&t.process)?;
             }
             patch.apply(&mut c);
-            model.chores.insert(NameKey::new(&c.name), Arc::new(c));
+            Arc::make_mut(&mut model.chores).insert(NameKey::new(&c.name), Arc::new(c));
         }
         Op::DeleteChore { name } => {
-            model.chores.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("Chore", name.clone()))?;
+            Arc::make_mut(&mut model.chores)
+                .shift_remove(&NameKey::new(name))
+                .ok_or_else(|| Error::not_found("Chore", name.clone()))?;
             track_control_element(model, crate::security::CHORES, name, false, effects, cache_limit, now)?;
         }
         Op::DeleteView { cube, name } => {
             let c = model.cube(cube)?.clone();
-            let views =
-                model.views.get_mut(&NameKey::new(c.name())).ok_or_else(|| Error::not_found("View", name.clone()))?;
+            let views = Arc::make_mut(&mut model.views)
+                .get_mut(&NameKey::new(c.name()))
+                .ok_or_else(|| Error::not_found("View", name.clone()))?;
             views.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("View", name.clone()))?;
         }
         Op::SetRules { cube, rules } => {
@@ -1625,9 +1693,13 @@ pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite]) {
         .filter(|c| c.coords.len() == 2 && c.coords[1] == disabled && clients.element(c.coords[0]).is_some())
         .map(|c| (clients.element_name(c.coords[0]).to_string(), c.value.as_number().unwrap_or(0.0) == 0.0))
         .collect();
-    for (user, enabled) in changes {
-        if let Some(u) = model.users.get_mut(&NameKey::new(&user)) {
-            u.enabled = enabled;
+    if !changes.is_empty() {
+        for (user, enabled) in changes {
+            if model.users.get(&NameKey::new(&user)).is_some_and(|u| u.enabled != enabled) {
+                if let Some(u) = Arc::make_mut(&mut model.users).get_mut(&NameKey::new(&user)) {
+                    u.enabled = enabled;
+                }
+            }
         }
     }
 }
@@ -1716,7 +1788,7 @@ pub(super) fn ensure_chores_dimension(
     Ok(())
 }
 
-/// Keeps }Cubes / }Dimensions in step with the database's objects.
+/// Keeps }Cubes / }Dimensions / }Processes / }Chores in step with the database's objects.
 pub(super) fn track_control_element(
     model: &mut Model,
     dim: &str,
@@ -1726,7 +1798,8 @@ pub(super) fn track_control_element(
     cache_limit: usize,
     now: u64,
 ) -> Result<()> {
-    if name.starts_with('}') || !model.dimensions.contains_key(&NameKey::new(dim)) {
+    let skip_ctrl = name.starts_with('}') && !matches!(dim, crate::security::PROCESSES | crate::security::CHORES);
+    if skip_ctrl || !model.dimensions.contains_key(&NameKey::new(dim)) {
         return Ok(());
     }
     let op = if add {
