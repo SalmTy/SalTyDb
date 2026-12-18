@@ -659,3 +659,115 @@ fn a_publish_is_checked_as_writes_to_the_cube() {
     assert_eq!(s.by("u2", "POST", concat!("Sandboxes('S')/", schema_alias!(), ".Publish"), json!({})).status, 204);
     assert_eq!(changed("u2"), 0);
 }
+
+/// A drill process (`}Drill_Detail`, cell drill rule `Detail`) on the small
+/// cube, whose run answers with a view of it.
+fn drill_process(s: &Server) {
+    admin(
+        s,
+        "POST",
+        "Processes",
+        json!({
+            "Name": "}Drill_Detail",
+            "Parameters": [
+                { "Name": "cube", "Value": "", "Type": "String" },
+                { "Name": "A", "Value": "", "Type": "String" },
+                { "Name": "M", "Value": "", "Type": "String" }
+            ],
+            "PrologProcedure": "IF(ViewExists('C', 'dv') = 1); ViewDestroy('C', 'dv'); ENDIF; ViewCreate('C', 'dv');",
+            "EpilogProcedure": "ReturnViewHandle('C', 'dv');"
+        }),
+    );
+    admin(s, "PATCH", "Cubes('C')", json!({ "DrillthroughRules": "['v'] = S: 'Detail';" }));
+    admin(s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 42));
+}
+
+/// A process named for an unbound drill is checked for `}Drill_` by
+/// characters, as names are compared (case and spaces aside): names whose
+/// seventh byte is inside a character of several bytes are refused (400),
+/// not a slice out of the middle of a character (a failure that stopped the
+/// server), and the server answers on.
+#[test]
+fn a_drill_process_name_of_wide_characters_is_refused_cleanly() {
+    let s = guarded();
+    drill_process(&s);
+    for who in ["Admin", "u1"] {
+        for name in ["}Dril€x", "ÄÄÄÄx", "}Drill€", "}Drill_"] {
+            let r = s.by(
+                who,
+                "POST",
+                "ExecuteCubeDrillthrough",
+                json!({ "DrillthroughProcess@odata.bind": format!("Processes('{name}')"), "Parameters": [] }),
+            );
+            assert_eq!(r.status, 400, "{who} {name}: {}", r.text);
+        }
+    }
+    // (Case and spaces aside, as for every name.)
+    let r = s.by(
+        "Admin",
+        "POST",
+        "ExecuteCubeDrillthrough",
+        json!({ "DrillthroughProcess@odata.bind": "Processes('} drill_detail')", "Parameters": [] }),
+    );
+    assert!(r.status < 300, "{} {}", r.status, r.text);
+    assert_eq!(s.by("u1", "GET", "Cubes('C')?$select=Name", Value::Null).status, 200);
+}
+
+/// A drill process is run as any process is: by an administrator, or by a
+/// user whose group has `READ` on it in `}ProcessSecurity`; without that
+/// cube by no other user. The cell's scripts (and `HasDrillthrough`) and
+/// the unbound `ExecuteCubeDrillthrough` follow the one rule.
+#[test]
+fn both_ways_to_drill_follow_process_security_with_and_without_its_cube() {
+    let s = guarded();
+    drill_process(&s);
+    let q = json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])" });
+    let ways = |who: &str| -> (bool, bool, u16, u16) {
+        let cs = s.by(who, "POST", "ExecuteMDX?$expand=Cells($select=Ordinal,HasDrillthrough)", q.clone());
+        assert_eq!(cs.status, 201, "{}", cs.text);
+        let id = cs.body["ID"].as_str().unwrap();
+        let has = cs.body["Cells"][0]["HasDrillthrough"] == json!(true);
+        let listed = s.by(who, "GET", &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts"), Value::Null);
+        let cell = s.by(
+            who,
+            "POST",
+            &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts('Detail')/{SCHEMA_ALIAS}.Execute"),
+            json!({}),
+        );
+        let unbound = s.by(
+            who,
+            "POST",
+            "ExecuteCubeDrillthrough",
+            json!({ "DrillthroughProcess@odata.bind": "Processes('}Drill_Detail')", "Parameters": [] }),
+        );
+        (has, listed.body["value"].as_array().is_some_and(|v| !v.is_empty()), cell.status, unbound.status)
+    };
+    // Without }ProcessSecurity: the administrator only.
+    assert_eq!(ways("Admin"), (true, true, 201, 201));
+    let (has, listed, cell, unbound) = ways("u1");
+    assert_eq!((has, listed), (false, false), "u1 sees no drill without process security");
+    assert!(cell >= 400 && unbound >= 400, "u1 drilled without process security: cell {cell}, unbound {unbound}");
+    // With it: whom it gives READ.
+    sec_cube(&s, "}ProcessSecurity", &["}Processes", "}Groups"]);
+    right(&s, "}ProcessSecurity", "}Drill_Detail", "G1", "READ");
+    assert_eq!(ways("u1"), (true, true, 201, 201));
+    let (has, listed, cell, unbound) = ways("u2");
+    assert_eq!((has, listed), (false, false), "u2 has no right on the process");
+    assert!(cell >= 400 && unbound >= 400, "u2 drilled without a right: cell {cell}, unbound {unbound}");
+    assert_eq!(ways("Admin"), (true, true, 201, 201));
+}
+
+/// A copy of a sandbox for a user who is not there: that user is not found
+/// (404), not a capability refused.
+#[test]
+fn a_sandbox_copied_to_no_user_finds_no_user() {
+    let s = guarded();
+    let made = s.by("u1", "POST", "Sandboxes", json!({ "Name": "Draft", "IncludeInSandboxDimension": false }));
+    assert_eq!(made.status, 201, "{}", made.text);
+    let r = s.by("u1", "POST", "Sandboxes('Draft')/saltydb.CopyTo", json!({ "User": "Nobody", "Name": "Copy" }));
+    assert_eq!(r.status, 404, "{}", r.text);
+    assert!(r.text.contains("Nobody"), "{}", r.text);
+    // (A user who is there is copied to.)
+    let r = s.by("u1", "POST", "Sandboxes('Draft')/saltydb.CopyTo", json!({ "User": "u2", "Name": "Copy" }));
+    assert_eq!(r.status, 204, "{}", r.text);
+}

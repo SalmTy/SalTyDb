@@ -2192,6 +2192,27 @@ fn m19_rank_case_and_text() {
     assert_eq!(v, ["1", "'hi'", "'UK-2'", "2", "'lo'", "'FR-6'", "3", "'none'", "'JA-5'"]);
 }
 
+/// Rank by a value that is not a number ('NaN' read as a number): no
+/// failure, and the same ranks from a set kept for the query (ranked from a
+/// table of its values, sorted) as from one evaluated at each cell (counted
+/// one by one). Nothing is larger than such a value, nor is it larger than
+/// anything: it ranks first and moves no other tuple down.
+#[test]
+fn m19_rank_by_a_value_that_is_not_a_number() {
+    let s = shop();
+    let by = "IIF(@R.CurrentMember IS @R.[France], 'NaN', @F.[Units])";
+    let (_, _, v) = grid(
+        &s.db,
+        &q(&format!(
+            "WITH MEMBER @F.[Kept] AS Rank(@R.CurrentMember, @LEAVES, {by}) \
+             MEMBER @F.[Each] AS Rank(@R.CurrentMember, {{@R.CurrentMember, @R.[UK], @R.[France], @R.[Japan]}}, {by}) \
+             SELECT {{@F.[Kept], @F.[Each]}} ON 0, @LEAVES ON 1 FROM [Sales] WHERE (@M.[Jan])"
+        )),
+    );
+    // UK 10, France 'NaN', Japan empty.
+    assert_eq!(v, ["1", "1", "1", "1", "2", "2"]);
+}
+
 /// A rollup made in the query, with rules at totals: alone, in a tuple of
 /// another member, in the slicer.
 #[test]

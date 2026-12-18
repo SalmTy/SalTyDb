@@ -258,3 +258,40 @@ fn backend_decorators_forward_sandbox_and_session_subsets() {
     assert_eq!(secured.sandbox(), Some(("u1".into(), "sb".into())));
     assert_eq!(secured.session_subsets().len(), 1);
 }
+
+/// The gate on a user's changes finds no user for a sandbox copied to one
+/// who is not there (not found), as the request's own check does, instead
+/// of refusing a capability (63); one who is there is let through.
+#[test]
+fn a_sandbox_copied_to_no_user_is_not_found_at_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = saltydb_core::DatabaseConfig::in_dir("gate", dir.path());
+    c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let user =
+        |name: &str| Op::CreateUser { name: name.into(), friendly_name: None, password_hash: None, enabled: true };
+    Database::execute(
+        &db,
+        vec![user("u1"), user("u2"), Op::CreateSandbox { owner: "u1".into(), name: "Draft".into() }],
+    )
+    .unwrap();
+    let model = db.model();
+    let p = saltydb_core::security::Principal::for_user(&model, "u1").unwrap();
+    let copy = |to: &str| {
+        check_ops(
+            &model,
+            &p,
+            &[Op::CopySandbox {
+                owner: "u1".into(),
+                name: "Draft".into(),
+                to_owner: to.into(),
+                to_name: "Copy".into(),
+            }],
+        )
+    };
+    match copy("Nobody") {
+        Err(saltydb_core::Error::NotFound { kind: "User", name }) => assert_eq!(name, "Nobody"),
+        other => panic!("{other:?}"),
+    }
+    copy("u2").unwrap();
+}
