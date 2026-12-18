@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Faster
+
+- REST: `$filter` and `$orderby` read the one property they name where it is kept: over a cellset's cells, without putting every property of every cell together (its value formatted, its picklist copied) to read one; over elements, the one attribute named rather than all of them. What a query left out of its cells (whether a rule gives each, their picklists) is worked out only when a filter or an order reads it, no longer for every cell filter. On a cellset of 1M cells (best of 5, interleaved, release): `$filter=Value gt 0` 2,602 ms → 115 ms, and on a new cellset 2,899 ms → 123 ms holding 79.2 MB less; `$orderby=Value desc&$top=100` 2,713 → 179 ms; `$filter=RuleDerived` 2,551 → 150 ms (587 ms on a new cellset, from 2,933); `$filter=Annotated` 2,485 → 103 ms. On 100,000 elements, `$filter=Attributes/Colour eq 'teal'` 372 → 50 ms and `$orderby=Attributes/Size desc` 364 → 32 ms. Tests `regress_server filters::a_filter_reads_every_cell_property_as_the_cell_shows_it`, `a_filter_reads_every_element_attribute_as_the_listing_shows_it`, `a_cells_rule_flag_is_worked_out_where_a_filter_first_reads_it`.
+
 ### Fixed
 
 - REST: `$filter` and `$orderby` over a cellset's cells read `HasDrillthrough` as the cells show it; they read it as false for every cell (on a cellset of 1M cells, `$filter=HasDrillthrough` matched 0 where 2,499 cells have a drill), as the property map a filter reads leaves it to the listing to ask the model. Whether a cell has a drill now stops at its first drill whose process exists, without reading the processes' text. Test `regress_server filters::a_filter_reads_every_cell_property_as_the_cell_shows_it`.

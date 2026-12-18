@@ -1,6 +1,7 @@
 //! `$filter` and `$orderby` over cells and elements: a property read by a
 //! filter or an order is the property a listing shows, for every property,
-//! whatever its case.
+//! whatever its case, and what a cellset's query left out is worked out
+//! where it is first read, not before.
 
 use crate::*;
 
@@ -230,5 +231,107 @@ fn a_filter_reads_every_cell_property_as_the_cell_shows_it() {
         assert!(!want.is_empty());
         let q = "$filter=HASDRILLTHROUGH and RuleDerived eq false and value eq 5";
         assert_eq!(ordinals(&s, who, &cellset(&s, who), q), want, "{who} {q}");
+    }
+}
+
+/// What a cellset's query left out of its cells (whether a rule gives
+/// each) is worked out where a filter or an order first reads it, with
+/// the rules as they are then, once: a filter by value alone works out
+/// nothing, so a rule added after it still counts.
+#[test]
+fn a_cells_rule_flag_is_worked_out_where_a_filter_first_reads_it() {
+    let s = model();
+    let one_rule = "['x'] = N: ['v'] * 2;";
+    let two_rules = "['x'] = N: ['v'] * 2;\n['w'] = N: 1;";
+    // The cells a rule gives, as a cellset made under the rules shows them.
+    let ruled = || {
+        let id = cellset(&s, "Admin");
+        let r = by(&s, "Admin", "GET", &format!("Cellsets('{id}')/Cells?$select=Ordinal,RuleDerived"), Value::Null);
+        let cells = r.body["value"].as_array().unwrap().clone();
+        cells
+            .iter()
+            .filter(|c| c["RuleDerived"] == json!(true))
+            .map(|c| c["Ordinal"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = ruled();
+    let first = cellset(&s, "Admin");
+    let second = cellset(&s, "Admin");
+    assert!(!ordinals(&s, "Admin", &first, "$filter=Value gt 0").is_empty());
+    assert_eq!(ordinals(&s, "Admin", &second, "$filter=RuleDerived"), before);
+    admin(&s, "PATCH", "Cubes('Q')", json!({ "Rules": two_rules }));
+    let after = ruled();
+    assert!(after.len() > before.len(), "{before:?} {after:?}");
+    // The first is read after the rule came; the second was before.
+    assert_eq!(ordinals(&s, "Admin", &first, "$filter=RuleDerived"), after);
+    assert_eq!(ordinals(&s, "Admin", &second, "$filter=RuleDerived"), before);
+    // An order by value works nothing out either.
+    let third = cellset(&s, "Admin");
+    assert_eq!(ordinals(&s, "Admin", &third, "$orderby=Value desc&$top=1").len(), 1);
+    admin(&s, "PATCH", "Cubes('Q')", json!({ "Rules": one_rule }));
+    assert_eq!(ordinals(&s, "Admin", &third, "$orderby=RuleDerived desc&$filter=RuleDerived"), before);
+    // Once worked out, it stays as it was then.
+    admin(&s, "PATCH", "Cubes('Q')", json!({ "Rules": two_rules }));
+    assert_eq!(ordinals(&s, "Admin", &third, "$filter=ruleDerived"), before);
+}
+
+/// An element's attribute read by a filter or an order is the attribute
+/// its listing shows, for every attribute (an alias not set is the
+/// element's name, a number or a string not set is null, the caption is
+/// the name where none is set, a string a rule gives), for an
+/// administrator and for a user with an element hidden; attribute names
+/// compare as the listing writes them.
+#[test]
+fn a_filter_reads_every_element_attribute_as_the_listing_shows_it() {
+    let s = model();
+    let elements = "Dimensions('R')/Hierarchies('R')/Elements";
+    let names = |who: &str, q: &str| -> Vec<String> {
+        let r = by(&s, who, "GET", &format!("{elements}?{q}&$select=Name"), Value::Null);
+        assert_eq!(r.status, 200, "{q}: {}", r.text);
+        r.body["value"].as_array().unwrap().iter().map(|e| e["Name"].as_str().unwrap().to_string()).collect()
+    };
+    for who in ["Admin", "viewer"] {
+        let r = by(&s, who, "GET", &format!("{elements}?$select=Name,Attributes"), Value::Null);
+        assert_eq!(r.status, 200, "{}", r.text);
+        let shown = r.body["value"].as_array().unwrap().clone();
+        assert_eq!(shown.len(), if who == "Admin" { 7 } else { 6 }, "{who}");
+        assert_eq!(shown[2]["Attributes"]["Caption"], json!("Row one"));
+        assert_eq!(shown[1]["Attributes"]["Tag"], json!("ruled"));
+        assert_eq!(shown[3]["Attributes"]["Code"], json!("r2"));
+        for a in ["Caption", "Picklist", "Code", "Size", "Tag", "Nothing"] {
+            let mut values: Vec<Value> = Vec::new();
+            for e in &shown {
+                let v = e["Attributes"].get(a).cloned().unwrap_or(Value::Null);
+                if !values.contains(&v) {
+                    values.push(v);
+                }
+            }
+            for v in values {
+                let want: Vec<String> = shown
+                    .iter()
+                    .filter(|e| e["Attributes"].get(a).unwrap_or(&Value::Null) == &v)
+                    .map(|e| e["Name"].as_str().unwrap().to_string())
+                    .collect();
+                let q = format!("$filter=attributes/{a} eq {}", literal(&v));
+                assert_eq!(names(who, &q), want, "{who} {q}");
+            }
+        }
+        // An order by a number (ties in the order of the listing), and by
+        // a text.
+        let mut want: Vec<&Value> = shown.iter().filter(|e| e["Attributes"]["Size"].is_number()).collect();
+        let size = |e: &Value| e["Attributes"]["Size"].as_f64().unwrap();
+        want.sort_by(|a, b| size(b).partial_cmp(&size(a)).unwrap());
+        let want: Vec<String> = want.iter().map(|e| e["Name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(want.len(), 3);
+        assert_eq!(names(who, "$filter=Attributes/Size ne null&$orderby=ATTRIBUTES/Size desc"), want, "{who}");
+        let mut want: Vec<&Value> = shown.iter().collect();
+        let code = |e: &Value| e["Attributes"]["Code"].as_str().unwrap().to_string();
+        want.sort_by_key(|e| code(e));
+        let want: Vec<String> = want.iter().map(|e| e["Name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names(who, "$orderby=Attributes/Code&$top=100"), want, "{who}");
+        // (Names compare as the listing writes them: no attribute is
+        // called `size`.)
+        assert_eq!(names(who, "$filter=Attributes/size eq 3"), Vec::<String>::new());
+        assert_eq!(names(who, "$filter=Attributes/size eq null").len(), shown.len());
     }
 }

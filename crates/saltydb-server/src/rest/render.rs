@@ -963,13 +963,9 @@ pub(super) fn pick_items(
     count_all: bool,
 ) -> R<(Vec<Node>, usize)> {
     let invalid = |_| bad_request("The request is not valid.");
-    let mut items = items.into_iter().peekable();
-    // (Cells filtered or ordered by a property the query left out.)
-    if let Some(Node::Cell(cs, _)) = items.peek() {
-        if opts.filter.is_some() || !opts.orderby.is_empty() {
-            cs.complete_flags(model);
-        }
-    }
+    let items = items.into_iter();
+    // (A cell's properties the query left out are worked out where the
+    // filter or the order reads one: see `FilterNode`.)
     let keep = limit.unwrap_or(usize::MAX);
     let matches = |node: Node| -> R<Option<Node>> {
         match &opts.filter {

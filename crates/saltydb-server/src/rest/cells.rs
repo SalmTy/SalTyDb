@@ -248,22 +248,7 @@ fn picked_cells(model: &Model, cs: &Arc<Cellset>, opts: &QueryOptions) -> R<(Opt
 }
 
 /// The properties of a cell, in the order they are rendered.
-const CELL_PROPS: [&str; 14] = [
-    "Ordinal",
-    "Status",
-    "Value",
-    "FormatString",
-    "FormattedValue",
-    "Updateable",
-    "RuleDerived",
-    "Annotated",
-    "Consolidated",
-    "NullIntersected",
-    "Language",
-    "HasPicklist",
-    "PicklistValues",
-    "HasDrillthrough",
-];
+const CELL_PROPS: [&str; 14] = super::graph::CELL_PROPERTIES;
 
 /// Cells `from..to` without expansions, written straight from the cells:
 /// the selected properties are worked out once (as `render_entity` selects

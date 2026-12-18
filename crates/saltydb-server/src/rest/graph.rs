@@ -616,42 +616,11 @@ impl Node {
                 // (and `HasDrillthrough` asks the model, see `model_props`).
                 let cells = cs.cells.read();
                 let Some(c) = cells.view(*i) else { return m };
-                let mut put = |name: &str, value: &dyn Fn() -> Value| {
+                for name in CELL_PROPERTIES {
                     if wants(name) {
-                        m.insert(name.into(), value());
+                        m.insert(name.into(), cell_property(&c, *i, name));
                     }
-                };
-                put("Ordinal", &|| (*i).into());
-                put("Status", &|| if c.is_null { "Null" } else { "Data" }.into());
-                put("Value", &|| match &c.value {
-                    _ if c.is_null => Value::Null,
-                    crate::cellset::ValueView::Number(n) => num(*n),
-                    crate::cellset::ValueView::String(s) => (*s).into(),
-                });
-                put("FormatString", &|| c.format_string.into());
-                put("FormattedValue", &|| c.formatted().into());
-                put("Updateable", &|| {
-                    if c.restricted {
-                        268_435_713
-                    } else if c.calculated {
-                        268_435_460
-                    } else if c.rule_derived {
-                        268_435_716
-                    } else {
-                        258
-                    }
-                    .into()
-                });
-                put("RuleDerived", &|| (c.calculated || c.rule_derived).into());
-                put("Annotated", &|| c.annotated.into());
-                put("Consolidated", &|| c.consolidated.into());
-                put("NullIntersected", &|| false.into());
-                put("Language", &|| 1033.into());
-                put("HasPicklist", &|| c.picklist.is_some().into());
-                put("PicklistValues", &|| {
-                    Value::Array(c.picklist.iter().flat_map(|p| p.iter()).map(|v| Value::String(v.clone())).collect())
-                });
-                put("HasDrillthrough", &|| false.into());
+                }
             }
         }
         m
@@ -1236,37 +1205,139 @@ pub(super) fn write_element_attributes(
 }
 
 pub(super) fn element_attributes(d: &Dimension, id: ElementId) -> Value {
-    let name = d.element_name(id);
+    let read = ElementAttributes::new(d, id);
     let mut attrs = Map::new();
-    let given = ATTRIBUTES.with(|a| a.borrow().clone()).filter(|a| a.model.has_rules_of_attributes(d));
-    let of = |attribute: &str, stored: Option<&AttrValue>| match &given {
-        Some(a) => a.value(d, attribute, id),
-        None => stored.cloned(),
-    };
-    let cap = match of("Caption", d.attribute_value("Caption", id)) {
-        Some(AttrValue::Text(t)) => t,
-        _ => name.to_string(),
-    };
-    attrs.insert("Caption".into(), cap.into());
+    attrs.insert("Caption".into(), read.caption());
     for (def, value) in d.element_attributes(id) {
-        // (Compared as written: a key was made, and let go, per attribute
-        // of every member shown with its attributes.)
-        if saltydb_core::name::with_key(&def.name, |k| k == "caption") {
+        if ElementAttributes::is_caption(&def.name) {
             continue;
         }
-        let v = match (def.kind, of(&def.name, value).as_ref()) {
-            (AttributeKind::Numeric, Some(AttrValue::Number(n))) => Some(num(*n)),
-            (AttributeKind::Numeric, _) => None,
-            (AttributeKind::Alias, Some(AttrValue::Text(t))) => Some(t.clone().into()),
-            (AttributeKind::Alias, _) => Some(name.into()),
-            (AttributeKind::String, Some(AttrValue::Text(t))) => Some(t.clone().into()),
-            (AttributeKind::String, _) => None,
-        };
-        if let Some(v) = v {
+        if let Some(v) = read.value(def, value) {
             attrs.insert(def.name.clone(), v);
         }
     }
     Value::Object(attrs)
+}
+
+/// One of an element's attributes, as `element_attributes` has it under
+/// the key `key` (`None`: not there, as an attribute not set that has no
+/// default). A filter or an order by one attribute read every attribute of
+/// every element.
+pub(super) fn element_attribute(d: &Dimension, id: ElementId, key: &str) -> Option<Value> {
+    let read = ElementAttributes::new(d, id);
+    if key == "Caption" {
+        return Some(read.caption());
+    }
+    let def = d.attribute(key).filter(|def| def.name == key && !ElementAttributes::is_caption(&def.name))?;
+    read.value(def, d.attribute_value(&def.name, id))
+}
+
+/// How an element's attributes are read: from its dimension, or as the
+/// request's attribute rules give them.
+struct ElementAttributes<'a> {
+    d: &'a Dimension,
+    id: ElementId,
+    given: Option<super::Attributes>,
+}
+
+impl<'a> ElementAttributes<'a> {
+    fn new(d: &'a Dimension, id: ElementId) -> Self {
+        let given = ATTRIBUTES.with(|a| a.borrow().clone()).filter(|a| a.model.has_rules_of_attributes(d));
+        ElementAttributes { d, id, given }
+    }
+
+    /// (Compared as written: a key was made, and let go, per attribute of
+    /// every member shown with its attributes.)
+    fn is_caption(name: &str) -> bool {
+        saltydb_core::name::with_key(name, |k| k == "caption")
+    }
+
+    fn of(&self, attribute: &str, stored: Option<&AttrValue>) -> Option<AttrValue> {
+        match &self.given {
+            Some(a) => a.value(self.d, attribute, self.id),
+            None => stored.cloned(),
+        }
+    }
+
+    /// The caption: the element's name where none is set.
+    fn caption(&self) -> Value {
+        match self.of("Caption", self.d.attribute_value("Caption", self.id)) {
+            Some(AttrValue::Text(t)) => t.into(),
+            _ => self.d.element_name(self.id).into(),
+        }
+    }
+
+    /// An attribute other than the caption (`stored`: its value in the
+    /// dimension); an alias not set is the element's name.
+    fn value(&self, def: &saltydb_core::dimension::AttributeDef, stored: Option<&AttrValue>) -> Option<Value> {
+        match (def.kind, self.of(&def.name, stored).as_ref()) {
+            (AttributeKind::Numeric, Some(AttrValue::Number(n))) => Some(num(*n)),
+            (AttributeKind::Numeric, _) => None,
+            (AttributeKind::Alias, Some(AttrValue::Text(t))) => Some(t.clone().into()),
+            (AttributeKind::Alias, _) => Some(self.d.element_name(self.id).into()),
+            (AttributeKind::String, Some(AttrValue::Text(t))) => Some(t.clone().into()),
+            (AttributeKind::String, _) => None,
+        }
+    }
+}
+
+/// The properties of a cell, in the order they are listed.
+pub(super) const CELL_PROPERTIES: [&str; 14] = [
+    "Ordinal",
+    "Status",
+    "Value",
+    "FormatString",
+    "FormattedValue",
+    "Updateable",
+    "RuleDerived",
+    "Annotated",
+    "Consolidated",
+    "NullIntersected",
+    "Language",
+    "HasPicklist",
+    "PicklistValues",
+    "HasDrillthrough",
+];
+
+/// Property `name` (one of `CELL_PROPERTIES`, as written there) of cell
+/// `i`, read from its view: what every reader of one property of a cell
+/// shows. `HasDrillthrough` asks the model (`has_drillthrough`): false
+/// here. The properties worked out only when asked for
+/// (`Cellset::LAZY_PROPERTIES`) are as the cellset has them: its reader
+/// completes them first.
+pub(super) fn cell_property(c: &crate::cellset::CellView<'_>, i: usize, name: &str) -> Value {
+    match name {
+        "Ordinal" => i.into(),
+        "Status" => if c.is_null { "Null" } else { "Data" }.into(),
+        "Value" => match &c.value {
+            _ if c.is_null => Value::Null,
+            crate::cellset::ValueView::Number(n) => num(*n),
+            crate::cellset::ValueView::String(s) => (*s).into(),
+        },
+        "FormatString" => c.format_string.into(),
+        "FormattedValue" => c.formatted().into(),
+        "Updateable" => if c.restricted {
+            268_435_713
+        } else if c.calculated {
+            268_435_460
+        } else if c.rule_derived {
+            268_435_716
+        } else {
+            258
+        }
+        .into(),
+        "RuleDerived" => (c.calculated || c.rule_derived).into(),
+        "Annotated" => c.annotated.into(),
+        "Consolidated" => c.consolidated.into(),
+        "NullIntersected" => false.into(),
+        "Language" => 1033.into(),
+        "HasPicklist" => c.picklist.is_some().into(),
+        "PicklistValues" => {
+            Value::Array(c.picklist.iter().flat_map(|p| p.iter()).map(|v| Value::String(v.clone())).collect())
+        }
+        "HasDrillthrough" => false.into(),
+        _ => unreachable!("not a cell property: {name}"),
+    }
 }
 
 pub(super) struct FilterNode<'a> {
@@ -1315,12 +1386,37 @@ impl Target for FilterNode<'_> {
                 return Some((hier(d, h).index_of(*id).unwrap_or(0) + 1).into());
             }
         }
-        // Whether a cell has a drill is asked of the model, as where the
-        // cell is shown (its properties have it false: see `model_props`).
-        if let (Node::Cell(cs, i), [name]) = (&self.node, path) {
-            if name.eq_ignore_ascii_case("HasDrillthrough") {
+        // A cell's property is read where it is kept, alone: a filter or an
+        // order over a million cells put every property of every cell
+        // together (its value formatted, its picklist copied) to read one.
+        // What the query left out of the cells is worked out first where
+        // it is read, and only then.
+        if let Node::Cell(cs, i) = &self.node {
+            let [name] = path else { return None };
+            let name = *CELL_PROPERTIES.iter().find(|p| p.eq_ignore_ascii_case(name))?;
+            if name == "HasDrillthrough" {
                 let cells = cs.cells.read();
                 return Some(super::has_drillthrough(self.model, cs, cells.coords(*i)).into());
+            }
+            if crate::cellset::Cellset::LAZY_PROPERTIES.contains(&name) {
+                cs.complete_flags(self.model);
+            }
+            let cells = cs.cells.read();
+            return cells.view(*i).map(|c| cell_property(&c, *i, name));
+        }
+        // An element's attribute is read alone (every attribute of every
+        // element was, to read one).
+        if let (Node::Element(d, _, id), [attributes, key, rest @ ..], None) = (&self.node, path, self.props.get()) {
+            if attributes.eq_ignore_ascii_case("Attributes") {
+                // (Unset attributes compare as null rather than failing.)
+                let mut v = element_attribute(d, *id, key).unwrap_or(Value::Null);
+                for p in rest {
+                    v = match v {
+                        Value::Object(m) => m.get(p).cloned().unwrap_or(Value::Null),
+                        _ => return None,
+                    };
+                }
+                return Some(v);
             }
         }
         // A member's level: `Level/Number` (its depth), `Level/Name`.
