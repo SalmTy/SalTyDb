@@ -8,6 +8,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Less memory
 
+- REST: a request for a cellset's cells (`Cellsets('id')/Cells`) no longer lists a node of every cell, and takes a share in the cellset for each, only to learn the path names a collection. On a cellset of 1M cells (best of 5, interleaved, release): a page of cells with its count 29.5 → 0.4 ms, its peak 83.9 → 0.2 MB; every cell listed 65.7 → 34.6 ms, peak 83.9 → 2.6 MB; `$filter=Value gt 0` 122 → 95 ms. Test `peak_memory` `a_page_of_a_cellsets_cells_holds_the_page`.
+
 - Picklists: the cells given the same picklist definition share one list (each cell of a cellset, or of a query's result, held a copy of its values), every definition's list is made once for a request (one written out was split again for every cell), and the list an element's `Picklist` attribute gives is looked up once an element. On a cellset of 1M cells, a fifth of them with a picklist (best of 5, interleaved, release): the picklists held 79.2 MB, now 4.3 MB; a first `$filter=HasPicklist` 570 → 362 ms, a first page with `$select=*` 438 → 256 ms. Tests `mdx::cells::tests::a_list_shared_by_cells_is_counted_once`, `picklist` `picklists_from_attributes_and_control_cube`, `cellset::tests::each_part_left_out_of_the_cells_is_worked_out_alone`, `regress_server filters::picklists_are_the_lists_their_definitions_give`.
 
 ### Faster

@@ -1288,12 +1288,15 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                     continue;
                 };
                 // The collections that can be huge are known to be
-                // collections without listing them.
+                // collections without listing them. (A cellset's cells
+                // were: a node and a share in the cellset for each of a
+                // million cells, 84 MB, for any request of a page of them.)
                 let large = matches!(
                     (n, canonical.to_ascii_lowercase().as_str()),
                     (Node::Hierarchy(..), "elements" | "edges")
                         | (Node::Level(..) | Node::Hierarchy(..), "members")
                         | (Node::Element(..), "components")
+                        | (Node::Cellset(..), "cells")
                 );
                 if large {
                     cur = Some(Target2::Collection { parent: Some(n.clone()), name: canonical.to_string() });
