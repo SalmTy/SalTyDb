@@ -1755,4 +1755,177 @@ mod tests {
             );
         }
     }
+
+    /// A session's identity as `Sessions::current` worked it out before the
+    /// token was read once, the sessions locked once and the sessions of
+    /// credentials looked up by number: the session looked up first
+    /// (`get`), the users read, then the credentials' sessions searched.
+    fn current_as_before(s: &Sessions, token: &str, db: &Database) -> Option<Identity> {
+        let identity = s.get(token)?;
+        let (sid, _) = s.decode(token)?;
+        let model = db.model();
+        let Ok(clients) = model.dimension(saltydb_core::security::CLIENTS) else { return Some(identity) };
+        let known = clients.default_hierarchy().is_some_and(|h| clients.lookup_in(h, &identity.user).is_ok());
+        if !known || model.user(&identity.user).is_some_and(|u| !u.enabled) {
+            s.open.lock().map.remove(&sid);
+            return None;
+        }
+        {
+            let password = password_print(&model, &identity.user);
+            let mut open = s.open.lock();
+            match open.password_at.get(&sid) {
+                Some(known) if *known != password => {
+                    open.map.remove(&sid);
+                    return None;
+                }
+                Some(_) => {}
+                None => {
+                    open.password_at.insert(sid, password);
+                }
+            }
+        }
+        let stamp = Stamp::of(&model, clients);
+        {
+            let open = s.open.lock();
+            if open.by_credential.values().any(|(n, _)| *n == sid)
+                || open.read_at.get(&sid).is_some_and(|read| read.same(&stamp))
+            {
+                return Some(identity);
+            }
+        }
+        let fresh = Principal::for_user(&model, &identity.user).map(|p| Identity::from_principal(&p))?;
+        let mut open = s.open.lock();
+        if let Some((held, _)) = open.map.get_mut(&sid) {
+            *held = fresh.clone();
+        }
+        open.read_at.insert(sid, stamp);
+        Some(fresh)
+    }
+
+    /// Sessions behave as they did before `current` read the token once,
+    /// locked the sessions once and looked the credentials' sessions up by
+    /// number: two sets of sessions are given the same sessions and the
+    /// same changes, one answered by `current`, the other as before, and
+    /// every session answers alike after each change (its user's groups
+    /// changed, password changed, disabled, deleted; a session closed, idle
+    /// past its time, past its lifetime; a credential's session opened
+    /// again, as another spelling of its user, and replaced), and the
+    /// credentials' sessions by number are those the credentials hold.
+    #[test]
+    fn sessions_answer_as_they_did_before_one_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::DatabaseConfig::in_dir("sessions", dir.path().join("db"));
+        cfg.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let db = Arc::new(Database::open(cfg.engine()).unwrap());
+        let (first, second) = (hash_password("first-pw-1"), hash_password("second-pw-2"));
+        let mut ops = vec![Op::CreateGroup { name: "Tide".into() }, Op::CreateGroup { name: "Reef".into() }];
+        for name in ["ann", "bo", "cy", "dan", "eve"] {
+            ops.push(Op::CreateUser {
+                name: name.into(),
+                friendly_name: None,
+                password_hash: Some(first.clone()),
+                enabled: true,
+            });
+        }
+        ops.push(Op::SetUserGroups { user: "ann".into(), groups: vec!["Tide".into()] });
+        ops.push(Op::SetUserGroups { user: "eve".into(), groups: vec!["Tide".into()] });
+        db.execute(ops).unwrap();
+        let who = |name: &str| Identity::from_principal(&Principal::for_user(&db.model(), name).unwrap());
+        let now = sessions(Duration::from_secs(3600));
+        let before = sessions(Duration::from_secs(3600));
+        let mut tokens: Vec<(&str, String, String)> = Vec::new();
+        let open = |name: &'static str, credential: Option<&str>, as_user: &str| {
+            let identity = who(as_user);
+            let (a, b) = match credential {
+                Some(key) => (now.for_credential(key, &identity).0, before.for_credential(key, &identity).0),
+                None => (now.create(identity.clone()), before.create(identity)),
+            };
+            (name, a, b)
+        };
+        tokens.push(open("ann", None, "ann"));
+        tokens.push(open("ann by credential", Some("ann-key"), "ann"));
+        tokens.push(open("bo", None, "bo"));
+        tokens.push(open("cy", None, "cy"));
+        tokens.push(open("dan", None, "dan"));
+        tokens.push(open("eve by credential", Some("eve-key"), "eve"));
+        tokens.push(open("eve", None, "eve"));
+        let mut step = 0;
+        let mut compare = |tokens: &[(&str, String, String)], what: &str| {
+            step += 1;
+            for (name, a, b) in tokens {
+                let (x, y) = (now.current(a, &db), current_as_before(&before, b, &db));
+                assert_eq!(x, y, "step {step} ({what}): session {name}");
+            }
+            // (The credentials' sessions by number are those of the credentials.)
+            let o = now.open.lock();
+            let held: std::collections::HashSet<u64> = o.by_credential.values().map(|(n, _)| *n).collect();
+            assert_eq!(o.credential_sids, held, "step {step} ({what})");
+        };
+        compare(&tokens, "opened");
+        compare(&tokens, "asked again");
+        db.execute(vec![Op::SetUserGroups { user: "ann".into(), groups: vec!["Reef".into()] }]).unwrap();
+        compare(&tokens, "ann's groups changed");
+        db.execute(vec![Op::SetUserGroups { user: "eve".into(), groups: Vec::new() }]).unwrap();
+        compare(&tokens, "eve's groups changed");
+        let password = |name: &str, hash: &str| Op::UpdateUser {
+            name: name.into(),
+            friendly_name: None,
+            password_hash: Some(hash.into()),
+            enabled: None,
+            earlier_kept: 0,
+        };
+        db.execute(vec![password("bo", &second)]).unwrap();
+        compare(&tokens, "bo's password changed");
+        db.execute(vec![Op::UpdateUser {
+            name: "cy".into(),
+            friendly_name: None,
+            password_hash: None,
+            enabled: Some(false),
+            earlier_kept: 0,
+        }])
+        .unwrap();
+        compare(&tokens, "cy disabled");
+        db.execute(vec![Op::DeleteUser { name: "dan".into() }]).unwrap();
+        compare(&tokens, "dan deleted");
+        let ann = tokens[0].clone();
+        now.close(&ann.1);
+        before.close(&ann.2);
+        compare(&tokens, "ann's session closed");
+        // The credential again: the same session, its identity as it is now.
+        tokens.push(open("ann by credential again", Some("ann-key"), "ann"));
+        compare(&tokens, "ann's credential again");
+        // The credential acting as another spelling of its user, then as
+        // another user: the second replaces its session.
+        tokens.push(open("ann by credential, spelt otherwise", Some("ann-key"), "ANN"));
+        compare(&tokens, "ann's credential spelt otherwise");
+        tokens.push(open("eve's credential as bo", Some("eve-key"), "bo"));
+        compare(&tokens, "eve's credential as bo");
+        db.execute(vec![password("bo", &first)]).unwrap();
+        compare(&tokens, "bo's password back");
+        // Idle past its time: eve's own session.
+        for s in [&now, &before] {
+            let sid = |t: &str| s.decode(t).unwrap().0;
+            let t = &tokens.iter().find(|t| t.0 == "eve").unwrap();
+            let token = if std::ptr::eq(s, &now) { &t.1 } else { &t.2 };
+            let mut o = s.open.lock();
+            let at = o.map.get_mut(&sid(token)).unwrap();
+            at.1 = Instant::now().checked_sub(Duration::from_secs(3601)).unwrap();
+        }
+        compare(&tokens, "eve idle");
+        // Past its lifetime: every session.
+        for s in [&now, &before] {
+            let mut o = s.open.lock();
+            for at in o.opened.values_mut() {
+                *at = Instant::now().checked_sub(Duration::from_secs(7200)).unwrap();
+            }
+        }
+        let (mut now, mut before) = (now, before);
+        now.lifetime = Some(Duration::from_secs(3600));
+        before.lifetime = Some(Duration::from_secs(3600));
+        let (now, before) = (now, before);
+        for (name, a, b) in &tokens {
+            assert_eq!(now.current(a, &db), None, "{name} past its lifetime");
+            assert_eq!(current_as_before(&before, b, &db), None, "{name} past its lifetime");
+        }
+    }
 }

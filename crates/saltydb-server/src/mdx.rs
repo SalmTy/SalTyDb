@@ -397,8 +397,7 @@ fn update_cellset_as(
             let (_, target_model, _) = set.expect("picklists implies target");
             saltydb_core::security::ElementFilter::new(target_model, &principal)
         });
-        let mut axis_consolidated: Option<(Vec<bool>, Vec<bool>)> = None;
-        let mut cached_page: Option<(usize, saltydb_core::spread::Grid)> = None;
+        let mut pages = GridPages::default();
         let mut each = |event: crate::rest::ListEvent| -> R<()> {
             let (_, target_model, target_cube) = match &target {
                 Ok(set) => set,
@@ -435,40 +434,9 @@ fn update_cellset_as(
                     "The cell is a consolidation: write to its leaves, or spread a value over them.",
                 ));
             }
-            let is_string_cell = matches!(view.value, crate::cellset::ValueView::String(_)) && !view.consolidated;
-            let e = if saltydb_core::spread::needs_grid(is_string_cell, &value) {
-                let (cols_c, rows_c) = axis_consolidated.get_or_insert_with(|| page_consolidated(cs));
-                let cols = cols_c.len().max(1);
-                let page_len = cols * rows_c.len().max(1);
-                let page_start = ordinal / page_len * page_len;
-                if cached_page.as_ref().is_none_or(|(s, _)| *s != page_start) {
-                    let grid = build_grid_page(&cells, cols_c, rows_c, page_start, page_len);
-                    cached_page = Some((page_start, grid));
-                }
-                let (_, grid) = cached_page.as_ref().expect("cached above");
-                saltydb_core::spread::expand_grid(
-                    target_model,
-                    src,
-                    target_cube,
-                    grid,
-                    ordinal - page_start,
-                    value,
-                    holds.as_deref(),
-                )
-                .map_err(spread_error)?
-            } else if view.calculated {
-                return Err(spread_error(Error::TypeMismatch("The values could not be spread over the cells.".into())));
-            } else {
-                saltydb_core::spread::expand(
-                    target_model,
-                    src,
-                    target_cube,
-                    cell_coords.to_vec(),
-                    value,
-                    holds.as_deref(),
-                )
-                .map_err(spread_error)?
-            };
+            let e =
+                expand_cell(target_model, src, target_cube, cs, &cells, ordinal, value, holds.as_deref(), &mut pages)
+                    .map_err(spread_error)?;
             if let [w] = e.writes.as_slice() {
                 if let Some(filter) = &picklist_filter {
                     if *cell_coords == *w.coords
@@ -576,6 +544,58 @@ pub(crate) fn apply_cell_security(model: &saltydb_core::Model, result: &mut salt
     }
 }
 
+/// The pages of a cellset an update spreads over, worked out once for the
+/// update (its tuples' consolidations) and for as long as it writes to the
+/// same page (the page as a grid).
+#[derive(Default)]
+struct GridPages {
+    consolidated: Option<(Vec<bool>, Vec<bool>)>,
+    page: Option<(usize, saltydb_core::spread::Grid)>,
+}
+
+/// A value written to cell `ordinal` of a cellset, as what it writes (or
+/// the holds it changes): a spreading command with directions over the
+/// cell's page laid out as a grid, anything else at the cell alone (the
+/// page is laid out only for a command with directions: it was for every
+/// value written, a page per value).
+#[allow(clippy::too_many_arguments)]
+fn expand_cell(
+    model: &saltydb_core::Model,
+    src: &dyn saltydb_core::spread::SpreadSource,
+    cube: &saltydb_core::Cube,
+    cs: &Cellset,
+    cells: &crate::cellset::Cells,
+    ordinal: usize,
+    value: saltydb_core::CellValue,
+    holds: Option<&saltydb_core::spread::Holds>,
+    pages: &mut GridPages,
+) -> saltydb_core::Result<saltydb_core::spread::Expansion> {
+    let Some(view) = cells.view(ordinal) else { return Err(Error::Invalid("No such cell.".into())) };
+    let is_string_cell = matches!(view.value, crate::cellset::ValueView::String(_)) && !view.consolidated;
+    if saltydb_core::spread::needs_grid(is_string_cell, &value) {
+        let (cols_c, rows_c) = pages.consolidated.get_or_insert_with(|| page_consolidated(cs));
+        let cols = cols_c.len().max(1);
+        let page_len = cols * rows_c.len().max(1);
+        let page_start = ordinal / page_len * page_len;
+        if pages.page.as_ref().is_none_or(|(s, _)| *s != page_start) {
+            pages.page = Some((page_start, build_grid_page(cells, cols_c, rows_c, page_start, page_len)));
+        }
+        let (_, grid) = pages.page.as_ref().expect("laid out above");
+        return saltydb_core::spread::expand_grid(model, src, cube, grid, ordinal - page_start, value, holds);
+    }
+    // (The cell alone as the grid: a command that is none, a calculated
+    // cell, the rest as written at the cell, as over its page.)
+    let cell = saltydb_core::spread::GridCell {
+        coords: if view.calculated { None } else { cells.coords(ordinal).map(|c| c.to_vec()) },
+        consolidated: view.consolidated,
+        string: is_string_cell,
+        col_consolidated: false,
+        row_consolidated: false,
+    };
+    let grid = saltydb_core::spread::Grid { cols: 1, cells: vec![cell] };
+    saltydb_core::spread::expand_grid(model, src, cube, &grid, 0, value, holds)
+}
+
 /// Per-tuple consolidation flags for axes 0 and 1 of a cellset.
 fn page_consolidated(cs: &Cellset) -> (Vec<bool>, Vec<bool>) {
     let consolidated = |axis: Option<&std::sync::Arc<saltydb_core::mdx::AxisResult>>| -> Vec<bool> {
@@ -630,4 +650,155 @@ fn build_grid_page(
         })
         .collect();
     saltydb_core::spread::Grid { cols, cells: grid_cells }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saltydb_core::{CellValue, CellWrite, ElementType};
+
+    /// The page of a cellset holding `ordinal` as a spreading grid, laid
+    /// out as every update laid it out for every value written before the
+    /// grid was laid out only for commands with directions (the tuples'
+    /// consolidations read tuple by tuple).
+    fn page_as_before(
+        cs: &Cellset,
+        cells: &crate::cellset::Cells,
+        ordinal: usize,
+    ) -> (saltydb_core::spread::Grid, usize) {
+        let consolidated = |axis: Option<&Arc<saltydb_core::mdx::AxisResult>>| -> Vec<bool> {
+            match axis {
+                None => vec![false],
+                Some(a) => a
+                    .tuples
+                    .iter()
+                    .map(|t| t.iter().any(|m| m.element.is_some_and(|e| !m.dimension.element_type(e).is_leaf())))
+                    .collect(),
+            }
+        };
+        let cols_c = consolidated(cs.axes.first());
+        let rows_c = consolidated(cs.axes.get(1));
+        let cols = cols_c.len().max(1);
+        let page = cols * rows_c.len().max(1);
+        let start = ordinal / page * page;
+        let end = (start + page).min(cells.len());
+        let grid_cells = (start..end)
+            .map(|i| {
+                let c = cells.get(i).expect("a cell of the page");
+                let local = i - start;
+                saltydb_core::spread::GridCell {
+                    coords: if c.calculated { None } else { c.coords.as_ref().map(|c| c.to_vec()) },
+                    consolidated: c.consolidated,
+                    string: matches!(c.value, CellValue::String(_)) && !c.consolidated,
+                    col_consolidated: cols_c.get(local % cols).copied().unwrap_or(false),
+                    row_consolidated: rows_c.get(local / cols).copied().unwrap_or(false),
+                }
+            })
+            .collect();
+        (saltydb_core::spread::Grid { cols, cells: grid_cells }, ordinal - start)
+    }
+
+    /// A value written to a cell of a cellset expands as it did over the
+    /// cell's page laid out as a grid for every value: a number, a text, a
+    /// number written with groups, no text, a command without directions
+    /// (at the cell alone now) and with them (over the page laid out once
+    /// and kept while the writes stay on it), holds, commands that are
+    /// none, on leaves, strings, totals, cells a rule gives and cells of a
+    /// calculated member, on the pages of a third axis, in any order of
+    /// cells.
+    #[test]
+    fn a_value_written_to_a_cellset_cell_expands_as_over_its_whole_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = saltydb_core::DatabaseConfig::in_dir("Pages", dir.path());
+        c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let db = saltydb_core::Database::open(c).unwrap();
+        let add = |d: &str, name: &str, t: ElementType| Op::AddElement {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: t,
+        };
+        let edge = |d: &str, p: &str, c: &str| Op::AddEdge {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            parent: p.into(),
+            child: c.into(),
+            weight: 1.0,
+        };
+        let mut ops = vec![
+            Op::CreateDimension { name: "Shore".into() },
+            Op::CreateDimension { name: "Gauge".into() },
+            Op::CreateDimension { name: "Tide".into() },
+            add("Shore", "Coast", ElementType::Consolidated),
+        ];
+        for s in ["North", "South", "East"] {
+            ops.push(add("Shore", s, ElementType::Numeric));
+            ops.push(edge("Shore", "Coast", s));
+        }
+        ops.push(add("Gauge", "Level", ElementType::Numeric));
+        ops.push(add("Gauge", "Flow", ElementType::Numeric));
+        ops.push(add("Gauge", "Remark", ElementType::String));
+        ops.push(add("Tide", "Spring", ElementType::Numeric));
+        ops.push(add("Tide", "Neap", ElementType::Numeric));
+        ops.push(Op::CreateCube {
+            name: "Readings".into(),
+            dimensions: vec!["Shore".into(), "Gauge".into(), "Tide".into()],
+        });
+        saltydb_core::Database::execute(&db, ops).unwrap();
+        saltydb_core::Database::execute(
+            &db,
+            vec![Op::SetRules { cube: "Readings".into(), rules: Some("['Flow', 'East'] = N: 4;".into()) }],
+        )
+        .unwrap();
+        let model = db.model();
+        let cube = model.cube("Readings").unwrap().clone();
+        let mut writes = Vec::new();
+        for (i, s) in ["North", "South"].iter().enumerate() {
+            for t in ["Spring", "Neap"] {
+                let coords = model.resolve(&cube, &[(*s).into(), "Level".into(), t.into()]).unwrap();
+                writes.push(CellWrite { coords, value: CellValue::Number(10.0 * (i + 1) as f64) });
+            }
+        }
+        saltydb_core::Database::execute(&db, vec![Op::WriteCells { cube: "Readings".into(), cells: writes }]).unwrap();
+        let mdx = "WITH MEMBER [Gauge].[Gauge].[Twice] AS [Gauge].[Gauge].[Level] * 2 \
+                   SELECT {[Gauge].[Gauge].[Level], [Gauge].[Gauge].[Flow], [Gauge].[Gauge].[Remark], [Gauge].[Gauge].[Twice]} ON 0, \
+                   {[Shore].[Shore].Members} ON 1, {[Tide].[Tide].[Spring], [Tide].[Tide].[Neap]} ON 2 FROM [Readings]";
+        let q = saltydb_core::mdx::parse_query(mdx).unwrap();
+        let opts = saltydb_core::mdx::MdxOptions { cell_flags: true, ..Default::default() };
+        let r = saltydb_core::mdx::execute(&model, &q, opts, &saltydb_core::mdx::AllowAll).unwrap();
+        let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
+        let cs = store.insert("u", None, "Readings".into(), r.axes, r.cells, None, false);
+        let cells = cs.cells.read();
+        let n = cells.len();
+        assert_eq!(n, 4 * 4 * 2);
+        let src = saltydb_core::DatabaseSource { db: &db, model: &model };
+        let values: Vec<CellValue> = [
+            "R>5", "S<>12", "P^|100", "R|7", "C<>", "H>", "RH^", "R+>3", "R~<2", "RP>3", "LS<1", "SL>1:9", "GR|2:10",
+            "R5", "S12", "C", "H", "P%10", "LS6", "abc", "1,234.5", "1 234", "", "  ", "12", "Q>4", "R>", "R>x",
+        ]
+        .iter()
+        .map(|t| CellValue::String((*t).to_string()))
+        .chain([CellValue::Number(7.0), CellValue::Number(-2.5)])
+        .collect();
+        let orders: [Vec<usize>; 2] = [(0..n).collect(), (0..n).rev().collect()];
+        let (mut written, mut spread) = (0, 0);
+        for value in &values {
+            for order in &orders {
+                // (One update writes this value to every cell, in this order.)
+                let mut pages = GridPages::default();
+                for &ordinal in order {
+                    let now = expand_cell(&model, &src, &cube, &cs, &cells, ordinal, value.clone(), None, &mut pages);
+                    let (grid, origin) = page_as_before(&cs, &cells, ordinal);
+                    let before =
+                        saltydb_core::spread::expand_grid(&model, &src, &cube, &grid, origin, value.clone(), None);
+                    assert_eq!(format!("{now:?}"), format!("{before:?}"), "{value:?} written to cell {ordinal}");
+                    if let Ok(e) = &now {
+                        written += usize::from(!e.writes.is_empty());
+                        spread += usize::from(e.writes.len() > 1);
+                    }
+                }
+            }
+        }
+        assert!(written > 100 && spread > 10, "{written} cells written, {spread} spread");
+    }
 }

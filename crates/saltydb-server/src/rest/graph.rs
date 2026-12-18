@@ -1248,6 +1248,11 @@ pub(super) fn element_attribute_value(d: &Dimension, id: ElementId, attr: &str) 
             _ => name.into(),
         };
     }
+    // (The caption is listed as `Caption` alone, as `element_attributes`
+    // lists it: another spelling of it is no attribute shown.)
+    if saltydb_core::name::with_key(attr, |k| k == "caption") {
+        return Value::Null;
+    }
     let Some(def) = d.attribute(attr) else { return Value::Null };
     if def.name != attr {
         return Value::Null;
@@ -1300,8 +1305,12 @@ pub(super) fn element_attributes(d: &Dimension, id: ElementId) -> Value {
 pub(super) struct FilterNode<'a> {
     model: &'a Model,
     pub(super) node: Node,
-    /// Pre-locked columnar cells when filtering or ordering a cellset's cells.
-    cells: Option<&'a crate::cellset::Cells>,
+    /// The cells of the cellset whose cells are filtered or ordered, read
+    /// once for the whole pass by the caller (`pick_items`): a cell of it
+    /// reads its properties there and never takes the cells' lock again
+    /// (the lock is not reentrant: a second read on the same thread waits
+    /// behind a writer that waits for the first).
+    cells: Option<(&'a Cellset, &'a crate::cellset::Cells)>,
     /// The node's properties, built when the first of them is read: a
     /// filter or an order over several properties builds them once.
     props: std::cell::OnceCell<Map<String, Value>>,
@@ -1312,8 +1321,23 @@ impl<'a> FilterNode<'a> {
         FilterNode { model, node, cells: None, props: std::cell::OnceCell::new() }
     }
 
-    pub(super) fn with_cells(model: &'a Model, node: Node, cells: Option<&'a crate::cellset::Cells>) -> Self {
+    pub(super) fn with_cells(
+        model: &'a Model,
+        node: Node,
+        cells: Option<(&'a Cellset, &'a crate::cellset::Cells)>,
+    ) -> Self {
         FilterNode { model, node, cells, props: std::cell::OnceCell::new() }
+    }
+
+    /// A property of a cell, as the cell is rendered (`HasDrillthrough`
+    /// asked of the model, as `model_props` does for the rendered cell):
+    /// from the cells held for the pass where the cell is of that cellset,
+    /// else read under the cells' lock for this one property.
+    fn cell_val(&self, cs: &Cellset, i: usize, name: &str) -> Option<filter::Val> {
+        match self.cells {
+            Some((held, cells)) if std::ptr::eq(held, cs) => cell_filter_val(self.model, cs, cells, i, name),
+            _ => cell_filter_val(self.model, cs, &cs.cells.read(), i, name),
+        }
     }
 }
 
@@ -1378,19 +1402,27 @@ fn cell_filter_val(
 
 impl Target for FilterNode<'_> {
     fn property_val(&self, path: &[String]) -> Option<filter::Val> {
-        if let (Node::Cell(cs, i), [name]) = (&self.node, path) {
-            return match self.cells {
-                Some(cells) => cell_filter_val(self.model, cs, cells, *i, name),
-                None => {
-                    let cells = cs.cells.read();
-                    cell_filter_val(self.model, cs, &cells, *i, name)
-                }
-            };
+        if let Node::Cell(cs, i) = &self.node {
+            // (A cell's properties are plain values: a path into one names
+            // nothing.)
+            let [name] = path else { return None };
+            return self.cell_val(cs, *i, name);
         }
         self.property(path).map(|v| filter::Val::from_json(&v))
     }
 
     fn property(&self, path: &[String]) -> Option<Value> {
+        // A cell's properties are read where the filter reads them (see
+        // `property_val`), never through `Node::props`: that takes the
+        // cells' lock the pass already holds, and says no cell has a drill.
+        if let Node::Cell(..) = &self.node {
+            return self.property_val(path).map(|v| match v {
+                filter::Val::Null => Value::Null,
+                filter::Val::Bool(b) => b.into(),
+                filter::Val::Num(n) => num(n),
+                filter::Val::Str(s) => s.into(),
+            });
+        }
         // Enum properties compare by their numeric value in the reference server's filters
         // (`Type eq 3` matches consolidated elements, `Type eq 'Consolidated'`
         // matches nothing).

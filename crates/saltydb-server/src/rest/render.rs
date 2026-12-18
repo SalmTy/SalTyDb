@@ -253,7 +253,7 @@ pub(super) fn member_attributes(mem: &saltydb_core::mdx::AxisMember) -> Value {
 /// requests this does not cover (a filter, an order, paging, a count,
 /// expansions of the members, `*` or parts of a property selected, or the
 /// key left out, which shows an id).
-fn tuple_members(tuple: saltydb_core::mdx::TupleRef<'_>, opts: &QueryOptions) -> Option<Value> {
+pub(super) fn tuple_members(tuple: saltydb_core::mdx::TupleRef<'_>, opts: &QueryOptions) -> Option<Value> {
     let wanted = member_props(opts)?;
     let members = tuple
         .iter()
@@ -326,52 +326,121 @@ fn write_member_prefix(
     Ok(!first)
 }
 
-/// The members of a tuple written as `tuple_members` gives them, caching
-/// the serialized JSON prefix of each unique `AxisMember` on the axis.
-fn write_tuple_members_cached(
+/// Bytes of members written once kept per response to be written again
+/// (see `MemberCache`): a member is written many times over in a crossjoin,
+/// and several hundred members' attributes fit; a long axis's do not.
+pub(super) const MEMBER_CACHE_BYTES: usize = 128 << 10;
+
+/// What a kept member takes besides its bytes (its entry in the map).
+pub(super) const MEMBER_CACHE_ENTRY: usize = 48;
+
+/// The members of an axis written once in a response (all but their
+/// display information, which is the tuple's), kept to be written again
+/// while they fit in a budget: a member past it is written each time it
+/// shows. (Every member of the axis was kept for the whole response: a
+/// long axis was held whole while it was sent.)
+pub(super) struct MemberCache {
+    /// The axis the kept members are of (its address).
+    axis: usize,
+    /// By the member's place on the axis: whether it wrote a property, and
+    /// what it wrote.
+    kept: std::collections::HashMap<usize, (bool, Box<[u8]>)>,
+    bytes: usize,
+    budget: usize,
+    /// A member written where it is not kept.
+    scratch: Vec<u8>,
+}
+
+impl MemberCache {
+    pub(super) fn new(budget: usize) -> MemberCache {
+        MemberCache { axis: 0, kept: std::collections::HashMap::new(), bytes: 0, budget, scratch: Vec::new() }
+    }
+
+    /// What the kept members take, counted against the budget.
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// How many members are kept.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    /// Lets go of what was kept for another axis than `axis`.
+    fn of_axis(&mut self, axis: &saltydb_core::mdx::AxisResult) {
+        let at = axis as *const _ as usize;
+        if self.axis != at {
+            self.axis = at;
+            self.kept = std::collections::HashMap::new();
+            self.bytes = 0;
+        }
+    }
+}
+
+/// The members of a tuple written as `tuple_members` gives them, a member
+/// written before in the response copied from `cache` where it was kept.
+pub(super) fn write_tuple_members_cached(
     w: &mut dyn std::io::Write,
     axis: &saltydb_core::mdx::AxisResult,
     at: usize,
     wanted: &[bool; 9],
-    cache: &mut Vec<Option<(bool, Box<[u8]>)>>,
+    cache: &mut MemberCache,
 ) -> std::io::Result<()> {
+    cache.of_axis(axis);
     let tuple = axis.tuples.at(at);
-    if cache.len() != axis.tuples.members().len() {
-        cache.clear();
-        cache.resize(axis.tuples.members().len(), None);
-    }
     w.write_all(b"[")?;
     for (n, (m_idx, mem)) in tuple.iter_indexed().enumerate() {
         if n > 0 {
             w.write_all(b",")?;
         }
-        if cache[m_idx].is_none() {
-            let mut prefix = Vec::with_capacity(128);
-            let non_empty = write_member_prefix(&mut prefix, mem.member, wanted)?;
-            cache[m_idx] = Some((non_empty, prefix.into_boxed_slice()));
+        if !cache.kept.contains_key(&m_idx) {
+            cache.scratch.clear();
+            let non_empty = write_member_prefix(&mut cache.scratch, mem.member, wanted)?;
+            let size = cache.scratch.len() + MEMBER_CACHE_ENTRY;
+            if cache.bytes + size <= cache.budget {
+                cache.bytes += size;
+                cache.kept.insert(m_idx, (non_empty, cache.scratch.as_slice().into()));
+            } else {
+                w.write_all(b"{")?;
+                w.write_all(&cache.scratch)?;
+                write_member_display(w, &mem, wanted, non_empty)?;
+                continue;
+            }
         }
-        let (has_prefix, prefix) = cache[m_idx].as_ref().expect("populated above");
+        let (has_prefix, prefix) = &cache.kept[&m_idx];
         w.write_all(b"{")?;
         w.write_all(prefix)?;
-        let mut has_fields = *has_prefix;
-        if wanted[7] {
-            w.write_all(if has_fields { b",\"DisplayInfo\":" } else { b"\"DisplayInfo\":" })?;
-            w.write_all(itoa::Buffer::new().format(mem.display_info).as_bytes())?;
-            has_fields = true;
-        }
-        if wanted[8] {
-            w.write_all(if has_fields { b",\"DisplayInfoAbove\":" } else { b"\"DisplayInfoAbove\":" })?;
-            w.write_all(itoa::Buffer::new().format(mem.display_info_above).as_bytes())?;
-        }
-        w.write_all(b"}")?;
+        write_member_display(w, &mem, wanted, *has_prefix)?;
     }
     w.write_all(b"]")
+}
+
+/// The end of a member written by `write_tuple_members_cached`: its display
+/// information where selected, and the closing brace.
+fn write_member_display(
+    w: &mut dyn std::io::Write,
+    mem: &saltydb_core::mdx::TupleMember<'_>,
+    wanted: &[bool; 9],
+    mut has_fields: bool,
+) -> std::io::Result<()> {
+    if wanted[7] {
+        w.write_all(if has_fields { b",\"DisplayInfo\":" } else { b"\"DisplayInfo\":" })?;
+        w.write_all(itoa::Buffer::new().format(mem.display_info).as_bytes())?;
+        has_fields = true;
+    }
+    if wanted[8] {
+        w.write_all(if has_fields { b",\"DisplayInfoAbove\":" } else { b"\"DisplayInfoAbove\":" })?;
+        w.write_all(itoa::Buffer::new().format(mem.display_info_above).as_bytes())?;
+    }
+    w.write_all(b"}")
 }
 
 /// The properties of a member a `$select` names, in the order they are
 /// listed, where a tuple's members can be built straight from the axis
 /// (see `tuple_members`).
-fn member_props(opts: &QueryOptions) -> Option<[bool; 9]> {
+pub(super) fn member_props(opts: &QueryOptions) -> Option<[bool; 9]> {
     if opts.filter.is_some()
         || !opts.orderby.is_empty()
         || opts.count
@@ -526,18 +595,12 @@ pub(super) fn write_items(
         Some(Node::Edge(..)) => edge_props(opts),
         _ => None,
     };
-    let mut member_cache: Vec<Option<(bool, Box<[u8]>)>> = Vec::new();
-    let mut cached_axis: usize = 0;
+    let mut member_cache = MemberCache::new(MEMBER_CACHE_BYTES);
     let mut tuple_buf: Vec<u8> = if tuples.is_some() { Vec::with_capacity(1 << 15) } else { Vec::new() };
     for (i, n) in shown.enumerate() {
         if let (Some((ordinal, wanted)), Node::Tuple(axis, at, _)) = (&tuples, n) {
             if i > 0 {
                 tuple_buf.push(b',');
-            }
-            let axis_ptr = Arc::as_ptr(axis) as usize;
-            if cached_axis != axis_ptr {
-                cached_axis = axis_ptr;
-                member_cache.clear();
             }
             match (ordinal, wanted) {
                 (true, Some(_)) => {
@@ -1028,8 +1091,10 @@ pub(super) fn pick_items(
         }
         _ => None,
     };
+    // (The cells are read once for the pass; a cell's properties are read
+    // there, the lock never taken again under it: see `FilterNode::cell_val`.)
     let held_cells = cellset.as_ref().map(|cs| cs.cells.read());
-    let cells_ref = held_cells.as_deref();
+    let cells_ref = cellset.as_deref().zip(held_cells.as_deref());
     let keep = limit.unwrap_or(usize::MAX);
     let matches = |node: Node| -> R<Option<Node>> {
         match &opts.filter {
