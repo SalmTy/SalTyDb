@@ -32,6 +32,9 @@ pub(super) fn nonzero_keys(
     depth: u32,
     dense: bool,
 ) -> Result<Option<Arc<KeySet>>> {
+    if depth == 0 && tuning::unbounded_sets() {
+        return Ok(None);
+    }
     // Consolidations of one query (and of later queries until data changes)
     // ask for the same source sets over and over: memoize them.
     let stamp = match compiled {
@@ -448,6 +451,9 @@ pub(super) fn nonzero_keys_uncached(
     }
     Ok(Some(KeySet::union_all(dims.len(), parts)))
 }
+
+#[cfg(test)]
+mod presorted_tests;
 
 #[cfg(test)]
 pub(super) mod expand_tests {

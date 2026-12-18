@@ -449,46 +449,9 @@ pub(in crate::rules) fn pred_keys_inner(
             l.sort_unstable();
             l.dedup();
         }
-        let cells = lists.iter().map(Vec::len).product::<usize>();
-        let mut flat: Vec<ElementId> = Vec::with_capacity(cells * arity);
-        if cells > 0 && arity > 0 {
-            let mut at = vec![0usize; arity];
-            let mut cur: Vec<ElementId> = lists.iter().map(|l| l[0]).collect();
-            let n0 = lists[0].len();
-            if arity == 3 {
-                let (l0, l1, l2) = (&lists[0], &lists[1], &lists[2]);
-                for &e2 in l2 {
-                    for &e1 in l1 {
-                        for &e0 in l0 {
-                            flat.extend_from_slice(&[e0, e1, e2]);
-                        }
-                    }
-                }
-            } else {
-                loop {
-                    for &e0 in &lists[0] {
-                        cur[0] = e0;
-                        flat.extend_from_slice(&cur);
-                    }
-                    let mut d = 1;
-                    while d < arity {
-                        at[d] += 1;
-                        if at[d] < lists[d].len() {
-                            cur[d] = lists[d][at[d]];
-                            break;
-                        }
-                        at[d] = 0;
-                        cur[d] = lists[d][0];
-                        d += 1;
-                    }
-                    if d == arity {
-                        break;
-                    }
-                    let _ = n0;
-                }
-            }
-        }
-        let out = KeySet::from_sorted_flat(arity, flat);
+        let flat = product_in_key_order(&lists);
+        // (Made in the store's order: `from_flat` finds it so in one pass.)
+        let out = KeySet::from_flat(arity, flat);
         stats::bump(|s| s.dense_cells += out.len() as u64);
         return Ok(Some(out));
     }
@@ -501,4 +464,52 @@ pub(in crate::rules) fn pred_keys_inner(
     let out = KeySet::from_flat(arity, flat);
     stats::bump(|s| s.dense_cells += out.len() as u64);
     Ok(Some(out))
+}
+
+/// Every combination of one element of each list, in the store's key order
+/// (the first position turning fastest, the last slowest): strictly
+/// increasing where each list is (sorted and without repeats). Empty for no
+/// list or an empty one.
+pub(in crate::rules) fn product_in_key_order(lists: &[Vec<ElementId>]) -> Vec<ElementId> {
+    let arity = lists.len();
+    let cells = lists.iter().map(Vec::len).product::<usize>();
+    let mut flat: Vec<ElementId> = Vec::with_capacity(cells * arity);
+    if cells > 0 && arity > 0 {
+        if arity == 3 {
+            let (l0, l1, l2) = (&lists[0], &lists[1], &lists[2]);
+            for &e2 in l2 {
+                for &e1 in l1 {
+                    for &e0 in l0 {
+                        flat.extend_from_slice(&[e0, e1, e2]);
+                    }
+                }
+            }
+        } else {
+            // (Position 0 turns fastest, in the loop over its list:
+            // `at[0]` is not used.)
+            let mut at = vec![0usize; arity];
+            let mut cur: Vec<ElementId> = lists.iter().map(|l| l[0]).collect();
+            loop {
+                for &e0 in &lists[0] {
+                    cur[0] = e0;
+                    flat.extend_from_slice(&cur);
+                }
+                let mut d = 1;
+                while d < arity {
+                    at[d] += 1;
+                    if at[d] < lists[d].len() {
+                        cur[d] = lists[d][at[d]];
+                        break;
+                    }
+                    at[d] = 0;
+                    cur[d] = lists[d][0];
+                    d += 1;
+                }
+                if d == arity {
+                    break;
+                }
+            }
+        }
+    }
+    flat
 }

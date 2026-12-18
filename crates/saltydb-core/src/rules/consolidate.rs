@@ -4,6 +4,9 @@
 
 use super::*;
 
+mod rounds;
+pub(super) use rounds::*;
+
 /// Reads many cells at once. Consolidations no rule statement calculates
 /// are computed as one slice: the non-zero leaves of their combined region
 /// are found once, each is evaluated once and added into every requested
@@ -1409,24 +1412,9 @@ pub(super) fn consolidate_slice(
     if let (Some(t), Some(_)) = (tables.as_ref(), keep.as_ref()) {
         t.tables[0].leaves_kept.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    if let (Some(t), Some(cp)) = (tables.as_ref(), compiled.chain_pos()) {
-        if cp > 0 && keys.cells() > KERNEL_BLOCK as u128 {
-            t.tables[0].share_run_chain.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+    share_chains(tables.as_ref(), compiled, &keys);
     let mut values = Vec::new();
-    let chain_pos = compiled.chain_pos();
-    let mut start = 0;
-    while start < keys.len() {
-        let mut end = keys.len().min(start + KERNEL_BLOCK);
-        if chain_pos == Some(0) && end < keys.len() {
-            let h = keys.series_hash(end - 1, 0);
-            while end < keys.len() && end - start < KERNEL_BLOCK * 2 && keys.series_hash(end, 0) == h {
-                end += 1;
-            }
-        }
-        let block = start..end;
-        start = end;
+    for block in leaf_blocks(&keys, compiled.series(), tuning::kernel_block()) {
         let t = std::time::Instant::now();
         leaf_values(
             model,
@@ -1668,8 +1656,13 @@ pub(super) fn weighted_leaves(
     debug_assert!(!unit || weights.iter().all(|w| w.values().all(|x| *x == 1.0)));
     let region: Region = weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect::<FxHashSet<_>>()))).collect();
     let t_keys = std::time::Instant::now();
-    let keys = nonzero_keys(model, cube, Some(compiled), dims, &region, 0, true)?
-        .unwrap_or_else(|| Arc::new(KeySet::empty(dims.len())));
+    // (Not bounded: a fixpoint that did not settle in its rounds or time,
+    // a cube led by another node. Every leaf of the region then, as for a
+    // statement of unknown sparsity: taken as none, the total was 0.)
+    let keys = match nonzero_keys(model, cube, Some(compiled), dims, &region, 0, true)? {
+        Some(keys) => keys,
+        None => Arc::new(sparsity::enumerate(&region, 0)?),
+    };
     let t_keys = t_keys.elapsed();
     let mut sum = crate::value::Sum::default();
     let started = std::time::Instant::now();
@@ -1684,11 +1677,7 @@ pub(super) fn weighted_leaves(
     if let (Some(t), Some(_)) = (tables.as_ref(), keep.as_ref()) {
         t.tables[0].leaves_kept.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    if let (Some(t), Some(cp)) = (tables.as_ref(), compiled.chain_pos()) {
-        if cp > 0 && keys.cells() > KERNEL_BLOCK as u128 {
-            t.tables[0].share_run_chain.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+    share_chains(tables.as_ref(), compiled, &keys);
     let t_setup = started.elapsed();
     // Weights by element id (a lookup per position per leaf). None where
     // every leaf counts once (`unit`): the leaves found lie in the region,
@@ -1715,18 +1704,7 @@ pub(super) fn weighted_leaves(
     };
     // The keys come in the store's order, so the cells read come in order too.
     let mut values = Vec::new();
-    let chain_pos = compiled.chain_pos();
-    let mut start = 0;
-    while start < keys.len() {
-        let mut end = keys.len().min(start + KERNEL_BLOCK);
-        if chain_pos == Some(0) && end < keys.len() {
-            let h = keys.series_hash(end - 1, 0);
-            while end < keys.len() && end - start < KERNEL_BLOCK * 2 && keys.series_hash(end, 0) == h {
-                end += 1;
-            }
-        }
-        let block = start..end;
-        start = end;
+    for block in leaf_blocks(&keys, compiled.series(), tuning::kernel_block()) {
         leaf_values(
             model,
             cube,
@@ -2061,243 +2039,6 @@ pub(super) fn for_each_dense_block(
             s.dense_cells += cells;
             *s.dense_by_rule.entry((cube.name().to_string(), b.line)).or_default() += cells;
         });
-    }
-    Ok(())
-}
-
-/// Fills the slots still unset with what `cell` gives for their places,
-/// evaluated by kernels, large blocks on several threads, in rounds: the
-/// totals of other cubes the cells read that are too large to walk are
-/// asked for in one round, read together (see `KernelSet::fetch`), and
-/// the cells that waited for them evaluated in the next. A round that asks
-/// for nothing ends them, and the last reads what is still missing one by
-/// one. A cell a kernel cannot work out is left as `VALUE_NONE` (not tried
-/// again), one still waiting as `VALUE_UNSET`.
-///
-/// Totals the cells read are summed together between rounds from the cells
-/// that can be non-zero (`slice_totals`): walked combination by
-/// combination, a balance carried forward month by month over the net
-/// income of every cost center, 55,000 combinations each, took 20 s for
-/// 258 totals of a ledger; a margin over 16,695 item-partner rows read 33
-/// million rule cells, 39 s.
-pub(super) enum KernelSplit<'f> {
-    /// Equal contiguous chunks of `slots`.
-    Contiguous,
-    /// Contiguous chunks whose split points are aligned via `align(end, len)`
-    /// (for `chain_pos == Some(0)`, where each series is already contiguous).
-    Aligned(&'f (dyn Fn(usize, usize) -> usize + Sync)),
-    /// Hash-bucketed by `hash(i)` (for `chain_pos == Some(p > 0)`, keeping
-    /// all periods of each series on the same thread in topological order).
-    Hashed(&'f (dyn Fn(usize) -> usize + Sync)),
-}
-
-pub(super) fn kernel_rounds_split<'a>(
-    tables: &'a KernelSet<'a>,
-    slots: &mut [f64],
-    split: KernelSplit<'_>,
-    cell: &(dyn Fn(&Kernels<'a>, usize) -> Option<f64> + Sync),
-) {
-    let mut last_read = 0;
-    for round in 0..KERNEL_FETCH_MOST {
-        let defer = defers(round, last_read);
-        stats::bump(|s| s.kernel_rounds += 1);
-        let part = |from: usize, slots: &mut [f64]| {
-            let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
-            for (n, slot) in slots.iter_mut().enumerate() {
-                if slot.to_bits() != VALUE_UNSET {
-                    continue;
-                }
-                kernel.deferred.set(false);
-                *slot = match cell(&kernel, from + n) {
-                    Some(v) => v,
-                    None if kernel.deferred.get() => f64::from_bits(VALUE_UNSET),
-                    None => f64::from_bits(VALUE_NONE),
-                };
-            }
-        };
-        {
-            // The cores other scans and kernels leave free (see
-            // cube::take_threads), given back while the totals are read.
-            let busy = (slots.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
-            let threads = busy.as_ref().map_or(1, |b| b.0.min(slots.len() / 4096).max(1));
-            if threads > 1 {
-                match split {
-                    KernelSplit::Hashed(partition) => {
-                        let mut buckets: Vec<Vec<usize>> =
-                            (0..threads).map(|_| Vec::with_capacity(slots.len() / threads + 64)).collect();
-                        for (i, slot) in slots.iter().enumerate() {
-                            if slot.to_bits() == VALUE_UNSET {
-                                buckets[partition(i) % threads].push(i);
-                            }
-                        }
-                        let results: Vec<Vec<(usize, f64)>> = crate::par::scope(|s| {
-                            let workers: Vec<_> = buckets
-                                .into_iter()
-                                .map(|indices| {
-                                    crate::par::spawn(s, move || {
-                                        let kernel =
-                                            Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
-                                        let mut out = Vec::with_capacity(indices.len());
-                                        for i in indices {
-                                            kernel.deferred.set(false);
-                                            let v = match cell(&kernel, i) {
-                                                Some(v) => v,
-                                                None if kernel.deferred.get() => f64::from_bits(VALUE_UNSET),
-                                                None => f64::from_bits(VALUE_NONE),
-                                            };
-                                            out.push((i, v));
-                                        }
-                                        out
-                                    })
-                                })
-                                .collect();
-                            workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
-                        });
-                        for part_out in results {
-                            for (i, v) in part_out {
-                                slots[i] = v;
-                            }
-                        }
-                    }
-                    KernelSplit::Aligned(align) => {
-                        let total = slots.len();
-                        let per = total.div_ceil(threads);
-                        let mut ranges = Vec::with_capacity(threads);
-                        let mut cur = 0;
-                        while cur < total {
-                            let next = if ranges.len() + 1 == threads {
-                                total
-                            } else {
-                                align((cur + per).min(total), total).max(cur + 1).min(total)
-                            };
-                            ranges.push((cur, next - cur));
-                            cur = next;
-                        }
-                        crate::par::scope(|s| {
-                            let mut rem = &mut *slots;
-                            for (from, len) in ranges {
-                                let (chunk, rest) = rem.split_at_mut(len);
-                                rem = rest;
-                                let part = &part;
-                                crate::par::spawn(s, move || part(from, chunk));
-                            }
-                        });
-                    }
-                    KernelSplit::Contiguous => {
-                        let per = slots.len().div_ceil(threads);
-                        crate::par::scope(|s| {
-                            for (n, slots) in slots.chunks_mut(per).enumerate() {
-                                let part = &part;
-                                crate::par::spawn(s, move || part(n * per, slots));
-                            }
-                        });
-                    }
-                }
-            } else {
-                part(0, slots);
-            }
-        }
-        if !defer {
-            break;
-        }
-        last_read = tables.fetch();
-        if last_read == 0 {
-            break;
-        }
-    }
-}
-
-pub(super) fn kernel_rounds<'a>(
-    tables: &'a KernelSet<'a>,
-    slots: &mut [f64],
-    cell: &(dyn Fn(&Kernels<'a>, usize) -> Option<f64> + Sync),
-) {
-    kernel_rounds_split(tables, slots, KernelSplit::Contiguous, cell);
-}
-
-/// The values of a block of rule leaves (`0` for those not `wanted`). With
-/// a detached view, kernels evaluate what they can, large blocks on several
-/// threads; the other leaves are read the usual way.
-pub(super) fn leaf_values(
-    model: &Model,
-    cube: &Cube,
-    compiled: &Compiled,
-    dims: &[Arc<Dimension>],
-    tables: Option<&KernelSet<'_>>,
-    keys: &KeySet,
-    block: std::ops::Range<usize>,
-    wanted: &(dyn Fn(&[ElementId]) -> bool + Sync),
-    keep: Option<&Keeping>,
-    out: &mut Vec<f64>,
-) -> Result<()> {
-    crate::cancel::check()?;
-    out.clear();
-    // A NaN payload no computation produces: still to be read.
-    out.resize(block.len(), f64::from_bits(VALUE_UNSET));
-    // Leaves earlier consolidations worked out (of any shape) as they are.
-    let found = keep.map(|k| k.fill(keys, block.clone(), wanted, out)).unwrap_or_default();
-    let started = std::time::Instant::now();
-    if let Some(tables) = tables.filter(|_| !found.iter().all(|f| *f) || found.is_empty()) {
-        match compiled.chain_pos() {
-            Some(cp) if cp > 0 => {
-                let part_fn = |i: usize| keys.series_hash(block.start + i, cp) as usize;
-                kernel_rounds_split(tables, out, KernelSplit::Hashed(&part_fn), &|kernel, i| {
-                    let k = keys.key(block.start + i);
-                    if wanted(&k) {
-                        kernel.leaf(&k, 0)
-                    } else {
-                        Some(0.0)
-                    }
-                });
-            }
-            Some(0) => {
-                let align_fn = |mut end: usize, total: usize| {
-                    if end > 0 && end < total {
-                        let h = keys.series_hash(block.start + end - 1, 0);
-                        while end < total && keys.series_hash(block.start + end, 0) == h {
-                            end += 1;
-                        }
-                    }
-                    end
-                };
-                kernel_rounds_split(tables, out, KernelSplit::Aligned(&align_fn), &|kernel, i| {
-                    let k = keys.key(block.start + i);
-                    if wanted(&k) {
-                        kernel.leaf(&k, 0)
-                    } else {
-                        Some(0.0)
-                    }
-                });
-            }
-            _ => {
-                kernel_rounds(tables, out, &|kernel, i| {
-                    let k = keys.key(block.start + i);
-                    if wanted(&k) {
-                        kernel.leaf(&k, 0)
-                    } else {
-                        Some(0.0)
-                    }
-                });
-            }
-        }
-        for slot in out.iter_mut() {
-            if slot.to_bits() == VALUE_NONE {
-                *slot = f64::from_bits(VALUE_UNSET);
-            }
-        }
-    }
-    for (i, slot) in out.iter_mut().enumerate() {
-        if slot.to_bits() == VALUE_UNSET {
-            crate::cancel::check_every(i, 4096)?;
-            let k = keys.key(block.start + i);
-            *slot = match wanted(&k).then(|| read(model, cube, compiled, dims, &k)).transpose()? {
-                Some((CellValue::Number(v), _)) => v,
-                _ => 0.0,
-            };
-        }
-    }
-    if let Some(k) = keep {
-        k.keep(model, cube, compiled, keys, block, out, &found, wanted, started.elapsed());
     }
     Ok(())
 }

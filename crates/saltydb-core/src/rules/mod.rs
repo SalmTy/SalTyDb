@@ -87,12 +87,22 @@ pub mod stats {
         /// Rule cells and totals a kernel found among those earlier kernels
         /// of the cube left with it.
         pub kernel_kept_hits: u64,
+        /// Chained cells kernels left to the later blocks of their
+        /// consolidation, and those found there (see
+        /// `KernelTables::run_chain`).
+        pub kernel_run_chain_cells: u64,
+        pub kernel_run_chain_hits: u64,
         /// Totals kernels held in their sums when they were done (a total
         /// fetched for them is read where the fetch keeps it, not copied).
         pub kernel_sums: u64,
         /// Rounds kernels went through the leaves of a block in, the totals
         /// they asked for read between them.
         pub kernel_rounds: u64,
+        /// Blocks whose leaves were split between threads by series (see
+        /// `consolidate::KernelSplit`), and those whose series were too
+        /// few to split that way (split in even chunks instead).
+        pub kernel_series_splits: u64,
+        pub kernel_series_uneven: u64,
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,
@@ -136,6 +146,11 @@ pub mod stats {
         pub ns_stored: u64,
         pub ns_fingerprint: u64,
         pub ns_expand: u64,
+        /// Listings of seeds widened over free positions that came in the
+        /// store's order as they were made (no sort: see `expand_inner`).
+        pub expand_presorted: u64,
+        /// Listings of keys that had to be sorted (not made in order).
+        pub listings_sorted: u64,
         pub ns_cache: u64,
         pub ns_pred: u64,
         pub pred_evals: u64,
@@ -297,6 +312,40 @@ pub mod tuning {
         KERNEL_PARALLEL_CELLS.load(Ordering::Relaxed)
     }
 
+    /// Leaves of a consolidation evaluated together, a block at a time
+    /// (`KERNEL_BLOCK`; tests lower it so small models cross blocks).
+    pub static KERNEL_BLOCK_CELLS: AtomicUsize = AtomicUsize::new(super::KERNEL_BLOCK);
+
+    pub(super) fn kernel_block() -> usize {
+        KERNEL_BLOCK_CELLS.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Leaves each thread of a block takes at least (fewer threads for a
+    /// smaller block; tests lower it to run small blocks on several).
+    pub static KERNEL_THREAD_CELLS: AtomicUsize = AtomicUsize::new(4096);
+
+    pub(super) fn kernel_thread_cells() -> usize {
+        KERNEL_THREAD_CELLS.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Leaves from which kernels leave the cells they worked out to the
+    /// kernels of the same consolidation alone, not with the cube
+    /// (`KEEP_GIVEN_BELOW`, see `KernelSet::giving`).
+    pub static KEEP_GIVEN_CELLS: AtomicUsize = AtomicUsize::new(super::KEEP_GIVEN_BELOW);
+
+    pub(super) fn keep_given_below() -> usize {
+        KEEP_GIVEN_CELLS.load(Ordering::Relaxed)
+    }
+
+    /// Every non-zero set a consolidation asks for (at the top) taken as not
+    /// bounded, as a fixpoint not settled in its rounds or time, or a cube
+    /// led by another node, leaves it (for tests of what is done then).
+    pub static UNBOUNDED_SETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn unbounded_sets() -> bool {
+        UNBOUNDED_SETS.load(Ordering::Relaxed)
+    }
+
     /// Memory (bytes) the non-zero sets of every cube are kept in
     /// (`Server.RuleSetCacheMb`): process-wide, a constant of 256 MB until
     /// a machine with far more memory, and one with far less, wanted
@@ -360,6 +409,7 @@ pub mod tuning {
     enum Was {
         Count(&'static AtomicUsize, usize),
         Time(&'static std::sync::atomic::AtomicU64, u64),
+        Flag(&'static std::sync::atomic::AtomicBool, bool),
     }
 
     /// Sets a count for as long as the result is held.
@@ -372,11 +422,17 @@ pub mod tuning {
         Held(Was::Time(setting, setting.swap(value, Ordering::Relaxed)))
     }
 
+    /// Sets a flag for as long as the result is held.
+    pub fn hold_flag(setting: &'static std::sync::atomic::AtomicBool, value: bool) -> Held {
+        Held(Was::Flag(setting, setting.swap(value, Ordering::Relaxed)))
+    }
+
     impl Drop for Held {
         fn drop(&mut self) {
             match self.0 {
                 Was::Count(setting, was) => setting.store(was, Ordering::Relaxed),
                 Was::Time(setting, was) => setting.store(was, Ordering::Relaxed),
+                Was::Flag(setting, was) => setting.store(was, Ordering::Relaxed),
             }
         }
     }

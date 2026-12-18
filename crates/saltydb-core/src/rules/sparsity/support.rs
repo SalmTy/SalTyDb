@@ -515,8 +515,21 @@ pub(in crate::rules) fn support_keys_with(
             for g in gens {
                 match gen_keys(model, cube, compiled, dims, g, region, depth, filter.as_deref_mut())? {
                     Some(keys) => parts.push(keys),
-                    // A source that is not bounded adds nothing new.
-                    None if delta => {}
+                    // A source not bounded now may have been when the set
+                    // was computed (where a fixpoint frame above leaves a
+                    // source open, or a listing outgrows its cap): what the
+                    // new cells lead to through it cannot be told, so the
+                    // set is computed in full. (Taken as adding nothing, a
+                    // total read after a write under a balance carried
+                    // forward kept the first step of the chain alone.)
+                    None if delta => {
+                        DELTA.with(|d| {
+                            if let Some(d) = d.borrow_mut().as_mut() {
+                                d.failed = true;
+                            }
+                        });
+                        return Ok(None);
+                    }
                     None => {
                         // (Of several sources: what one would have made
                         // is the least all of them make, not the most.)

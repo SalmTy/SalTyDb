@@ -189,12 +189,14 @@ pub(in crate::rules) fn expand_inner(
         }
     }
     let made = if narrowing { src.len() } else { src.len().saturating_mul(combos) };
-    // A seeded roll-forward expansion where the higher-significance free
-    // positions come last (e.g. `free = [Period, Measure]` with `Period < Measure`,
-    // and every position above `Period` is either in `free` or constant in `src`):
-    // emitting outer loops over `options` in reverse significance order and
-    // inner loops over `src` produces keys ALREADY in strictly sorted store
-    // order, completely eliminating the `O(N log N)` pack + sort + unpack pass!
+    // Seeds that differ only below the lowest free position (every seed
+    // holds the first seed's element at each position from it up, the free
+    // ones included): with the options outermost, the last free position
+    // turning slowest, and the seeds innermost in their order, the keys come
+    // in the store's order (the last position most significant) without a
+    // sort. (Seeds that differed at a free position would make the same key
+    // twice; at a higher fixed one, keys out of order.) `KeySet::from_flat`
+    // checks the order in one pass and sorts only if it is not kept.
     let stateless_narrow = uses.iter().all(|u| match u {
         PredUse::Whole => true,
         PredUse::Narrow { fixed, .. } => fixed.is_empty(),
@@ -237,9 +239,10 @@ pub(in crate::rules) fn expand_inner(
                 return Some(KeySet::empty(arity));
             }
             let filtered_combos = filtered_opts.iter().fold(1usize, |a, (_, o)| a.saturating_mul(o.len()));
-            let mut valid_seeds: Vec<ElementId> = Vec::with_capacity(src.len() * arity);
+            // (The seeds kept, by index: not a copy of the source.)
+            let mut valid_seeds: Vec<usize> = Vec::new();
             let mut tmp = vec![0 as ElementId; arity];
-            for s in src.iter() {
+            for (n, s) in src.iter().enumerate() {
                 let s: &[ElementId] = &s;
                 if !checked
                     .iter()
@@ -253,9 +256,9 @@ pub(in crate::rules) fn expand_inner(
                         continue;
                     }
                 }
-                valid_seeds.extend_from_slice(s);
+                valid_seeds.push(n);
             }
-            let n_seeds = valid_seeds.len() / arity.max(1);
+            let n_seeds = valid_seeds.len();
             if n_seeds == 0 {
                 return Some(KeySet::empty(arity));
             }
@@ -266,9 +269,9 @@ pub(in crate::rules) fn expand_inner(
             let mut out_flat: Vec<ElementId> = Vec::with_capacity(total_keys * arity);
             let mut opt_idx = vec![0usize; filtered_opts.len()];
             loop {
-                for seed in valid_seeds.chunks_exact(arity) {
+                for &n in &valid_seeds {
                     let base = out_flat.len();
-                    out_flat.extend_from_slice(seed);
+                    out_flat.extend_from_slice(&src.key(n));
                     for ((p, opts), &oi) in filtered_opts.iter().zip(&opt_idx) {
                         out_flat[base + *p] = opts[oi];
                     }
@@ -286,7 +289,8 @@ pub(in crate::rules) fn expand_inner(
                     break;
                 }
             }
-            return Some(KeySet::from_sorted_flat(arity, out_flat));
+            stats::bump(|s| s.expand_presorted += 1);
+            return Some(KeySet::from_flat(arity, out_flat));
         }
     }
     let mut packed: Vec<u128> = Vec::new();
