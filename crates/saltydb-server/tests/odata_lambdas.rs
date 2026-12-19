@@ -548,7 +548,7 @@ fn lambdas_over_what_is_no_navigation_collection_are_refused() {
     // An unknown name in a lambda body is refused where it is reached; behind
     // a false `and` the reference server answers 200 too (nothing kept).
     assert!(filtered(ITEMS, "Name eq 'nope' and Parents/any(p: P/Name eq 'Kappa')").is_empty());
-    // (Lambdas over a process's `Parameters`: the ignored test
+    // (Lambdas over a process's `Parameters`: the test
     // `lambdas_range_over_a_processes_parameters` in `odata_errors_security`.)
 }
 

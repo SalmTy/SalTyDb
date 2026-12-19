@@ -817,7 +817,7 @@ pub(crate) fn render_selected(p: &Process, opts: &QueryOptions) -> Map<String, V
 
 pub(crate) struct JsonTarget<'a>(pub(crate) &'a Map<String, Value>);
 
-impl Target for JsonTarget<'_> {
+impl<'a> Target for JsonTarget<'a> {
     fn property(&self, path: &[String]) -> Option<Value> {
         let first = path.first()?;
         let mut cur = self.0.iter().find(|(k, _)| k.eq_ignore_ascii_case(first)).map(|(_, v)| v)?;
@@ -827,8 +827,14 @@ impl Target for JsonTarget<'_> {
         Some(cur.clone())
     }
 
-    fn navigate(&self, _name: &str) -> Option<Vec<Self>> {
-        None
+    /// The entries of a collection of complex values (a process's
+    /// `Parameters`): a lambda ranges over them, as OData allows.
+    fn navigate(&self, name: &str) -> Option<Vec<Self>> {
+        let map: &'a Map<String, Value> = self.0;
+        match map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))?.1 {
+            Value::Array(items) => items.iter().map(|v| v.as_object().map(JsonTarget)).collect(),
+            _ => None,
+        }
     }
 }
 

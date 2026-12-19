@@ -405,10 +405,8 @@ fn filters_on_processes_and_users_refuse_what_they_lack() {
 
 /// `Parameters` is a collection of complex values, and OData lets a lambda
 /// range over it; the reference server answers these (a process with a
-/// parameter so named; `any()`: the processes with parameters). Here each
-/// is refused as not valid.
+/// parameter so named; `any()`: the processes with parameters).
 #[test]
-#[ignore = "bug: lambdas over a process's Parameters (a complex collection) are refused; the reference server answers them"]
 fn lambdas_range_over_a_processes_parameters() {
     let qx = |filter: &str| {
         let f = q(&format!("startswith(Name, 'Qx ') and ({filter})"));
