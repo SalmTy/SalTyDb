@@ -235,8 +235,11 @@ fn execute_query(
         opts.expand.iter().find(|e| e.property.eq_ignore_ascii_case("Cells")).and_then(|e| e.options.select.as_deref());
     let own = crate::cellset::rest_cell_properties(query.cell_properties.as_deref());
     let cells_expanded = opts.expand.iter().any(|e| e.property.eq_ignore_ascii_case("Cells") || e.property == "*");
+    // (Not for another database's cube: a later reader has the model of
+    // its own database, not the cube's, so they are worked out here.)
     let opts_mdx = saltydb_core::mdx::MdxOptions {
-        cell_flags: cells_expanded && Cellset::selects_lazy(shown, &own) != crate::cellset::Need::NOTHING,
+        cell_flags: database.is_some()
+            || cells_expanded && Cellset::selects_lazy(shown, &own) != crate::cellset::Need::NOTHING,
         ..svc.mdx
     };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();

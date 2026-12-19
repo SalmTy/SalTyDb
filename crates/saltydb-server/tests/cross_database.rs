@@ -450,3 +450,99 @@ fn loggers_are_set_by_the_servers_operators() {
     let (s, v) = call(&base, "a", Some(ADMIN), "PATCH", "Loggers('SalTyDB.Server')", level);
     assert_ne!(s, 403, "{v}");
 }
+
+/// A cellset of another database's cube shows whether a rule gives each
+/// cell, and the cells' picklists, as that cube has them, also where the
+/// query left them out and a later read works them out: they were worked
+/// out against the cube of the same name in the caller's database (here
+/// one whose rule gives every cell and whose cells have no picklist), or
+/// never where the caller's database has no such cube.
+#[test]
+fn a_cellset_of_another_database_works_out_its_rules_and_picklists_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = start(dir.path());
+    let adm = |db: &str, method: &str, path: &str, body: Value| {
+        let (s, v) = call(&base, db, Some(ADMIN), method, path, body);
+        assert!(s < 300, "{db} {method} {path}: {s} {v}");
+        v
+    };
+    let dim = |db: &str, name: &str, elements: &[&str]| {
+        let elements: Vec<Value> = elements.iter().map(|e| json!({ "Name": e })).collect();
+        adm(db, "POST", "Dimensions", json!({ "Name": name, "Hierarchies": [{ "Name": name, "Elements": elements }] }));
+    };
+    // b: D (Row x Col), a rule on Col w, a picklist on Col p.
+    dim("b", "Row", &["r1", "r2"]);
+    dim("b", "Col", &["v", "w", "p"]);
+    adm(
+        "b",
+        "POST",
+        "Cubes",
+        json!({ "Name": "D", "Dimensions@odata.bind": ["Dimensions('Row')", "Dimensions('Col')"] }),
+    );
+    adm("b", "PATCH", "Cubes('D')", json!({ "Rules": "['w'] = N: 2;" }));
+    adm(
+        "b",
+        "POST",
+        "Dimensions('Col')/Hierarchies('Col')/ElementAttributes",
+        json!({ "Name": "Picklist", "Type": "String" }),
+    );
+    let tuple = [
+        "Dimensions('Col')/Hierarchies('Col')/Elements('p')",
+        "Dimensions('}ElementAttributes_Col')/Hierarchies('}ElementAttributes_Col')/Elements('Picklist')",
+    ];
+    adm(
+        "b",
+        "POST",
+        &format!("Cubes('}}ElementAttributes_Col')/{SCHEMA_ALIAS}.Update"),
+        json!({ "Cells": [{ "Tuple@odata.bind": tuple }], "Value": "static:Yes:No" }),
+    );
+    let mdx = json!({ "MDX": "SELECT {[Col].[Col].[v], [Col].[Col].[w], [Col].[Col].[p]} ON 0, {[Row].[Row].[r1], [Row].[Row].[r2]} ON 1 FROM [b].[D]" });
+    // (Ordinals: the columns fastest.)
+    let ruled = json!([1, 4]);
+    let listed = json!([2, 5]);
+    let read = |query: &str| -> Value {
+        let (s, v) = call(&base, "a", Some(ADMIN), "POST", "ExecuteMDX?$select=ID", mdx.clone());
+        assert_eq!(s, 201, "{v}");
+        let id = v["ID"].as_str().unwrap().to_string();
+        let (s, v) = call(&base, "a", Some(ADMIN), "GET", &format!("Cellsets('{id}')/Cells?{query}"), Value::Null);
+        assert_eq!(s, 200, "{query}: {v}");
+        v["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].clone()).collect()
+    };
+    let check = |when: &str| {
+        assert_eq!(read("$filter=RuleDerived&$select=Ordinal"), ruled, "{when}");
+        assert_eq!(read("$filter=Updateable eq 268435716&$select=Ordinal"), ruled, "{when}");
+        assert_eq!(read("$filter=HasPicklist&$select=Ordinal"), listed, "{when}");
+        let shown = |p: &str, want: &Value| {
+            let (s, v) = call(&base, "a", Some(ADMIN), "POST", "ExecuteMDX?$select=ID", mdx.clone());
+            assert_eq!(s, 201, "{v}");
+            let id = v["ID"].as_str().unwrap();
+            let (s, v) = call(
+                &base,
+                "a",
+                Some(ADMIN),
+                "GET",
+                &format!("Cellsets('{id}')/Cells?$select=Ordinal,{p}"),
+                Value::Null,
+            );
+            assert_eq!(s, 200, "{v}");
+            let got: Vec<Value> = v["value"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c[p] == json!(true))
+                .map(|c| c["Ordinal"].clone())
+                .collect();
+            assert_eq!(&Value::Array(got), want, "{when} {p}");
+        };
+        shown("RuleDerived", &ruled);
+        shown("HasPicklist", &listed);
+    };
+    // The caller's database has no cube D.
+    check("no D in a");
+    // It has one, of other dimensions, a rule giving every cell.
+    dim("a", "K", &["k"]);
+    dim("a", "L", &["l1", "l2", "l3", "l4"]);
+    adm("a", "POST", "Cubes", json!({ "Name": "D", "Dimensions@odata.bind": ["Dimensions('K')", "Dimensions('L')"] }));
+    adm("a", "PATCH", "Cubes('D')", json!({ "Rules": "[] = N: 1;" }));
+    check("another D in a");
+}

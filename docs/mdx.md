@@ -354,8 +354,9 @@ sets the format of the cells it calculates.
   the cell's picklist (`HasPicklist`, `PicklistValues`) are worked out with the query only
   when the request shows them (`$expand=Cells($select=...)`, or `CELL PROPERTIES`): a rule set
   asked about every cell of a grid is work a request for values never reads. A later request
-  that selects them for the cellset (or filters its cells, or writes to them) has them worked
-  out then, once, with the rules as they are at that time.
+  that selects them for the cellset (or filters or orders its cells by them) has them worked
+  out then, each of the two once, with the rules as they are at that time. A query of another
+  database's cube (`FROM [database].[cube]`) works them out with its cells.
 * **Cell security** costs a query nothing where the user's groups are given `READ` or more
   wherever they are given anything: the query then reads as an administrator's. A cellset is
   marked by the rights read in one pass over the security cube (kept for the next requests
