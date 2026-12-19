@@ -37,6 +37,24 @@ fn refused(filter: &str) {
     assert_eq!(r.message(), "The request is not valid.", "{filter}");
 }
 
+/// A filter refused as it is read, with the reason given.
+#[track_caller]
+fn refused_as_read(collection: &str, filter: &str, message: &str) {
+    let r = filter_status(collection, filter);
+    assert_eq!((r.status, r.code()), (400, "278"), "{filter}: {}", r.text);
+    assert_eq!(r.message(), message, "{filter}");
+}
+
+/// The reason a function given `n` arguments it does not take is refused.
+fn arity(function: &str) -> String {
+    format!("Incorrect number of parameters specified to function {function}.")
+}
+
+/// The reason a function that is not there is refused.
+fn unknown(function: &str) -> String {
+    format!("Function {function} unknown or currently not supported!")
+}
+
 /// Folding case before `contains` finds every spelling of red; without it
 /// only the exact spelling, and a trailing space is still there to find.
 #[test]
@@ -249,12 +267,12 @@ fn function_names_are_read_in_any_case() {
 /// A wrong number of arguments and a function that is not there are 400.
 #[test]
 fn a_wrong_arity_or_an_unknown_function_is_refused() {
-    refused("contains(Name)");
-    refused("startswith(Name,'k','x')");
-    refused("length(Name,Name) eq 1");
-    refused("tolower() eq 'x'");
-    refused("concat(Name,'a','b') eq 'x'");
-    refused("reverse(Name) eq 'appaK'");
+    refused_as_read(ITEMS, "contains(Name)", &arity("contains"));
+    refused_as_read(ITEMS, "startswith(Name,'k','x')", &arity("startswith"));
+    refused_as_read(ITEMS, "length(Name,Name) eq 1", &arity("length"));
+    refused_as_read(ITEMS, "tolower() eq 'x'", &arity("tolower"));
+    refused_as_read(ITEMS, "concat(Name,'a','b') eq 'x'", &arity("concat"));
+    refused_as_read(ITEMS, "reverse(Name) eq 'appaK'", &unknown("reverse"));
 }
 
 /// An unknown function or a wrong number of arguments is refused whatever
@@ -262,16 +280,13 @@ fn a_wrong_arity_or_an_unknown_function_is_refused() {
 /// with no elements (the reference server refuses all of these: "Function
 /// 'reverse' unknown", "Incorrect number of parameters").
 #[test]
-#[ignore = "bug: an unknown function or a wrong arity is refused only where evaluated, so a filter that is never valid answers 200"]
 fn an_unknown_function_is_refused_even_where_it_is_not_evaluated() {
-    refused("Name eq 'nobody' and reverse(Name) eq 'x'");
-    refused("Name eq 'nobody' and contains(Name)");
-    refused("Name ne 'nobody' or concat(Name,'a','b') eq 'x'");
+    refused_as_read(ITEMS, "Name eq 'nobody' and reverse(Name) eq 'x'", &unknown("reverse"));
+    refused_as_read(ITEMS, "Name eq 'nobody' and contains(Name)", &arity("contains"));
+    refused_as_read(ITEMS, "Name ne 'nobody' or concat(Name,'a','b') eq 'x'", &arity("concat"));
     let void = "Dimensions('QxItem')/Hierarchies('Void')/Elements";
-    for filter in ["reverse(Name) eq 'x'", "length(Name,Name) eq 1"] {
-        let r = filter_status(void, filter);
-        assert_eq!((r.status, r.code()), (400, "278"), "{filter}: {}", r.text);
-    }
+    refused_as_read(void, "reverse(Name) eq 'x'", &unknown("reverse"));
+    refused_as_read(void, "length(Name,Name) eq 1", &arity("length"));
 }
 
 /// An unset alias reads as the element's name, also inside functions.

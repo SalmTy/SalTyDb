@@ -397,7 +397,17 @@ impl Parser {
                         }
                     }
                     self.expect(Tok::RParen, "expecting ')'")?;
-                    return Ok(Expr::Call(w.to_ascii_lowercase(), args));
+                    // (Known with its arguments counted as it is read, as on the
+                    // reference server: also where it would not be worked out.)
+                    let name = w.to_ascii_lowercase();
+                    match arities(&name) {
+                        None => return Err(format!("Function {w} unknown or currently not supported!")),
+                        Some(n) if !n.contains(&args.len()) => {
+                            return Err(format!("Incorrect number of parameters specified to function {w}."))
+                        }
+                        Some(_) => {}
+                    }
+                    return Ok(Expr::Call(name, args));
                 }
                 let mut path = vec![w];
                 while self.peek() == Some(&Tok::Slash) {
@@ -675,6 +685,16 @@ fn upper_one_to_one(x: &str) -> String {
             }
         })
         .collect()
+}
+
+/// How many arguments a function takes (`None`: no such function).
+fn arities(name: &str) -> Option<&'static [usize]> {
+    Some(match name {
+        "startswith" | "endswith" | "contains" | "substringof" | "indexof" | "concat" => &[2],
+        "tolower" | "toupper" | "trim" | "length" => &[1],
+        "substring" => &[2, 3],
+        _ => return None,
+    })
 }
 
 fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {

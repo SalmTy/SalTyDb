@@ -97,37 +97,35 @@ fn search_apply_and_levels_are_refused_with_their_own_messages() {
 }
 
 /// Functions the server does not have (rounding, dates, types; the list it
-/// has is in docs/rest-api.md) are refused as not valid once evaluated, and
-/// pass unnoticed where never reached. (The reference server answers
-/// `round` and `now()`: a documented gap here, not a fault.)
+/// has is in docs/rest-api.md) are refused as the filter is read, whatever
+/// the data, as the reference server refuses one it does not know. (The
+/// reference server answers `round` and `now()`: a documented gap here,
+/// not a fault.)
 #[test]
-fn functions_the_server_lacks_are_invalid_only_where_reached() {
-    // Root Sum, the first element, reaches each of these.
-    for filter in [
-        "round(Attributes/Score) eq 3",
-        "floor(Attributes/Score) eq 2",
-        "ceiling(Attributes/Score) eq 3",
-        "now() gt '2026-01-01'",
-        "year(Attributes/Color) eq 2026",
-        "date(Name) eq '2026-01-01'",
-        "cast(Attributes/Score, 'Edm.Int32') eq 3",
-        "isof(Name, 'Edm.String')",
-        // (Three lambdas down: Root Sum > Kappa > k1 reaches it.)
-        "Components/any(c: c/Components/any(g: round(g/Attributes/Score) eq 3))",
+fn functions_the_server_lacks_are_refused_wherever_they_are() {
+    for (filter, function) in [
+        ("round(Attributes/Score) eq 3", "round"),
+        ("floor(Attributes/Score) eq 2", "floor"),
+        ("ceiling(Attributes/Score) eq 3", "ceiling"),
+        ("now() gt '2026-01-01'", "now"),
+        ("year(Attributes/Color) eq 2026", "year"),
+        ("date(Name) eq '2026-01-01'", "date"),
+        ("cast(Attributes/Score, 'Edm.Int32') eq 3", "cast"),
+        ("isof(Name, 'Edm.String')", "isof"),
+        // (Three lambdas down.)
+        ("Components/any(c: c/Components/any(g: round(g/Attributes/Score) eq 3))", "round"),
+        // No level is above 4, so `and` would stop before the function.
+        ("Level gt 10 and round(Attributes/Score) eq 3", "round"),
+        ("Level ge 3 or now() gt '2026'", "now"),
+        // A lambda over an empty collection never runs its body.
+        ("Level eq 0 and Name eq 'k1' and not Components/any(c: floor(c/Level) eq 0)", "floor"),
     ] {
-        assert_invalid(filter);
+        assert_refused(
+            &filter_status(ITEMS, filter),
+            400,
+            &format!("Function {function} unknown or currently not supported!"),
+        );
     }
-    // No level is above 4, so `and` stops before the function every time.
-    assert_eq!(filtered(ITEMS, "Level gt 10 and round(Attributes/Score) eq 3"), Vec::<String>::new());
-    // `or` stops after a true left side: only Root Sum (Level 4) and
-    // Lambda (Level 3) qualify, but every other element reaches `now()`.
-    assert_invalid("Level ge 3 or now() gt '2026'");
-    // A lambda over an empty collection never runs its body: the leaves have
-    // no components, so `any` is false for them without calling `floor`;
-    // with `not` in front each leaf qualifies, but Root Sum comes first and
-    // has components, so the request is still refused.
-    assert_invalid("not Components/any(c: floor(c/Level) eq 0)");
-    assert_eq!(filtered(ITEMS, "Level eq 0 and Name eq 'k1' and not Components/any(c: floor(c/Level) eq 0)"), ["k1"]);
 }
 
 /// Each kind of malformed filter names its fault and, where it has one,
