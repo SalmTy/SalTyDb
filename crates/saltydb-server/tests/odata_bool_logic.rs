@@ -89,28 +89,33 @@ fn and_binds_tighter_than_or_and_parentheses_change_the_set() {
     assert_eq!(filtered(ITEMS, "(Name eq 'k1' or Index gt 20) and Type eq 2"), ["note", "memo A"]);
 }
 
-/// `not` takes one comparison, not the rest of the `and` chain; it stacks,
-/// and an even number of them cancel out.
+/// `not` negates one operand, not the rest of the `and` chain; it stacks,
+/// and an even number of them cancel out. (A comparison under `not` is
+/// written in parentheses here: see [`not_binds_tighter_than_a_comparison`].)
 #[test]
-fn not_binds_to_one_comparison_and_stacks() {
+fn not_negates_one_operand_and_stacks() {
     // (not Level 0) and Type 3: every consolidation (none is at level 0).
-    assert_eq!(filtered(ITEMS, "not Level eq 0 and Type eq 3"), CONSOLIDATED);
+    assert_eq!(filtered(ITEMS, "not (Level eq 0) and Type eq 3"), CONSOLIDATED);
+    // A boolean operand needs no parentheses: consolidated without
+    // components: Orphan Total.
+    assert_eq!(filtered(ITEMS, "not Components/any() and Type eq 3"), ["Orphan Total"]);
     // No element is both level 0 and consolidated: the negation keeps all.
     assert_eq!(filtered(ITEMS, "not (Level eq 0 and Type eq 3)"), item_names());
     // Consolidated, not at level 1: Root Sum (4), Lambda (3), Deep (2).
-    assert_eq!(filtered(ITEMS, "not Level eq 1 and Type eq 3"), ["Root Sum", "Lambda", "Deep"]);
+    assert_eq!(filtered(ITEMS, "not (Level eq 1) and Type eq 3"), ["Root Sum", "Lambda", "Deep"]);
     // Everything but the level-1 consolidations.
     assert_eq!(
         filtered(ITEMS, "not (Level eq 1 and Type eq 3)"),
         all_but(&["Kappa", "Deeper", "Offset Pair", "Orphan Total"])
     );
     // Double: as written; triple: negated (Level 0: 17 numeric leaves and the
-    // two strings, 19; not Level 0: the 7 consolidations).
+    // two strings, 19; not Level 0: the 7 consolidations). (`not not` without
+    // parentheses between is refused by the reference server: a superset.)
     let level0 = filtered(ITEMS, "Level eq 0");
     assert_eq!(level0.len(), 19);
-    assert_eq!(filtered(ITEMS, "not not Level eq 0"), level0);
     assert_eq!(filtered(ITEMS, "not not (Level eq 0)"), level0);
-    assert_eq!(filtered(ITEMS, "not not not Level eq 0"), CONSOLIDATED);
+    assert_eq!(filtered(ITEMS, "not (not (Level eq 0))"), level0);
+    assert_eq!(filtered(ITEMS, "not not not (Level eq 0)"), CONSOLIDATED);
     assert_eq!(filtered(ITEMS, "not (not (not (Level eq 0)))"), CONSOLIDATED);
     // Four nots over a two-part `or`: as written. Type 2 or Flag N: k2,
     // bottom, note, memo A.
@@ -120,7 +125,30 @@ fn not_binds_to_one_comparison_and_stacks() {
     );
     // `not` before the first operand only: (not Type 2) and Index above 23:
     // a+b (24); note and memo A are Type 2.
-    assert_eq!(filtered(ITEMS, "not Type eq 2 and Index gt 23"), ["a+b"]);
+    assert_eq!(filtered(ITEMS, "not (Type eq 2) and Index gt 23"), ["a+b"]);
+}
+
+/// `not` binds tighter than a comparison (OData operator precedence: unary
+/// operators above the relational and equality ones), so `not Level eq 1` is
+/// `(not Level) eq 1`: `not` of a number or a string, which the spec refuses
+/// and the reference server reads as a truth value (`not Level eq 1 and Type
+/// eq 3`, `not Name eq 'k1'`, `not Type eq 1 and Index gt 10`: none found
+/// there). Here it is read as `not (Level eq 1)`: a different answer. Either
+/// a refusal or the reference's empty answer is right.
+#[test]
+#[ignore = "bug: 'not X eq Y' is read as 'not (X eq Y)'; OData and the reference server bind not tighter than eq"]
+fn not_binds_tighter_than_a_comparison() {
+    for filter in ["not Level eq 1 and Type eq 3", "not Name eq 'k1'", "not Type eq 2 and Index gt 23"] {
+        let r = filter_status(ITEMS, filter);
+        assert!(r.status == 400 || r.status == 200, "{filter}: {}", r.text);
+        if r.status == 400 {
+            assert_eq!(r.code(), "278", "{filter}");
+        } else {
+            assert_eq!(names(&r.body), Vec::<String>::new(), "{filter}");
+        }
+    }
+    // For a boolean operand both readings agree: Orphan Total either way.
+    assert_eq!(filtered(ITEMS, "not Components/any() and Type eq 3"), ["Orphan Total"]);
 }
 
 /// De Morgan: `not (A or B)` is `not A and not B`, `not (A and B)` is
@@ -277,26 +305,43 @@ fn case_sensitive_or_chains_miss_the_trailing_space() {
 
 /// `and`/`or` stop early, so an error in the part not evaluated goes
 /// unseen; where it is evaluated the request is refused. Without `$count` or
-/// `$orderby`, the filter stops once `$top` are found.
+/// `$orderby`, the filter stops once `$top` are found. The error is
+/// arithmetic on an unset Score (`null add 1`), which is refused where it is
+/// worked out, here and on the reference server alike. (A property that is
+/// not there is a different case: the reference refuses it before
+/// evaluating; see odata_errors_security.)
 #[test]
 fn short_circuit_hides_errors_only_where_it_stops_early() {
-    // `Name eq 'zz'` is false everywhere: Bogus is never read.
-    assert_eq!(filtered(ITEMS, "Name eq 'zz' and Bogus eq 1"), Vec::<String>::new());
-    assert_eq!(filtered(ITEMS, "true or Bogus eq 1"), item_names());
-    assert_eq!(filtered(ITEMS, "Type eq 3 or Type ne 3 or Bogus eq 1"), item_names());
-    // Bogus first: read on the first element.
-    refused("Bogus eq 1 and false", "The request is not valid.");
-    // note (Type 2) gets to Bogus.
-    refused("Type eq 2 and Bogus eq 1", "The request is not valid.");
-    // For a Type-2 element `Type ne 2` is false, so `or` reads Bogus.
-    refused("not (Type ne 2 or Bogus eq 1)", "The request is not valid.");
-    // Inside a lambda: Kappa's parent Root Sum is not named Kappa, so
-    // p/Bogus is read.
-    refused("Parents/any(p: p/Name eq 'Kappa' or p/Bogus eq 1)", "The request is not valid.");
-    // $top 2: Root Sum and Kappa (Index 1, 2) match before Bogus is read.
-    let top = format!("{ITEMS}?$select=Name&$top=2&$filter={}", q("Index lt 3 or Bogus eq 1"));
+    let bad = "Attributes/Score add 1 gt 0";
+    // `Name eq 'zz'` is false everywhere: the sum is never worked out.
+    assert_eq!(filtered(ITEMS, &format!("Name eq 'zz' and {bad}")), Vec::<String>::new());
+    assert_eq!(filtered(ITEMS, &format!("true or {bad}")), item_names());
+    assert_eq!(filtered(ITEMS, &format!("Type eq 3 or Type ne 3 or {bad}")), item_names());
+    // Guarded: Score set and above -1: all eight but k2 (-2).
+    assert_eq!(
+        filtered(ITEMS, &format!("Attributes/Score ne null and {bad}")),
+        strs(&["k1", "Shared", "Lambda", "l1", "bottom", "O'Brien", UNICODE])
+    );
+    // The guard inside a lambda: the one parent with a Score is Lambda
+    // (-0.5): its children l1, Shared, Deep.
+    assert_eq!(
+        filtered(ITEMS, "Parents/any(p: p/Attributes/Score ne null and p/Attributes/Score add 1 gt 0)"),
+        ["Shared", "l1", "Deep"]
+    );
+    // The sum first: worked out on Root Sum (no Score).
+    refused(&format!("{bad} and false"), "The request is not valid.");
+    // Root Sum (Type 3, no Score) gets to the sum.
+    refused(&format!("Type eq 3 and {bad}"), "The request is not valid.");
+    // For a Type-2 element `Type ne 2` is false, so `or` works it out.
+    refused(&format!("not (Type ne 2 or {bad})"), "The request is not valid.");
+    // Inside a lambda: Kappa's parent Root Sum is not named Kappa and has
+    // no Score.
+    refused("Parents/any(p: p/Name eq 'Kappa' or p/Attributes/Score add 1 gt 0)", "The request is not valid.");
+    // $top 2: Root Sum and Kappa (Index 1, 2) match before the sum.
+    let top = format!("{ITEMS}?$select=Name&$top=2&$filter={}", q(&format!("Index lt 3 or {bad}")));
     assert_eq!(names(&ok(&top)), ["Root Sum", "Kappa"]);
-    // Counting or ordering reads every element: k1 (Index 3) reads Bogus.
+    // Counting or ordering reads every element: k1 (Index 3) has a Score,
+    // Deep (Index 8) has none.
     for extra in ["&$count=true", "&$orderby=Name"] {
         let r = get_reply(&format!("{top}{extra}"));
         assert_eq!(r.status, 400, "{extra}: {}", r.text);
@@ -314,9 +359,11 @@ fn literals_keywords_and_names_that_look_like_them() {
     assert_eq!(filtered(ITEMS, "1 eq 2 or 'b' lt 'a'"), Vec::<String>::new());
     assert_eq!(filtered(ITEMS, "not false and not not true"), item_names());
     assert_eq!(filtered(ITEMS, "TRUE and NOT FALSE"), item_names());
-    // (not Level 0 and consolidated) or k1: the consolidations and k1.
+    // Keywords in upper or mixed case are refused by the reference server
+    // (a superset here). (not Level 0 and consolidated) or k1: the
+    // consolidations and k1.
     assert_eq!(
-        filtered(ITEMS, "NOT Level EQ 0 AND Type Eq 3 Or Name eq 'k1'"),
+        filtered(ITEMS, "NOT (Level EQ 0) AND Type Eq 3 Or Name eq 'k1'"),
         ["Root Sum", "Kappa", "k1", "Lambda", "Deep", "Deeper", "Offset Pair", "Orphan Total"]
     );
     // Level above 0 and no negative Score: the consolidations but Lambda.
@@ -326,6 +373,7 @@ fn literals_keywords_and_names_that_look_like_them() {
     );
     // A keyword inside a string is text.
     assert_eq!(filtered(ITEMS, "Name eq 'x or y'"), ["x or y"]);
+    assert_eq!(filtered(ITEMS, "contains(Name,' or ')"), ["x or y"]);
     assert_eq!(filtered(ITEMS, "contains(Name,' or ') and not (Name eq 'x or y')"), Vec::<String>::new());
     // The name `null` against the literal null: Name is never null.
     assert_eq!(filtered(ITEMS, "Name eq 'null'"), ["null"]);
@@ -338,9 +386,9 @@ fn literals_keywords_and_names_that_look_like_them() {
     assert_eq!(filtered(ITEMS, "Name eq '100' or Name eq 100 or Name eq 'x or y' and Name eq null"), ["100"]);
 }
 
-/// Comparisons yield booleans that compare with booleans; they do not chain.
+/// Comparisons yield booleans that compare with booleans.
 #[test]
-fn booleans_compare_with_booleans_and_comparisons_do_not_chain() {
+fn booleans_compare_with_booleans() {
     // Same truth: Level 0 and Type 1 (the 17 numeric leaves), or neither
     // (the 7 consolidations); only the strings (Level 0, Type 2) differ.
     assert_eq!(filtered(ITEMS, "(Level eq 0) eq (Type eq 1)"), all_but(&["note", "memo A"]));
@@ -353,16 +401,29 @@ fn booleans_compare_with_booleans_and_comparisons_do_not_chain() {
     assert_eq!(filtered(ITEMS, "(Level gt 0) ne true"), level0);
     assert_eq!(filtered(ITEMS, "(Level eq 0) eq true"), level0);
     assert_eq!(filtered(ITEMS, "false eq (Level gt 0)"), level0);
-    // A boolean is not a number: nothing equals 1.
+    // A boolean is not a number: nothing equals 1. (The reference server
+    // compares it as 0 or 1 here; a one-sided quirk not copied, see
+    // odata_arithmetic_types.)
     assert_eq!(filtered(ITEMS, "(Level eq 0) eq 1"), Vec::<String>::new());
-    // Chained: a syntax error after the first comparison.
-    for chained in ["Level eq 0 eq true", "Type eq 3 ne false", "Level lt 2 lt 3"] {
-        let r = filter_status(ITEMS, chained);
-        assert_eq!(r.status, 400, "{chained}: {}", r.text);
-        assert_eq!(r.code(), "278", "{chained}");
-        assert!(r.message().starts_with("Syntax error at position "), "{chained}: {}", r.message());
-        assert!(r.message().contains("Expecting end of input."), "{chained}: {}", r.message());
-    }
+    // Boolean comparisons of lambdas: has a parent, has no components.
+    assert_eq!(
+        filtered(ITEMS, "Parents/any() eq true and Components/any() eq false"),
+        ["k1", "k2", "Shared", "l1", "bottom", "loose"]
+    );
+}
+
+/// Equality comparisons chain left to right (the OData grammar allows an
+/// equality expression as an operand, and `eq`/`ne` are left-associative):
+/// `Level eq 0 eq true` is `(Level eq 0) eq true`, as the reference server
+/// answers it. Here it is a syntax error ("Expecting end of input.").
+#[test]
+#[ignore = "bug: chained equality comparisons ('Level eq 0 eq true') are refused; OData and the reference server read them left to right"]
+fn equality_comparisons_chain_left_to_right() {
+    let level0: Vec<String> = item_names().into_iter().filter(|n| !CONSOLIDATED.contains(&n.as_str())).collect();
+    assert_eq!(filtered(ITEMS, "Level eq 0 eq true"), level0);
+    assert_eq!(filtered(ITEMS, "Type eq 3 ne false"), CONSOLIDATED);
+    // (not level 1) and consolidated: Root Sum, Lambda, Deep.
+    assert_eq!(filtered(ITEMS, "Level eq 1 eq false and Type eq 3"), ["Root Sum", "Lambda", "Deep"]);
 }
 
 /// Wide `or`/`and` chains over Index ranges, Level, Type and attributes.
@@ -509,6 +570,10 @@ fn members_logic_sees_each_occurrence() {
         members("contains(UniqueName,'Kappa^Shared') or contains(UniqueName,'Lambda^Shared')"),
         ["Shared", "Shared"]
     );
+    // A member that occurs once is named alone: k2 has no path, Kappa's k1
+    // has one.
+    assert_eq!(members("(Name eq 'k2' or Name eq 'k1') and not contains(UniqueName,'^')"), ["k2"]);
+    assert_eq!(members("Name eq 'k1' and contains(UniqueName,'Kappa^k1')"), ["k1"]);
     // Grouped: Shared 0.5, l1 -1, l1 -1.
     assert_eq!(members("(Name eq 'Shared' or Name eq 'k1' or Name eq 'l1') and Weight lt 1"), ["Shared", "l1", "l1"]);
     // Ungrouped: every Shared and k1, and the l1 below weight 1 (both).
@@ -623,20 +688,24 @@ fn users_and_groups_logic() {
     );
 }
 
-/// `$filter` given twice: the last counts, whole boolean expression and all.
+/// `$filter` given twice: OData forbids giving a system query option more
+/// than once, and the reference server uses the first (a refused first one
+/// refuses the request, a refused last one is passed over). Here the last
+/// counts, so the same URL answers another filter. Either the first's
+/// answer or a refusal is right.
 #[test]
-fn the_last_of_two_filters_counts_with_its_boolean_logic() {
-    let twice = |first: &str, last: &str| -> Vec<String> {
-        names(&ok(&format!("{ITEMS}?$select=Name&$filter={}&$filter={}", q(first), q(last))))
-    };
-    // Level 0 and not a string: the 17 numeric leaves.
-    assert_eq!(twice("Name eq 'k1'", "Level eq 0 and not (Type eq 2)"), numeric_leaves());
-    // The other way round: k1 alone.
-    assert_eq!(twice("Level eq 0 and not (Type eq 2)", "Name eq 'k1'"), ["k1"]);
-    // A first filter that would be refused does not count.
-    assert_eq!(twice("Bogus eq 1 and false", "Type eq 2 or Name eq 'a+b'"), ["a+b", "note", "memo A"]);
-    // A last filter that is refused does.
-    let r = get_reply(&format!("{ITEMS}?$select=Name&$filter={}&$filter={}", q("true"), q("Bogus eq 1 and false")));
+#[ignore = "bug: of two $filter options the last is used; the reference server uses the first (OData forbids two)"]
+fn the_first_of_two_filters_counts_or_the_request_is_refused() {
+    let twice =
+        |first: &str, last: &str| get_reply(&format!("{ITEMS}?$select=Name&$filter={}&$filter={}", q(first), q(last)));
+    // The first: k1 alone; or refused.
+    let r = twice("Name eq 'k1'", "Level eq 0 and not (Type eq 2)");
+    assert!(r.status == 400 || names(&r.body) == ["k1"], "{}", r.text);
+    // The first: Type 2 or a+b; or refused.
+    let r = twice("Type eq 2 or Name eq 'a+b'", "true");
+    assert!(r.status == 400 || names(&r.body) == ["a+b", "note", "memo A"], "{}", r.text);
+    // A first filter that is refused refuses the request.
+    let r = twice("Attributes/Score add 1 gt 0 and false", "Type eq 2");
     assert_eq!(r.status, 400, "{}", r.text);
     assert_eq!(r.code(), "278");
 }
@@ -664,7 +733,10 @@ fn boolean_logic_inside_nested_expansions() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|c| json!([c["Name"], names(&json!({ "value": c["Components"] }))]))
+                .map(|c| {
+                    assert!(c["Components"].is_array(), "{c}");
+                    json!([c["Name"], names(&json!({ "value": c["Components"] }))])
+                })
                 .collect();
             json!([e["Name"], inner])
         })
