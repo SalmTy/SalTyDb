@@ -310,7 +310,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | A `$filter` that divides by zero | Ended the reference server | Refused (400) | |
 | `$count=false` | Counted: `@odata.count` is in the answer | Not counted | OData: `false` asks for no count |
 | `$select=*` of elements | Of the attributes, the caption alone | Every attribute | `*` selects every property |
-| Members filtered through their element (`Members?$filter=Element/Type eq 'Consolidated'`) | None found, whatever the filter | Refused (400) | An empty answer would read as a true one |
+| Members filtered through their element (`Members?$filter=Element/Type eq 'Consolidated'`) | None found, whatever the filter | Filtered by the element: `Element/Type eq 3` finds the members of consolidations, and `eq 'Consolidated'` none (enums compare by number) | OData: a path through a single-valued navigation property is an operand; an empty answer to every filter would read as a true one |
 | `WHILE` whose condition fails | Goes round for ever | Ends, with a minor error | |
 | A name that the default hierarchy and another both have, unqualified in an area or a reference | The rules do not compile | The default hierarchy's | |
 | `ConsolidatedCountUnique` over an alternate hierarchy | Leaves the default hierarchy does not have are not counted | Counted | An artefact |

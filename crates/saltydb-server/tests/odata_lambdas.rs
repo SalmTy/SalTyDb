@@ -571,6 +571,18 @@ fn a_path_through_a_single_valued_navigation_is_an_operand() {
         filtered(ITEMS, "Components/any(c: c/Hierarchy/Name eq 'QxItem') and Level eq 1"),
         ["Kappa", "Deeper", "Offset Pair"]
     );
+    // Members through their element: those of the consolidations; `Type` is a
+    // number, so `'Consolidated'` finds none (the reference server finds none
+    // whatever the filter: a documented difference).
+    let members = "Dimensions('QxItem')/Hierarchies('QxItem')/Members";
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let consolidated = sorted(filtered(ITEMS, "Type eq 3"));
+    assert!(!consolidated.is_empty());
+    assert_eq!(sorted(filtered(members, "Element/Type eq 3")), consolidated);
+    assert!(filtered(members, "Element/Type eq 'Consolidated'").is_empty());
 }
 
 /// An element has no `Children`: the reference server refuses the filter
