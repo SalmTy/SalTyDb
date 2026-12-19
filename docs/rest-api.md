@@ -30,7 +30,7 @@ Service root: `/api/v1/` (default database) or `/{Database}/api/v1/`.
 | Option | Support |
 | --- | --- |
 | `$select` | Entities and collections, including inside `$expand`. A path selects parts of a complex property: `$select=Name,Attributes/Region` gives `"Attributes": {"Region": ...}` (null where the element has none). |
-| `$expand` | Any depth, with nested `$select`, `$expand`, `$top`, `$skip`, `$count` (separated by `;`). `$expand=*` expands all navigation properties. A property expanded twice, and `$expand` given twice among the options of one expansion, add up. A system option written in another case (`$FILTER`) is refused there as at the top. |
+| `$expand` | Any depth, with nested `$select`, `$expand`, `$top`, `$skip`, `$count` (separated by `;`). `$expand=*` expands all navigation properties. A property expanded twice, and `$expand` given twice among the options of one expansion, add up; of a `$filter`, `$orderby`, `$top` or `$skip` both expansions give, the last one's counts. A system option written in another case (`$FILTER`) is refused there as at the top. |
 | `$format` | `application/json;odata.metadata=none`: no `@odata.etag` and no `@odata.id` (the `@odata.context` stays, as in TM1); the response's `Content-Type` says so. `application/json;tm1.compact=v0`: the [compact format](#compact-format). |
 | `$top`, `$skip` | Yes (a negative `$top` is ignored and a negative `$skip` skips everything, the count still counting, as in TM1). |
 | `$count=true` | Adds `@odata.count`. The `/$count` path segment returns the count as plain text. |

@@ -43,7 +43,10 @@ fn expand_items_for(t: &str, opts: &QueryOptions) -> R<Vec<(&'static str, QueryO
         out.push((canonical, options));
     }
     out.sort_by_key(|(p, _)| props.iter().position(|o| o == p));
-    // A property expanded twice: the options add up.
+    // A property expanded twice: the selections and expansions add up, and
+    // of a filter, an order, `$top` and `$skip` both give, the last one's
+    // counts (as on the reference server, and as for an option given twice
+    // in one expansion).
     let mut merged: Vec<(&'static str, QueryOptions)> = Vec::new();
     for (p, o) in out {
         match merged.last_mut() {
@@ -52,9 +55,14 @@ fn expand_items_for(t: &str, opts: &QueryOptions) -> R<Vec<(&'static str, QueryO
                     a.extend(b);
                 }
                 prev.expand.extend(o.expand);
-                prev.filter = prev.filter.take().or(o.filter);
-                prev.top = prev.top.or(o.top);
-                prev.skip = prev.skip.or(o.skip);
+                if o.filter.is_some() {
+                    prev.filter = o.filter;
+                }
+                if !o.orderby.is_empty() {
+                    prev.orderby = o.orderby;
+                }
+                prev.top = o.top.or(prev.top);
+                prev.skip = o.skip.or(prev.skip);
                 prev.count |= o.count;
             }
             _ => merged.push((p, o)),

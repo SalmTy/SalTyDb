@@ -238,7 +238,6 @@ fn a_star_expands_every_navigation_and_merges_with_a_named_one() {
 }
 
 #[test]
-#[ignore = "bug: merging two expansions of one property (or * and a named one) drops the second's $orderby and the count it brings"]
 fn an_order_given_by_the_second_expansion_of_a_property_is_kept() {
     // The first expansion of Components orders nothing, the second by Name:
     // the options add up (docs/rest-api.md), so Lambda's components l1,
@@ -282,7 +281,6 @@ fn a_property_expanded_twice_adds_up_its_options() {
 }
 
 #[test]
-#[ignore = "bug: of two expansions of one property the first's $filter, $top and $skip win; the reference server takes the last, as for an option given twice"]
 fn the_last_of_two_expansions_of_a_property_decides_an_option_both_give() {
     let components =
         |expand: &str| names_of(&ok(&format!("{ITEMS}('Lambda')?$select=Name&$expand={expand}")), "Components");
