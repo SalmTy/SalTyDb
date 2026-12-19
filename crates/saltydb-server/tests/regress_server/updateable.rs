@@ -588,3 +588,61 @@ fn picklists_are_hidden_from_a_user_who_may_not_read_the_control_cube() {
     right(&s, "}CubeSecurity", "}PickList_Q", "G", "READ");
     check(&s, "u", &user_expected());
 }
+
+/// Holds show as they are when a cell is read, as on the reference
+/// server: a cellset made before a hold was set shows it when read again,
+/// and not once the hold is released, through every reader (a listing,
+/// the streamed writer, `$filter`, `$orderby`, a cell alone, the cells
+/// expanded). The holds are set and released through another cellset.
+#[test]
+fn holds_show_as_they_are_when_the_cells_are_read() {
+    let s = model();
+    let first = cellset(&s, "Admin");
+    let listed = |id: &str| updateables(&get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$select=Updateable")));
+    assert_eq!(listed(&first), admin_expected());
+    let routes = |id: &str, want: &[u64]| {
+        assert_eq!(listed(id), want, "listing");
+        let last = want.len() - 1;
+        let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=0,End={last})?$select=Updateable");
+        assert_eq!(updateables(&get(&s, "Admin", &path)), want, "streamed");
+        for v in [HELD, HELD_TOTAL, PLAIN] {
+            let got = get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$filter=Updateable eq {v}&$select=Ordinal"));
+            let got: Vec<u64> =
+                got["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+            let expected: Vec<u64> = (0..want.len() as u64).filter(|&i| want[i as usize] == v).collect();
+            assert_eq!(got, expected, "Updateable eq {v:#x}");
+        }
+        let got =
+            get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$orderby=Updateable desc&$select=Ordinal,Updateable"));
+        let got: Vec<(u64, u64)> = got["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["Ordinal"].as_u64().unwrap(), c["Updateable"].as_u64().unwrap()))
+            .collect();
+        assert!(got.windows(2).all(|w| w[0].1 >= w[1].1), "ordered {got:?}");
+        assert!(got.iter().all(|&(o, u)| want[o as usize] == u), "ordered {got:?}");
+        for k in [at(0, "m1"), at(3, "mT"), at(1, "m1")] {
+            let got = get(&s, "Admin", &format!("Cellsets('{id}')/Cells({k})?$select=Updateable"));
+            assert_eq!(got["Updateable"].as_u64(), Some(want[k]), "cell {k} alone");
+        }
+        let got = get(&s, "Admin", &format!("Cellsets('{id}')?$expand=Cells($select=Updateable)"));
+        let got: Vec<u64> =
+            got["Cells"].as_array().unwrap().iter().map(|c| c["Updateable"].as_u64().unwrap()).collect();
+        assert_eq!(got, want, "expanded");
+    };
+    let through = |values: &[(usize, &str)]| {
+        let other = cellset(&s, "Admin");
+        let body: Vec<Value> = values.iter().map(|(k, v)| json!({ "Ordinal": k, "Value": v })).collect();
+        let r =
+            s.send("PATCH", &format!("Cellsets('{other}')/Cells"), &[("Authorization", &auth("Admin"))], &json!(body));
+        assert!(r.status < 300, "{}", r.text);
+    };
+    through(&[(at(0, "m1"), "H"), (at(3, "mT"), "HC")]);
+    let mut held = admin_expected();
+    held[at(0, "m1")] = HELD;
+    held[at(3, "mT")] = HELD_TOTAL;
+    routes(&first, &held);
+    through(&[(at(0, "m1"), "RH"), (at(3, "mT"), "RC")]);
+    routes(&first, &admin_expected());
+}

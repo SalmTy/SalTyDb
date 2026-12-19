@@ -509,8 +509,9 @@ fn spread_error(e: Error) -> Reply {
 /// `cellset::updateable`): cells they may not write are read-only (a
 /// lock, and for users other than administrators read-only users, cube,
 /// element and cell security, the security overlay and data reservations,
-/// as a write is refused), cells without `READ` show no value, and the
-/// caller's holds are marked.
+/// as a write is refused) and cells without `READ` show no value. (The
+/// caller's holds are marked as each reader comes: see
+/// `Cellset::refresh_holds`.)
 pub(crate) fn apply_cell_security(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::CellsetResult) {
     let Ok(cube) = model.cube(&result.cube) else { return };
     let n = result.cells.len();
@@ -525,20 +526,6 @@ pub(crate) fn apply_cell_security(model: &saltydb_core::Model, result: &mut salt
         }
     }
     let p = crate::rest::principal();
-    // The caller's holds (few users hold anything).
-    if let Some(holds) = model.holds(&p.user, cube.name()).filter(|h| !h.is_empty()) {
-        for i in 0..n {
-            let Some(k) = result.cells.coords(i) else { continue };
-            let hold = if holds.consolidated.contains(k) {
-                saltydb_core::mdx::Hold::Consolidated
-            } else if holds.leaves.contains(k) {
-                saltydb_core::mdx::Hold::Leaf
-            } else {
-                continue;
-            };
-            result.cells.set_hold(i, hold);
-        }
-    }
     if p.admin {
         return;
     }

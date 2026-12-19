@@ -480,6 +480,11 @@ impl Cells {
         self.flags[i] |= RESTRICTED;
     }
 
+    /// Takes every hold off the cells.
+    pub fn clear_holds(&mut self) {
+        self.holds.clear();
+    }
+
     /// Gives cell `i` the reading user's hold on it.
     pub fn set_hold(&mut self, i: usize, hold: Hold) {
         match hold {
