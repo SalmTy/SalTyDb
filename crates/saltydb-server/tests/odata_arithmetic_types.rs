@@ -64,26 +64,56 @@ fn multiplication_binds_before_addition_and_subtraction_reads_from_the_left() {
     assert_eq!(filtered(ITEMS, "not (Index add 1 mul 2 gt 6) and Index ge 3"), ["k1", "k2"]);
 }
 
-/// `div` of whole numbers keeps the whole part (towards zero); with a
-/// fraction on either side the quotient is exact.
+/// `div` of two integers (`Index`, an `Edm.Int32`) keeps the whole part,
+/// towards zero; with a fraction on either side the quotient is exact.
 #[test]
-fn division_of_whole_numbers_truncates_towards_zero_and_keeps_fractions_otherwise() {
+fn division_of_integers_truncates_towards_zero_and_keeps_fractions_otherwise() {
     // trunc(Index/2) = 1 for Index 2 and 3.
     assert_eq!(filtered(ITEMS, "Index div 2 eq 1"), ["Kappa", "k1"]);
     // trunc(Index/3) = 8 for Index 24, 25, 26.
     assert_eq!(filtered(ITEMS, "Index div 3 eq 8"), ["a+b", "note", "memo A"]);
+    // (Index - 10)/4 is -1 towards zero for Index - 10 from -7 to -4 (Index 3
+    // to 6); a floor would give -1 for -4 to -1 (Index 6 to 9).
+    assert_eq!(filtered(ITEMS, "(Index sub 10) div 4 eq -1"), ["k1", "k2", "Shared", "Lambda"]);
     // Shared's Score 2.5 is not whole: 2.5/2 = 1.25 exactly.
     assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 2 eq 1.25"), ["Shared"]);
-    // Whole scores truncate: 3/2 -> 1 (k1); -2/2 = -1, 10/2 = 5, 7/2 -> 3,
-    // 1/2 -> 0; -0.5/2 and 2.5/2 are fractions.
-    assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 2 eq 1"), ["k1"]);
-    // Score/4 truncated to 0: k1 (3/4), k2 (-2/4 = -0.5 -> 0, not -1 as a
-    // floor would give), Ünïcode-Ω (1/4). Shared 0.625, Lambda -0.125 stay
-    // fractions.
-    assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 4 eq 0"), ["k1", "k2", UNICODE]);
+    // 10/2 = 5 and 1000000/2 = 500000 whichever way a double is divided.
+    assert_eq!(
+        filtered(ITEMS, "Attributes/Score ne null and (Attributes/Score div 2 eq 5 or Attributes/Score div 2 eq 5e5)"),
+        ["l1", "bottom"]
+    );
 }
 
-/// `mod` keeps the sign of the dividend and works on fractions.
+/// A numeric attribute, an edge weight and a cell value are doubles
+/// (`Edm.Double`): `div` of two of them is exact even where both are whole
+/// (only two integers truncate). The reference server agrees (3 div 2 is
+/// 1.5, -2 div 4 is -0.5, a cell's 5 div 4 is 1.25, a weight's 1 div 2 is
+/// 0.5).
+#[test]
+#[ignore = "bug: div truncates any two whole numbers, also doubles (Score 3 div 2 gives 1, not 1.5)"]
+fn division_of_whole_doubles_is_exact() {
+    // 3/2 = 1.5 (k1); nothing divides to exactly 1.
+    assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 2 eq 1.5"), ["k1"]);
+    assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 2 eq 1"), Vec::<String>::new());
+    // -2/4 = -0.5 (k2); 3/4, 1/4 are fractions, not 0.
+    assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 4 eq -0.5"), ["k2"]);
+    assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 4 eq 0"), Vec::<String>::new());
+    // 31/2 = 15.5: M01, M03, M05.
+    assert_eq!(filtered(WHEN, "Attributes/Days ne null and Attributes/Days div 2 eq 15.5"), ["M01", "M03", "M05"]);
+    // A weight of 1 halves to 0.5: the eight edges of weight 1.
+    assert_eq!(edges_where("Weight div 2 eq 0.5", None).len(), 8);
+    // Cells of the grid of `cell_values_take_arithmetic_with_empty_cells_guarded`:
+    // 5/4 = 1.25 (ordinal 3); only 4 (ordinal 5) divides to 1.
+    let grid = mdx(GRID, "Cells($select=Ordinal;$filter=Value ne null and Value div 4 eq 1.25)");
+    assert_eq!(field(&json!({ "value": grid["Cells"] }), "Ordinal"), [json!(3)]);
+    let grid = mdx(GRID, "Cells($select=Ordinal;$filter=Value ne null and (Value lt 0 or Value div 4 eq 1))");
+    assert_eq!(field(&json!({ "value": grid["Cells"] }), "Ordinal"), [json!(5), json!(6), json!(7)]);
+}
+
+/// `mod` keeps the sign of the dividend and works on fractions. (OData
+/// defines `mod` on integral operands; the reference server cuts fractions
+/// off first, so `2.5 mod 1` is 0 there. A remainder of the fractions
+/// themselves is kept here as a superset.)
 #[test]
 fn modulo_keeps_the_sign_of_the_dividend_and_works_on_fractions() {
     // Even Index up to 8: 2, 4, 6, 8.
@@ -166,32 +196,47 @@ fn number_literals_in_exponent_decimal_and_negative_forms() {
     // (Index * 0.5) div 1: whole at even Index (1 at Index 2, 2 at 4, ...),
     // a fraction left as it is at odd Index (0.5, 1.5, ...): 1 only at 2.
     assert_eq!(filtered(ITEMS, "Index mul 0.5 div 1 eq 1"), ["Kappa"]);
+    assert_eq!(filtered(ITEMS, "Index mul 0.5 div 1 eq 1.5"), ["k1"]);
 }
 
-/// A literal with a signed exponent (`25e-1`) is a number in OData.
+/// A literal with a signed exponent (`25e-1`, `1e+6`) is a number in OData
+/// (`doubleValue = decimalValue [ "e" [ SIGN ] 1*DIGIT ]`); the server
+/// takes `1e6` but stops a number at the sign of its exponent.
 #[test]
-#[ignore = "suspected: the tokenizer stops a number at the sign of its exponent, so 25e-1 is refused"]
+#[ignore = "bug: the tokenizer stops a number at the sign of its exponent, so 25e-1 is refused as '25e'"]
 fn a_number_literal_with_a_signed_exponent_is_read_whole() {
-    // 25e-1 = 2.5 (Shared); 1e+6 = 1000000 (bottom).
+    // 25e-1 = 2.5 (Shared); 1e+6 = 1000000 (bottom); 5E-1 = 0.5 (no Score).
     assert_eq!(filtered(ITEMS, "Attributes/Score eq 25e-1"), ["Shared"]);
     assert_eq!(filtered(ITEMS, "Attributes/Score eq 1e+6"), ["bottom"]);
+    assert_eq!(filtered(ITEMS, "Attributes/Score lt -5E-1 or Attributes/Score eq 1E+0"), ["k2", UNICODE]);
 }
 
-/// A minus sign before anything but a number, and operators missing an
-/// operand, are syntax errors (before any element is looked at).
+/// Operators missing an operand are syntax errors (before any element is
+/// looked at).
 #[test]
-fn minus_before_a_path_and_dangling_operators_are_syntax_errors() {
-    let m = refused(ITEMS, "-Attributes/Score gt 0");
-    assert!(m.contains("'-'"), "{m}");
-    let m = refused(ITEMS, "Index mul -Index eq -1");
-    assert!(m.contains("'-'"), "{m}");
-    // (A guard in front does not help: it is never run.)
-    let m = refused(ITEMS, "Index eq 0 and -Index lt 0");
-    assert!(m.contains("'-'"), "{m}");
-    for dangling in ["Index add eq 1", "Index mul", "mod 2 eq 0", "Index div div 2 eq 0"] {
+fn dangling_operators_are_syntax_errors() {
+    for dangling in
+        ["Index add eq 1", "Index mul", "mod 2 eq 0", "Index div div 2 eq 0", "Index sub eq 1 and Index eq 0"]
+    {
         let m = refused(ITEMS, dangling);
         assert!(m.starts_with("Syntax error"), "{dangling}: {m}");
     }
+}
+
+/// `-` negates any numeric expression (OData `negateExpr`), not only a
+/// number literal; the reference server agrees.
+#[test]
+#[ignore = "bug: '-' before a path or a parenthesis is refused; only negative number literals are read"]
+fn minus_negates_a_path_or_a_parenthesised_expression() {
+    // -Score > 0: k2 (-2) and Lambda (-0.5).
+    assert_eq!(filtered(ITEMS, "Attributes/Score ne null and -Attributes/Score gt 0"), ["k2", "Lambda"]);
+    // -Index * Index = -1 at Index 1.
+    assert_eq!(filtered(ITEMS, "Index mul -Index eq -1"), ["Root Sum"]);
+    // -(Index + 1) = -3 at Index 2.
+    assert_eq!(filtered(ITEMS, "-(Index add 1) eq -3"), ["Kappa"]);
+    // Every Index is above 0.
+    assert_eq!(filtered(ITEMS, "-Index lt 0"), item_names());
+    assert_eq!(filtered(ITEMS, "Index eq 0 and -Index lt 0"), Vec::<String>::new());
 }
 
 /// Values of different types never compare equal: `eq` and the ordering
@@ -211,8 +256,12 @@ fn comparisons_across_types_are_false_and_ne_is_true() {
     assert_eq!(filtered(ITEMS, "Name eq null"), Vec::<String>::new());
     // Score set but Color unset: Lambda alone.
     assert_eq!(filtered(ITEMS, "Attributes/Color eq null and Attributes/Score ne null"), ["Lambda"]);
-    // A number against a boolean.
+    // A number against a boolean. (The reference server reads a boolean as
+    // 0 or 1 against a number on the right, `(Level eq 0) eq 0` keeping the
+    // consolidations, yet finds `Index eq true` false at Index 1; that
+    // one-sided reading is not copied.)
     assert_eq!(filtered(ITEMS, "Index eq true or (Level eq 0) eq 0"), Vec::<String>::new());
+    assert_eq!(filtered(ITEMS, "Index eq 1 and Index eq true"), Vec::<String>::new());
 }
 
 /// An enum (`Type`) compares as its number: 1 numeric, 2 string, 3
@@ -235,12 +284,25 @@ fn an_enum_compares_as_its_number_and_takes_arithmetic() {
         filtered(ITEMS, "Type sub 1 eq Level"),
         items_but(&["Root Sum", "Kappa", "Lambda", "Deeper", "Offset Pair", "Orphan Total", "note", "memo A"])
     );
-    // Attributes: Score is numeric (1), Color and Flag string (2), Code
-    // an alias (3).
-    let attributes = "Dimensions('QxItem')/Hierarchies('QxItem')/ElementAttributes";
-    assert_eq!(filtered(attributes, "Type eq 1"), ["Score"]);
-    assert_eq!(filtered(attributes, "Type eq 3"), ["Code"]);
-    assert_eq!(filtered(attributes, "Type eq 'Numeric'"), Vec::<String>::new());
+    // An attribute's type by name finds nothing either.
+    assert_eq!(filtered(ATTRIBUTES, "Type eq 'Numeric' or Type eq 'String' or Type eq 'Alias'"), Vec::<String>::new());
+}
+
+/// The element attributes of `QxItem`, in the order they were made: Color,
+/// Score, Code, Flag.
+const ATTRIBUTES: &str = "Dimensions('QxItem')/Hierarchies('QxItem')/ElementAttributes";
+
+/// An attribute's `Type` is the enum `AttributeType`, whose numbers on the
+/// reference server (in its `$metadata` and in filters) are Numeric 0,
+/// String 1, Alias 2.
+#[test]
+#[ignore = "bug: AttributeType numbers Numeric 1, String 2, Alias 3; the reference has 0, 1, 2"]
+fn an_attribute_type_compares_as_the_reference_servers_number() {
+    assert_eq!(filtered(ATTRIBUTES, "Type eq 0"), ["Score"]);
+    assert_eq!(filtered(ATTRIBUTES, "Type eq 1"), ["Color", "Flag"]);
+    assert_eq!(filtered(ATTRIBUTES, "Type eq 2"), ["Code"]);
+    assert_eq!(filtered(ATTRIBUTES, "Type eq 3"), Vec::<String>::new());
+    assert_eq!(filtered(ATTRIBUTES, "Type add 1 eq 1"), ["Score"]);
 }
 
 /// `null` against `null` is equal (so `ge` and `le` hold too); against
@@ -311,7 +373,8 @@ fn edge_weights_take_arithmetic() {
         sorted(edges_where("Weight ne 1 and not (Weight lt 0)", None)),
         ["Deeper>bottom", "Kappa>Shared", "Kappa>k2"]
     );
-    // trunc(2/2) = 1; 1/2 -> 0, -1/2 -> 0, 0.5/2 = 0.25.
+    // 2/2 = 1; 1/2, -1/2, 0.5/2 and 0/2 are not 1 however a double is
+    // divided.
     assert_eq!(edges_where("Weight div 2 eq 1", None), ["Kappa>k2"]);
     // 1 mod 2 = 1: the eight edges of weight 1 (-1 mod 2 is -1).
     assert_eq!(
@@ -335,7 +398,9 @@ fn edge_weights_take_arithmetic() {
     // A weight times a name is refused once an edge of Kappa is reached.
     let r =
         get_reply(&format!("{ITEM_EDGES}?$filter={}", q("ParentName eq 'Kappa' and Weight mul ComponentName gt 0")));
-    assert_eq!((r.status, r.code()), (400, "278"), "{}", r.text);
+    assert_eq!((r.status, r.code(), r.message()), (400, "278", NOT_VALID), "{}", r.text);
+    // Never reached where no edge is Kappa's under that name.
+    assert_eq!(edges_where("ParentName eq 'kappa' and Weight mul ComponentName gt 0", None), Vec::<String>::new());
 }
 
 /// The members of a hierarchy carry the weight under each parent: a shared
@@ -462,12 +527,8 @@ fn cell_values_take_arithmetic_with_empty_cells_guarded() {
     // 4 Shared Rev 40, 5 Shared Units 4, 6 l1 Rev -3, 7 l1 Units -3,
     // 8 bottom Rev 0 (7 * no price: empty), 9 bottom Units 7, 10 loose Rev
     // empty, 11 loose Units empty.
-    let query = "SELECT {[QxMeasure].[QxMeasure].[Revenue],[QxMeasure].[QxMeasure].[Units]} ON 0, \
-         {[QxItem].[QxItem].[k1],[QxItem].[QxItem].[k2],[QxItem].[QxItem].[Shared],\
-         [QxItem].[QxItem].[l1],[QxItem].[QxItem].[bottom],[QxItem].[QxItem].[loose]} ON 1 \
-         FROM [QxSales] WHERE ([QxWhen].[QxWhen].[FY])";
     let cells = |filter: &str| -> (Vec<Value>, Vec<Value>) {
-        let grid = mdx(query, &format!("Cells($select=Ordinal,Value;$filter={filter})"));
+        let grid = mdx(GRID, &format!("Cells($select=Ordinal,Value;$filter={filter})"));
         let c = json!({ "value": grid["Cells"] });
         (field(&c, "Ordinal"), field(&c, "Value"))
     };
@@ -477,17 +538,27 @@ fn cell_values_take_arithmetic_with_empty_cells_guarded() {
     assert_eq!(cells("Value eq null").0, [json!(8), json!(10), json!(11)]);
     // Odd: 15 (2), 5 (3), 7 (9); -3 mod 2 is -1.
     assert_eq!(cells("Value ne null and Value mod 2 eq 1").0, [json!(2), json!(3), json!(9)]);
-    // Negative, or trunc(v/4) = 1 (4 to 7): 5 (3), 4 (5), -3 (6, 7), 7 (9).
+    // Negative, or v/10 = 2 (20 alone, however a double is divided): -3 (6,
+    // 7), 20 (0).
     assert_eq!(
-        cells("Value ne null and (Value lt 0 or Value div 4 eq 1)").0,
-        [json!(3), json!(5), json!(6), json!(7), json!(9)]
+        cells("Value ne null and (Value lt 0 or Value div 10 eq 2)"),
+        (vec![json!(0), json!(6), json!(7)], vec![json!(20), json!(-3), json!(-3)])
     );
+    // Sums and differences of a cell with itself: v + v - v = v, so v = 15
+    // at ordinal 2 only.
+    assert_eq!(cells("Value ne null and Value add Value sub Value eq 15").0, [json!(2)]);
     // Unguarded, the empty cell 8 is reached.
     let r = send_as(
         "Admin",
         "POST",
         &format!("ExecuteMDX?$expand={}", q("Cells($select=Value;$filter=Value mul 2 gt 30)")),
-        Some(&json!({ "MDX": query })),
+        Some(&json!({ "MDX": GRID })),
     );
-    assert_eq!((r.status, r.code()), (400, "278"), "{}", r.text);
+    assert_eq!((r.status, r.code(), r.message()), (400, "278", NOT_VALID), "{}", r.text);
 }
+
+/// Rows k1, k2, Shared, l1, bottom, loose; columns Revenue, Units; at FY.
+const GRID: &str = "SELECT {[QxMeasure].[QxMeasure].[Revenue],[QxMeasure].[QxMeasure].[Units]} ON 0, \
+     {[QxItem].[QxItem].[k1],[QxItem].[QxItem].[k2],[QxItem].[QxItem].[Shared],\
+     [QxItem].[QxItem].[l1],[QxItem].[QxItem].[bottom],[QxItem].[QxItem].[loose]} ON 1 \
+     FROM [QxSales] WHERE ([QxWhen].[QxWhen].[FY])";
