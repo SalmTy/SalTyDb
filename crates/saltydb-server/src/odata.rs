@@ -240,14 +240,15 @@ impl QueryOptions {
         if let Some(e) = get("$expand") {
             o.expand = parse_expand(e, depth)?;
         }
-        // Like the reference server, negative $top/$skip values are ignored.
+        // Like the reference server, a negative $top is ignored, and a
+        // negative $skip skips everything (the count still counts).
         if let Some(t) = get("$top") {
             let n: i64 = t.trim().parse().map_err(|_| bad("$top must be an integer"))?;
             o.top = (n >= 0).then_some(n as usize);
         }
         if let Some(s) = get("$skip") {
             let n: i64 = s.trim().parse().map_err(|_| bad("$skip must be an integer"))?;
-            o.skip = (n >= 0).then_some(n as usize);
+            o.skip = Some(usize::try_from(n).unwrap_or(usize::MAX));
         }
         // (An empty one is passed over, as on the reference server.)
         if let Some(f) = get("$filter").filter(|f| !f.trim().is_empty()) {
@@ -389,5 +390,6 @@ mod tests {
         assert!(o.orderby[0].1 && !o.orderby[1].1);
         assert!(QueryOptions::parse_query(Some("$orderby=Name%20sideways")).is_err());
         assert_eq!(QueryOptions::parse_query(Some("$top=-1")).unwrap().0.top, None);
+        assert_eq!(QueryOptions::parse_query(Some("$skip=-1")).unwrap().0.skip, Some(usize::MAX));
     }
 }

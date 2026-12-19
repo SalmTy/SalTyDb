@@ -590,7 +590,6 @@ fn empty_pages_and_negative_paging() {
 /// paging is ignored "as on the reference server", which holds for `$top`
 /// only.
 #[test]
-#[ignore = "bug: a negative $skip is passed over; the reference server answers an empty page (count kept)"]
 fn a_negative_skip_gives_an_empty_page_as_on_the_reference() {
     assert_eq!(ordered(ITEMS, "$skip=-5"), Vec::<String>::new());
     assert_eq!(ordered(ITEMS, "$skip=-5&$top=3"), Vec::<String>::new());

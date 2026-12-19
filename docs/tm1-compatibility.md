@@ -51,7 +51,7 @@ same error code.
 * `tm1.Update` resolves every tuple in `Cells` but writes the value to the **first** cell only.
 * Empty numeric cells read as `null`.
 * `$filter` string comparison is case-sensitive. Enum properties compare by number (`Type eq 3`), and `in` is a syntax error.
-* Negative `$top`/`$skip` values are ignored. `PATCH` on an edge returns the updated entity (200).
+* A negative `$top` is ignored; a negative `$skip` skips everything (the count still counts). `PATCH` on an edge returns the updated entity (200).
 
 **Headers, batch and async**
 * A dimension posted without its same-named hierarchy has no hierarchy (`"Hierarchies": []`,
