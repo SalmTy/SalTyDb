@@ -292,3 +292,149 @@ fn a_page_of_a_large_cellset_gives_its_cells_picklist_bits() {
     let all = get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable"));
     assert_eq!(updateables(&all), want, "every cell");
 }
+
+/// The other routes give the same bits as a listing: the cells of the
+/// query's answer (worked out with the cells), an order by `Updateable`, a
+/// cell read alone, the cells expanded under the cellset, and the cells
+/// read in a sandbox (a cell not changed there is as in the cube).
+#[test]
+fn every_route_gives_the_same_updateable() {
+    let s = model();
+    let id = cellset(&s, "Admin");
+    let held = json!([{ "Ordinal": at(0, "m1"), "Value": "H" }, { "Ordinal": at(3, "mT"), "Value": "HC" }]);
+    let r = s.send("PATCH", &format!("Cellsets('{id}')/Cells"), &[("Authorization", &auth("Admin"))], &held);
+    assert!(r.status < 300, "{}", r.text);
+    let mut admin_want = admin_expected();
+    admin_want[at(0, "m1")] = HELD;
+    admin_want[at(3, "mT")] = HELD_TOTAL;
+    let made = s.send(
+        "POST",
+        "Sandboxes",
+        &[("Authorization", &auth("Admin"))],
+        &json!({ "Name": "sb", "IncludeInSandboxDimension": false }),
+    );
+    assert!(made.status < 300, "{}", made.text);
+    for (who, want) in [("Admin", admin_want), ("u", user_expected())] {
+        for query in ["", "&!sandbox=sb"] {
+            if who == "u" && !query.is_empty() {
+                continue;
+            }
+            let path = format!("ExecuteMDX?$expand=Cells($select=Ordinal,Updateable){query}");
+            let r = s.send("POST", &path, &[("Authorization", &auth(who))], &json!({ "MDX": mdx() }));
+            assert_eq!(r.status, 201, "{}", r.text);
+            let got: Vec<u64> =
+                r.body["Cells"].as_array().unwrap().iter().map(|c| c["Updateable"].as_u64().unwrap()).collect();
+            assert_eq!(got, want, "{who}: the answer's cells{query}");
+        }
+        let id = cellset(&s, who);
+        let got = get(&s, who, &format!("Cellsets('{id}')?$expand=Cells($select=Ordinal,Updateable)"));
+        let got: Vec<u64> =
+            got["Cells"].as_array().unwrap().iter().map(|c| c["Updateable"].as_u64().unwrap()).collect();
+        assert_eq!(got, want, "{who}: the cells expanded");
+        let id = cellset(&s, who);
+        let got = get(&s, who, &format!("Cellsets('{id}')/Cells?$orderby=Updateable desc&$select=Ordinal,Updateable"));
+        let got: Vec<(u64, u64)> = got["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["Ordinal"].as_u64().unwrap(), c["Updateable"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(got.len(), want.len());
+        assert!(got.windows(2).all(|w| w[0].1 >= w[1].1), "{who}: ordered {got:?}");
+        assert!(got.iter().all(|&(o, u)| want[o as usize] == u), "{who}: ordered {got:?}");
+        for m in ["m1", "m2", "m5", "m6", "m7", "mS2", "mT"] {
+            let id = cellset(&s, who);
+            let k = at(0, m);
+            let got = get(&s, who, &format!("Cellsets('{id}')/Cells({k})?$select=Updateable"));
+            assert_eq!(got["Updateable"].as_u64(), Some(want[k]), "{who}: r1 {m} alone");
+        }
+    }
+}
+
+/// Readers of a page, of every cell and of a filter at once on one fresh
+/// cellset: each sees every cell's bits (the picklists worked out once for
+/// the cellset, a page's for its own cells alone, and no reader waits on
+/// another for good).
+#[test]
+fn readers_at_once_see_the_same_updateable() {
+    let s = model();
+    let rows = ["[R].[R].[r1]", "[R].[R].[r2]", "[R].[R].[r4]", "[R].[R].[rT]"].join(", ");
+    let rows = vec![rows; 20].join(", ");
+    let query = mdx().replace("{[R].[R].[r1], [R].[R].[r2], [R].[R].[r4], [R].[R].[rT]}", &format!("{{{rows}}}"));
+    for who in ["Admin", "u"] {
+        let want: Vec<u64> = if who == "Admin" { admin_expected() } else { user_expected() }.repeat(20);
+        for _ in 0..3 {
+            let r = s.send("POST", "ExecuteMDX?$select=ID", &[("Authorization", &auth(who))], &json!({ "MDX": query }));
+            assert_eq!(r.status, 201, "{}", r.text);
+            let id = r.body["ID"].as_str().unwrap().to_string();
+            std::thread::scope(|scope| {
+                for t in 0..8usize {
+                    let (s, id, want) = (&s, &id, &want);
+                    scope.spawn(move || match t % 4 {
+                        0 | 1 => {
+                            let skip = t * 61;
+                            let page =
+                                get(s, who, &format!("Cellsets('{id}')/Cells?$select=Updateable&$skip={skip}&$top=40"));
+                            assert_eq!(updateables(&page), want[skip..skip + 40], "{who}: page at {skip}");
+                        }
+                        2 => {
+                            let all = get(s, who, &format!("Cellsets('{id}')/Cells?$select=Updateable"));
+                            assert_eq!(updateables(&all), *want, "{who}: every cell");
+                        }
+                        _ => {
+                            let got = get(
+                                s,
+                                who,
+                                &format!("Cellsets('{id}')/Cells?$filter=Updateable eq {LIST}&$select=Ordinal"),
+                            );
+                            let got: Vec<u64> = got["value"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|c| c["Ordinal"].as_u64().unwrap())
+                                .collect();
+                            let expected: Vec<u64> =
+                                (0..want.len() as u64).filter(|&i| want[i as usize] == LIST).collect();
+                            assert_eq!(got, expected, "{who}: filter");
+                        }
+                    });
+                }
+            });
+            let all = get(&s, who, &format!("Cellsets('{id}')/Cells?$select=Updateable"));
+            assert_eq!(updateables(&all), want, "{who}: every cell after");
+        }
+    }
+}
+
+/// A cell keeps the picklist its first reader worked out, a page's reader
+/// too: with m2's list taken away after a page was read, the page read
+/// again and a listing of every cell show the page's m2 cells with their
+/// list, the others without.
+#[test]
+fn a_page_keeps_the_picklists_it_worked_out() {
+    let s = model();
+    let rows = ["[R].[R].[r1]", "[R].[R].[r2]", "[R].[R].[r4]", "[R].[R].[rT]"].join(", ");
+    let rows = vec![rows; 20].join(", ");
+    let query = mdx().replace("{[R].[R].[r1], [R].[R].[r2], [R].[R].[r4], [R].[R].[rT]}", &format!("{{{rows}}}"));
+    let r = s.send("POST", "ExecuteMDX?$select=ID", &[("Authorization", &auth("Admin"))], &json!({ "MDX": query }));
+    assert_eq!(r.status, 201, "{}", r.text);
+    let id = r.body["ID"].as_str().unwrap().to_string();
+    let mut want: Vec<u64> = admin_expected().repeat(20);
+    let page = format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable&$skip=0&$top=56");
+    assert_eq!(updateables(&get(&s, "Admin", &page)), want[..56], "the page");
+    admin(
+        &s,
+        "POST",
+        &format!("Cubes('}}ElementAttributes_M')/{SCHEMA_ALIAS}.Update"),
+        json!({ "Cells": [{ "Tuple": ["m2", "Picklist"] }], "Value": "" }),
+    );
+    assert_eq!(updateables(&get(&s, "Admin", &page)), want[..56], "the page again");
+    let m2 = COLUMNS.iter().position(|c| *c == "m2").unwrap();
+    for (i, u) in want.iter_mut().enumerate().skip(56) {
+        if i % COLUMNS.len() == m2 && *u == LIST {
+            *u = PLAIN;
+        }
+    }
+    let all = get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable"));
+    assert_eq!(updateables(&all), want, "every cell");
+}

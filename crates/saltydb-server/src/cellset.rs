@@ -74,6 +74,11 @@ pub struct Cellset {
     /// `complete_flags`. Each is worked out by its own first reader.
     rules_pending: std::sync::atomic::AtomicBool,
     picklists_pending: std::sync::atomic::AtomicBool,
+    /// The cells whose picklists a page worked out while the cellset's
+    /// were still to do (a bit a cell; empty until a page does): they keep
+    /// them, as every cell keeps what its first reader worked out. Changed
+    /// only with the cells' lock held for writing.
+    picklists_paged: Mutex<Vec<u64>>,
 }
 
 /// Which of what a query left out of its cells a reader needs (see
@@ -160,8 +165,15 @@ impl Cellset {
             // subset is of the elements the reader may read.)
             let principal = crate::rest::principal();
             let filter = saltydb_core::security::ElementFilter::new(model, &principal);
+            // (Not again those a page worked out: see `complete_flags_of`.)
+            let paged = std::mem::take(&mut *self.picklists_paged.lock());
             if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
-                cells.fill_picklists(|coords| sources.at(coords));
+                if paged.is_empty() {
+                    cells.fill_picklists(|coords| sources.at(coords));
+                } else {
+                    let n = cells.len();
+                    cells.fill_picklists_of((0..n).filter(|&i| !bit(&paged, i)), |coords| sources.at(coords));
+                }
             }
             self.picklists_pending.store(false, Ordering::Release);
         }
@@ -191,15 +203,35 @@ impl Cellset {
             return;
         }
         let Ok(cube) = model.cube(&self.cube) else { return };
+        // (Each cell's once: a page read again shows what it showed.)
+        let mut paged = self.picklists_paged.lock();
+        let n = held.len();
+        if paged.is_empty() {
+            paged.resize(n.div_ceil(64), 0);
+            self.bytes.fetch_add(n.div_ceil(64) * 8, Ordering::Relaxed);
+        }
+        let todo: Vec<usize> = cells.filter(|&i| i < n && !bit(&paged, i)).collect();
+        if todo.is_empty() {
+            return;
+        }
+        for &i in &todo {
+            paged[i / 64] |= 1 << (i % 64);
+        }
+        drop(paged);
         let before = held.bytes();
         let principal = crate::rest::principal();
         let filter = saltydb_core::security::ElementFilter::new(model, &principal);
         if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
-            held.fill_picklists_of(cells, |coords| sources.at(coords));
+            held.fill_picklists_of(todo, |coords| sources.at(coords));
         }
         let after = held.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
     }
+}
+
+/// Whether bit `i` of `bits` is set.
+fn bit(bits: &[u64], i: usize) -> bool {
+    bits.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
 }
 
 /// About how much memory a result takes: its cells, and the members of its
@@ -299,6 +331,7 @@ impl CellsetStore {
             bytes: std::sync::atomic::AtomicUsize::new(bytes),
             rules_pending: std::sync::atomic::AtomicBool::new(flags_pending),
             picklists_pending: std::sync::atomic::AtomicBool::new(flags_pending),
+            picklists_paged: Mutex::new(Vec::new()),
             database,
             cube,
             axes: axes.into_iter().map(Arc::new).collect(),
