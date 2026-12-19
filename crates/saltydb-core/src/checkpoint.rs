@@ -127,12 +127,19 @@ impl TablesIn {
         let mut c = Cursor { buf, pos: 0 };
         let (cube, n) = (c.u32()?, c.u32()? as usize);
         let bad = || Error::Stored("image: malformed element order".into());
-        let (mut tables, mut new) = (Vec::new(), Vec::new());
+        let (mut tables, mut new): (Vec<Vec<ElementId>>, Vec<usize>) = (Vec::new(), Vec::new());
         for p in 0..n {
             let len = c.u32()?;
             if len == TABLE_WRITTEN {
-                let t = self.read.get(c.u32()? as usize).ok_or_else(bad)?;
-                tables.push(t.to_vec());
+                // A table written before: by an earlier frame, or earlier in
+                // this one (two positions of a cube holding the same table,
+                // such as two left in stored order, are written once).
+                let i = c.u32()? as usize;
+                let t = match self.read.get(i) {
+                    Some(t) => t.to_vec(),
+                    None => tables[*new.get(i - self.read.len()).ok_or_else(bad)?].clone(),
+                };
+                tables.push(t);
             } else {
                 tables.push(
                     c.take(len as usize * 4)?.as_chunks::<4>().0.iter().map(|x| u32::from_le_bytes(*x)).collect(),
@@ -1944,6 +1951,37 @@ mod numbers_tests {
             put_u32(&mut bad, x);
         }
         assert!(TablesIn::default().frame(&bad).is_err());
+    }
+
+    /// Two positions of one cube that hold the same table (two left in
+    /// stored order hold the one empty table) are written once in its
+    /// layout frame, the second referring to the first: the frame reads
+    /// back. An image of a ported model failed to open on it ("malformed
+    /// element order") and the database with it.
+    #[test]
+    fn positions_of_one_cube_sharing_a_table_read_back() {
+        let order: Vec<ElementId> = vec![2, 0, 1];
+        let a = crate::store::Layout::from_tables(vec![vec![], order.clone(), vec![], vec![], order.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&a.tables()[0], &a.tables()[2]), "held once");
+        let mut out = TablesOut::default();
+        let frame = out.frame(4, &a);
+        // The cube and count, the empty table, the order, three references.
+        assert_eq!(frame.len(), 8 + 4 + (4 + order.len() * 4) + 3 * 8);
+        let mut tin = TablesIn::default();
+        let (cube, back) = tin.frame(&frame).unwrap();
+        assert_eq!(cube, 4);
+        assert!(*back == *a);
+        assert!(back.tables()[0].is_empty() && back.tables()[2].is_empty() && back.tables()[3].is_empty());
+        assert_eq!((&back.tables()[1][..], &back.tables()[4][..]), (&order[..], &order[..]));
+        // A later frame refers to them by the same numbers.
+        let (_, again) = tin.frame(&out.frame(5, &a)).unwrap();
+        assert!(*again == *a);
+        // A reference to a table this frame writes later is refused.
+        let mut ahead = Vec::new();
+        for x in [0, 2, TABLE_WRITTEN, 1, 0] {
+            put_u32(&mut ahead, x);
+        }
+        assert!(TablesIn::default().frame(&ahead).is_err());
     }
 
     fn round_trip(arity: usize, coords: Vec<ElementId>, values: Vec<f64>) -> usize {
