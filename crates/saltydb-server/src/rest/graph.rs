@@ -1478,6 +1478,11 @@ impl Target for FilterNode<'_> {
         Some(v)
     }
 
+    fn integral(&self, path: &[String]) -> bool {
+        // (By the property's declared type: a double may hold a whole number.)
+        matches!(path, [name] if crate::schema::integral(self.node.type_name(), name))
+    }
+
     fn follow(&self, name: &str) -> Option<Option<Self>> {
         let canonical = crate::schema::single_navigation(self.node.type_name(), name)?;
         match self.node.nav(self.model, canonical)? {

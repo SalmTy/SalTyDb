@@ -90,7 +90,6 @@ fn division_of_integers_truncates_towards_zero_and_keeps_fractions_otherwise() {
 /// 1.5, -2 div 4 is -0.5, a cell's 5 div 4 is 1.25, a weight's 1 div 2 is
 /// 0.5).
 #[test]
-#[ignore = "bug: div truncates any two whole numbers, also doubles (Score 3 div 2 gives 1, not 1.5)"]
 fn division_of_whole_doubles_is_exact() {
     // 3/2 = 1.5 (k1); nothing divides to exactly 1.
     assert_eq!(filtered(ITEMS, "Attributes/Score ne null and Attributes/Score div 2 eq 1.5"), ["k1"]);

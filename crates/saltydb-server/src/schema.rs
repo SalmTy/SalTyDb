@@ -679,6 +679,14 @@ pub fn navigation_node(node: &str, property: &str) -> &'static str {
     }
 }
 
+/// Whether a property of a node's type holds integers (an `Edm.Int32`, an
+/// `Edm.Int64` or an enum): `div` of two integers gives the whole part.
+pub fn integral(node: &str, property: &str) -> bool {
+    of_node(node)
+        .and_then(|e| e.properties.iter().find(|p| p.name.eq_ignore_ascii_case(property)))
+        .is_some_and(|p| matches!(p.edm, INT | LONG) || p.edm.starts_with('@'))
+}
+
 /// Every property and navigation property an entity of a type may hold,
 /// those of its base type included (`None`: no such type).
 pub fn declared(name: &str) -> Option<(Vec<&'static str>, bool)> {

@@ -14,6 +14,9 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Lit(Val),
+    /// An integer literal (`3`, as against `3.0` or `3e0`): `div` of
+    /// two integers gives the whole part, as OData has it.
+    Int(f64),
     /// Property path; the first segment may name a lambda variable.
     Path(Vec<String>),
     Not(Box<Expr>),
@@ -81,7 +84,8 @@ impl Val {
 enum Tok {
     Ident(String),
     Str(String),
-    Num(f64),
+    /// A number, and whether it is written as an integer.
+    Num(f64, bool),
     LParen,
     RParen,
     Comma,
@@ -152,7 +156,8 @@ fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
                 }
                 let text: String = chars[start..i].iter().collect();
                 let n: f64 = text.parse().map_err(|_| format!("invalid number '{text}'"))?;
-                out.push((start, Tok::Num(n)));
+                let integer = !text.contains(['.', 'e', 'E']);
+                out.push((start, Tok::Num(n, integer)));
             }
             c if c.is_alphanumeric() || c == '_' || c == '$' => {
                 while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$' | '.')) {
@@ -357,7 +362,8 @@ impl Parser {
                 Ok(e)
             }
             Some(Tok::Str(s)) => Ok(Expr::Lit(Val::Str(s))),
-            Some(Tok::Num(n)) => Ok(Expr::Lit(Val::Num(n))),
+            Some(Tok::Num(n, true)) => Ok(Expr::Int(n)),
+            Some(Tok::Num(n, false)) => Ok(Expr::Lit(Val::Num(n))),
             Some(Tok::Ident(w)) => {
                 match w.to_ascii_lowercase().as_str() {
                     "true" => return Ok(Expr::Lit(Val::Bool(true))),
@@ -438,6 +444,11 @@ pub trait Target: Sized {
     }
     /// Items of a collection navigation property; `None` if unknown.
     fn navigate(&self, name: &str) -> Option<Vec<Self>>;
+    /// Whether a property path holds integers (`div` of two gives the
+    /// whole part): by default, where its value is written as one.
+    fn integral(&self, path: &[String]) -> bool {
+        matches!(self.property(path), Some(Value::Number(n)) if !n.is_f64())
+    }
     /// What a single-valued navigation property leads to (`Some(None)`:
     /// nothing); `None` if it is no such property.
     fn follow(&self, _name: &str) -> Option<Option<Self>> {
@@ -464,6 +475,19 @@ fn path_val<T: Target>(t: &T, path: &[String]) -> Result<Val, InvalidRequest> {
         }
     }
     t.property_val(path).ok_or(InvalidRequest)
+}
+
+/// Whether a property path of `t` holds integers (see `path_val`).
+fn path_integral<T: Target>(t: &T, path: &[String]) -> bool {
+    match path {
+        [_, count] if count == "$count" => true,
+        [first, rest @ ..] if !rest.is_empty() => match t.follow(first) {
+            Some(Some(next)) => path_integral(&next, rest),
+            Some(None) => false,
+            None => t.integral(path),
+        },
+        _ => !path.is_empty() && t.integral(path),
+    }
 }
 
 pub struct InvalidRequest;
@@ -518,6 +542,7 @@ fn eval<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidRequest> {
 fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidRequest> {
     Ok(match e {
         Expr::Lit(v) => v.clone(),
+        Expr::Int(n) => Val::Num(*n),
         Expr::Path(path) => {
             let (target, rest) = match env.vars.iter().rev().find(|(n, _)| *n == path[0]) {
                 Some((_, t)) => (*t, &path[1..]),
@@ -534,14 +559,15 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
         Expr::Cmp(op, a, b) => Val::Bool(compare(*op, &eval(a, env)?, &eval(b, env)?)),
         Expr::Arith(op, a, b) => {
             let (Val::Num(x), Val::Num(y)) = (eval(a, env)?, eval(b, env)?) else { return Err(InvalidRequest) };
-            let whole = x.fract() == 0.0 && y.fract() == 0.0;
             match op {
                 ArithOp::Add => Val::Num(x + y),
                 ArithOp::Sub => Val::Num(x - y),
                 ArithOp::Mul => Val::Num(x * y),
                 _ if y == 0.0 => return Err(InvalidRequest),
-                // (Of whole numbers, the whole part.)
-                ArithOp::Div => Val::Num(if whole { (x / y).trunc() } else { x / y }),
+                // (Of two integers, the whole part; of doubles, whole ones
+                // too, the quotient.)
+                ArithOp::Div if integral(a, env) && integral(b, env) => Val::Num((x / y).trunc()),
+                ArithOp::Div => Val::Num(x / y),
                 ArithOp::Mod => Val::Num(x % y),
             }
         }
@@ -576,6 +602,25 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
             call(name, &vals)?
         }
     })
+}
+
+/// Whether an expression gives an integer: an integer literal, a property
+/// of an integer type, `length`, `indexof`, a count, and arithmetic of
+/// integers.
+fn integral<T: Target>(e: &Expr, env: &Env<'_, T>) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Path(path) => {
+            let (target, rest) = match env.vars.iter().rev().find(|(n, _)| *n == path[0]) {
+                Some((_, t)) => (*t, &path[1..]),
+                None => (env.it, &path[..]),
+            };
+            path_integral(target, rest)
+        }
+        Expr::Arith(_, a, b) => integral(a, env) && integral(b, env),
+        Expr::Call(name, _) => matches!(name.as_str(), "length" | "indexof"),
+        _ => false,
+    }
 }
 
 fn compare(op: CmpOp, a: &Val, b: &Val) -> bool {
