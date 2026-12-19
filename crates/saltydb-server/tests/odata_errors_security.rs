@@ -65,9 +65,12 @@ fn in_and_has_are_refused_where_the_parser_meets_them() {
     );
     // Behind a valid `or` the same word is still a syntax error: syntax is
     // read whole before any element, so no short cut hides it.
-    let r = filter_status(ITEMS, "Name eq 'k1' or (Level eq 0 and Name in ('k2'))");
-    assert_eq!(r.status, 400, "{}", r.text);
-    assert!(r.message().starts_with("Syntax error at position 37 in $filter"), "{}", r.text);
+    // Inside the parentheses the `)` is wanted where `in` stands.
+    assert_refused(
+        &filter_status(ITEMS, "Name eq 'k1' or (Level eq 0 and Name in ('k2'))"),
+        400,
+        "Syntax error at position 37 in $filter: expecting ')'.",
+    );
 }
 
 /// `$search`, `$apply` and `$levels` each have their own refusal; `$levels`
@@ -93,8 +96,10 @@ fn search_apply_and_levels_are_refused_with_their_own_messages() {
     );
 }
 
-/// Functions the server does not have (rounding, dates, types) are refused
-/// as not valid once evaluated, and pass unnoticed where never reached.
+/// Functions the server does not have (rounding, dates, types; the list it
+/// has is in docs/rest-api.md) are refused as not valid once evaluated, and
+/// pass unnoticed where never reached. (The reference server answers
+/// `round` and `now()`: a documented gap here, not a fault.)
 #[test]
 fn functions_the_server_lacks_are_invalid_only_where_reached() {
     // Root Sum, the first element, reaches each of these.
@@ -268,10 +273,9 @@ fn expansions_nest_sixteen_deep_and_no_deeper() {
     );
 }
 
-/// A raw `&` ends the option and a raw `+` is a space; encoded they are
-/// themselves.
+/// A raw `&` ends the option; encoded, `&` and `+` are themselves.
 #[test]
-fn a_raw_ampersand_or_plus_changes_what_the_filter_says() {
+fn a_raw_ampersand_ends_the_option() {
     // Raw, `&` cuts the filter to `Name eq 'R`: its string, opened at 8,
     // never ends (`D'` becomes a parameter of its own).
     assert_refused(
@@ -281,31 +285,30 @@ fn a_raw_ampersand_or_plus_changes_what_the_filter_says() {
     );
     // Encoded (q() sends %26): R&D itself.
     assert_eq!(filtered(ITEMS, "Name eq 'R&D'"), ["R&D"]);
-    // Raw, `+` is a space: `a b` is no element.
-    assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&$filter=Name eq 'a+b'"))), Vec::<String>::new());
-    // ... and `x+or+y` reads `x or y`, an element.
-    assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&$filter=Name eq 'x+or+y'"))), ["x or y"]);
     // Encoded (%2B): a+b itself, and `x+or+y` is no element.
     assert_eq!(filtered(ITEMS, "Name eq 'a+b' or Name eq 'x+or+y'"), ["a+b"]);
-    // Raw `+` between words of the filter reads as spaces between tokens.
-    assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&$filter=Level+eq+4"))), ["Root Sum"]);
 }
 
-/// A fault behind a false `and` is never reached, whatever is asked;
-/// one behind a true `or` is hidden by `$top` alone, until `$count` or
-/// `$orderby` makes every element be read.
+/// A raw `+` in a URI is a plus (RFC 3986; OData's URL grammar has no
+/// `+` for a space), and so the reference server reads it: `Name eq 'a+b'`
+/// sent raw finds `a+b` there, `x+or+y` finds nothing and `Level+eq+4` is
+/// refused (400, code 278). Here the query is form-decoded: `+` is a space.
 #[test]
-fn faults_are_found_only_where_evaluation_reaches_them() {
-    // No level is above 10: `and` stops on every element, even when every
-    // element is read for the count and the (empty) order.
-    let v = ok(&format!("{ITEMS}?$select=Name&$filter=Level gt 10 and Bogus eq 1&$count=true&$orderby=Bogus"));
-    assert_eq!(names(&v), Vec::<String>::new());
-    assert_eq!(count(&v), Some(0));
-    // Root Sum comes first and holds by its name, so `or` stops there; with
-    // $top=1 the page is full and no other element is read.
+#[ignore = "bug: a raw '+' in a query option is read as a space; the reference server and RFC 3986 read it as '+'"]
+fn a_raw_plus_is_a_plus() {
+    assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&$filter=Name eq 'a+b'"))), ["a+b"]);
+    assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&$filter=Name eq 'x+or+y'"))), Vec::<String>::new());
+    let r = get_reply(&format!("{ITEMS}?$select=Name&$filter=Level+eq+4"));
+    assert_eq!(r.status, 400, "{}", r.text);
+    assert_eq!(r.code(), "278", "{}", r.text);
+}
+
+/// A property that is not there is refused wherever evaluation reaches it:
+/// behind a true `or`, by the count, by the order.
+#[test]
+fn a_property_that_is_not_there_is_refused_where_reached() {
     let hidden = "$filter=Name eq 'Root Sum' or Bogus eq 1&$top=1";
-    assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&{hidden}"))), ["Root Sum"]);
-    // Counting reads Kappa next, which reaches `Bogus`.
+    // Counting reads Kappa after Root Sum, which reaches `Bogus`.
     assert_refused(&get_reply(&format!("{ITEMS}?$select=Name&{hidden}&$count=true")), 400, "The request is not valid.");
     // Ordering reads every element too.
     assert_refused(
@@ -321,6 +324,41 @@ fn faults_are_found_only_where_evaluation_reaches_them() {
         400,
         "The request is not valid.",
     );
+    // A user may not escape it either: qx_ann reads Root Sum first.
+    assert_refused(
+        &as_user("qx_ann", &format!("{ITEMS}?$select=Name&$filter=Level eq 0 or Bogus eq 1")),
+        400,
+        "The request is not valid.",
+    );
+}
+
+/// A property that is not there makes the request invalid whatever the
+/// data: the reference server refuses each of these (400, code 278), as
+/// OData asks (a property is resolved against the type, not per entity).
+/// Here they answer 200 when no element reaches the property: behind a
+/// false `and`, behind a true `or` with `$top` filled, an order with no
+/// match. The same request then succeeds or fails by the data and the page.
+#[test]
+#[ignore = "bug: an unknown property in $filter/$orderby is accepted when no entity reaches it (reference: always 400)"]
+fn a_property_that_is_not_there_is_refused_even_where_not_reached() {
+    for options in [
+        // No level is above 10: `and` stops on every element.
+        "$filter=Level gt 10 and Bogus eq 1",
+        "$filter=Level gt 10 and Bogus eq 1&$count=true&$orderby=Bogus",
+        // Root Sum holds by its name and fills the page of one.
+        "$filter=Name eq 'Root Sum' or Bogus eq 1&$top=1",
+        // No element is called Nope: nothing to order.
+        "$filter=Name eq 'Nope'&$orderby=Bogus",
+    ] {
+        let r = get_reply(&format!("{ITEMS}?$select=Name&{options}"));
+        assert_eq!(r.status, 400, "{options}: {}", r.text);
+        assert_eq!(r.code(), "278", "{options}: {}", r.text);
+    }
+    // qx_cy reads no element, so nothing reaches it at all.
+    let r = as_user("qx_cy", &format!("{ITEMS}?$select=Name&$filter=Bogus eq 1"));
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = get_reply("Users?$select=Name&$filter=Name eq 'nope' and Bogus eq 1");
+    assert_eq!(r.status, 400, "{}", r.text);
 }
 
 /// A missing element is 404; a bad option on it is 400 first; a filter
@@ -350,16 +388,11 @@ fn a_missing_element_is_404_and_a_bad_filter_is_400() {
     );
 }
 
-/// Processes and users have no navigation and no `Bogus` property: such
-/// filters are refused, unless never reached.
+/// Processes and users have no `Bogus` property: such filters are refused.
 #[test]
 fn filters_on_processes_and_users_refuse_what_they_lack() {
-    assert_refused(
-        &get_reply("Processes?$select=Name&$filter=Parameters/any(p: p/Name eq 'pEpoch')"),
-        400,
-        "The request is not valid.",
-    );
-    // No process is called `nope`, so the lambda is never reached.
+    assert_refused(&get_reply("Processes?$select=Name&$filter=Bogus eq 1"), 400, "The request is not valid.");
+    // No process is called `nope`: nothing.
     let v = ok("Processes?$select=Name&$filter=Name eq 'nope' and Parameters/any(p: p/Name eq 'pEpoch')");
     assert_eq!(names(&v), Vec::<String>::new());
     // Of `Qx Load` and `Qx Clear`, the one not ending in `Clear`.
@@ -371,6 +404,29 @@ fn filters_on_processes_and_users_refuse_what_they_lack() {
     let v = ok("Users?$select=Name&$filter=startswith(Name, 'qx_') and Name ne 'qx_bob'");
     let set: BTreeSet<String> = names(&v).into_iter().collect();
     assert_eq!(set, ["qx_ann", "qx_cy"].iter().map(|s| s.to_string()).collect());
+}
+
+/// `Parameters` is a collection of complex values, and OData lets a lambda
+/// range over it; the reference server answers these (a process with a
+/// parameter so named; `any()`: the processes with parameters). Here each
+/// is refused as not valid.
+#[test]
+#[ignore = "bug: lambdas over a process's Parameters (a complex collection) are refused; the reference server answers them"]
+fn lambdas_range_over_a_processes_parameters() {
+    let qx = |filter: &str| {
+        let f = q(&format!("startswith(Name, 'Qx ') and ({filter})"));
+        let r = get_reply(&format!("Processes?$select=Name&$filter={f}"));
+        assert_eq!(r.status, 200, "{filter}: {}", r.text);
+        names(&r.body)
+    };
+    // Qx Load has pEpoch and pKnob; Qx Clear none (processes by name).
+    assert_eq!(qx("Parameters/any(p: p/Name eq 'pEpoch')"), ["Qx Load"]);
+    assert_eq!(qx("Parameters/any(p: p/Name eq 'pNone')"), Vec::<String>::new());
+    assert_eq!(qx("Parameters/any()"), ["Qx Load"]);
+    assert_eq!(qx("not Parameters/any()"), ["Qx Clear"]);
+    // `all` over no parameters holds: Qx Clear; Qx Load's names both start `p`.
+    assert_eq!(qx("Parameters/all(p: startswith(p/Name, 'p'))"), ["Qx Clear", "Qx Load"]);
+    assert_eq!(qx("Parameters/all(p: p/Name eq 'pEpoch')"), ["Qx Clear"]);
 }
 
 /// A lambda sees only the parents a user may read: Lambda is hidden from
@@ -492,7 +548,16 @@ fn expansions_show_only_readable_components() {
     // Deep (unset, null) does not.
     let v = ok(&path);
     assert_eq!(kids(&v), ["Kappa", "Lambda", "loose"]);
+    assert_eq!(kids(&v["Components"][0]), ["k1", "Shared"]);
     assert_eq!(kids(&v["Components"][1]), ["l1", "Shared"]);
+    assert_eq!(kids(&v["Components"][2]), Vec::<String>::new());
+    // qx_bob: Lambda too, but its Deep is hidden either way.
+    let r = as_user("qx_bob", &path);
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(kids(&r.body), ["Kappa", "Lambda", "loose"]);
+    assert_eq!(kids(&r.body["Components"][1]), ["l1", "Shared"]);
+    // qx_cy cannot read Root Sum itself.
+    assert_refused(&as_user("qx_cy", &path), 404, "Element 'Root Sum' does not exist.");
     // Hidden elements are missing, by name, for those who may not read them.
     assert_refused(&as_user("qx_cy", &format!("{ITEMS}('Kappa')")), 404, "Element 'Kappa' does not exist.");
     assert_refused(&as_user("qx_ann", &format!("{ITEMS}('Lambda')")), 404, "Element 'Lambda' does not exist.");
