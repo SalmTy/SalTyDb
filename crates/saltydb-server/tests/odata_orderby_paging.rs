@@ -202,7 +202,8 @@ fn score_descending_puts_the_unset_scores_last_in_index_order() {
 }
 
 /// A sort is stable: equal keys keep the natural (Index) order, ascending
-/// and descending alike.
+/// and descending alike. (The reference server leaves ties in no fixed
+/// order; OData does not fix one either.)
 #[test]
 fn equal_levels_keep_index_order_in_both_directions() {
     let leaves = [
@@ -445,8 +446,11 @@ fn names_sort_ordinally_with_spaces_and_digits_first() {
     let mut reversed = all.clone();
     reversed.reverse();
     assert_eq!(ordered(ITEMS, "$orderby=Name desc"), reversed);
-    // The first four descending: Ünïcode-Ω, x or y, null, note.
+    // The first four descending: Ünïcode-Ω, x or y, null, note. The
+    // direction in upper case is taken (OData 4.01 keywords ignore case; the
+    // reference server refuses `DESC` as an invalid order operator).
     assert_eq!(ordered(ITEMS, "$orderby=Name DESC&$top=4"), reversed[..4].to_vec());
+    assert_eq!(ordered(ITEMS, "$orderby=Name Asc&$top=3"), all[..3].to_vec());
 }
 
 /// Pages of five, one after the other, add up to the unpaged result: with
@@ -557,8 +561,8 @@ fn the_count_path_counts_the_filtered_matches_as_text() {
     assert_eq!((r.status, r.text.trim()), (200, "0"));
 }
 
-/// `$top=0` with a count, `$skip` at and past the end, and negative paging
-/// (passed over).
+/// `$top=0` with a count, `$skip` at and past the end, and a negative
+/// `$top` (passed over, as on the reference server).
 #[test]
 fn empty_pages_and_negative_paging() {
     // The 7 consolidations (Type eq 3), none shown, all counted.
@@ -570,11 +574,29 @@ fn empty_pages_and_negative_paging() {
     }
     // Skip 6 of the 7 consolidations, ordered by Level: Root Sum is last.
     assert_eq!(ordered(ITEMS, "$filter=Type eq 3&$orderby=Level&$skip=6&$top=5"), strs(&["Root Sum"]));
-    // Negative $top and $skip are ignored: every consolidation, Index order.
+    // A negative $top is ignored: every consolidation, Index order.
     assert_eq!(
-        ordered(ITEMS, "$filter=Type eq 3&$top=-1&$skip=-5"),
+        ordered(ITEMS, "$filter=Type eq 3&$top=-1"),
         strs(&["Root Sum", "Kappa", "Lambda", "Deep", "Deeper", "Offset Pair", "Orphan Total"])
     );
+    // With a count: all 26 shown and counted.
+    let v = ok(&format!("{ITEMS}?$select=Name&$top=-3&$count=true"));
+    assert_eq!((names(&v), count(&v)), (item_names(), Some(26)));
+}
+
+/// A negative `$skip` is not passed over on the reference server: it skips
+/// everything (an empty page; the count still counts every match), alone, with
+/// `$top` and with a negative `$top`. The docs and the source say negative
+/// paging is ignored "as on the reference server", which holds for `$top`
+/// only.
+#[test]
+#[ignore = "bug: a negative $skip is passed over; the reference server answers an empty page (count kept)"]
+fn a_negative_skip_gives_an_empty_page_as_on_the_reference() {
+    assert_eq!(ordered(ITEMS, "$skip=-5"), Vec::<String>::new());
+    assert_eq!(ordered(ITEMS, "$skip=-5&$top=3"), Vec::<String>::new());
+    assert_eq!(ordered(ITEMS, "$filter=Type eq 3&$top=-1&$skip=-5"), Vec::<String>::new());
+    let v = ok(&format!("{ITEMS}?$select=Name&$skip=-1&$count=true"));
+    assert_eq!((names(&v), count(&v)), (Vec::<String>::new(), Some(26)));
 }
 
 /// `$filter`, `$orderby`, `$skip`, `$top` and `$count` inside `$expand`
@@ -601,6 +623,8 @@ fn paging_inside_an_expansion_matches_the_top_level() {
     let dims = v["value"].as_array().unwrap();
     assert_eq!(names_of(&dims[2]["Hierarchies"]), strs(&["Alt Path", "QxItem", "Void"]));
     assert_eq!(names_of(&dims[0]["Hierarchies"]), strs(&["QxWhen"]));
+    assert_eq!(names_of(&dims[1]["Hierarchies"]), strs(&["QxMeasure"]));
+    assert_eq!(names_of(&dims[3]["Hierarchies"]), strs(&["QxEmpty"]));
 }
 
 /// Edges by weight, then by component (and parent for the one tie).
@@ -638,10 +662,13 @@ fn edges_order_by_weight_then_component_name() {
     // Weights other than 1, heaviest first, with a count: k2 (2), Shared
     // (0.5), bottom (0), then the two -1 edges; skip one, take three.
     let v = ok(&format!(
-        "{ITEM_EDGES}?$select=ComponentName&$filter=Weight ne 1&$orderby=Weight desc,ParentName&$skip=1&$top=3&$count=true"
+        "{ITEM_EDGES}?$select=ParentName,ComponentName&$filter=Weight ne 1&$orderby=Weight desc,ParentName&$skip=1&$top=3&$count=true"
     ));
     let components: Vec<String> = field(&v, "ComponentName").iter().map(|x| x.as_str().unwrap().to_string()).collect();
     assert_eq!(components, strs(&["Shared", "bottom", "l1"]));
+    // The l1 edge shown is the one under Lambda (before Offset Pair).
+    let parents: Vec<String> = field(&v, "ParentName").iter().map(|x| x.as_str().unwrap().to_string()).collect();
+    assert_eq!(parents, strs(&["Kappa", "Deeper", "Lambda"]));
     assert_eq!(count(&v), Some(5));
 }
 
@@ -705,16 +732,17 @@ fn a_restricted_user_pages_and_counts_only_their_elements() {
     assert_eq!((r.status, r.text.trim()), (200, "7"));
 }
 
-/// Order keys are evaluated only for matches: an unknown property is a 400
-/// when anything matches and nothing when the filter keeps nothing; a
-/// direction that is not asc or desc is a syntax error.
+/// An unknown property as an order key is a 400 (one match or several); a
+/// direction that is not asc or desc is a syntax error; arithmetic on an
+/// unset attribute is invalid where evaluated; an order over a filter that
+/// keeps nothing is an empty, counted page.
 #[test]
-fn order_key_errors_show_only_where_a_key_is_evaluated() {
+fn order_key_errors_and_an_ordered_page_of_nothing() {
     let r = get_reply(&format!("{ITEMS}?$select=Name&$filter=Level gt 0&$orderby=Name,NoSuchThing desc"));
     assert_eq!((r.status, r.code(), r.message()), (400, "278", "The request is not valid."));
-    // Nothing matches: no key is read, 200 with nothing and a count of 0.
-    let v = ok(&format!("{ITEMS}?$select=Name&$filter=Name eq 'nope'&$orderby=NoSuchThing&$count=true"));
-    assert_eq!((names(&v), count(&v)), (Vec::<String>::new(), Some(0)));
+    // One match (nothing to compare it with): still refused.
+    let r = get_reply(&format!("{ITEMS}?$select=Name&$filter=Name eq 'k1'&$orderby=NoSuchThing"));
+    assert_eq!((r.status, r.code()), (400, "278"));
     // An order over a filter that keeps nothing, with paging: empty, count 0.
     let v = ok(&format!(
         "{ITEMS}?$select=Name&$filter=Level gt 0 and Parents/any() and not Components/any()&$orderby=Name desc&$top=3&$skip=1&$count=true"
@@ -725,5 +753,22 @@ fn order_key_errors_show_only_where_a_key_is_evaluated() {
     assert_eq!((r.status, r.code()), (400, "278"));
     // Arithmetic on an unset score as a key: invalid where evaluated.
     let r = get_reply(&format!("{ITEMS}?$select=Name&$orderby=Attributes/Score add 1"));
-    assert_eq!((r.status, r.message()), (400, "The request is not valid."));
+    assert_eq!((r.status, r.code(), r.message()), (400, "278", "The request is not valid."));
+    // Only the scored elements: every key evaluates, Score + 1 ascending.
+    assert_eq!(
+        ordered(ITEMS, "$filter=Attributes/Score ne null&$orderby=Attributes/Score add 1&$top=3"),
+        strs(&["k2", "Lambda", UNICODE])
+    );
+}
+
+/// An unknown property in `$orderby` is refused even when the filter keeps
+/// nothing (no key is ever evaluated): the reference server checks the
+/// property when it reads the option and answers 400 code 278.
+#[test]
+#[ignore = "bug: an unknown $orderby property is accepted (200, empty) when the filter keeps nothing; the reference server answers 400"]
+fn an_unknown_order_key_is_refused_even_when_nothing_matches() {
+    let r = get_reply(&format!("{ITEMS}?$select=Name&$filter=Name eq 'nope'&$orderby=NoSuchThing&$count=true"));
+    assert_eq!((r.status, r.code()), (400, "278"));
+    let r = get_reply(&format!("{ITEMS}?$select=Name&$filter=Level gt 4&$orderby=Name,NoSuchThing desc&$top=1"));
+    assert_eq!((r.status, r.code()), (400, "278"));
 }
