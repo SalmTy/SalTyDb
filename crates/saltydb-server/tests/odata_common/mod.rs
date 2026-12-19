@@ -153,20 +153,28 @@
 //!   anything else is false for `eq`, `gt`, `lt`, ... and true for `ne`.
 //! * `Type` compares as a number (`Type eq 3`: consolidated; `Type eq
 //!   'Consolidated'` finds nothing).
-//! * Arithmetic on `null` (an unset attribute), division or `mod` by 0,
-//!   a property that is not there, a function that is not there, a path
-//!   through a single-valued navigation property (`Hierarchy/Name`) or
-//!   through a collection (`Parents/Name`): `400` "The request is not
-//!   valid.", but only where it is evaluated: `and`/`or` stop early, and
-//!   without `$orderby` or `$count` the filter stops once `$top` are found.
-//! * A single-valued navigation property is a collection of one for a lambda
+//! * Arithmetic on `null` (an unset attribute), division or `mod` by 0:
+//!   `400` "The request is not valid.", but only where it is evaluated:
+//!   `and`/`or` stop early, and without `$orderby` or `$count` the filter
+//!   stops once `$top` are found.
+//! * A property, a lambda's navigation property or an order key the type
+//!   does not have, a path through a collection (`Parents/Name`), and a
+//!   function that is not there or given the wrong number of arguments: `400`
+//!   whatever the data (also in an expansion's options). Inside a lambda
+//!   body a path that starts with no variable is refused only where it is
+//!   evaluated.
+//! * A path through a single-valued navigation property (`Hierarchy/Name`)
+//!   is an operand, and for a lambda such a property is a collection of one
 //!   (`Hierarchy/any(h: h/Name eq 'QxItem')`).
-//! * Comparisons do not chain (`Level eq 0 eq true` is a syntax error).
-//! * Not there (refused with `400`): `in`, `has`, `-` before anything but a
-//!   number, `round`/`floor`/`ceiling`, date functions, `now()`, `$search`,
-//!   `$apply`, `$levels` (but `$levels` inside `$expand(...)` is passed
-//!   over), lambdas over `Processes` (they have no navigation properties).
-//! * `$filter` given twice: the last one counts.
+//! * Comparisons chain left to right (`Level eq 0 eq true`), and `not` and
+//!   `-` bind tighter than any binary operator (`not Level eq 1` is
+//!   `(not Level) eq 1`).
+//! * Not there (refused with `400`): `in`, `has`, `round`/`floor`/
+//!   `ceiling`, date functions, `now()`, `$search`, `$apply`, `$levels` (but
+//!   `$levels` inside `$expand(...)` is passed over).
+//! * A lambda ranges over a process's `Parameters` (a collection of complex
+//!   values).
+//! * `$filter` given twice: the first one counts.
 #![allow(dead_code)]
 
 use saltydb_server::auth::SESSION_COOKIE;

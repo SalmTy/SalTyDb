@@ -71,6 +71,146 @@ fn expand_items_for(t: &str, opts: &QueryOptions) -> R<Vec<(&'static str, QueryO
     Ok(merged)
 }
 
+/// The node type of a collection's entities (empty: not known here).
+pub(super) fn entity_node_type(parent: &Option<Node>, name: &str) -> &'static str {
+    match parent {
+        None => match root_function(name).map(|(_, of)| of).or_else(|| root_collection(name)) {
+            Some("Dimensions") => "Dimension",
+            Some("Cubes") => "Cube",
+            Some("Users") => "User",
+            Some("Groups") => "Group",
+            _ => "",
+        },
+        Some(p) => checked_type(p.type_name(), name),
+    }
+}
+
+/// The node type of what a navigation property leads to, for
+/// `check_names` (empty: not checked; a tuple's members hold more than a
+/// member declares).
+fn checked_type(t: &str, prop: &str) -> &'static str {
+    let declared = crate::schema::of_node(t).and_then(|e| e.navigation.iter().find(|n| n.name == prop));
+    match declared {
+        Some(n) if n.target == "TupleMember" => "",
+        _ => nav_target_type(t, prop),
+    }
+}
+
+/// Checks the names a request's `$filter` and `$orderby` give, of entities
+/// of the node type `t`, and those of its expansions, before any entity is
+/// read: a property or a navigation property the type does not have makes
+/// the request invalid whatever the data, as on the reference server (a name
+/// reached by no entity was let through). `own`: the options' own filter
+/// and order apply (a collection's, not an entity's).
+pub(super) fn check_names(t: &'static str, opts: &QueryOptions, own: bool) -> R<()> {
+    let invalid = || bad_request("The request is not valid.");
+    if own {
+        let mut vars = Vec::new();
+        for e in opts.filter.iter().chain(opts.orderby.iter().map(|(e, _)| e)) {
+            check_expr(e, t, &mut vars, false).map_err(|_| invalid())?;
+        }
+    }
+    // (What the expansions name is checked where they are rendered: views'
+    // axes and the like.)
+    let Ok(items) = expand_items_for(t, opts) else { return Ok(()) };
+    for (prop, nested) in &items {
+        check_names(checked_type(t, prop), nested, true)?;
+    }
+    Ok(())
+}
+
+/// What a name is on a node type.
+enum Named {
+    /// A property (what lies below it is not checked).
+    Property,
+    /// A navigation property, single-valued or not, to entities of a type.
+    Navigation(&'static str, bool),
+    /// Not known: the type is not, or holds what it does not declare.
+    Unknown,
+    Nothing,
+}
+
+fn named(t: &str, name: &str) -> Named {
+    let Some(e) = crate::schema::of_node(t) else { return Named::Unknown };
+    if e.properties.iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+        return Named::Property;
+    }
+    if let Some(n) = e.navigation.iter().find(|n| n.name.eq_ignore_ascii_case(name)) {
+        return Named::Navigation(checked_type(t, n.name), n.many);
+    }
+    if e.open || !e.base.is_empty() {
+        return Named::Unknown;
+    }
+    Named::Nothing
+}
+
+/// Checks the names of an expression over entities of the node type `t`
+/// (`vars`: the lambda variables in scope and the types they range over).
+/// Inside a lambda a path that starts with no variable is not checked (the
+/// reference server lets one through where nothing reaches it).
+fn check_expr(
+    e: &filter::Expr,
+    t: &'static str,
+    vars: &mut Vec<(String, &'static str)>,
+    in_lambda: bool,
+) -> Result<(), ()> {
+    use filter::Expr;
+    // (The type a path starts from, and the rest of it; none: not checked.)
+    let root = |path: &[String], vars: &[(String, &'static str)]| -> Option<(&'static str, usize)> {
+        match vars.iter().rev().find(|(n, _)| *n == path[0]) {
+            Some((_, ty)) => Some((*ty, 1)),
+            None if in_lambda => None,
+            None => Some((t, 0)),
+        }
+    };
+    match e {
+        Expr::Lit(_) | Expr::Int(_) => Ok(()),
+        Expr::Not(x) => check_expr(x, t, vars, in_lambda),
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Cmp(_, a, b) | Expr::Arith(_, a, b) => {
+            saltydb_core::with_stack(|| check_expr(a, t, vars, in_lambda))?;
+            saltydb_core::with_stack(|| check_expr(b, t, vars, in_lambda))
+        }
+        Expr::Call(_, args) => args.iter().try_for_each(|a| check_expr(a, t, vars, in_lambda)),
+        Expr::Path(path) => match root(path, vars) {
+            Some((ty, at)) => check_path(ty, &path[at..]),
+            None => Ok(()),
+        },
+        Expr::Lambda { nav, var, body, .. } => {
+            let over = match root(nav, vars) {
+                Some((ty, at)) => match &nav[at..] {
+                    [name] => match named(ty, name) {
+                        Named::Navigation(target, _) => target,
+                        Named::Nothing => return Err(()),
+                        Named::Property | Named::Unknown => "",
+                    },
+                    _ => "",
+                },
+                None => "",
+            };
+            vars.push((var.clone(), over));
+            let checked = check_expr(body, t, vars, true);
+            vars.pop();
+            checked
+        }
+    }
+}
+
+/// Checks a property path of entities of the node type `t` (through
+/// single-valued navigation properties).
+fn check_path(t: &'static str, path: &[String]) -> Result<(), ()> {
+    let Some(first) = path.first() else { return Ok(()) };
+    match named(t, first) {
+        Named::Nothing => Err(()),
+        Named::Property | Named::Unknown => Ok(()),
+        Named::Navigation(target, false) => check_path(target, &path[1..]),
+        // (A collection is read through a lambda or counted.)
+        Named::Navigation(_, true) => match path.get(1) {
+            Some(count) if count != "$count" => Err(()),
+            _ => Ok(()),
+        },
+    }
+}
+
 /// Whether the expansions asked for of a `t` can be written without one of
 /// them failing half way: they name what there is, and none filters or
 /// orders what it expands (a filter or an order is worked out item by item

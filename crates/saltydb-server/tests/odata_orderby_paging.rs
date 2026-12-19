@@ -764,7 +764,6 @@ fn order_key_errors_and_an_ordered_page_of_nothing() {
 /// nothing (no key is ever evaluated): the reference server checks the
 /// property when it reads the option and answers 400 code 278.
 #[test]
-#[ignore = "bug: an unknown $orderby property is accepted (200, empty) when the filter keeps nothing; the reference server answers 400"]
 fn an_unknown_order_key_is_refused_even_when_nothing_matches() {
     let r = get_reply(&format!("{ITEMS}?$select=Name&$filter=Name eq 'nope'&$orderby=NoSuchThing&$count=true"));
     assert_eq!((r.status, r.code()), (400, "278"));

@@ -426,7 +426,6 @@ fn an_expansion_filter_naming_no_property_is_refused() {
 }
 
 #[test]
-#[ignore = "bug: an unknown property in an expansion's $filter is accepted where no entity reaches it (reference: always 400)"]
 fn an_expansion_filter_naming_no_property_is_refused_where_nothing_reaches_it() {
     // Root Sum (the first element) has no parents; Kappa's components are
     // all numeric, so `and` would stop; Kappa's components are not

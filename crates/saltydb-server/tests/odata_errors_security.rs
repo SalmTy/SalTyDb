@@ -331,12 +331,10 @@ fn a_property_that_is_not_there_is_refused_where_reached() {
 
 /// A property that is not there makes the request invalid whatever the
 /// data: the reference server refuses each of these (400, code 278), as
-/// OData asks (a property is resolved against the type, not per entity).
-/// Here they answer 200 when no element reaches the property: behind a
-/// false `and`, behind a true `or` with `$top` filled, an order with no
-/// match. The same request then succeeds or fails by the data and the page.
+/// OData asks (a property is resolved against the type, not per entity):
+/// behind a false `and`, behind a true `or` with `$top` filled, an order
+/// with no match.
 #[test]
-#[ignore = "bug: an unknown property in $filter/$orderby is accepted when no entity reaches it (reference: always 400)"]
 fn a_property_that_is_not_there_is_refused_even_where_not_reached() {
     for options in [
         // No level is above 10: `and` stops on every element.

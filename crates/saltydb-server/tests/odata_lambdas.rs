@@ -12,8 +12,8 @@
 //! `odata_nested_lambdas`): a property without a variable inside a lambda body
 //! (the element filtered), an inner variable shadowing an outer one, and
 //! lambdas over single-valued navigations (`Hierarchy`, an edge's `Parent`
-//! and `Component`: 501 there). Two differences are kept as ignored bug
-//! tests at the end.
+//! and `Component`: 501 there). Two differences found there were fixed:
+//! the tests at the end.
 
 mod odata_common;
 
@@ -575,10 +575,8 @@ fn a_path_through_a_single_valued_navigation_is_an_operand() {
 
 /// An element has no `Children`: the reference server refuses the filter
 /// whatever the data (400, code 278), even behind an `and` that is false
-/// for every element. Here it answers 200 with nothing, so the same
-/// request succeeds or fails by the data.
+/// for every element.
 #[test]
-#[ignore = "bug: a lambda over a navigation property that is not there is accepted when no entity reaches it (reference: always 400)"]
 fn a_lambda_over_no_navigation_property_is_refused_even_where_not_reached() {
     refused(ITEMS, "Name ne Name and Children/any(c: true)");
     refused(ITEMS, "Level gt 10 and Children/all(c: c/Level eq 0)");
