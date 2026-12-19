@@ -406,6 +406,23 @@ faster on 170 of 171. Slower the first time on five shapes (sales by customer 2.
 against 29 to 37 ms. Private bytes at the end 2,913 MB against 980 MB, peak working set
 2,614 MB against 1,077 MB. The answers differ where they did.
 
+### Sampled again, 2026-12-19
+
+At `9795ebf` (the baseline of `6162b0b` and a fix to reading checkpoints the restart of this
+port needed), a fresh port, SalTyDB started fresh, the reference server as it had been running
+since 2026-12-17. First run 51.3 s on the reference server against 9.3 s; warm 35.5 s against
+0.94 s, SalTyDB faster on 155 of 171 and tied on the other 16 (1 to 2 ms each). Slower the first
+time on six shapes: the ledger crossjoin 0.7 s against 1.5 s, payroll leaves by measures 153 ms
+against 261 ms, and four small ones of 2 to 150 ms; sales by customer is no longer among them. A
+sales cell written: 7 to 59 ms against 2 to 5 ms; the sales total read after it 2.0 to 2.1 s
+against 8 to 9 ms, the KPI total 1.6 s against 27 to 49 ms. Private bytes at the end 3,267 MB
+against 598 MB, peak working set 2,862 MB (reached before the run) against 807 MB. Besides the
+payroll cells and the last digits, the answers differ on seven zero-suppressed lists. Five are
+the reference server's: rows its feeders reach that hold nothing (125 depreciation entities, 549
+cost centres of the ledger, 1,247 entity and capex-line pairs) and rows it drops that hold values
+(12 grades of payroll assumptions, 60 grade-year pairs). In two, of currencies (one row more
+here, and 12 currency-period pairs), the rate rule gives 1 over empty cells, as the port warned.
+
 ### A fifth model: subscriptions, 2026-12-05
 
 A model made for the comparison (`tools/models/subscriptions`, kept outside this repository):
