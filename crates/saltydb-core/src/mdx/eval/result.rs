@@ -336,4 +336,22 @@ impl<'a> RuleFlags<'a> {
             Err(_) => Ok(false),
         }
     }
+
+    /// Whether a statement of the rules is for the cell at `ids`, though it
+    /// may leave the cell its value (see [`crate::rules::covers`]).
+    pub fn covers(&self, ids: &[ElementId]) -> bool {
+        match self.compiled.as_ref() {
+            Ok(c) => crate::rules::covers(self.cube, c, &self.dims, ids),
+            Err(_) => false,
+        }
+    }
+
+    /// Marks as given by a rule the cells the reader may not write that a
+    /// statement is for though it leaves them their value (`STET`): as the
+    /// reference server shows a cell the reader may not write (`RuleDerived`
+    /// true, `Updateable` 268435717), where it shows a writable one as its
+    /// own. Of cells whose rule flags are worked out.
+    pub fn mark_read_only(&self, cells: &mut crate::mdx::Cells) {
+        cells.mark_rule_derived_where(|ids| self.covers(ids));
+    }
 }

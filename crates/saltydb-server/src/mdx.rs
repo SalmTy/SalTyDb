@@ -520,6 +520,20 @@ fn spread_error(e: Error) -> Reply {
 /// caller's holds are marked as each reader comes: see
 /// `Cellset::refresh_holds`.)
 pub(crate) fn apply_cell_security(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::CellsetResult) {
+    restrict_cells(model, result);
+    // A cell the caller may not write that a rule leaves its value (`STET`)
+    // shows as a rule's (where the rule flags were worked out with the
+    // cells; otherwise as they are: see `Cellset::complete_flags`).
+    if !result.flags_pending {
+        if let Ok(cube) = model.cube(&result.cube) {
+            if let Ok(Some(rules)) = saltydb_core::mdx::RuleFlags::new(model, cube) {
+                rules.mark_read_only(&mut result.cells);
+            }
+        }
+    }
+}
+
+fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::CellsetResult) {
     let Ok(cube) = model.cube(&result.cube) else { return };
     let n = result.cells.len();
     // Locked cubes and elements take no writes from anyone.

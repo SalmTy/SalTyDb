@@ -569,6 +569,21 @@ impl Cells {
         }
     }
 
+    /// Marks as given by a rule each cell the user may not write, with
+    /// coordinates and no calculated member part of it, not so marked yet,
+    /// that `rule` says a rule is for (see `RuleFlags::mark_read_only`).
+    pub fn mark_rule_derived_where(&mut self, mut rule: impl FnMut(&[ElementId]) -> bool) {
+        for i in 0..self.len() {
+            if self.flags[i] & (RESTRICTED | RULE_DERIVED | CALCULATED) != RESTRICTED {
+                continue;
+            }
+            let Some(coords) = self.coords(i) else { continue };
+            if rule(coords) {
+                self.flags[i] |= RULE_DERIVED;
+            }
+        }
+    }
+
     /// Sets, for every cell with coordinates that no calculated member is
     /// part of, its picklist, as `list` says: none is asked of a
     /// consolidation, a cell the user may not write or one a rule is known

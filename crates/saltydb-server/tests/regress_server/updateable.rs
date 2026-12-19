@@ -800,3 +800,69 @@ fn cells_changed_in_the_sandbox_read_are_marked() {
     assert_eq!(want[at(2, "m5")], 268_435_729);
     check_in(&s, "u", "usb", &want);
 }
+
+/// A cell a rule leaves its value (`STET`) shows as a rule's to a reader
+/// who may not write it, as on the reference server: `RuleDerived` true
+/// and 268435717 (read-only and a rule's), where a reader who may write it
+/// sees a plain cell (its list too). Through a listing (the rule flags
+/// worked out after the query), the query's answer (with it) and
+/// `$filter`, for the user (a row of `READ` elements) and the
+/// administrator under a lock of the cube.
+#[test]
+fn a_read_only_cell_a_rule_leaves_its_value_shows_as_a_rules() {
+    let s = model();
+    admin(
+        &s,
+        "PATCH",
+        "Cubes('Q')",
+        json!({ "Rules": "SKIPCHECK;\n['m3'] = N: 1;\n['m4'] = N: 2;\n['mT3'] = C: 7;\n['mS3'] = S: 'calc';\n\
+                         ['r2','m7'] = N: STET;\n['m7'] = N: 4;\n" }),
+    );
+    let m7 = |want: &mut Vec<u64>, r2: u64| {
+        for r in 0..3 {
+            want[at(r, "m7")] = if r == 1 { r2 } else { RULE };
+        }
+    };
+    let read = |who: &str, want: &[u64]| {
+        let select = "$select=Ordinal,Updateable,RuleDerived";
+        let id = cellset(&s, who);
+        let got = get(&s, who, &format!("Cellsets('{id}')/Cells?{select}"));
+        let r = s.send(
+            "POST",
+            &format!("ExecuteMDX?$expand=Cells({select})"),
+            &[("Authorization", &auth(who))],
+            &json!({ "MDX": mdx() }),
+        );
+        assert_eq!(r.status, 201, "{}", r.text);
+        for (route, cells) in [("listing", &got["value"]), ("answer", &r.body["Cells"])] {
+            let cells = cells.as_array().unwrap();
+            let u: Vec<u64> = cells.iter().map(|c| c["Updateable"].as_u64().unwrap()).collect();
+            assert_eq!(u, want, "{who}: {route}");
+            let k = at(1, "m7");
+            assert_eq!(cells[k]["RuleDerived"], json!(want[k] & 0x04 != 0), "{who}: {route}");
+        }
+        let id = cellset(&s, who);
+        let got = get(&s, who, &format!("Cellsets('{id}')/Cells?$filter=RuleDerived&$select=Ordinal"));
+        let got: Vec<u64> = got["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+        let expected: Vec<u64> = (0..want.len() as u64).filter(|&i| want[i as usize] & 0x04 != 0).collect();
+        assert_eq!(got, expected, "{who}: $filter=RuleDerived");
+    };
+    let mut admin_want = admin_expected();
+    m7(&mut admin_want, LIST);
+    read("Admin", &admin_want);
+    let mut user_want = user_expected();
+    m7(&mut user_want, READ_RULE);
+    read("u", &user_want);
+    admin(&s, "POST", &format!("Cubes('Q')/{SCHEMA_ALIAS}.Lock"), json!({}));
+    let locked: Vec<u64> = admin_want
+        .iter()
+        .map(|&u| match u {
+            CALC => CALC,
+            u if u & 0x1000_0000 != 0 => u | 0x01,
+            u => 0x1000_0001 | (u & 0xF00),
+        })
+        .collect();
+    let mut locked = locked;
+    locked[at(1, "m7")] = READ_RULE;
+    read("Admin", &locked);
+}

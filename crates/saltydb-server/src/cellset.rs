@@ -179,6 +179,7 @@ impl Cellset {
             if let Ok(rules) = saltydb_core::mdx::RuleFlags::new(model, cube) {
                 if let Some(rules) = rules {
                     cells.fill_rule_derived(|coords| rules.at(coords).unwrap_or(false));
+                    rules.mark_read_only(&mut cells);
                 }
                 self.rules_pending.store(false, Ordering::Release);
             }
