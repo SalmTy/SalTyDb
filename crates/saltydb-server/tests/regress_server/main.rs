@@ -25,6 +25,7 @@ mod runs;
 mod sandboxes;
 mod schema;
 mod sessions;
+mod updateable;
 
 pub struct Server {
     pub base: String,

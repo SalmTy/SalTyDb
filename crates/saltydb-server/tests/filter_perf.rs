@@ -413,6 +413,7 @@ fn filter_property_times() {
         ("h select *, page", "$select=*&$top=100".into()),
         ("i Value gt 0 and HasPicklist", format!("$filter=Value gt 0 and HasPicklist&{page}")),
         ("j select Updateable, page", "$select=Ordinal,Value,Updateable&$top=100".into()),
+        ("l Updateable eq 266", format!("$filter=Updateable eq 266&{page}")),
     ];
     let elements = "Dimensions('Item')/Hierarchies('Item')/Elements";
     let element_cases: Vec<(&str, String)> = vec![

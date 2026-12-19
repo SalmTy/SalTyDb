@@ -13,7 +13,43 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use saltydb_core::mdx::AxisResult;
-pub use saltydb_core::mdx::{CellView, Cells, ValueView};
+pub use saltydb_core::mdx::{CellView, Cells, Hold, ValueView};
+
+/// A cell's `Updateable`, a set of bits as the reference server gives it:
+///
+/// * `0x01` the reading user may not write the cell (cell, element or
+///   cube security, a lock, a data reservation); `0x02` they may;
+/// * `0x04` a rule or a calculated member gives it;
+/// * `0x08` it has a picklist (only a writable leaf: never a
+///   consolidation, a rule's cell or a cell the user may not write);
+/// * `0x100` the reading user holds nothing there, `0x200` they hold the
+///   leaf, `0x800` the consolidation (shown on read-only cells too);
+/// * `0x10000000` the cell takes no writes (read-only or a rule's).
+///
+/// A calculated member's cell is `0x10000004`: no hold applies to it.
+/// (Every reader of the property asks here: a listing, the streamed
+/// writer, a filter or an order.)
+pub fn updateable(c: &CellView<'_>) -> u32 {
+    const READ_ONLY: u32 = 0x01;
+    const WRITABLE: u32 = 0x02;
+    const RULE: u32 = 0x04;
+    const PICKLIST: u32 = 0x08;
+    const NO_WRITES: u32 = 0x1000_0000;
+    if c.calculated {
+        return NO_WRITES | RULE;
+    }
+    let hold = match c.hold {
+        Hold::None => 0x100,
+        Hold::Leaf => 0x200,
+        Hold::Consolidated => 0x800,
+    };
+    let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+    if c.restricted || c.rule_derived {
+        NO_WRITES | hold | bit(c.rule_derived, RULE) | bit(c.restricted, READ_ONLY)
+    } else {
+        hold | WRITABLE | bit(c.picklist.is_some() && !c.consolidated, PICKLIST)
+    }
+}
 
 /// One stored cellset. Axes never change; cells can be updated.
 pub struct Cellset {
@@ -42,8 +78,8 @@ pub struct Cellset {
 
 /// Which of what a query left out of its cells a reader needs (see
 /// `Cellset::complete_flags`): whether a rule gives each cell
-/// (`Updateable`, `RuleDerived`), the cells' picklists (`HasPicklist`,
-/// `PicklistValues`).
+/// (`Updateable`, `RuleDerived`), the cells' picklists (`Updateable`,
+/// `HasPicklist`, `PicklistValues`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
     pub rules: bool,
@@ -74,7 +110,8 @@ impl Cellset {
     /// The cell properties that are worked out only when asked for, and
     /// what each needs (see `complete_flags`).
     pub const LAZY_PROPERTIES: [(&'static str, Need); 4] = [
-        ("Updateable", Need::RULES),
+        // (`Updateable` says whether a cell has a picklist: bit 0x08.)
+        ("Updateable", Need::ALL),
         ("RuleDerived", Need::RULES),
         ("HasPicklist", Need::PICKLISTS),
         ("PicklistValues", Need::PICKLISTS),
@@ -129,6 +166,38 @@ impl Cellset {
             self.picklists_pending.store(false, Ordering::Release);
         }
         let after = cells.bytes();
+        self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
+    }
+
+    /// [`Cellset::complete_flags`] for a reader that shows only `cells` (a
+    /// page): while the picklists are not worked out and the page is a
+    /// small part of the cells (under a sixteenth), those of the page alone
+    /// are, and the cellset's are left to a reader of them all. (A page of
+    /// `Updateable`, which says whether a cell has a picklist, worked out
+    /// the picklists of a million cells to show a hundred.)
+    pub fn complete_flags_of(
+        &self,
+        model: &saltydb_core::Model,
+        need: Need,
+        cells: impl ExactSizeIterator<Item = usize>,
+    ) {
+        let all = self.cells.read().len();
+        if !need.picklists || !self.picklists_pending.load(Ordering::Acquire) || cells.len().saturating_mul(16) >= all {
+            return self.complete_flags(model, need);
+        }
+        self.complete_flags(model, Need { picklists: false, ..need });
+        let mut held = self.cells.write();
+        if !self.picklists_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(cube) = model.cube(&self.cube) else { return };
+        let before = held.bytes();
+        let principal = crate::rest::principal();
+        let filter = saltydb_core::security::ElementFilter::new(model, &principal);
+        if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
+            held.fill_picklists_of(cells, |coords| sources.at(coords));
+        }
+        let after = held.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
     }
 }
@@ -487,16 +556,37 @@ mod tests {
             let now = parts(&lists.cells.read());
             assert!(now.iter().zip(&eager).all(|(n, e)| n.as_ref().unwrap().1 == e.as_ref().unwrap().1));
             assert!(now.iter().all(|n| !n.as_ref().unwrap().0));
+            // A page (under a sixteenth of the cells) works out its own
+            // cells' picklists alone, and the cellset's are still to do.
+            let page = lazy(&store);
+            page.complete_flags_of(&model, Need::PICKLISTS, [0, 15].into_iter());
+            let now = parts(&page.cells.read());
+            for (i, (n, e)) in now.iter().zip(&eager).enumerate() {
+                let listed = &n.as_ref().unwrap().1;
+                if i == 0 || i == 15 {
+                    assert_eq!(listed, &e.as_ref().unwrap().1, "{i}");
+                    assert!(listed.is_some(), "{i}");
+                } else {
+                    assert!(listed.is_none(), "{i}");
+                }
+            }
+            page.complete_flags_of(&model, Need::PICKLISTS, 0..50);
+            assert_eq!(
+                parts(&page.cells.read()).iter().map(|n| n.as_ref().unwrap().1.clone()).collect::<Vec<_>>(),
+                eager.iter().map(|e| e.as_ref().unwrap().1.clone()).collect::<Vec<_>>()
+            );
         });
         // What a selection needs.
         let sel = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "updateable"])), &[]), Need::RULES);
+        assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "updateable"])), &[]), Need::ALL);
+        assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "RuleDerived"])), &[]), Need::RULES);
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["HASPICKLIST"])), &[]), Need::PICKLISTS);
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["RuleDerived", "PicklistValues"])), &[]), Need::ALL);
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["*"])), &[]), Need::ALL);
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "HasDrillthrough"])), &[]), Need::NOTHING);
         assert_eq!(Cellset::selects_lazy(None, &DEFAULT_CELL_PROPERTIES), Need::NOTHING);
-        assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "Updateable"]), Need::RULES);
+        assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "Updateable"]), Need::ALL);
+        assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "RuleDerived"]), Need::RULES);
     }
 
     /// The oldest cellsets go when the store passes its byte budget; the

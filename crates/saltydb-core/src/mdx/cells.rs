@@ -60,6 +60,8 @@ pub struct Cells {
     text: String,
     ends: Vec<usize>,
     picklists: HashMap<u32, crate::picklist::List>,
+    /// The reading user's holds on cells (few cells have one).
+    holds: HashMap<u32, Hold>,
 }
 
 /// The columns of [`Cells`] as they are read, before they are known to
@@ -75,6 +77,7 @@ struct Columns {
     text: String,
     ends: Vec<usize>,
     picklists: HashMap<u32, crate::picklist::List>,
+    holds: HashMap<u32, Hold>,
 }
 
 impl TryFrom<Columns> for Cells {
@@ -101,7 +104,8 @@ impl TryFrom<Columns> for Cells {
             && (c.format.is_empty() || c.format.len() == n)
             && c.format.iter().all(|f| (*f as usize) < c.formats.len())
             && strings
-            && c.picklists.keys().all(|k| (*k as usize) < n);
+            && c.picklists.keys().all(|k| (*k as usize) < n)
+            && c.holds.keys().all(|k| (*k as usize) < n);
         if !fits {
             return Err("cells whose columns do not fit together".into());
         }
@@ -115,6 +119,7 @@ impl TryFrom<Columns> for Cells {
             text: c.text,
             ends: c.ends,
             picklists: c.picklists,
+            holds: c.holds,
         })
     }
 }
@@ -124,6 +129,16 @@ impl TryFrom<Columns> for Cells {
 pub enum ValueView<'a> {
     Number(f64),
     String(&'a str),
+}
+
+/// A hold of the reading user on a cell (see `spread::Holds`): its leaf
+/// held, or the consolidation itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Hold {
+    #[default]
+    None,
+    Leaf,
+    Consolidated,
 }
 
 /// A cell as a response shows it (see [`Cells::view`]).
@@ -138,6 +153,7 @@ pub struct CellView<'a> {
     pub hidden: bool,
     pub restricted: bool,
     pub annotated: bool,
+    pub hold: Hold,
 }
 
 impl CellView<'_> {
@@ -360,6 +376,9 @@ impl Cells {
         };
         let format = other.formats[other.format.get(i).map_or(0, |f| *f as usize)].clone();
         self.push_parts(value, flags, other.coords(i), &format, other.picklists.get(&(i as u32)).cloned());
+        if let Some(h) = other.holds.get(&(i as u32)) {
+            self.holds.insert((self.values.len() - 1) as u32, *h);
+        }
     }
 
     /// The element coordinates of cell `i` (`None`: a calculated member is
@@ -435,6 +454,11 @@ impl Cells {
             hidden: flags & HIDDEN != 0,
             restricted: flags & RESTRICTED != 0,
             annotated: flags & ANNOTATED != 0,
+            hold: if self.holds.is_empty() {
+                Hold::None
+            } else {
+                self.holds.get(&(i as u32)).copied().unwrap_or_default()
+            },
         })
     }
 
@@ -446,6 +470,18 @@ impl Cells {
     /// Marks cell `i` as one the user may not write to.
     pub fn restrict(&mut self, i: usize) {
         self.flags[i] |= RESTRICTED;
+    }
+
+    /// Gives cell `i` the reading user's hold on it.
+    pub fn set_hold(&mut self, i: usize, hold: Hold) {
+        match hold {
+            Hold::None => {
+                self.holds.remove(&(i as u32));
+            }
+            h => {
+                self.holds.insert(i as u32, h);
+            }
+        }
     }
 
     /// Hides cell `i` from the user: it reads as empty.
@@ -487,9 +523,18 @@ impl Cells {
 
     /// Sets, for every cell with coordinates that no calculated member is
     /// part of, its picklist, as `list` says.
-    pub fn fill_picklists(&mut self, mut list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>) {
-        for i in 0..self.len() {
-            if self.flags[i] & CALCULATED != 0 {
+    pub fn fill_picklists(&mut self, list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>) {
+        self.fill_picklists_of(0..self.len(), list);
+    }
+
+    /// [`Cells::fill_picklists`] for cells `cells` alone.
+    pub fn fill_picklists_of(
+        &mut self,
+        cells: impl IntoIterator<Item = usize>,
+        mut list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>,
+    ) {
+        for i in cells {
+            if self.flags.get(i).is_none_or(|f| f & CALCULATED != 0) {
                 continue;
             }
             let Some(coords) = self.coords(i) else { continue };
@@ -519,6 +564,7 @@ impl Cells {
             + self.ends.capacity() * std::mem::size_of::<usize>()
             + self.formats.iter().map(|f| f.len() + 16).sum::<usize>()
             + self.picklists_bytes()
+            + self.holds.capacity() * 16
     }
 }
 

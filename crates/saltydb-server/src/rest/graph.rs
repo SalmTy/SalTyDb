@@ -1316,16 +1316,7 @@ pub(super) fn cell_property(c: &crate::cellset::CellView<'_>, i: usize, name: &s
         },
         "FormatString" => c.format_string.into(),
         "FormattedValue" => c.formatted().into(),
-        "Updateable" => if c.restricted {
-            268_435_713
-        } else if c.calculated {
-            268_435_460
-        } else if c.rule_derived {
-            268_435_716
-        } else {
-            258
-        }
-        .into(),
+        "Updateable" => crate::cellset::updateable(c).into(),
         "RuleDerived" => (c.calculated || c.rule_derived).into(),
         "Annotated" => c.annotated.into(),
         "Consolidated" => c.consolidated.into(),

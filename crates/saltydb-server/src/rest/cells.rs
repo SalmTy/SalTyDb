@@ -423,7 +423,7 @@ pub(super) fn write_cells_picked(
     // (What the query left out of its cells, where it is shown.)
     let need =
         chosen.iter().fold(crate::cellset::Need::NOTHING, |n, p| n.and(crate::cellset::Need::of(CELL_PROPS[*p])));
-    cs.complete_flags(model, need);
+    cs.complete_flags_of(model, need, (from..to).map(|k| pick.map_or(k, |p| p.at(k))));
     // An entity whose key is not selected is identified by `@odata.id`.
     let with_id = !plain_metadata()
         && !compact
@@ -517,16 +517,7 @@ pub(super) fn write_cells_picked(
                             }
                         }
                         5 => {
-                            let u: u32 = if c.restricted {
-                                268_435_713
-                            } else if c.calculated {
-                                268_435_460
-                            } else if c.rule_derived {
-                                268_435_716
-                            } else {
-                                258
-                            };
-                            buf.extend_from_slice(u.to_string().as_bytes());
+                            buf.extend_from_slice(itoa::Buffer::new().format(crate::cellset::updateable(&c)).as_bytes())
                         }
                         6 => buf.extend_from_slice(if c.calculated || c.rule_derived { b"true" } else { b"false" }),
                         8 => buf.extend_from_slice(if c.consolidated { b"true" } else { b"false" }),

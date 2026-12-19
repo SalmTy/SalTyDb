@@ -1,0 +1,294 @@
+//! `Updateable`, the bits that say what the reading user may do with a
+//! cell (see `cellset::updateable`): every case as the reference server
+//! gave it (probed), through a listing, the streamed writer
+//! (`GetPartition`) and `$filter`, for an administrator and for a user with
+//! read-only and hidden cells, with holds, a lock and data reservations.
+
+use crate::*;
+
+/// A writable leaf; with a picklist; a held leaf; a held consolidation.
+const PLAIN: u64 = 0x102;
+const LIST: u64 = 0x10A;
+const HELD: u64 = 0x202;
+const HELD_LIST: u64 = 0x20A;
+const HELD_TOTAL: u64 = 0x802;
+/// A rule's cell; a cell the user may not write; both; a calculated
+/// member's cell.
+const RULE: u64 = 0x1000_0104;
+const READ: u64 = 0x1000_0101;
+const READ_RULE: u64 = 0x1000_0105;
+const CALC: u64 = 0x1000_0004;
+
+/// Cube Q of R (r1..r4, rT = r1 + r2) and M: m1 plain, m2 a static
+/// picklist of the attribute, m3 a rule, m4 a rule with a picklist, m5 a
+/// picklist of the control cube at r1, m6 a dimension's, m7 a subset's,
+/// mS text, mS2 text with a picklist, mS3 text of a rule, mT = m1 + m2,
+/// mT2 = m1 with a picklist, mT3 = m1 + m5 of a consolidation rule. User
+/// `u` (group G) may write the cube; of R it may read r2 only, not see r3;
+/// cell security makes r1 m1, r1 m2 and r4 m3 read-only and hides r4 m1
+/// and r4 m2. (As on the reference server when the probe ran.)
+fn model() -> Server {
+    let s = serve_secured();
+    let ok = |method: &str, path: &str, body: Value| admin(&s, method, path, body);
+    ok("POST", "Dimensions", dimension("R", "r1 r2 r3 r4 rT:C", "rT>r1 rT>r2"));
+    ok(
+        "POST",
+        "Dimensions",
+        dimension("M", "m1 m2 m3 m4 m5 m6 m7 mS:S mS2:S mS3:S mT:C mT2:C mT3:C", "mT>m1 mT>m2 mT2>m1 mT3>m1 mT3>m5"),
+    );
+    ok("POST", "Dimensions", dimension("}PickList", "Value:S", ""));
+    ok("POST", "Cubes", cube("Q", &["R", "M"]));
+    ok("POST", "Cubes", cube("}PickList_Q", &["R", "M", "}PickList"]));
+    let put = |cube: &str, tuple: &[&str], value: Value| {
+        ok(
+            "POST",
+            &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
+            json!({ "Cells": [{ "Tuple": tuple }], "Value": value }),
+        );
+    };
+    put("Q", &["r1", "m1"], json!(5));
+    put("}PickList_Q", &["r1", "m5", "Value"], json!("static:k:l"));
+    ok(
+        "PATCH",
+        "Cubes('Q')",
+        json!({ "Rules": "SKIPCHECK;\n['m3'] = N: 1;\n['m4'] = N: 2;\n['mT3'] = C: 7;\n['mS3'] = S: 'calc';\n" }),
+    );
+    ok("POST", "Groups", json!({ "Name": "G" }));
+    add_user(&s, "u", &["G"]);
+    ok("POST", "Cubes", cube("}CubeSecurity", &["}Cubes", "}Groups"]));
+    // (Control cubes are readable: the picklists' sources too.)
+    right(&s, "}CubeSecurity", "Q", "G", "WRITE");
+    ok("POST", "Cubes", cube("}ElementSecurity_R", &["R", "}Groups"]));
+    for (e, level) in [("r1", "WRITE"), ("r2", "READ"), ("r3", "NONE"), ("r4", "WRITE"), ("rT", "WRITE")] {
+        right(&s, "}ElementSecurity_R", e, "G", level);
+    }
+    ok("POST", "Cubes", cube("}CellSecurity_Q", &["R", "M", "}Groups"]));
+    for (r, m, level) in
+        [("r1", "m1", "READ"), ("r1", "m2", "READ"), ("r4", "m1", "NONE"), ("r4", "m2", "NONE"), ("r4", "m3", "READ")]
+    {
+        put("}CellSecurity_Q", &[r, m, "G"], json!(level));
+    }
+    // (Last: the security cube shares M, whose picklists its values would
+    // have to be in.)
+    let element = |e: &str| format!("Dimensions('R')/Hierarchies('R')/Elements('{e}')");
+    ok(
+        "POST",
+        "Dimensions('R')/Hierarchies('R')/Subsets",
+        json!({ "Name": "zs", "Elements@odata.bind": [element("r1"), element("r2")] }),
+    );
+    ok("POST", "Dimensions('M')/Hierarchies('M')/ElementAttributes", json!({ "Name": "Picklist", "Type": "String" }));
+    for (m, def) in [
+        ("m2", "static:a:b"),
+        ("m4", "static:x:y"),
+        ("m6", "dimension:R"),
+        ("m7", "subset:R:zs"),
+        ("mS2", "static:p:q"),
+        ("mT2", "static:c:d"),
+    ] {
+        put("}ElementAttributes_M", &[m, "Picklist"], json!(def));
+    }
+    s
+}
+
+const COLUMNS: [&str; 14] = ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "mS", "mS2", "mS3", "mT", "mT2", "mT3", "cm"];
+
+/// Rows r1, r2, r4, rT by the columns, and a calculated member.
+fn mdx() -> String {
+    let cols: Vec<String> =
+        COLUMNS.iter().map(|m| if *m == "cm" { "[M].[M].[cm]".into() } else { format!("[M].[M].[{m}]") }).collect();
+    format!(
+        "WITH MEMBER [M].[M].[cm] AS [M].[M].[m1] * 2 SELECT {{{}}} ON 0, \
+         {{[R].[R].[r1], [R].[R].[r2], [R].[R].[r4], [R].[R].[rT]}} ON 1 FROM [Q]",
+        cols.join(", ")
+    )
+}
+
+/// What the administrator sees (no hold, no lock), row by row.
+fn admin_expected() -> Vec<u64> {
+    let r1 = [PLAIN, LIST, RULE, RULE, LIST, LIST, LIST, PLAIN, LIST, RULE, PLAIN, PLAIN, RULE, CALC];
+    let r2 = [PLAIN, LIST, RULE, RULE, PLAIN, LIST, LIST, PLAIN, LIST, RULE, PLAIN, PLAIN, RULE, CALC];
+    // (Consolidations: no picklist; the rule of m3 and m4 is of leaves.)
+    let rt = [PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, LIST, RULE, PLAIN, PLAIN, RULE, CALC];
+    [r1, r2, r2, rt].concat()
+}
+
+/// What `u` sees.
+fn user_expected() -> Vec<u64> {
+    let r1 = [READ, READ, RULE, RULE, LIST, LIST, LIST, PLAIN, LIST, RULE, PLAIN, PLAIN, RULE, CALC];
+    let r2 = [READ, READ, READ_RULE, READ_RULE, READ, READ, READ, READ, READ, READ_RULE, READ, READ, READ_RULE, CALC];
+    let r4 = [READ, READ, READ_RULE, RULE, PLAIN, LIST, LIST, PLAIN, LIST, RULE, PLAIN, PLAIN, RULE, CALC];
+    let rt = [PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, PLAIN, LIST, RULE, PLAIN, PLAIN, RULE, CALC];
+    [r1, r2, r4, rt].concat()
+}
+
+/// Ordinal of row `r` (0..4), column `m`.
+fn at(r: usize, m: &str) -> usize {
+    r * COLUMNS.len() + COLUMNS.iter().position(|c| *c == m).unwrap()
+}
+
+fn auth(who: &str) -> String {
+    basic(who, if who == "Admin" { ADMIN_PASSWORD } else { "pw" })
+}
+
+/// A new cellset of the query as `who` (nothing but its id asked: what
+/// the query leaves out is worked out by the first reader).
+#[track_caller]
+fn cellset(s: &Server, who: &str) -> String {
+    let r = s.send("POST", "ExecuteMDX?$select=ID", &[("Authorization", &auth(who))], &json!({ "MDX": mdx() }));
+    assert_eq!(r.status, 201, "{}", r.text);
+    r.body["ID"].as_str().unwrap().to_string()
+}
+
+#[track_caller]
+fn get(s: &Server, who: &str, path: &str) -> Value {
+    let r = s.send("GET", path, &[("Authorization", &auth(who))], &Value::Null);
+    assert_eq!(r.status, 200, "{path}: {}", r.text);
+    r.body
+}
+
+fn updateables(v: &Value) -> Vec<u64> {
+    v["value"].as_array().unwrap().iter().map(|c| c["Updateable"].as_u64().unwrap()).collect()
+}
+
+/// `Updateable` of every cell as `who` reads it on fresh cellsets: in a
+/// listing, from the streamed writer, and by `$filter` (each value finds
+/// exactly its cells, and a bit read by `div` and `mod` too).
+#[track_caller]
+fn check(s: &Server, who: &str, want: &[u64]) {
+    let id = cellset(s, who);
+    let listed = updateables(&get(s, who, &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable")));
+    assert_eq!(listed, want, "{who}: listing");
+    let id = cellset(s, who);
+    let last = want.len() - 1;
+    let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=0,End={last})?$select=Ordinal,Updateable");
+    assert_eq!(updateables(&get(s, who, &path)), want, "{who}: streamed");
+    let mut values: Vec<u64> = want.to_vec();
+    values.sort_unstable();
+    values.dedup();
+    for v in values {
+        let id = cellset(s, who);
+        let got = get(s, who, &format!("Cellsets('{id}')/Cells?$filter=Updateable eq {v}&$select=Ordinal"));
+        let got: Vec<u64> = got["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+        let expected: Vec<u64> = (0..want.len() as u64).filter(|&i| want[i as usize] == v).collect();
+        assert_eq!(got, expected, "{who}: Updateable eq {v:#x}");
+    }
+    // The picklist bit, as a client reads it.
+    let id = cellset(s, who);
+    let got = get(s, who, &format!("Cellsets('{id}')/Cells?$filter=(Updateable div 8) mod 2 eq 1&$select=Ordinal"));
+    let got: Vec<u64> = got["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+    let expected: Vec<u64> = (0..want.len() as u64).filter(|&i| want[i as usize] & 0x08 != 0).collect();
+    assert_eq!(got, expected, "{who}: the picklist bit");
+}
+
+/// Every probed case, for the administrator and for the user.
+#[test]
+fn updateable_is_the_reference_servers_bits_in_every_case() {
+    let s = model();
+    check(&s, "Admin", &admin_expected());
+    check(&s, "u", &user_expected());
+}
+
+/// Selecting `Updateable` alone on a fresh cellset works out the
+/// picklists: the bit of a cell whose list comes from an attribute and of
+/// one whose list comes from the control cube (`HasPicklist` was never
+/// read).
+#[test]
+fn updateable_alone_gives_the_picklist_bit_of_a_fresh_cellset() {
+    let s = model();
+    for who in ["Admin", "u"] {
+        let id = cellset(&s, who);
+        let got = updateables(&get(&s, who, &format!("Cellsets('{id}')/Cells?$select=Updateable")));
+        for (m, source) in
+            [("m2", "an attribute"), ("m5", "the control cube"), ("m6", "a dimension"), ("m7", "a subset")]
+        {
+            let want = if who == "u" && m == "m2" { READ } else { LIST };
+            assert_eq!(got[at(0, m)], want, "{who}: r1 {m}, a list of {source}");
+        }
+    }
+}
+
+/// Holds are the reading user's: a held leaf is 0x200 where 0x100 was, a
+/// held consolidation 0x800, a held leaf with a picklist keeps its bit;
+/// another user sees none of them. Under a lock of the cube every cell is
+/// read-only, holds kept and picklists gone.
+#[test]
+fn holds_and_a_lock_show_in_updateable() {
+    let s = model();
+    let id = cellset(&s, "Admin");
+    let held = json!([
+        { "Ordinal": at(0, "m1"), "Value": "H" },
+        { "Ordinal": at(0, "m2"), "Value": "H" },
+        { "Ordinal": at(3, "mT"), "Value": "HC" },
+    ]);
+    let r = s.send("PATCH", &format!("Cellsets('{id}')/Cells"), &[("Authorization", &auth("Admin"))], &held);
+    assert!(r.status < 300, "{}", r.text);
+    let mut want = admin_expected();
+    want[at(0, "m1")] = HELD;
+    want[at(0, "m2")] = HELD_LIST;
+    want[at(3, "mT")] = HELD_TOTAL;
+    check(&s, "Admin", &want);
+    check(&s, "u", &user_expected());
+    admin(&s, "POST", &format!("Cubes('Q')/{SCHEMA_ALIAS}.Lock"), json!({}));
+    let locked: Vec<u64> = want
+        .iter()
+        .map(|&u| match u {
+            CALC => CALC,
+            u if u & 0x1000_0000 != 0 => u | 0x01,
+            u => 0x1000_0001 | (u & 0xF00),
+        })
+        .collect();
+    assert_eq!(locked[at(0, "m1")], 0x1000_0201);
+    assert_eq!(locked[at(3, "mT")], 0x1000_0801);
+    check(&s, "Admin", &locked);
+}
+
+/// Data reservations: under `ALLOWED` a cell another user reserved is
+/// read-only; under `REQUIRED` every cell the user has not reserved is
+/// (administrators write anyway: theirs are as without reservations).
+#[test]
+fn data_reservations_show_in_updateable() {
+    let s = model();
+    let ti = |prolog: &str| {
+        let r = admin(&s, "POST", "ExecuteProcessWithReturn", json!({ "Process": { "PrologProcedure": prolog } }));
+        assert_eq!(r.body["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{prolog}: {}", r.text);
+    };
+    ti("CellPutS('ALLOWED', '}CubeProperties', 'Q', 'DATARESERVATIONMODE');\nCubeDataReservationAcquire('Q', 'Admin', 0, 'r1|m6');");
+    let mut want = user_expected();
+    want[at(0, "m6")] = READ;
+    check(&s, "u", &want);
+    check(&s, "Admin", &admin_expected());
+    ti("CubeDataReservationRelease('Q', 'Admin', 'r1|m6');\nCellPutS('REQUIRED', '}CubeProperties', 'Q', 'DATARESERVATIONMODE');\nCubeDataReservationAcquire('Q', 'u', 0, 'r1|m6');");
+    let want: Vec<u64> = user_expected()
+        .iter()
+        .enumerate()
+        .map(|(i, &u)| match u {
+            _ if i == at(0, "m6") => LIST,
+            CALC => CALC,
+            u if u & 0x1000_0000 != 0 => u | 0x01,
+            _ => READ,
+        })
+        .collect();
+    check(&s, "u", &want);
+    check(&s, "Admin", &admin_expected());
+}
+
+/// A page of a large cellset (its cells written as they are sent) works
+/// out the picklists of its own cells for `Updateable`, and a listing of
+/// every cell after it gives every cell's (the rows repeated 20 times:
+/// 1,120 cells).
+#[test]
+fn a_page_of_a_large_cellset_gives_its_cells_picklist_bits() {
+    let s = model();
+    let rows = ["[R].[R].[r1]", "[R].[R].[r2]", "[R].[R].[r4]", "[R].[R].[rT]"].join(", ");
+    let rows = vec![rows; 20].join(", ");
+    let query = mdx().replace("{[R].[R].[r1], [R].[R].[r2], [R].[R].[r4], [R].[R].[rT]}", &format!("{{{rows}}}"));
+    let want: Vec<u64> = admin_expected().repeat(20);
+    let r = s.send("POST", "ExecuteMDX?$select=ID", &[("Authorization", &auth("Admin"))], &json!({ "MDX": query }));
+    assert_eq!(r.status, 201, "{}", r.text);
+    let id = r.body["ID"].as_str().unwrap().to_string();
+    let page = get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable&$skip=500&$top=60"));
+    assert_eq!(updateables(&page), want[500..560], "the page");
+    assert!(want[500..560].contains(&LIST));
+    let all = get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable"));
+    assert_eq!(updateables(&all), want, "every cell");
+}

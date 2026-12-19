@@ -472,7 +472,7 @@ fn denied(code: &'static str, message: &str) -> Error {
 }
 
 /// `ReadOnlyUser` in `}ClientProperties`: the user writes no cells.
-fn read_only_user(model: &Model, user: &str) -> bool {
+pub(crate) fn read_only_user(model: &Model, user: &str) -> bool {
     use saltydb_core::security::{CLIENTS, CLIENT_PROPERTIES};
     let Ok(cube) = model.cube(CLIENT_PROPERTIES) else { return false };
     let id = |d: &str, e: &str| -> Option<saltydb_core::ElementId> {

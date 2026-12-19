@@ -662,6 +662,19 @@ Cell properties: `Ordinal`, `Status` (`Data` or `Null`), `Value`, `FormatString`
 and `FormattedValue`. When the key (`Ordinal` for cells, `Name` for members) is not selected,
 the entity carries an `@odata.id` instead.
 
+`Updateable` is a set of bits, as on the reference server: `0x01` the caller may not write the
+cell (cell, element or cube security, a read-only user, the security overlay, a lock, another
+user's data reservation or a required one not held), `0x02` they may; `0x04` a rule or a
+calculated member gives the cell; `0x08` the cell has a picklist (a writable leaf only: never a
+consolidation, a rule's cell or a cell the caller may not write); `0x100` the caller holds
+nothing there, `0x200` they hold the leaf, `0x800` the consolidation (shown on read-only cells
+too); `0x10000000` the cell takes no writes. So a plain leaf is 258 (`0x102`), one with a
+picklist 266 (`0x10A`), a held leaf 514 (`0x202`), a held consolidation 2050 (`0x802`), a
+rule's cell 268435716 (`0x10000104`), a read-only cell 268435713 (`0x10000101`), a read-only
+rule's cell 268435717 (`0x10000105`) and a calculated member's cell 268435460
+(`0x10000004`). Reading it works out the cells' picklists as `HasPicklist` does. (The
+reference server's `0x10`, a cell changed in the sandbox read, is not set.)
+
 Cells expand their `Members` (`$expand=Cells($select=Value;$expand=Members($select=Name))`):
 the members of the cell's tuples, the last axis (the slicer) first.
 

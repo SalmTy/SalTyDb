@@ -734,7 +734,7 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
                     mdx::execute_with(&model, &query, opts, &filter, Some(&*db))
                 }),
             }?;
-            Msg::Cellset(WireCellset { positions: db.positions_read(&read), ..result.into() })
+            Msg::Cellset(Box::new(WireCellset { positions: db.positions_read(&read), ..result.into() }))
         }
         other => return Err(io_err(format!("unexpected request {other:?}"))),
     })

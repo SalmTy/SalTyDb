@@ -336,10 +336,11 @@ fn a_filter_reads_every_element_attribute_as_the_listing_shows_it() {
     }
 }
 
-/// A reader of whether a rule gives a cell (a listing of `Updateable`, a
-/// filter by `RuleDerived`, a write through the cellset) works out no
-/// picklist: a picklist given after it is the one the cellset shows,
-/// while a cell a rule gives is still refused a value.
+/// A reader of whether a rule gives a cell (a filter by `RuleDerived`, a
+/// write through the cellset) works out no picklist: a picklist given
+/// after it is the one the cellset shows, while a cell a rule gives is
+/// still refused a value. A listing of `Updateable`, which says whether a
+/// cell has a picklist, works them out where it reads them.
 #[test]
 fn a_reader_of_the_rules_works_out_no_picklist() {
     let s = model();
@@ -374,9 +375,10 @@ fn a_reader_of_the_rules_works_out_no_picklist() {
     );
     let after = picklists(&cellset(&s, "Admin"));
     assert_eq!(after.iter().filter(|o| !before.contains(o)).copied().collect::<Vec<_>>(), [30, 31, 32, 33]);
-    for id in [&listed, &filtered, &written] {
+    for id in [&filtered, &written] {
         assert_eq!(picklists(id), after, "{id}");
     }
+    assert_eq!(picklists(&listed), before);
 }
 
 /// The picklists of the cells, as their definitions give them, for an
