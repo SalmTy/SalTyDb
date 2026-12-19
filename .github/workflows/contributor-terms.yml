@@ -1,0 +1,95 @@
+# Holds a pull request until its author has accepted the contributor terms of
+# CONTRIBUTING.md, which keep both licenses possible. The author accepts by
+# posting a comment on the pull request with this line on its own:
+#
+#   I have read CONTRIBUTING.md and agree to its contributor terms.
+#
+# The check sets the commit status `contributor-terms` on the pull request's
+# head. Bots and people who can already push to the repository are not asked. Until the author
+# has accepted, the check posts one comment saying how to.
+#
+# It runs as pull_request_target so that it can comment and set a status on
+# pull requests from forks. It never checks out or runs the pull request's
+# code, and no text from the pull request reaches the shell: comments are
+# read through the API and compared in jq.
+name: contributor-terms
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  statuses: write
+
+concurrency:
+  group: contributor-terms-${{ github.event.pull_request.number || github.event.issue.number }}
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - name: Look for the author's acceptance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          SERVER: ${{ github.server_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          meta=$(gh api "repos/$REPO/pulls/$PR" \
+            --jq '[.state, .user.login, .user.type, .author_association, .head.sha] | @tsv')
+          IFS=$'\t' read -r state author author_type association sha <<<"$meta"
+          [ -n "$sha" ] || { echo "Could not read the pull request."; exit 1; }
+          [ "$state" = open ] || { echo "Not open."; exit 0; }
+
+          status() {
+            gh api -X POST "repos/$REPO/statuses/$sha" \
+              -f state="$1" -f context=contributor-terms \
+              -f description="$2" -f target_url="$RUN_URL" >/dev/null
+          }
+
+          permission=$(gh api "repos/$REPO/collaborators/$author/permission" --jq .permission 2>/dev/null || echo none)
+          if [ "$author_type" = Bot ] || [ "$association" = OWNER ] || [ "$association" = MEMBER ] \
+            || [ "$permission" = admin ] || [ "$permission" = write ]; then
+            status success "Not needed: $association, $permission"
+            exit 0
+          fi
+
+          # A line of a comment by the author that, trimmed and in lower case,
+          # is the sentence (the full stop optional). A quoted line starts
+          # with ">" and does not count. The status links to the comment.
+          accepted=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" --jq "
+            .[] | select(.user.login == \"$author\")
+            | select(.body | split(\"\n\") | map(gsub(\"^\\\\s+|\\\\s+\$\"; \"\") | ascii_downcase | rtrimstr(\".\"))
+                | any(. == \"i have read contributing.md and agree to its contributor terms\"))
+            | .html_url")
+
+          if [ -n "$accepted" ]; then
+            RUN_URL=${accepted%%$'\n'*}
+            status success "Accepted by @$author"
+            exit 0
+          fi
+
+          status failure "Waiting for @$author to accept CONTRIBUTING.md"
+          marker='<!-- contributor-terms -->'
+          asked=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | \"yes\"")
+          if [ -z "$asked" ]; then
+            body="$marker
+          Thank you for the pull request. SalTyDB is offered under the GNU Affero General Public License and under a commercial license, so a contribution can be merged only on the contributor terms in [CONTRIBUTING.md]($SERVER/$REPO/blob/HEAD/CONTRIBUTING.md#contributor-terms). You keep the copyright in your contribution.
+
+          @$author, if you agree to those terms, please post a comment on this pull request with this line on its own:
+
+          \`\`\`
+          I have read CONTRIBUTING.md and agree to its contributor terms.
+          \`\`\`
+
+          The \`contributor-terms\` check passes once it is there."
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
+          fi
