@@ -263,8 +263,12 @@ impl Cellset {
     /// set or released is a model change), and the cells marked again only
     /// where the holds are other than those they were marked with (most
     /// users hold nothing: nothing to mark).
+    ///
+    /// Not of another database's cube: a reader has the model of its own
+    /// database, not the cube's, so its holds are marked with the cells
+    /// (`mark_holds`, when the query runs).
     pub fn refresh_holds(&self, model: &saltydb_core::Model) {
-        if self.holds_at.load(Ordering::Acquire) == model.generation {
+        if self.database.is_some() || self.holds_at.load(Ordering::Acquire) == model.generation {
             return;
         }
         let now = model.holds(&self.owner, &self.cube).filter(|h| !h.is_empty()).cloned();
@@ -278,17 +282,7 @@ impl Cellset {
             let mut cells = self.cells.write();
             cells.clear_holds();
             if let Some(holds) = &now {
-                for i in 0..cells.len() {
-                    let Some(k) = cells.coords(i) else { continue };
-                    let hold = if holds.consolidated.contains(k) {
-                        Hold::Consolidated
-                    } else if holds.leaves.contains(k) {
-                        Hold::Leaf
-                    } else {
-                        continue;
-                    };
-                    cells.set_hold(i, hold);
-                }
+                mark_holds(&mut cells, holds);
             }
             *marked = now;
         }
@@ -307,6 +301,21 @@ impl Cellset {
             return None;
         }
         saltydb_core::mdx::RuleFlags::new(model, cube).ok().flatten()
+    }
+}
+
+/// Marks the cells with `holds` (a user's on the cells' cube).
+pub fn mark_holds(cells: &mut Cells, holds: &saltydb_core::spread::Holds) {
+    for i in 0..cells.len() {
+        let Some(k) = cells.coords(i) else { continue };
+        let hold = if holds.consolidated.contains(k) {
+            Hold::Consolidated
+        } else if holds.leaves.contains(k) {
+            Hold::Leaf
+        } else {
+            continue;
+        };
+        cells.set_hold(i, hold);
     }
 }
 

@@ -306,6 +306,14 @@ fn execute_query(
     .map_err(mdx_error)?;
     let mut result = result;
     apply_cell_security(&model, &mut result);
+    // The caller's holds on another database's cube are marked here, with
+    // its model (a later reader has its own database's: see
+    // `Cellset::refresh_holds`, which marks those of a cube of its own).
+    if database.is_some() {
+        if let Some(holds) = model.holds(&svc.identity.user, &result.cube).filter(|h| !h.is_empty()) {
+            crate::cellset::mark_holds(&mut result.cells, holds);
+        }
+    }
     // Read through a sandbox: the cells it changed are marked (`Updateable`
     // 0x10). (Nothing to do outside one.)
     if db.sandbox().is_some() && database.is_none() {

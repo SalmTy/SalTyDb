@@ -691,7 +691,8 @@ rule's cell 268435716 (`0x10000104`), a read-only cell 268435713 (`0x10000101`),
 rule's cell 268435717 (`0x10000105`) and a calculated member's cell 268435460 (`0x10000004`, no
 hold nor sandbox bit). Reading it works out the cells' picklists as `HasPicklist` does. Which
 cells a sandbox changed is worked out when the query runs (the cellset keeps it, as it keeps
-the values); the holds as each reader comes. Not followed: the reference server marks `0x10` on
+the values); the holds as each reader comes (those on another database's cube, `FROM [db].[cube]`,
+when the query runs). Not followed: the reference server marks `0x10` on
 a rule's cell whose rule read a changed cell (here a rule's cell is never marked; whether its
 value is the base's is not asked either), and on a changed cell under a lock (here a locked cell
 is not shown through the sandbox: see [Sandboxes](#sandboxes)).

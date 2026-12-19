@@ -450,3 +450,66 @@ fn loggers_are_set_by_the_servers_operators() {
     let (s, v) = call(&base, "a", Some(ADMIN), "PATCH", "Loggers('SalTyDB.Server')", level);
     assert_ne!(s, 403, "{v}");
 }
+
+/// A cellset of another database's cube shows the caller's holds there,
+/// not those on a cube of the same name in the caller's database (a later
+/// reader has the model of its own database).
+#[test]
+fn a_cellset_of_another_database_shows_the_holds_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = start(dir.path());
+    let adm = |db: &str, method: &str, path: &str, body: Value| {
+        let (s, v) = call(&base, db, Some(ADMIN), method, path, body);
+        assert!(s < 300, "{db} {method} {path}: {s} {v}");
+        v
+    };
+    // A cube C in b, and one of the same name and shape in a.
+    for db in ["a", "b"] {
+        adm(
+            db,
+            "POST",
+            "Dimensions",
+            json!({ "Name": "R", "Hierarchies": [{ "Name": "R", "Elements": [{ "Name": "r1" }, { "Name": "r2" }] }] }),
+        );
+        adm(
+            db,
+            "POST",
+            "Dimensions",
+            json!({ "Name": "M", "Hierarchies": [{ "Name": "M", "Elements": [{ "Name": "v" }] }] }),
+        );
+        adm(
+            db,
+            "POST",
+            "Cubes",
+            json!({ "Name": "C", "Dimensions@odata.bind": ["Dimensions('R')", "Dimensions('M')"] }),
+        );
+    }
+    let cells = "ExecuteMDX?$expand=Cells($select=Ordinal,Updateable)";
+    let query = |from: &str| json!({ "MDX": format!("SELECT {{[R].[R].[r1],[R].[R].[r2]}} ON 0 FROM {from}") });
+    let hold = |from: &str, ordinal: u64| {
+        let id = adm("a", "POST", cells, query(from))["ID"].as_str().unwrap().to_string();
+        adm("a", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": ordinal, "Value": "H" }]));
+    };
+    // The administrator holds r1 of b's C and r2 of a's.
+    hold("[b].[C]", 0);
+    hold("[C]", 1);
+    // (a's model is of a later generation than b's: a cellset's holds were
+    // looked up once a generation, whichever database's it was.)
+    adm(
+        "a",
+        "POST",
+        "Dimensions",
+        json!({ "Name": "X", "Hierarchies": [{ "Name": "X", "Elements": [{ "Name": "x" }] }] }),
+    );
+    let updateable = |from: &str| {
+        let v = adm("a", "POST", cells, query(from));
+        let shown: Vec<Value> = v["Cells"].as_array().unwrap().iter().map(|c| c["Updateable"].clone()).collect();
+        let id = v["ID"].as_str().unwrap().to_string();
+        let read = adm("a", "GET", &format!("Cellsets('{id}')/Cells?$select=Updateable"), json!(null));
+        let again: Vec<Value> = read["value"].as_array().unwrap().iter().map(|c| c["Updateable"].clone()).collect();
+        assert_eq!(shown, again, "{from}");
+        shown
+    };
+    assert_eq!(updateable("[b].[C]"), vec![json!(514), json!(258)]);
+    assert_eq!(updateable("[C]"), vec![json!(258), json!(514)]);
+}
