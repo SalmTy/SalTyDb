@@ -765,7 +765,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
         let refused = Reply::error(403, "278", "A request from a page of another site (its Origin) is refused.");
         return log_response(discarding(body, response_of(refused)).await, &method, &raw_path, &access);
     }
-    let response = match percent_decode(&raw_path, false) {
+    let response = match percent_decode(&raw_path) {
         Err(e) => discarding(body, response_of(Reply::error(400, "278", e.to_string()))).await,
         Ok(path) => match route(&registry, &path) {
             None => {

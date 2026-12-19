@@ -14,6 +14,9 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Lit(Val),
+    /// An integer literal (`3`, as against `3.0` or `3e0`): `div` of
+    /// two integers gives the whole part, as OData has it.
+    Int(f64),
     /// Property path; the first segment may name a lambda variable.
     Path(Vec<String>),
     Not(Box<Expr>),
@@ -81,12 +84,15 @@ impl Val {
 enum Tok {
     Ident(String),
     Str(String),
-    Num(f64),
+    /// A number, and whether it is written as an integer.
+    Num(f64, bool),
     LParen,
     RParen,
     Comma,
     Slash,
     Colon,
+    /// `-` before an operand that is no number literal.
+    Minus,
 }
 
 fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
@@ -118,6 +124,10 @@ fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
                 out.push((start, Tok::Colon));
                 i += 1
             }
+            '-' if !chars.get(i + 1).is_some_and(char::is_ascii_digit) => {
+                out.push((start, Tok::Minus));
+                i += 1
+            }
             '\'' => {
                 let mut v = String::new();
                 i += 1;
@@ -142,12 +152,18 @@ fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
             }
             c if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())) => {
                 i += 1;
-                while i < chars.len() && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | 'e' | 'E')) {
+                // (An exponent may have a sign: `25e-1`, `1E+6`.)
+                while i < chars.len()
+                    && (chars[i].is_ascii_digit()
+                        || matches!(chars[i], '.' | 'e' | 'E')
+                        || matches!(chars[i], '+' | '-') && matches!(chars[i - 1], 'e' | 'E'))
+                {
                     i += 1;
                 }
                 let text: String = chars[start..i].iter().collect();
                 let n: f64 = text.parse().map_err(|_| format!("invalid number '{text}'"))?;
-                out.push((start, Tok::Num(n)));
+                let integer = !text.contains(['.', 'e', 'E']);
+                out.push((start, Tok::Num(n, integer)));
             }
             c if c.is_alphanumeric() || c == '_' || c == '$' => {
                 while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$' | '.')) {
@@ -255,21 +271,29 @@ impl Parser {
     }
 
     fn and(&mut self) -> Result<Expr, String> {
-        let mut l = self.unary()?;
+        let mut l = self.cmp()?;
         let mut h = self.height;
         while self.peek_word("and") {
             self.pos += 1;
-            l = Expr::And(Box::new(l), Box::new(self.right(&mut h, Self::unary)?));
+            l = Expr::And(Box::new(l), Box::new(self.right(&mut h, Self::cmp)?));
         }
         Ok(l)
     }
 
+    /// `not` or `-` of an operand: they bind tighter than any binary
+    /// operator (OData's precedence), so `not Level eq 1` is `(not Level)
+    /// eq 1`, and `-Index mul 2` is `(-Index) mul 2`.
     fn unary(&mut self) -> Result<Expr, String> {
         if self.peek_word("not") {
             self.pos += 1;
             return Ok(Expr::Not(Box::new(self.nested(Self::unary)?)));
         }
-        self.cmp()
+        if self.peek() == Some(&Tok::Minus) {
+            self.pos += 1;
+            let x = self.nested(Self::unary)?;
+            return Ok(Expr::Arith(ArithOp::Sub, Box::new(Expr::Int(0.0)), Box::new(x)));
+        }
+        self.primary()
     }
 
     /// Sums and differences of `term`s.
@@ -289,7 +313,7 @@ impl Parser {
 
     /// Products and quotients.
     fn term(&mut self) -> Result<Expr, String> {
-        let mut l = self.primary()?;
+        let mut l = self.unary()?;
         let mut h = self.height;
         loop {
             let op = match self.peek() {
@@ -299,31 +323,47 @@ impl Parser {
                 _ => return Ok(l),
             };
             self.pos += 1;
-            l = Expr::Arith(op, Box::new(l), Box::new(self.right(&mut h, Self::primary)?));
+            l = Expr::Arith(op, Box::new(l), Box::new(self.right(&mut h, Self::unary)?));
         }
     }
 
-    fn cmp(&mut self) -> Result<Expr, String> {
-        let l = self.sum()?;
-        let op = match self.peek() {
-            Some(Tok::Ident(w)) => match w.to_ascii_lowercase().as_str() {
-                "eq" => Some(CmpOp::Eq),
-                "ne" => Some(CmpOp::Ne),
-                "gt" => Some(CmpOp::Gt),
-                "ge" => Some(CmpOp::Ge),
-                "lt" => Some(CmpOp::Lt),
-                "le" => Some(CmpOp::Le),
-                _ => None,
-            },
-            _ => None,
+    /// The comparison operator next, of the equality (`eq`, `ne`) or the
+    /// relational ones.
+    fn cmp_op(&self, equality: bool) -> Option<CmpOp> {
+        let Some(Tok::Ident(w)) = self.peek() else { return None };
+        let op = match w.to_ascii_lowercase().as_str() {
+            "eq" => CmpOp::Eq,
+            "ne" => CmpOp::Ne,
+            "gt" => CmpOp::Gt,
+            "ge" => CmpOp::Ge,
+            "lt" => CmpOp::Lt,
+            "le" => CmpOp::Le,
+            _ => return None,
         };
-        match op {
-            Some(op) => {
-                self.pos += 1;
-                Ok(Expr::Cmp(op, Box::new(l), Box::new(self.sum()?)))
-            }
-            None => Ok(l),
+        (matches!(op, CmpOp::Eq | CmpOp::Ne) == equality).then_some(op)
+    }
+
+    /// Equality comparisons of relational ones, left to right (OData's
+    /// precedence: `Level eq 0 eq true` is `(Level eq 0) eq true`).
+    fn cmp(&mut self) -> Result<Expr, String> {
+        let mut l = self.relational()?;
+        let mut h = self.height;
+        while let Some(op) = self.cmp_op(true) {
+            self.pos += 1;
+            l = Expr::Cmp(op, Box::new(l), Box::new(self.right(&mut h, Self::relational)?));
         }
+        Ok(l)
+    }
+
+    /// `gt`, `ge`, `lt`, `le` of sums, left to right.
+    fn relational(&mut self) -> Result<Expr, String> {
+        let mut l = self.sum()?;
+        let mut h = self.height;
+        while let Some(op) = self.cmp_op(false) {
+            self.pos += 1;
+            l = Expr::Cmp(op, Box::new(l), Box::new(self.right(&mut h, Self::sum)?));
+        }
+        Ok(l)
     }
 
     fn primary(&mut self) -> Result<Expr, String> {
@@ -334,7 +374,8 @@ impl Parser {
                 Ok(e)
             }
             Some(Tok::Str(s)) => Ok(Expr::Lit(Val::Str(s))),
-            Some(Tok::Num(n)) => Ok(Expr::Lit(Val::Num(n))),
+            Some(Tok::Num(n, true)) => Ok(Expr::Int(n)),
+            Some(Tok::Num(n, false)) => Ok(Expr::Lit(Val::Num(n))),
             Some(Tok::Ident(w)) => {
                 match w.to_ascii_lowercase().as_str() {
                     "true" => return Ok(Expr::Lit(Val::Bool(true))),
@@ -356,7 +397,17 @@ impl Parser {
                         }
                     }
                     self.expect(Tok::RParen, "expecting ')'")?;
-                    return Ok(Expr::Call(w.to_ascii_lowercase(), args));
+                    // (Known with its arguments counted as it is read, as on the
+                    // reference server: also where it would not be worked out.)
+                    let name = w.to_ascii_lowercase();
+                    match arities(&name) {
+                        None => return Err(format!("Function {w} unknown or currently not supported!")),
+                        Some(n) if !n.contains(&args.len()) => {
+                            return Err(format!("Incorrect number of parameters specified to function {w}."))
+                        }
+                        Some(_) => {}
+                    }
+                    return Ok(Expr::Call(name, args));
                 }
                 let mut path = vec![w];
                 while self.peek() == Some(&Tok::Slash) {
@@ -415,6 +466,50 @@ pub trait Target: Sized {
     }
     /// Items of a collection navigation property; `None` if unknown.
     fn navigate(&self, name: &str) -> Option<Vec<Self>>;
+    /// Whether a property path holds integers (`div` of two gives the
+    /// whole part): by default, where its value is written as one.
+    fn integral(&self, path: &[String]) -> bool {
+        matches!(self.property(path), Some(Value::Number(n)) if !n.is_f64())
+    }
+    /// What a single-valued navigation property leads to (`Some(None)`:
+    /// nothing); `None` if it is no such property.
+    fn follow(&self, _name: &str) -> Option<Option<Self>> {
+        None
+    }
+}
+
+/// The value of a property path of `t`, through single-valued navigation
+/// properties (`Hierarchy/Name`; null where one leads nowhere).
+fn path_val<T: Target>(t: &T, path: &[String]) -> Result<Val, InvalidRequest> {
+    // The number of a collection's items.
+    if let [nav, count] = path {
+        if count == "$count" {
+            return Ok(Val::Num(t.navigate(nav).ok_or(InvalidRequest)?.len() as f64));
+        }
+    }
+    if let [first, rest @ ..] = path {
+        if !rest.is_empty() {
+            match t.follow(first) {
+                Some(Some(next)) => return path_val(&next, rest),
+                Some(None) => return Ok(Val::Null),
+                None => {}
+            }
+        }
+    }
+    t.property_val(path).ok_or(InvalidRequest)
+}
+
+/// Whether a property path of `t` holds integers (see `path_val`).
+fn path_integral<T: Target>(t: &T, path: &[String]) -> bool {
+    match path {
+        [_, count] if count == "$count" => true,
+        [first, rest @ ..] if !rest.is_empty() => match t.follow(first) {
+            Some(Some(next)) => path_integral(&next, rest),
+            Some(None) => false,
+            None => t.integral(path),
+        },
+        _ => !path.is_empty() && t.integral(path),
+    }
 }
 
 pub struct InvalidRequest;
@@ -438,7 +533,7 @@ pub fn evaluate<T: Target>(e: &Expr, it: &T) -> Result<bool, InvalidRequest> {
 /// known before it reads anything.
 pub fn paths(e: &Expr, f: &mut impl FnMut(&[String])) {
     match e {
-        Expr::Lit(_) => {}
+        Expr::Lit(_) | Expr::Int(_) => {}
         Expr::Path(p) => f(p),
         Expr::Not(a) => paths(a, f),
         Expr::And(a, b) | Expr::Or(a, b) | Expr::Cmp(_, a, b) | Expr::Arith(_, a, b) => {
@@ -480,7 +575,7 @@ pub fn order(a: &Val, b: &Val) -> std::cmp::Ordering {
 
 fn eval<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidRequest> {
     // Operators in a row are as deep as the row is long.
-    if matches!(e, Expr::And(..) | Expr::Or(..) | Expr::Arith(..)) {
+    if matches!(e, Expr::And(..) | Expr::Or(..) | Expr::Arith(..) | Expr::Cmp(..)) {
         return saltydb_core::with_stack(|| eval_node(e, env));
     }
     eval_node(e, env)
@@ -489,6 +584,7 @@ fn eval<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidRequest> {
 fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidRequest> {
     Ok(match e {
         Expr::Lit(v) => v.clone(),
+        Expr::Int(n) => Val::Num(*n),
         Expr::Path(path) => {
             let (target, rest) = match env.vars.iter().rev().find(|(n, _)| *n == path[0]) {
                 Some((_, t)) => (*t, &path[1..]),
@@ -497,13 +593,7 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
             if rest.is_empty() {
                 return Err(InvalidRequest);
             }
-            // The number of a collection's items.
-            if let [nav, count] = rest {
-                if count == "$count" {
-                    return Ok(Val::Num(target.navigate(nav).ok_or(InvalidRequest)?.len() as f64));
-                }
-            }
-            target.property_val(rest).ok_or(InvalidRequest)?
+            path_val(target, rest)?
         }
         Expr::Not(x) => Val::Bool(!eval(x, env)?.truthy()),
         Expr::And(a, b) => Val::Bool(eval(a, env)?.truthy() && eval(b, env)?.truthy()),
@@ -511,14 +601,15 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
         Expr::Cmp(op, a, b) => Val::Bool(compare(*op, &eval(a, env)?, &eval(b, env)?)),
         Expr::Arith(op, a, b) => {
             let (Val::Num(x), Val::Num(y)) = (eval(a, env)?, eval(b, env)?) else { return Err(InvalidRequest) };
-            let whole = x.fract() == 0.0 && y.fract() == 0.0;
             match op {
                 ArithOp::Add => Val::Num(x + y),
                 ArithOp::Sub => Val::Num(x - y),
                 ArithOp::Mul => Val::Num(x * y),
                 _ if y == 0.0 => return Err(InvalidRequest),
-                // (Of whole numbers, the whole part.)
-                ArithOp::Div => Val::Num(if whole { (x / y).trunc() } else { x / y }),
+                // (Of two integers, the whole part; of doubles, whole ones
+                // too, the quotient.)
+                ArithOp::Div if integral(a, env) && integral(b, env) => Val::Num((x / y).trunc()),
+                ArithOp::Div => Val::Num(x / y),
                 ArithOp::Mod => Val::Num(x % y),
             }
         }
@@ -555,6 +646,25 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
     })
 }
 
+/// Whether an expression gives an integer: an integer literal, a property
+/// of an integer type, `length`, `indexof`, a count, and arithmetic of
+/// integers.
+fn integral<T: Target>(e: &Expr, env: &Env<'_, T>) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Path(path) => {
+            let (target, rest) = match env.vars.iter().rev().find(|(n, _)| *n == path[0]) {
+                Some((_, t)) => (*t, &path[1..]),
+                None => (env.it, &path[..]),
+            };
+            path_integral(target, rest)
+        }
+        Expr::Arith(_, a, b) => integral(a, env) && integral(b, env),
+        Expr::Call(name, _) => matches!(name.as_str(), "length" | "indexof"),
+        _ => false,
+    }
+}
+
 fn compare(op: CmpOp, a: &Val, b: &Val) -> bool {
     use std::cmp::Ordering;
     let ord = match (a, b) {
@@ -580,6 +690,31 @@ fn s(v: &Val) -> Option<&str> {
         Val::Str(s) => Some(s),
         _ => None,
     }
+}
+
+/// A text upper-cased character by character, a character whose upper case
+/// is more than one kept as it is (`ß` stays `ß`, as on the reference
+/// server, where the full mapping makes it `SS`).
+fn upper_one_to_one(x: &str) -> String {
+    x.chars()
+        .map(|c| {
+            let mut m = c.to_uppercase();
+            match (m.next(), m.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// How many arguments a function takes (`None`: no such function).
+fn arities(name: &str) -> Option<&'static [usize]> {
+    Some(match name {
+        "startswith" | "endswith" | "contains" | "substringof" | "indexof" | "concat" => &[2],
+        "tolower" | "toupper" | "trim" | "length" => &[1],
+        "substring" => &[2, 3],
+        _ => return None,
+    })
 }
 
 fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
@@ -614,7 +749,7 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
             match s(&a[0]) {
                 Some(x) => Val::Str(match name {
                     "tolower" => x.to_lowercase(),
-                    "toupper" => x.to_uppercase(),
+                    "toupper" => upper_one_to_one(x),
                     _ => x.trim().to_string(),
                 }),
                 None => Val::Null,
@@ -644,8 +779,13 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
             let Val::Num(start) = a[1] else {
                 return Err(InvalidRequest);
             };
+            // (A start before the first character gives the empty text, as
+            // on the reference server.)
+            if start < 0.0 {
+                return Ok(Val::Str(String::new()));
+            }
             let chars: Vec<char> = x.chars().collect();
-            let start = (start.max(0.0) as usize).min(chars.len());
+            let start = (start as usize).min(chars.len());
             let end = match a.get(2) {
                 Some(Val::Num(n)) => start.saturating_add(n.max(0.0) as usize).min(chars.len()),
                 Some(_) => return Err(InvalidRequest),
@@ -731,7 +871,9 @@ mod tests {
         };
         assert!(ev(&chain("or", 1999), &t));
         assert!(ev(&chain("and", 1999), &t));
-        for word in ["or", "and"] {
+        // (Comparisons chain too: `a eq b eq c` is `(a eq b) eq c`.)
+        assert!(evaluate(&parse(&chain("eq", 999)).unwrap(), &t).is_ok());
+        for word in ["or", "and", "eq"] {
             assert!(run(chain(word, 200_000)).is_err_and(|m| m.contains("too many operators")));
         }
     }
@@ -752,7 +894,7 @@ mod tests {
         let t = T(json!({"Name": "January"}), vec![]);
         assert!(ev("substring(Name,1,1e300) eq 'anuary'", &t));
         assert!(ev("substring(Name,1e300) eq ''", &t));
-        assert!(ev("substring(Name,-5,3) eq 'Jan'", &t));
+        assert!(ev("substring(Name,-5,3) eq ''", &t));
         assert!(ev("substring(Name,3,-1) eq ''", &t));
     }
 

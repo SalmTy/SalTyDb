@@ -2066,6 +2066,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
 /// A collection read: counted, streamed, or a page of it.
 fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &Call<'_>) -> R<Reply> {
     let Call { opts, prefix, count_only, .. } = *call;
+    check_names(entity_node_type(&parent, name), opts, true)?;
     if count_only {
         // A hierarchy's elements are counted without listing them.
         if let (Some(Node::Hierarchy(d, h)), None) = (&parent, &opts.filter) {
@@ -2222,6 +2223,7 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
 fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
     let Call { opts, prefix, .. } = *call;
     check_select(&node, opts)?;
+    check_names(node.type_name(), opts, false)?;
     let ctx_type = match &node {
         Node::View(..) => "NativeView",
         n => n.type_name(),

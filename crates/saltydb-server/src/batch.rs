@@ -533,7 +533,7 @@ fn resolve_url(
             }
         }
     }
-    let decoded = percent_decode(&path, false).map_err(|e| bad(e.to_string()))?;
+    let decoded = percent_decode(&path).map_err(|e| bad(e.to_string()))?;
     Ok((decoded, query))
 }
 

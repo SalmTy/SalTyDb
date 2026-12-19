@@ -353,7 +353,7 @@ pub(super) fn copy_hierarchy_ops(
 /// `%` that does not decode is taken as it stands).
 pub(super) fn bind_text(s: &str) -> std::borrow::Cow<'_, str> {
     if s.contains('%') {
-        if let Ok(d) = crate::odata::percent_decode(s, false) {
+        if let Ok(d) = crate::odata::percent_decode(s) {
             return std::borrow::Cow::Owned(d);
         }
     }

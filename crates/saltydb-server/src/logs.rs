@@ -808,7 +808,7 @@ fn forget_name_in_files(
 /// client sent (`Users(%27ann%27)`, `Users('Jo%20Doe')`).
 fn replace_text(text: &str, name: &str, stand_in: &str) -> Option<String> {
     saltydb_core::audit::replace_name(text, name, stand_in).or_else(|| {
-        let decoded = crate::odata::percent_decode(text, false).ok().filter(|d| d != text)?;
+        let decoded = crate::odata::percent_decode(text).ok().filter(|d| d != text)?;
         saltydb_core::audit::replace_name(&decoded, name, stand_in)
     })
 }

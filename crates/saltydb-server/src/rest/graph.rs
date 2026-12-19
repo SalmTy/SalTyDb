@@ -1475,9 +1475,9 @@ impl Target for FilterNode<'_> {
                 Node::Element(d, _, id) => return Some(d.element_type(*id).code().into()),
                 Node::ElementAttribute(d, _, a) => {
                     let code = match d.attribute(a).map(|a| a.kind) {
-                        Some(AttributeKind::Numeric) => 1,
-                        Some(AttributeKind::String) => 2,
-                        _ => 3,
+                        Some(AttributeKind::Numeric) => 0,
+                        Some(AttributeKind::String) => 1,
+                        _ => 2,
                     };
                     return Some(code.into());
                 }
@@ -1535,6 +1535,20 @@ impl Target for FilterNode<'_> {
             };
         }
         Some(v)
+    }
+
+    fn integral(&self, path: &[String]) -> bool {
+        // (By the property's declared type: a double may hold a whole number.)
+        matches!(path, [name] if crate::schema::integral(self.node.type_name(), name))
+    }
+
+    fn follow(&self, name: &str) -> Option<Option<Self>> {
+        let canonical = crate::schema::single_navigation(self.node.type_name(), name)?;
+        match self.node.nav(self.model, canonical)? {
+            Nav::One(node) => Some(Some(FilterNode::new(self.model, node))),
+            Nav::Null(_) => Some(None),
+            Nav::Many(_) => None,
+        }
     }
 
     fn navigate(&self, name: &str) -> Option<Vec<Self>> {

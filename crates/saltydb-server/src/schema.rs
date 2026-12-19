@@ -101,7 +101,7 @@ const VALUE: &str = "Edm.PrimitiveType";
 
 pub const ENUMS: &[EnumType] = &[
     EnumType { name: "ElementType", members: &[("Numeric", 1), ("String", 2), ("Consolidated", 3)] },
-    EnumType { name: "AttributeType", members: &[("Numeric", 1), ("String", 2), ("Alias", 3)] },
+    EnumType { name: "AttributeType", members: &[("Numeric", 0), ("String", 1), ("Alias", 2)] },
     EnumType {
         name: "MemberType",
         members: &[("Unknown", 0), ("Regular", 1), ("All", 2), ("Measure", 3), ("Formula", 4)],
@@ -652,6 +652,21 @@ pub fn navigation_names(node: &str) -> &'static [&'static str] {
     names.get(node).map_or(&[], Vec::as_slice)
 }
 
+/// The name of a node type's single-valued navigation property `name`
+/// (any case), if it has one.
+pub fn single_navigation(node: &str, name: &str) -> Option<&'static str> {
+    static ONES: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+    let ones = ONES.get_or_init(|| {
+        ENTITIES
+            .iter()
+            .filter(|e| !e.node.is_empty())
+            .map(|e| (e.node, e.navigation.iter().filter(|n| !n.many).map(|n| n.name).collect()))
+            .collect()
+    });
+    let node = if node == "MemberSet" { "CellsetAxis" } else { node };
+    ones.get(node)?.iter().find(|n| n.eq_ignore_ascii_case(name)).copied()
+}
+
 /// What the REST graph calls the entities a navigation property of a
 /// node's type leads to (empty: no such property).
 pub fn navigation_node(node: &str, property: &str) -> &'static str {
@@ -662,6 +677,14 @@ pub fn navigation_node(node: &str, property: &str) -> &'static str {
         Some(t) => entity_type(t).map_or("", |e| e.node),
         None => "",
     }
+}
+
+/// Whether a property of a node's type holds integers (an `Edm.Int32`, an
+/// `Edm.Int64` or an enum): `div` of two integers gives the whole part.
+pub fn integral(node: &str, property: &str) -> bool {
+    of_node(node)
+        .and_then(|e| e.properties.iter().find(|p| p.name.eq_ignore_ascii_case(property)))
+        .is_some_and(|p| matches!(p.edm, INT | LONG) || p.edm.starts_with('@'))
 }
 
 /// Every property and navigation property an entity of a type may hold,

@@ -51,8 +51,9 @@ fn bad(msg: impl Into<String>) -> ODataError {
     ODataError::BadRequest(msg.into())
 }
 
-/// Percent-decodes a URL component (`+` is left alone in paths).
-pub fn percent_decode(s: &str, plus_is_space: bool) -> Result<String, ODataError> {
+/// Percent-decodes a URL component (a `+` is a plus: RFC 3986 has no
+/// `+` for a space, nor has OData's URL grammar).
+pub fn percent_decode(s: &str) -> Result<String, ODataError> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -67,10 +68,6 @@ pub fn percent_decode(s: &str, plus_is_space: bool) -> Result<String, ODataError
                 let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
                 out.push(digit(hex[0]) << 4 | digit(hex[1]));
                 i += 3;
-            }
-            b'+' if plus_is_space => {
-                out.push(b' ');
-                i += 1;
             }
             b => {
                 out.push(b);
@@ -212,13 +209,22 @@ impl QueryOptions {
         if let Some(raw) = raw {
             for pair in raw.split('&').filter(|p| !p.is_empty()) {
                 let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                let k = percent_decode(k, true)?;
+                // (A `+` is a plus, as RFC 3986 and the reference server read
+                // it: a URL's query is not a form.)
+                let k = percent_decode(k)?;
                 // (A system query option the service does not have, or one
                 // written in another case, is refused, as on the reference server.)
                 if k.starts_with('$') && !SYSTEM_OPTIONS.contains(&k.as_str()) {
                     return Err(bad(format!("The query parameter '{k}' is not supported.")));
                 }
-                params.insert(k, percent_decode(v, true)?);
+                // (A system option given twice: the first counts, as on the
+                // reference server; OData allows it once.)
+                let v = percent_decode(v)?;
+                if k.starts_with('$') {
+                    params.entry(k).or_insert(v);
+                } else {
+                    params.insert(k, v);
+                }
             }
         }
         let opts = Self::from_map(|k| params.get(k).map(String::as_str), 0)?;
@@ -234,14 +240,15 @@ impl QueryOptions {
         if let Some(e) = get("$expand") {
             o.expand = parse_expand(e, depth)?;
         }
-        // Like the reference server, negative $top/$skip values are ignored.
+        // Like the reference server, a negative $top is ignored, and a
+        // negative $skip skips everything (the count still counts).
         if let Some(t) = get("$top") {
             let n: i64 = t.trim().parse().map_err(|_| bad("$top must be an integer"))?;
             o.top = (n >= 0).then_some(n as usize);
         }
         if let Some(s) = get("$skip") {
             let n: i64 = s.trim().parse().map_err(|_| bad("$skip must be an integer"))?;
-            o.skip = (n >= 0).then_some(n as usize);
+            o.skip = Some(usize::try_from(n).unwrap_or(usize::MAX));
         }
         // (An empty one is passed over, as on the reference server.)
         if let Some(f) = get("$filter").filter(|f| !f.trim().is_empty()) {
@@ -303,6 +310,13 @@ fn parse_expand(s: &str, depth: usize) -> Result<Vec<ExpandItem>, ODataError> {
             let mut map = HashMap::new();
             for opt in split_outside(nested, ';') {
                 if let Some((k, v)) = opt.split_once('=') {
+                    // (A system option written in another case is refused, as
+                    // at the top and on the reference server; one the service
+                    // does not have, `$levels`, is passed over.)
+                    let name = k.trim();
+                    if !SYSTEM_OPTIONS.contains(&name) && SYSTEM_OPTIONS.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+                        return Err(bad(format!("The query option '{name}' in $expand is not supported.")));
+                    }
                     // An option given twice (`$expand=A;$expand=B`) adds up.
                     match map.get_mut(k.trim()) {
                         Some(old) if matches!(k.trim(), "$expand" | "$select") => {
@@ -331,9 +345,9 @@ fn parse_expand(s: &str, depth: usize) -> Result<Vec<ExpandItem>, ODataError> {
 mod tests {
     #[test]
     fn percent_escapes_are_two_hex_digits() {
-        assert_eq!(percent_decode("a%20b%2Fc%c3%a9", false).unwrap(), "a b/cé");
+        assert_eq!(percent_decode("a%20b+c%2Fc%c3%a9").unwrap(), "a b+c/cé");
         for bad in ["%+A", "%-1", "%G0", "%2", "% 2"] {
-            assert!(percent_decode(bad, false).is_err(), "{bad}");
+            assert!(percent_decode(bad).is_err(), "{bad}");
         }
     }
 
@@ -383,5 +397,6 @@ mod tests {
         assert!(o.orderby[0].1 && !o.orderby[1].1);
         assert!(QueryOptions::parse_query(Some("$orderby=Name%20sideways")).is_err());
         assert_eq!(QueryOptions::parse_query(Some("$top=-1")).unwrap().0.top, None);
+        assert_eq!(QueryOptions::parse_query(Some("$skip=-1")).unwrap().0.skip, Some(usize::MAX));
     }
 }

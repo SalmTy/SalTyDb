@@ -2182,7 +2182,6 @@
       "method": "GET",
       "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Members?$select=Name&$filter=Element/Type eq 'Consolidated'",
       "tie": true,
-      "knownGap": "A filter of members by their Element finds none on the reference server; refused here (a deliberate deviation)",
       "expect": {
         "status": 200,
         "body": {
