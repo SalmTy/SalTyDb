@@ -424,3 +424,29 @@ fn leaves_are_split_between_threads_by_series_where_there_are_enough() {
         }
     }
 }
+
+/// Leaves no chain can hold (the stored flows, which a statement over
+/// every leaf passes on) are split between threads in even chunks, in the
+/// store's order, not gathered by their series; the chained measures'
+/// leaves are. (Gathered by series, a balance carried forward over two
+/// months took 21.1 ms on 12 threads against 18.0 ms in even chunks.) The
+/// totals are the leaves' sums either way.
+#[test]
+fn leaves_no_chain_holds_are_not_split_by_series() {
+    let _one = serial();
+    let _held = Mode::threads(4096, 8).hold();
+    for order in [[D::Item, D::Period, D::Measure], [D::Measure, D::Item, D::Period]] {
+        let m = Model::build(&Shape { density: 100, ..Shape::new(&order, 40, 12) }, Rules::Classic);
+        m.set_rules(&format!("[] = N: IF(DIMIX('Period', !Period) < 0, 1, CONTINUE);\n{}", m.rule_text()));
+        assert!(m.series().is_some(), "{order:?}");
+        stats::take();
+        let flow = m.cell("Flow", &[]);
+        assert_eq!(m.read(&[flow])[0], m.leaf_sum("Flow", &[]), "{order:?}");
+        let s = stats::take();
+        assert_eq!(s.kernel_series_cells, 0, "{order:?}: {s:?}");
+        let closing = m.cell("Closing", &[]);
+        assert_eq!(m.read(&[closing])[0], m.leaf_sum("Closing", &[]), "{order:?}");
+        let s = stats::take();
+        assert!(s.kernel_series_cells > 0 && s.kernel_series_splits > 0, "{order:?}: {s:?}");
+    }
+}

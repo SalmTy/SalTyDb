@@ -80,12 +80,17 @@ pub(in crate::rules) enum KernelSplit<'f> {
     /// rest of a series: where the stepped position is the first, a series
     /// is a run of consecutive slots).
     Aligned(&'f (dyn Fn(usize, usize) -> usize + Sync)),
-    /// The slots by `hash(i)` modulo the threads, each thread's in their
-    /// order (the store's order, so within a series the stepped position's
-    /// elements by id: not necessarily the chain's order, which costs depth,
-    /// not values). Where one bucket would hold more than twice its share
-    /// (every slot of the block in few series), contiguous chunks instead.
-    Hashed(&'f (dyn Fn(usize) -> usize + Sync)),
+    /// Contiguous chunks for the slots no chain can hold (`series(i)`
+    /// `None`: the store's order, which the reads of stored cells follow);
+    /// the others, gathered there with their series' hash, in buckets by it
+    /// afterwards, several a thread, which the threads take one at a time as
+    /// they finish one (largest first), each bucket's in their order (the
+    /// store's order, so within a series the stepped position's elements by
+    /// id: not necessarily the chain's order, which costs depth, not
+    /// values). Where one bucket would hold more than twice a thread's share
+    /// (every chained slot of the block in few series), those slots in even
+    /// chunks instead.
+    Series(&'f (dyn Fn(usize) -> Option<usize> + Sync)),
 }
 
 /// Ranges of `0..total` for `threads` threads, each end moved on by
@@ -113,25 +118,77 @@ pub(in crate::rules) fn aligned_ranges(
     ranges
 }
 
-/// The slots still unset (`VALUE_UNSET`) in buckets by `hash`, one per
-/// thread, each in slot order. `None` when the largest would hold more than
-/// twice an even share (and 64 more): one thread would do the work of many.
-pub(in crate::rules) fn hashed_buckets(
-    slots: &[f64],
-    threads: usize,
-    hash: &dyn Fn(usize) -> usize,
-) -> Option<Vec<Vec<usize>>> {
+/// Buckets of `series_buckets` a thread: with one a thread, a few series
+/// (130 series of one size over 12 threads, spread by the hash of the
+/// test below) left the fullest thread 1.2 times its share; taken by the threads as they finish one, a thread's load is its
+/// share and part of a bucket.
+pub(in crate::rules) const BUCKETS_PER_THREAD: usize = 8;
+
+/// Chained slots (`(series hash, slot)`, in slot order) in buckets by
+/// their hash, `BUCKETS_PER_THREAD` a thread, each in slot order, the
+/// empty ones left out and the largest first (the order the threads take
+/// them in). `None` when one would hold more than twice a thread's even
+/// share (and 64 more): one thread would do the work of many.
+pub(in crate::rules) fn series_buckets(chained: &[(usize, usize)], threads: usize) -> Option<Vec<Vec<usize>>> {
     let threads = threads.max(1);
-    let mut buckets: Vec<Vec<usize>> = (0..threads).map(|_| Vec::new()).collect();
-    let mut unset = 0usize;
-    for (i, slot) in slots.iter().enumerate() {
-        if slot.to_bits() == VALUE_UNSET {
-            buckets[hash(i) % threads].push(i);
-            unset += 1;
-        }
+    let count = threads * BUCKETS_PER_THREAD;
+    let mut buckets: Vec<Vec<usize>> = (0..count).map(|_| Vec::new()).collect();
+    for &(hash, i) in chained {
+        buckets[hash % count].push(i);
     }
     let largest = buckets.iter().map(Vec::len).max().unwrap_or(0);
-    (largest <= 2 * unset.div_ceil(threads) + 64).then_some(buckets)
+    if largest > 2 * chained.len().div_ceil(threads) + 64 {
+        return None;
+    }
+    buckets.retain(|b| !b.is_empty());
+    buckets.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    Some(buckets)
+}
+
+/// The leaves that can be cells of a chain: at every position the chained
+/// statements all pin to leaves (the measure, the desk a balance is carried
+/// on), one of the elements they pin. The others are no chain's, whatever
+/// their series' hash (which leaves the pinned positions out): grouped by
+/// it, every stored leaf of a unit under a total went to one thread, out of
+/// the store's order: a balance carried forward over two months (260
+/// cells, 12 threads) took 21.1 ms against 18.0 ms in even chunks, 17.4
+/// before the split by series. A hint for the work split alone.
+pub(in crate::rules) struct ChainPins(Vec<(usize, Vec<ElementId>)>);
+
+impl ChainPins {
+    pub(in crate::rules) fn of(compiled: &Compiled, dims: &[Arc<Dimension>]) -> ChainPins {
+        let Some(series) = compiled.series() else { return ChainPins(Vec::new()) };
+        let chained: Vec<_> = compiled
+            .statements
+            .iter()
+            .filter(|s| s.chained && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf))
+            .collect();
+        let mut pins = Vec::new();
+        for (p, d) in dims.iter().enumerate().take(64) {
+            if p == series.pos || series.skip & (1 << p) == 0 || chained.is_empty() {
+                continue;
+            }
+            let mut ids = Vec::new();
+            let leaves = chained.iter().all(|s| match s.area.iter().find(|(q, _)| *q == p) {
+                Some((_, x)) if x.iter().all(|id| d.element(*id).is_some_and(|e| e.etype.is_leaf())) => {
+                    ids.extend_from_slice(x);
+                    true
+                }
+                _ => false,
+            });
+            if leaves {
+                ids.sort_unstable();
+                ids.dedup();
+                pins.push((p, ids));
+            }
+        }
+        ChainPins(pins)
+    }
+
+    /// Whether a chain can hold the leaf at `key`.
+    pub(in crate::rules) fn holds(&self, key: &[ElementId]) -> bool {
+        self.0.iter().all(|(p, ids)| key.get(*p).is_some_and(|e| ids.binary_search(e).is_ok()))
+    }
 }
 
 /// Fills the slots still unset with what `cell` gives for their places,
@@ -180,39 +237,74 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
             // cube::take_threads), given back while the totals are read.
             let busy = (slots.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
             let threads = busy.as_ref().map_or(1, |b| b.0.min(slots.len() / tuning::kernel_thread_cells()).max(1));
-            let buckets = match &split {
-                KernelSplit::Hashed(hash) if threads > 1 => {
-                    let b = hashed_buckets(slots, threads, hash);
-                    stats::bump(|s| match b {
-                        Some(_) => s.kernel_series_splits += 1,
-                        None => s.kernel_series_uneven += 1,
-                    });
-                    b
-                }
-                KernelSplit::Aligned(_) if threads > 1 => {
-                    stats::bump(|s| s.kernel_series_splits += 1);
-                    None
-                }
-                _ => None,
-            };
-            if let Some(buckets) = buckets {
-                let results: Vec<Vec<(usize, f64)>> = crate::par::scope(|s| {
-                    let workers: Vec<_> = buckets
-                        .into_iter()
-                        .map(|indices| {
-                            let one = &one;
-                            crate::par::spawn(s, move || {
-                                let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
-                                indices.into_iter().map(|i| (i, one(&kernel, i))).collect()
-                            })
-                        })
-                        .collect();
-                    workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
+            if let (KernelSplit::Series(series), true) = (&split, threads > 1) {
+                // The slots no chain holds in even chunks, the chained ones
+                // gathered with their series' hash.
+                let chained: Vec<(usize, usize)> = crate::par::scope(|s| {
+                    let mut rest = &mut *slots;
+                    let mut workers = Vec::with_capacity(threads);
+                    for (from, len) in aligned_ranges(rest.len(), threads, &|end, _| end) {
+                        let (chunk, after) = rest.split_at_mut(len);
+                        rest = after;
+                        let one = &one;
+                        workers.push(crate::par::spawn(s, move || {
+                            let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+                            let mut chained = Vec::new();
+                            for (n, slot) in chunk.iter_mut().enumerate() {
+                                if slot.to_bits() == VALUE_UNSET {
+                                    match series(from + n) {
+                                        Some(hash) => chained.push((hash, from + n)),
+                                        None => *slot = one(&kernel, from + n),
+                                    }
+                                }
+                            }
+                            chained
+                        }));
+                    }
+                    workers.into_iter().flat_map(|w| w.join().expect("kernel thread")).collect()
                 });
-                for (i, v) in results.into_iter().flatten() {
-                    slots[i] = v;
+                if !chained.is_empty() {
+                    let buckets = series_buckets(&chained, threads);
+                    stats::bump(|s| {
+                        s.kernel_series_cells += chained.len() as u64;
+                        match buckets {
+                            Some(_) => s.kernel_series_splits += 1,
+                            None => s.kernel_series_uneven += 1,
+                        }
+                    });
+                    // (Uneven: the chained slots in even chunks.)
+                    let buckets = buckets.unwrap_or_else(|| {
+                        let per = chained.len().div_ceil(threads);
+                        chained.chunks(per).map(|c| c.iter().map(|(_, i)| *i).collect()).collect()
+                    });
+                    // (Each thread takes the next bucket as it finishes one.)
+                    let taken = std::sync::atomic::AtomicUsize::new(0);
+                    let results: Vec<Vec<(usize, f64)>> = crate::par::scope(|s| {
+                        let workers: Vec<_> = (0..threads.min(buckets.len()))
+                            .map(|_| {
+                                let (one, buckets, taken) = (&one, &buckets, &taken);
+                                crate::par::spawn(s, move || {
+                                    let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+                                    let mut out = Vec::new();
+                                    while let Some(indices) =
+                                        buckets.get(taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                                    {
+                                        out.extend(indices.iter().map(|&i| (i, one(&kernel, i))));
+                                    }
+                                    out
+                                })
+                            })
+                            .collect();
+                        workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
+                    });
+                    for (i, v) in results.into_iter().flatten() {
+                        slots[i] = v;
+                    }
                 }
             } else if threads > 1 {
+                if let KernelSplit::Aligned(_) = &split {
+                    stats::bump(|s| s.kernel_series_splits += 1);
+                }
                 let ranges = match &split {
                     KernelSplit::Aligned(align) => aligned_ranges(slots.len(), threads, align),
                     _ => aligned_ranges(slots.len(), threads, &|end, _| end),
@@ -279,13 +371,18 @@ pub(in crate::rules) fn leaf_values(
                 Some(0.0)
             }
         };
-        // The cells of one series to one thread (see `compile::Series`).
-        let hash = |i: usize| compiled.series().map_or(0, |s| keys.series_hash(block.start + i, s.skip)) as usize;
+        // The cells of one series to one thread (see `compile::Series`),
+        // where a chain can hold them.
+        let pins = ChainPins::of(compiled, dims);
+        let series = |i: usize| {
+            let s = compiled.series()?;
+            pins.holds(&keys.key(block.start + i)).then(|| keys.series_hash(block.start + i, s.skip) as usize)
+        };
         let align = |end: usize, total: usize| {
             compiled.series().map_or(end, |s| series_end(keys, block.start, s.skip, end, total, total))
         };
         let split = match compiled.series() {
-            Some(s) if s.pos > 0 => KernelSplit::Hashed(&hash),
+            Some(s) if s.pos > 0 => KernelSplit::Series(&series),
             Some(_) => KernelSplit::Aligned(&align),
             None => KernelSplit::Contiguous,
         };
@@ -353,38 +450,62 @@ mod tests {
         assert_eq!(aligned_ranges(10, 1, &|e, _| e), vec![(0, 10)]);
     }
 
-    /// Buckets by hash hold each unset slot once, in slot order, the set
-    /// ones none; slots that hash alike share a bucket; and a split where
-    /// one bucket would take more than twice its share is refused.
+    /// Buckets by hash hold each chained slot once, in slot order; slots
+    /// that hash alike share a bucket; and a split where one bucket would
+    /// take more than twice a thread's share is refused.
     #[test]
-    fn buckets_hold_each_unset_slot_once_and_are_refused_when_uneven() {
-        let unset = f64::from_bits(VALUE_UNSET);
-        let mut slots = vec![unset; 1000];
-        for i in (0..1000).step_by(7) {
-            slots[i] = 1.0;
-        }
-        // Ten slots a series, the series spread by a hash.
+    fn buckets_hold_each_chained_slot_once_and_are_refused_when_uneven() {
+        // Ten slots a series, the series spread by a hash; every seventh
+        // slot no chain's (not gathered).
         let hash = |i: usize| (i / 10).wrapping_mul(0x9e37_79b9);
-        let buckets = hashed_buckets(&slots, 4, &hash).expect("even enough");
-        assert_eq!(buckets.len(), 4);
-        let mut seen: Vec<usize> = buckets.iter().flatten().copied().collect();
+        let chained: Vec<(usize, usize)> = (0..1000).filter(|i| i % 7 != 0).map(|i| (hash(i), i)).collect();
+        let buckets = series_buckets(&chained, 4).expect("even enough");
+        assert!(buckets.len() > 4 && buckets.len() <= 4 * BUCKETS_PER_THREAD);
         for b in &buckets {
             assert!(b.windows(2).all(|w| w[0] < w[1]), "in slot order");
+            let home = hash(b[0]) % (4 * BUCKETS_PER_THREAD);
+            assert!(b.iter().all(|j| hash(*j) % (4 * BUCKETS_PER_THREAD) == home), "one bucket a hash");
         }
+        let mut seen: Vec<usize> = buckets.iter().flatten().copied().collect();
         seen.sort_unstable();
         let want: Vec<usize> = (0..1000).filter(|i| i % 7 != 0).collect();
         assert_eq!(seen, want);
-        for b in &buckets {
-            for i in b {
-                let home = hash(*i) % 4;
-                assert!(buckets[home].contains(i));
-            }
-        }
         // Every slot of one series: one thread would do it all.
-        assert!(hashed_buckets(&slots, 4, &|_| 3).is_none());
+        let one: Vec<(usize, usize)> = (0..1000).map(|i| (3, i)).collect();
+        assert!(series_buckets(&one, 4).is_none());
         // Two series for eight threads: no more than twice a share and 64.
-        assert!(hashed_buckets(&vec![unset; 4096], 8, &|i| i % 2).is_none());
-        assert!(hashed_buckets(&vec![unset; 100], 8, &|i| i % 2).is_some(), "small blocks: within the 64");
+        let two = |n: usize| (0..n).map(|i| (i % 2, i)).collect::<Vec<_>>();
+        assert!(series_buckets(&two(4096), 8).is_none());
+        assert!(series_buckets(&two(100), 8).is_some(), "small blocks: within the 64");
+    }
+
+    /// A few series of one size (130 units of a balance carried forward,
+    /// the period second, so their keys interleave) over 12 threads: taken
+    /// a bucket at a time, largest first, by whichever thread is least
+    /// loaded (equal cost a slot), no thread holds much more than its share.
+    /// (One bucket a thread: the fullest had 1.2 times its share.)
+    #[test]
+    fn buckets_taken_as_threads_finish_leave_none_much_over_its_share() {
+        for (series, per, threads) in [(130usize, 677usize, 12usize), (130, 50, 12), (40, 300, 8), (500, 20, 12)] {
+            let hash = |i: usize| {
+                let h = ((i % series) as u64).wrapping_add(0x517c_c1b7_2722_0a95).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                (h ^ (h >> 32)) as usize
+            };
+            let chained: Vec<(usize, usize)> = (0..series * per).map(|i| (hash(i), i)).collect();
+            let buckets = series_buckets(&chained, threads).expect("even enough");
+            assert!(buckets.windows(2).all(|w| w[0].len() >= w[1].len()), "largest first");
+            assert!(buckets.iter().all(|b| !b.is_empty()));
+            let mut loads = vec![0usize; threads];
+            for b in &buckets {
+                *loads.iter_mut().min().unwrap() += b.len();
+            }
+            let share = (series * per).div_ceil(threads);
+            let most = *loads.iter().max().unwrap();
+            assert!(
+                most * 100 <= share * 115,
+                "{series} series of {per} over {threads}: {most} against a share of {share}"
+            );
+        }
     }
 
     /// Blocks of a consolidation's leaves: contiguous, in order, none

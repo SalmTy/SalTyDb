@@ -103,6 +103,9 @@ pub mod stats {
         /// few to split that way (split in even chunks instead).
         pub kernel_series_splits: u64,
         pub kernel_series_uneven: u64,
+        /// Leaves of those blocks a chain can hold, split by series (the
+        /// others are split in even chunks: see `consolidate::ChainPins`).
+        pub kernel_series_cells: u64,
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,
