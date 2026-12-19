@@ -229,10 +229,11 @@ fn filters_nested_past_the_limit_are_refused_and_just_below_it_are_read() {
         400,
         "Syntax error at position 64 in $filter: the expression is nested too deeply.",
     );
-    let nots = |n: usize| format!("{}Level eq 0", "not ".repeat(n));
-    // 63 `not`s: an odd number, so Level ne 0: the seven consolidations.
-    assert_eq!(filtered(ITEMS, &nots(63)), CONSOLIDATIONS);
-    // 64: refused at `Level` (64 times four characters on).
+    // (`not` binds tighter than `eq`: the operand is a lambda.)
+    let nots = |n: usize| format!("{}Components/any()", "not ".repeat(n));
+    // 63 `not`s: an odd number, so those without components.
+    assert_eq!(filtered(ITEMS, &nots(63)), filtered(ITEMS, "not Components/any()"));
+    // 64: refused at `Components` (64 times four characters on).
     assert_refused(
         &filter_status(ITEMS, &nots(64)),
         400,

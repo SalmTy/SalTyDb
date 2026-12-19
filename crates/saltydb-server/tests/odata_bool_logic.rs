@@ -133,10 +133,8 @@ fn not_negates_one_operand_and_stacks() {
 /// `(not Level) eq 1`: `not` of a number or a string, which the spec refuses
 /// and the reference server reads as a truth value (`not Level eq 1 and Type
 /// eq 3`, `not Name eq 'k1'`, `not Type eq 1 and Index gt 10`: none found
-/// there). Here it is read as `not (Level eq 1)`: a different answer. Either
-/// a refusal or the reference's empty answer is right.
+/// there). Either a refusal or the reference's empty answer is right.
 #[test]
-#[ignore = "bug: 'not X eq Y' is read as 'not (X eq Y)'; OData and the reference server bind not tighter than eq"]
 fn not_binds_tighter_than_a_comparison() {
     for filter in ["not Level eq 1 and Type eq 3", "not Name eq 'k1'", "not Type eq 2 and Index gt 23"] {
         let r = filter_status(ITEMS, filter);

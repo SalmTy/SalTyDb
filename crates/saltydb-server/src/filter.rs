@@ -255,21 +255,23 @@ impl Parser {
     }
 
     fn and(&mut self) -> Result<Expr, String> {
-        let mut l = self.unary()?;
+        let mut l = self.cmp()?;
         let mut h = self.height;
         while self.peek_word("and") {
             self.pos += 1;
-            l = Expr::And(Box::new(l), Box::new(self.right(&mut h, Self::unary)?));
+            l = Expr::And(Box::new(l), Box::new(self.right(&mut h, Self::cmp)?));
         }
         Ok(l)
     }
 
+    /// `not` of an operand: it binds tighter than any binary operator
+    /// (OData's precedence), so `not Level eq 1` is `(not Level) eq 1`.
     fn unary(&mut self) -> Result<Expr, String> {
         if self.peek_word("not") {
             self.pos += 1;
             return Ok(Expr::Not(Box::new(self.nested(Self::unary)?)));
         }
-        self.cmp()
+        self.primary()
     }
 
     /// Sums and differences of `term`s.
@@ -289,7 +291,7 @@ impl Parser {
 
     /// Products and quotients.
     fn term(&mut self) -> Result<Expr, String> {
-        let mut l = self.primary()?;
+        let mut l = self.unary()?;
         let mut h = self.height;
         loop {
             let op = match self.peek() {
@@ -299,7 +301,7 @@ impl Parser {
                 _ => return Ok(l),
             };
             self.pos += 1;
-            l = Expr::Arith(op, Box::new(l), Box::new(self.right(&mut h, Self::primary)?));
+            l = Expr::Arith(op, Box::new(l), Box::new(self.right(&mut h, Self::unary)?));
         }
     }
 
