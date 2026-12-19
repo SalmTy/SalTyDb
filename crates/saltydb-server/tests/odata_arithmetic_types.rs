@@ -200,10 +200,8 @@ fn number_literals_in_exponent_decimal_and_negative_forms() {
 }
 
 /// A literal with a signed exponent (`25e-1`, `1e+6`) is a number in OData
-/// (`doubleValue = decimalValue [ "e" [ SIGN ] 1*DIGIT ]`); the server
-/// takes `1e6` but stops a number at the sign of its exponent.
+/// (`doubleValue = decimalValue [ "e" [ SIGN ] 1*DIGIT ]`).
 #[test]
-#[ignore = "bug: the tokenizer stops a number at the sign of its exponent, so 25e-1 is refused as '25e'"]
 fn a_number_literal_with_a_signed_exponent_is_read_whole() {
     // 25e-1 = 2.5 (Shared); 1e+6 = 1000000 (bottom); 5E-1 = 0.5 (no Score).
     assert_eq!(filtered(ITEMS, "Attributes/Score eq 25e-1"), ["Shared"]);

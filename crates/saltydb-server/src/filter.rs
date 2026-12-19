@@ -142,7 +142,12 @@ fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
             }
             c if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())) => {
                 i += 1;
-                while i < chars.len() && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | 'e' | 'E')) {
+                // (An exponent may have a sign: `25e-1`, `1E+6`.)
+                while i < chars.len()
+                    && (chars[i].is_ascii_digit()
+                        || matches!(chars[i], '.' | 'e' | 'E')
+                        || matches!(chars[i], '+' | '-') && matches!(chars[i - 1], 'e' | 'E'))
+                {
                     i += 1;
                 }
                 let text: String = chars[start..i].iter().collect();
