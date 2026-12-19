@@ -438,3 +438,104 @@ fn a_page_keeps_the_picklists_it_worked_out() {
     let all = get(&s, "Admin", &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable"));
     assert_eq!(updateables(&all), want, "every cell");
 }
+
+/// `(Updateable, HasPicklist, PicklistValues)` of each cell listed.
+fn picklist_parts(cells: &[Value]) -> Vec<(u64, bool, Vec<String>)> {
+    cells
+        .iter()
+        .map(|c| {
+            let values = c["PicklistValues"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().into()).collect();
+            (c["Updateable"].as_u64().unwrap(), c["HasPicklist"].as_bool().unwrap(), values)
+        })
+        .collect()
+}
+
+/// `HasPicklist` and `PicklistValues` show a list exactly where
+/// `Updateable` has bit 0x08, as on the reference server: a leaf no rule
+/// gives that the reader may write (a cell a rule leaves to its value,
+/// `STET`, included); none on a consolidation (one with a list of its
+/// own too), a rule's cell (one with a list too), a cell the reader may
+/// not write or a calculated member's. Through a listing, the streamed
+/// writer, the query's answer, a cell alone and `$filter=HasPicklist`, on
+/// fresh cellsets (the picklists worked out without the rules first),
+/// for the administrator and the user.
+#[test]
+fn a_picklist_shows_only_where_updateable_has_its_bit() {
+    let s = model();
+    // m5: a rule's but at r1, where its value stands (and the control
+    // cube gives a list).
+    admin(
+        &s,
+        "PATCH",
+        "Cubes('Q')",
+        json!({ "Rules": "SKIPCHECK;\n['m3'] = N: 1;\n['m4'] = N: 2;\n['mT3'] = C: 7;\n['mS3'] = S: 'calc';\n\
+                         ['r1','m5'] = N: STET;\n['m5'] = N: 3;\n" }),
+    );
+    let m5 = COLUMNS.iter().position(|c| *c == "m5").unwrap();
+    for who in ["Admin", "u"] {
+        let mut want = if who == "Admin" { admin_expected() } else { user_expected() };
+        for r in 1..3 {
+            let u = &mut want[r * COLUMNS.len() + m5];
+            *u = if *u == READ { READ_RULE } else { RULE };
+        }
+        assert_eq!(want[at(0, "m5")], LIST, "{who}: STET leaves r1 m5 its list");
+        let check = |route: &str, got: Vec<(u64, bool, Vec<String>)>| {
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want, "{who}: {route}");
+            for (i, (u, has, values)) in got.iter().enumerate() {
+                assert_eq!(*has, u & 0x08 != 0, "{who}: {route}: cell {i} ({u:#x})");
+                assert_eq!(values.is_empty(), !has, "{who}: {route}: cell {i} {values:?}");
+            }
+            let values = |r: usize, m: &str| got[at(r, m)].2.join(" ");
+            assert_eq!(values(0, "m5"), "k l", "{who}: {route}");
+            assert_eq!(values(3, "mS2"), "p q", "{who}: {route}");
+            if who == "u" {
+                // (A list of a dimension is of the elements the user may
+                // read: not r3.)
+                assert_eq!(values(0, "m6"), "r1 r2 r4 rT", "{who}: {route}");
+            } else {
+                assert_eq!(values(0, "m2"), "a b", "{who}: {route}");
+                assert_eq!(values(0, "m6"), "r1 r2 r3 r4 rT", "{who}: {route}");
+            }
+        };
+        let select = "$select=Ordinal,Updateable,HasPicklist,PicklistValues";
+        let id = cellset(&s, who);
+        let got = get(&s, who, &format!("Cellsets('{id}')/Cells?{select}"));
+        check("listing", picklist_parts(got["value"].as_array().unwrap()));
+        let id = cellset(&s, who);
+        let last = want.len() - 1;
+        let got = get(&s, who, &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=0,End={last})?{select}"));
+        check("streamed", picklist_parts(got["value"].as_array().unwrap()));
+        // (The lists first, then the rest: the lists worked out with the
+        // rules still to do.)
+        let id = cellset(&s, who);
+        let lists = get(&s, who, &format!("Cellsets('{id}')/Cells?$select=HasPicklist,PicklistValues"));
+        let rest = get(&s, who, &format!("Cellsets('{id}')/Cells?$select=Updateable"));
+        let got: Vec<Value> = lists["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(rest["value"].as_array().unwrap())
+            .map(|(l, r)| {
+                json!({ "Updateable": r["Updateable"], "HasPicklist": l["HasPicklist"], "PicklistValues": l["PicklistValues"] })
+            })
+            .collect();
+        check("the lists before the rules", picklist_parts(&got));
+        let r = s.send(
+            "POST",
+            &format!("ExecuteMDX?$expand=Cells({})", select.replace('&', ";")),
+            &[("Authorization", &auth(who))],
+            &json!({ "MDX": mdx() }),
+        );
+        assert_eq!(r.status, 201, "{}", r.text);
+        check("the answer's cells", picklist_parts(r.body["Cells"].as_array().unwrap()));
+        let id = cellset(&s, who);
+        let alone: Vec<Value> =
+            (0..want.len()).map(|k| get(&s, who, &format!("Cellsets('{id}')/Cells({k})?{select}"))).collect();
+        check("each cell alone", picklist_parts(&alone));
+        let id = cellset(&s, who);
+        let got = get(&s, who, &format!("Cellsets('{id}')/Cells?$filter=HasPicklist&$select=Ordinal"));
+        let got: Vec<u64> = got["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+        let expected: Vec<u64> = (0..want.len() as u64).filter(|&i| want[i as usize] & 0x08 != 0).collect();
+        assert_eq!(got, expected, "{who}: $filter=HasPicklist");
+    }
+}

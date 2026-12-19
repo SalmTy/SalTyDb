@@ -1322,9 +1322,9 @@ pub(super) fn cell_property(c: &crate::cellset::CellView<'_>, i: usize, name: &s
         "Consolidated" => c.consolidated.into(),
         "NullIntersected" => false.into(),
         "Language" => 1033.into(),
-        "HasPicklist" => c.picklist.is_some().into(),
+        "HasPicklist" => c.shown_picklist().is_some().into(),
         "PicklistValues" => {
-            Value::Array(c.picklist.iter().flat_map(|p| p.iter()).map(|v| Value::String(v.clone())).collect())
+            Value::Array(c.shown_picklist().iter().flat_map(|p| p.iter()).map(|v| Value::String(v.clone())).collect())
         }
         "HasDrillthrough" => false.into(),
         _ => unreachable!("not a cell property: {name}"),

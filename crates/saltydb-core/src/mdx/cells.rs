@@ -156,7 +156,15 @@ pub struct CellView<'a> {
     pub hold: Hold,
 }
 
-impl CellView<'_> {
+impl<'a> CellView<'a> {
+    /// The picklist the cell shows (`HasPicklist`, `PicklistValues` and
+    /// `Updateable`'s bit 0x08 alike): as on the reference server, only a
+    /// leaf no rule gives, that the reading user may write and no
+    /// calculated member is part of has one.
+    pub fn shown_picklist(&self) -> Option<&'a Vec<String>> {
+        self.picklist.filter(|_| !self.consolidated && !self.calculated && !self.rule_derived && !self.restricted)
+    }
+
     /// The value as text in the cell's format (as `CellResult::formatted`).
     pub fn formatted(&self) -> String {
         match &self.value {
@@ -522,7 +530,9 @@ impl Cells {
     }
 
     /// Sets, for every cell with coordinates that no calculated member is
-    /// part of, its picklist, as `list` says.
+    /// part of, its picklist, as `list` says: none is asked of a
+    /// consolidation, a cell the user may not write or one a rule is known
+    /// to give (see `CellView::shown_picklist`: those show none).
     pub fn fill_picklists(&mut self, list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>) {
         self.fill_picklists_of(0..self.len(), list);
     }
@@ -534,7 +544,7 @@ impl Cells {
         mut list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>,
     ) {
         for i in cells {
-            if self.flags.get(i).is_none_or(|f| f & CALCULATED != 0) {
+            if self.flags.get(i).is_none_or(|f| f & (CALCULATED | CONSOLIDATED | RESTRICTED | RULE_DERIVED) != 0) {
                 continue;
             }
             let Some(coords) = self.coords(i) else { continue };
@@ -761,16 +771,24 @@ mod tests {
     /// 10,000 copies.
     #[test]
     fn a_list_shared_by_cells_is_counted_once() {
-        let mut cells: Cells = (0..10_000).map(|i| CellResult { picklist: None, ..cell(i * 5 + 2) }).collect();
+        // (No rule's cell: each of the three lists is given to some.)
+        let mut cells: Cells =
+            (0..10_000).map(|i| CellResult { picklist: None, rule_derived: false, ..cell(i * 5 + 2) }).collect();
         let lists: Vec<crate::picklist::List> =
             (0..3).map(|k| Arc::new((0..20).map(|v| format!("value {k}.{v}")).collect())).collect();
         let before = cells.bytes();
         cells.fill_picklists(|ids| Some(lists[ids[0] as usize % 3].clone()));
-        let with = cells.len() - (0..cells.len()).filter(|i| cells.coords(*i).is_none()).count();
+        // (A consolidation, a cell the user may not write and a rule's are
+        // given none.)
+        let with = (0..cells.len())
+            .filter(|&i| cells.coords(i).is_some() && cells.flags[i] & (CONSOLIDATED | RESTRICTED | RULE_DERIVED) == 0)
+            .count();
+        assert!(with > 1000 && with < cells.len() / 2, "{with}");
         let one = 40 + lists[0].iter().map(|s| s.len() + std::mem::size_of::<String>()).sum::<usize>();
         assert_eq!(cells.bytes() - before, with * 24 + 3 * one);
         let of = |i: usize| cells.coords(i).map(|k| k[0] % 3);
-        let same: Vec<usize> = (0..cells.len()).filter(|i| of(*i) == Some(0)).take(2).collect();
+        let same: Vec<usize> =
+            (0..cells.len()).filter(|i| of(*i) == Some(0) && cells.at(*i).picklist.is_some()).take(2).collect();
         assert!(Arc::ptr_eq(&cells.at(same[0]).picklist.unwrap(), &cells.at(same[1]).picklist.unwrap()));
     }
 
@@ -797,12 +815,17 @@ mod tests {
             let Some(k) = &c.coords else { continue };
             assert_eq!(c.rule_derived, k[0] % 2 == 0);
         }
-        cells.fill_picklists(|k| (k[0] == 12).then(|| Arc::new(vec!["x".to_string()])));
+        // (12 is a rule's cell and a consolidation, 27 read-only, 7 none of
+        // them: only 7 is given its list; the others keep what they had.)
+        cells.fill_picklists(|k| [7, 12, 27].contains(&k[0]).then(|| Arc::new(vec!["x".to_string()])));
         for i in 0..50 {
             let c = cells.at(i);
             let Some(k) = &c.coords else { continue };
             assert_eq!(c.rule_derived, k[0] % 2 == 0);
-            assert_eq!(c.picklist.is_some(), k[0] == 12);
+            let asked = !(c.consolidated || c.restricted || c.rule_derived);
+            assert_eq!(c.picklist.is_some(), if asked { k[0] == 7 } else { lists[i].is_some() }, "{}", k[0]);
         }
+        assert!(cells.at(1).picklist.is_some());
+        assert!(cells.at(2).picklist.is_none() && cells.at(5).restricted && cells.at(5).picklist.is_none());
     }
 }

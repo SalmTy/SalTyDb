@@ -522,9 +522,9 @@ pub(super) fn write_cells_picked(
                         6 => buf.extend_from_slice(if c.calculated || c.rule_derived { b"true" } else { b"false" }),
                         8 => buf.extend_from_slice(if c.consolidated { b"true" } else { b"false" }),
                         10 => buf.extend_from_slice(b"1033"),
-                        11 => buf.extend_from_slice(if c.picklist.is_some() { b"true" } else { b"false" }),
+                        11 => buf.extend_from_slice(if c.shown_picklist().is_some() { b"true" } else { b"false" }),
                         12 => {
-                            let values: Vec<&String> = c.picklist.into_iter().flatten().collect();
+                            let values: Vec<&String> = c.shown_picklist().into_iter().flatten().collect();
                             serde_json::to_writer(&mut buf, &values).map_err(std::io::Error::other)?;
                         }
                         7 => buf.extend_from_slice(if c.annotated { b"true" } else { b"false" }),

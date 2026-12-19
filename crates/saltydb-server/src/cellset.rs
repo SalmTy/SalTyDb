@@ -47,7 +47,7 @@ pub fn updateable(c: &CellView<'_>) -> u32 {
     if c.restricted || c.rule_derived {
         NO_WRITES | hold | bit(c.rule_derived, RULE) | bit(c.restricted, READ_ONLY)
     } else {
-        hold | WRITABLE | bit(c.picklist.is_some() && !c.consolidated, PICKLIST)
+        hold | WRITABLE | bit(c.shown_picklist().is_some(), PICKLIST)
     }
 }
 
@@ -168,11 +168,13 @@ impl Cellset {
             // (Not again those a page worked out: see `complete_flags_of`.)
             let paged = std::mem::take(&mut *self.picklists_paged.lock());
             if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
+                let rules = self.unknown_rules(model, cube);
+                let list = |coords: &[saltydb_core::ElementId]| listed(&sources, rules.as_ref(), coords);
                 if paged.is_empty() {
-                    cells.fill_picklists(|coords| sources.at(coords));
+                    cells.fill_picklists(list);
                 } else {
                     let n = cells.len();
-                    cells.fill_picklists_of((0..n).filter(|&i| !bit(&paged, i)), |coords| sources.at(coords));
+                    cells.fill_picklists_of((0..n).filter(|&i| !bit(&paged, i)), list);
                 }
             }
             self.picklists_pending.store(false, Ordering::Release);
@@ -222,11 +224,40 @@ impl Cellset {
         let principal = crate::rest::principal();
         let filter = saltydb_core::security::ElementFilter::new(model, &principal);
         if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
-            held.fill_picklists_of(todo, |coords| sources.at(coords));
+            let rules = self.unknown_rules(model, cube);
+            held.fill_picklists_of(todo, |coords| listed(&sources, rules.as_ref(), coords));
         }
         let after = held.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
     }
+}
+
+impl Cellset {
+    /// Whether a rule gives a cell, asked of the cells given a picklist
+    /// while the cellset's rule flags are still to be worked out (`None`:
+    /// they are, or no rule gives a cell of the cube).
+    fn unknown_rules<'m>(
+        &self,
+        model: &'m saltydb_core::Model,
+        cube: &'m saltydb_core::Cube,
+    ) -> Option<saltydb_core::mdx::RuleFlags<'m>> {
+        if !self.rules_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        saltydb_core::mdx::RuleFlags::new(model, cube).ok().flatten()
+    }
+}
+
+/// The picklist a cell at `coords` is given: none where a rule gives it
+/// (`rules`: asked where the cells' rule flags are not known; see
+/// `CellView::shown_picklist`). (Asked of the cells that have a list
+/// alone: a fifth of a million cells against the rules of every cell.)
+fn listed(
+    sources: &saltydb_core::picklist::Sources<'_>,
+    rules: Option<&saltydb_core::mdx::RuleFlags<'_>>,
+    coords: &[saltydb_core::ElementId],
+) -> Option<saltydb_core::picklist::List> {
+    sources.at(coords).filter(|_| rules.is_none_or(|r| !r.at(coords).unwrap_or(false)))
 }
 
 /// Whether bit `i` of `bits` is set.
@@ -544,7 +575,9 @@ mod tests {
         assert_eq!(eager.len(), 50);
         let ruled = eager.iter().filter(|c| c.as_ref().unwrap().0).count();
         let listed = eager.iter().filter(|c| c.as_ref().unwrap().1.is_some()).count();
-        assert_eq!((ruled, listed), (14, 18));
+        // (r0, r3 and c4 have lists: none on the rules' cells r0 c1, r3 c1
+        // and r7 c4.)
+        assert_eq!((ruled, listed), (14, 15));
         // Cells given the same definition share one list.
         let list = |cells: &Cells, i: usize| cells.get(i).unwrap().picklist.unwrap();
         let shared = |cells: &Cells| {
