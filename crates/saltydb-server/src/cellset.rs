@@ -22,6 +22,10 @@ pub use saltydb_core::mdx::{CellView, Cells, Hold, ValueView};
 /// * `0x04` a rule or a calculated member gives it;
 /// * `0x08` it has a picklist (only a writable leaf: never a
 ///   consolidation, a rule's cell or a cell the user may not write);
+/// * `0x10` it was changed in the sandbox the query read, or is a
+///   consolidation with such a leaf beneath (not of a rule's cell: the
+///   reference server's mark of a rule's cell whose rule read a changed
+///   cell is not followed);
 /// * `0x100` the reading user holds nothing there, `0x200` they hold the
 ///   leaf, `0x800` the consolidation (shown on read-only cells too; the
 ///   holds as they are when the cell is read: see `Cellset::refresh_holds`);
@@ -35,6 +39,7 @@ pub fn updateable(c: &CellView<'_>) -> u32 {
     const WRITABLE: u32 = 0x02;
     const RULE: u32 = 0x04;
     const PICKLIST: u32 = 0x08;
+    const SANDBOX: u32 = 0x10;
     const NO_WRITES: u32 = 0x1000_0000;
     if c.calculated {
         return NO_WRITES | RULE;
@@ -45,10 +50,11 @@ pub fn updateable(c: &CellView<'_>) -> u32 {
         Hold::Consolidated => 0x800,
     };
     let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+    let changed = bit(c.changed && !c.rule_derived, SANDBOX);
     if c.restricted || c.rule_derived {
-        NO_WRITES | hold | bit(c.rule_derived, RULE) | bit(c.restricted, READ_ONLY)
+        NO_WRITES | hold | changed | bit(c.rule_derived, RULE) | bit(c.restricted, READ_ONLY)
     } else {
-        hold | WRITABLE | bit(c.shown_picklist().is_some(), PICKLIST)
+        hold | WRITABLE | changed | bit(c.shown_picklist().is_some(), PICKLIST)
     }
 }
 

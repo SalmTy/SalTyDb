@@ -2019,6 +2019,19 @@ impl Cube {
         c
     }
 
+    /// The cells a sandbox's overlay cube shows otherwise than the base it
+    /// lies over (as the base is for a read through it), each once; none
+    /// of any other cube. A cell written back to the base's value is not
+    /// one (the reference server marks it so), nor one the base has come to
+    /// hold since it was written.
+    pub fn sandbox_changes(&self) -> Vec<Box<[ElementId]>> {
+        let cells = self.store.read();
+        let Some(frozen) = &cells.frozen else { return Vec::new() };
+        let numbers = cells.overlay.numbers().filter(|(k, n)| frozen.get_number(k) != *n).map(|(k, _)| k.into());
+        let texts = cells.overlay.texts().filter(|(k, t)| frozen.get_text(k) != *t).map(|(k, _)| k.into());
+        numbers.chain(texts).collect()
+    }
+
     /// A transaction-private cube that shows none of the cube's cells (the
     /// transaction cleared it): an overlay over an empty cube, so nothing is
     /// held per cell cleared.

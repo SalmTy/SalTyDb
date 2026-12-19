@@ -62,6 +62,9 @@ pub struct Cells {
     picklists: HashMap<u32, crate::picklist::List>,
     /// The reading user's holds on cells (few cells have one).
     holds: HashMap<u32, Hold>,
+    /// The cells changed in the sandbox the query read, a bit a cell
+    /// (empty outside a sandbox: see `Cells::mark_changed`).
+    changed: Vec<u64>,
 }
 
 /// The columns of [`Cells`] as they are read, before they are known to
@@ -78,6 +81,7 @@ struct Columns {
     ends: Vec<usize>,
     picklists: HashMap<u32, crate::picklist::List>,
     holds: HashMap<u32, Hold>,
+    changed: Vec<u64>,
 }
 
 impl TryFrom<Columns> for Cells {
@@ -105,7 +109,8 @@ impl TryFrom<Columns> for Cells {
             && c.format.iter().all(|f| (*f as usize) < c.formats.len())
             && strings
             && c.picklists.keys().all(|k| (*k as usize) < n)
-            && c.holds.keys().all(|k| (*k as usize) < n);
+            && c.holds.keys().all(|k| (*k as usize) < n)
+            && c.changed.len() <= n.div_ceil(64);
         if !fits {
             return Err("cells whose columns do not fit together".into());
         }
@@ -120,6 +125,7 @@ impl TryFrom<Columns> for Cells {
             ends: c.ends,
             picklists: c.picklists,
             holds: c.holds,
+            changed: c.changed,
         })
     }
 }
@@ -154,6 +160,9 @@ pub struct CellView<'a> {
     pub restricted: bool,
     pub annotated: bool,
     pub hold: Hold,
+    /// Changed in the sandbox the query read: written there (to other
+    /// than the base's value), or a consolidation with such a leaf beneath.
+    pub changed: bool,
 }
 
 impl<'a> CellView<'a> {
@@ -387,6 +396,9 @@ impl Cells {
         if let Some(h) = other.holds.get(&(i as u32)) {
             self.holds.insert((self.values.len() - 1) as u32, *h);
         }
+        if other.is_changed(i) {
+            self.mark_changed(self.values.len() - 1);
+        }
     }
 
     /// The element coordinates of cell `i` (`None`: a calculated member is
@@ -467,7 +479,30 @@ impl Cells {
             } else {
                 self.holds.get(&(i as u32)).copied().unwrap_or_default()
             },
+            changed: self.is_changed(i),
         })
+    }
+
+    /// Whether cell `i` is marked changed in the sandbox the query read.
+    #[inline]
+    pub fn is_changed(&self, i: usize) -> bool {
+        !self.changed.is_empty() && self.changed.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+
+    /// Marks cell `i` changed in the sandbox the query read.
+    pub fn mark_changed(&mut self, i: usize) {
+        if i >= self.len() {
+            return;
+        }
+        if self.changed.is_empty() {
+            self.changed = vec![0; self.len().div_ceil(64)];
+        }
+        self.changed[i / 64] |= 1 << (i % 64);
+    }
+
+    /// Whether cell `i` holds a string.
+    pub fn is_string(&self, i: usize) -> bool {
+        self.flags.get(i).is_some_and(|f| f & STRING != 0)
     }
 
     /// Whether a calculated member is part of cell `i`.
@@ -580,6 +615,7 @@ impl Cells {
             + self.formats.iter().map(|f| f.len() + 16).sum::<usize>()
             + self.picklists_bytes()
             + self.holds.capacity() * 16
+            + self.changed.capacity() * 8
     }
 }
 

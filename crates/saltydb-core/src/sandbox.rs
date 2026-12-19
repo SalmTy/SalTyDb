@@ -762,6 +762,110 @@ fn fitted_cells(model: &Model, cube: &Cube, cells: &Arc<Overlay>) -> Arc<Overlay
     }
 }
 
+/// Marks the cells of a result read through a sandbox that the sandbox
+/// changed (see [`crate::mdx::CellView::changed`]), as the reference server
+/// marks them: a cell written there to other than the base's value, and a
+/// consolidation with such a leaf beneath it in every dimension (a string
+/// cell is not a total of others). `cube` is the cube as the sandbox shows
+/// it (its overlay); nothing is marked of any other.
+///
+/// The sandbox's changed cells of the cube are found once, and above each
+/// changed element once a dimension the consolidations the cells have
+/// there; each position's element (a leaf: the changed cells at it; a
+/// consolidation: those beneath it) then gives a list of changed cells,
+/// and a consolidated cell looks only at the shortest of its lists, each
+/// changed cell there found in every other list (beneath one of its
+/// elements in each dimension apart is not enough: the changed cell must
+/// be beneath all of them at once), not at every changed cell.
+pub fn mark_changed(model: &Model, cube: &Cube, cells: &mut crate::mdx::Cells) {
+    use rustc_hash::{FxHashMap, FxHashSet};
+    let changed = cube.sandbox_changes();
+    if changed.is_empty() {
+        return;
+    }
+    let Ok(dims) = model.cube_dims(cube) else { return };
+    let n = dims.len();
+    let leaf = |d: usize, e: ElementId| dims[d].element_type(e).is_leaf();
+    let written: FxHashSet<&[ElementId]> = changed.iter().map(|k| &**k).collect();
+    // The consolidations the cells have at each position.
+    let mut totals: Vec<FxHashSet<ElementId>> = vec![FxHashSet::default(); n];
+    for i in 0..cells.len() {
+        let Some(k) = cells.coords(i).filter(|k| k.len() == n) else { continue };
+        for (d, &e) in k.iter().enumerate() {
+            if !leaf(d, e) {
+                totals[d].insert(e);
+            }
+        }
+    }
+    // Per position, the changed cells at each leaf and beneath each of
+    // those consolidations (their places in `changed`, in order): of the
+    // numbers alone (a string is no part of a total).
+    let numeric = |k: &[ElementId]| {
+        k.len() == n && k.iter().enumerate().all(|(d, &e)| dims[d].element_type(e) == crate::ElementType::Numeric)
+    };
+    let mut beneath: Vec<FxHashMap<ElementId, Vec<u32>>> = vec![FxHashMap::default(); n];
+    for (d, beneath) in beneath.iter_mut().enumerate() {
+        let mut above: FxHashMap<ElementId, Vec<ElementId>> = FxHashMap::default();
+        for (j, k) in changed.iter().enumerate().filter(|(_, k)| numeric(k)) {
+            let e = k[d];
+            beneath.entry(e).or_default().push(j as u32);
+            if totals[d].is_empty() {
+                continue;
+            }
+            let ups = above.entry(e).or_insert_with(|| totals_above(&dims[d], e, &totals[d]));
+            for &t in ups.iter() {
+                beneath.entry(t).or_default().push(j as u32);
+            }
+        }
+    }
+    for i in 0..cells.len() {
+        let Some(k) = cells.coords(i).filter(|k| k.len() == n) else { continue };
+        if written.contains(k) {
+            cells.mark_changed(i);
+            continue;
+        }
+        if cells.is_string(i) || k.iter().enumerate().all(|(d, &e)| leaf(d, e)) {
+            continue;
+        }
+        let Some(lists) =
+            k.iter().enumerate().map(|(d, e)| beneath[d].get(e).map(Vec::as_slice)).collect::<Option<Vec<&[u32]>>>()
+        else {
+            continue;
+        };
+        let Some(fewest) = (0..n).min_by_key(|&l| lists[l].len()) else { continue };
+        let found = lists[fewest]
+            .iter()
+            .any(|j| lists.iter().enumerate().all(|(l, list)| l == fewest || list.binary_search(j).is_ok()));
+        if found {
+            cells.mark_changed(i);
+        }
+    }
+}
+
+/// The consolidations of `totals` above element `e` of a dimension, each
+/// in the hierarchy that owns it (as its total is worked out).
+fn totals_above(dim: &Dimension, e: ElementId, totals: &rustc_hash::FxHashSet<ElementId>) -> Vec<ElementId> {
+    let mut out = Vec::new();
+    for h in dim.hierarchies() {
+        let mut seen: rustc_hash::FxHashSet<ElementId> = rustc_hash::FxHashSet::default();
+        let mut stack = vec![e];
+        while let Some(x) = stack.pop() {
+            for &p in h.parents(x) {
+                if seen.insert(p) {
+                    stack.push(p);
+                    if totals.contains(&p)
+                        && !out.contains(&p)
+                        && dim.owning_hierarchy(p).is_some_and(|o| std::ptr::eq(o, h))
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

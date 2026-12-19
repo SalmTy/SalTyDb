@@ -306,6 +306,13 @@ fn execute_query(
     .map_err(mdx_error)?;
     let mut result = result;
     apply_cell_security(&model, &mut result);
+    // Read through a sandbox: the cells it changed are marked (`Updateable`
+    // 0x10). (Nothing to do outside one.)
+    if db.sandbox().is_some() && database.is_none() {
+        if let Ok(cube) = model.cube(&result.cube) {
+            saltydb_core::sandbox::mark_changed(&model, cube, &mut result.cells);
+        }
+    }
     let cellset = svc.cellsets.insert(
         &svc.identity.user,
         database,

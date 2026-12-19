@@ -646,3 +646,157 @@ fn holds_show_as_they_are_when_the_cells_are_read() {
     through(&[(at(0, "m1"), "RH"), (at(3, "mT"), "RC")]);
     routes(&first, &admin_expected());
 }
+
+/// 0x10: a cell changed in the sandbox the query read.
+const CHANGED: u64 = 0x10;
+
+/// A new cellset of the query as `who` read through sandbox `sandbox`.
+#[track_caller]
+fn cellset_in(s: &Server, who: &str, sandbox: &str) -> String {
+    let path = format!("ExecuteMDX?$select=ID&!sandbox={sandbox}");
+    let r = s.send("POST", &path, &[("Authorization", &auth(who))], &json!({ "MDX": mdx() }));
+    assert_eq!(r.status, 201, "{}", r.text);
+    r.body["ID"].as_str().unwrap().to_string()
+}
+
+/// Writes cells (row, column, value) of Q into `who`'s sandbox through a
+/// cellset read there.
+#[track_caller]
+fn write_in(s: &Server, who: &str, sandbox: &str, cells: &[(usize, &str, Value)]) {
+    let id = cellset_in(s, who, sandbox);
+    let body: Vec<Value> = cells.iter().map(|(r, m, v)| json!({ "Ordinal": at(*r, m), "Value": v })).collect();
+    let path = format!("Cellsets('{id}')/Cells?!sandbox={sandbox}");
+    let r = s.send("PATCH", &path, &[("Authorization", &auth(who))], &json!(body));
+    assert!(r.status < 300, "{}", r.text);
+}
+
+/// `Updateable` of every cell of a cellset read through a sandbox, by
+/// every reader: a listing, the streamed writer, `$filter` on the bit,
+/// `$orderby`, a cell alone, the cells expanded and the query's answer.
+#[track_caller]
+fn check_in(s: &Server, who: &str, sandbox: &str, want: &[u64]) {
+    let id = cellset_in(s, who, sandbox);
+    assert_eq!(
+        updateables(&get(s, who, &format!("Cellsets('{id}')/Cells?$select=Updateable"))),
+        want,
+        "{who}: listing"
+    );
+    let last = want.len() - 1;
+    let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=0,End={last})?$select=Updateable");
+    assert_eq!(updateables(&get(s, who, &path)), want, "{who}: streamed");
+    let got = get(s, who, &format!("Cellsets('{id}')/Cells?$filter=(Updateable div 16) mod 2 eq 1&$select=Ordinal"));
+    let got: Vec<u64> = got["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+    let expected: Vec<u64> = (0..want.len() as u64).filter(|&i| want[i as usize] & CHANGED != 0).collect();
+    assert_eq!(got, expected, "{who}: $filter on the bit");
+    let got = get(s, who, &format!("Cellsets('{id}')/Cells?$orderby=Updateable desc&$select=Ordinal,Updateable"));
+    let got: Vec<(u64, u64)> = got["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["Ordinal"].as_u64().unwrap(), c["Updateable"].as_u64().unwrap()))
+        .collect();
+    assert!(got.windows(2).all(|w| w[0].1 >= w[1].1), "{who}: ordered {got:?}");
+    assert!(got.iter().all(|&(o, u)| want[o as usize] == u), "{who}: ordered {got:?}");
+    for k in (0..want.len()).filter(|&k| want[k] & CHANGED != 0).take(4) {
+        let got = get(s, who, &format!("Cellsets('{id}')/Cells({k})?$select=Updateable"));
+        assert_eq!(got["Updateable"].as_u64(), Some(want[k]), "{who}: cell {k} alone");
+    }
+    let got = get(s, who, &format!("Cellsets('{id}')?$expand=Cells($select=Updateable)"));
+    let got: Vec<u64> = got["Cells"].as_array().unwrap().iter().map(|c| c["Updateable"].as_u64().unwrap()).collect();
+    assert_eq!(got, want, "{who}: expanded");
+    let path = format!("ExecuteMDX?$expand=Cells($select=Updateable)&!sandbox={sandbox}");
+    let r = s.send("POST", &path, &[("Authorization", &auth(who))], &json!({ "MDX": mdx() }));
+    assert_eq!(r.status, 201, "{}", r.text);
+    let got: Vec<u64> = r.body["Cells"].as_array().unwrap().iter().map(|c| c["Updateable"].as_u64().unwrap()).collect();
+    assert_eq!(got, want, "{who}: the answer's cells");
+}
+
+/// A cell changed in the sandbox a query reads is 0x10 more, and so is
+/// every consolidation with a changed leaf beneath it in every dimension,
+/// as on the reference server (274 a changed leaf): a number written, one
+/// cleared (the base's 5 to nothing), a string; not a cell written back to
+/// nothing, nor one whose base came to hold the sandbox's value; not a
+/// rule's cell nor a calculated member's. A consolidation with changed
+/// leaves beneath it in each dimension apart but none in all at once is
+/// not marked. A changed cell the user may not write keeps the bit
+/// (268435729). Outside the sandbox nothing is marked.
+#[test]
+fn cells_changed_in_the_sandbox_read_are_marked() {
+    let s = model();
+    let sandbox = |who: &str, name: &str| {
+        let r = s.send(
+            "POST",
+            "Sandboxes",
+            &[("Authorization", &auth(who))],
+            &json!({ "Name": name, "IncludeInSandboxDimension": false }),
+        );
+        assert!(r.status < 300, "{}", r.text);
+    };
+    sandbox("Admin", "sb");
+    write_in(
+        &s,
+        "Admin",
+        "sb",
+        &[
+            (0, "m1", json!(0)),
+            (1, "m1", json!(9)),
+            (1, "mS", json!("hello")),
+            (2, "m5", json!(7)),
+            (2, "m1", json!(3)),
+        ],
+    );
+    write_in(&s, "Admin", "sb", &[(2, "m5", json!(0))]);
+    admin(
+        &s,
+        "POST",
+        &format!("Cubes('Q')/{SCHEMA_ALIAS}.Update"),
+        json!({ "Cells": [{ "Tuple": ["r4", "m1"] }], "Value": 3 }),
+    );
+    let mut want = admin_expected();
+    // (r1 m1 cleared and r2 m1 written: the totals of m1 over them; r4 m1
+    // holds the base's value, r4 m5 nothing again.)
+    for (r, m) in [
+        (0, "m1"),
+        (0, "mT"),
+        (0, "mT2"),
+        (1, "m1"),
+        (1, "mS"),
+        (1, "mT"),
+        (1, "mT2"),
+        (3, "m1"),
+        (3, "mT"),
+        (3, "mT2"),
+    ] {
+        assert_eq!(want[at(r, m)], PLAIN, "{r} {m}");
+        want[at(r, m)] |= CHANGED;
+    }
+    check_in(&s, "Admin", "sb", &want);
+    check(&s, "Admin", &admin_expected());
+    // Changed leaves beneath rT (r2 m5) and beneath mT (r4 m1), none
+    // beneath both: rT mT is not marked (rT m5 is; mT3 is a rule's). A
+    // string (r1 mS) is marked alone.
+    sandbox("Admin", "apart");
+    write_in(&s, "Admin", "apart", &[(0, "mS", json!("x")), (1, "m5", json!(8)), (2, "m1", json!(8))]);
+    let mut want = admin_expected();
+    for (r, m) in [(0, "mS"), (1, "m5"), (3, "m5"), (2, "m1"), (2, "mT"), (2, "mT2")] {
+        assert_eq!(want[at(r, m)], PLAIN, "{r} {m}");
+        want[at(r, m)] |= CHANGED;
+    }
+    assert_eq!((want[at(3, "mT")], want[at(3, "m1")], want[at(3, "mT3")]), (PLAIN, PLAIN, RULE));
+    check_in(&s, "Admin", "apart", &want);
+    // The user's own sandbox: r4 m5 written, then made read-only for them.
+    sandbox("u", "usb");
+    write_in(&s, "u", "usb", &[(2, "m5", json!(7))]);
+    let mut want = user_expected();
+    want[at(2, "m5")] |= CHANGED;
+    check_in(&s, "u", "usb", &want);
+    admin(
+        &s,
+        "POST",
+        &format!("Cubes('%7DCellSecurity_Q')/{SCHEMA_ALIAS}.Update"),
+        json!({ "Cells": [{ "Tuple": ["r4", "m5", "G"] }], "Value": "READ" }),
+    );
+    want[at(2, "m5")] = READ | CHANGED;
+    assert_eq!(want[at(2, "m5")], 268_435_729);
+    check_in(&s, "u", "usb", &want);
+}
