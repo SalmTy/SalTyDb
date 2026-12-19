@@ -1478,6 +1478,15 @@ impl Target for FilterNode<'_> {
         Some(v)
     }
 
+    fn follow(&self, name: &str) -> Option<Option<Self>> {
+        let canonical = crate::schema::single_navigation(self.node.type_name(), name)?;
+        match self.node.nav(self.model, canonical)? {
+            Nav::One(node) => Some(Some(FilterNode::new(self.model, node))),
+            Nav::Null(_) => Some(None),
+            Nav::Many(_) => None,
+        }
+    }
+
     fn navigate(&self, name: &str) -> Option<Vec<Self>> {
         let canonical = self.node.nav_props().iter().find(|p| p.eq_ignore_ascii_case(name))?;
         match self.node.nav(self.model, canonical)? {

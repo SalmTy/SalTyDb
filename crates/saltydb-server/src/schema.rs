@@ -652,6 +652,21 @@ pub fn navigation_names(node: &str) -> &'static [&'static str] {
     names.get(node).map_or(&[], Vec::as_slice)
 }
 
+/// The name of a node type's single-valued navigation property `name`
+/// (any case), if it has one.
+pub fn single_navigation(node: &str, name: &str) -> Option<&'static str> {
+    static ONES: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+    let ones = ONES.get_or_init(|| {
+        ENTITIES
+            .iter()
+            .filter(|e| !e.node.is_empty())
+            .map(|e| (e.node, e.navigation.iter().filter(|n| !n.many).map(|n| n.name).collect()))
+            .collect()
+    });
+    let node = if node == "MemberSet" { "CellsetAxis" } else { node };
+    ones.get(node)?.iter().find(|n| n.eq_ignore_ascii_case(name)).copied()
+}
+
 /// What the REST graph calls the entities a navigation property of a
 /// node's type leads to (empty: no such property).
 pub fn navigation_node(node: &str, property: &str) -> &'static str {

@@ -248,7 +248,7 @@ fn a_single_valued_navigation_is_a_lambda_collection_of_one_and_no_path() {
     // The one hierarchy, its own elements counted through it: 26.
     assert_eq!(filtered(ITEMS, "Hierarchy/any(h: h/Elements/$count eq 26) and Level ge 3"), ["Root Sum", "Lambda"]);
     assert!(filtered(ITEMS, "Hierarchy/any(h: h/Elements/$count eq 25)").is_empty());
-    // (As a path, `Hierarchy/Name`: see the ignored test at the end.)
+    // (As a path, `Hierarchy/Name`: see the test at the end.)
 }
 
 /// An edge's `Parent` and `Component` are lambdas of one.
@@ -556,9 +556,7 @@ fn lambdas_over_what_is_no_navigation_collection_are_refused() {
 /// OData, and the reference server answers it: `Hierarchy/Name eq 'zopNest'`
 /// kept every element of its mirror, `'zzz'` none, `and Level ge 3` the two
 /// of level 3 and above; on edges `Component/Level eq 2` kept Lambda>Deep.
-/// Here each is refused (400, "The request is not valid.").
 #[test]
-#[ignore = "bug: a path through a single-valued navigation (Hierarchy/Name, an edge's Component/Level) is refused; the reference server answers it"]
 fn a_path_through_a_single_valued_navigation_is_an_operand() {
     assert_eq!(filtered(ITEMS, "Hierarchy/Name eq 'QxItem'"), item_names());
     assert!(filtered(ITEMS, "Hierarchy/Name eq 'zzz'").is_empty());

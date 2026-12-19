@@ -438,6 +438,32 @@ pub trait Target: Sized {
     }
     /// Items of a collection navigation property; `None` if unknown.
     fn navigate(&self, name: &str) -> Option<Vec<Self>>;
+    /// What a single-valued navigation property leads to (`Some(None)`:
+    /// nothing); `None` if it is no such property.
+    fn follow(&self, _name: &str) -> Option<Option<Self>> {
+        None
+    }
+}
+
+/// The value of a property path of `t`, through single-valued navigation
+/// properties (`Hierarchy/Name`; null where one leads nowhere).
+fn path_val<T: Target>(t: &T, path: &[String]) -> Result<Val, InvalidRequest> {
+    // The number of a collection's items.
+    if let [nav, count] = path {
+        if count == "$count" {
+            return Ok(Val::Num(t.navigate(nav).ok_or(InvalidRequest)?.len() as f64));
+        }
+    }
+    if let [first, rest @ ..] = path {
+        if !rest.is_empty() {
+            match t.follow(first) {
+                Some(Some(next)) => return path_val(&next, rest),
+                Some(None) => return Ok(Val::Null),
+                None => {}
+            }
+        }
+    }
+    t.property_val(path).ok_or(InvalidRequest)
 }
 
 pub struct InvalidRequest;
@@ -500,13 +526,7 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
             if rest.is_empty() {
                 return Err(InvalidRequest);
             }
-            // The number of a collection's items.
-            if let [nav, count] = rest {
-                if count == "$count" {
-                    return Ok(Val::Num(target.navigate(nav).ok_or(InvalidRequest)?.len() as f64));
-                }
-            }
-            target.property_val(rest).ok_or(InvalidRequest)?
+            path_val(target, rest)?
         }
         Expr::Not(x) => Val::Bool(!eval(x, env)?.truthy()),
         Expr::And(a, b) => Val::Bool(eval(a, env)?.truthy() && eval(b, env)?.truthy()),
