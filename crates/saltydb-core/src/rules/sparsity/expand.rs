@@ -196,13 +196,19 @@ pub(in crate::rules) fn expand_inner(
     // in the store's order (the last position most significant) without a
     // sort. (Seeds that differed at a free position would make the same key
     // twice; at a higher fixed one, keys out of order.) `KeySet::from_flat`
-    // checks the order in one pass and sorts only if it is not kept.
+    // checks the order in one pass and sorts only if it is not kept. Only
+    // for more than one combination a seed: with one, the listing below
+    // makes the same keys in the same order, in one pass over the seeds
+    // (taken here, the seeds' second pass and their index made the first
+    // read of a rule consolidation over 884,371 stored cells 9% slower,
+    // its listing 17 -> 24-34 ms).
     let stateless_narrow = uses.iter().all(|u| match u {
         PredUse::Whole => true,
         PredUse::Narrow { fixed, .. } => fixed.is_empty(),
         PredUse::Each => false,
     });
     if packing.is_none()
+        && combos > 1
         && made >= 2048
         && !options.is_empty()
         && options.windows(2).all(|w| w[0].0 < w[1].0)

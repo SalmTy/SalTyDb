@@ -106,12 +106,14 @@ fn shape(h: &mut u64, arity: usize, big_ids: bool, check: bool, aligned: bool) -
     // (Strictly increasing in the store's order: \`PartialEq\` is by order.)
     let keys: Vec<Vec<ElementId>> = want.iter().map(|k| k.to_vec()).collect();
     assert!(keys.windows(2).all(|w| crate::rules::keyset::key_cmp(&w[0], &w[1]) == std::cmp::Ordering::Less));
+    // (One combination a seed is listed plainly: in order anyway.)
+    assert!(!presorted || combos > 1, "arity {arity} free {free:?}: presorted for one combination a seed");
     presorted
 }
 
 /// Random shapes, arity 1 to 6, small and large ids, checked or not:
 /// presorted listings equal the plain ones, and the seeds that keep to the
-/// order are listed presorted.
+/// order are listed presorted (where they widen into more than one key).
 #[test]
 fn presorted_listings_equal_the_sorted_plain_ones() {
     let mut h = 0x2545_f491_4f6c_dd1d;
@@ -124,7 +126,7 @@ fn presorted_listings_equal_the_sorted_plain_ones() {
             assert!(aligned, "presorted for seeds out of order: trial {trial}");
         }
     }
-    assert!(taken >= 40, "the presorted listing was taken {taken} times");
+    assert!(taken >= 30, "the presorted listing was taken {taken} times");
 }
 
 /// Seeds that differ at a free position only (two per address below it):
@@ -221,7 +223,35 @@ fn presorted_listings_around_their_thresholds_equal_the_plain_ones() {
         region[free] = set_of((0..opts as ElementId).map(|e| 70_000 + e));
         let (out, presorted) = listed(&src, &[free], &region, false, usize::MAX);
         assert_eq!(out.unwrap(), plain(&src, &[free], &region, false), "{arity} {seeds} {opts}");
-        assert_eq!(presorted, seeds * opts >= 2048, "{arity} {seeds} {opts}");
+        assert_eq!(presorted, seeds * opts >= 2048 && opts > 1, "{arity} {seeds} {opts}");
+    }
+}
+
+/// One combination a seed (one element at each free position, the seeds
+/// in order): the plain listing makes the keys in order in one pass, so
+/// the presorted one, which passes over the seeds twice and indexes them,
+/// is not taken (it made the first read of a rule consolidation over
+/// 884,371 stored cells 9% slower); nothing is sorted either way.
+#[test]
+fn one_combination_a_seed_is_listed_plainly_and_in_order() {
+    for (arity, seeds) in [(3, 5000), (4, 40_000), (6, 40_000)] {
+        let mut flat = Vec::new();
+        for a in 0..seeds as ElementId {
+            let mut k = vec![3; arity];
+            k[0] = a % 181;
+            k[1] = a / 181;
+            flat.extend(k);
+        }
+        let src = KeySet::from_flat(arity, flat);
+        let mut region: Region = vec![None; arity];
+        let free = arity - 1;
+        region[free] = set_of([70_001]);
+        stats::take();
+        let mut f = KeyFilter::new(None, usize::MAX);
+        let out = expand_inner(&src, &[free], &region, false, Some(&mut f));
+        let s = stats::take();
+        assert_eq!(out.unwrap(), plain(&src, &[free], &region, false), "{arity} {seeds}");
+        assert_eq!((s.expand_presorted, s.listings_sorted), (0, 0), "{arity} {seeds}");
     }
 }
 
