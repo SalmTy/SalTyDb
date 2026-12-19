@@ -413,9 +413,8 @@ fn booleans_compare_with_booleans() {
 /// Equality comparisons chain left to right (the OData grammar allows an
 /// equality expression as an operand, and `eq`/`ne` are left-associative):
 /// `Level eq 0 eq true` is `(Level eq 0) eq true`, as the reference server
-/// answers it. Here it is a syntax error ("Expecting end of input.").
+/// answers it.
 #[test]
-#[ignore = "bug: chained equality comparisons ('Level eq 0 eq true') are refused; OData and the reference server read them left to right"]
 fn equality_comparisons_chain_left_to_right() {
     let level0: Vec<String> = item_names().into_iter().filter(|n| !CONSOLIDATED.contains(&n.as_str())).collect();
     assert_eq!(filtered(ITEMS, "Level eq 0 eq true"), level0);

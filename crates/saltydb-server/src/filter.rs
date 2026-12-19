@@ -305,27 +305,43 @@ impl Parser {
         }
     }
 
-    fn cmp(&mut self) -> Result<Expr, String> {
-        let l = self.sum()?;
-        let op = match self.peek() {
-            Some(Tok::Ident(w)) => match w.to_ascii_lowercase().as_str() {
-                "eq" => Some(CmpOp::Eq),
-                "ne" => Some(CmpOp::Ne),
-                "gt" => Some(CmpOp::Gt),
-                "ge" => Some(CmpOp::Ge),
-                "lt" => Some(CmpOp::Lt),
-                "le" => Some(CmpOp::Le),
-                _ => None,
-            },
-            _ => None,
+    /// The comparison operator next, of the equality (`eq`, `ne`) or the
+    /// relational ones.
+    fn cmp_op(&self, equality: bool) -> Option<CmpOp> {
+        let Some(Tok::Ident(w)) = self.peek() else { return None };
+        let op = match w.to_ascii_lowercase().as_str() {
+            "eq" => CmpOp::Eq,
+            "ne" => CmpOp::Ne,
+            "gt" => CmpOp::Gt,
+            "ge" => CmpOp::Ge,
+            "lt" => CmpOp::Lt,
+            "le" => CmpOp::Le,
+            _ => return None,
         };
-        match op {
-            Some(op) => {
-                self.pos += 1;
-                Ok(Expr::Cmp(op, Box::new(l), Box::new(self.sum()?)))
-            }
-            None => Ok(l),
+        (matches!(op, CmpOp::Eq | CmpOp::Ne) == equality).then_some(op)
+    }
+
+    /// Equality comparisons of relational ones, left to right (OData's
+    /// precedence: `Level eq 0 eq true` is `(Level eq 0) eq true`).
+    fn cmp(&mut self) -> Result<Expr, String> {
+        let mut l = self.relational()?;
+        let mut h = self.height;
+        while let Some(op) = self.cmp_op(true) {
+            self.pos += 1;
+            l = Expr::Cmp(op, Box::new(l), Box::new(self.right(&mut h, Self::relational)?));
         }
+        Ok(l)
+    }
+
+    /// `gt`, `ge`, `lt`, `le` of sums, left to right.
+    fn relational(&mut self) -> Result<Expr, String> {
+        let mut l = self.sum()?;
+        let mut h = self.height;
+        while let Some(op) = self.cmp_op(false) {
+            self.pos += 1;
+            l = Expr::Cmp(op, Box::new(l), Box::new(self.right(&mut h, Self::sum)?));
+        }
+        Ok(l)
     }
 
     fn primary(&mut self) -> Result<Expr, String> {
@@ -462,7 +478,7 @@ pub fn order(a: &Val, b: &Val) -> std::cmp::Ordering {
 
 fn eval<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidRequest> {
     // Operators in a row are as deep as the row is long.
-    if matches!(e, Expr::And(..) | Expr::Or(..) | Expr::Arith(..)) {
+    if matches!(e, Expr::And(..) | Expr::Or(..) | Expr::Arith(..) | Expr::Cmp(..)) {
         return saltydb_core::with_stack(|| eval_node(e, env));
     }
     eval_node(e, env)
@@ -713,7 +729,9 @@ mod tests {
         };
         assert!(ev(&chain("or", 1999), &t));
         assert!(ev(&chain("and", 1999), &t));
-        for word in ["or", "and"] {
+        // (Comparisons chain too: `a eq b eq c` is `(a eq b) eq c`.)
+        assert!(evaluate(&parse(&chain("eq", 999)).unwrap(), &t).is_ok());
+        for word in ["or", "and", "eq"] {
             assert!(run(chain(word, 200_000)).is_err_and(|m| m.contains("too many operators")));
         }
     }
