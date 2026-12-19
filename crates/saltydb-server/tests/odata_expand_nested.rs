@@ -452,7 +452,6 @@ fn an_expansion_filter_naming_no_property_is_refused_where_nothing_reaches_it() 
 }
 
 #[test]
-#[ignore = "bug: a system option in another case inside $expand(...) ($FILTER) is passed over; at the top it is refused, and the reference server refuses it there too"]
 fn an_option_in_upper_case_inside_an_expansion_is_refused_as_at_the_top() {
     refused(&format!("{ITEMS}?$select=Name&$FILTER=Type eq 3"));
     // Passed over, it would show all three of Root Sum's components.

@@ -310,6 +310,13 @@ fn parse_expand(s: &str, depth: usize) -> Result<Vec<ExpandItem>, ODataError> {
             let mut map = HashMap::new();
             for opt in split_outside(nested, ';') {
                 if let Some((k, v)) = opt.split_once('=') {
+                    // (A system option written in another case is refused, as
+                    // at the top and on the reference server; one the service
+                    // does not have, `$levels`, is passed over.)
+                    let name = k.trim();
+                    if !SYSTEM_OPTIONS.contains(&name) && SYSTEM_OPTIONS.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+                        return Err(bad(format!("The query option '{name}' in $expand is not supported.")));
+                    }
                     // An option given twice (`$expand=A;$expand=B`) adds up.
                     match map.get_mut(k.trim()) {
                         Some(old) if matches!(k.trim(), "$expand" | "$select") => {
