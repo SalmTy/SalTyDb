@@ -168,7 +168,13 @@ fn a_filter_reads_every_cell_property_as_the_cell_shows_it() {
         assert_eq!(props.len(), 14, "{props:?}");
         // The shapes the fixture is for are there.
         let count = |p: &str, v: Value| shown.iter().filter(|c| c[p] == v).count();
-        assert!(count("HasDrillthrough", json!(true)) > 0 && count("HasPicklist", json!(true)) >= 3, "{who}");
+        // (The viewer may write no cell: no cell shows them a picklist.)
+        let listed = if who == "Admin" {
+            count("HasPicklist", json!(true)) >= 3
+        } else {
+            count("HasPicklist", json!(true)) == 0
+        };
+        assert!(count("HasDrillthrough", json!(true)) > 0 && listed, "{who}");
         assert!(count("RuleDerived", json!(true)) > 0 && count("Annotated", json!(true)) == 1, "{who}");
         assert!(count("Consolidated", json!(true)) > 0 && count("Status", json!("Null")) > 0, "{who}");
         // A leaf row's cells have a drill in v and w (x names a drill with
@@ -339,10 +345,11 @@ fn a_filter_reads_every_element_attribute_as_the_listing_shows_it() {
     }
 }
 
-/// A reader of whether a rule gives a cell (a listing of `Updateable`, a
-/// filter by `RuleDerived`, a write through the cellset) works out no
-/// picklist: a picklist given after it is the one the cellset shows,
-/// while a cell a rule gives is still refused a value.
+/// A reader of whether a rule gives a cell (a filter by `RuleDerived`, a
+/// write through the cellset) works out no picklist: a picklist given
+/// after it is the one the cellset shows, while a cell a rule gives is
+/// still refused a value. A listing of `Updateable`, which says whether a
+/// cell has a picklist, works them out where it reads them.
 #[test]
 fn a_reader_of_the_rules_works_out_no_picklist() {
     let s = model();
@@ -376,16 +383,20 @@ fn a_reader_of_the_rules_works_out_no_picklist() {
         json!({ "Cells": [{ "Tuple": ["r5", "Picklist"] }], "Value": "static:New:Old" }),
     );
     let after = picklists(&cellset(&s, "Admin"));
-    assert_eq!(after.iter().filter(|o| !before.contains(o)).copied().collect::<Vec<_>>(), [30, 31, 32, 33]);
-    for id in [&listed, &filtered, &written] {
+    // (Not (r5, x): a rule gives it.)
+    assert_eq!(after.iter().filter(|o| !before.contains(o)).copied().collect::<Vec<_>>(), [30, 31, 33]);
+    for id in [&filtered, &written] {
         assert_eq!(picklists(id), after, "{id}");
     }
+    assert_eq!(picklists(&listed), before);
 }
 
 /// The picklists of the cells, as their definitions give them, for an
 /// administrator and for a user with a row hidden, worked out by the
 /// listing and by a filter: a row's attribute (a static list, a
-/// dimension's elements), the control cube (a static list), none.
+/// dimension's elements), the control cube (a static list), none. A rule's
+/// cell (x) and a cell the reader may not write (every cell of the
+/// viewer's) show none, as on the reference server.
 #[test]
 fn picklists_are_the_lists_their_definitions_give() {
     let s = model();
@@ -400,8 +411,9 @@ fn picklists_are_the_lists_their_definitions_give() {
             .map(|o| {
                 let (row, column) = (o / 5, o % 5);
                 let list = match (row, column) {
-                    // (The calculated member's cells have none.)
-                    (_, 4) => json!([]),
+                    _ if who == "viewer" => json!([]),
+                    // (The calculated member's cells have none, nor x's.)
+                    (_, 4) | (_, 2) => json!([]),
                     (2, _) => json!(["Yes", "No"]),
                     (3, _) => json!(["v", "w", "x", "s"]),
                     (5, 1) => json!(["P", "Q"]),

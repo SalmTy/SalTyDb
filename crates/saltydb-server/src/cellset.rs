@@ -13,7 +13,50 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use saltydb_core::mdx::AxisResult;
-pub use saltydb_core::mdx::{CellView, Cells, ValueView};
+pub use saltydb_core::mdx::{CellView, Cells, Hold, ValueView};
+
+/// A cell's `Updateable`, a set of bits as the reference server gives it:
+///
+/// * `0x01` the reading user may not write the cell (cell, element or
+///   cube security, a lock, a data reservation); `0x02` they may;
+/// * `0x04` a rule or a calculated member gives it;
+/// * `0x08` it has a picklist (only a writable leaf: never a
+///   consolidation, a rule's cell or a cell the user may not write);
+/// * `0x10` it was changed in the sandbox the query read, or is a
+///   consolidation with such a leaf beneath (not of a rule's cell: the
+///   reference server's mark of a rule's cell whose rule read a changed
+///   cell is not followed);
+/// * `0x100` the reading user holds nothing there, `0x200` they hold the
+///   leaf, `0x800` the consolidation (shown on read-only cells too; the
+///   holds as they are when the cell is read: see `Cellset::refresh_holds`);
+/// * `0x10000000` the cell takes no writes (read-only or a rule's).
+///
+/// A calculated member's cell is `0x10000004`: no hold applies to it.
+/// (Every reader of the property asks here: a listing, the streamed
+/// writer, a filter or an order.)
+pub fn updateable(c: &CellView<'_>) -> u32 {
+    const READ_ONLY: u32 = 0x01;
+    const WRITABLE: u32 = 0x02;
+    const RULE: u32 = 0x04;
+    const PICKLIST: u32 = 0x08;
+    const SANDBOX: u32 = 0x10;
+    const NO_WRITES: u32 = 0x1000_0000;
+    if c.calculated {
+        return NO_WRITES | RULE;
+    }
+    let hold = match c.hold {
+        Hold::None => 0x100,
+        Hold::Leaf => 0x200,
+        Hold::Consolidated => 0x800,
+    };
+    let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+    let changed = bit(c.changed && !c.rule_derived, SANDBOX);
+    if c.restricted || c.rule_derived {
+        NO_WRITES | hold | changed | bit(c.rule_derived, RULE) | bit(c.restricted, READ_ONLY)
+    } else {
+        hold | WRITABLE | changed | bit(c.shown_picklist().is_some(), PICKLIST)
+    }
+}
 
 /// One stored cellset. Axes never change; cells can be updated.
 pub struct Cellset {
@@ -38,23 +81,35 @@ pub struct Cellset {
     /// `complete_flags`. Each is worked out by its own first reader.
     rules_pending: std::sync::atomic::AtomicBool,
     picklists_pending: std::sync::atomic::AtomicBool,
+    /// The cells whose picklists a page worked out while the cellset's
+    /// were still to do (a bit a cell; empty until a page does): they keep
+    /// them, as every cell keeps what its first reader worked out. Changed
+    /// only with the cells' lock held for writing.
+    picklists_paged: Mutex<Vec<u64>>,
+    /// The generation of the model the owner's holds were last looked up
+    /// in (`u64::MAX`: never), and the holds the cells were marked with
+    /// (see `refresh_holds`).
+    holds_at: AtomicU64,
+    holds_marked: Mutex<Option<Arc<saltydb_core::spread::Holds>>>,
 }
 
 /// Which of what a query left out of its cells a reader needs (see
 /// `Cellset::complete_flags`): whether a rule gives each cell
-/// (`Updateable`, `RuleDerived`), the cells' picklists (`HasPicklist`,
-/// `PicklistValues`).
+/// (`Updateable`, `RuleDerived`), the cells' picklists (`Updateable`,
+/// `HasPicklist`, `PicklistValues`); and the owner's holds as they are
+/// now (`Updateable`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
     pub rules: bool,
     pub picklists: bool,
+    pub holds: bool,
 }
 
 impl Need {
-    pub const NOTHING: Need = Need { rules: false, picklists: false };
-    pub const RULES: Need = Need { rules: true, picklists: false };
-    pub const PICKLISTS: Need = Need { rules: false, picklists: true };
-    pub const ALL: Need = Need { rules: true, picklists: true };
+    pub const NOTHING: Need = Need { rules: false, picklists: false, holds: false };
+    pub const RULES: Need = Need { rules: true, picklists: false, holds: false };
+    pub const PICKLISTS: Need = Need { rules: false, picklists: true, holds: false };
+    pub const ALL: Need = Need { rules: true, picklists: true, holds: true };
 
     /// What a reader of cell property `name` (any case) needs.
     pub fn of(name: &str) -> Need {
@@ -62,7 +117,11 @@ impl Need {
     }
 
     pub fn and(self, other: Need) -> Need {
-        Need { rules: self.rules || other.rules, picklists: self.picklists || other.picklists }
+        Need {
+            rules: self.rules || other.rules,
+            picklists: self.picklists || other.picklists,
+            holds: self.holds || other.holds,
+        }
     }
 }
 
@@ -74,7 +133,9 @@ impl Cellset {
     /// The cell properties that are worked out only when asked for, and
     /// what each needs (see `complete_flags`).
     pub const LAZY_PROPERTIES: [(&'static str, Need); 4] = [
-        ("Updateable", Need::RULES),
+        // (`Updateable` says whether a cell has a picklist, bit 0x08, and
+        // the reader's holds.)
+        ("Updateable", Need::ALL),
         ("RuleDerived", Need::RULES),
         ("HasPicklist", Need::PICKLISTS),
         ("PicklistValues", Need::PICKLISTS),
@@ -96,9 +157,13 @@ impl Cellset {
     /// reader of the rules alone works no picklist out: those of a million
     /// cells took half a second and 80 MB).
     pub fn complete_flags(&self, model: &saltydb_core::Model, need: Need) {
+        if need.holds {
+            self.refresh_holds(model);
+        }
         let pending = |n: Need| Need {
             rules: n.rules && self.rules_pending.load(Ordering::Acquire),
             picklists: n.picklists && self.picklists_pending.load(Ordering::Acquire),
+            holds: false,
         };
         if pending(need) == Need::NOTHING {
             return;
@@ -114,6 +179,7 @@ impl Cellset {
             if let Ok(rules) = saltydb_core::mdx::RuleFlags::new(model, cube) {
                 if let Some(rules) = rules {
                     cells.fill_rule_derived(|coords| rules.at(coords).unwrap_or(false));
+                    rules.mark_read_only(&mut cells);
                 }
                 self.rules_pending.store(false, Ordering::Release);
             }
@@ -123,14 +189,151 @@ impl Cellset {
             // subset is of the elements the reader may read.)
             let principal = crate::rest::principal();
             let filter = saltydb_core::security::ElementFilter::new(model, &principal);
+            // (Not again those a page worked out: see `complete_flags_of`.)
+            let paged = std::mem::take(&mut *self.picklists_paged.lock());
             if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
-                cells.fill_picklists(|coords| sources.at(coords));
+                let rules = self.unknown_rules(model, cube);
+                let list = |coords: &[saltydb_core::ElementId]| listed(&sources, rules.as_ref(), coords);
+                if paged.is_empty() {
+                    cells.fill_picklists(list);
+                } else {
+                    let n = cells.len();
+                    cells.fill_picklists_of((0..n).filter(|&i| !bit(&paged, i)), list);
+                }
             }
             self.picklists_pending.store(false, Ordering::Release);
         }
         let after = cells.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
     }
+
+    /// [`Cellset::complete_flags`] for a reader that shows only `cells` (a
+    /// page): while the picklists are not worked out and the page is a
+    /// small part of the cells (under a sixteenth), those of the page alone
+    /// are, and the cellset's are left to a reader of them all. (A page of
+    /// `Updateable`, which says whether a cell has a picklist, worked out
+    /// the picklists of a million cells to show a hundred.)
+    pub fn complete_flags_of(
+        &self,
+        model: &saltydb_core::Model,
+        need: Need,
+        cells: impl ExactSizeIterator<Item = usize>,
+    ) {
+        let all = self.cells.read().len();
+        if !need.picklists || !self.picklists_pending.load(Ordering::Acquire) || cells.len().saturating_mul(16) >= all {
+            return self.complete_flags(model, need);
+        }
+        self.complete_flags(model, Need { picklists: false, ..need });
+        let mut held = self.cells.write();
+        if !self.picklists_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(cube) = model.cube(&self.cube) else { return };
+        // (Each cell's once: a page read again shows what it showed.)
+        let mut paged = self.picklists_paged.lock();
+        let n = held.len();
+        if paged.is_empty() {
+            paged.resize(n.div_ceil(64), 0);
+            self.bytes.fetch_add(n.div_ceil(64) * 8, Ordering::Relaxed);
+        }
+        let todo: Vec<usize> = cells.filter(|&i| i < n && !bit(&paged, i)).collect();
+        if todo.is_empty() {
+            return;
+        }
+        for &i in &todo {
+            paged[i / 64] |= 1 << (i % 64);
+        }
+        drop(paged);
+        let before = held.bytes();
+        let principal = crate::rest::principal();
+        let filter = saltydb_core::security::ElementFilter::new(model, &principal);
+        if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
+            let rules = self.unknown_rules(model, cube);
+            held.fill_picklists_of(todo, |coords| listed(&sources, rules.as_ref(), coords));
+        }
+        let after = held.bytes();
+        self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
+    }
+}
+
+impl Cellset {
+    /// Marks the cells with the owner's holds as they are in `model`, as
+    /// the reference server shows them: a cellset read again after a hold
+    /// was set or released shows it so. Looked up once a model (a hold
+    /// set or released is a model change), and the cells marked again only
+    /// where the holds are other than those they were marked with (most
+    /// users hold nothing: nothing to mark).
+    ///
+    /// Not of another database's cube: a reader has the model of its own
+    /// database, not the cube's, so its holds are marked with the cells
+    /// (`mark_holds`, when the query runs).
+    pub fn refresh_holds(&self, model: &saltydb_core::Model) {
+        if self.database.is_some() || self.holds_at.load(Ordering::Acquire) == model.generation {
+            return;
+        }
+        let now = model.holds(&self.owner, &self.cube).filter(|h| !h.is_empty()).cloned();
+        let mut marked = self.holds_marked.lock();
+        let same = match (&*marked, &now) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            let mut cells = self.cells.write();
+            cells.clear_holds();
+            if let Some(holds) = &now {
+                mark_holds(&mut cells, holds);
+            }
+            *marked = now;
+        }
+        self.holds_at.store(model.generation, Ordering::Release);
+    }
+
+    /// Whether a rule gives a cell, asked of the cells given a picklist
+    /// while the cellset's rule flags are still to be worked out (`None`:
+    /// they are, or no rule gives a cell of the cube).
+    fn unknown_rules<'m>(
+        &self,
+        model: &'m saltydb_core::Model,
+        cube: &'m saltydb_core::Cube,
+    ) -> Option<saltydb_core::mdx::RuleFlags<'m>> {
+        if !self.rules_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        saltydb_core::mdx::RuleFlags::new(model, cube).ok().flatten()
+    }
+}
+
+/// Marks the cells with `holds` (a user's on the cells' cube).
+pub fn mark_holds(cells: &mut Cells, holds: &saltydb_core::spread::Holds) {
+    for i in 0..cells.len() {
+        let Some(k) = cells.coords(i) else { continue };
+        let hold = if holds.consolidated.contains(k) {
+            Hold::Consolidated
+        } else if holds.leaves.contains(k) {
+            Hold::Leaf
+        } else {
+            continue;
+        };
+        cells.set_hold(i, hold);
+    }
+}
+
+/// The picklist a cell at `coords` is given: none where a rule gives it
+/// (`rules`: asked where the cells' rule flags are not known; see
+/// `CellView::shown_picklist`). (Asked of the cells that have a list
+/// alone: a fifth of a million cells against the rules of every cell.)
+fn listed(
+    sources: &saltydb_core::picklist::Sources<'_>,
+    rules: Option<&saltydb_core::mdx::RuleFlags<'_>>,
+    coords: &[saltydb_core::ElementId],
+) -> Option<saltydb_core::picklist::List> {
+    sources.at(coords).filter(|_| rules.is_none_or(|r| !r.at(coords).unwrap_or(false)))
+}
+
+/// Whether bit `i` of `bits` is set.
+fn bit(bits: &[u64], i: usize) -> bool {
+    bits.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
 }
 
 /// About how much memory a result takes: its cells, and the members of its
@@ -230,6 +433,9 @@ impl CellsetStore {
             bytes: std::sync::atomic::AtomicUsize::new(bytes),
             rules_pending: std::sync::atomic::AtomicBool::new(flags_pending),
             picklists_pending: std::sync::atomic::AtomicBool::new(flags_pending),
+            picklists_paged: Mutex::new(Vec::new()),
+            holds_at: AtomicU64::new(u64::MAX),
+            holds_marked: Mutex::new(None),
             database,
             cube,
             axes: axes.into_iter().map(Arc::new).collect(),
@@ -442,7 +648,9 @@ mod tests {
         assert_eq!(eager.len(), 50);
         let ruled = eager.iter().filter(|c| c.as_ref().unwrap().0).count();
         let listed = eager.iter().filter(|c| c.as_ref().unwrap().1.is_some()).count();
-        assert_eq!((ruled, listed), (14, 18));
+        // (r0, r3 and c4 have lists: none on the rules' cells r0 c1, r3 c1
+        // and r7 c4.)
+        assert_eq!((ruled, listed), (14, 15));
         // Cells given the same definition share one list.
         let list = |cells: &Cells, i: usize| cells.get(i).unwrap().picklist.unwrap();
         let shared = |cells: &Cells| {
@@ -487,16 +695,40 @@ mod tests {
             let now = parts(&lists.cells.read());
             assert!(now.iter().zip(&eager).all(|(n, e)| n.as_ref().unwrap().1 == e.as_ref().unwrap().1));
             assert!(now.iter().all(|n| !n.as_ref().unwrap().0));
+            // A page (under a sixteenth of the cells) works out its own
+            // cells' picklists alone, and the cellset's are still to do.
+            let page = lazy(&store);
+            page.complete_flags_of(&model, Need::PICKLISTS, [0, 15].into_iter());
+            let now = parts(&page.cells.read());
+            for (i, (n, e)) in now.iter().zip(&eager).enumerate() {
+                let listed = &n.as_ref().unwrap().1;
+                if i == 0 || i == 15 {
+                    assert_eq!(listed, &e.as_ref().unwrap().1, "{i}");
+                    assert!(listed.is_some(), "{i}");
+                } else {
+                    assert!(listed.is_none(), "{i}");
+                }
+            }
+            page.complete_flags_of(&model, Need::PICKLISTS, 0..50);
+            assert_eq!(
+                parts(&page.cells.read()).iter().map(|n| n.as_ref().unwrap().1.clone()).collect::<Vec<_>>(),
+                eager.iter().map(|e| e.as_ref().unwrap().1.clone()).collect::<Vec<_>>()
+            );
         });
         // What a selection needs.
         let sel = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "updateable"])), &[]), Need::RULES);
+        assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "updateable"])), &[]), Need::ALL);
+        assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "RuleDerived"])), &[]), Need::RULES);
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["HASPICKLIST"])), &[]), Need::PICKLISTS);
-        assert_eq!(Cellset::selects_lazy(Some(&sel(&["RuleDerived", "PicklistValues"])), &[]), Need::ALL);
+        assert_eq!(
+            Cellset::selects_lazy(Some(&sel(&["RuleDerived", "PicklistValues"])), &[]),
+            Need { holds: false, ..Need::ALL }
+        );
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["*"])), &[]), Need::ALL);
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "HasDrillthrough"])), &[]), Need::NOTHING);
         assert_eq!(Cellset::selects_lazy(None, &DEFAULT_CELL_PROPERTIES), Need::NOTHING);
-        assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "Updateable"]), Need::RULES);
+        assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "Updateable"]), Need::ALL);
+        assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "RuleDerived"]), Need::RULES);
     }
 
     /// The oldest cellsets go when the store passes its byte budget; the

@@ -466,6 +466,8 @@ fn a_filter_works_out_what_the_query_left_out_before_it_holds_the_cells() {
             (Some("Updateable eq 258 or PicklistValues eq null"), None),
             (Some("Value gt 0"), Some("HasPicklist")),
             (None, Some("RuleDerived")),
+            (Some("Updateable gt 0"), Some("Updateable")),
+            (None, Some("PicklistValues")),
         ];
         let mut found = Vec::new();
         for (f, o) in cases {
@@ -487,7 +489,7 @@ fn a_filter_works_out_what_the_query_left_out_before_it_holds_the_cells() {
         .expect("a filter worked out what the query left out under the cells it held");
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     writer.join().unwrap();
-    assert_eq!(found.len(), 250);
+    assert_eq!(found.len(), 350);
     // (What each case keeps, as the cells show it.)
     let cells = sample_cells();
     let n = cells.len();

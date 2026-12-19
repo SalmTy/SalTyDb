@@ -294,6 +294,28 @@ fn model(base: &str, registry: &saltydb_server::Registry) {
     db.execute(ops).unwrap();
 }
 
+/// Sandboxes `sb0` (nothing changed) and `sb`: 200 leaves of `Big`
+/// changed (column C1 of every tenth row: a write into a sandbox through
+/// a cellset takes some 0.2 s on this cube, so few are written).
+fn sandboxes(base: &str, auth: &str, mdx: &str) {
+    for name in ["sb0", "sb"] {
+        let (s, v, _) = call(base, auth, "POST", "Sandboxes", Some(&json!({ "Name": name })));
+        ok(s, &v, "a sandbox");
+    }
+    let (s, v, _) = call(base, auth, "POST", "ExecuteMDX?$select=ID&!sandbox=sb", Some(&json!({ "MDX": mdx })));
+    assert_eq!(s, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let updates: Vec<Value> = (0..ROWS)
+        .filter(|r| r % 10 == 1)
+        .flat_map(|r| [1].map(|c| json!({ "Ordinal": r * COLS + c, "Value": 1000 + r })))
+        .collect();
+    assert_eq!(updates.len(), 200);
+    let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells?!sandbox=sb");
+    let (s, v, _) = call(base, auth, "POST", &path, Some(&json!({ "Updates": updates })));
+    ok(s, &v, "the sandbox's writes");
+    call(base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
+}
+
 /// The timings and memory of one case.
 #[derive(Default)]
 struct Figures {
@@ -413,6 +435,7 @@ fn filter_property_times() {
         ("h select *, page", "$select=*&$top=100".into()),
         ("i Value gt 0 and HasPicklist", format!("$filter=Value gt 0 and HasPicklist&{page}")),
         ("j select Updateable, page", "$select=Ordinal,Value,Updateable&$top=100".into()),
+        ("l Updateable eq 266", format!("$filter=Updateable eq 266&{page}")),
     ];
     let elements = "Dimensions('Item')/Hierarchies('Item')/Elements";
     let element_cases: Vec<(&str, String)> = vec![
@@ -464,6 +487,47 @@ fn filter_property_times() {
                     let f = figures.entry(format!("{label} fresh")).or_default();
                     timed_call(&base, auth, "POST", &path, Some(&body), 204, measure, f);
                     call(&base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
+                }
+                // The grid with its rows' and columns' totals read plainly,
+                // through a sandbox with nothing changed, and through one
+                // with 200 leaves changed (see `sandboxes`): the query
+                // and a first page with `Updateable` (0x10 on the changed
+                // leaves and their totals), as an administrator.
+                let label = format!("cells {grid} {who} m sandbox");
+                if *who == "admin" && wanted(&label) {
+                    if run == 0 {
+                        sandboxes(&base, auth, mdx);
+                    }
+                    let totals = mdx.replacen("SELECT {", "SELECT {[C].[C].[All], ", 1).replacen(
+                        "ON 0, {",
+                        "ON 0, {[R].[R].[All], ",
+                        1,
+                    );
+                    for (case, sandbox) in
+                        [("plain", ""), ("unchanged sandbox", "&!sandbox=sb0"), ("changed sandbox", "&!sandbox=sb")]
+                    {
+                        let made = figures.entry(format!("{label} {case} ExecuteMDX")).or_default();
+                        let t = Instant::now();
+                        let (s, v, _) = call(
+                            &base,
+                            auth,
+                            "POST",
+                            &format!("ExecuteMDX?$select=ID{sandbox}"),
+                            Some(&json!({ "MDX": totals })),
+                        );
+                        made.times.push(t.elapsed());
+                        assert_eq!(s, 201, "{label}: {v}");
+                        let id = v["ID"].as_str().unwrap().to_string();
+                        let path = format!("Cellsets('{id}')/Cells?$filter=(Updateable div 16) mod 2 eq 1&$select=Ordinal&$top=100&$count=true{sandbox}");
+                        timed(
+                            &base,
+                            auth,
+                            &path,
+                            measure,
+                            figures.entry(format!("{label} {case} changed cells")).or_default(),
+                        );
+                        call(&base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
+                    }
                 }
             }
             for (case, path) in &element_cases {

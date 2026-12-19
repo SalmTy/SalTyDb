@@ -235,7 +235,8 @@ enum Msg {
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
     },
-    Cellset(WireCellset),
+    // (Boxed: a result is far larger than any other message.)
+    Cellset(Box<WireCellset>),
     Error(WireError),
     /// How far the catalog of the node asked has got (its leader, as the
     /// node asking knows it).
@@ -1957,7 +1958,7 @@ impl Cluster {
             catalog,
         };
         let decode = |m| match m {
-            Msg::Cellset(w) => Ok(Routed::Done(w)),
+            Msg::Cellset(w) => Ok(Routed::Done(*w)),
             Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
             other => Err(io_err(format!("unexpected reply {other:?}"))),
         };
@@ -2389,14 +2390,14 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
     let at = listener.local_addr().map_err(io_err)?;
     let sender = std::thread::spawn(move || -> Result<()> {
         let (s, _) = listener.accept().map_err(io_err)?;
-        let msg = Msg::Cellset(WireCellset::from(result));
+        let msg = Msg::Cellset(Box::new(WireCellset::from(result)));
         write_msg(&mut Wire::Plain(s), &msg)
     });
     let mut s = Wire::Plain(TcpStream::connect(at).map_err(io_err)?);
     let reply = read_reply(&mut s, || None);
     sender.join().map_err(|_| io_err("the sender failed"))??;
     match reply? {
-        Msg::Cellset(w) => w.into_result(model),
+        Msg::Cellset(w) => (*w).into_result(model),
         other => Err(io_err(format!("unexpected reply {}", other.kind()))),
     }
 }

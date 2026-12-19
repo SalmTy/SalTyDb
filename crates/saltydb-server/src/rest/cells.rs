@@ -423,7 +423,7 @@ pub(super) fn write_cells_picked(
     // (What the query left out of its cells, where it is shown.)
     let need =
         chosen.iter().fold(crate::cellset::Need::NOTHING, |n, p| n.and(crate::cellset::Need::of(CELL_PROPS[*p])));
-    cs.complete_flags(model, need);
+    cs.complete_flags_of(model, need, (from..to).map(|k| pick.map_or(k, |p| p.at(k))));
     // An entity whose key is not selected is identified by `@odata.id`.
     let with_id = !plain_metadata()
         && !compact
@@ -585,24 +585,15 @@ pub(super) fn write_cells_picked(
                                     text(&mut buf, &c.formatted())?;
                                 }
                             }
-                            5 => {
-                                let u: &[u8] = if c.restricted {
-                                    b"268435713"
-                                } else if c.calculated {
-                                    b"268435460"
-                                } else if c.rule_derived {
-                                    b"268435716"
-                                } else {
-                                    b"258"
-                                };
-                                buf.extend_from_slice(u);
-                            }
+                            5 => buf.extend_from_slice(
+                                itoa::Buffer::new().format(crate::cellset::updateable(&c)).as_bytes(),
+                            ),
                             6 => buf.extend_from_slice(if c.calculated || c.rule_derived { b"true" } else { b"false" }),
                             8 => buf.extend_from_slice(if c.consolidated { b"true" } else { b"false" }),
                             10 => buf.extend_from_slice(b"1033"),
-                            11 => buf.extend_from_slice(if c.picklist.is_some() { b"true" } else { b"false" }),
+                            11 => buf.extend_from_slice(if c.shown_picklist().is_some() { b"true" } else { b"false" }),
                             12 => {
-                                let values: Vec<&String> = c.picklist.into_iter().flatten().collect();
+                                let values: Vec<&String> = c.shown_picklist().into_iter().flatten().collect();
                                 serde_json::to_writer(&mut buf, &values).map_err(std::io::Error::other)?;
                             }
                             7 => buf.extend_from_slice(if c.annotated { b"true" } else { b"false" }),

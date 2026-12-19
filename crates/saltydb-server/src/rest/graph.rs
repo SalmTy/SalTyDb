@@ -1349,24 +1349,15 @@ pub(super) fn cell_property(c: &crate::cellset::CellView<'_>, i: usize, name: &s
         },
         "FormatString" => c.format_string.into(),
         "FormattedValue" => c.formatted().into(),
-        "Updateable" => if c.restricted {
-            268_435_713
-        } else if c.calculated {
-            268_435_460
-        } else if c.rule_derived {
-            268_435_716
-        } else {
-            258
-        }
-        .into(),
+        "Updateable" => crate::cellset::updateable(c).into(),
         "RuleDerived" => (c.calculated || c.rule_derived).into(),
         "Annotated" => c.annotated.into(),
         "Consolidated" => c.consolidated.into(),
         "NullIntersected" => false.into(),
         "Language" => 1033.into(),
-        "HasPicklist" => c.picklist.is_some().into(),
+        "HasPicklist" => c.shown_picklist().is_some().into(),
         "PicklistValues" => {
-            Value::Array(c.picklist.iter().flat_map(|p| p.iter()).map(|v| Value::String(v.clone())).collect())
+            Value::Array(c.shown_picklist().iter().flat_map(|p| p.iter()).map(|v| Value::String(v.clone())).collect())
         }
         "HasDrillthrough" => false.into(),
         _ => unreachable!("not a cell property: {name}"),

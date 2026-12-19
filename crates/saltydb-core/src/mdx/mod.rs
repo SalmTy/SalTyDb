@@ -7,7 +7,7 @@ pub mod format;
 pub mod func;
 pub mod parser;
 
-pub use cells::{CellView, Cells, ValueView};
+pub use cells::{CellView, Cells, Hold, ValueView};
 pub use eval::{
     query_memory, AllowAll, AxisMember, AxisResult, CellResult, CellSource, CellsetResult, Databases, Evaluator,
     ForeignCube, MdxOptions, MemberFilter, RuleFlags, TupleMember, TupleRef, Tuples,

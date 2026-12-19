@@ -229,9 +229,20 @@ the first coordinate element that has one. Definitions: `static:A:B` (the charac
 subset offers the elements the user who asks may read (element security applies, to a dynamic
 subset's query too), and a value one may not read is refused as one not in the list. A value
 written to such a cell that is not in its list is refused (`tm1.Update`, `tm1.UpdateCells`: `285`
-for text, `243` for a number; through a cellset `278 ValueNotInPickList`); an empty value is taken,
-and what a process writes is not asked. (The reference server did not report picklists for
-either source; it refuses values all the same.)
+for text, `243` for a number; through a cellset's `tm1.Update` action `278 ValueNotInPickList`,
+its `PATCH` `243 ValueNotInPickList`); an empty value is taken, and what a process writes is not
+asked.
+
+As on the reference server, a cell shows its list (`HasPicklist` true, `PicklistValues` the
+values, `Updateable` bit `0x08`) only where the reader may write it: a leaf no rule gives (a cell
+a rule leaves to its value with `STET` is one) that no calculated member is part of. A
+consolidation, a rule's cell and a cell the reader may not write (security, a lock, a data
+reservation) show `false` and `[]`, a list of their own or not. A user who may not read the
+cube's `}PickList_<cube>` control cube is shown no list of the cube's cells, from the attribute,
+a dimension or a subset neither; the values they write are held to the lists all the same.
+Control cubes are not listed in `}Cubes` and stay readable (see
+[security.md](security.md#users-and-groups)): to keep a group from the lists, add the control
+cube's name to `}Cubes` and give the group no right to it.
 
 ## Views
 
@@ -661,6 +672,30 @@ Cell properties: `Ordinal`, `Status` (`Data` or `Null`), `Value`, `FormatString`
 `Language`, `HasPicklist`, `HasDrillthrough`. Without `$select`, cells show `Ordinal`, `Value`
 and `FormattedValue`. When the key (`Ordinal` for cells, `Name` for members) is not selected,
 the entity carries an `@odata.id` instead.
+
+`Updateable` is a set of bits, as on the reference server:
+
+| Bit | Meaning |
+| --- | --- |
+| `0x01` | The caller may not write the cell: cell, element or cube security, a read-only user, the security overlay, a lock, another user's data reservation or a required one not held |
+| `0x02` | The caller may write the cell |
+| `0x04` | A rule or a calculated member gives the cell |
+| `0x08` | The cell has a picklist: as `HasPicklist` shows it (see [Picklists](#picklists)), a writable leaf no rule gives only |
+| `0x10` | The cell was changed in the sandbox the query read (written there to other than the base's value), or is a consolidation with such a leaf beneath it in every dimension |
+| `0x0F00` | The caller's hold on the cell, as it is when the cell is read (a cellset read again after a hold was set or released shows it so; shown on read-only cells too): `0x100` none, `0x200` a leaf hold, `0x800` a consolidated hold |
+| `0x10000000` | The cell takes no writes (read-only, or a rule's) |
+
+So a plain leaf is 258 (`0x102`), one with a picklist 266 (`0x10A`), a leaf changed in the
+sandbox read 274 (`0x112`), a held leaf 514 (`0x202`), a held consolidation 2050 (`0x802`), a
+rule's cell 268435716 (`0x10000104`), a read-only cell 268435713 (`0x10000101`), a read-only
+rule's cell 268435717 (`0x10000105`) and a calculated member's cell 268435460 (`0x10000004`, no
+hold nor sandbox bit). Reading it works out the cells' picklists as `HasPicklist` does. Which
+cells a sandbox changed is worked out when the query runs (the cellset keeps it, as it keeps
+the values); the holds as each reader comes (those on another database's cube, `FROM [db].[cube]`,
+when the query runs). Not followed: the reference server marks `0x10` on
+a rule's cell whose rule read a changed cell (here a rule's cell is never marked; whether its
+value is the base's is not asked either), and on a changed cell under a lock (here a locked cell
+is not shown through the sandbox: see [Sandboxes](#sandboxes)).
 
 Cells expand their `Members` (`$expand=Cells($select=Value;$expand=Members($select=Name))`):
 the members of the cell's tuples, the last axis (the slicer) first.

@@ -518,6 +518,16 @@ pub fn applies(
     Ok(false)
 }
 
+/// Whether a statement of the rules is for the cell (its area holds it
+/// and its qualifier fits the cell), whether or not it leaves the cell its
+/// value (`STET`, `CONTINUE`): what the reference server says of a cell
+/// the reader may not write (a rule gives it, `RuleDerived`). Asked of the
+/// rules and the dimensions alone.
+pub fn covers(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
+    let kind = kind_of(cube, dims, coords);
+    compiled.matching(coords).any(|s| qualifier_applies(&s.qualifier, kind))
+}
+
 /// Whether a rule gives the cell its value whatever the data: a statement
 /// for it that holds every cell of its area (no `STET` or `CONTINUE` in
 /// it) is reached whatever the data, the statements before it passing the

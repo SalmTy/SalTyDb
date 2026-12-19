@@ -60,6 +60,11 @@ pub struct Cells {
     text: String,
     ends: Vec<usize>,
     picklists: HashMap<u32, crate::picklist::List>,
+    /// The reading user's holds on cells (few cells have one).
+    holds: HashMap<u32, Hold>,
+    /// The cells changed in the sandbox the query read, a bit a cell
+    /// (empty outside a sandbox: see `Cells::mark_changed`).
+    changed: Vec<u64>,
 }
 
 /// The columns of [`Cells`] as they are read, before they are known to
@@ -75,6 +80,8 @@ struct Columns {
     text: String,
     ends: Vec<usize>,
     picklists: HashMap<u32, crate::picklist::List>,
+    holds: HashMap<u32, Hold>,
+    changed: Vec<u64>,
 }
 
 impl TryFrom<Columns> for Cells {
@@ -101,7 +108,9 @@ impl TryFrom<Columns> for Cells {
             && (c.format.is_empty() || c.format.len() == n)
             && c.format.iter().all(|f| (*f as usize) < c.formats.len())
             && strings
-            && c.picklists.keys().all(|k| (*k as usize) < n);
+            && c.picklists.keys().all(|k| (*k as usize) < n)
+            && c.holds.keys().all(|k| (*k as usize) < n)
+            && c.changed.len() <= n.div_ceil(64);
         if !fits {
             return Err("cells whose columns do not fit together".into());
         }
@@ -115,6 +124,8 @@ impl TryFrom<Columns> for Cells {
             text: c.text,
             ends: c.ends,
             picklists: c.picklists,
+            holds: c.holds,
+            changed: c.changed,
         })
     }
 }
@@ -124,6 +135,16 @@ impl TryFrom<Columns> for Cells {
 pub enum ValueView<'a> {
     Number(f64),
     String(&'a str),
+}
+
+/// A hold of the reading user on a cell (see `spread::Holds`): its leaf
+/// held, or the consolidation itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Hold {
+    #[default]
+    None,
+    Leaf,
+    Consolidated,
 }
 
 /// A cell as a response shows it (see [`Cells::view`]).
@@ -138,9 +159,21 @@ pub struct CellView<'a> {
     pub hidden: bool,
     pub restricted: bool,
     pub annotated: bool,
+    pub hold: Hold,
+    /// Changed in the sandbox the query read: written there (to other
+    /// than the base's value), or a consolidation with such a leaf beneath.
+    pub changed: bool,
 }
 
-impl CellView<'_> {
+impl<'a> CellView<'a> {
+    /// The picklist the cell shows (`HasPicklist`, `PicklistValues` and
+    /// `Updateable`'s bit 0x08 alike): as on the reference server, only a
+    /// leaf no rule gives, that the reading user may write and no
+    /// calculated member is part of has one.
+    pub fn shown_picklist(&self) -> Option<&'a Vec<String>> {
+        self.picklist.filter(|_| !self.consolidated && !self.calculated && !self.rule_derived && !self.restricted)
+    }
+
     /// The value as text in the cell's format (as `CellResult::formatted`).
     pub fn formatted(&self) -> String {
         match &self.value {
@@ -384,6 +417,12 @@ impl Cells {
         };
         let format = other.formats[other.format.get(i).map_or(0, |f| *f as usize)].clone();
         self.push_parts(value, flags, other.coords(i), &format, other.picklists.get(&(i as u32)).cloned());
+        if let Some(h) = other.holds.get(&(i as u32)) {
+            self.holds.insert((self.values.len() - 1) as u32, *h);
+        }
+        if other.is_changed(i) {
+            self.mark_changed(self.values.len() - 1);
+        }
     }
 
     /// The element coordinates of cell `i` (`None`: a calculated member is
@@ -490,7 +529,35 @@ impl Cells {
             hidden: flags & HIDDEN != 0,
             restricted: flags & RESTRICTED != 0,
             annotated: flags & ANNOTATED != 0,
+            hold: if self.holds.is_empty() {
+                Hold::None
+            } else {
+                self.holds.get(&(i as u32)).copied().unwrap_or_default()
+            },
+            changed: self.is_changed(i),
         })
+    }
+
+    /// Whether cell `i` is marked changed in the sandbox the query read.
+    #[inline]
+    pub fn is_changed(&self, i: usize) -> bool {
+        !self.changed.is_empty() && self.changed.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+
+    /// Marks cell `i` changed in the sandbox the query read.
+    pub fn mark_changed(&mut self, i: usize) {
+        if i >= self.len() {
+            return;
+        }
+        if self.changed.is_empty() {
+            self.changed = vec![0; self.len().div_ceil(64)];
+        }
+        self.changed[i / 64] |= 1 << (i % 64);
+    }
+
+    /// Whether cell `i` holds a string.
+    pub fn is_string(&self, i: usize) -> bool {
+        self.flags.get(i).is_some_and(|f| f & STRING != 0)
     }
 
     /// Whether a calculated member is part of cell `i`.
@@ -501,6 +568,23 @@ impl Cells {
     /// Marks cell `i` as one the user may not write to.
     pub fn restrict(&mut self, i: usize) {
         self.flags[i] |= RESTRICTED;
+    }
+
+    /// Takes every hold off the cells.
+    pub fn clear_holds(&mut self) {
+        self.holds.clear();
+    }
+
+    /// Gives cell `i` the reading user's hold on it.
+    pub fn set_hold(&mut self, i: usize, hold: Hold) {
+        match hold {
+            Hold::None => {
+                self.holds.remove(&(i as u32));
+            }
+            h => {
+                self.holds.insert(i as u32, h);
+            }
+        }
     }
 
     /// Hides cell `i` from the user: it reads as empty.
@@ -540,11 +624,37 @@ impl Cells {
         }
     }
 
-    /// Sets, for every cell with coordinates that no calculated member is
-    /// part of, its picklist, as `list` says.
-    pub fn fill_picklists(&mut self, mut list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>) {
+    /// Marks as given by a rule each cell the user may not write, with
+    /// coordinates and no calculated member part of it, not so marked yet,
+    /// that `rule` says a rule is for (see `RuleFlags::mark_read_only`).
+    pub fn mark_rule_derived_where(&mut self, mut rule: impl FnMut(&[ElementId]) -> bool) {
         for i in 0..self.len() {
-            if self.flags[i] & CALCULATED != 0 {
+            if self.flags[i] & (RESTRICTED | RULE_DERIVED | CALCULATED) != RESTRICTED {
+                continue;
+            }
+            let Some(coords) = self.coords(i) else { continue };
+            if rule(coords) {
+                self.flags[i] |= RULE_DERIVED;
+            }
+        }
+    }
+
+    /// Sets, for every cell with coordinates that no calculated member is
+    /// part of, its picklist, as `list` says: none is asked of a
+    /// consolidation, a cell the user may not write or one a rule is known
+    /// to give (see `CellView::shown_picklist`: those show none).
+    pub fn fill_picklists(&mut self, list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>) {
+        self.fill_picklists_of(0..self.len(), list);
+    }
+
+    /// [`Cells::fill_picklists`] for cells `cells` alone.
+    pub fn fill_picklists_of(
+        &mut self,
+        cells: impl IntoIterator<Item = usize>,
+        mut list: impl FnMut(&[ElementId]) -> Option<crate::picklist::List>,
+    ) {
+        for i in cells {
+            if self.flags.get(i).is_none_or(|f| f & (CALCULATED | CONSOLIDATED | RESTRICTED | RULE_DERIVED) != 0) {
                 continue;
             }
             let Some(coords) = self.coords(i) else { continue };
@@ -574,6 +684,8 @@ impl Cells {
             + self.ends.capacity() * std::mem::size_of::<usize>()
             + self.formats.iter().map(|f| f.len() + 16).sum::<usize>()
             + self.picklists_bytes()
+            + self.holds.capacity() * 16
+            + self.changed.capacity() * 8
     }
 }
 
@@ -770,16 +882,24 @@ mod tests {
     /// 10,000 copies.
     #[test]
     fn a_list_shared_by_cells_is_counted_once() {
-        let mut cells: Cells = (0..10_000).map(|i| CellResult { picklist: None, ..cell(i * 5 + 2) }).collect();
+        // (No rule's cell: each of the three lists is given to some.)
+        let mut cells: Cells =
+            (0..10_000).map(|i| CellResult { picklist: None, rule_derived: false, ..cell(i * 5 + 2) }).collect();
         let lists: Vec<crate::picklist::List> =
             (0..3).map(|k| Arc::new((0..20).map(|v| format!("value {k}.{v}")).collect())).collect();
         let before = cells.bytes();
         cells.fill_picklists(|ids| Some(lists[ids[0] as usize % 3].clone()));
-        let with = cells.len() - (0..cells.len()).filter(|i| cells.coords(*i).is_none()).count();
+        // (A consolidation, a cell the user may not write and a rule's are
+        // given none.)
+        let with = (0..cells.len())
+            .filter(|&i| cells.coords(i).is_some() && cells.flags[i] & (CONSOLIDATED | RESTRICTED | RULE_DERIVED) == 0)
+            .count();
+        assert!(with > 1000 && with < cells.len() / 2, "{with}");
         let one = 40 + lists[0].iter().map(|s| s.len() + std::mem::size_of::<String>()).sum::<usize>();
         assert_eq!(cells.bytes() - before, with * 24 + 3 * one);
         let of = |i: usize| cells.coords(i).map(|k| k[0] % 3);
-        let same: Vec<usize> = (0..cells.len()).filter(|i| of(*i) == Some(0)).take(2).collect();
+        let same: Vec<usize> =
+            (0..cells.len()).filter(|i| of(*i) == Some(0) && cells.at(*i).picklist.is_some()).take(2).collect();
         assert!(Arc::ptr_eq(&cells.at(same[0]).picklist.unwrap(), &cells.at(same[1]).picklist.unwrap()));
     }
 
@@ -806,12 +926,17 @@ mod tests {
             let Some(k) = &c.coords else { continue };
             assert_eq!(c.rule_derived, k[0] % 2 == 0);
         }
-        cells.fill_picklists(|k| (k[0] == 12).then(|| Arc::new(vec!["x".to_string()])));
+        // (12 is a rule's cell and a consolidation, 27 read-only, 7 none of
+        // them: only 7 is given its list; the others keep what they had.)
+        cells.fill_picklists(|k| [7, 12, 27].contains(&k[0]).then(|| Arc::new(vec!["x".to_string()])));
         for i in 0..50 {
             let c = cells.at(i);
             let Some(k) = &c.coords else { continue };
             assert_eq!(c.rule_derived, k[0] % 2 == 0);
-            assert_eq!(c.picklist.is_some(), k[0] == 12);
+            let asked = !(c.consolidated || c.restricted || c.rule_derived);
+            assert_eq!(c.picklist.is_some(), if asked { k[0] == 7 } else { lists[i].is_some() }, "{}", k[0]);
         }
+        assert!(cells.at(1).picklist.is_some());
+        assert!(cells.at(2).picklist.is_none() && cells.at(5).restricted && cells.at(5).picklist.is_none());
     }
 }

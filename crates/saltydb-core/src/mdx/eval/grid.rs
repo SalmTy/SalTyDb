@@ -473,7 +473,10 @@ impl<'a> Evaluator<'a> {
                 _ => false,
             };
             let is_null = is_null && !(rule_derived && compiled.is_some_and(|c| c.undefvals));
-            let picklist = picklists.as_ref().and_then(|p| p.at(ids));
+            // (None of a consolidation or a rule's cell: see
+            // `CellView::shown_picklist`.)
+            let listed = !rule_derived && !(consolidated && !string_cell);
+            let picklist = picklists.as_ref().filter(|_| listed).and_then(|p| p.at(ids));
             let mut flags = 0;
             for (on, bit) in [
                 (is_null, cells::NULL),
@@ -1180,7 +1183,10 @@ impl<'a> Evaluator<'a> {
                             len_col[i] = n as u8;
                             part_coords.extend_from_slice(ids);
                         }
-                        if let Some(p) = picklists.as_ref().and_then(|p| p.at(ids)) {
+                        // (None of a consolidation or a rule's cell: see
+                        // `CellView::shown_picklist`.)
+                        let listed = !rule_derived && !(consolidated && !string_cell);
+                        if let Some(p) = picklists.as_ref().filter(|_| listed).and_then(|p| p.at(ids)) {
                             part_picklists.push((from + i, p));
                         }
                         match v {
@@ -1350,6 +1356,7 @@ impl<'a> Evaluator<'a> {
         };
         let is_null = is_null && !(rule_derived && undefvals);
         let picklist = match (&element_coords, self.cube) {
+            _ if calculated || rule_derived || consolidated && !string_cell => None,
             (Some(ids), Some(cube)) if self.opts.cell_flags && crate::picklist::has_sources(self.model, cube) => {
                 crate::picklist::picklist(self.model, cube, ids, self.filter)
             }
