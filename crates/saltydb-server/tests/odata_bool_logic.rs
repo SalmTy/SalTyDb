@@ -687,11 +687,9 @@ fn users_and_groups_logic() {
 
 /// `$filter` given twice: OData forbids giving a system query option more
 /// than once, and the reference server uses the first (a refused first one
-/// refuses the request, a refused last one is passed over). Here the last
-/// counts, so the same URL answers another filter. Either the first's
-/// answer or a refusal is right.
+/// refuses the request, a refused last one is passed over). Either the
+/// first's answer or a refusal is right.
 #[test]
-#[ignore = "bug: of two $filter options the last is used; the reference server uses the first (OData forbids two)"]
 fn the_first_of_two_filters_counts_or_the_request_is_refused() {
     let twice =
         |first: &str, last: &str| get_reply(&format!("{ITEMS}?$select=Name&$filter={}&$filter={}", q(first), q(last)));
@@ -705,6 +703,11 @@ fn the_first_of_two_filters_counts_or_the_request_is_refused() {
     let r = twice("Attributes/Score add 1 gt 0 and false", "Type eq 2");
     assert_eq!(r.status, 400, "{}", r.text);
     assert_eq!(r.code(), "278");
+    // One that is refused after the first is passed over, as on the reference
+    // server.
+    let r = twice("Type eq 2", "Attributes/Score add 1 gt 0 and false");
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(names(&r.body), ["note", "memo A"]);
 }
 
 /// Boolean logic inside a nested `$expand`, at each level.

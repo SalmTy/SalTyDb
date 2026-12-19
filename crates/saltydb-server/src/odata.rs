@@ -217,7 +217,14 @@ impl QueryOptions {
                 if k.starts_with('$') && !SYSTEM_OPTIONS.contains(&k.as_str()) {
                     return Err(bad(format!("The query parameter '{k}' is not supported.")));
                 }
-                params.insert(k, percent_decode(v)?);
+                // (A system option given twice: the first counts, as on the
+                // reference server; OData allows it once.)
+                let v = percent_decode(v)?;
+                if k.starts_with('$') {
+                    params.entry(k).or_insert(v);
+                } else {
+                    params.insert(k, v);
+                }
             }
         }
         let opts = Self::from_map(|k| params.get(k).map(String::as_str), 0)?;
