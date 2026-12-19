@@ -1,6 +1,19 @@
 //! `any` and `all` over every navigation collection the filters know, mixed
 //! with property predicates and boolean logic, on the shared OData fixture
 //! (`odata_common`, whose table gives every expectation below).
+//!
+//! Checked against the reference server on a mirror of the hierarchy: any and
+//! all over parents, components and an element's edges, `any()`, `all` over
+//! nothing, `X/$count` in comparisons and arithmetic, a lambda inside an
+//! expanded collection's `$filter`, the refusals of `Children` and of
+//! `all()` without a variable, and an unknown name inside a lambda body that
+//! `and` never reaches (200, nothing kept, there too). Where the reference
+//! server refuses and this server answers (supersets, as in
+//! `odata_nested_lambdas`): a property without a variable inside a lambda body
+//! (the element filtered), an inner variable shadowing an outer one, and
+//! lambdas over single-valued navigations (`Hierarchy`, an edge's `Parent`
+//! and `Component`: 501 there). Two differences are kept as ignored bug
+//! tests at the end.
 
 mod odata_common;
 
@@ -138,6 +151,8 @@ fn not_any_keeps_what_all_not_keeps_for_set_and_unset_attributes() {
         let not_any = filtered(ITEMS, &format!("not {nav}/any({var}: {p})"));
         let all_not = filtered(ITEMS, &format!("{nav}/all({var}: not ({p}))"));
         assert_eq!(not_any, all_not, "{nav}: {p}");
+        // Every case keeps some items and leaves some out.
+        assert!(!not_any.is_empty() && not_any.len() < 26, "{nav}: {p}: {not_any:?}");
     }
     // Score above 2: k1 (3), Shared (2.5), l1 (10), bottom (1000000); their
     // parents Kappa, Lambda, Offset Pair, Deeper drop out.
@@ -189,7 +204,10 @@ fn a_lambda_body_reads_the_outer_item_through_a_bare_property() {
     );
     // The outer Name inside an edge test: no edge leads to its own parent.
     assert!(filtered(ITEMS, "Edges/any(e: e/ComponentName eq Name)").is_empty());
-    assert_eq!(filtered(ITEMS, "Edges/all(e: e/ParentName eq Name) and Type eq 3").len(), 7);
+    assert_eq!(
+        filtered(ITEMS, "Edges/all(e: e/ParentName eq Name) and Type eq 3"),
+        ["Root Sum", "Kappa", "Lambda", "Deep", "Deeper", "Offset Pair", "Orphan Total"]
+    );
 }
 
 /// `X/$count` compares as a number, beside levels and other counts.
@@ -229,9 +247,8 @@ fn a_single_valued_navigation_is_a_lambda_collection_of_one_and_no_path() {
     );
     // The one hierarchy, its own elements counted through it: 26.
     assert_eq!(filtered(ITEMS, "Hierarchy/any(h: h/Elements/$count eq 26) and Level ge 3"), ["Root Sum", "Lambda"]);
-    // Not a path.
-    let r = refused(ITEMS, "Hierarchy/Name eq 'QxItem'");
-    assert_eq!(r.message(), "The request is not valid.");
+    assert!(filtered(ITEMS, "Hierarchy/any(h: h/Elements/$count eq 25)").is_empty());
+    // (As a path, `Hierarchy/Name`: see the ignored test at the end.)
 }
 
 /// An edge's `Parent` and `Component` are lambdas of one.
@@ -356,6 +373,13 @@ fn subset_lambdas_see_the_elements_of_static_and_dynamic_subsets() {
     // QxWhen's one subset: M01-M03 have at least 28 days.
     assert_eq!(
         filtered("Dimensions('QxWhen')/Hierarchies('QxWhen')/Subsets", "Elements/all(e: e/Attributes/Days ge 28)"),
+        ["Early Months"]
+    );
+    // M02 has 28 days: `all` above 28 fails, `any` below 29 holds.
+    assert!(filtered("Dimensions('QxWhen')/Hierarchies('QxWhen')/Subsets", "Elements/all(e: e/Attributes/Days ge 29)")
+        .is_empty());
+    assert_eq!(
+        filtered("Dimensions('QxWhen')/Hierarchies('QxWhen')/Subsets", "Elements/any(e: e/Attributes/Days lt 29)"),
         ["Early Months"]
     );
 }
@@ -521,9 +545,45 @@ fn lambdas_over_what_is_no_navigation_collection_are_refused() {
     // `all` needs a variable: a syntax error.
     let r = refused(ITEMS, "Components/all()");
     assert!(r.message().contains("expecting a lambda variable"), "{}", r.message());
-    // Processes have no navigation properties.
-    let r = filter_status("Processes", "Parameters/any(p: p/Name eq 'pEpoch')");
+    // An unknown name in a lambda body is refused where it is reached; behind
+    // a false `and` the reference server answers 200 too (nothing kept).
+    assert!(filtered(ITEMS, "Name eq 'nope' and Parents/any(p: P/Name eq 'Kappa')").is_empty());
+    // (Lambdas over a process's `Parameters`: the ignored test
+    // `lambdas_range_over_a_processes_parameters` in `odata_errors_security`.)
+}
+
+/// A path through a single-valued navigation property is a plain operand in
+/// OData, and the reference server answers it: `Hierarchy/Name eq 'zopNest'`
+/// kept every element of its mirror, `'zzz'` none, `and Level ge 3` the two
+/// of level 3 and above; on edges `Component/Level eq 2` kept Lambda>Deep.
+/// Here each is refused (400, "The request is not valid.").
+#[test]
+#[ignore = "bug: a path through a single-valued navigation (Hierarchy/Name, an edge's Component/Level) is refused; the reference server answers it"]
+fn a_path_through_a_single_valued_navigation_is_an_operand() {
+    assert_eq!(filtered(ITEMS, "Hierarchy/Name eq 'QxItem'"), item_names());
+    assert!(filtered(ITEMS, "Hierarchy/Name eq 'zzz'").is_empty());
+    assert_eq!(filtered(ITEMS, "Hierarchy/Name eq 'QxItem' and Level ge 3"), ["Root Sum", "Lambda"]);
+    assert_eq!(filtered(ALT_ITEMS, "Hierarchy/Name eq 'Alt Path'"), ["Alt Root", "k1", "l1", "Shared", "alt only"]);
+    // Deep is the one level-2 component, under Lambda.
+    assert_eq!(edge_pairs("Component/Level eq 2"), [pair("Lambda", "Deep")]);
+    // Offset Pair's two edges.
+    assert_eq!(edge_pairs("Parent/Name eq 'Offset Pair'"), [pair("Offset Pair", "k1"), pair("Offset Pair", "l1")]);
+    // Inside a lambda: Kappa, Deeper and Offset Pair (level 1 with components).
+    assert_eq!(
+        filtered(ITEMS, "Components/any(c: c/Hierarchy/Name eq 'QxItem') and Level eq 1"),
+        ["Kappa", "Deeper", "Offset Pair"]
+    );
+}
+
+/// An element has no `Children`: the reference server refuses the filter
+/// whatever the data (400, code 278), even behind an `and` that is false
+/// for every element. Here it answers 200 with nothing, so the same
+/// request succeeds or fails by the data.
+#[test]
+#[ignore = "bug: a lambda over a navigation property that is not there is accepted when no entity reaches it (reference: always 400)"]
+fn a_lambda_over_no_navigation_property_is_refused_even_where_not_reached() {
+    refused(ITEMS, "Name ne Name and Children/any(c: true)");
+    refused(ITEMS, "Level gt 10 and Children/all(c: c/Level eq 0)");
+    let r = get_reply(&format!("{ITEMS}?$select=Name&$top=1&$filter={}", q("Name eq 'Root Sum' or Children/any()")));
     assert_eq!(r.status, 400, "{}", r.text);
-    // Short-circuited, the unknown collection is never read.
-    assert!(filtered(ITEMS, "Name ne Name and Children/any(c: true)").is_empty());
 }
