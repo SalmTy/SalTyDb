@@ -25,7 +25,14 @@ project, you agree that:
 5. If your employer has rights to what you create, you have its permission to contribute on
    these terms.
 
-A pull request says that you agree to these terms; say so in it in words.
+To accept these terms, post a comment on your pull request with this line on its own:
+
+```
+I have read CONTRIBUTING.md and agree to its contributor terms.
+```
+
+A check on every pull request waits for that comment from the pull request's author, and a pull
+request is merged only once it has passed.
 
 ## How to contribute
 
