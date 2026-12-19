@@ -61,19 +61,28 @@ fn case_folded_contains_finds_every_spelling_and_trailing_space_tells_one_apart(
     );
 }
 
-/// `tolower` and `toupper` fold letters beyond ASCII, and `ß` grows to `SS`
-/// so only `Straße` changes length when upper-cased.
+/// `tolower` and `toupper` fold letters beyond ASCII.
 #[test]
-fn case_folding_reaches_beyond_ascii_and_sharp_s_grows_when_upper_cased() {
+fn case_folding_reaches_beyond_ascii() {
     // Ü to ü, ï stays, Ω to ω: only Ünïcode-Ω.
     assert_eq!(filtered(ITEMS, "tolower(Name) eq '\u{fc}n\u{ef}code-\u{3c9}'"), [UNICODE]);
     // Ünïcode-Ω's color ÄÖÜ is upper case already; lower-cased it is äöü.
     assert_eq!(filtered(ITEMS, &format!("toupper(Attributes/Color) eq '{UMLAUTS}'")), [UNICODE]);
     assert_eq!(filtered(ITEMS, "tolower(Attributes/Color) eq '\u{e4}\u{f6}\u{fc}'"), [UNICODE]);
-    // Upper-casing keeps the length of every name but Straße (STRASSE: 7
-    // characters against 6).
-    assert_eq!(filtered(ITEMS, "length(toupper(Name)) ne length(Name)"), [STRASSE]);
-    assert_eq!(filtered(ITEMS, "toupper(Name) eq 'STRASSE' and length(Name) eq 6"), [STRASSE]);
+    // Lower-casing leaves Straße as it is but for the S (the reference server
+    // agrees); upper-casing ß is checked apart (it differs there).
+    assert_eq!(filtered(ITEMS, "tolower(Name) eq 'stra\u{df}e'"), [STRASSE]);
+}
+
+/// `toupper` maps one character to one, as the reference server does: `ß`
+/// stays `ß` (`toupper('Straße')` is `STRAßE` there; `STRASSE` finds
+/// nothing), so no name changes length when upper-cased.
+#[test]
+#[ignore = "bug: toupper uses the full case mapping (ß to SS); the reference server keeps ß, and no difference is documented"]
+fn toupper_keeps_sharp_s_as_the_reference_server_does() {
+    assert_eq!(filtered(ITEMS, "toupper(Name) eq 'STRA\u{df}E'"), [STRASSE]);
+    assert_eq!(filtered(ITEMS, "toupper(Name) eq 'STRASSE'"), Vec::<String>::new());
+    assert_eq!(filtered(ITEMS, "length(toupper(Name)) ne length(Name)"), Vec::<String>::new());
 }
 
 /// `length` counts characters, not bytes.
@@ -117,7 +126,10 @@ fn indexof_gives_a_character_index_or_minus_one() {
     // a+b: the plus at 1.
     assert_eq!(filtered(ITEMS, "indexof(Name,'+') eq 1"), ["a+b"]);
     // Ω is the 9th character of Ünïcode-Ω: index 8 (its byte offset is 10).
+    // (The reference server gives -1 for a needle beyond ASCII though
+    // `contains` finds it; its `indexof(Name,'e-')` is 6, a character index.)
     assert_eq!(filtered(ITEMS, "indexof(Name,'\u{3a9}') eq 8"), [UNICODE]);
+    assert_eq!(filtered(ITEMS, "indexof(Name,'e-') eq 6"), [UNICODE]);
     // The hyphen at 1: K-ONE, K-TWO, L-ONE. An unset alias reads as the
     // name, so Ünïcode-Ω's code has its hyphen at 7.
     assert_eq!(filtered(ITEMS, "indexof(Attributes/Code,'-') eq 1"), ["k1", "k2", "l1"]);
@@ -139,13 +151,22 @@ fn substring_clamps_its_bounds_and_refuses_a_start_that_is_not_a_number() {
     assert_eq!(filtered(ITEMS, "substring(Name,0,1) eq 'k'"), ["k1", "k2", "kI", "k_1"]);
     // The second character 1: k1, l1 (k_1 has _ there).
     assert_eq!(filtered(ITEMS, "substring(Name,1,1) eq '1'"), ["k1", "l1"]);
-    // A negative start counts from 0: the first two characters k_.
-    assert_eq!(filtered(ITEMS, "substring(Name,-3,2) eq 'k_'"), ["k_1"]);
     // Past the end: empty for every name (26).
     assert_eq!(matches("substring(Name,50) eq '' and substring(Name,50,3) eq ''"), 26);
     // A text start: refused when evaluated.
     refused("substring(Name,'1') eq 'appa'");
     refused("substring(Name,1,'2') eq 'ap'");
+}
+
+/// A negative start gives the empty text, for every name and both arities,
+/// as on the reference server (`substring(Name,-3,2) eq ''` holds for every
+/// element there; `substring(Name,-1) eq '1'` for none).
+#[test]
+#[ignore = "bug: substring with a negative start counts from 0; the reference server gives '' and no difference is documented"]
+fn a_negative_substring_start_gives_the_empty_text() {
+    assert_eq!(matches("substring(Name,-3,2) eq '' and substring(Name,-1) eq ''"), 26);
+    assert_eq!(filtered(ITEMS, "substring(Name,-3,2) eq 'k_'"), Vec::<String>::new());
+    assert_eq!(filtered(ITEMS, "substring(Name,-1) eq 'k1' or substring(Name,-2) eq '1'"), Vec::<String>::new());
 }
 
 /// `concat` nests, reads an unset alias as the name and gives null when one
@@ -169,7 +190,8 @@ fn concat_nests_and_gives_null_when_a_side_is_null() {
     );
 }
 
-/// `substringof` takes the needle first, `contains` the haystack first.
+/// `substringof` (listed in docs/rest-api.md; the reference server does not
+/// know it) takes the needle first, `contains` the haystack first.
 #[test]
 fn substringof_takes_its_arguments_the_other_way_round_from_contains() {
     // "red" inside the color: red (k1) and "red " (bottom).
@@ -180,7 +202,9 @@ fn substringof_takes_its_arguments_the_other_way_round_from_contains() {
     assert_eq!(filtered(ITEMS, "contains('red',Attributes/Color)"), ["k1"]);
 }
 
-/// Functions of an unset attribute give null: they compare equal to null,
+/// Functions of an unset attribute give null (the reference server refuses
+/// such a filter with 400 once it reaches an element without the value, a
+/// harmless superset): they compare equal to null,
 /// and `contains` of null is false (so `not contains` is true).
 #[test]
 fn string_functions_of_an_unset_attribute_give_null() {
@@ -213,7 +237,8 @@ fn doubled_apostrophes_work_in_function_arguments_and_lambda_bodies() {
     );
 }
 
-/// Function names are read in any case.
+/// Function names are read in any case (the reference server knows them in
+/// lower case only and refuses `TOLOWER`: a harmless superset).
 #[test]
 fn function_names_are_read_in_any_case() {
     // Lower-cased kappa, starting with K: Kappa.
@@ -232,9 +257,23 @@ fn a_wrong_arity_or_an_unknown_function_is_refused() {
     refused("tolower() eq 'x'");
     refused("concat(Name,'a','b') eq 'x'");
     refused("reverse(Name) eq 'appaK'");
-    // ... and only where evaluated: the left side is false for every
-    // element, so `and` never calls the unknown function.
-    assert_eq!(filtered(ITEMS, "Name eq 'nobody' and reverse(Name) eq 'x'"), Vec::<String>::new());
+}
+
+/// An unknown function or a wrong number of arguments is refused whatever
+/// the data: also where `and` would stop before it, and over a hierarchy
+/// with no elements (the reference server refuses all of these: "Function
+/// 'reverse' unknown", "Incorrect number of parameters").
+#[test]
+#[ignore = "bug: an unknown function or a wrong arity is refused only where evaluated, so a filter that is never valid answers 200"]
+fn an_unknown_function_is_refused_even_where_it_is_not_evaluated() {
+    refused("Name eq 'nobody' and reverse(Name) eq 'x'");
+    refused("Name eq 'nobody' and contains(Name)");
+    refused("Name ne 'nobody' or concat(Name,'a','b') eq 'x'");
+    let void = "Dimensions('QxItem')/Hierarchies('Void')/Elements";
+    for filter in ["reverse(Name) eq 'x'", "length(Name,Name) eq 1"] {
+        let r = filter_status(void, filter);
+        assert_eq!((r.status, r.code()), (400, "278"), "{filter}: {}", r.text);
+    }
 }
 
 /// An unset alias reads as the element's name, also inside functions.
