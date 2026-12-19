@@ -78,7 +78,6 @@ fn case_folding_reaches_beyond_ascii() {
 /// stays `ß` (`toupper('Straße')` is `STRAßE` there; `STRASSE` finds
 /// nothing), so no name changes length when upper-cased.
 #[test]
-#[ignore = "bug: toupper uses the full case mapping (ß to SS); the reference server keeps ß, and no difference is documented"]
 fn toupper_keeps_sharp_s_as_the_reference_server_does() {
     assert_eq!(filtered(ITEMS, "toupper(Name) eq 'STRA\u{df}E'"), [STRASSE]);
     assert_eq!(filtered(ITEMS, "toupper(Name) eq 'STRASSE'"), Vec::<String>::new());

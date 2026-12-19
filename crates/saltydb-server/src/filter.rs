@@ -662,6 +662,21 @@ fn s(v: &Val) -> Option<&str> {
     }
 }
 
+/// A text upper-cased character by character, a character whose upper case
+/// is more than one kept as it is (`ß` stays `ß`, as on the reference
+/// server, where the full mapping makes it `SS`).
+fn upper_one_to_one(x: &str) -> String {
+    x.chars()
+        .map(|c| {
+            let mut m = c.to_uppercase();
+            match (m.next(), m.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
     let arity = |n: usize| {
         if a.len() == n {
@@ -694,7 +709,7 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
             match s(&a[0]) {
                 Some(x) => Val::Str(match name {
                     "tolower" => x.to_lowercase(),
-                    "toupper" => x.to_uppercase(),
+                    "toupper" => upper_one_to_one(x),
                     _ => x.trim().to_string(),
                 }),
                 None => Val::Null,
