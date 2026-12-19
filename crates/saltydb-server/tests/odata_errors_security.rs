@@ -150,8 +150,6 @@ fn malformed_filters_name_the_fault_and_its_place() {
         // `#` (sent as %23) after a whole comparison.
         ("Name eq 'k1' # comment", "Unexpected character '#' at position 13."),
         ("Level eq ~1", "Unexpected character '~' at position 9."),
-        // `-` is part of a number only: before a path it is a stray character.
-        ("-Attributes/Score gt 0", "Unexpected character '-' at position 0."),
         // A character error is found while reading the characters, before the
         // missing operand at the end is noticed.
         ("Level eq 0 and Name eq 'k1' or ~", "Unexpected character '~' at position 31."),
@@ -159,7 +157,8 @@ fn malformed_filters_name_the_fault_and_its_place() {
     for (filter, message) in cases {
         assert_refused(&filter_status(ITEMS, filter), 400, message);
     }
-    // `-` before a number is a negative literal: only k2 has Score -2.
+    // `-` before a number is a negative literal: only k2 has Score -2. (Before
+    // anything else it negates: see odata_arithmetic_types.)
     assert_eq!(filtered(ITEMS, "Attributes/Score eq -2"), ["k2"]);
     // A doubled quote inside a string is one quote: O'Brien.
     assert_eq!(filtered(ITEMS, "Name eq 'O''Brien'"), ["O'Brien"]);

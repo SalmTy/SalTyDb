@@ -223,7 +223,6 @@ fn dangling_operators_are_syntax_errors() {
 /// `-` negates any numeric expression (OData `negateExpr`), not only a
 /// number literal; the reference server agrees.
 #[test]
-#[ignore = "bug: '-' before a path or a parenthesis is refused; only negative number literals are read"]
 fn minus_negates_a_path_or_a_parenthesised_expression() {
     // -Score > 0: k2 (-2) and Lambda (-0.5).
     assert_eq!(filtered(ITEMS, "Attributes/Score ne null and -Attributes/Score gt 0"), ["k2", "Lambda"]);

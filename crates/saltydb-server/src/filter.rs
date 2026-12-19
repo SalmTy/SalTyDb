@@ -91,6 +91,8 @@ enum Tok {
     Comma,
     Slash,
     Colon,
+    /// `-` before an operand that is no number literal.
+    Minus,
 }
 
 fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
@@ -120,6 +122,10 @@ fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
             }
             ':' => {
                 out.push((start, Tok::Colon));
+                i += 1
+            }
+            '-' if !chars.get(i + 1).is_some_and(char::is_ascii_digit) => {
+                out.push((start, Tok::Minus));
                 i += 1
             }
             '\'' => {
@@ -274,12 +280,18 @@ impl Parser {
         Ok(l)
     }
 
-    /// `not` of an operand: it binds tighter than any binary operator
-    /// (OData's precedence), so `not Level eq 1` is `(not Level) eq 1`.
+    /// `not` or `-` of an operand: they bind tighter than any binary
+    /// operator (OData's precedence), so `not Level eq 1` is `(not Level)
+    /// eq 1`, and `-Index mul 2` is `(-Index) mul 2`.
     fn unary(&mut self) -> Result<Expr, String> {
         if self.peek_word("not") {
             self.pos += 1;
             return Ok(Expr::Not(Box::new(self.nested(Self::unary)?)));
+        }
+        if self.peek() == Some(&Tok::Minus) {
+            self.pos += 1;
+            let x = self.nested(Self::unary)?;
+            return Ok(Expr::Arith(ArithOp::Sub, Box::new(Expr::Int(0.0)), Box::new(x)));
         }
         self.primary()
     }
