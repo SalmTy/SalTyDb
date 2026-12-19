@@ -1,10 +1,11 @@
 //! Nested `$expand`: options inside expansions (`$filter`, `$select`,
 //! `$orderby`, `$top`, `$skip`, `$count`), lambdas in an expansion's filter,
-//! `*`, a property expanded twice, counts alone, errors only where an
-//! expansion's filter is worked out, the nesting limit, literals that hold
+//! `*`, a property expanded twice, counts alone, an expansion's filter
+//! naming no property, the nesting limit, literals that hold
 //! the characters an expansion is split on, and expansions as a user who
 //! sees part of a dimension. Every expectation is worked out from the
-//! fixture's table (`odata_common`).
+//! fixture's table (`odata_common`); the rules on elements were checked
+//! against the reference server on a mirror of `QxItem`'s structure.
 
 mod odata_common;
 
@@ -216,7 +217,11 @@ fn a_star_expands_every_navigation_and_merges_with_a_named_one() {
         (&edges[0]["ParentName"], &edges[0]["ComponentName"], &edges[0]["Weight"]),
         (&json!("Deeper"), &json!("bottom"), &json!(0))
     );
-    assert_eq!(list(&body, "LocalizedAttributes").len(), 1);
+    // (Values per language are not kept: one entry, the attributes' own
+    // values; a documented deviation, the reference server lists none.)
+    let locales = list(&body, "LocalizedAttributes");
+    assert_eq!(locales.len(), 1, "{body}");
+    assert_eq!(locales[0]["LocaleID"], "Default", "{body}");
     // The empty hierarchy Void: every navigation is there and empty, the
     // dimension is QxItem, there is no default member; its attributes (the
     // dimension's) are filtered by the named expansion merged into `*`:
@@ -233,11 +238,12 @@ fn a_star_expands_every_navigation_and_merges_with_a_named_one() {
 }
 
 #[test]
-#[ignore = "suspected: merging two expansions of one property drops the second's $orderby (filter, top, skip, count are taken)"]
+#[ignore = "bug: merging two expansions of one property (or * and a named one) drops the second's $orderby and the count it brings"]
 fn an_order_given_by_the_second_expansion_of_a_property_is_kept() {
     // The first expansion of Components orders nothing, the second by Name:
-    // the options add up, so Lambda's components l1, Shared, Deep come in
-    // code-point order (D < S < l), with the count an order brings.
+    // the options add up (docs/rest-api.md), so Lambda's components l1,
+    // Shared, Deep come in code-point order (D < S < l), with the count an
+    // order brings. The reference server answers so too.
     let body =
         ok(&format!("{ITEMS}('Lambda')?$select=Name&$expand=Components($select=Name),Components($orderby=Name)"));
     assert_eq!(names_of(&body, "Components"), ["Deep", "Shared", "l1"]);
@@ -251,11 +257,11 @@ fn an_order_given_by_the_second_expansion_of_a_property_is_kept() {
 
 #[test]
 fn a_property_expanded_twice_adds_up_its_options() {
-    // Two expansions of Components: the selections add up, the first
-    // filter (numeric: l1, Shared) is kept, and the second's $top (1).
+    // Two expansions of Components: the selections add up, the first one's
+    // filter (numeric: l1, Shared) and the second's $top (1) both apply.
     let body = ok(&format!(
         "{ITEMS}('Lambda')?$select=Name&$expand=Components($select=Name;$filter=Type eq 1),\
-         Components($select=Index;$filter=Type eq 3;$top=1)"
+         Components($select=Index;$top=1)"
     ));
     let components = list(&body, "Components");
     assert_eq!(components.len(), 1, "{body}");
@@ -273,6 +279,30 @@ fn a_property_expanded_twice_adds_up_its_options() {
         ok(&format!("{ITEMS}('Lambda')?$select=Name&$expand=Components($count=true),Components($select=Name;$top=1)"));
     assert_eq!(names_of(&body, "Components"), ["l1"]);
     assert_eq!(body["Components@odata.count"], 3);
+}
+
+#[test]
+#[ignore = "bug: of two expansions of one property the first's $filter, $top and $skip win; the reference server takes the last, as for an option given twice"]
+fn the_last_of_two_expansions_of_a_property_decides_an_option_both_give() {
+    let components =
+        |expand: &str| names_of(&ok(&format!("{ITEMS}('Lambda')?$select=Name&$expand={expand}")), "Components");
+    // Lambda's components l1 (N), Shared (N), Deep (C). The second filter
+    // keeps Deep alone (Index 8).
+    let body = ok(&format!(
+        "{ITEMS}('Lambda')?$select=Name&$expand=Components($select=Name;$filter=Type eq 1),\
+         Components($select=Index;$filter=Type eq 3;$top=1)"
+    ));
+    let kept = list(&body, "Components");
+    assert_eq!(kept.len(), 1, "{body}");
+    assert_eq!((&kept[0]["Name"], &kept[0]["Index"]), (&json!("Deep"), &json!(8)));
+    // $top 1 then 2: two; $skip 2 then 1: the last two.
+    assert_eq!(components("Components($select=Name;$top=1),Components($top=2)"), ["l1", "Shared"]);
+    assert_eq!(components("Components($select=Name;$skip=2),Components($skip=1)"), ["Shared", "Deep"]);
+    // Descending then ascending: ascending.
+    assert_eq!(
+        components("Components($select=Name;$orderby=Name desc),Components($orderby=Name)"),
+        ["Deep", "Shared", "l1"]
+    );
 }
 
 #[test]
@@ -377,27 +407,56 @@ fn axes_expand_tuples_and_members_each_filtered() {
 }
 
 #[test]
-fn an_expansion_filter_fails_only_where_it_is_worked_out() {
-    // The first element, Root Sum, has no parents: the bad filter is never
-    // worked out.
-    let body = ok(&format!("{ITEMS}?$select=Name&$top=1&$expand=Parents($filter=Bogus eq 1)"));
-    assert_eq!(names(&body), ["Root Sum"]);
-    assert_eq!(names_of(&body["value"][0], "Parents"), Vec::<String>::new());
-    // Root Sum has components, and Kappa (second) a parent: both refused.
+fn an_expansion_filter_naming_no_property_is_refused() {
+    // Root Sum has components, and Kappa (second) a parent.
     for path in [
         format!("{ITEMS}?$select=Name&$top=1&$expand=Components($filter=Bogus eq 1)"),
         format!("{ITEMS}?$select=Name&$top=2&$expand=Parents($filter=Bogus eq 1)"),
     ] {
         assert_eq!(refused(&path).message(), "The request is not valid.", "{path}");
     }
-    // `and` stops at a false left side: Kappa's components are all numeric.
-    let body = ok(&format!("{ITEMS}('Kappa')?$select=Name&$expand=Components($filter=Type eq 3 and Bogus eq 1)"));
-    assert_eq!(names_of(&body, "Components"), Vec::<String>::new());
     // Lambda's component Deep is consolidated: the right side is reached.
     refused(&format!("{ITEMS}('Lambda')?$select=Name&$expand=Components($filter=Type eq 3 and Bogus eq 1)"));
+    // Three levels down: Lambda > Deep > Deeper > bottom.
+    refused(&format!(
+        "{ITEMS}('Lambda')?$select=Name&$expand=Components($filter=Type eq 3;\
+         $expand=Components($filter=Type eq 3;$expand=Components($filter=Bogus eq 1)))"
+    ));
     // A syntax error is refused before anything is worked out.
     let r = refused(&format!("{ITEMS}('Root Sum')?$select=Name&$expand=Parents($filter=Name eq)"));
     assert!(r.message().starts_with("Syntax error"), "{}", r.text);
+}
+
+#[test]
+#[ignore = "bug: an unknown property in an expansion's $filter is accepted where no entity reaches it (reference: always 400)"]
+fn an_expansion_filter_naming_no_property_is_refused_where_nothing_reaches_it() {
+    // Root Sum (the first element) has no parents; Kappa's components are
+    // all numeric, so `and` would stop; Kappa's components are not
+    // consolidated, so the third level is empty; a filter on a single-valued
+    // navigation is not applied. The reference server refuses every one.
+    for path in [
+        format!("{ITEMS}?$select=Name&$top=1&$expand=Parents($filter=Bogus eq 1)"),
+        format!("{ITEMS}('Kappa')?$select=Name&$expand=Components($filter=Type eq 3 and Bogus eq 1)"),
+        format!(
+            "{ITEMS}('Kappa')?$select=Name&$expand=Components($filter=Type eq 3;\
+             $expand=Components($filter=Bogus eq 1))"
+        ),
+        format!("{ITEMS}('k1')?$select=Name&$expand=Hierarchy($select=Name;$filter=Bogus eq 1)"),
+        format!(
+            "{ITEMS}('k1')?$select=Name&$expand=Hierarchy($select=Name;\
+             $expand=Dimension($select=Name;$filter=Bogus eq 1))"
+        ),
+    ] {
+        refused(&path);
+    }
+}
+
+#[test]
+#[ignore = "bug: a system option in another case inside $expand(...) ($FILTER) is passed over; at the top it is refused, and the reference server refuses it there too"]
+fn an_option_in_upper_case_inside_an_expansion_is_refused_as_at_the_top() {
+    refused(&format!("{ITEMS}?$select=Name&$FILTER=Type eq 3"));
+    // Passed over, it would show all three of Root Sum's components.
+    refused(&format!("{ITEMS}('Root Sum')?$select=Name&$expand=Components($FILTER=Type eq 3)"));
 }
 
 #[test]
@@ -419,11 +478,11 @@ fn levels_is_refused_at_the_top_and_passed_over_inside_an_expansion() {
 #[test]
 fn single_valued_navigations_expand_with_a_selection() {
     // k1's hierarchy QxItem, of dimension QxItem. A filter on a
-    // single-valued navigation is not applied (here neither the false one
-    // nor the one naming no property): the entity is shown.
+    // single-valued navigation is not applied (as on the reference server):
+    // the entity is shown though neither filter holds.
     let body = ok(&format!(
         "{ITEMS}('k1')?$select=Name&$expand=Hierarchy($select=Name;$filter=Name eq 'Nope';\
-         $expand=Dimension($select=Name;$filter=Bogus eq 1))"
+         $expand=Dimension($select=Name;$filter=Name eq 'Nope'))"
     ));
     assert_eq!(body["Hierarchy"]["Name"], "QxItem");
     assert_eq!(body["Hierarchy"]["Dimension"]["Name"], "QxItem");
