@@ -16,9 +16,7 @@
 //! filtered, as `$it`), and lambdas over single-valued navigations (501).
 //! OData 4.01 forbids none of the first two.
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 
 /// `item_names()` without the names given.
 fn items_except(left_out: &[&str]) -> Vec<String> {
@@ -528,4 +526,87 @@ fn a_lambda_variable_named_like_a_property_is_the_variable() {
         filtered(ITEMS, "Parents/any(Name: Name/Components/any(Level: Level/Name eq 'k2'))"),
         strs(&["k1", "k2", "Shared"])
     );
+}
+
+/// Three levels, each lambda over the previous variable's own collection,
+/// the innermost comparing a literal with a doubled apostrophe and reading
+/// the middle variable.
+#[test]
+fn three_levels_over_each_variables_own_collection_with_a_quoted_literal() {
+    // d is Shared (`Code` `it's shared`), a child of p (Kappa or Lambda);
+    // c is another child of p (k1, k2, l1 or Deep: Shared itself fails
+    // `d/Name ne c/Name`), and the element is a parent of c: Kappa (k1,
+    // k2), Lambda (l1, Deep), Offset Pair (k1, l1).
+    assert_eq!(
+        filtered(
+            ITEMS,
+            "Components/any(c: c/Parents/any(p: p/Components/any(d: \
+             d/Attributes/Code eq 'it''s shared' and d/Name ne c/Name)))"
+        ),
+        strs(&["Kappa", "Lambda", "Offset Pair"])
+    );
+    // Without the middle variable the innermost body keeps c = Shared too,
+    // whose parents are Kappa and Lambda: no new element.
+    assert_eq!(
+        filtered(
+            ITEMS,
+            "Components/any(c: c/Parents/any(p: p/Components/any(d: d/Attributes/Code eq 'it''s shared')))"
+        ),
+        strs(&["Kappa", "Lambda", "Offset Pair"])
+    );
+    // A name holding an apostrophe that no element's code has: nothing.
+    assert_eq!(
+        filtered(ITEMS, "Components/any(c: c/Parents/any(p: p/Components/any(d: d/Attributes/Code eq 'it''s')))"),
+        Vec::<String>::new()
+    );
+}
+
+/// The innermost of three bodies reads the outermost variable: a
+/// grandparent with another consolidated child than the parent.
+#[test]
+fn the_innermost_of_three_bodies_compares_with_the_outermost_variable() {
+    // Grandparents: Root Sum (over Kappa, Lambda), Lambda (over Deep), Deep
+    // (over Deeper). Root Sum's consolidated children are Kappa and Lambda:
+    // each is "another" for the other, so the children of Kappa and Lambda
+    // qualify (k1, k2, Shared, l1, Deep). Lambda's only consolidated child
+    // is Deep itself (so Deeper fails), Deep's is Deeper itself (bottom
+    // fails).
+    assert_eq!(
+        filtered(ITEMS, "Parents/any(p: p/Parents/any(g: g/Components/any(c: c/Name ne p/Name and c/Level gt 0)))"),
+        strs(&["k1", "k2", "Shared", "l1", "Deep"])
+    );
+    // `eq` instead: a grandparent whose consolidated child is the parent:
+    // the children of Kappa and Lambda again, and Deeper and bottom.
+    assert_eq!(
+        filtered(ITEMS, "Parents/any(p: p/Parents/any(g: g/Components/any(c: c/Name eq p/Name and c/Level gt 0)))"),
+        strs(&["k1", "k2", "Shared", "l1", "Deep", "Deeper", "bottom"])
+    );
+    // The element itself read at the third level (as `$it`, by a bare
+    // property): an element that is a child as well as a grandchild of the
+    // same grandparent. Root Sum's grandchildren (k1, k2, Shared, l1, Deep)
+    // are not its children (Kappa, Lambda, loose), nor is Lambda's (Deeper)
+    // nor Deep's (bottom): none.
+    assert_eq!(
+        filtered(ITEMS, "Parents/any(p: p/Parents/any(g: g/Components/any(c: c/Name eq Name)))"),
+        Vec::<String>::new()
+    );
+}
+
+/// `not any` and `all not` agree at the third level, for set and unset
+/// attributes alike, and each is the complement of `any`.
+#[test]
+fn not_any_and_all_not_agree_three_levels_down() {
+    let any = "Components/any(a: a/Components/any(b: b/Components/any(c: c/Attributes/Score gt 5)))";
+    let not_any = format!("not {any}");
+    let all_not = "Components/all(a: a/Components/all(b: b/Components/all(c: not (c/Attributes/Score gt 5))))";
+    // Score above 5: l1 (10), bottom (1000000), O'Brien (7, no parents).
+    // Three down to l1: none (l1 is two under Root Sum); to bottom: Lambda
+    // (Lambda > Deep > Deeper > bottom).
+    assert_eq!(filtered(ITEMS, any), strs(&["Lambda"]));
+    assert_eq!(filtered(ITEMS, &not_any), items_except(&["Lambda"]));
+    assert_eq!(filtered(ITEMS, all_not), items_except(&["Lambda"]));
+    // An unset score: `not (null gt 5)` holds, so an unset leaf three down
+    // never makes `all not` fail: the two are complements on every element.
+    assert_eq!(filtered(ITEMS, &format!("{any} or {all_not}")), item_names());
+    assert_eq!(filtered(ITEMS, &format!("{any} and {all_not}")), Vec::<String>::new());
 }

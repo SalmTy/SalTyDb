@@ -9,15 +9,13 @@
 //! `all()` without a variable, and an unknown name inside a lambda body that
 //! `and` never reaches (200, nothing kept, there too). Where the reference
 //! server refuses and this server answers (supersets, as in
-//! `odata_nested_lambdas`): a property without a variable inside a lambda body
+//! `nested_lambdas`): a property without a variable inside a lambda body
 //! (the element filtered), an inner variable shadowing an outer one, and
 //! lambdas over single-valued navigations (`Hierarchy`, an edge's `Parent`
 //! and `Component`: 501 there). Two differences found there were fixed:
 //! the tests at the end.
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 
 /// The items of `QxItem`'s default hierarchy without those named, in `Index`
 /// order.
@@ -549,7 +547,7 @@ fn lambdas_over_what_is_no_navigation_collection_are_refused() {
     // a false `and` the reference server answers 200 too (nothing kept).
     assert!(filtered(ITEMS, "Name eq 'nope' and Parents/any(p: P/Name eq 'Kappa')").is_empty());
     // (Lambdas over a process's `Parameters`: the test
-    // `lambdas_range_over_a_processes_parameters` in `odata_errors_security`.)
+    // `lambdas_range_over_a_processes_parameters` in `odata_queries::errors_security`.)
 }
 
 /// A path through a single-valued navigation property is a plain operand in

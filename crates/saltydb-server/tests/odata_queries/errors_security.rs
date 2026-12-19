@@ -3,9 +3,7 @@
 //! lambdas, counts, expansions and edges see it (on the shared model of
 //! `odata_common`).
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 use std::collections::BTreeSet;
 
 /// `GET` as `user`, the whole answer.
@@ -156,7 +154,7 @@ fn malformed_filters_name_the_fault_and_its_place() {
         assert_refused(&filter_status(ITEMS, filter), 400, message);
     }
     // `-` before a number is a negative literal: only k2 has Score -2. (Before
-    // anything else it negates: see odata_arithmetic_types.)
+    // anything else it negates: see odata_predicates::arithmetic_types.)
     assert_eq!(filtered(ITEMS, "Attributes/Score eq -2"), ["k2"]);
     // A doubled quote inside a string is one quote: O'Brien.
     assert_eq!(filtered(ITEMS, "Name eq 'O''Brien'"), ["O'Brien"]);
@@ -589,4 +587,101 @@ fn edges_show_only_where_both_ends_are_readable() {
     let fraction = format!("{path}&$filter=Weight ge 0 and Weight lt 1");
     assert_eq!(edges_of("Admin", &fraction), pairs(&[("Kappa", "Shared"), ("Deeper", "bottom")]));
     assert_eq!(edges_of("qx_ann", &fraction), pairs(&[("Kappa", "Shared")]));
+}
+
+/// Unbalanced parentheses around and inside lambdas are syntax errors, read
+/// before any element: the place is the 0-based character where the parser
+/// stopped, or the end.
+#[test]
+fn unbalanced_parentheses_around_and_inside_lambdas_are_syntax_errors() {
+    let missing = "Syntax error at end of $filter: expecting ')'.";
+    for filter in [
+        // The body's own parenthesis is never closed, so the lambda's is not.
+        "Components/any(c: (c/Level eq 0)",
+        // An opening parenthesis before the lambda.
+        "(Components/any(c: c/Level eq 0)",
+        // The outer lambda of two is never closed.
+        "Parents/any(p: p/Components/any(c: c/Name eq 'k1')",
+        // The lambda itself is never closed.
+        "Components/any(c: c/Level eq 0",
+    ] {
+        assert_refused(&filter_status(ITEMS, filter), 400, missing);
+    }
+    // One `)` too many after the lambda: `Components/any(` is 15 characters,
+    // `c: c/Level eq 0` takes 15 to 29, the lambda's `)` is at 30, the extra
+    // one at 31.
+    assert_refused(
+        &filter_status(ITEMS, "Components/any(c: c/Level eq 0))"),
+        400,
+        "Syntax error at position 31 in $filter: Expecting end of input.",
+    );
+    // After `and (Level eq 1)` (31 to 47) the extra `)` is at 48.
+    assert_refused(
+        &filter_status(ITEMS, "Components/any(c: c/Level eq 0) and (Level eq 1))"),
+        400,
+        "Syntax error at position 48 in $filter: Expecting end of input.",
+    );
+    // Behind a false `and` too: syntax is read whole first.
+    assert_refused(&filter_status(ITEMS, "Level gt 10 and (Components/any(c: c/Level eq 0)"), 400, missing);
+}
+
+/// `in` with an empty list or a list of one is refused as `in` with more:
+/// the parser stops at the word.
+#[test]
+fn in_with_an_empty_or_one_item_list_is_refused_at_the_word() {
+    for filter in ["Name in ()", "Name in ('k1')", "Name in ( )"] {
+        assert_refused(
+            &filter_status(ITEMS, filter),
+            400,
+            "Syntax error at position 5 in $filter: Expecting end of input.",
+        );
+    }
+    // Inside a lambda (`in` at 25) the lambda's `)` is wanted there.
+    for filter in ["Components/any(c: c/Name in ())", "Components/any(c: c/Name in ('k1'))"] {
+        assert_refused(&filter_status(ITEMS, filter), 400, "Syntax error at position 25 in $filter: expecting ')'.");
+    }
+}
+
+/// A property the variable's type does not have, inside a lambda body, is
+/// refused: where the body is reached and, as a name resolved against the
+/// type, where nothing reaches it.
+#[test]
+fn a_property_inside_a_lambda_body_that_is_not_there_is_refused() {
+    for filter in [
+        // Reached at Root Sum.
+        "Components/any(c: c/Colour eq 'red')",
+        // Reached in the inner body at k1 (under Kappa).
+        "Parents/any(p: p/Components/any(c: c/Bogus eq 1))",
+        // No level is above 10: `and` stops before the lambda.
+        "Level gt 10 and Components/any(c: c/Bogus eq 1)",
+        // Orphan Total has no components: the body is never evaluated.
+        "Name eq 'Orphan Total' and Components/all(c: c/Bogus eq 1)",
+    ] {
+        let r = filter_status(ITEMS, filter);
+        assert_eq!(r.status, 400, "{filter}: {}", r.text);
+        assert_eq!(r.code(), "278", "{filter}: {}", r.text);
+    }
+}
+
+/// A lambda variable means nothing outside its lambda: at the top level it
+/// is a property the element does not have, and an inner variable used in
+/// the outer body after the inner lambda has closed is refused where
+/// reached.
+#[test]
+fn a_lambda_variable_used_outside_its_lambda_is_refused() {
+    for filter in [
+        // At the top level, after the lambda, reached at Kappa.
+        "Components/any(c: c/Level eq 0) and c/Name eq 'k1'",
+        // At the top level where nothing reaches it.
+        "Level gt 10 and Components/any(c: true) and c/Name eq 'k1'",
+        // In the outer body after the inner lambda, reached at k1 (Kappa has
+        // a leaf).
+        "Parents/any(p: p/Components/any(c: c/Level eq 0) and c/Name eq 'k1')",
+    ] {
+        let r = filter_status(ITEMS, filter);
+        assert_eq!(r.status, 400, "{filter}: {}", r.text);
+        assert_eq!(r.code(), "278", "{filter}: {}", r.text);
+    }
+    // In scope the same names answer: Kappa and Offset Pair have k1.
+    assert_eq!(filtered(ITEMS, "Components/any(c: c/Level eq 0 and c/Name eq 'k1')"), ["Kappa", "Offset Pair"]);
 }

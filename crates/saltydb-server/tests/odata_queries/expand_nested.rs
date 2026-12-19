@@ -7,9 +7,7 @@
 //! fixture's table (`odata_common`); the rules on elements were checked
 //! against the reference server on a mirror of `QxItem`'s structure.
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 use serde_json::{json, Value};
 
 /// The entities of `v[key]` (an expanded collection).
@@ -600,4 +598,149 @@ fn a_user_sees_in_expansions_only_the_elements_given_to_the_groups() {
     let edges = list(&body, "Edges");
     assert_eq!(edges.len(), 1);
     assert_eq!((&edges[0]["ComponentName"], &edges[0]["Weight"]), (&json!("l1"), &json!(-1)));
+}
+
+/// `$levels=max` inside an expansion is passed over with a lambda `$filter`
+/// beside it, at two levels: each level is filtered and nothing deeper is
+/// expanded.
+#[test]
+fn levels_max_beside_a_lambda_filter_is_passed_over_at_each_level() {
+    // Root Sum's components (Kappa, Lambda, loose) with a consolidated
+    // component: Lambda (Deep).
+    let body = ok(&format!(
+        "{ITEMS}('Root Sum')?$select=Name&$expand=Components($levels=max;$select=Name;\
+         $filter=Components/any(c: c/Type eq 3))"
+    ));
+    assert_eq!(names_of(&body, "Components"), ["Lambda"]);
+    assert!(entry(&body, "Components", "Lambda").get("Components").is_none(), "{body}");
+    // Two levels: the consolidated components (Kappa, Lambda), each with its
+    // components that have none: Kappa's k1, k2, Shared; Lambda's l1, Shared
+    // (Deep has Deeper).
+    let body = ok(&format!(
+        "{ITEMS}('Root Sum')?$select=Name&$expand=Components($levels=max;$select=Name;$filter=Type eq 3;\
+         $expand=Components($levels=max;$select=Name;$filter=not Components/any()))"
+    ));
+    assert_eq!(names_of(&body, "Components"), ["Kappa", "Lambda"]);
+    assert_eq!(names_of(entry(&body, "Components", "Kappa"), "Components"), ["k1", "k2", "Shared"]);
+    assert_eq!(names_of(entry(&body, "Components", "Lambda"), "Components"), ["l1", "Shared"]);
+}
+
+/// A lambda filter at the top level picks the elements; each one's
+/// expansion orders, pages and counts its own components.
+#[test]
+fn an_ordered_page_inside_an_expansion_under_a_lambda_filter_at_the_top() {
+    // Elements with a component that has a Color: Root Sum (Kappa), Kappa
+    // (k1, k2, Shared), Lambda (l1, Shared), Deeper (bottom), Offset Pair
+    // (k1, l1), in Index order.
+    let body = ok(&format!(
+        "{ITEMS}?$select=Name&$filter=Components/any(c: c/Attributes/Color ne null)\
+         &$expand=Components($select=Name;$orderby=Name desc;$top=2)"
+    ));
+    assert_eq!(names(&body), ["Root Sum", "Kappa", "Lambda", "Deeper", "Offset Pair"]);
+    // Names by code point, upper case first, reversed, two of each:
+    // Root Sum loose, Lambda (of Kappa, Lambda, loose); Kappa k2, k1 (of
+    // Shared, k1, k2); Lambda l1, Shared (of Deep, Shared, l1); Deeper
+    // bottom; Offset Pair l1, k1.
+    let pages: Vec<Vec<String>> = body["value"].as_array().unwrap().iter().map(|e| names_of(e, "Components")).collect();
+    assert_eq!(
+        pages,
+        [
+            strs(&["loose", "Lambda"]),
+            strs(&["k2", "k1"]),
+            strs(&["l1", "Shared"]),
+            strs(&["bottom"]),
+            strs(&["l1", "k1"])
+        ]
+    );
+    // An order brings the count of every component, not of the page.
+    assert_eq!(field(&body, "Components@odata.count"), [json!(3), json!(3), json!(3), json!(1), json!(2)]);
+    // Skipping past the page leaves only Root Sum, Kappa and Lambda with a
+    // third component: Kappa, Shared, Deep.
+    let body = ok(&format!(
+        "{ITEMS}?$select=Name&$filter=Components/any(c: c/Attributes/Color ne null)\
+         &$expand=Components($select=Name;$orderby=Name desc;$skip=2;$top=2)"
+    ));
+    let pages: Vec<Vec<String>> = body["value"].as_array().unwrap().iter().map(|e| names_of(e, "Components")).collect();
+    assert_eq!(pages, [strs(&["Kappa"]), strs(&["Shared"]), strs(&["Deep"]), vec![], vec![]]);
+}
+
+/// `$count` with `$filter` at two levels of expansion counts the matches of
+/// each level under each entity, also where `$top` shortens the page.
+#[test]
+fn counts_with_filters_at_two_levels_of_expansion() {
+    // Root Sum's consolidated components: Kappa, Lambda (2). Under Kappa,
+    // consolidated or Score above 2: k1 (3), Shared (2.5), not k2 (-2): 2.
+    // Under Lambda: l1 (10), Shared, Deep (consolidated): 3.
+    let body = ok(&format!(
+        "{ITEMS}('Root Sum')?$select=Name&$expand=Components($select=Name;$filter=Type eq 3;$count=true;\
+         $expand=Components($select=Name;$filter=Type eq 3 or Attributes/Score gt 2;$count=true))"
+    ));
+    assert_eq!(names_of(&body, "Components"), ["Kappa", "Lambda"]);
+    assert_eq!(body["Components@odata.count"], 2);
+    let kappa = entry(&body, "Components", "Kappa");
+    assert_eq!(names_of(kappa, "Components"), ["k1", "Shared"]);
+    assert_eq!(kappa["Components@odata.count"], 2);
+    let lambda = entry(&body, "Components", "Lambda");
+    assert_eq!(names_of(lambda, "Components"), ["l1", "Shared", "Deep"]);
+    assert_eq!(lambda["Components@odata.count"], 3);
+    // A page of one at the inner level: the counts stay 2 and 3.
+    let body = ok(&format!(
+        "{ITEMS}('Root Sum')?$select=Name&$expand=Components($select=Name;$filter=Type eq 3;$count=true;\
+         $expand=Components($select=Name;$filter=Type eq 3 or Attributes/Score gt 2;$count=true;$top=1))"
+    ));
+    let kappa = entry(&body, "Components", "Kappa");
+    assert_eq!(names_of(kappa, "Components"), ["k1"]);
+    assert_eq!(kappa["Components@odata.count"], 2);
+    let lambda = entry(&body, "Components", "Lambda");
+    assert_eq!(names_of(lambda, "Components"), ["l1"]);
+    assert_eq!(lambda["Components@odata.count"], 3);
+    // A third level counted alone: Deep's components (Deeper: 1).
+    let body = ok(&format!(
+        "{ITEMS}('Root Sum')?$select=Name&$expand=Components($select=Name;$filter=Name eq 'Lambda';\
+         $expand=Components($select=Name;$filter=Type eq 3;$expand=Components/$count))"
+    ));
+    let deep = entry(entry(&body, "Components", "Lambda"), "Components", "Deep");
+    assert_eq!(deep["Components@odata.count"], 1);
+    assert!(deep.get("Components").is_none(), "{deep}");
+}
+
+/// Negated lambdas at the top level and lambdas mixed with `not` and `or`
+/// in the expansion's filter.
+#[test]
+fn negated_lambdas_at_the_top_and_mixed_logic_inside_the_expansion() {
+    // Consolidations whose components are not all numeric: Root Sum (Kappa,
+    // Lambda), Lambda (Deep), Deep (Deeper). Orphan Total has none (`all`
+    // holds), Kappa, Deeper and Offset Pair have only leaves.
+    // Their components that are not numeric or sit under Offset Pair too:
+    // Root Sum Kappa, Lambda (not loose); Lambda l1 (under Offset Pair),
+    // Deep (not Shared); Deep Deeper.
+    let body = ok(&format!(
+        "{ITEMS}?$select=Name&$filter=Type eq 3 and not Components/all(c: c/Type eq 1)\
+         &$expand=Components($select=Name;$filter=not (Type eq 1) or Parents/any(p: p/Name eq 'Offset Pair'))"
+    ));
+    assert_eq!(names(&body), ["Root Sum", "Lambda", "Deep"]);
+    let pages: Vec<Vec<String>> = body["value"].as_array().unwrap().iter().map(|e| names_of(e, "Components")).collect();
+    assert_eq!(pages, [strs(&["Kappa", "Lambda"]), strs(&["l1", "Deep"]), strs(&["Deeper"])]);
+}
+
+/// A literal with a doubled apostrophe inside a lambda at the top level and
+/// inside an expansion's filter (where `;` and `)` also split options).
+#[test]
+fn doubled_apostrophes_in_a_top_lambda_and_an_expansion_filter() {
+    // Shared's Code is `it's shared`; its parents are Kappa and Lambda.
+    let body = ok(&format!(
+        "{ITEMS}?$select=Name&$filter=Components/any(c: c/Attributes/Code eq 'it''s shared')\
+         &$expand=Components($select=Name;$filter=Attributes/Code eq 'it''s shared' or Name eq 'a;b)')"
+    ));
+    assert_eq!(names(&body), ["Kappa", "Lambda"]);
+    for parent in body["value"].as_array().unwrap() {
+        assert_eq!(names_of(parent, "Components"), ["Shared"], "{parent}");
+    }
+    // The same literal inside a lambda in the expansion: Root Sum's
+    // components with Shared among theirs.
+    let body = ok(&format!(
+        "{ITEMS}('Root Sum')?$select=Name&$expand=Components($select=Name;\
+         $filter=Components/any(c: c/Attributes/Code eq 'it''s shared'))"
+    ));
+    assert_eq!(names_of(&body, "Components"), ["Kappa", "Lambda"]);
 }

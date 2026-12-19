@@ -4,9 +4,7 @@
 //! `odata_common`. Every expectation is worked out by hand from the
 //! fixture's tables (`Index`, `Level`, `Score`, `Days`, weights, cells).
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 use serde_json::{json, Value};
 
 /// A filter over `collection` that must be refused: 400, code 278; the

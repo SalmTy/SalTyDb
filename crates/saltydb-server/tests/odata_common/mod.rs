@@ -1,7 +1,8 @@
-//! One rich, deliberately tricky model for the `odata_*` test binaries,
-//! built through the REST API once per binary (a server shared by every test
-//! of the binary through a `OnceLock`; the tests only read it). Each binary
-//! includes this file with `mod odata_common;`.
+//! One rich, deliberately tricky model for the `odata_predicates` and
+//! `odata_queries` test binaries, built through the REST API once per binary
+//! (a server shared by every test of the binary through a `OnceLock`; the
+//! tests only read it). Each binary includes this file with
+//! `#[path = "../odata_common/mod.rs"] mod odata_common;`.
 //!
 //! Every name here is invented. Security is on (basic sign-in): `get` asks
 //! as the administrator, `get_as` as one of the users below (password `pw`).

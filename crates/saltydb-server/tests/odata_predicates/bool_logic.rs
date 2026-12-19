@@ -4,9 +4,7 @@
 //! and groups. Every expected answer is worked out by hand from the fixture's
 //! tables (the comment above each assertion says which elements qualify).
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 use serde_json::{json, Value};
 
 /// The members of `QxItem`'s default hierarchy (a collection path).
@@ -307,7 +305,7 @@ fn case_sensitive_or_chains_miss_the_trailing_space() {
 /// arithmetic on an unset Score (`null add 1`), which is refused where it is
 /// worked out, here and on the reference server alike. (A property that is
 /// not there is a different case: the reference refuses it before
-/// evaluating; see odata_errors_security.)
+/// evaluating; see odata_queries::errors_security.)
 #[test]
 fn short_circuit_hides_errors_only_where_it_stops_early() {
     let bad = "Attributes/Score add 1 gt 0";
@@ -401,7 +399,7 @@ fn booleans_compare_with_booleans() {
     assert_eq!(filtered(ITEMS, "false eq (Level gt 0)"), level0);
     // A boolean is not a number: nothing equals 1. (The reference server
     // compares it as 0 or 1 here; a one-sided quirk not copied, see
-    // odata_arithmetic_types.)
+    // arithmetic_types.)
     assert_eq!(filtered(ITEMS, "(Level eq 0) eq 1"), Vec::<String>::new());
     // Boolean comparisons of lambdas: has a parent, has no components.
     assert_eq!(
@@ -748,5 +746,40 @@ fn boolean_logic_inside_nested_expansions() {
             json!(["Lambda", [["l1", []], ["Shared", []]]]),
             json!(["Deep", [["Deeper", ["bottom"]]]]),
         ]
+    );
+}
+
+/// `null` on both sides of a comparison, directly and through booleans and
+/// functions: two unset attributes are equal, two null tests compare as
+/// booleans.
+#[test]
+fn null_on_both_sides_compares_equal_and_null_tests_compare_as_booleans() {
+    // Color unset exactly where Score is unset, except Kappa (Color set,
+    // Score unset) and Lambda (Color unset, Score set).
+    assert_eq!(
+        filtered(ITEMS, "(Attributes/Color eq null) eq (Attributes/Score eq null)"),
+        all_but(&["Kappa", "Lambda"])
+    );
+    assert_eq!(filtered(ITEMS, "(Attributes/Color eq null) ne (Attributes/Score eq null)"), ["Kappa", "Lambda"]);
+    // concat of an unset side is null: null where Color or Flag is unset,
+    // so all but the five with both (Kappa, k1, k2, Shared, bottom).
+    assert_eq!(
+        filtered(ITEMS, "concat(Attributes/Color,Attributes/Flag) eq null"),
+        all_but(&["Kappa", "k1", "k2", "Shared", "bottom"])
+    );
+    // A null against a null from another attribute: Score and Color both
+    // unset (the 18 unset scores but Kappa) or equal (never: a number and a
+    // text).
+    assert_eq!(
+        filtered(ITEMS, "Attributes/Score eq Attributes/Color"),
+        all_but(&["Kappa", "k1", "k2", "Shared", "Lambda", "l1", "bottom", "O'Brien", UNICODE])
+    );
+    // Inside a lambda, a component's Flag against the element's: an element
+    // without a Flag with a component without one (Root Sum: Lambda, loose;
+    // Lambda: l1; Deep: Deeper; Offset Pair: l1), or with the Flag of a
+    // component (Kappa Y: k1 Y). Deeper (unset) has only bottom (N).
+    assert_eq!(
+        filtered(ITEMS, "Components/any(c: c/Attributes/Flag eq Attributes/Flag)"),
+        ["Root Sum", "Kappa", "Lambda", "Deep", "Offset Pair"]
     );
 }

@@ -3,9 +3,7 @@
 //! `/$count`) with filters, inside `$expand` and for a restricted user, on
 //! the shared model of `odata_common`.
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 use serde_json::Value;
 
 /// The `Name`s of a collection under the given query options (without the
@@ -769,4 +767,27 @@ fn an_unknown_order_key_is_refused_even_when_nothing_matches() {
     assert_eq!((r.status, r.code()), (400, "278"));
     let r = get_reply(&format!("{ITEMS}?$select=Name&$filter=Level gt 4&$orderby=Name,NoSuchThing desc&$top=1"));
     assert_eq!((r.status, r.code()), (400, "278"));
+}
+
+/// Under a lambda filter, a lambda key descending then the name, paged:
+/// the pages join up to the whole order and each carries the full count.
+#[test]
+fn pages_ordered_by_a_lambda_key_under_a_lambda_filter() {
+    // The ten with a consolidated parent (every parent is one): Kappa, k1,
+    // k2, Shared, Lambda, l1, Deep, Deeper, bottom, loose. Under Offset Pair
+    // (true, first descending): k1, l1; then the rest by code point, upper
+    // case first and `Deep` before `Deeper`.
+    let options = "$filter=Parents/any(p: p/Type eq 3)&$orderby=Parents/any(p: p/Name eq 'Offset Pair') desc,Name";
+    let whole = strs(&["k1", "l1", "Deep", "Deeper", "Kappa", "Lambda", "Shared", "bottom", "k2", "loose"]);
+    assert_eq!(ordered(ITEMS, options), whole);
+    let mut joined = Vec::new();
+    for skip in [0, 4, 8] {
+        let body = ok(&format!("{ITEMS}?$select=Name&{options}&$skip={skip}&$top=4&$count=true"));
+        assert_eq!(count(&body), Some(10), "skip {skip}");
+        joined.extend(names(&body));
+    }
+    assert_eq!(joined, whole);
+    // Ascending: false first, so k1 and l1 come last.
+    let ascending = "$filter=Parents/any(p: p/Type eq 3)&$orderby=Parents/any(p: p/Name eq 'Offset Pair'),Name&$top=3";
+    assert_eq!(ordered(ITEMS, &format!("{ascending}&$skip=7")), ["loose", "k1", "l1"]);
 }

@@ -6,9 +6,7 @@
 //! `odata_common`; the comment above each assertion says which elements
 //! qualify and why.
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 use serde_json::Value;
 
 /// The `Name`s of a navigation property's items in an expanded entity.

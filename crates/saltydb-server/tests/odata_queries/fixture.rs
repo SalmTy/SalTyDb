@@ -1,9 +1,7 @@
 //! The shared OData fixture (`odata_common`) builds and holds what its
 //! table says.
 
-mod odata_common;
-
-use odata_common::*;
+use crate::odata_common::*;
 use serde_json::{json, Value};
 
 /// The elements of `QxItem`, in their order, with the types, levels and
