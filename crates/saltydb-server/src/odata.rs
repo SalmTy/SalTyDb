@@ -51,8 +51,9 @@ fn bad(msg: impl Into<String>) -> ODataError {
     ODataError::BadRequest(msg.into())
 }
 
-/// Percent-decodes a URL component (`+` is left alone in paths).
-pub fn percent_decode(s: &str, plus_is_space: bool) -> Result<String, ODataError> {
+/// Percent-decodes a URL component (a `+` is a plus: RFC 3986 has no
+/// `+` for a space, nor has OData's URL grammar).
+pub fn percent_decode(s: &str) -> Result<String, ODataError> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -67,10 +68,6 @@ pub fn percent_decode(s: &str, plus_is_space: bool) -> Result<String, ODataError
                 let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
                 out.push(digit(hex[0]) << 4 | digit(hex[1]));
                 i += 3;
-            }
-            b'+' if plus_is_space => {
-                out.push(b' ');
-                i += 1;
             }
             b => {
                 out.push(b);
@@ -212,13 +209,15 @@ impl QueryOptions {
         if let Some(raw) = raw {
             for pair in raw.split('&').filter(|p| !p.is_empty()) {
                 let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                let k = percent_decode(k, true)?;
+                // (A `+` is a plus, as RFC 3986 and the reference server read
+                // it: a URL's query is not a form.)
+                let k = percent_decode(k)?;
                 // (A system query option the service does not have, or one
                 // written in another case, is refused, as on the reference server.)
                 if k.starts_with('$') && !SYSTEM_OPTIONS.contains(&k.as_str()) {
                     return Err(bad(format!("The query parameter '{k}' is not supported.")));
                 }
-                params.insert(k, percent_decode(v, true)?);
+                params.insert(k, percent_decode(v)?);
             }
         }
         let opts = Self::from_map(|k| params.get(k).map(String::as_str), 0)?;
@@ -331,9 +330,9 @@ fn parse_expand(s: &str, depth: usize) -> Result<Vec<ExpandItem>, ODataError> {
 mod tests {
     #[test]
     fn percent_escapes_are_two_hex_digits() {
-        assert_eq!(percent_decode("a%20b%2Fc%c3%a9", false).unwrap(), "a b/cé");
+        assert_eq!(percent_decode("a%20b+c%2Fc%c3%a9").unwrap(), "a b+c/cé");
         for bad in ["%+A", "%-1", "%G0", "%2", "% 2"] {
-            assert!(percent_decode(bad, false).is_err(), "{bad}");
+            assert!(percent_decode(bad).is_err(), "{bad}");
         }
     }
 

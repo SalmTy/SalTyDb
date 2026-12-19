@@ -290,9 +290,8 @@ fn a_raw_ampersand_ends_the_option() {
 /// A raw `+` in a URI is a plus (RFC 3986; OData's URL grammar has no
 /// `+` for a space), and so the reference server reads it: `Name eq 'a+b'`
 /// sent raw finds `a+b` there, `x+or+y` finds nothing and `Level+eq+4` is
-/// refused (400, code 278). Here the query is form-decoded: `+` is a space.
+/// refused (400, code 278).
 #[test]
-#[ignore = "bug: a raw '+' in a query option is read as a space; the reference server and RFC 3986 read it as '+'"]
 fn a_raw_plus_is_a_plus() {
     assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&$filter=Name eq 'a+b'"))), ["a+b"]);
     assert_eq!(names(&ok(&format!("{ITEMS}?$select=Name&$filter=Name eq 'x+or+y'"))), Vec::<String>::new());
