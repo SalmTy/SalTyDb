@@ -161,7 +161,6 @@ fn substring_clamps_its_bounds_and_refuses_a_start_that_is_not_a_number() {
 /// as on the reference server (`substring(Name,-3,2) eq ''` holds for every
 /// element there; `substring(Name,-1) eq '1'` for none).
 #[test]
-#[ignore = "bug: substring with a negative start counts from 0; the reference server gives '' and no difference is documented"]
 fn a_negative_substring_start_gives_the_empty_text() {
     assert_eq!(matches("substring(Name,-3,2) eq '' and substring(Name,-1) eq ''"), 26);
     assert_eq!(filtered(ITEMS, "substring(Name,-3,2) eq 'k_'"), Vec::<String>::new());

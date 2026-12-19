@@ -739,8 +739,13 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
             let Val::Num(start) = a[1] else {
                 return Err(InvalidRequest);
             };
+            // (A start before the first character gives the empty text, as
+            // on the reference server.)
+            if start < 0.0 {
+                return Ok(Val::Str(String::new()));
+            }
             let chars: Vec<char> = x.chars().collect();
-            let start = (start.max(0.0) as usize).min(chars.len());
+            let start = (start as usize).min(chars.len());
             let end = match a.get(2) {
                 Some(Val::Num(n)) => start.saturating_add(n.max(0.0) as usize).min(chars.len()),
                 Some(_) => return Err(InvalidRequest),
@@ -849,7 +854,7 @@ mod tests {
         let t = T(json!({"Name": "January"}), vec![]);
         assert!(ev("substring(Name,1,1e300) eq 'anuary'", &t));
         assert!(ev("substring(Name,1e300) eq ''", &t));
-        assert!(ev("substring(Name,-5,3) eq 'Jan'", &t));
+        assert!(ev("substring(Name,-5,3) eq ''", &t));
         assert!(ev("substring(Name,3,-1) eq ''", &t));
     }
 
