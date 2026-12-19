@@ -4,7 +4,17 @@
 //! and the other way round, `$count` and `any()` inside a body, lambdas from
 //! one entity set into another, edges, element security, and lambdas over
 //! empty collections at depth. Every expectation is worked out by hand from
-//! the fixture's table (see `odata_common/mod.rs`).
+//! the fixture's table (see `odata_common/mod.rs`) and the answers not
+//! about names, shadowing or single-valued navigations were checked against
+//! the reference server on a mirror of the hierarchy.
+//!
+//! Where the reference server refuses and this server answers (supersets):
+//! a lambda variable declared again inside a nested lambda (400, "A lambda
+//! variable with name ... has already been declared."; here the inner one
+//! shadows the outer), a property without a variable inside a lambda body
+//! (400, "Unqualified property in lambda expression."; here the element
+//! filtered, as `$it`), and lambdas over single-valued navigations (501).
+//! OData 4.01 forbids none of the first two.
 
 mod odata_common;
 
@@ -35,6 +45,9 @@ fn a_grandparent_is_found_whether_or_not_the_inner_variable_shadows_the_outer() 
     // Shadowed: `p/Name eq 'Kappa'` asks of the grandparent, and Kappa is
     // nobody's grandparent (its children are leaves).
     assert_eq!(filtered(ITEMS, "Parents/any(p: p/Parents/any(p: p/Name eq 'Kappa'))"), Vec::<String>::new());
+    // Named apart, `p/Name` inside the inner body is the parent: Kappa's
+    // children (Kappa has a parent).
+    assert_eq!(filtered(ITEMS, "Parents/any(p: p/Parents/any(g: p/Name eq 'Kappa'))"), strs(&["k1", "k2", "Shared"]));
     // Not shadowed: the parent is Kappa (k1, k2, Shared all have Root Sum
     // two up).
     assert_eq!(
@@ -141,6 +154,11 @@ fn lambdas_three_and_four_deep_follow_the_ragged_branch() {
     assert_eq!(
         filtered(ITEMS, "Parents/any(a: a/Parents/any(b: b/Parents/any(c: c/Parents/any(d: d/Name eq 'Root Sum'))))"),
         strs(&["bottom"])
+    );
+    // Four down to anything: Root Sum > Lambda > Deep > Deeper > bottom.
+    assert_eq!(
+        filtered(ITEMS, "Components/any(a: a/Components/any(b: b/Components/any(c: c/Components/any())))"),
+        strs(&["Root Sum"])
     );
     // Five down: nothing is that deep.
     assert_eq!(
@@ -333,10 +351,18 @@ fn a_lambda_over_two_steps_from_a_variable_is_refused_where_it_is_evaluated() {
         filtered(ITEMS, "Name eq 'Orphan Total' and Parents/any(p: p/Parents/Components/any(c: c/Name eq 'k1'))"),
         Vec::<String>::new()
     );
+    // (Negated, Orphan Total is kept: the filter was answered, not dropped.)
+    assert_eq!(
+        filtered(ITEMS, "Name eq 'Orphan Total' and not Parents/any(p: p/Parents/Components/any(c: c/Name eq 'k1'))"),
+        strs(&["Orphan Total"])
+    );
     // ... but under k1 (two parents) it is.
     let r = filter_status(ITEMS, "Name eq 'k1' and Parents/any(p: p/Parents/Components/any(c: c/Name eq 'k1'))");
     assert_eq!(r.status, 400, "{}", r.text);
     assert_eq!(r.code(), "278");
+    assert_eq!(r.message(), "The request is not valid.");
+    // (The reference server refuses it too, with 501 "Bound functions are
+    // not currently supported.": its parser takes the path for a function.)
 }
 
 /// `and`, `or` and `not` inside the innermost body, between bodies and
@@ -402,6 +428,10 @@ fn nested_lambdas_over_empty_collections_are_vacuously_true_or_false() {
         filtered(ITEMS, "Name eq 'Orphan Total' and Components/any(c: c/Components/all(g: true))"),
         Vec::<String>::new()
     );
+    assert_eq!(
+        filtered(ITEMS, "Name eq 'Orphan Total' and not Components/any(c: c/Components/all(g: true))"),
+        strs(&["Orphan Total"])
+    );
     // A child without children (`all(false)` holds only over none): Root Sum
     // (loose), Kappa, Lambda (l1), Deeper (bottom), Offset Pair; not Deep
     // (Deeper has bottom).
@@ -449,6 +479,11 @@ fn a_single_valued_navigation_inside_a_lambda_is_a_collection_of_one() {
     );
     // `all` over a collection of one that fails: nobody.
     assert_eq!(filtered(ITEMS, "Hierarchy/all(h: h/Name eq 'Alt Path')"), Vec::<String>::new());
+    // ... and one that holds: every element of Alt Path.
+    assert_eq!(
+        filtered(ALT_ITEMS, "Hierarchy/all(h: h/Name eq 'Alt Path')"),
+        strs(&["Alt Root", "k1", "l1", "Shared", "alt only"])
+    );
 }
 
 /// Element security hides parents and children inside lambdas too.
@@ -474,4 +509,23 @@ fn hidden_elements_are_left_out_of_nested_lambdas() {
         strs(&["Root Sum", "Kappa", "k1", "k2", "Shared", "loose", "O'Brien"])
     );
     assert_eq!(filtered(ITEMS, filter), items_except(&["Kappa", "Lambda", "Offset Pair"]));
+}
+
+/// A lambda variable named like a property takes precedence over it (OData
+/// 4.01, lambda operators), at every level.
+#[test]
+fn a_lambda_variable_named_like_a_property_is_the_variable() {
+    // `Name/Level`: the child's level. A leaf child: Root Sum (loose),
+    // Kappa (k1), Lambda (l1), Deeper (bottom), Offset Pair (k1); not Deep
+    // (Deeper is consolidated).
+    assert_eq!(
+        filtered(ITEMS, "Components/any(Name: Name/Level eq 0)"),
+        strs(&["Root Sum", "Kappa", "Lambda", "Deeper", "Offset Pair"])
+    );
+    // Nested: a parent (`Name`) with a child (`Level`) named k2: Kappa's
+    // children.
+    assert_eq!(
+        filtered(ITEMS, "Parents/any(Name: Name/Components/any(Level: Level/Name eq 'k2'))"),
+        strs(&["k1", "k2", "Shared"])
+    );
 }
