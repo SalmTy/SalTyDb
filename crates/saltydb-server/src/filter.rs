@@ -433,6 +433,26 @@ pub fn evaluate<T: Target>(e: &Expr, it: &T) -> Result<bool, InvalidRequest> {
     }
 }
 
+/// Every property path an expression names, each segment of it (lambda
+/// navigations and bodies included): what a filter or an order may read,
+/// known before it reads anything.
+pub fn paths(e: &Expr, f: &mut impl FnMut(&[String])) {
+    match e {
+        Expr::Lit(_) => {}
+        Expr::Path(p) => f(p),
+        Expr::Not(a) => paths(a, f),
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Cmp(_, a, b) | Expr::Arith(_, a, b) => {
+            paths(a, f);
+            paths(b, f);
+        }
+        Expr::Call(_, args) => args.iter().for_each(|a| paths(a, f)),
+        Expr::Lambda { nav, body, .. } => {
+            f(nav);
+            paths(body, f);
+        }
+    }
+}
+
 /// Evaluates an expression to a value (used by `$orderby`).
 pub fn evaluate_value<T: Target>(e: &Expr, it: &T) -> Result<Val, InvalidRequest> {
     let env = Env { it, vars: Vec::new() };

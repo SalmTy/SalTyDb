@@ -47,7 +47,7 @@ fn picklists_from_attributes_and_control_cube() {
             .unwrap()
             .cells
             .into_iter()
-            .map(|c| c.picklist.map(|p| *p))
+            .map(|c| c.picklist.map(|p| (*p).clone()))
             .collect::<Vec<_>>()
     };
     let s = |v: &[&str]| Some(v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
@@ -70,6 +70,24 @@ fn picklists_from_attributes_and_control_cube() {
     .unwrap();
     assert_eq!(run(&db)[3], s(&["x", "y"]));
     assert_eq!(run(&db)[0], s(&["Open", "Closed", "On Hold"]));
+
+    // One list for a definition, whichever source gives it and whichever
+    // cell: the control cube's for (A, Status) is the attribute's for B.
+    let coords = model.resolve(pc, &["A".into(), "Status".into(), "Value".into()]).unwrap();
+    db.execute(vec![Op::WriteCells {
+        cube: "}PickList_C".into(),
+        cells: vec![CellWrite { coords, value: "static:Open:Closed:On Hold".into() }],
+    }])
+    .unwrap();
+    let model = db.model();
+    let cube = model.cube("C").unwrap();
+    let sources = saltydb_core::picklist::Sources::new(&model, cube, &AllowAll).unwrap();
+    let at = |r: &str, m: &str| sources.at(&model.resolve(cube, &[r.into(), m.into()]).unwrap()).unwrap();
+    for m in ["Status", "Owner", "Region"] {
+        assert!(std::sync::Arc::ptr_eq(&at("A", m), &at("B", m)), "{m}");
+    }
+    assert!(!std::sync::Arc::ptr_eq(&at("A", "Status"), &at("A", "Owner")));
+    assert_eq!(*at("A", "Plain"), ["x", "y"]);
 }
 
 /// A cell put together from a result's columns is 80 bytes (a response

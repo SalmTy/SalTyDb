@@ -200,7 +200,8 @@ pub struct MdxOptions {
     /// it offers. Asking a rule set about each cell of a grid is work most
     /// requests never read the answer of (they show values): `false`
     /// leaves both out (`CellsetResult::flags_pending` says so), to be
-    /// filled in with `CellFlags` if they are asked for after all.
+    /// filled in with `RuleFlags` and `picklist::Sources` if they are asked
+    /// for after all.
     pub cell_flags: bool,
     /// A name that is no member, in a dimension elements of which may be
     /// hidden from the user, is what a hidden element's name is (no

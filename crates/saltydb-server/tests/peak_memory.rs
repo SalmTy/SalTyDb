@@ -531,6 +531,32 @@ fn a_page_of_a_filtered_or_ordered_collection_holds_the_page() {
     assert!(peaks[4] < peaks[5] + 100_000, "{peaks:?}");
 }
 
+/// A page of a cellset's cells, filtered or not, holds the page: the path
+/// to the cells listed a node of every cell (84 MB for a million) only to
+/// learn they are a collection.
+#[test]
+fn a_page_of_a_cellsets_cells_holds_the_page() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0, {[N].[N].Members} ON 1 FROM [C3]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX?$select=ID", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let cells = ELEMENTS * 2 * 100;
+    let page = format!("Cellsets('{id}')/Cells?$select=Ordinal&$top=100&$skip=10&$count=true");
+    let (_, v) = json_of("GET", api, &page, None);
+    assert_eq!((&v["@odata.count"], &v["value"][0]["Ordinal"]), (&json!(cells), &json!(10)), "{v}");
+    let filtered = format!("Cellsets('{id}')/Cells?$select=Ordinal&$filter=Ordinal ge 500000&$top=3&$count=true");
+    let (_, v) = json_of("GET", api, &filtered, None);
+    assert_eq!((&v["@odata.count"], &v["value"][2]["Ordinal"]), (&json!(cells - 500_000), &json!(500_002)), "{v}");
+    for path in [&page, &filtered] {
+        let ((status, _), peak) = least_peak(|| send("GET", api, path, None));
+        assert_eq!(status, 200, "{path}");
+        println!("{path}: peak {:.2} MB for {cells} cells", peak as f64 / MB);
+        assert!(peak < 4 << 20, "{path}: {peak} bytes held for {cells} cells");
+    }
+}
+
 /// The text of an answer.
 fn text_of(api: &str, path: &str) -> (u16, String) {
     let r = http::send("GET", &format!("{api}/{path}"), &[("Accept-Encoding", "identity")], None).unwrap();

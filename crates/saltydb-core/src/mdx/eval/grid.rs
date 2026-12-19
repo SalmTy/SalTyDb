@@ -453,7 +453,7 @@ impl<'a> Evaluator<'a> {
         // The cell of these coordinates and value: its number, its flags,
         // and its string and picklist if it has them (an empty string is
         // the flag alone).
-        type Made = (f64, u8, Option<String>, Option<Vec<String>>);
+        type Made = (f64, u8, Option<String>, Option<crate::picklist::List>);
         let cell = |ids: &[ElementId], got: Got<'_>| -> Result<Made> {
             let consolidated = kinds
                 .iter()
@@ -498,7 +498,7 @@ impl<'a> Evaluator<'a> {
         // What a stretch of the cells from `from` on is: written to its
         // part of each column; the strings and picklists it has are given
         // back with their cells' numbers.
-        type Beside = (Vec<(usize, String)>, Vec<(usize, Vec<String>)>);
+        type Beside = (Vec<(usize, String)>, Vec<(usize, crate::picklist::List)>);
         let fill = |from: usize, values: &mut [f64], flags: &mut [u8], coords: &mut [ElementId]| -> Result<Beside> {
             let mut beside: Beside = (Vec::new(), Vec::new());
             // (The places kept rise with the cells, so the values kept are
@@ -1085,7 +1085,7 @@ impl<'a> Evaluator<'a> {
         let mut len_col = vec![0u8; out_total];
         let mut fmt_col = if any_custom_fmt { vec![0u16; out_total] } else { Vec::new() };
 
-        type PartOut = (Vec<ElementId>, Vec<(usize, String)>, Vec<(usize, Vec<String>)>);
+        type PartOut = (Vec<ElementId>, Vec<(usize, String)>, Vec<(usize, crate::picklist::List)>);
         let model = self.model;
         let dims = &self.dims;
         let fill_part = |from: usize,
@@ -1098,7 +1098,7 @@ impl<'a> Evaluator<'a> {
             let count = values.len();
             let mut part_coords: Vec<ElementId> = Vec::with_capacity(count * n / 2);
             let mut part_strings: Vec<(usize, String)> = Vec::new();
-            let mut part_picklists: Vec<(usize, Vec<String>)> = Vec::new();
+            let mut part_picklists: Vec<(usize, crate::picklist::List)> = Vec::new();
             let mut pos = vec![0usize; kept.len()];
             if count > 0 {
                 let mut rem = from;
@@ -1362,7 +1362,7 @@ impl<'a> Evaluator<'a> {
             consolidated: consolidated && !string_cell,
             calculated,
             rule_derived,
-            picklist: picklist.map(Box::new),
+            picklist,
             format_string,
             hidden: false,
             restricted: false,

@@ -108,9 +108,7 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
     }
     if let Node::Cell(cs, _) = node {
         // (What the query left out of its cells, where it is shown.)
-        if crate::cellset::Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties) {
-            cs.complete_flags(model);
-        }
+        cs.complete_flags(model, crate::cellset::Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties));
     }
     // (A cell without a selection shows the cellset's own properties.)
     let own: Option<Vec<String>> = match (node, &opts.select) {
@@ -1063,6 +1061,25 @@ pub(super) fn pick_list(
     pick_items(model, items, opts, limit, count_all)
 }
 
+/// What the `$filter` and `$orderby` of `opts` read, of what a cellset's
+/// query left out of its cells (`Cellset::LAZY_PROPERTIES`): a filter on
+/// `Value` needs nothing worked out.
+pub(super) fn cell_needs(opts: &QueryOptions) -> crate::cellset::Need {
+    let mut need = crate::cellset::Need::NOTHING;
+    let mut add = |path: &[String]| {
+        for p in path {
+            need = need.and(crate::cellset::Need::of(p));
+        }
+    };
+    if let Some(f) = &opts.filter {
+        crate::filter::paths(f, &mut add);
+    }
+    for (e, _) in &opts.orderby {
+        crate::filter::paths(e, &mut add);
+    }
+    need
+}
+
 /// Applies `$filter` and `$orderby` to `items` as they come: the matches
 /// kept, and how many there are. With `limit` (see `page_end`) only the
 /// first that many are kept: without an order the first that many matches
@@ -1082,11 +1099,15 @@ pub(super) fn pick_items(
 ) -> R<(Vec<Node>, usize)> {
     let invalid = |_| bad_request("The request is not valid.");
     let mut items = items.into_iter().peekable();
-    // (Cells filtered or ordered by a property the query left out.)
+    // (Cells filtered or ordered by a property the query left out: what the
+    // filter and the order name of it, and only that, is worked out here,
+    // before the cells are held. Under the held read the pass takes no
+    // lock of the cells, the write that works a part out least of all: on
+    // one thread it would wait for the read it holds.)
     let cellset = match items.peek() {
         Some(Node::Cell(cs, _)) if opts.filter.is_some() || !opts.orderby.is_empty() => {
             let cs = cs.clone();
-            cs.complete_flags(model);
+            cs.complete_flags(model, cell_needs(opts));
             Some(cs)
         }
         _ => None,

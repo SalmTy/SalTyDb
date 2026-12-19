@@ -1191,8 +1191,9 @@ fn model_props(model: &Model, node: &Node, props: &mut Map<String, Value>) {
             );
         }
         Node::Cell(cs, i) if props.contains_key("HasDrillthrough") => {
-            let has =
-                cs.cells.read().get(*i).is_some_and(|c| has_drillthrough(model, cs, c.coords.as_deref(), c.hidden));
+            let cells = cs.cells.read();
+            let has = cells.view(*i).is_some_and(|c| has_drillthrough(model, cs, cells.coords(*i), c.hidden));
+            drop(cells);
             props.insert("HasDrillthrough".into(), has.into());
         }
         _ => {}
@@ -1202,7 +1203,7 @@ fn model_props(model: &Model, node: &Node, props: &mut Map<String, Value>) {
 /// Whether a cell of a cellset has a drill whose process exists and is allowed.
 fn has_drillthrough(model: &Model, cs: &crate::cellset::Cellset, coords: Option<&[ElementId]>, hidden: bool) -> bool {
     match (&cs.database, coords, model.cube(&cs.cube)) {
-        (None, Some(coords), Ok(cube)) => !crate::drill::allowed_scripts(model, cube, coords, hidden).is_empty(),
+        (None, Some(coords), Ok(cube)) => crate::drill::has_allowed_scripts(model, cube, coords, hidden),
         _ => false,
     }
 }
@@ -1334,12 +1335,15 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                     continue;
                 };
                 // The collections that can be huge are known to be
-                // collections without listing them.
+                // collections without listing them. (A cellset's cells
+                // were: a node and a share in the cellset for each of a
+                // million cells, 84 MB, for any request of a page of them.)
                 let large = matches!(
                     (n, canonical.to_ascii_lowercase().as_str()),
                     (Node::Hierarchy(..), "elements" | "edges")
                         | (Node::Level(..) | Node::Hierarchy(..), "members")
                         | (Node::Element(..), "components")
+                        | (Node::Cellset(..), "cells")
                 );
                 if large {
                     cur = Some(Target2::Collection { parent: Some(n.clone()), name: canonical.to_string() });

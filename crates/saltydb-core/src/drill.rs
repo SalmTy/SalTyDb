@@ -107,6 +107,12 @@ pub fn scripts(model: &Model, cube: &Cube, coords: &[ElementId]) -> Vec<Script> 
         .collect()
 }
 
+/// Whether a cell has a drill whose process exists (`scripts` is not
+/// empty): the first such drill answers, and no process's text is read.
+pub fn has_scripts(model: &Model, cube: &Cube, coords: &[ElementId]) -> bool {
+    names(model, cube, coords).iter().any(|name| model.process(&format!("{PROCESS_PREFIX}{name}")).is_ok())
+}
+
 /// The arguments of a drill process for a cell: the cube's name, then the
 /// cell's elements by dimension.
 pub fn arguments(

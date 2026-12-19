@@ -286,9 +286,9 @@ pub struct CellResult {
     /// Calculated by a cube rule.
     pub rule_derived: bool,
     /// Picklist values offered for the cell (few cells have one: a
-    /// pointer in each, not a vector's three words).
-    #[allow(clippy::box_collection)]
-    pub picklist: Option<Box<Vec<String>>>,
+    /// pointer in each, not a vector's three words; one list for the cells
+    /// given the same definition).
+    pub picklist: Option<crate::picklist::List>,
     pub format_string: Arc<str>,
     /// Security hides the cell from the user: it reads as empty, and its
     /// formatted value is empty too.
@@ -327,42 +327,28 @@ pub struct CellsetResult {
     pub flags_pending: bool,
 }
 
-/// Whether a rule gives a cell of a cube, and the cell's picklist: what
-/// `MdxOptions::cell_flags` leaves out, for the cells of one cube.
-pub struct CellFlags<'a> {
-    pub(super) model: &'a Model,
-    pub(super) cube: &'a Cube,
-    pub(super) dims: Vec<Arc<Dimension>>,
-    pub(super) compiled: Option<Arc<std::result::Result<crate::rules::Compiled, crate::rules::RuleError>>>,
-    pub(super) picklists: bool,
-    sources: Option<crate::picklist::Sources<'a>>,
+/// Whether a rule gives a cell of a cube: what `MdxOptions::cell_flags`
+/// leaves out of the cells of one cube, with their picklists (those are
+/// `crate::picklist::Sources`).
+pub struct RuleFlags<'a> {
+    model: &'a Model,
+    cube: &'a Cube,
+    dims: Vec<Arc<Dimension>>,
+    compiled: Arc<std::result::Result<crate::rules::Compiled, crate::rules::RuleError>>,
 }
 
-impl<'a> CellFlags<'a> {
-    /// The picklists as the user `filter` answers for may see them.
-    pub fn new(model: &'a Model, cube: &'a Cube, filter: &'a dyn super::MemberFilter) -> Result<Self> {
-        Ok(CellFlags {
-            model,
-            cube,
-            dims: model.cube_dimensions(cube)?,
-            compiled: model.compiled_rules(cube),
-            picklists: crate::picklist::has_sources(model, cube),
-            sources: crate::picklist::Sources::new(model, cube, filter),
-        })
+impl<'a> RuleFlags<'a> {
+    /// `None`: no rule gives a cell of the cube.
+    pub fn new(model: &'a Model, cube: &'a Cube) -> Result<Option<Self>> {
+        let Some(compiled) = model.compiled_rules(cube) else { return Ok(None) };
+        Ok(Some(RuleFlags { model, cube, dims: model.cube_dimensions(cube)?, compiled }))
     }
 
-    /// Whether any cell of the cube has either.
-    pub fn any(&self) -> bool {
-        self.compiled.is_some() || self.picklists
-    }
-
-    /// `(rule_derived, picklist)` of the cell at `ids`.
-    pub fn at(&self, ids: &[ElementId]) -> Result<(bool, Option<Vec<String>>)> {
-        let rule_derived = match self.compiled.as_ref().and_then(|c| c.as_ref().as_ref().ok()) {
-            Some(c) => crate::rules::applies(self.model, self.cube, c, &self.dims, ids)?,
-            None => false,
-        };
-        let picklist = self.sources.as_ref().and_then(|s| s.at(ids));
-        Ok((rule_derived, picklist))
+    /// Whether a rule gives the cell at `ids`.
+    pub fn at(&self, ids: &[ElementId]) -> Result<bool> {
+        match self.compiled.as_ref() {
+            Ok(c) => crate::rules::applies(self.model, self.cube, c, &self.dims, ids),
+            Err(_) => Ok(false),
+        }
     }
 }

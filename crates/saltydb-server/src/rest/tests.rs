@@ -348,7 +348,7 @@ pub(super) fn sample_cells() -> crate::cellset::Cells {
     out.push(hidden);
     let mut noted = n(2.5, "");
     noted.annotated = true;
-    noted.picklist = Some(Box::new(vec!["low".to_string(), "high".to_string()]));
+    noted.picklist = Some(std::sync::Arc::new(vec!["low".to_string(), "high".to_string()]));
     out.push(noted);
     out.into_iter().collect()
 }
@@ -433,6 +433,70 @@ fn a_cell_read_under_the_held_cells_never_takes_their_lock_again() {
     }
     assert_eq!(answers[4].0, Vec::<usize>::new(), "no cell of a cube not there has a drill");
     assert_eq!(answers[3].0.len(), cs.cells.read().len());
+}
+
+/// A filter or an order over the cells of a cellset whose query left out
+/// whether a rule gives each cell and their picklists works those parts
+/// out (a write of the cells) only before the pass holds the cells, never
+/// under it: on one thread the write would wait for the read it holds.
+/// Here every part stays pending (the cube is not there), so every reader
+/// that works one out takes the write lock, and writers keep queueing on
+/// the cells throughout.
+#[test]
+fn a_filter_works_out_what_the_query_left_out_before_it_holds_the_cells() {
+    let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
+    let cs = store.insert("u", None, "Nowhere".into(), Vec::new(), sample_cells(), None, true);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (cs, stop) = (cs.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(cs.cells.write());
+                std::thread::yield_now();
+            }
+        })
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let picked_cs = cs.clone();
+    std::thread::spawn(move || {
+        let model = Model::default();
+        let cases = [
+            (Some("RuleDerived eq true"), None),
+            (Some("HasPicklist eq true"), None),
+            (Some("Updateable eq 258 or PicklistValues eq null"), None),
+            (Some("Value gt 0"), Some("HasPicklist")),
+            (None, Some("RuleDerived")),
+        ];
+        let mut found = Vec::new();
+        for (f, o) in cases {
+            for _ in 0..50 {
+                let opts = QueryOptions {
+                    filter: f.map(|f| filter::parse(f).unwrap()),
+                    orderby: o.map(|o| vec![(filter::parse(o).unwrap(), true)]).unwrap_or_default(),
+                    ..QueryOptions::default()
+                };
+                let items = (0..picked_cs.cells.read().len()).map(|i| Node::Cell(picked_cs.clone(), i));
+                let (kept, matched) = render::pick_items(&model, items, &opts, None, true).ok().unwrap();
+                found.push((kept.len(), matched));
+            }
+        }
+        let _ = tx.send(found);
+    });
+    let found = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a filter worked out what the query left out under the cells it held");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    assert_eq!(found.len(), 250);
+    // (What each case keeps, as the cells show it.)
+    let cells = sample_cells();
+    let n = cells.len();
+    let rule_derived = (0..n).filter(|&i| cells.view(i).is_some_and(|c| c.calculated || c.rule_derived)).count();
+    let picklists = (0..n).filter(|&i| cells.view(i).is_some_and(|c| c.picklist.is_some())).count();
+    assert!(rule_derived > 0 && picklists > 0);
+    assert_eq!(found[0], (rule_derived, rule_derived));
+    assert_eq!(found[50], (picklists, picklists));
+    assert_eq!(found[200], (n, n));
 }
 
 /// Whether a cell rendered whole (as JSON) passes a filter.

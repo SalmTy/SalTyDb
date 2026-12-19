@@ -100,6 +100,27 @@ pub(crate) fn allowed_scripts(
     scripts.into_iter().filter(|s| may_run(model, &p, &format!("{}{}", drill::PROCESS_PREFIX, s.name))).collect()
 }
 
+/// Whether `allowed_scripts` is not empty, by the same checks, without
+/// making the list: a cell with no drill whose process exists
+/// (`drill::has_scripts`, which reads no process's text) answers before
+/// any security lookup.
+pub(crate) fn has_allowed_scripts(
+    model: &saltydb_core::Model,
+    cube: &saltydb_core::Cube,
+    coords: &[saltydb_core::ElementId],
+    hidden: bool,
+) -> bool {
+    if hidden || !drill::has_scripts(model, cube, coords) {
+        return false;
+    }
+    let p = principal();
+    cell_readable(model, &p, cube, coords)
+        && drill::names(model, cube, coords).iter().any(|name| {
+            let process = format!("{}{name}", drill::PROCESS_PREFIX);
+            model.process(&process).is_ok() && may_run(model, &p, &process)
+        })
+}
+
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     let Call { svc, method, segs, opts, body, prefix, .. } = *call;
     let model = db.model();
@@ -310,6 +331,7 @@ mod tests {
         for name in ["s1", "s2"] {
             let id = d.lookup_in(h, name).unwrap();
             assert!(super::allowed_scripts(&model, cube, &[id, h9], false).is_empty());
+            assert!(!super::has_allowed_scripts(&model, cube, &[id, h9], false));
         }
         assert_eq!(READABLE_ASKED.with(Cell::get), 0, "security asked for cells that have no drill script");
     }

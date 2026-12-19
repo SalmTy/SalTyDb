@@ -235,8 +235,10 @@ fn execute_query(
         opts.expand.iter().find(|e| e.property.eq_ignore_ascii_case("Cells")).and_then(|e| e.options.select.as_deref());
     let own = crate::cellset::rest_cell_properties(query.cell_properties.as_deref());
     let cells_expanded = opts.expand.iter().any(|e| e.property.eq_ignore_ascii_case("Cells") || e.property == "*");
-    let opts_mdx =
-        saltydb_core::mdx::MdxOptions { cell_flags: cells_expanded && Cellset::selects_lazy(shown, &own), ..svc.mdx };
+    let opts_mdx = saltydb_core::mdx::MdxOptions {
+        cell_flags: cells_expanded && Cellset::selects_lazy(shown, &own) != crate::cellset::Need::NOTHING,
+        ..svc.mdx
+    };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();
     if !crate::rest::principal().cube_level(&model, cube.name()).can_read() {
         return Err(Reply::error(400, "65", "ObjectSecurityNoReadRights"));
@@ -378,10 +380,11 @@ fn update_cellset_as(
         let set = target.as_ref().ok();
         let holds = set.and_then(|(_, m, c)| m.holds(&user, c.name()).cloned());
         let picklists = set.is_some_and(|(_, m, c)| saltydb_core::picklist::has_sources(m, c));
-        // (A cell a rule gives takes no value: known for every cell first.)
-        if let Some((_, m, _)) = set {
-            cs.complete_flags(m);
-        }
+        // (What the query left out of its cells is not worked out: a cell a
+        // rule gives is refused by the write itself, and a value is checked
+        // against its cell's picklist as it is now. Every cell's rule flag
+        // and picklist were, for a write of one cell: half a second and 80
+        // MB on a cellset of 1M cells.)
         let cells = cs.cells.read();
         let db = &*db;
         let spread_src: Option<Box<dyn saltydb_core::spread::SpreadSource + '_>> =
