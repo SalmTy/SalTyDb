@@ -225,9 +225,9 @@ fn a_star_expands_every_navigation_and_merges_with_a_named_one() {
     // The empty hierarchy Void: every navigation is there and empty, the
     // dimension is QxItem, there is no default member; its attributes (the
     // dimension's) are filtered by the named expansion merged into `*`:
-    // not the alias Code (Type 3): Color, Score, Flag as created.
+    // not the alias Code (Type 2): Color, Score, Flag as created.
     let body = ok("Dimensions('QxItem')/Hierarchies('Void')?$select=Name&$expand=*,\
-                   ElementAttributes($filter=Name ne 'Caption' and Type ne 3)");
+                   ElementAttributes($filter=Name ne 'Caption' and Type ne 2)");
     assert_eq!(body["Dimension"]["Name"], "QxItem");
     for empty in ["Elements", "Edges", "Subsets", "PrivateSubsets", "SessionSubsets", "Levels", "Members"] {
         assert_eq!(list(&body, empty).len(), 0, "{empty}: {body}");
@@ -251,7 +251,7 @@ fn an_order_given_by_the_second_expansion_of_a_property_is_kept() {
     // The same through `*` and a named expansion of a hierarchy's attributes
     // (Color, Score, Flag; descending: Score, Flag, Color).
     let body = ok("Dimensions('QxItem')/Hierarchies('Void')?$select=Name&$expand=*,\
-                   ElementAttributes($filter=Name ne 'Caption' and Type ne 3;$orderby=Name desc)");
+                   ElementAttributes($filter=Name ne 'Caption' and Type ne 2;$orderby=Name desc)");
     assert_eq!(names_of(&body, "ElementAttributes"), ["Score", "Flag", "Color"]);
 }
 

@@ -1431,9 +1431,9 @@ impl Target for FilterNode<'_> {
                 Node::Element(d, _, id) => return Some(d.element_type(*id).code().into()),
                 Node::ElementAttribute(d, _, a) => {
                     let code = match d.attribute(a).map(|a| a.kind) {
-                        Some(AttributeKind::Numeric) => 1,
-                        Some(AttributeKind::String) => 2,
-                        _ => 3,
+                        Some(AttributeKind::Numeric) => 0,
+                        Some(AttributeKind::String) => 1,
+                        _ => 2,
                     };
                     return Some(code.into());
                 }

@@ -292,7 +292,6 @@ const ATTRIBUTES: &str = "Dimensions('QxItem')/Hierarchies('QxItem')/ElementAttr
 /// reference server (in its `$metadata` and in filters) are Numeric 0,
 /// String 1, Alias 2.
 #[test]
-#[ignore = "bug: AttributeType numbers Numeric 1, String 2, Alias 3; the reference has 0, 1, 2"]
 fn an_attribute_type_compares_as_the_reference_servers_number() {
     assert_eq!(filtered(ATTRIBUTES, "Type eq 0"), ["Score"]);
     assert_eq!(filtered(ATTRIBUTES, "Type eq 1"), ["Color", "Flag"]);

@@ -101,7 +101,7 @@ const VALUE: &str = "Edm.PrimitiveType";
 
 pub const ENUMS: &[EnumType] = &[
     EnumType { name: "ElementType", members: &[("Numeric", 1), ("String", 2), ("Consolidated", 3)] },
-    EnumType { name: "AttributeType", members: &[("Numeric", 1), ("String", 2), ("Alias", 3)] },
+    EnumType { name: "AttributeType", members: &[("Numeric", 0), ("String", 1), ("Alias", 2)] },
     EnumType {
         name: "MemberType",
         members: &[("Unknown", 0), ("Regular", 1), ("All", 2), ("Measure", 3), ("Formula", 4)],
