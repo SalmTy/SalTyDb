@@ -539,3 +539,52 @@ fn a_picklist_shows_only_where_updateable_has_its_bit() {
         assert_eq!(got, expected, "{who}: $filter=HasPicklist");
     }
 }
+
+/// A user who may not read the cube's control cube of picklists (listed
+/// in `}Cubes` with no right for their group: control cubes not listed
+/// stay readable) is shown no picklist of the cube's cells, those of the
+/// attribute, a dimension and a subset neither, as on the reference
+/// server: no bit 0x08, `HasPicklist` false, `PicklistValues` empty. A
+/// value they write is held to the cell's list all the same (refused:
+/// 243 through a cellset's `PATCH`, 285 through an update). `READ` shows
+/// the lists again; the administrator sees them throughout.
+#[test]
+fn picklists_are_hidden_from_a_user_who_may_not_read_the_control_cube() {
+    let s = model();
+    admin(&s, "POST", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements", json!({ "Name": "}PickList_Q" }));
+    let hidden: Vec<u64> = user_expected().iter().map(|&u| if u == LIST { PLAIN } else { u }).collect();
+    check(&s, "u", &hidden);
+    check(&s, "Admin", &admin_expected());
+    let id = cellset(&s, "u");
+    let got = get(&s, "u", &format!("Cellsets('{id}')/Cells?$select=HasPicklist,PicklistValues"));
+    for (i, c) in got["value"].as_array().unwrap().iter().enumerate() {
+        assert_eq!((&c["HasPicklist"], &c["PicklistValues"]), (&json!(false), &json!([])), "cell {i}");
+    }
+    let id = cellset(&s, "u");
+    let patch = |value: &str| {
+        s.send(
+            "PATCH",
+            &format!("Cellsets('{id}')/Cells"),
+            &[("Authorization", &auth("u"))],
+            &json!([{ "Ordinal": at(0, "mS2"), "Value": value }]),
+        )
+    };
+    let refused = patch("zz");
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    assert_eq!(refused.body["error"]["code"], "243", "{}", refused.text);
+    assert_eq!(refused.body["error"]["message"], "ValueNotInPickList");
+    let update = |value: &str| {
+        s.send(
+            "POST",
+            &format!("Cubes('Q')/{SCHEMA_ALIAS}.Update"),
+            &[("Authorization", &auth("u"))],
+            &json!({ "Cells": [{ "Tuple": ["r1", "mS2"] }], "Value": value }),
+        )
+    };
+    let refused = update("zz");
+    assert_eq!((refused.status, &refused.body["error"]["code"]), (400, &json!("285")), "{}", refused.text);
+    assert_eq!(patch("p").status, 204);
+    assert_eq!(update("q").status, 204);
+    right(&s, "}CubeSecurity", "}PickList_Q", "G", "READ");
+    check(&s, "u", &user_expected());
+}

@@ -208,7 +208,10 @@ server: a client obtains the token from the provider and sends it.
   `}DimensionSecurity`, `}ElementSecurity_*`, `}CellSecurity_*`, `}ProcessSecurity`, `}ChoreSecurity`,
   `}ApplicationSecurity`, `}Capabilities`, `}SecurityOverlayGlobal_*`) are read only by `ADMIN` and
   `SecurityAdmin`: for other users they do not exist (not listed, `404`, refused in MDX),
-  whatever `}CubeSecurity` says. Other control cubes (attributes, properties) stay readable. A user
+  whatever `}CubeSecurity` says. Other control cubes (attributes, properties, picklists) stay readable
+  while they are not listed in `}Cubes`; one listed there is read by the rights `}CubeSecurity`
+  gives (none without one, as on the reference server: a user who may not read a cube's
+  `}PickList_<cube>` is shown none of its cells' picklists). A user
   reads their own groups through `ActiveUser/Groups`.
 * Built-in groups: `ADMIN`, `DataAdmin`, `SecurityAdmin`, `OperationsAdmin`. They cannot be
   deleted.

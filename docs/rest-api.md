@@ -229,9 +229,20 @@ the first coordinate element that has one. Definitions: `static:A:B` (the charac
 subset offers the elements the user who asks may read (element security applies, to a dynamic
 subset's query too), and a value one may not read is refused as one not in the list. A value
 written to such a cell that is not in its list is refused (`tm1.Update`, `tm1.UpdateCells`: `285`
-for text, `243` for a number; through a cellset `278 ValueNotInPickList`); an empty value is taken,
-and what a process writes is not asked. (The reference server did not report picklists for
-either source; it refuses values all the same.)
+for text, `243` for a number; through a cellset's `tm1.Update` action `278 ValueNotInPickList`,
+its `PATCH` `243 ValueNotInPickList`); an empty value is taken, and what a process writes is not
+asked.
+
+As on the reference server, a cell shows its list (`HasPicklist` true, `PicklistValues` the
+values, `Updateable` bit `0x08`) only where the reader may write it: a leaf no rule gives (a cell
+a rule leaves to its value with `STET` is one) that no calculated member is part of. A
+consolidation, a rule's cell and a cell the reader may not write (security, a lock, a data
+reservation) show `false` and `[]`, a list of their own or not. A user who may not read the
+cube's `}PickList_<cube>` control cube is shown no list of the cube's cells, from the attribute,
+a dimension or a subset neither; the values they write are held to the lists all the same.
+Control cubes are not listed in `}Cubes` and stay readable (see
+[security.md](security.md#users-and-groups)): to keep a group from the lists, add the control
+cube's name to `}Cubes` and give the group no right to it.
 
 ## Views
 

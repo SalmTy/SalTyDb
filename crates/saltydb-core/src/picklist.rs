@@ -12,7 +12,10 @@
 //!
 //! A list naming a dimension or a subset is the elements the user who asks
 //! may read: worked out with the request's element security (a dynamic
-//! subset's query too), as any other list of elements is.
+//! subset's query too), as any other list of elements is. A user who may
+//! not read the cube's control cube is shown no picklist of its cells (of
+//! the attribute neither), as on the reference server; a value written is
+//! held to the cell's list all the same (see [`refuses`]).
 
 use std::sync::Arc;
 
@@ -75,6 +78,12 @@ pub struct Sources<'a> {
 impl<'a> Sources<'a> {
     /// `None`: no cell of the cube has a picklist.
     pub fn new(model: &'a Model, cube: &Cube, filter: &'a dyn MemberFilter) -> Option<Self> {
+        Self::of(model, cube, filter, true)
+    }
+
+    /// `shown`: the lists the user is shown (none where they may not read
+    /// the control cube); the lists a value written is held to otherwise.
+    fn of(model: &'a Model, cube: &Cube, filter: &'a dyn MemberFilter, shown: bool) -> Option<Self> {
         let dims = model.cube_dimensions(cube).ok()?;
         let control = model.cube(&control_cube(cube.name())).ok().and_then(|pc| {
             let pdims = model.cube_dimensions(pc).ok()?;
@@ -88,6 +97,9 @@ impl<'a> Sources<'a> {
         let with_attribute: Vec<usize> =
             dims.iter().enumerate().filter(|(_, d)| d.attribute(ATTRIBUTE).is_some()).map(|(p, _)| p).collect();
         if control.is_none() && with_attribute.is_empty() {
+            return None;
+        }
+        if shown && control.is_some_and(|(pc, _)| !filter.cube_readable(pc)) {
             return None;
         }
         Some(Sources {
@@ -147,7 +159,9 @@ impl<'a> Sources<'a> {
 }
 
 /// Whether a cell has a picklist without the value (nothing, an empty cell,
-/// is in every list).
+/// is in every list). The list is the cell's whether or not the user may
+/// read the control cube (as on the reference server: a value is refused
+/// for a list the user is not shown), of the elements they may read.
 pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellValue, filter: &dyn MemberFilter) -> bool {
     let (text, number) = match value {
         CellValue::Number(n) => (String::new(), Some(*n)),
@@ -156,7 +170,8 @@ pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellVal
     if number == Some(0.0) || number.is_none() && text.is_empty() {
         return false;
     }
-    picklist(model, cube, coords, filter).is_some_and(|list| {
+    let list = Sources::of(model, cube, filter, false).and_then(|s| s.at(coords));
+    list.is_some_and(|list| {
         !list.iter().any(|v| match number {
             Some(n) => v.trim().parse() == Ok(n),
             None => v.trim().to_lowercase() == text,
