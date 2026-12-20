@@ -336,6 +336,10 @@ fn execute_query(
         result.cell_properties.as_deref(),
         result.flags_pending,
     );
+    // (Made inside a change set: it goes if the change set is undone.)
+    if db.database().is_none() {
+        crate::batch::made_in_change_set(&cellset.id);
+    }
     let context = format!("$metadata#Cellsets{}/$entity", select_expand_context("Cellset", opts, 0));
     if let Some(reply) = crate::rest::stream_cellset(&model, &cellset, opts, context.clone(), 201)? {
         return Ok(reply);

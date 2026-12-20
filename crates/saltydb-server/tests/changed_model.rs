@@ -8,6 +8,7 @@
 //! a clean refusal: never a 500, nor another cube's cells.
 
 mod changed_model {
+    pub mod batches;
     pub mod cellsets;
     pub mod kit;
     pub mod objects;
