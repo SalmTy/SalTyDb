@@ -157,7 +157,11 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         segs[1].key_text().and_then(|k| k.parse().ok()).ok_or_else(|| Reply::error(404, "278", "Cell not found"))?;
     let cell = cs.cells.read().get(i).ok_or_else(|| Reply::error(404, "278", "Cell not found"))?;
     let scripts = match (&cs.database, model.cube(&cs.cube), &cell.coords) {
-        (None, Ok(cube), Some(coords)) => allowed_scripts(&model, cube, coords, cell.hidden),
+        // (Not of a cell the cube of the cellset's name no longer has: see
+        // `Cellset::addressing`.)
+        (None, Ok(cube), Some(coords)) if cs.addresses(&model, cube, coords) => {
+            allowed_scripts(&model, cube, coords, cell.hidden)
+        }
         _ => Vec::new(),
     };
     let ctx = format!("{prefix}$metadata#Cellsets('{}')/Cells({i})/DrillthroughScripts", cs.id);

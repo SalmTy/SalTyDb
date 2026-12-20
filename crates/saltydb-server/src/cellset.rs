@@ -142,16 +142,36 @@ impl Cellset {
         cube: &saltydb_core::Cube,
         coords: &[saltydb_core::ElementId],
     ) -> bool {
-        let Ok(now) = model.cube_dims(cube) else { return false };
-        now.len() == self.dimensions.len()
-            && coords.len() == now.len()
-            && now.iter().zip(&self.dimensions).zip(coords).all(|((now, then), &e)| {
-                Arc::ptr_eq(now, then)
-                    || saltydb_core::NameKey::new(now.name()) == saltydb_core::NameKey::new(then.name())
-                        && now.element(e).is_some()
-                        && then.element(e).is_some()
-                        && now.element_name(e) == then.element_name(e)
-            })
+        self.addressing(model, cube).holds(coords)
+    }
+
+    /// Which cells of the cellset `cube` (the cube of its name, now) still
+    /// has, as [`Cellset::addresses`] says of each: asked once for a
+    /// reader of many cells. What a reader works out of a cube now (whether
+    /// a rule gives a cell, its picklist, the holds, its drills) is of the
+    /// cells it still has alone: the ids of the others are of other
+    /// elements, or past the end of a dimension (a cube made again with
+    /// its dimensions in another order showed another cell's rule, or
+    /// answered 500).
+    pub fn addressing<'s>(&'s self, model: &saltydb_core::Model, cube: &saltydb_core::Cube) -> Address<'s> {
+        let Ok(now) = model.cube_dims(cube) else { return Address::None };
+        if now.len() != self.dimensions.len() {
+            return Address::None;
+        }
+        let mut all = true;
+        for (now, then) in now.iter().zip(&self.dimensions) {
+            if Arc::ptr_eq(now, then) {
+                continue;
+            }
+            if saltydb_core::NameKey::new(now.name()) != saltydb_core::NameKey::new(then.name()) {
+                return Address::None;
+            }
+            all = false;
+        }
+        match all {
+            true => Address::All,
+            false => Address::Each { now, then: &self.dimensions },
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -202,12 +222,13 @@ impl Cellset {
             return;
         }
         let Ok(cube) = model.cube(&self.cube) else { return };
+        let address = self.addressing(model, cube);
         let before = cells.bytes();
         if need.rules {
             if let Ok(rules) = saltydb_core::mdx::RuleFlags::new(model, cube) {
-                if let Some(rules) = rules {
-                    cells.fill_rule_derived(|coords| rules.at(coords).unwrap_or(false));
-                    rules.mark_read_only(&mut cells);
+                if let Some(rules) = rules.filter(|_| address.any()) {
+                    cells.fill_rule_derived(|coords| address.holds(coords) && rules.at(coords).unwrap_or(false));
+                    cells.mark_rule_derived_where(|coords| address.holds(coords) && rules.covers(coords));
                 }
                 self.rules_pending.store(false, Ordering::Release);
             }
@@ -219,9 +240,16 @@ impl Cellset {
             let filter = saltydb_core::security::ElementFilter::new(model, &principal);
             // (Not again those a page worked out: see `complete_flags_of`.)
             let paged = std::mem::take(&mut *self.picklists_paged.lock());
-            if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
+            if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter).filter(|_| address.any())
+            {
                 let rules = self.unknown_rules(model, cube);
-                let list = |coords: &[saltydb_core::ElementId]| listed(&sources, rules.as_ref(), coords);
+                let list = |coords: &[saltydb_core::ElementId]| {
+                    if address.holds(coords) {
+                        listed(&sources, rules.as_ref(), coords)
+                    } else {
+                        None
+                    }
+                };
                 if paged.is_empty() {
                     cells.fill_picklists(list);
                 } else {
@@ -275,9 +303,16 @@ impl Cellset {
         let before = held.bytes();
         let principal = crate::rest::principal();
         let filter = saltydb_core::security::ElementFilter::new(model, &principal);
-        if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter) {
+        let address = self.addressing(model, cube);
+        if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter).filter(|_| address.any()) {
             let rules = self.unknown_rules(model, cube);
-            held.fill_picklists_of(todo, |coords| listed(&sources, rules.as_ref(), coords));
+            held.fill_picklists_of(todo, |coords| {
+                if address.holds(coords) {
+                    listed(&sources, rules.as_ref(), coords)
+                } else {
+                    None
+                }
+            });
         }
         let after = held.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
@@ -299,6 +334,9 @@ impl Cellset {
         if self.database.is_some() || self.holds_at.load(Ordering::Acquire) == model.generation {
             return;
         }
+        // (Of the cube of the cellset's name now: where it is another, made
+        // again since the query, of the cells it still has alone.)
+        let cube = model.cube(&self.cube).ok();
         let now = model.holds(&self.owner, &self.cube).filter(|h| !h.is_empty()).cloned();
         let mut marked = self.holds_marked.lock();
         let same = match (&*marked, &now) {
@@ -309,8 +347,9 @@ impl Cellset {
         if !same {
             let mut cells = self.cells.write();
             cells.clear_holds();
-            if let Some(holds) = &now {
-                mark_holds(&mut cells, holds);
+            if let (Some(holds), Some(cube)) = (&now, cube) {
+                let address = self.addressing(model, cube);
+                mark_holds_where(&mut cells, holds, |coords| address.holds(coords));
             }
             *marked = now;
         }
@@ -332,10 +371,58 @@ impl Cellset {
     }
 }
 
+/// Which cells of a cellset the cube of its name still has (see
+/// [`Cellset::addressing`]).
+pub enum Address<'s> {
+    /// Every cell: the cube's dimensions are the query's.
+    All,
+    /// None: the cube's dimensions are others (more or fewer, other names
+    /// or another order), or there is no such cube.
+    None,
+    /// Those whose elements are each still there under the name it had,
+    /// in the dimensions edited or made again since (`now` and `then`, in
+    /// the cube's order).
+    Each { now: std::rc::Rc<[Arc<saltydb_core::Dimension>]>, then: &'s [Arc<saltydb_core::Dimension>] },
+}
+
+impl Address<'_> {
+    /// Whether the cube still has the cell at `coords`, as the query had
+    /// them.
+    pub fn holds(&self, coords: &[saltydb_core::ElementId]) -> bool {
+        match self {
+            Address::All => true,
+            Address::None => false,
+            Address::Each { now, then } => {
+                coords.len() == now.len()
+                    && now.iter().zip(then.iter()).zip(coords).all(|((now, then), &e)| {
+                        Arc::ptr_eq(now, then)
+                            || now.element(e).is_some()
+                                && then.element(e).is_some()
+                                && now.element_name(e) == then.element_name(e)
+                    })
+            }
+        }
+    }
+
+    /// Whether it may have any.
+    pub fn any(&self) -> bool {
+        !matches!(self, Address::None)
+    }
+}
+
 /// Marks the cells with `holds` (a user's on the cells' cube).
 pub fn mark_holds(cells: &mut Cells, holds: &saltydb_core::spread::Holds) {
+    mark_holds_where(cells, holds, |_| true);
+}
+
+/// [`mark_holds`] of the cells at the ids `keep` says.
+fn mark_holds_where(
+    cells: &mut Cells,
+    holds: &saltydb_core::spread::Holds,
+    keep: impl Fn(&[saltydb_core::ElementId]) -> bool,
+) {
     for i in 0..cells.len() {
-        let Some(k) = cells.coords(i) else { continue };
+        let Some(k) = cells.coords(i).filter(|k| keep(k)) else { continue };
         let hold = if holds.consolidated.contains(k) {
             Hold::Consolidated
         } else if holds.leaves.contains(k) {
@@ -697,7 +784,9 @@ mod tests {
         let lazy = |store: &CellsetStore| {
             let r = run(false);
             assert!(r.flags_pending);
-            store.insert("u", None, "K".into(), Vec::new(), r.axes, r.cells, None, true)
+            // (The cube's dimensions as the query had them: see `Cellset::addressing`.)
+            let dims = model.cube_dimensions(model.cube("K").unwrap()).unwrap();
+            store.insert("u", None, "K".into(), dims, r.axes, r.cells, None, true)
         };
         let admin = saltydb_core::security::Principal::new("Admin".into(), Vec::new(), true);
         crate::rest::with_principal(admin, || {

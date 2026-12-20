@@ -1207,7 +1207,9 @@ fn model_props(model: &Model, node: &Node, props: &mut Map<String, Value>) {
 /// Whether a cell of a cellset has a drill whose process exists and is allowed.
 fn has_drillthrough(model: &Model, cs: &crate::cellset::Cellset, coords: Option<&[ElementId]>, hidden: bool) -> bool {
     match (&cs.database, coords, model.cube(&cs.cube)) {
-        (None, Some(coords), Ok(cube)) => crate::drill::has_allowed_scripts(model, cube, coords, hidden),
+        (None, Some(coords), Ok(cube)) if cs.addresses(model, cube, coords) => {
+            crate::drill::has_allowed_scripts(model, cube, coords, hidden)
+        }
         _ => false,
     }
 }
