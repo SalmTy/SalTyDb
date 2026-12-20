@@ -185,7 +185,12 @@ fn numbers_frames_no_writer_writes_are_refused() {
     // cube, arity, n, then the packed flag, widths and keys.
     refused(&frame(&[0, 1, 1], &[1, 33, 0, 0]), "a position of 33 bits");
     refused(&frame(&[0, 1, 1], &[1, 200, 2, 0]), "a position of 200 bits");
-    refused(&frame(&[0, 5, 1], &[1, 32, 32, 32, 32, 1, 2, 0]), "128 bits packed");
+    refused(&frame(&[0, 5, 1], &[1, 32, 32, 32, 32, 1, 2, 0]), "129 bits packed");
+    refused(&frame(&[0, 4, 1], &[1, 32, 32, 32, 32, 2, 0]), "128 bits packed");
+    // (127 bits, the most a writer packs, are read.)
+    let most = frame(&[0, 4, 1], &[[1u8, 32, 32, 32, 31, 2, 0].as_slice(), &1.5f64.to_le_bytes()].concat());
+    let cells = decode_numbers(&most).unwrap();
+    assert_eq!((cells.numeric_coords, cells.numeric_values), (vec![1, 0, 0, 0], vec![1.5]));
     refused(&frame(&[0, 1, 1 << 60], &[1, 1, 2]), "more cells than bytes");
     refused(&frame(&[0, 1 << 40, 0], &[0]), "more positions than bytes");
     refused(&frame(&[0, 1 << 62, 1 << 62], &[0]), "more of both than memory");

@@ -1147,3 +1147,60 @@ fn a_backup_a_crash_stopped_is_never_listed_and_the_next_removes_it() {
         }
     });
 }
+
+/// A shard's log read from nothing (no checkpoint, or one taken before the
+/// shard logged anything) whose first segment is gone starts at a later
+/// record: the open is refused, saying where it starts, and the folder is
+/// left as it was. Its beginning went with a checkpoint that is not there,
+/// and the records after it would open a database without the cells
+/// before them. With the segment there it opens with every cell.
+#[test]
+fn a_shard_log_read_from_nothing_without_its_first_segment_is_refused() {
+    for checkpointed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let want = {
+            let db = Database::open(config(&data)).unwrap();
+            build(&db);
+            if checkpointed {
+                db.checkpoint().unwrap();
+            }
+            State::of(&db)
+        };
+        // Each open begins a segment: three, the cells of the first in the
+        // first.
+        let mut want = want;
+        for round in 0..3 {
+            let db = Database::open(config(&data)).unwrap();
+            for i in 0..3 {
+                write(
+                    &db,
+                    "Plain",
+                    vec![(vec![format!("a{round}"), format!("b{i}")], CellValue::Number(f64::from(i + 1)))],
+                );
+            }
+            want = State::of(&db);
+        }
+        let what = format!("checkpointed {checkpointed}");
+        opens_as(&data, &want, &what);
+        let shard = fs::read_dir(data.join("shards"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|d| {
+                crate::wal::list_segments(d)
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, p)| fs::metadata(p).unwrap().len() > 12)
+                    .count()
+                    >= 3
+            })
+            .unwrap_or_else(|| panic!("{what}: a shard log of three segments"));
+        let segments = crate::wal::list_segments(&shard).unwrap();
+        let first = segments.iter().find(|(_, p)| fs::metadata(p).unwrap().len() > 12).unwrap().1.clone();
+        fs::remove_file(&first).unwrap();
+        let before = files_of(&data);
+        let e = Database::open(config(&data)).err().unwrap_or_else(|| panic!("{what}: opened"));
+        assert!(e.to_string().contains("with no checkpoint before it"), "{what}: {e}");
+        assert!(files_of(&data) == before, "{what}: the folder is changed");
+    }
+}

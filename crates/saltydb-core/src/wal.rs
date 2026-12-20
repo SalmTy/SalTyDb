@@ -2171,4 +2171,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod state_tests;
+pub(crate) mod state_tests;

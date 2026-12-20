@@ -280,7 +280,7 @@ kinds!(
 /// A sample of every kind of operation that is logged (all but
 /// `PublishSandbox`, which never is), some kinds more than once (options
 /// given and not, nested operations), names of every sort of text.
-fn samples() -> Vec<Op> {
+pub(crate) fn samples() -> Vec<Op> {
     use crate::dimension::{AttrValue, AttributeKind, ElementType};
     use crate::view::{SubsetRef, View, ViewAxis, ViewKind, ViewPatch, ViewTitle};
     let s = |t: &str| t.to_string();
@@ -1578,4 +1578,86 @@ fn every_pair_and_triple_of_edge_values_frames_and_reads_back_to_the_bit() {
         assert_eq!(kind(&[at, 1.0]), Values::Scaled(scale), "{scale}");
     }
     assert_eq!(kind(&[1e-11, 0.3]), Values::Wide);
+}
+
+/// Damage at the end of the last segment followed by frames whose
+/// checksum fits but which are no record (bytes that are not a record's,
+/// a record cut short and framed, a frame of a file of spilled cells):
+/// nothing whole follows the damage, so the tail is cut back to the
+/// records before it and kept aside. A whole record after it instead is
+/// damage in the middle, refused with the file as it was.
+#[test]
+fn frames_after_damage_that_are_no_records_are_cut_away_with_it() {
+    let records = [shaped(1, 0), shaped(2, 3), shaped(3, 1)];
+    let (bytes, ends) = segment_of(&records);
+    let last = payload_of(&records[2]);
+    let spilled = {
+        let mut b = Vec::new();
+        ciborium::into_writer(&vec![op("Spilled")], &mut b).unwrap();
+        b
+    };
+    let not_records: [(&str, Vec<u8>); 4] = [
+        ("bytes", b"not a record".to_vec()),
+        ("a record cut short", last[..last.len() / 2].to_vec()),
+        ("a list of operations", spilled),
+        ("a number", vec![0x18, 0x2a]),
+    ];
+    for (what, payload) in &not_records {
+        assert!(ciborium::from_reader::<LogRecord, _>(&payload[..]).is_err(), "{what} is no record");
+        for damage in ["checksum", "length"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut file = bytes.clone();
+            match damage {
+                "checksum" => file[ends[1] + 4] ^= 0x01,
+                _ => file[ends[1]..ends[1] + 4].copy_from_slice(&(MAX_RECORD + 1).to_le_bytes()),
+            }
+            file.extend(frame_of(payload));
+            let path = put_segment(dir.path(), 1, &file);
+            let got = read(dir.path(), 0).unwrap_or_else(|e| panic!("{what}, {damage}: {e}"));
+            assert_eq!(bytes_of(&got), bytes_of(&records[..2]), "{what}, {damage}");
+            assert_eq!(fs::read(&path).unwrap(), bytes[..ends[1]], "{what}, {damage}: cut back");
+            assert_eq!(fs::read(damaged_beside(&path)).unwrap(), file[ends[1]..], "{what}, {damage}: kept aside");
+            // A whole record after them: damage in the middle.
+            let dir = tempfile::tempdir().unwrap();
+            let mut middle = file.clone();
+            middle.extend(frame_of(&payload_of(&shaped(4, 0))));
+            let path = put_segment(dir.path(), 1, &middle);
+            let e = read(dir.path(), 0).unwrap_err().to_string();
+            assert!(e.contains("damaged in its middle"), "{what}, {damage}: {e}");
+            assert_eq!(fs::read(&path).unwrap(), middle, "{what}, {damage}: left as it was");
+        }
+    }
+}
+
+/// A log read from nothing (no checkpoint before it) that starts at any
+/// record but the first is refused, saying where it starts: its beginning
+/// went with a checkpoint that is not there. One record missing is enough
+/// (a log of records 2 to 4); from the first it reads whole. Read after a
+/// checkpoint at the record before its first, the same log is read.
+#[test]
+fn a_log_read_from_nothing_that_does_not_start_at_its_first_record_is_refused() {
+    for first in 1..=6u64 {
+        for count in 1..=3u64 {
+            let records: Vec<LogRecord> = (first..first + count).map(|l| shaped(l, (l % 6) as usize)).collect();
+            let dir = tempfile::tempdir().unwrap();
+            put_segment(dir.path(), first, &segment_of(&records).0);
+            let what = format!("records {first} to {}", first + count - 1);
+            match read_from_the_start(dir.path()) {
+                Ok(got) => {
+                    assert_eq!(first, 1, "{what}: read from nothing");
+                    assert_eq!(bytes_of(&got), bytes_of(&records), "{what}");
+                }
+                Err(e) => {
+                    assert!(first > 1, "{what}: {e}");
+                    assert!(
+                        e.to_string().contains(&format!("starts at LSN {first} with no checkpoint")),
+                        "{what}: {e}"
+                    );
+                }
+            }
+            let mut after = LogReader::open(dir.path(), first - 1).unwrap().from_the_start();
+            let got: Vec<LogRecord> = std::iter::from_fn(|| after.next_record().unwrap()).collect();
+            assert_eq!(bytes_of(&got), bytes_of(&records), "{what}, after {}", first - 1);
+        }
+    }
 }

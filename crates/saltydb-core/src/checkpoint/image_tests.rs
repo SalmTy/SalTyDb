@@ -816,6 +816,10 @@ fn frames_out_of_their_order_are_refused_with_what_is_wrong() {
     let mut cells_first = vec![numbers.clone()];
     cells_first.extend_from_slice(body);
     assert!(said(with_end(cells_first)).contains("cells before the header"));
+    // A header after the cells: the model was given, and this is a second.
+    let mut late = body.to_vec();
+    late.push(header.clone());
+    assert!(said(with_end(late)).contains("two headers"));
     for count in [0, n as u64 - 2, n as u64, u64::MAX] {
         let mut f = body.to_vec();
         f.push((END, end_of(count)));
@@ -1379,6 +1383,41 @@ fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
     let e = decode(&lined_up[..]).err().expect("refused");
     assert!(e.to_string().contains("malformed cell data"), "{e}");
     assert!(load(&lined_up, None, &[vec![5, 5]]).err().unwrap().to_string().contains("malformed cell data"));
+    // A checkpoint with two such frames (of texts, of numbers): the
+    // database is not opened, and the folder is left as it is (a restore
+    // checks each frame as decoding does; the cells after a frame's last
+    // whole cell were dropped).
+    if VERSION == 13 {
+        for numeric in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fixture_folder(dir.path());
+            let mut frames = frames_of(&fs::read(&path).unwrap());
+            let at = frames
+                .iter()
+                .position(|(k, b)| *k == CELLS && ciborium::from_reader::<CellChunk, _>(&b[..]).unwrap().cube == 0)
+                .expect("a cells frame of cube 0");
+            let chunk = |coords: Vec<ElementId>, n: usize| {
+                let mut c = CellChunk { cube: 0, ..Default::default() };
+                if numeric {
+                    (c.numeric_coords, c.numeric_values) = (coords, vec![7.5; n]);
+                } else {
+                    (c.text_coords, c.text_values) = (coords, vec!["zwei".to_string(); n]);
+                }
+                let mut b = Vec::new();
+                ciborium::into_writer(&c, &mut b).unwrap();
+                (CELLS, b)
+            };
+            frames[at] = chunk(vec![2, 2, 2, 1, 1], 2);
+            frames.insert(at + 1, chunk(vec![1], 0));
+            let end = frames.len() - 1;
+            frames[end] = (END, end_of(end as u64));
+            fs::write(&path, image_of(&frames)).unwrap();
+            let before = fs::read(&path).unwrap();
+            let e = crate::Database::open(crate::DatabaseConfig::in_dir("Golden", dir.path())).expect_err("refused");
+            assert!(e.to_string().contains("malformed cell data"), "numeric {numeric}: {e}");
+            assert!(fs::read(&path).unwrap() == before, "numeric {numeric}: the checkpoint is left as it was");
+        }
+    }
     // (A zero of either sign is no cell: none is written.)
     let mut s = CellStore::new(2, &[3, 3]);
     s.set_number(&[1, 1], 5.0);
@@ -1387,4 +1426,255 @@ fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
     assert_eq!(s.numeric_len(), 0);
     let frames = frames_of(&write_image(Vec::new(), &header, &[&s], None).unwrap());
     assert_eq!(frames.len(), 2, "a header and the end");
+}
+
+// ----- every piece of a model at once, sandboxes' cells at a frame's size -----
+
+/// A sandbox's cells of a cube as frames give them: per frame, its cube
+/// and how many cells.
+fn sandbox_cells_frame(buf: &[u8]) -> (String, usize) {
+    let ciborium::Value::Map(m) = ciborium::from_reader::<ciborium::Value, _>(buf).unwrap() else { panic!("a map") };
+    let ciborium::Value::Array(a) = &m[0].1 else { panic!("cube and cells") };
+    let ciborium::Value::Array(cells) = &a[1] else { panic!("cells") };
+    (a[0].as_text().unwrap().to_string(), cells.len())
+}
+
+/// Every piece of a model an image holds, in one image: sandboxes (one
+/// shared with others, its cells of three cubes 65,535, 65,536 and 65,537
+/// a cube, numbers and texts; one with no cells between it and a third),
+/// private views and subsets, holds, a process, a chore, a prepared
+/// transaction, locks, reservations, decisions and those awaiting shards.
+/// The pieces come in the order the format gives, each sandbox's cells
+/// after it and cut where the format says (a frame is at most 65,536
+/// cells of one cube), and the image reads back as the same model: each
+/// sandbox with its own cells, revision and users, the image written
+/// again the same bytes.
+#[test]
+fn every_piece_of_a_model_with_sandbox_cells_at_the_size_of_a_frame_reads_back() {
+    use crate::ops::{CellWrite, LockTarget, Op};
+    use crate::value::CellValue;
+    let samples = crate::wal::state_tests::samples();
+    let mut h = bare_header(&[2, 2, 2]);
+    let cells = |n: usize, cube: u32| -> Vec<CellWrite> {
+        (0..n)
+            .map(|i| CellWrite {
+                coords: vec![(i % 1000) as ElementId, (i / 1000) as ElementId],
+                value: if i % 97 == 5 {
+                    CellValue::String(format!("t{cube}.{i}"))
+                } else {
+                    CellValue::Number(i as f64 * 0.5 + f64::from(cube))
+                },
+            })
+            .collect()
+    };
+    let mut first = crate::sandbox::Sandbox::new("ana", "First");
+    first.shared_with = vec!["bo".into(), "cy".into()];
+    for (cube, n) in [(0u32, CHUNK - 1), (1, CHUNK), (2, CHUNK + 1)] {
+        first.write_kept(&format!("Cube {cube}"), cells(n, cube));
+    }
+    first.set_revision(3);
+    let empty = crate::sandbox::Sandbox::new("bo", "Empty");
+    let mut last = crate::sandbox::Sandbox::new("ana", "Last");
+    last.write_kept("Cube 1", cells(1, 9));
+    last.set_revision(u64::MAX);
+    h.sandboxes = vec![Arc::new(first), Arc::new(empty), Arc::new(last)];
+    for op in samples {
+        match op {
+            Op::CreatePrivateView { view, .. } => {
+                h.private_views.push(("ana".into(), format!("Cube {}", h.private_views.len()), vec![view]))
+            }
+            Op::SetProcess { process } => h.processes.push(Arc::new(process)),
+            Op::SetChore { chore } => h.chores.push(Arc::new(chore)),
+            Op::PrepareTx { txid, shard, writes } => {
+                h.prepared.push((txid, PreparedTx { shard, writes, since_ms: 77 }))
+            }
+            Op::SetLock { target, owner } => h.locks.push((target, owner.unwrap_or_else(|| "bo".into()))),
+            _ => {}
+        }
+    }
+    assert!(!h.private_views.is_empty() && h.processes.len() == 1 && h.chores.len() == 1 && h.prepared.len() == 1);
+    assert!(h.locks.iter().any(|(t, _)| matches!(t, LockTarget::Element { .. })));
+    let subset = |name: &str, expression: Option<&str>| crate::dimension::Subset {
+        name: name.into(),
+        expression: expression.map(str::to_string),
+        elements: if expression.is_some() { Vec::new() } else { vec!["a".into(), "\u{e9}".into()] },
+    };
+    h.private_subsets = vec![
+        ("ana".into(), "P0".into(), "P0".into(), vec![subset("Mine", None), subset("Dyn", Some("{[P0].Members}"))]),
+        ("bo".into(), "P1".into(), "Alt".into(), Vec::new()),
+    ];
+    let mut holds = crate::spread::Holds::default();
+    holds.leaves.insert(vec![1, 2]);
+    holds.consolidated.insert(vec![0, 0]);
+    h.holds = vec![("ana".into(), "Cube 1".into(), holds)];
+    h.reservations = vec![crate::reservation::Reservation {
+        cube: "Cube 2".into(),
+        user: "cy".into(),
+        address: vec!["a".into(), String::new()],
+        time: 1_700_000_000,
+    }];
+    h.decisions = vec![("tx-0".into(), false), ("tx-1".into(), true)];
+    h.awaiting = vec![("tx-1".into(), vec![1, 2])];
+    h.decisions_dropped = 100_001;
+    let image = image_of_header(&h);
+    let frames = frames_of(&image);
+    // The pieces in their order, each sandbox's cells after it.
+    let names: Vec<String> = frames.iter().filter(|(k, _)| *k == CATALOG).map(|(_, b)| piece_name(b)).collect();
+    let mut want: Vec<&str> = vec!["Sandbox"];
+    want.extend(["SandboxCells"; 4]);
+    want.extend(["Sandbox", "Sandbox", "SandboxCells"]);
+    want.extend(vec!["PrivateViews"; h.private_views.len()]);
+    want.extend(["PrivateSubsets", "PrivateSubsets", "Holds", "Process", "Chores", "Prepared"]);
+    let dims = names.iter().position(|n| n != "Sandbox" && n != "SandboxCells" && !want.contains(&n.as_str()));
+    assert_eq!(names[..dims.unwrap_or(names.len())], want[..], "the pieces in their order");
+    let sizes: Vec<(String, usize)> = frames
+        .iter()
+        .filter(|(k, b)| *k == CATALOG && piece_name(b) == "SandboxCells")
+        .map(|(_, b)| sandbox_cells_frame(b))
+        .collect();
+    assert_eq!(
+        sizes,
+        [("Cube 0", CHUNK - 1), ("Cube 1", CHUNK), ("Cube 2", CHUNK), ("Cube 2", 1), ("Cube 1", 1)]
+            .map(|(c, n)| (c.to_string(), n)),
+        "each frame of one cube, of 65,536 cells at most"
+    );
+    // Read back: the same model, each sandbox its own. (A sandbox gives
+    // its texts in no fixed order: its cells are compared as sets.)
+    type Kept = Vec<(String, String, Vec<String>, u64, Vec<(String, Vec<String>)>)>;
+    let of = |d: &CheckpointData| -> Kept {
+        d.sandboxes
+            .iter()
+            .map(|s| {
+                let mut cubes = Vec::new();
+                s.each_cube_changes(usize::MAX, |c, cells| {
+                    let mut cells: Vec<String> =
+                        cells.iter().map(|w| format!("{:?} {:?}", w.coords, w.value)).collect();
+                    cells.sort();
+                    cubes.push((c.to_string(), cells));
+                    Ok(())
+                })
+                .unwrap();
+                (s.name.clone(), s.owner.clone(), s.shared_with.clone(), s.revision(), cubes)
+            })
+            .collect()
+    };
+    let mut d = decode(&image[..]).unwrap();
+    let kept = of(&h);
+    assert!(of(&d) == kept, "each sandbox read back with its own cells, revision and users");
+    assert_eq!(kept[0].4.iter().map(|(_, c)| c.len()).sum::<usize>(), 3 * CHUNK);
+    assert!(of(&decode(&image_of_header(&d)[..]).unwrap()) == kept, "written again and read");
+    (d.sandboxes, h.sandboxes) = (Vec::new(), Vec::new());
+    assert!(model_bytes(&d) == model_bytes(&h), "the rest of the model read back writes the same pieces");
+    assert_eq!((d.decisions_dropped, &d.awaiting, &d.decisions), (100_001, &h.awaiting, &h.decisions));
+    assert_eq!(d.locks.len(), h.locks.len());
+    assert_eq!(d.reservations.len(), 1);
+}
+
+/// A run's or a key filter's file can be gone while the run lives on in a
+/// copy of its store (a checkpoint whose stores no longer held the run
+/// removed it, or the stores are written into another folder): an image
+/// of the store writes that file again, under a new name, and reads back
+/// as the store; the files that are there are not written again. Each
+/// file gone in turn, then all at once, then another folder.
+#[test]
+fn runs_whose_files_are_gone_are_written_to_files_again() {
+    let stores = golden_model::golden_stores();
+    let caps: Vec<Vec<usize>> = golden_model::CAPS.iter().map(|c| c.to_vec()).collect();
+    let header = golden_model::golden_header(&stores);
+    let refs: Vec<&CellStore> = stores.iter().collect();
+    let want: Vec<Cells> = stores.iter().map(cells_of).collect();
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let used = |files: &RunFiles| -> Vec<(bool, PathBuf)> {
+        let mut u: Vec<(bool, PathBuf)> = files.used_files().into_iter().map(|(f, _, p)| (f, p)).collect();
+        u.sort();
+        u
+    };
+    let written = |dir: &Path, what: &str| -> Vec<(bool, PathBuf)> {
+        let files = RunFiles::new(dir, &next);
+        let image = write_image(Vec::new(), &header, &refs, Some(&files)).unwrap();
+        let (_, back) = load(&image, Some(&runs_dir(dir)), &caps).unwrap_or_else(|e| panic!("{what}: {e}"));
+        for (i, s) in back.iter().enumerate() {
+            assert_eq!(cells_of(s), want[i], "{what}: cube {i}");
+        }
+        used(&files)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = written(dir.path(), "first");
+    assert!(files.iter().any(|f| f.0) && files.iter().filter(|f| !f.0).count() >= 2, "{files:?}");
+    let n = files.len();
+    let sets: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).chain([(0..n).collect()]).collect();
+    for gone in sets {
+        let what = format!("{:?} gone", gone.iter().map(|&i| &files[i].1).collect::<Vec<_>>());
+        for &i in &gone {
+            fs::remove_file(&files[i].1).unwrap();
+        }
+        let again = written(dir.path(), &what);
+        assert_eq!(again.len(), n, "{what}");
+        let new: Vec<&(bool, PathBuf)> = again.iter().filter(|f| !files.contains(f)).collect();
+        assert_eq!(new.len(), gone.len(), "{what}: written again {new:?}");
+        assert!(new.iter().all(|f| f.1.exists()), "{what}");
+        for &i in &gone {
+            assert!(new.iter().any(|f| f.0 == files[i].0), "{what}: of the same kind");
+        }
+        files = again;
+    }
+    let other = tempfile::tempdir().unwrap();
+    let there = written(other.path(), "another folder");
+    assert!(there.len() == n && there.iter().all(|f| f.1.starts_with(other.path())), "{there:?}");
+}
+
+/// The list of files no checkpoint names (`runs.unnamed`) removes, with no
+/// checkpoint there, only the files of the run folder it names by their
+/// names: a name with a path in it (up to the data folder, into a folder
+/// of the run folder, absolute, to another folder) names no file of the
+/// list, and the file it leads to stays. With a checkpoint there, nothing
+/// is removed (the next checkpoint removes what it does not name). The
+/// list goes either way.
+#[test]
+fn the_list_of_files_no_checkpoint_names_removes_only_files_of_the_run_folder() {
+    fn file_name(p: &Path) -> String {
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (data, other) = (root.path().join("data"), root.path().join("other"));
+    let runs = runs_dir(&data);
+    let name = |id: u64| file_name(&run_file_path(&runs, id));
+    for has_checkpoint in [false, true] {
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(runs.join("sub")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let listed = runs.join(name(1));
+        let filter = filter_file_path(&runs, 2);
+        let up = data.join(name(3));
+        let below = runs.join("sub").join(name(4));
+        let elsewhere = other.join(name(5));
+        for f in [&listed, &filter, &up, &below, &elsewhere] {
+            fs::write(f, b"a file").unwrap();
+        }
+        let list = [
+            name(1),
+            file_name(&filter),
+            format!("..\\{}", name(3)),
+            format!("../{}", name(3)),
+            format!("sub/{}", name(4)),
+            format!("sub\\{}", name(4)),
+            elsewhere.display().to_string(),
+            format!("..\\..\\other\\{}", name(5)),
+            name(6),
+            "desktop.ini".into(),
+        ];
+        fs::write(data.join(UNNAMED), list.iter().map(|n| format!("{n}\n")).collect::<String>()).unwrap();
+        let removed = remove_unnamed(&data, has_checkpoint).unwrap();
+        let what = format!("checkpoint {has_checkpoint}");
+        if has_checkpoint {
+            assert!(removed.is_empty() && listed.exists() && filter.exists(), "{what}");
+        } else {
+            assert_eq!(removed, [name(1), file_name(&filter)], "{what}");
+            assert!(!listed.exists() && !filter.exists(), "{what}");
+        }
+        for f in [&up, &below, &elsewhere] {
+            assert!(f.exists(), "{what}: {} removed", f.display());
+        }
+        assert!(!data.join(UNNAMED).exists(), "{what}: the list left");
+    }
 }
