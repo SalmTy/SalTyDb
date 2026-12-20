@@ -366,6 +366,42 @@ mod filter_file_tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called at each step of writing the files of a checkpoint, a backup
+    /// or a snapshot on this thread, with what was just done (tests: the
+    /// files as a crash right after it leaves them).
+    pub(crate) static AT_STEP: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A step of writing the files of an image is done (see `AT_STEP`;
+/// nothing outside the tests).
+#[inline]
+pub(crate) fn step(_what: &str) {
+    #[cfg(test)]
+    AT_STEP.with(|s| {
+        if let Some(f) = s.borrow_mut().as_mut() {
+            f(_what)
+        }
+    });
+}
+
+/// At open: removes what writes a stop cut short left in the data folder
+/// `dir`: files being written (`.tmp`) and the folders of other names
+/// a backup gave run files (named `staging` first).
+pub(crate) fn remove_temp_files(dir: &Path, staging: &str) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.path().extension().is_some_and(|x| x == "tmp") {
+                let _ = fs::remove_file(e.path());
+            }
+            if e.file_name().to_string_lossy().starts_with(staging) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
 /// The directory of a data directory's run files.
 pub(crate) fn runs_dir(dir: &Path) -> PathBuf {
     dir.join("runs")
@@ -431,12 +467,15 @@ impl<'a> RunFiles<'a> {
             let tmp = path.with_extension("sdrun.tmp");
             {
                 let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+                step("run file created");
                 let bytes = store.write_run_file(r, &mut w)?;
                 w.flush()?;
+                step("run file written");
                 w.get_ref().sync_all()?;
                 self.written.set(self.written.get() + bytes);
             }
             crate::wal::rename_over(&tmp, &path)?;
+            step("run file named");
             store.set_run_file(r, id);
         }
         self.used.borrow_mut().insert(id);
@@ -459,12 +498,15 @@ impl<'a> RunFiles<'a> {
             let tmp = path.with_extension("sdflt.tmp");
             {
                 let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+                step("filter file created");
                 let bytes = write_filter_words(&mut w, keys, words, |put| store.key_filter_words(put))?;
                 w.flush()?;
+                step("filter file written");
                 w.get_ref().sync_all()?;
                 self.written.set(self.written.get() + bytes);
             }
             crate::wal::rename_over(&tmp, &path)?;
+            step("filter file named");
             store.set_key_filter_file(id);
         }
         self.used.borrow_mut().insert(id);
@@ -489,8 +531,11 @@ impl<'a> RunFiles<'a> {
         let mut left = Vec::new();
         for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let path = e.path();
-            if run_file_id(&path).is_none_or(|id| !used.contains(&id)) && fs::remove_file(&path).is_err() {
-                left.push(path);
+            if run_file_id(&path).is_none_or(|id| !used.contains(&id)) {
+                match fs::remove_file(&path) {
+                    Ok(()) => step("unused run file removed"),
+                    Err(_) => left.push(path),
+                }
             }
         }
         left
@@ -1293,8 +1338,11 @@ pub(crate) fn write_snapshot(
     use std::io::{Seek, SeekFrom};
     fs::create_dir_all(parts)?;
     let mut w = BufWriter::with_capacity(1 << 20, File::create(manifest)?);
+    step("snapshot manifest created");
     w.write_all(&[0u8; SNAPSHOT_HEAD as usize])?;
     let mut w = write_image(w, header, stores, Some(files))?;
+    w.flush()?;
+    step("snapshot image written");
     let image = w.stream_position()? - SNAPSHOT_HEAD;
     let used = files.used_files();
     let mut trailer = Vec::with_capacity(8 + used.len() * 17);
@@ -1302,6 +1350,7 @@ pub(crate) fn write_snapshot(
     for (i, (filter, id, path)) in used.iter().enumerate() {
         let to = part_path(parts, i);
         link_or_copy(path, &to)?;
+        step("snapshot part linked");
         trailer.push(u8::from(*filter));
         put_u64(&mut trailer, *id);
         put_u64(&mut trailer, fs::metadata(&to)?.len());
@@ -1309,6 +1358,8 @@ pub(crate) fn write_snapshot(
     let crc = crc32fast::hash(&trailer);
     put_u32(&mut trailer, crc);
     w.write_all(&trailer)?;
+    w.flush()?;
+    step("snapshot trailer written");
     let mut head = Vec::with_capacity(SNAPSHOT_HEAD as usize);
     head.extend_from_slice(SNAPSHOT_MAGIC);
     put_u64(&mut head, image);
@@ -1320,6 +1371,7 @@ pub(crate) fn write_snapshot(
     w.flush()?;
     w.get_ref().sync_all()?;
     sync_dir(parts);
+    step("snapshot written");
     Ok(())
 }
 
@@ -1408,6 +1460,7 @@ pub(crate) fn adopt_snapshot(
     note_unnamed(runs, &names)?;
     for (from, to) in &taken {
         link_or_copy(from, to)?;
+        step("snapshot part taken");
     }
     sync_dir(runs);
     sync_dir(parts);
@@ -1437,6 +1490,7 @@ fn note_unnamed(runs: &Path, names: &[String]) -> Result<()> {
     if let Some(dir) = marker.parent() {
         sync_dir(dir);
     }
+    step("unnamed files listed");
     Ok(())
 }
 
@@ -1445,6 +1499,7 @@ fn note_unnamed(runs: &Path, names: &[String]) -> Result<()> {
 pub(crate) fn named(dir: &Path) {
     if fs::remove_file(dir.join(UNNAMED)).is_ok() {
         sync_dir(dir);
+        step("unnamed list removed");
     }
 }
 
@@ -1862,12 +1917,15 @@ pub(crate) fn write(
     let tmp = final_path.with_extension("sdcp.tmp");
     {
         let file = File::create(&tmp)?;
+        step("image created");
         let mut w = write_image(BufWriter::with_capacity(1 << 20, file), header, stores, Some(files))?;
         w.flush()?;
+        step("image written");
         w.get_ref().sync_all()?;
     }
     crate::wal::rename_over(&tmp, &final_path)?;
     sync_dir(dir);
+    step("image named");
     Ok(final_path)
 }
 

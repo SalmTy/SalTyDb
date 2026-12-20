@@ -158,9 +158,11 @@ impl Database {
             for name in &staged {
                 let rel = format!("runs/{name}");
                 let (bytes, crc32) = place(&staging.join(name), &partial.join(&rel))?;
+                checkpoint::step("backup file placed");
                 files.push(BackupFile { path: rel, bytes, crc32 });
             }
             let _ = fs::remove_dir_all(&staging);
+            checkpoint::step("backup staging removed");
             let image = checkpoint::checkpoint_path(&partial, lsn);
             let (bytes, crc32) = hash_file(&image)?;
             files.push(BackupFile { path: file_name(&image), bytes, crc32 });
@@ -197,6 +199,7 @@ impl Database {
             let mut f = File::create(partial.join(MANIFEST))?;
             f.write_all(&text)?;
             f.sync_all()?;
+            checkpoint::step("backup manifest written");
             crate::wal::sync_dir(&checkpoint::runs_dir(&partial));
             crate::wal::sync_dir(&partial);
             // Read back and checked before it is a backup.
@@ -217,6 +220,7 @@ impl Database {
         if let Some(parent) = to.parent() {
             crate::wal::sync_dir(parent);
         }
+        checkpoint::step("backup named");
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracing::info!(path = %to.display(), lsn = report.lsn, files = report.files, bytes = report.bytes, elapsed_ms, "backup written");
         Ok(BackupReport { path: to.to_path_buf(), elapsed_ms, ..report })
@@ -255,10 +259,12 @@ impl Database {
         let files = checkpoint::RunFiles::new(dir, &self.run_ids);
         checkpoint::write(partial, &data, &refs, &files)?;
         fs::create_dir_all(staging)?;
+        checkpoint::step("backup staging made");
         let mut names = Vec::new();
         for (_, _, path) in files.used_files() {
             let name = file_name(&path);
             checkpoint::link_or_copy(&path, &staging.join(&name))?;
+            checkpoint::step("backup file staged");
             names.push(name);
         }
         Ok((lsn, shard_lsns, names))

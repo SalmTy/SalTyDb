@@ -642,7 +642,7 @@ impl Database {
         let dir = config.storage.data_directory.clone();
         fs::create_dir_all(&dir)?;
         let lock = lock_directory(&dir)?;
-        remove_temp_files(&dir);
+        checkpoint::remove_temp_files(&dir, backup::STAGING_PREFIX);
         let cache_limit = config.engine.consolidation_cache_entries.max(1);
         let shards = Shards::new(&config);
 
@@ -2160,8 +2160,8 @@ impl Database {
         drop(stores);
         self.wal.delete_segments_before(lsn + 1)?;
         self.spills.lock().retain(|(at, path)| {
-            if *at <= lsn {
-                let _ = fs::remove_file(path);
+            if *at <= lsn && fs::remove_file(path).is_ok() {
+                checkpoint::step("spill file removed");
             }
             *at > lsn
         });
@@ -2173,8 +2173,11 @@ impl Database {
         }
         let mut left = Vec::new();
         for (old, p) in checkpoint::list_checkpoints(dir)? {
-            if old < lsn && fs::remove_file(&p).is_err() {
-                left.push(p);
+            if old < lsn {
+                match fs::remove_file(&p) {
+                    Ok(()) => checkpoint::step("older image removed"),
+                    Err(_) => left.push(p),
+                }
             }
         }
         left.extend(files.remove_unused());
@@ -2385,20 +2388,6 @@ impl Drop for RestoreHolder {
     fn drop(&mut self) {
         let was = std::mem::take(&mut self.0);
         CURRENT_HOLDER.with(|h| *h.borrow_mut() = was);
-    }
-}
-
-fn remove_temp_files(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            if e.path().extension().is_some_and(|x| x == "tmp") {
-                let _ = fs::remove_file(e.path());
-            }
-            // (The other names a backup that did not finish gave run files.)
-            if e.file_name().to_string_lossy().starts_with(backup::STAGING_PREFIX) {
-                let _ = fs::remove_dir_all(e.path());
-            }
-        }
     }
 }
 

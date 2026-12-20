@@ -962,6 +962,7 @@ impl Wal {
         let next = self.flushed_lsn.load(Ordering::Acquire) + 1;
         self.roll(&mut segment, next)?;
         self.bytes_since_checkpoint.store(0, Ordering::Relaxed);
+        crate::checkpoint::step("log rotated");
         Ok(next)
     }
 
@@ -970,6 +971,7 @@ impl Wal {
         for (lsn, path) in list_segments(&self.dir)? {
             if lsn < first_needed_lsn {
                 fs::remove_file(&path)?;
+                crate::checkpoint::step("log segment removed");
             }
         }
         Ok(())
