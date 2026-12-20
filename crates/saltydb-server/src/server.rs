@@ -435,6 +435,15 @@ impl Registry {
         self.bodies.held_total()
     }
 
+    /// Whether cellset `id` of database `db` has its cells the owner may
+    /// not write still to work out (`None`: no such cellset): see
+    /// `testkit`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn cellset_writes_pending(&self, db: &str, id: &str) -> Option<bool> {
+        let hosted = self.databases.get(&NameKey::new(db))?;
+        hosted.cellsets.find(id).map(|c| c.writes_pending())
+    }
+
     /// Cancels everything listed as running (requests, processes, chores):
     /// a stopping server has waited for them long enough.
     pub fn cancel_running(&self) {

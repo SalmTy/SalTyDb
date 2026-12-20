@@ -65,6 +65,13 @@ pub fn request_bodies_held(registry: &Registry) -> usize {
     registry.request_bodies_held()
 }
 
+/// Whether cellset `id` of database `db` has the cells its owner may not
+/// write still to work out (`None`: no such cellset): a request that
+/// showed values alone leaves them to a reader of what says it.
+pub fn cellset_writes_pending(registry: &Registry, db: &str, id: &str) -> Option<bool> {
+    registry.cellset_writes_pending(db, id)
+}
+
 /// Serves one database kept in `dir`, its log not synced (a test's data
 /// need not outlive it), as `tune` changes its configuration.
 pub fn serve_database(name: &str, dir: &Path, tune: impl FnOnce(&mut DatabaseConfig)) -> Served {
