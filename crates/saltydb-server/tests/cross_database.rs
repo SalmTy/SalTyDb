@@ -609,3 +609,8 @@ fn a_cellset_of_another_database_shows_the_holds_there() {
     assert_eq!(updateable("[b].[C]"), vec![json!(514), json!(258)]);
     assert_eq!(updateable("[C]"), vec![json!(258), json!(514)]);
 }
+
+#[path = "cross_database/kit.rs"]
+mod kit;
+#[path = "cross_database/writes.rs"]
+mod writes;

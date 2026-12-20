@@ -67,6 +67,10 @@ pub struct Cellset {
     /// Database the queried cube lives in (`None` = the hosting database).
     pub database: Option<String>,
     pub cube: String,
+    /// The cube's dimensions as the query had them: a cell's element ids
+    /// are of these (a dimension deleted and made again numbers its
+    /// elements anew; see `addresses`).
+    dimensions: Vec<Arc<saltydb_core::Dimension>>,
     pub axes: Vec<Arc<AxisResult>>,
     pub cells: RwLock<Cells>,
     /// The cell properties shown when a request selects none: those the
@@ -126,6 +130,30 @@ impl Need {
 }
 
 impl Cellset {
+    /// Whether a cell's element ids, as the query had them, still address
+    /// the same cell of `cube` (the cube of the cellset's name, now): the
+    /// same dimensions, each element still there under the name it had. A
+    /// cube or a dimension deleted and made again in between is another:
+    /// its ids are of other elements, or of none (a write through the
+    /// cellset went to another cell, or past the end of a dimension).
+    pub fn addresses(
+        &self,
+        model: &saltydb_core::Model,
+        cube: &saltydb_core::Cube,
+        coords: &[saltydb_core::ElementId],
+    ) -> bool {
+        let Ok(now) = model.cube_dims(cube) else { return false };
+        now.len() == self.dimensions.len()
+            && coords.len() == now.len()
+            && now.iter().zip(&self.dimensions).zip(coords).all(|((now, then), &e)| {
+                Arc::ptr_eq(now, then)
+                    || saltydb_core::NameKey::new(now.name()) == saltydb_core::NameKey::new(then.name())
+                        && now.element(e).is_some()
+                        && then.element(e).is_some()
+                        && now.element_name(e) == then.element_name(e)
+            })
+    }
+
     pub fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
@@ -420,6 +448,7 @@ impl CellsetStore {
         owner: &str,
         database: Option<String>,
         cube: String,
+        dimensions: Vec<Arc<saltydb_core::Dimension>>,
         axes: Vec<AxisResult>,
         cells: Cells,
         cell_properties: Option<&[String]>,
@@ -438,6 +467,7 @@ impl CellsetStore {
             holds_marked: Mutex::new(None),
             database,
             cube,
+            dimensions,
             axes: axes.into_iter().map(Arc::new).collect(),
             cells: RwLock::new(cells),
             cell_properties: rest_cell_properties(cell_properties),
@@ -586,7 +616,7 @@ mod tests {
             })
             .collect();
         let store = CellsetStore::new(Duration::from_secs(60), 100, 0);
-        let cs = store.insert("u", None, "C".into(), Vec::new(), with_coords, None, false);
+        let cs = store.insert("u", None, "C".into(), Vec::new(), Vec::new(), with_coords, None, false);
         // A numeric cell of three coordinates: 21 bytes.
         assert!(cs.bytes() <= 1000 * 21 + 64, "{}", cs.bytes());
         assert_eq!(store.bytes(), cs.bytes());
@@ -667,7 +697,7 @@ mod tests {
         let lazy = |store: &CellsetStore| {
             let r = run(false);
             assert!(r.flags_pending);
-            store.insert("u", None, "K".into(), r.axes, r.cells, None, true)
+            store.insert("u", None, "K".into(), Vec::new(), r.axes, r.cells, None, true)
         };
         let admin = saltydb_core::security::Principal::new("Admin".into(), Vec::new(), true);
         crate::rest::with_principal(admin, || {
@@ -738,18 +768,18 @@ mod tests {
         let one = size_of_result(&[], &cells(1000));
         let store = CellsetStore::new(Duration::from_secs(60), 100, one * 3 + one / 2);
         let ids: Vec<String> = (0..5)
-            .map(|_| store.insert("u", None, "C".into(), Vec::new(), cells(1000), None, false).id.clone())
+            .map(|_| store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(1000), None, false).id.clone())
             .collect();
         assert_eq!(store.bytes(), one * 3);
         assert!(store.get(&ids[0], "u").is_none() && store.get(&ids[1], "u").is_none());
         assert!(ids[2..].iter().all(|id| store.get(id, "u").is_some()));
-        let large = store.insert("u", None, "C".into(), Vec::new(), cells(10_000), None, false);
+        let large = store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(10_000), None, false);
         assert_eq!(store.bytes(), large.bytes());
         assert!(store.get(&large.id, "u").is_some());
         // No budget: nothing goes.
         let store = CellsetStore::new(Duration::from_secs(60), 100, 0);
         for _ in 0..5 {
-            store.insert("u", None, "C".into(), Vec::new(), cells(1000), None, false);
+            store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(1000), None, false);
         }
         assert_eq!(store.bytes(), one * 5);
     }
@@ -760,8 +790,9 @@ mod tests {
     #[test]
     fn the_oldest_kept_goes_first_after_deletes() {
         let one = size_of_result(&[], &cells(10));
-        let put =
-            |store: &CellsetStore| store.insert("u", None, "C".into(), Vec::new(), cells(10), None, false).id.clone();
+        let put = |store: &CellsetStore| {
+            store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(10), None, false).id.clone()
+        };
         let store = CellsetStore::new(Duration::from_secs(60), 3, 0);
         let (a, b, c) = (put(&store), put(&store), put(&store));
         assert!(store.remove(&a) && !store.remove(&a));

@@ -324,10 +324,12 @@ fn execute_query(
             saltydb_core::sandbox::mark_changed(&model, cube, &mut result.cells);
         }
     }
+    let dimensions = model.cube(&result.cube).and_then(|c| model.cube_dimensions(c)).unwrap_or_default();
     let cellset = svc.cellsets.insert(
         &svc.identity.user,
         database,
         result.cube,
+        dimensions,
         result.axes,
         result.cells,
         result.cell_properties.as_deref(),
@@ -643,6 +645,8 @@ fn expand_cell(
     pages: &mut GridPages,
 ) -> saltydb_core::Result<saltydb_core::spread::Expansion> {
     let Some(view) = cells.view(ordinal) else { return Err(Error::Invalid("No such cell.".into())) };
+    // (Of a cube or a dimension made again since the query: another cell.)
+    let gone = || Error::Invalid("The cell is no longer in the cube: run the query again.".into());
     let is_string_cell = matches!(view.value, crate::cellset::ValueView::String(_)) && !view.consolidated;
     if saltydb_core::spread::needs_grid(is_string_cell, &value) {
         let (cols_c, rows_c) = pages.consolidated.get_or_insert_with(|| page_consolidated(cs));
@@ -653,6 +657,9 @@ fn expand_cell(
             pages.page = Some((page_start, build_grid_page(cells, cols_c, rows_c, page_start, page_len)));
         }
         let (_, grid) = pages.page.as_ref().expect("laid out above");
+        if grid.cells.iter().filter_map(|c| c.coords.as_deref()).any(|k| !cs.addresses(model, cube, k)) {
+            return Err(gone());
+        }
         return saltydb_core::spread::expand_grid(model, src, cube, grid, ordinal - page_start, value, holds);
     }
     // (The cell alone as the grid: a command that is none, a calculated
@@ -664,6 +671,9 @@ fn expand_cell(
         col_consolidated: false,
         row_consolidated: false,
     };
+    if cell.coords.as_deref().is_some_and(|k| !cs.addresses(model, cube, k)) {
+        return Err(gone());
+    }
     let grid = saltydb_core::spread::Grid { cols: 1, cells: vec![cell] };
     saltydb_core::spread::expand_grid(model, src, cube, &grid, 0, value, holds)
 }
@@ -839,7 +849,16 @@ mod tests {
         let opts = saltydb_core::mdx::MdxOptions { cell_flags: true, ..Default::default() };
         let r = saltydb_core::mdx::execute(&model, &q, opts, &saltydb_core::mdx::AllowAll).unwrap();
         let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
-        let cs = store.insert("u", None, "Readings".into(), r.axes, r.cells, None, false);
+        let cs = store.insert(
+            "u",
+            None,
+            "Readings".into(),
+            model.cube_dimensions(model.cube("Readings").unwrap()).unwrap(),
+            r.axes,
+            r.cells,
+            None,
+            false,
+        );
         let cells = cs.cells.read();
         let n = cells.len();
         assert_eq!(n, 4 * 4 * 2);
