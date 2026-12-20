@@ -709,7 +709,7 @@ impl Database {
         // Records kept that are tagged past the catalog's end (what they
         // depend on is there; writes into sandboxes after it are not).
         let mut past_the_end = 0u64;
-        model.set_engine(&config.engine);
+        model.set_engine(&config);
         model.sandbox_cells_per_user = config.max_sandbox_cells_per_user;
         model.replaying = true;
         // The image's sandboxes hold cells that fit its model.
@@ -1557,7 +1557,7 @@ impl Database {
     /// Publishes a model, with the database's settings the engine reads
     /// from it (the gate is held: the last record logged is in it).
     pub(super) fn publish(&self, mut model: Model) {
-        model.set_engine(&self.config.engine);
+        model.set_engine(&self.config);
         model.sandbox_cells_per_user = self.config.max_sandbox_cells_per_user;
         // (Under the gate: no sandbox is written meanwhile.)
         crate::sandbox::recheck_all(&model);

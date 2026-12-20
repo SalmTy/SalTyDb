@@ -1170,3 +1170,66 @@ pub(super) fn delete_listed_element(
     })?;
     Ok(Some(Reply::no_content()))
 }
+
+/// A write of cells of a control cube by a user other than an
+/// administrator (see `check_ops`).
+pub(super) fn check_control_cube_write(
+    model: &Model,
+    p: &saltydb_core::security::Principal,
+    cube: &str,
+    cells: &[saltydb_core::ops::CellWrite],
+) -> saltydb_core::Result<()> {
+    use saltydb_core::security::{ADMIN, CLIENT_GROUPS, GROUPS};
+    // Control cubes (attributes, picklists, properties, the security cubes):
+    // as `Principal::cube_level` gives (`}CubeSecurity`, the rights written
+    // when the cube was made among them, the administrators' groups), and the
+    // elements of each cell as element security gives, as on the reference
+    // server: a cube read masked refuses the write (67), a cell read but not
+    // written is a string cell refused (285; a number in a cube read but not
+    // written, but for attributes, 144), an element not read is not found.
+    let c = model.cube(cube)?;
+    if read_only_user(model, &p.user) {
+        return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+    }
+    let level = p.cube_level(model, c.name());
+    if p.masks_values(model, c.name()) {
+        return Err(denied("67", "ObjectSecurityNoWriteRights"));
+    }
+    if !level.can_read() {
+        return Err(Error::not_found("Cube", c.name()));
+    }
+    // (An element not read is not found before the cube's right is asked
+    // about, as on the reference server.)
+    use saltydb_core::security::Level;
+    let dims = model.cube_dimensions(c)?;
+    let mut read_only = !level.can_write();
+    for cell in cells {
+        for (d, &e) in dims.iter().zip(&cell.coords) {
+            if !p.element_allows(model, d.name(), e, Level::Write) {
+                if !p.element_allows(model, d.name(), e, Level::Read) {
+                    return Err(Error::not_found("Element", d.element_name(e)));
+                }
+                read_only = true;
+            }
+        }
+    }
+    if !level.can_write()
+        && !c.name().starts_with(ATTRIBUTES_PREFIX)
+        && cells.iter().any(|cell| !saltydb_core::Cube::is_text(&dims, &cell.coords))
+    {
+        return Err(denied("144", "No write access to the cube."));
+    }
+    if read_only {
+        return Err(denied("285", "StringCellUpdateError"));
+    }
+    // Memberships of `ADMIN` are the administrators' to give, whoever else
+    // may write memberships as cells.
+    if cube.eq_ignore_ascii_case(CLIENT_GROUPS) {
+        let admins =
+            model.dimension(GROUPS).ok().and_then(|g| g.default_hierarchy().and_then(|h| g.lookup_in(h, ADMIN).ok()));
+        if admins.is_some_and(|a| cells.iter().any(|c| c.coords.get(1) == Some(&a))) {
+            return Err(denied("63", "ObjectSecurityNoAdminRights"));
+        }
+    }
+    Ok(())
+}

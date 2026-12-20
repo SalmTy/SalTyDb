@@ -91,14 +91,21 @@ pub struct Model {
     /// database's `DatabaseConfig::max_sandbox_cells_per_user`, set when it
     /// publishes a model); 0: no limit.
     pub(crate) sandbox_cells_per_user: usize,
+    /// Only `ADMIN` and `SecurityAdmin` see the security cubes (the
+    /// database's `Security.SecurityCubesByRights` off, set when it
+    /// publishes a model). A model of no database lets `}CubeSecurity`
+    /// say, as the setting's default does.
+    pub(crate) security_cubes_hidden: bool,
 }
 
 impl Model {
     /// Takes the database's settings the engine reads from its model.
-    pub(crate) fn set_engine(&mut self, engine: &crate::config::EngineConfig) {
+    pub(crate) fn set_engine(&mut self, config: &crate::config::DatabaseConfig) {
+        let engine = &config.engine;
         self.keep_attribute_zeros = engine.keep_numeric_attribute_zeros;
         self.trim_text = engine.trim_text;
         self.mdx_ignores_case = !engine.mdx_case_sensitive;
+        self.security_cubes_hidden = !config.security.security_cubes_by_rights;
     }
 }
 

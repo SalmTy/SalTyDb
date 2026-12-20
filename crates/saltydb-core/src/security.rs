@@ -14,6 +14,17 @@
 //!   - while a security cube does not exist, the objects it would govern
 //!     are fully accessible; once it exists, objects without an entry for
 //!     any of the user's groups are `NONE`.
+//! * `DataAdmin` reads and writes every cube but the security cubes, every
+//!   element and every cell, whatever the security cubes say; `SecurityAdmin`
+//!   writes the security cubes, sees every element and lists every other
+//!   cube, whose values it is shown empty and read-only whatever its other
+//!   groups have on the cube, `DataAdmin` too (as on the reference server).
+//! * The built-in groups' rights are fixed: their cells in the cubes of
+//!   group rights take no value (see `fixed_group_right`).
+//! * The security cubes themselves: `SecurityAdmin` writes them; with
+//!   `Security.SecurityCubesByRights` (the default) `DataAdmin` reads them
+//!   and everyone else has what `}CubeSecurity` gives, as on the reference
+//!   server; without it nobody else sees them.
 //! * Model changes need `ADMIN` (or `DataAdmin`); user and group management
 //!   needs `ADMIN` or `SecurityAdmin`.
 
@@ -165,6 +176,27 @@ pub fn is_security_cube(cube: &str) -> bool {
             .any(|p| k.starts_with(&p.to_ascii_lowercase()))
 }
 
+/// Whether a cell of a cube of group rights (`}CubeSecurity`,
+/// `}ProcessSecurity`, `}ElementSecurity_<dim>`) is the right of one of the
+/// built-in groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,
+/// `OperationsAdmin`): their rights are fixed, and such a cell takes no
+/// value, not even from an administrator, as on the reference server.
+pub fn fixed_group_right(model: &Model, cube: &str, coords: &[ElementId]) -> bool {
+    if !is_group_rights_cube(cube) {
+        return false;
+    }
+    let (Ok(groups), Some(&g)) = (model.dimension(GROUPS), coords.last()) else { return false };
+    groups.element(g).is_some() && DEFAULT_GROUPS.iter().any(|b| b.eq_ignore_ascii_case(groups.element_name(g)))
+}
+
+/// Whether a cube holds groups' rights on objects or elements, a right a
+/// cell (see `fixed_group_right`).
+pub fn is_group_rights_cube(cube: &str) -> bool {
+    let k = cube.to_ascii_lowercase();
+    [CUBE_SECURITY, PROCESS_SECURITY].iter().any(|c| k == c.to_ascii_lowercase())
+        || k.starts_with(&ELEMENT_SECURITY_PREFIX.to_ascii_lowercase())
+}
+
 /// Access rights, weakest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -264,6 +296,12 @@ pub struct Principal {
     pub groups: Vec<String>,
     /// Bypasses every check (ADMIN group, or security disabled).
     pub admin: bool,
+    /// In `DataAdmin` (see `cube_rights`, `cell_security`).
+    data_admin: bool,
+    /// Every element is the user's: an administrator, `DataAdmin` or
+    /// `SecurityAdmin` (element security does not reach them on the
+    /// reference server).
+    every_element: bool,
     /// Element rights per dimension (see `ElementRights`).
     elements: RefCell<HashMap<NameKey, ElementRights>>,
     /// Rights per cube, and whether its values are masked (see
@@ -312,10 +350,15 @@ impl Clone for Principal {
 
 impl Principal {
     pub fn new(user: String, groups: Vec<String>, admin: bool) -> Principal {
+        let member = |g: &str| groups.iter().any(|m| m.eq_ignore_ascii_case(g));
+        let data_admin = member(DATA_ADMIN);
+        let every_element = admin || data_admin || member(SECURITY_ADMIN);
         Principal {
             user,
             groups,
             admin,
+            data_admin,
+            every_element,
             elements: RefCell::new(HashMap::new()),
             cubes: RefCell::new(HashMap::new()),
             dimensions: RefCell::new(HashMap::new()),
@@ -441,12 +484,20 @@ impl Principal {
         self.cube_rights(model, cube).0
     }
 
-    /// Whether a cube the user lists and reads shows them no values: a
-    /// control cube other than a security cube, to a security
-    /// administrator whose groups have no `READ` on it in `}CubeSecurity`
-    /// (cells shown empty and read-only, as on the reference server).
+    /// Whether a cube the user lists and reads shows them no values: any
+    /// cube but the security cubes, to a security administrator, whatever
+    /// its other groups have on it in `}CubeSecurity` (cells shown empty
+    /// and read-only, writes refused, as on the reference server).
     pub fn masks_values(&self, model: &Model, cube: &str) -> bool {
         self.cube_rights(model, cube).1
+    }
+
+    /// Whether element security leaves every element to the user: an
+    /// administrator, `DataAdmin` or `SecurityAdmin`, as on the reference
+    /// server (where an element right written for those groups is no
+    /// right at all).
+    pub fn sees_every_element(&self) -> bool {
+        self.every_element
     }
 
     fn cube_rights(&self, model: &Model, cube: &str) -> (Level, bool) {
@@ -456,53 +507,55 @@ impl Principal {
         if let Some(l) = self.cubes.borrow().get(&NameKey::new(cube)) {
             return *l;
         }
-        // The cubes that say who is in which group and who may do what are
-        // security administrators' whatever else says (security L1).
-        let rights = if is_security_cube(cube) && !self.can_manage_security() {
-            (Level::None, false)
-        } else {
-            match (model.cube(CUBE_SECURITY), model.dimension(CUBES)) {
-                (Ok(sec), Ok(cubes)) => {
-                    let entry = match cubes.default_hierarchy().and_then(|h| cubes.lookup_in(h, cube).ok()) {
-                        Some(id) => self.level_in(model, sec, id, Level::Admin),
-                        None => Level::None,
-                    };
-                    let floor = self.control_floor(cube);
-                    let masked = !entry.can_read() && floor == Level::Read && !is_security_cube(cube);
-                    (entry.max(floor), masked)
-                }
-                // (No cube security: every cube is written but the control
-                // cubes, read by all and written by their administrators.)
-                _ if cube.starts_with('}') => (self.control_floor(cube).max(Level::Read), false),
-                _ => (Level::Write, false),
-            }
-        };
+        let rights = self.rights_on(model, cube);
         self.cubes.borrow_mut().insert(NameKey::new(cube), rights);
         rights
     }
 
-    /// What the administrators of a control cube's content have on it
-    /// without an entry in `}CubeSecurity`, as on the reference server:
-    /// `SecurityAdmin` writes the security cubes; `DataAdmin` writes the
-    /// others (attributes, picklists, properties), which `SecurityAdmin`
-    /// lists and reads with their values masked (see `masks_values`).
-    /// Anyone else has what `}CubeSecurity` gives them (the rights written
-    /// when the cube was made among them: see `database::stage`).
-    fn control_floor(&self, cube: &str) -> Level {
-        if !cube.starts_with('}') {
-            Level::None
-        } else if is_security_cube(cube) {
-            if self.can_manage_security() {
-                Level::Write
-            } else {
+    /// A cube's rights as the reference server works them out (see the
+    /// module's notes), and whether its values are masked.
+    fn rights_on(&self, model: &Model, cube: &str) -> (Level, bool) {
+        // The user's entry in `}CubeSecurity` (`None`: there is no such cube).
+        let entry = match (model.cube(CUBE_SECURITY), model.dimension(CUBES)) {
+            (Ok(sec), Ok(cubes)) => Some(match cubes.default_hierarchy().and_then(|h| cubes.lookup_in(h, cube).ok()) {
+                Some(id) => self.level_in(model, sec, id, Level::Admin),
+                None => Level::None,
+            }),
+            _ => None,
+        };
+        let security_admin = self.in_group(SECURITY_ADMIN);
+        if is_security_cube(cube) {
+            // Who is in which group and who may do what: the security
+            // administrators', whatever else says; then, with
+            // `Security.SecurityCubesByRights`, `DataAdmin` reads them (an
+            // entry of another of its groups changes nothing, as on the
+            // reference server) and everyone else has their entry (none
+            // without `}CubeSecurity`). Without it nobody else sees them
+            // (security L1).
+            let level = if security_admin {
+                entry.unwrap_or(Level::None).max(Level::Write)
+            } else if model.security_cubes_hidden {
                 Level::None
-            }
-        } else if self.can_change_model() {
-            Level::Write
-        } else if self.can_manage_security() {
-            Level::Read
-        } else {
-            Level::None
+            } else if self.data_admin {
+                Level::Read
+            } else {
+                entry.unwrap_or(Level::None)
+            };
+            return (level, false);
+        }
+        match entry {
+            // `SecurityAdmin`: listed and read with no values, whatever its
+            // other groups have on the cube (`READ`, `WRITE`), `DataAdmin`
+            // among them, as on the reference server.
+            Some(_) if security_admin => (Level::Read, true),
+            // `DataAdmin`: every other cube, an entry of `NONE` or `READ`
+            // notwithstanding.
+            _ if self.data_admin => (entry.unwrap_or(Level::None).max(Level::Write), false),
+            Some(e) => (e, false),
+            // (No cube security: every cube is written but the control
+            // cubes, read by all and written by their administrators.)
+            None if cube.starts_with('}') => (Level::Read, false),
+            None => (Level::Write, false),
         }
     }
 
@@ -533,7 +586,9 @@ impl Principal {
     /// What it learns is kept with the principal when it is dropped, for
     /// the next asker of the request.
     pub fn cell_security<'m>(&'m self, model: &'m Model, cube: &Cube) -> Option<CellSecurity<'m>> {
-        if self.admin || cube.name().starts_with('}') {
+        // (Cell security does not reach `DataAdmin` on the reference
+        // server, its own entries included.)
+        if self.admin || self.data_admin || cube.name().starts_with('}') {
             return None;
         }
         let sec = model.cube(&format!("{CELL_SECURITY_PREFIX}{}", cube.name())).ok()?.clone();
@@ -650,7 +705,7 @@ impl Principal {
     /// An element's level, exact or (when `enough` is lower than
     /// `Level::Admin`) at least `enough` when the user has that much.
     fn element_rights(&self, model: &Model, dim: &str, element: ElementId, enough: Level) -> Level {
-        if self.admin {
+        if self.every_element {
             return Level::Admin;
         }
         let mut all = self.elements.borrow_mut();
@@ -1160,11 +1215,12 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
     }
 
     fn restricts_elements(&self) -> bool {
-        !self.principal.admin
+        !self.principal.sees_every_element()
     }
 
     fn restricts_dimension(&self, dimension: &str) -> bool {
-        !self.principal.admin && self.model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+        !self.principal.sees_every_element()
+            && self.model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
     }
 
     fn cube_readable(&self, cube: &Cube) -> bool {

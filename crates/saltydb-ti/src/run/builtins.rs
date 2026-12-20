@@ -285,6 +285,11 @@ impl<'db> Run<'db, '_> {
                     }
                     None => Cube::classify(&dims, &coords),
                 };
+                // A built-in group's right in a cube of group rights takes
+                // no value, as on the reference server (its message).
+                if saltydb_core::security::fixed_group_right(&model, cube.name(), &coords) {
+                    return minor("Cell type is consolidated");
+                }
                 let value = match (spec.op, kind) {
                     (_, CellKind::ConsolidatedNumeric) if spec.op != Builtin::CellPutS => {
                         return minor("Cell type is consolidated")
@@ -958,6 +963,12 @@ impl<'db> Run<'db, '_> {
                 let g =
                     groups.as_ref().and_then(|gd| gd.default_hierarchy().and_then(|h| gd.lookup_in(h, &group).ok()));
                 let Some(g) = g else { return minor(format!("Group \"{group}\" not found")) };
+                // The built-in groups' element rights are fixed (element
+                // security does not reach them): a right put for one is not
+                // written, as on the reference server (no error either).
+                if saltydb_core::security::DEFAULT_GROUPS.iter().any(|b| group.trim().eq_ignore_ascii_case(b)) {
+                    return Ok(Val::Num(0.0));
+                }
                 let cube = format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name());
                 let mut ops = Vec::new();
                 if model.cube(&cube).is_err() {

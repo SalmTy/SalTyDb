@@ -23,9 +23,10 @@ pub struct DatabaseConfig {
     pub storage: StorageConfig,
     pub engine: EngineConfig,
     pub sharding: ShardingConfig,
-    /// The rules a new password keeps (the `Security` section's other
-    /// settings, how requests are authenticated, are the server's).
-    pub security: PasswordRules,
+    /// The settings of the `Security` section the engine keeps: the rules
+    /// a new password keeps, who reads the security cubes (the section's
+    /// other settings, how requests are authenticated, are the server's).
+    pub security: SecurityRules,
     pub processes: ProcessConfig,
     /// What the program hosting the database keeps with it (never read
     /// from a file).
@@ -47,7 +48,7 @@ impl Default for DatabaseConfig {
             storage: StorageConfig::default(),
             engine: EngineConfig::default(),
             sharding: ShardingConfig::default(),
-            security: PasswordRules::default(),
+            security: SecurityRules::default(),
             processes: ProcessConfig::default(),
             host: HostSettings::default(),
             max_sandbox_cells_per_user: 0,
@@ -237,12 +238,12 @@ impl std::fmt::Debug for HostSettings {
     }
 }
 
-/// The rules a new password keeps, whoever sets it: a request, or a
-/// process (`AssignClientPassword`). In the configuration file they are
-/// keys of a database's `Security` section.
+/// The settings of a database's `Security` section the engine reads: the
+/// rules a new password keeps, whoever sets it (a request, or a process's
+/// `AssignClientPassword`), and who reads the security cubes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
-pub struct PasswordRules {
+pub struct SecurityRules {
     /// Shortest password accepted (0: any), as the reference server's
     /// `PasswordMinimumLength`. 12 by default, as password standards ask
     /// (the reference server's 0 lets one letter be a password).
@@ -255,11 +256,22 @@ pub struct PasswordRules {
     /// new one may not be (0: none is asked about; 1: the current one; at
     /// most 24). The earlier ones are kept as hashes.
     pub password_history: u32,
+    /// Users who are not administrators of security read the security
+    /// cubes (`}CubeSecurity`, `}ClientGroups`, `}ElementSecurity_<dim>`
+    /// and the others: see `security::is_security_cube`) as `}CubeSecurity`
+    /// gives them, and `DataAdmin` reads them all, as on the reference
+    /// server. Off: only `ADMIN` and `SecurityAdmin` see them.
+    pub security_cubes_by_rights: bool,
 }
 
-impl Default for PasswordRules {
+impl Default for SecurityRules {
     fn default() -> Self {
-        PasswordRules { password_minimum_length: 12, password_deny_common: false, password_history: 0 }
+        SecurityRules {
+            password_minimum_length: 12,
+            password_deny_common: false,
+            password_history: 0,
+            security_cubes_by_rights: true,
+        }
     }
 }
 

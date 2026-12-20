@@ -719,6 +719,12 @@ impl<'a> CellUpdates<'a> {
 /// nothing), the body read as it comes (see [`CellUpdates`]).
 pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>, name: &str, body: &[u8]) -> R<Reply> {
     let cells = crate::compat::unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase()) == "updatecells";
+    // A cube read with its values masked (`SecurityAdmin` without `READ`):
+    // refused before any value is looked at (a picklist's, a spread's), as
+    // on the reference server.
+    if principal().masks_values(model, cube.name()) {
+        return Err(denied("67", "ObjectSecurityNoWriteRights").into());
+    }
     let mut u = CellUpdates::new(&*db, model, cube);
     if cells {
         let listed = read_list(body, Some("Updates"), false, |event| match event {
