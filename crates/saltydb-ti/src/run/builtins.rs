@@ -279,7 +279,7 @@ impl<'db> Run<'db, '_> {
                 // A security cube (memberships, rights) is written only by a
                 // run with security access, as the security functions are:
                 // the reference server aborts the run.
-                if !self.env.security_access && saltydb_core::security::is_security_cube(cube.name()) {
+                if !self.security && saltydb_core::security::is_security_cube(cube.name()) {
                     return Err(Signal::Fatal(format!(
                         "{}: the process has no security access (HasSecurityAccess)",
                         spec.name
@@ -746,7 +746,7 @@ impl<'db> Run<'db, '_> {
             | Builtin::DeleteGroup
             | Builtin::AssignClientToGroup
             | Builtin::RemoveClientFromGroup
-                if !self.env.security_access =>
+                if !self.security =>
             {
                 // The reference server aborts the run.
                 Err(Signal::Fatal(format!("{}: the process has no security access (HasSecurityAccess)", spec.name)))

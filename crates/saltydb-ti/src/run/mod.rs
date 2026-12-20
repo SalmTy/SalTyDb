@@ -131,8 +131,10 @@ pub struct Env {
     pub user: String,
     /// Deepest `ExecuteProcess` nesting.
     pub max_depth: usize,
-    /// Whether the run may change security (clients, groups): the caller is
-    /// an administrator, or the process has `HasSecurityAccess`.
+    /// Whether every process of the run may change security (clients,
+    /// groups, the security cubes): the caller is an administrator. Else a
+    /// process may when it has `HasSecurityAccess` itself, whatever the
+    /// process that called it has, as on the reference server.
     pub security_access: bool,
     /// Hashes passwords for `AssignClientPassword` (the server's scheme).
     pub hash_password: Option<fn(&str) -> String>,
@@ -386,6 +388,7 @@ fn execute_top(
         arrays: Vec::new(),
         tasks: Vec::new(),
         commits: 0,
+        security: env.security_access,
     };
     if let Some(which) = env.refuse {
         run.tx.refuse(which);
@@ -578,6 +581,10 @@ struct Run<'db, 'e> {
     tasks: Vec<Arc<extensions::Task>>,
     /// How often the run has committed before its end (`ProcessCommit`).
     commits: usize,
+    /// Whether the process running now may change security: the caller is
+    /// an administrator, or the process has `HasSecurityAccess` (its own,
+    /// not its caller's: set for each process called).
+    security: bool,
 }
 
 /// A temporary view or subset: gone when the run ends. One of a name that
@@ -804,7 +811,21 @@ impl<'db> Run<'db, '_> {
     }
 
     /// Runs a process; `compiled` is its program when it is known already.
+    /// It changes security by its own `HasSecurityAccess` (or the caller's
+    /// being an administrator), whatever the process that called it had.
     fn process_compiled(
+        &mut self,
+        process: &Process,
+        compiled: Option<Arc<Program>>,
+        args: &[(String, ParamValue)],
+    ) -> Result<Outcome> {
+        let caller = std::mem::replace(&mut self.security, self.env.security_access || process.has_security_access);
+        let outcome = self.process_program(process, compiled, args);
+        self.security = caller;
+        outcome
+    }
+
+    fn process_program(
         &mut self,
         process: &Process,
         compiled: Option<Arc<Program>>,

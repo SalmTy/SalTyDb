@@ -1274,3 +1274,58 @@ fn the_node_running_a_move_stopped_in_the_middle_of_it() {
     c.stop();
     stop_all(rest);
 }
+
+/// A user deleted while holding locks (two cubes, a dimension, an element)
+/// has them released on every node, the `LOCK` property cleared: on the
+/// copies that saw the deletion, and on a node stopped before it that
+/// catches up after a checkpoint taken while the locks were held and
+/// another taken after the deletion. Another user's lock stays.
+#[test]
+fn a_deleted_users_locks_are_released_on_every_node() {
+    use saltydb_core::ops::LockTarget;
+    use saltydb_core::Op;
+    let _t = turn();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(3, 3);
+    let mut nodes = cl.model(dir.path(), 3, 2);
+    let user = |n: &str| Op::CreateUser { name: n.into(), friendly_name: None, password_hash: None, enabled: true };
+    nodes[0].db().execute(vec![user("u1"), user("u2")]).unwrap();
+    let held = [
+        LockTarget::Cube("K0".into()),
+        LockTarget::Cube("K1".into()),
+        LockTarget::Dimension("Region".into()),
+        LockTarget::Element { dimension: "Region".into(), element: "R1".into() },
+    ];
+    let mut locks: Vec<Op> = held.iter().map(|t| Op::SetLock { target: t.clone(), owner: Some("u1".into()) }).collect();
+    locks.push(Op::SetLock { target: LockTarget::Dimension("Measure".into()), owner: Some("u2".into()) });
+    nodes[0].db().execute(locks).unwrap();
+    let lsn = nodes[0].db().last_lsn();
+    wait_until("the locks on every node", || nodes.iter().all(|n| n.db().last_lsn() >= lsn));
+    let lock_q = |c: &str| {
+        format!("SELECT {{[}}CubeProperties].[}}CubeProperties].[LOCK]}} ON 0, {{[}}Cubes].[}}Cubes].[{c}]}} ON 1 FROM [}}CubeProperties]")
+    };
+    all_read(&nodes.iter().collect::<Vec<_>>(), &lock_q("K1"), json!("u1"));
+    let c = nodes.pop().unwrap();
+    c.stop();
+    nodes[0].db().checkpoint().unwrap();
+    nodes[0].db().execute(vec![Op::DeleteUser { name: "u1".into() }]).unwrap();
+    nodes[0].db().checkpoint().unwrap();
+    nodes.push(cl.start(2, dir.path()));
+    wait_until("catch-up", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    for (i, n) in nodes.iter().enumerate() {
+        let m = n.db().model();
+        assert!(m.user("u1").is_none(), "node {i}");
+        for t in &held {
+            assert_eq!(m.lock_owner(t), None, "node {i}: {t:?}");
+        }
+        assert_eq!(m.lock_owner(&LockTarget::Dimension("Measure".into())), Some("u2"), "node {i}");
+    }
+    let refs: Vec<&Node> = nodes.iter().collect();
+    all_read(&refs, &lock_q("K0"), json!(""));
+    all_read(&refs, &lock_q("K1"), json!(""));
+    for n in &refs {
+        assert_eq!(n.write("K1", "R1", "Sales", 3.0), 204);
+    }
+    drop(refs);
+    stop_all(Arc::new(nodes));
+}

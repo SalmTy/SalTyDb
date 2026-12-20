@@ -676,3 +676,39 @@ fn processes_write_security_cubes_only_with_security_access() {
     assert_eq!(run("Admin", "P3"), "CompletedSuccessfully");
     assert_eq!(cells(&s, "Admin", rights).unwrap()[0].1, json!("READ"));
 }
+
+/// A process called by another (`ExecuteProcess`) changes security by its
+/// own `HasSecurityAccess`, not its caller's, as on the reference server
+/// (probed): called from a process with it, one without is aborted (its
+/// caller ends with minor errors); called from a process without it, one
+/// with it writes the security cubes and runs the security functions.
+/// The administrator's run changes security in every process it calls.
+#[test]
+fn called_processes_change_security_by_their_own_access() {
+    let s = served(true);
+    admin(&s, "POST", "Cubes", cube("}ProcessSecurity", &["}Processes", "}Groups"]));
+    for (name, code, access) in [
+        ("Q1", "ExecuteProcess('Q2');", true),
+        ("Q2", "CellPutS('G2','}ClientGroups','u1','G2');", false),
+        ("Q3", "ExecuteProcess('Q4');", false),
+        ("Q4", "CellPutS('G2','}ClientGroups','u1','G2');", true),
+        ("Q5", "ExecuteProcess('Q6');", true),
+        ("Q6", "RemoveClientFromGroup('u1','G2');", false),
+    ] {
+        admin(&s, "POST", "Processes", json!({ "Name": name, "PrologProcedure": code, "HasSecurityAccess": access }));
+        right(&s, "}ProcessSecurity", name, "G1", "READ");
+    }
+    let run = |who: &str, p: &str| {
+        let r = s.by(who, "POST", &format!("Processes('{p}')/{SCHEMA_ALIAS}.ExecuteWithReturn"), json!({}));
+        assert_eq!(r.status, 201, "{}", r.text);
+        r.body["ProcessExecuteStatusCode"].as_str().unwrap().to_string()
+    };
+    assert_eq!(run("u1", "Q1"), "HasMinorErrors");
+    assert_eq!(groups_of(&s, "u1"), ["G1"]);
+    assert_eq!(run("u1", "Q3"), "CompletedSuccessfully");
+    assert_eq!(groups_of(&s, "u1"), ["G1", "G2"]);
+    assert_eq!(run("u1", "Q5"), "HasMinorErrors");
+    assert_eq!(groups_of(&s, "u1"), ["G1", "G2"]);
+    assert_eq!(run("Admin", "Q5"), "CompletedSuccessfully");
+    assert_eq!(groups_of(&s, "u1"), ["G1"]);
+}

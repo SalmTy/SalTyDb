@@ -438,8 +438,8 @@ Locking needs `LOCK` (or `ADMIN`) on the object (`}CubeSecurity`, `}DimensionSec
 `}ElementSecurity_<dim>`); `WRITE` and `RESERVE` answer code 64. Only the holder or an
 administrator unlocks (others: code 63); unlocking an unlocked object answers code 248. Locks are
 logged, checkpointed and replicated with the catalog, and go away with their object and with
-the user who holds them (the reference server keeps a deleted user's locks, for a user made later
-under the name to unlock). `RESERVE`
+the user who holds them, on every node of a cluster (the reference server keeps a deleted user's
+locks, for a user made later under the name to unlock, given `LOCK` on the object). `RESERVE`
 grants what `WRITE` does. The holder of a cube or dimension lock shows in the `LOCK` cell of `}CubeProperties` /
 `}DimensionProperties`. These property cubes exist with the other security objects and have the
 reference server's properties. SalTyDB acts on `LOCK`, `DATARESERVATIONMODE` (see below) and the
@@ -512,7 +512,9 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
   `RemoveClientFromGroup`) aborts it unless the process has `HasSecurityAccess`, and so does
   writing a security cube's cells (`CellPutS` into `}ClientGroups`, `}CubeSecurity` and the others),
   whatever the user may write in the cube, as on the reference server. With it, whoever may run
-  the process changes security.
+  the process changes security. Each process goes by its own `HasSecurityAccess`: one called with
+  `ExecuteProcess` (or `RunProcess`) by a process that has it does not inherit it, and one that has
+  it changes security when called by a process that does not.
 
 Chores follow `}ChoreSecurity` (`}Chores` x `}Groups`) the same way: users outside `ADMIN` see and
 run only chores with `READ`; only administrators change them. A chore's tasks run with the
