@@ -217,8 +217,13 @@ server: a client obtains the token from the provider and sends it.
   (`404`), queries (`400`, `65`) nor writes (`404`) it. Element security of a security cube's
   own dimension applies to its rows as to any cube's: in `}ElementSecurity_<dim>` a user reads
   only the rows of the elements they read, and writes only those they write (`285` at `READ`,
-  `404` at `NONE`). Memberships of `ADMIN` are written by administrators only (`400`, `63`),
-  whoever else may write `}ClientGroups`. Without the setting nobody else sees them: for other
+  `404` at `NONE`). A writer of `}ClientGroups` writes memberships of `ADMIN` as any other, as on
+  the reference server: it makes itself or another an administrator, and takes any administrator,
+  the last too, out of `ADMIN` (nothing stops it); to a security administrator the `ADMIN` column
+  is read-only (`149` in a cellset's `PATCH`, `285` by the update action), whatever its other
+  groups may write. The reference server's built-in `Admin` stays an administrator out of `ADMIN`;
+  SalTyDB has no such user: a database whose `ADMIN` is emptied has no administrator until a
+  writer of `}ClientGroups` writes one back, so give `WRITE` on it with care. Without the setting nobody else sees them: for other
   users they do not exist (not listed, `404`, refused in MDX), whatever `}CubeSecurity` says.
   Without `}CubeSecurity` no one but `ADMIN`, `SecurityAdmin` and (with the setting)
   `DataAdmin` reads them. Other control
@@ -432,7 +437,9 @@ administrators and the lock holder included, and to process writes as well as RE
 Locking needs `LOCK` (or `ADMIN`) on the object (`}CubeSecurity`, `}DimensionSecurity`,
 `}ElementSecurity_<dim>`); `WRITE` and `RESERVE` answer code 64. Only the holder or an
 administrator unlocks (others: code 63); unlocking an unlocked object answers code 248. Locks are
-logged, checkpointed and replicated with the catalog, and go away with their object. `RESERVE`
+logged, checkpointed and replicated with the catalog, and go away with their object and with
+the user who holds them (the reference server keeps a deleted user's locks, for a user made later
+under the name to unlock). `RESERVE`
 grants what `WRITE` does. The holder of a cube or dimension lock shows in the `LOCK` cell of `}CubeProperties` /
 `}DimensionProperties`. These property cubes exist with the other security objects and have the
 reference server's properties. SalTyDB acts on `LOCK`, `DATARESERVATIONMODE` (see below) and the
@@ -502,7 +509,10 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
   (no file, server or user names).
 * A run started by a user outside `ADMIN` may change data and dimensions, but changing security
   (`AddClient`, `DeleteClient`, `AddGroup`, `DeleteGroup`, `AssignClientToGroup`,
-  `RemoveClientFromGroup`) aborts it unless the process has `HasSecurityAccess`.
+  `RemoveClientFromGroup`) aborts it unless the process has `HasSecurityAccess`, and so does
+  writing a security cube's cells (`CellPutS` into `}ClientGroups`, `}CubeSecurity` and the others),
+  whatever the user may write in the cube, as on the reference server. With it, whoever may run
+  the process changes security.
 
 Chores follow `}ChoreSecurity` (`}Chores` x `}Groups`) the same way: users outside `ADMIN` see and
 run only chores with `READ`; only administrators change them. A chore's tasks run with the

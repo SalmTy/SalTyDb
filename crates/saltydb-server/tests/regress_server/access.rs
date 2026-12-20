@@ -1272,3 +1272,26 @@ fn a_traced_cell_is_read_as_a_query_reads_it() {
     assert_eq!(r.status, 404, "{}", r.text);
     assert_eq!(value("u1", "a"), "");
 }
+
+/// A deleted user's locks are released with them (as their reservations
+/// are), so a user made later under the name has none to unlock (`248`)
+/// and the cube takes writes again. (The reference server keeps them, and
+/// the new user unlocks them.)
+#[test]
+fn a_deleted_users_locks_are_released() {
+    let s = guarded();
+    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
+    right(&s, "}CubeSecurity", "C", "G1", "LOCK");
+    let lock = |who: &str, action: &str| {
+        let r = s.by(who, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.{action}"), json!({}));
+        (r.status, r.code().to_string())
+    };
+    assert_eq!(lock("u1", "Lock").0, 204);
+    let write = || s.by("Admin", "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update("a", "v", 1)).status;
+    assert_eq!(write(), 400);
+    admin(&s, "DELETE", "Users('u1')", Value::Null);
+    assert_eq!(write(), 204);
+    add_user(&s, "u1", &["G1"]);
+    assert_eq!(lock("u1", "Unlock"), (400, "248".into()));
+    assert_eq!(lock("Admin", "Unlock"), (400, "248".into()));
+}

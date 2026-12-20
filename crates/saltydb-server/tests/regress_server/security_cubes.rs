@@ -116,8 +116,8 @@ fn security_listed(s: &Server, who: &str) -> Vec<String> {
 /// element at `NONE` is no row (written: `404`), one at `READ` a row read
 /// only (`285`). `DataAdmin` reads every security cube, every row, cells
 /// read-only, whatever its other groups have on them (`NONE`, `WRITE`);
-/// `SecurityAdmin` writes them. Memberships of `ADMIN` stay the
-/// administrators' to give (`63`).
+/// `SecurityAdmin` writes them (but memberships of `ADMIN`: see
+/// `writers_of_client_groups_give_and_take_admin_memberships`).
 #[test]
 fn security_cubes_are_read_by_the_rights_cube_security_gives() {
     let s = served(true);
@@ -135,7 +135,6 @@ fn security_cubes_are_read_by_the_rights_cube_security_gives() {
     let groups = names(&s.by("Admin", "GET", "Users('u1')/Groups?$select=Name", Value::Null).body);
     assert_eq!(groups, ["G1", "G2"]);
     assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "G2"], json!("")).0, 204);
-    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "ADMIN"], json!("ADMIN")), (400, "63".into()));
 
     // READ on the element security cube: the rows of the elements u1
     // reads, read-only; WRITE on }CubeSecurity: a right given counts at once.
@@ -540,4 +539,140 @@ fn writes_to_control_cube_cells_read_only_are_refused_as_on_the_reference_server
     }
     right(&s, "}CubeSecurity", "}ClientProperties", "G1", "WRITE");
     assert_eq!(put(&s, "u1", "}ClientProperties", &["u1", "MaximumPorts"], json!(3)).0, 204);
+}
+
+/// The groups of a user, as the administrator sees them.
+fn groups_of(s: &Server, user: &str) -> Vec<String> {
+    names(&s.by("Admin", "GET", &format!("Users('{user}')/Groups?$select=Name"), Value::Null).body)
+}
+
+/// A writer of `}ClientGroups` writes memberships of `ADMIN` as any other,
+/// as on the reference server: a user makes itself or another an
+/// administrator (the rights counting at once, in the same session too),
+/// takes another administrator, the configured one among them, out of
+/// `ADMIN` (the last too: nothing stops it), and writes itself into
+/// `SecurityAdmin`, `DataAdmin` and `OperationsAdmin` (out of
+/// `DataAdmin` it cannot write itself: `DataAdmin` reads security cubes
+/// read-only). By the cube's update action and a cellset's `PATCH` alike.
+/// To a security administrator the `ADMIN` column is read-only (whatever
+/// its other groups may write): `Updateable` read-only, `PATCH` `149`,
+/// the update action `285`. With `READ` alone a write is refused (`285`,
+/// `PATCH` `188`).
+#[test]
+fn writers_of_client_groups_give_and_take_admin_memberships() {
+    let s = served(true);
+    let made = |who: &str, cookie: Option<&str>, name: &str| {
+        let body = dimension(name, "x", "");
+        match cookie {
+            Some(c) => s.send("POST", "Dimensions", &[("Cookie", c)], &body).status,
+            None => s.by(who, "POST", "Dimensions", body).status,
+        }
+    };
+    // In one session: before, an administrator at once, and not after.
+    let first = s.by("u1", "GET", "ActiveUser?$select=Name", Value::Null);
+    let session = first.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
+    assert_eq!(made("u1", Some(&session), "D1"), 400);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "ADMIN"], json!("ADMIN")).0, 204);
+    assert_eq!(groups_of(&s, "u1"), ["ADMIN", "G1"]);
+    assert_eq!(made("u1", Some(&session), "D1"), 201);
+    let out = json!({ "Cells": [{ "Tuple": ["u1", "ADMIN"] }], "Value": "" });
+    let path = format!("Cubes('%7DClientGroups')/{SCHEMA_ALIAS}.Update");
+    assert_eq!(s.send("POST", &path, &[("Cookie", &session)], &out).status, 204);
+    assert_eq!(groups_of(&s, "u1"), ["G1"]);
+    assert_eq!(made("u1", Some(&session), "D2"), 400);
+
+    // Another user, by a cellset's PATCH, and out again.
+    let q = |user: &str, group: &str| {
+        format!("SELECT {{[}}Groups].[}}Groups].[{group}]}} ON 0, {{[}}Clients].[}}Clients].[{user}]}} ON 1 FROM [}}ClientGroups]")
+    };
+    assert_eq!(patch_one(&s, "u1", &q("u2", "ADMIN"), json!("ADMIN")).0, 204);
+    assert_eq!(groups_of(&s, "u2"), ["ADMIN", "G2"]);
+    assert_eq!(made("u2", None, "D3"), 201);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u2", "ADMIN"], json!("")).0, 204);
+    assert_eq!(groups_of(&s, "u2"), ["G2"]);
+
+    // The configured administrator out of ADMIN, the last member: written,
+    // and back.
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", "ADMIN"], json!("")).0, 204);
+    let column = "SELECT {[}Groups].[}Groups].[ADMIN]} ON 0, {[}Clients].[}Clients].Members} ON 1 FROM [}ClientGroups]";
+    assert!(cells(&s, "u1", column).unwrap().iter().all(|(_, v, _)| v == &json!("")));
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", "ADMIN"], json!("ADMIN")).0, 204);
+    assert_eq!(groups_of(&s, "Admin"), ["ADMIN"]);
+
+    // The other administrators' groups.
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "OperationsAdmin"], json!("OperationsAdmin")).0, 204);
+    assert_eq!(groups_of(&s, "u1"), ["OperationsAdmin", "G1"]);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "OperationsAdmin"], json!("")).0, 204);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "DataAdmin"], json!("DataAdmin")).0, 204);
+    assert_eq!(made("u1", None, "D4"), 201);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "DataAdmin"], json!("")), (400, "285".into()));
+    assert_eq!(put(&s, "Admin", "}ClientGroups", &["u1", "DataAdmin"], json!("")).0, 204);
+    assert_eq!(patch_one(&s, "u1", &q("u1", "SecurityAdmin"), json!("SecurityAdmin")).0, 204);
+    assert_eq!(groups_of(&s, "u1"), ["SecurityAdmin", "G1"]);
+    // Now a security administrator (and still a writer through G1): ADMIN
+    // read-only, the other columns written.
+    let row = |who: &str| {
+        let q = "SELECT {[}Groups].[}Groups].[ADMIN],[}Groups].[}Groups].[G2]} ON 0, {[}Clients].[}Clients].[u2]} ON 1 FROM [}ClientGroups]";
+        cells(&s, who, q).unwrap().into_iter().map(|(_, _, u)| u).collect::<Vec<_>>()
+    };
+    for who in ["u1", "sa"] {
+        assert_eq!(row(who), [READ_ONLY, PLAIN], "{who}");
+        assert_eq!(patch_one(&s, who, &q("u2", "ADMIN"), json!("ADMIN")), (400, "149".into()), "{who}");
+        assert_eq!(put(&s, who, "}ClientGroups", &["u2", "ADMIN"], json!("ADMIN")), (400, "285".into()), "{who}");
+        assert_eq!(put(&s, who, "}ClientGroups", &["Admin", "ADMIN"], json!("")), (400, "285".into()), "{who}");
+    }
+    assert_eq!(groups_of(&s, "u2"), ["G2"]);
+    assert_eq!(groups_of(&s, "Admin"), ["ADMIN"]);
+    assert_eq!(patch_one(&s, "u1", &q("u1", "SecurityAdmin"), json!("")).0, 204);
+    assert_eq!(groups_of(&s, "u1"), ["G1"]);
+
+    // READ alone.
+    right(&s, "}CubeSecurity", "}ClientGroups", "G2", "READ");
+    assert_eq!(put(&s, "u2", "}ClientGroups", &["u2", "ADMIN"], json!("ADMIN")), (400, "285".into()));
+    assert_eq!(patch_one(&s, "u2", &q("u2", "ADMIN"), json!("ADMIN")), (400, "188".into()));
+    assert_eq!(groups_of(&s, "u2"), ["G2"]);
+}
+
+/// A process run by a user outside `ADMIN` writes a security cube only
+/// with security access (`HasSecurityAccess`), as the security functions
+/// need it, as on the reference server: without it the run is aborted,
+/// whatever the user may write in the cube (`WRITE`, or no entry); with
+/// it whoever may run the process writes them. The administrator's run
+/// writes them either way.
+#[test]
+fn processes_write_security_cubes_only_with_security_access() {
+    let s = served(true);
+    admin(&s, "POST", "Cubes", cube("}ProcessSecurity", &["}Processes", "}Groups"]));
+    for (name, code, access) in [
+        ("P1", "CellPutS('ADMIN','}ClientGroups','u1','ADMIN');", false),
+        ("P2", "CellPutS('ADMIN','}ClientGroups','u1','ADMIN');", true),
+        ("P3", "CellPutS('READ','}CubeSecurity','C','G2');", false),
+        ("P4", "x = CellGetS('}ClientGroups','u1','G1');", false),
+    ] {
+        admin(&s, "POST", "Processes", json!({ "Name": name, "PrologProcedure": code, "HasSecurityAccess": access }));
+        for g in ["G1", "G2"] {
+            right(&s, "}ProcessSecurity", name, g, "READ");
+        }
+    }
+    let run = |who: &str, p: &str| {
+        let r = s.by(who, "POST", &format!("Processes('{p}')/{SCHEMA_ALIAS}.ExecuteWithReturn"), json!({}));
+        assert_eq!(r.status, 201, "{}", r.text);
+        r.body["ProcessExecuteStatusCode"].as_str().unwrap().to_string()
+    };
+    let take_back = || assert_eq!(put(&s, "Admin", "}ClientGroups", &["u1", "ADMIN"], json!("")).0, 204);
+    for who in ["u1", "u2"] {
+        assert_eq!(run(who, "P1"), "Aborted", "{who}");
+        assert_eq!(groups_of(&s, "u1"), ["G1"], "{who}");
+        assert_eq!(run(who, "P3"), "Aborted", "{who}");
+        assert_eq!(run(who, "P4"), "CompletedSuccessfully", "{who}");
+        assert_eq!(run(who, "P2"), "CompletedSuccessfully", "{who}");
+        assert_eq!(groups_of(&s, "u1"), ["ADMIN", "G1"], "{who}");
+        take_back();
+    }
+    let rights = "SELECT {[}Groups].[}Groups].[G2]} ON 0, {[}Cubes].[}Cubes].[C]} ON 1 FROM [}CubeSecurity]";
+    assert_eq!(cells(&s, "Admin", rights).unwrap()[0].1, json!(""));
+    assert_eq!(run("Admin", "P1"), "CompletedSuccessfully");
+    assert_eq!(groups_of(&s, "u1"), ["ADMIN", "G1"]);
+    assert_eq!(run("Admin", "P3"), "CompletedSuccessfully");
+    assert_eq!(cells(&s, "Admin", rights).unwrap()[0].1, json!("READ"));
 }

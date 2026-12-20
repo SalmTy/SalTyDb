@@ -498,7 +498,8 @@ fn update_cellset_as(
                 if dims.iter().zip(cell_coords.iter()).any(|(d, &e)| {
                     !principal.element_allows(target_model, d.name(), e, Level::Write)
                         && principal.element_allows(target_model, d.name(), e, Level::Read)
-                }) {
+                }) || principal.admin_membership_read_only(target_model, target_cube.name(), cell_coords)
+                {
                     return Err(code("149", "No write access to an element of the cell."));
                 }
             }
@@ -668,6 +669,14 @@ fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::C
                 if element_read_only || locked() || reservation() {
                     result.cells.restrict(i);
                 }
+            }
+        }
+    }
+    // Memberships of `ADMIN`: read-only to a security administrator.
+    if cube.name().eq_ignore_ascii_case(saltydb_core::security::CLIENT_GROUPS) {
+        for i in 0..n {
+            if result.cells.coords(i).is_some_and(|k| p.admin_membership_read_only(model, cube.name(), k)) {
+                result.cells.restrict(i);
             }
         }
     }
