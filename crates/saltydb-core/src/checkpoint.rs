@@ -19,8 +19,8 @@
 //!           9 filter ref (binary: a store's key filter held in a filter file)
 //!           11 count  (binary: how many numeric cells of one cube the numbers frames
 //!                      after it hold, so that their store is sized once)
-//! runs/run-<id>.sdrun := "SDRUN\0\0\0" run-frame* end
-//! runs/filter-<id>.sdflt := "SDFLT01\0" keys words word* crc32
+//! runs/run-<id>.sdrun := "SDRUN\0\0\x02" header sections (see store::open_run_file)
+//! runs/filter-<id>.sdflt := "SDFLT02\0" keys words word* crc32
 //! ```
 //! Runs are immutable, so a checkpoint file does not hold them: each run is
 //! written once to a run file of its own, and checkpoints refer to it for as
@@ -2130,3 +2130,9 @@ mod stored_fields_tests {
         assert_eq!((nulls, read), (vec!["cluster".to_string()], Vec::new()));
     }
 }
+
+#[cfg(test)]
+mod golden_model;
+
+#[cfg(test)]
+mod image_tests;
