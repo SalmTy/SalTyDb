@@ -8,6 +8,7 @@
 [![Latest version](https://img.shields.io/github/v/tag/SalmTy/SalTyDb?sort=semver&include_prereleases&label=version)](https://github.com/SalmTy/SalTyDb/tags)
 [![License: AGPL-3.0 or commercial](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20commercial-blue)](LICENSE.txt)
 [![CI](https://github.com/SalmTy/SalTyDb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SalmTy/SalTyDb/actions/workflows/ci.yml)
+[![Sponsor](https://img.shields.io/badge/sponsor-SalmTy-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/SalmTy)
 
 **A TM1-compatible, in-memory OLAP database, written in Rust: no feeders, consistent snapshots,
 clustering, and 38× faster over a warm query workload than a leading commercial in-memory OLAP
