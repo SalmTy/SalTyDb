@@ -53,10 +53,6 @@ const tiers = {
   'tier-crystal': tile(crystal(512, 560, 270, 2, false) + sparkle(790, 260, 40, 1) + sparkle(235, 360, 20, 0.6), 0.26),
   // The full hopper crystal of the mark, down to the coral leaf cell.
   'tier-hopper': tile(crystal(512, 545, 300, 3, true) + sparkle(805, 255, 40, 1) + sparkle(215, 330, 18, 0.7) + sparkle(820, 760, 22, 0.6), 0.34),
-  // Fund a feature: one leaf cell, the cell a query reads, lifted out.
-  'tier-feature': tile(crystal(512, 560, 230, 1, true)
-    + `<circle cx="512" cy="${f(560 - 230 * 0.6)}" r="150" fill="none" stroke="#FF6B4A" stroke-opacity="0.35" stroke-width="10" stroke-dasharray="4 26" stroke-linecap="round"/>`
-    + sparkle(770, 290, 34, 0.9), 0.22),
 };
 
 for (const [name, svg] of Object.entries(tiers)) writeFileSync(join(here, `${name}.svg`), svg);
