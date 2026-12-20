@@ -177,3 +177,49 @@ fn writes_through_a_cellset_follow_the_rights_now() {
         }
     }
 }
+
+/// A picklist of a dimension's elements, worked out by its first reader
+/// after the query: the elements the reader may read then (element
+/// security changed since the query counts); one the query showed keeps
+/// what it showed.
+#[test]
+fn a_picklist_worked_out_after_element_security_changed() {
+    let s = secured_model();
+    s.dim("K", "k1 k2 k3", "");
+    s.picklist("M", "p", "dimension:K");
+    let lazy = cellset_of_u(&s);
+    let (st, v) =
+        s.by("u", "POST", "ExecuteMDX?$expand=Cells($select=Ordinal,PicklistValues)", json!({ "MDX": QUERY }));
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(v["Cells"][5]["PicklistValues"], json!(["k1", "k2", "k3"]));
+    let eager = v["ID"].as_str().unwrap().to_string();
+    s.cube("}ElementSecurity_K", &["K", "}Groups"]);
+    s.put("}ElementSecurity_K", &["k1", "G"], json!("READ"));
+    s.put("}ElementSecurity_K", &["k3", "G"], json!("READ"));
+    let lists = |id: &str| {
+        let (st, v) = s.by("u", "GET", &format!("Cellsets('{id}')/Cells?$select=Ordinal,PicklistValues"), Value::Null);
+        assert_eq!(st, 200, "{v}");
+        v["value"][5]["PicklistValues"].clone()
+    };
+    assert_eq!(lists(&lazy), json!(["k1", "k3"]));
+    assert_eq!(lists(&eager), json!(["k1", "k2", "k3"]));
+}
+
+/// `Updateable` says what the user could write when the query ran (its
+/// 0x01 bit is worked out with the cells, as their values); a write is
+/// checked against the rights at the write. (Holds alone are as they are
+/// at each read.)
+#[test]
+fn updateable_keeps_the_rights_of_the_query() {
+    let s = secured_model();
+    let id = cellset_of_u(&s);
+    s.cube("}CellSecurity_C", &["R", "M", "}Groups"]);
+    s.put("}CellSecurity_C", &["r1", "v", "G"], json!("READ"));
+    let (st, v) = s.by("u", "GET", &format!("Cellsets('{id}')/Cells(3)?$select=Updateable"), Value::Null);
+    assert_eq!((st, v["Updateable"].as_u64()), (200, Some(PLAIN)), "{v}");
+    let (st, v) = s.by("u", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 3, "Value": 9 }]));
+    assert_eq!((st, v["error"]["code"].as_str()), (400, Some("149")), "{v}");
+    // A new query shows the cell read-only.
+    let (_, v) = s.by("u", "POST", "ExecuteMDX?$expand=Cells($select=Updateable)", json!({ "MDX": QUERY }));
+    assert_eq!(v["Cells"][3]["Updateable"].as_u64(), Some(0x1000_0101), "{v}");
+}
