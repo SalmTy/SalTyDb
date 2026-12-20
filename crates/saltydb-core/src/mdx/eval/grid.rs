@@ -1517,7 +1517,8 @@ impl<'a> Evaluator<'a> {
     /// 0x10000 = the next member is a descendant, 0x20000 = the previous
     /// member is a different member with the same parent, 0x40000 = an
     /// ancestor is shown earlier and the first member after its own
-    /// descendants is a sibling. A member stands under the parent it was
+    /// descendants is a sibling (or the member itself again, not next to
+    /// it). A member stands under the parent it was
     /// reached through, its first parent otherwise; a calculated member
     /// stands under nothing.
     /// (Into `out`, with the room of `scratch`.)
@@ -1576,7 +1577,7 @@ impl<'a> Evaluator<'a> {
                     true => Some(after[i]).filter(|j| *j < seq.len()),
                     false => (i + 1..seq.len()).find(|j| !self.shown_above(m, seq[*j])),
                 };
-                if next.is_some_and(|j| seq[j] != m && parents[j] == parent) {
+                if next.is_some_and(|j| parents[j] == parent) {
                     flags |= 0x40000;
                 }
             }

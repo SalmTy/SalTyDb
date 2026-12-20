@@ -596,6 +596,7 @@ scenarios! {
     s49_tie_rule_hierarchies => "49_tie_rule_hierarchies.json",
     s50_display_info => "50_display_info.json",
     s51_display_info_shapes => "51_display_info_shapes.json",
+    s52_display_info_more => "52_display_info_more.json",
 }
 
 /// Every scenario file has its tests: a file added to the folder without a

@@ -681,7 +681,7 @@ parent). Both are 32-bit integers, as the reference server's `$metadata` describ
 | 8-15 | `0x0000FF00` | The member's depth below the outermost of those ancestors (0 when there are none) |
 | 16 | `0x00010000` | Drilled down: the next member is a descendant of this one |
 | 17 | `0x00020000` | The previous member is a different member with the same parent |
-| 18 | `0x00040000` | An ancestor is shown before the member, and the first member after its own descendants is a sibling |
+| 18 | `0x00040000` | An ancestor is shown before the member, and the first member after its own descendants is a sibling (the member itself shown again counts) |
 | 19-31 | | Not used (0) |
 
 On an axis of several hierarchies each column is read within the runs of tuples whose outer
