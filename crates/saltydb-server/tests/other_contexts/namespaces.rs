@@ -460,3 +460,111 @@ fn a_hold_is_its_users_alone() {
     assert_ne!(u_flags[1], o_flags[1], "u's r1 held, o's not: {u_flags:?} {o_flags:?}");
     assert_eq!(u_flags[2], o_flags[2]);
 }
+
+/// The rows of a view, run by `user` (`None`: the administrator).
+fn view_rows(s: &Server, user: Option<&str>, kind: &str, view: &str) -> (u16, Vec<String>) {
+    let path = format!(
+        "Cubes('C')/{kind}('{view}')/{SCHEMA_ALIAS}.Execute?$expand=Axes($expand=Tuples($expand=Members($select=Name)))"
+    );
+    let (st, v) = match user {
+        Some(u) => s.by(D, u, "POST", &path, Value::Null),
+        None => s.call(D, "POST", &path, Value::Null),
+    };
+    (st, if st == 201 { tuple_names(&v["Axes"][1]) } else { vec![format!("{v}")] })
+}
+
+fn native_view(rows: &str) -> Value {
+    json!({
+        "@odata.type": format!("#{}.NativeView", saltydb_server::compat::TYPE_NAMESPACE),
+        "Name": "NV",
+        "Columns": [{ "Subset": { "Hierarchy@odata.bind": "Dimensions('M')/Hierarchies('M')", "Expression": "{[M].[M].[v]}" } }],
+        "Rows": [{ "Subset@odata.bind": rows }],
+    })
+}
+
+/// A public native view whose rows are bound to a public subset: every
+/// user runs that subset, whatever private or session subset of its name
+/// they have (as the view's definition shows it).
+#[test]
+fn a_public_native_view_runs_its_public_subset_for_every_user() {
+    let s = model();
+    s.ok(D, "POST", &format!("{H}/Subsets"), json!({ "Name": "PS", "Expression": "{[R].[R].[r3]}" }));
+    s.ok(D, "POST", "Cubes('C')/Views", native_view(&format!("{H}/Subsets('PS')")));
+    private_subset(&s, "u", "PS", "{[R].[R].[r1]}");
+    session_subset(&s, "o", "PS", "{[R].[R].[r2]}");
+    for user in [Some("u"), Some("o"), Some("o2"), None] {
+        assert_eq!(view_rows(&s, user, "Views", "NV"), (201, vec!["r3".to_string()]), "{user:?}");
+    }
+    let v = s.ok_by(
+        D,
+        "u",
+        "GET",
+        "Cubes('C')/Views('NV')?$expand=Rows/Subset($select=Name;$expand=Elements($select=Name))",
+        Value::Null,
+    );
+    let shown: Vec<&str> = v["Rows"][0]["Subset"]["Elements"]
+        .as_array()
+        .map(|a| a.iter().map(|e| e["Name"].as_str().unwrap()).collect())
+        .unwrap_or_default();
+    assert_eq!(shown, ["r3"], "{v}");
+}
+
+/// An MDX view naming a subset by the subset function: run by each user,
+/// as their own query of it would be (their session subset, then their
+/// private one, then the public one).
+#[test]
+fn an_mdx_views_subset_is_its_runners() {
+    let s = model();
+    s.ok(D, "POST", &format!("{H}/Subsets"), json!({ "Name": "PS", "Expression": "{[R].[R].[r3]}" }));
+    s.ok(
+        D,
+        "POST",
+        "Cubes('C')/Views",
+        mdx_view("MV", &format!("SELECT {{[M].[M].[v]}} ON 0, {} ON 1 FROM [C]", subset_set("R", "PS"))),
+    );
+    private_subset(&s, "u", "PS", "{[R].[R].[r1]}");
+    session_subset(&s, "o", "PS", "{[R].[R].[r2]}");
+    for _ in 0..2 {
+        assert_eq!(view_rows(&s, Some("u"), "Views", "MV"), (201, vec!["r1".to_string()]));
+        assert_eq!(view_rows(&s, Some("o"), "Views", "MV"), (201, vec!["r2".to_string()]));
+        assert_eq!(view_rows(&s, Some("o2"), "Views", "MV"), (201, vec!["r3".to_string()]));
+    }
+}
+
+/// A private native view of u bound to u's private subset: u runs it; the
+/// public subset of the same name stays the public view's.
+#[test]
+fn a_private_native_view_bound_to_a_private_subset() {
+    let s = model();
+    s.ok(D, "POST", &format!("{H}/Subsets"), json!({ "Name": "PS", "Expression": "{[R].[R].[r3]}" }));
+    private_subset(&s, "u", "PS", "{[R].[R].[r1]}");
+    let (st, v) = s.by(D, "u", "POST", "Cubes('C')/PrivateViews", native_view(&format!("{H}/PrivateSubsets('PS')")));
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(view_rows(&s, Some("u"), "PrivateViews", "NV"), (201, vec!["r1".to_string()]));
+    s.ok(D, "POST", "Cubes('C')/Views", native_view(&format!("{H}/Subsets('PS')")));
+    assert_eq!(view_rows(&s, Some("u"), "Views", "NV"), (201, vec!["r3".to_string()]));
+    assert_eq!(view_rows(&s, Some("u"), "PrivateViews", "NV"), (201, vec!["r1".to_string()]));
+}
+
+/// The subset function's scope argument: "PUBLIC" takes the public subset
+/// of the name, before the user's private or session subset; without it
+/// (or with "PRIVATE") theirs comes first.
+#[test]
+fn the_subset_functions_public_scope_takes_the_public_subset() {
+    let s = model();
+    s.ok(D, "POST", &format!("{H}/Subsets"), json!({ "Name": "PS", "Expression": "{[R].[R].[r3]}" }));
+    private_subset(&s, "u", "PS", "{[R].[R].[r1]}");
+    session_subset(&s, "o", "PS", "{[R].[R].[r2]}");
+    let f = saltydb_core::compat::SUBSET_TO_SET;
+    let query = |scope: &str| format!("SELECT {{[M].[M].[v]}} ON 0, {{{f}([R].[R], \"PS\"{scope})}} ON 1 FROM [C]");
+    for (user, own) in [("u", "r1"), ("o", "r2"), ("o2", "r3")] {
+        assert_eq!(s.rows_as(D, Some(user), &query(", \"PUBLIC\""), 1), ["r3"], "{user}");
+        assert_eq!(s.rows_as(D, Some(user), &query(", \"public\""), 1), ["r3"], "{user}");
+        assert_eq!(s.rows_as(D, Some(user), &query(""), 1), [own], "{user}");
+        assert_eq!(s.rows_as(D, Some(user), &query(", \"PRIVATE\""), 1), [own], "{user}");
+    }
+    // No public subset of the name: refused, whatever the user has.
+    s.ok(D, "DELETE", &format!("{H}/Subsets('PS')"), Value::Null);
+    let (st, _) = s.by(D, "u", "POST", "ExecuteMDX", json!({ "MDX": query(", \"PUBLIC\"") }));
+    assert_eq!(st, 400);
+}

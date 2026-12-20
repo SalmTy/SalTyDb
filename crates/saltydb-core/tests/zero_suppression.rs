@@ -251,7 +251,7 @@ fn the_mechanisms_agree() {
                     format_string: String::new(),
                     extract: Default::default(),
                 };
-                assert_eq!(rows(&db, &view.to_mdx(cube)), axis, "native view: {at}");
+                assert_eq!(rows(&db, &view.to_mdx(cube, true)), axis, "native view: {at}");
                 if let [g] = cols[..] {
                     let filtered = rows(
                         &db,

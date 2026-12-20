@@ -251,7 +251,7 @@ fn reply(
             if !level.can_read() {
                 return Err(Reply::from(saltydb_core::Error::not_found("Cube", cube)));
             }
-            let text = crate::mdx::view_text(db, svc, &v, c.name())?;
+            let text = crate::mdx::view_text(db, svc, &v, c.name(), true)?;
             crate::mdx::execute_mdx_text(db, svc, &text, opts, prefix)
         }
         Some(DrillReturn::Rows { columns, rows }) if relational => {

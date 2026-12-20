@@ -209,9 +209,9 @@ pub(super) fn action(
         }
         return Err(unresolved(name, "Session"));
     }
-    if let Node::View(c, v, _) = parent {
+    if let Node::View(c, v, private) = parent {
         if crate::compat::unqualify(name).as_deref() == Some("execute") {
-            let text = crate::mdx::view_text(db, svc, v, c.name())?;
+            let text = crate::mdx::view_text(db, svc, v, c.name(), !private)?;
             return crate::mdx::execute_mdx_text(db, svc, &text, opts, "../../");
         }
         return Err(unresolved(name, "View"));

@@ -286,12 +286,16 @@ impl ViewAxis {
 
     /// The axis entry's members as an MDX set. One that may come out empty
     /// with nothing in it to tell its hierarchy names that too: the
-    /// hierarchy stays on its axis.
-    pub fn set_mdx(&self) -> String {
+    /// hierarchy stays on its axis. A named subset of a public view is the
+    /// public subset of that name, whoever runs the view (a private or
+    /// session subset of the name, the runner's own, was taken in its
+    /// place); a private view's is its owner's subset of the name.
+    pub fn set_mdx(&self, public: bool) -> String {
         let nothing = || format!("HEAD({{{}.DEFAULTMEMBER}}, 0)", self.hier());
         match &self.subset {
             SubsetRef::Named(n) => {
-                format!("{{{}SubsetToSet({}, \"{}\")}}", crate::compat::NAME_PREFIX, self.hier(), quote(n))
+                let scope = if public { ", \"PUBLIC\"" } else { "" };
+                format!("{{{}SubsetToSet({}, \"{}\"{scope})}}", crate::compat::NAME_PREFIX, self.hier(), quote(n))
             }
             SubsetRef::Elements(e) => {
                 let items = e.iter().map(|x| format!("{}.[{}]", self.hier(), esc(x)));
@@ -453,13 +457,15 @@ impl NativeView {
 
     /// The view with the element each title stands at: the selected one
     /// while its subset has it, else the subset's first. `None`: the
-    /// subset of a title has no elements.
+    /// subset of a title has no elements. (`public`: the view is a public
+    /// one; see `ViewAxis::set_mdx`.)
     pub fn settled(
         &self,
         model: &Model,
         opts: MdxOptions,
         filter: &dyn MemberFilter,
         source: Option<&dyn CellSource>,
+        public: bool,
     ) -> Result<Option<NativeView>> {
         let mut view = self.clone();
         for t in &mut view.titles {
@@ -482,7 +488,7 @@ impl NativeView {
                     if selected.is_some_and(|e| !visible(e)) {
                         continue;
                     }
-                    let set = crate::mdx::execute_set_with(model, &t.axis.set_mdx(), opts, filter, source)?;
+                    let set = crate::mdx::execute_set_with(model, &t.axis.set_mdx(public), opts, filter, source)?;
                     set.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect()
                 }
             };
@@ -499,14 +505,15 @@ impl NativeView {
     }
 
     /// The MDX query equivalent to the view. (Elements it names that are no
-    /// more are left out of its axes.)
-    pub fn to_mdx(&self, cube: &str) -> String {
+    /// more are left out of its axes. `public`: the view is a public one;
+    /// see `ViewAxis::set_mdx`.)
+    pub fn to_mdx(&self, cube: &str, public: bool) -> String {
         // An axis without dimensions holds the empty tuple (one row or column).
         let axis = |entries: &[ViewAxis]| -> String {
             if entries.is_empty() {
                 "{()}".to_string()
             } else {
-                let sets: Vec<String> = entries.iter().map(ViewAxis::set_mdx).collect();
+                let sets: Vec<String> = entries.iter().map(|e| e.set_mdx(public)).collect();
                 format!("{} {}", crate::compat::IGNORE_BAD_TUPLES, sets.join(" * "))
             }
         };
@@ -525,7 +532,7 @@ impl NativeView {
                 .iter()
                 .map(|t| match &t.selected {
                     Some(s) => format!("{}.[{}]", t.axis.hier(), esc(s)),
-                    None => format!("{}.ITEM(0).ITEM(0)", t.axis.set_mdx()),
+                    None => format!("{}.ITEM(0).ITEM(0)", t.axis.set_mdx(public)),
                 })
                 .collect();
             q.push_str(&format!(" WHERE ({})", members.join(", ")));
@@ -535,11 +542,12 @@ impl NativeView {
 }
 
 impl View {
-    /// MDX executed for the view.
-    pub fn mdx(&self, cube: &str) -> String {
+    /// MDX executed for the view (`public`: a public view; see
+    /// `ViewAxis::set_mdx`).
+    pub fn mdx(&self, cube: &str, public: bool) -> String {
         match &self.kind {
             ViewKind::Mdx { mdx } => mdx.clone(),
-            ViewKind::Native(n) => n.to_mdx(cube),
+            ViewKind::Native(n) => n.to_mdx(cube, public),
         }
     }
 }
@@ -567,12 +575,13 @@ mod tests {
             extract: ViewExtract::default(),
         };
         assert_eq!(
-            v.to_mdx("C"),
+            v.to_mdx("C", false),
             format!(
                 "SELECT {IGNORE} {{HEAD({{[M].[M].DEFAULTMEMBER}}, 0), [M].[M].[X], [M].[M].[Y]]]}} ON 0, NON EMPTY {IGNORE} {{{NAME_PREFIX}SubsetToSet([R].[R], \"Leaves\")}} * {{[P].[P].Members}} ON 1 FROM [C] WHERE ([V].[V].[Act])",
                 IGNORE = crate::compat::IGNORE_BAD_TUPLES,
                 NAME_PREFIX = crate::compat::NAME_PREFIX
             )
         );
+        assert!(v.to_mdx("C", true).contains("SubsetToSet([R].[R], \"Leaves\", \"PUBLIC\")"));
     }
 }

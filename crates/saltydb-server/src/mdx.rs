@@ -58,16 +58,23 @@ fn mdx_error(e: Error) -> Reply {
     }
 }
 
-/// The query of a view, its titles where the caller finds them.
-pub(crate) fn view_text(db: &dyn Backend, svc: &Services, view: &saltydb_core::view::View, cube: &str) -> R<String> {
-    let saltydb_core::view::ViewKind::Native(native) = &view.kind else { return Ok(view.mdx(cube)) };
+/// The query of a view, its titles where the caller finds them
+/// (`public`: a public view, whose named subsets are the public ones).
+pub(crate) fn view_text(
+    db: &dyn Backend,
+    svc: &Services,
+    view: &saltydb_core::view::View,
+    cube: &str,
+    public: bool,
+) -> R<String> {
+    let saltydb_core::view::ViewKind::Native(native) = &view.kind else { return Ok(view.mdx(cube, public)) };
     let model = db.model();
     let source = db.database().cloned();
     let p = crate::rest::principal();
     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
     let source = source.as_deref().map(|d| d as &dyn mdx::CellSource);
-    match native.settled(&model, svc.mdx, &filter, source).map_err(mdx_error)? {
-        Some(v) => Ok(v.to_mdx(cube)),
+    match native.settled(&model, svc.mdx, &filter, source, public).map_err(mdx_error)? {
+        Some(v) => Ok(v.to_mdx(cube, public)),
         None => Err(Reply::error(400, "92", "Unable to construct view array. Failed to execute view.")),
     }
 }
