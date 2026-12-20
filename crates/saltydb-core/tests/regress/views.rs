@@ -47,14 +47,14 @@ fn a_title_takes_its_selected_element_or_the_first() {
     for (selected, expected) in [(Some("b"), "2"), (None, "1")] {
         let title = ViewTitle { axis: ax("A", "A", listed(&["a", "b"])), selected: selected.map(String::from) };
         let v = native(vec![ax("M", "M", listed(&["v"]))], vec![], vec![title]);
-        assert_eq!(values(&db, &v.to_mdx("C")), expected);
+        assert_eq!(values(&db, &v.to_mdx("C", true)), expected);
     }
 }
 
 /// The query of a view as it is run.
 fn settled(db: &Database, v: &NativeView) -> Option<String> {
     let m = db.model();
-    v.settled(&m, mdx::MdxOptions::default(), &mdx::AllowAll, None).unwrap().map(|v| v.to_mdx("C"))
+    v.settled(&m, mdx::MdxOptions::default(), &mdx::AllowAll, None, true).unwrap().map(|v| v.to_mdx("C", true))
 }
 
 /// A view runs without the elements it names that were deleted, however it
@@ -158,7 +158,7 @@ fn a_view_of_names_with_brackets_and_quotes() {
     cube(&db, "Kc", &["D]x", "M"]);
     put(&db, "Kc", &["p]q", "v"], 4.0);
     let v = native(vec![ax("D]x", "D]x", listed(&["p]q"]))], vec![ax("M", "M", listed(&["v"]))], vec![]);
-    assert_eq!(values(&db, &v.to_mdx("Kc")), "4");
+    assert_eq!(values(&db, &v.to_mdx("Kc", true)), "4");
 }
 
 /// Suppression of one axis only, then of the other.
@@ -168,11 +168,11 @@ fn each_axis_is_suppressed_by_itself() {
     put(&db, "C", &["b", "v"], 2.0);
     let mut v = native(vec![ax("M", "M", listed(&["v", "w"]))], vec![ax("A", "A", listed(&["a", "b", "c"]))], vec![]);
     v.suppress_empty_rows = true;
-    let q = v.to_mdx("C");
+    let q = v.to_mdx("C", true);
     assert_eq!((axis(&db, &q, 0), axis(&db, &q, 1)), ("v w".into(), "b".into()));
     v.suppress_empty_rows = false;
     v.suppress_empty_columns = true;
-    let q = v.to_mdx("C");
+    let q = v.to_mdx("C", true);
     assert_eq!((axis(&db, &q, 0), axis(&db, &q, 1)), ("v".into(), "a b c".into()));
 }
 
@@ -192,7 +192,7 @@ fn a_view_of_a_second_hierarchy() {
     }])
     .unwrap();
     let v = native(vec![ax("M", "M", listed(&["v"]))], vec![ax("A", "Alt", SubsetRef::Named("Sub".into()))], vec![]);
-    let q = v.to_mdx("C");
+    let q = v.to_mdx("C", true);
     assert_eq!(axis(&db, &q, 1), "X c");
     // 1 + 10 x 2, and 10
     assert_eq!(values(&db, &q), "21 10");
@@ -212,7 +212,7 @@ fn a_view_is_replaced_under_its_name() {
     db.execute(vec![Op::DeleteView { cube: "C".into(), name: "v".into() }]).unwrap();
     put_view(&db, mdx_view("v", "SELECT {[A].[A].[b]} ON 0 FROM [C]")).unwrap();
     let m = db.model();
-    let of = |c: &str| m.view(m.cube(c).unwrap(), "V").unwrap().mdx(c);
+    let of = |c: &str| m.view(m.cube(c).unwrap(), "V").unwrap().mdx(c, true);
     assert!(of("C").contains("[b]") && of("D").contains("[w]"));
     assert_eq!(m.views(m.cube("C").unwrap()).len(), 1);
 }
@@ -254,8 +254,8 @@ fn a_private_view_is_its_users() {
     .unwrap();
     let m = db.model();
     let c = m.cube("C").unwrap();
-    assert!(m.private_view("ann", c, "v").unwrap().mdx("C").contains("[w]"));
-    assert!(m.view(c, "v").unwrap().mdx("C").contains("[v]"));
+    assert!(m.private_view("ann", c, "v").unwrap().mdx("C", false).contains("[w]"));
+    assert!(m.view(c, "v").unwrap().mdx("C", true).contains("[v]"));
     assert!(m.private_view("bob", c, "v").is_err());
     db.execute(vec![Op::DeleteView { cube: "C".into(), name: "V".into() }]).unwrap();
     assert!(db.model().private_view("ann", c, "V").is_ok());

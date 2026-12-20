@@ -364,7 +364,16 @@ pub(super) fn sample_cells() -> crate::cellset::Cells {
 #[test]
 fn a_cell_read_under_the_held_cells_never_takes_their_lock_again() {
     let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
-    let cs = store.insert("u", None, "Nowhere".into(), Vec::new(), sample_cells(), None, false);
+    let cs = store.insert(
+        &crate::cellset::TEST_OWNER,
+        None,
+        "Nowhere".into(),
+        Vec::new(),
+        Vec::new(),
+        sample_cells(),
+        None,
+        false,
+    );
     let filters = [
         "Value/Amount eq 1",
         "Status/Name eq 'Data'",
@@ -445,7 +454,16 @@ fn a_cell_read_under_the_held_cells_never_takes_their_lock_again() {
 #[test]
 fn a_filter_works_out_what_the_query_left_out_before_it_holds_the_cells() {
     let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
-    let cs = store.insert("u", None, "Nowhere".into(), Vec::new(), sample_cells(), None, true);
+    let cs = store.insert(
+        &crate::cellset::TEST_OWNER,
+        None,
+        "Nowhere".into(),
+        Vec::new(),
+        Vec::new(),
+        sample_cells(),
+        None,
+        true,
+    );
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
         let (cs, stop) = (cs.clone(), stop.clone());
@@ -799,7 +817,16 @@ fn the_members_kept_for_a_response_stay_within_their_budget() {
 fn cells_written_from_their_columns_are_the_cells_rendered() {
     let model = Model::default();
     let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
-    let cs = store.insert("u", None, "Nowhere".into(), Vec::new(), sample_cells(), None, false);
+    let cs = store.insert(
+        &crate::cellset::TEST_OWNER,
+        None,
+        "Nowhere".into(),
+        Vec::new(),
+        Vec::new(),
+        sample_cells(),
+        None,
+        false,
+    );
     let n = cs.cells.read().len();
     let picked: Vec<usize> = (0..n).rev().step_by(2).collect();
     for select in [

@@ -151,13 +151,17 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     }
     let cs = segs[0]
         .key_text()
-        .and_then(|id| svc.cellsets.get(id, &svc.identity.user))
+        .and_then(|id| svc.cellsets.get(id, &svc.owner()))
         .ok_or_else(|| Reply::error(404, "278", "Cellset not found"))?;
     let i: usize =
         segs[1].key_text().and_then(|k| k.parse().ok()).ok_or_else(|| Reply::error(404, "278", "Cell not found"))?;
     let cell = cs.cells.read().get(i).ok_or_else(|| Reply::error(404, "278", "Cell not found"))?;
     let scripts = match (&cs.database, model.cube(&cs.cube), &cell.coords) {
-        (None, Ok(cube), Some(coords)) => allowed_scripts(&model, cube, coords, cell.hidden),
+        // (Not of a cell the cube of the cellset's name no longer has: see
+        // `Cellset::addressing`.)
+        (None, Ok(cube), Some(coords)) if cs.addresses(&model, cube, coords) => {
+            allowed_scripts(&model, cube, coords, cell.hidden)
+        }
         _ => Vec::new(),
     };
     let ctx = format!("{prefix}$metadata#Cellsets('{}')/Cells({i})/DrillthroughScripts", cs.id);
@@ -247,7 +251,7 @@ fn reply(
             if !level.can_read() {
                 return Err(Reply::from(saltydb_core::Error::not_found("Cube", cube)));
             }
-            let text = crate::mdx::view_text(db, svc, &v, c.name())?;
+            let text = crate::mdx::view_text(db, svc, &v, c.name(), true)?;
             crate::mdx::execute_mdx_text(db, svc, &text, opts, prefix)
         }
         Some(DrillReturn::Rows { columns, rows }) if relational => {

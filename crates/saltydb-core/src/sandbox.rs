@@ -71,7 +71,15 @@ pub struct Sandbox {
     /// The model as seen through the sandbox, for the base model and the
     /// overlays it was built from.
     seen: Arc<parking_lot::Mutex<Option<Seen>>>,
+    /// Which sandbox it is, unique in the process and kept by its changes
+    /// (not stored: a sandbox read from disk is given one anew). A sandbox
+    /// deleted and made again under its name is another (see
+    /// `Sandbox::instance`).
+    instance: u64,
 }
+
+/// The next sandbox's `instance`.
+static INSTANCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// What was written into a sandbox. Cheap to copy: the cells are shared.
 #[derive(Debug, Clone, Default)]
@@ -100,6 +108,7 @@ impl Clone for Sandbox {
             shared_with: self.shared_with.clone(),
             state: parking_lot::Mutex::new(state),
             seen: Arc::default(),
+            instance: self.instance,
         }
     }
 }
@@ -178,7 +187,19 @@ pub struct SandboxSnapshot {
 
 impl Sandbox {
     pub fn new(owner: &str, name: &str) -> Sandbox {
-        Sandbox { name: name.to_string(), owner: owner.to_string(), ..Default::default() }
+        Sandbox {
+            name: name.to_string(),
+            owner: owner.to_string(),
+            instance: INSTANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ..Default::default()
+        }
+    }
+
+    /// Which sandbox this is: the same through its changes, another for a
+    /// sandbox deleted and made again under its name. (A run working in a
+    /// sandbox wrote into the one made again under its name.)
+    pub fn instance(&self) -> u64 {
+        self.instance
     }
 
     /// Whether `user` may read and write the sandbox.
@@ -278,7 +299,8 @@ impl Sandbox {
     /// A sandbox as a snapshot has it (its cells were checked when they
     /// were written).
     pub fn restore(s: SandboxSnapshot) -> Sandbox {
-        let mut sandbox = Sandbox { name: s.name, owner: s.owner, shared_with: s.shared_with, ..Default::default() };
+        let mut sandbox = Sandbox::new(&s.owner, &s.name);
+        sandbox.shared_with = s.shared_with;
         for (cube, cells) in s.cubes {
             sandbox.write_kept(&cube, cells);
         }

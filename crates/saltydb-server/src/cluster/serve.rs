@@ -801,6 +801,14 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
                 ..Default::default()
             };
             let read = pin.clone();
+            // (A query reading another database's cubes reads them here as
+            // on the node that sent it.)
+            let weak = registry.clone();
+            let others = Arc::new(crate::mdx::other_databases(
+                &db,
+                identity.clone(),
+                Arc::new(move |name: &str| weak.upgrade()?.get(name).cloned()),
+            ));
             let result = match db.executor_for_cube(cube.name()) {
                 Some(ex) => {
                     // (The snapshot here, not on the shard's worker: see
@@ -811,14 +819,14 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
                         pin.run(|| {
                             let p = identity.principal();
                             let filter = saltydb_core::security::ElementFilter::new(&m, &p);
-                            mdx::execute_taken(&m, &query, opts, &filter, Some(&*d), None, Some(taken))
+                            mdx::execute_taken(&m, &query, opts, &filter, Some(&*d), Some(&*others), Some(taken))
                         })
                     })
                 }
                 None => pin.run(|| {
                     let p = identity.principal();
                     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
-                    mdx::execute_with(&model, &query, opts, &filter, Some(&*db))
+                    mdx::execute_in(&model, &query, opts, &filter, Some(&*db), Some(&*others))
                 }),
             }?;
             Msg::Cellset(Box::new(WireCellset { positions: db.positions_read(&read), ..result.into() }))

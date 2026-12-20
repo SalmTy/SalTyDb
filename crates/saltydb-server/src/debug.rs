@@ -77,7 +77,9 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         let database =
             db.database().cloned().ok_or_else(|| bad_request("Processes cannot run inside a change set."))?;
         let v = parse_body(body)?;
-        let session = start(&database, svc, process, &v)?;
+        // (In the sandbox the request names, as an executed run: see
+        // `process::run`.)
+        let session = start(&database, svc, process, &v, db.sandbox())?;
         return Ok(Reply::json(201, context_json(&session, &session.snapshot(), opts, prefix)));
     }
     let sessions = &svc.debug_sessions;
@@ -132,7 +134,13 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     }
 }
 
-fn start(db: &Arc<Database>, svc: &Services, process: Process, body: &Value) -> R<Arc<DebugSession>> {
+fn start(
+    db: &Arc<Database>,
+    svc: &Services,
+    process: Process,
+    body: &Value,
+    sandbox: Option<(String, String)>,
+) -> R<Arc<DebugSession>> {
     let mut args = Vec::new();
     for pair in body.get("Parameters").and_then(Value::as_array).into_iter().flatten() {
         let name =
@@ -155,6 +163,7 @@ fn start(db: &Arc<Database>, svc: &Services, process: Process, body: &Value) -> 
         principal().admin || process.has_security_access,
     );
     env.refuse = crate::process::refused_lately(db, svc);
+    env.sandbox = sandbox;
     let timeout = Duration::from_secs(cfg.processes.debug_timeout_seconds.max(1));
     // The run is listed among the server's running work (`Threads`) for as
     // long as it lives, paused or running, as the reference server lists a

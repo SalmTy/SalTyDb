@@ -1,0 +1,387 @@
+//! A cellset of another database's cube, made and read by a user who is
+//! a user of both databases, in other groups in each, where both have a
+//! dimension of the same name with other element security and other
+//! attribute rules: the members shown, their attributes and what a write
+//! is checked against are as the other database has them for that user,
+//! when the query runs and whenever its cellset is read again.
+
+use super::kit::*;
+use saltydb_server::compat::SCHEMA_ALIAS;
+use serde_json::{json, Value};
+
+const U: (&str, &str) = ("u", "p");
+
+/// `b`: C (R x M), R a total of r1..r3, where u (group Gb) may not see r2;
+/// a `Label` attribute of R, stored for r1 and r2, given by a rule for r3;
+/// a picklist on the text element p: the elements of R u may see.
+/// `a`: R of the same name, its elements in another order with one more
+/// (other ids), where u (group Ga) may not see r1, its `Label` given by a
+/// rule for every element. `n`: no R at all.
+fn secured() -> Server {
+    let s = Server::start(&["b", "a", "n"], true);
+    for (db, group) in [("b", "Gb"), ("a", "Ga"), ("n", "Gn")] {
+        s.ok(db, "POST", "Groups", json!({ "Name": group }));
+        s.ok(
+            db,
+            "POST",
+            "Users",
+            json!({ "Name": "u", "Password": "p", "Groups@odata.bind": [format!("Groups('{group}')")] }),
+        );
+    }
+    s.dim("b", "R", "Total:C r1 r2 r3", "Total>r1 Total>r2 Total>r3");
+    s.dim("b", "M", "v w p:S", "");
+    s.cube("b", "C", &["R", "M"]);
+    s.rules("b", "C", "['w'] = N: ['v'] * 10;");
+    for (r, v) in [("r1", 1), ("r2", 2), ("r3", 3)] {
+        s.put("b", "C", &[("R", r), ("M", "v")], json!(v));
+    }
+    s.picklist("b", "M", "p", "dimension:R");
+    s.dim("a", "R", "x9 r3 r2 r1 Total:C", "Total>r1 Total>r2 Total>r3 Total>x9");
+    for db in ["b", "a"] {
+        s.ok(
+            db,
+            "POST",
+            "Dimensions('R')/Hierarchies('R')/ElementAttributes",
+            json!({ "Name": "Label", "Type": "String" }),
+        );
+    }
+    s.put("b", "}ElementAttributes_R", &[("R", "r1"), ("}ElementAttributes_R", "Label")], json!("b one"));
+    s.put("b", "}ElementAttributes_R", &[("R", "r2"), ("}ElementAttributes_R", "Label")], json!("b two"));
+    s.rules("b", "}ElementAttributes_R", "['r3', 'Label'] = S: 'b three';");
+    s.rules("a", "}ElementAttributes_R", "['Label'] = S: 'a ruled';");
+    // Element security: b hides r2 from Gb, a hides r1 from Ga.
+    for (db, group, hidden) in [("b", "Gb", "r2"), ("a", "Ga", "r1")] {
+        s.cube(db, "}ElementSecurity_R", &["R", "}Groups"]);
+        for e in ["Total", "r1", "r2", "r3"] {
+            let level = if e == hidden { "NONE" } else { "WRITE" };
+            s.put(db, "}ElementSecurity_R", &[("R", e), ("}Groups", group)], json!(level));
+        }
+    }
+    {
+        s.put("a", "}ElementSecurity_R", &[("R", "x9"), ("}Groups", "Ga")], json!("WRITE"));
+    }
+    s
+}
+
+const MDX: &str = "SELECT {[M].[M].[v], [M].[M].[p]} ON 0, {[R].[R].Members} ON 1 FROM ";
+
+fn by_u(s: &Server, db: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+    s.by(db, U.0, U.1, method, path, body)
+}
+
+#[track_caller]
+fn ok_u(s: &Server, db: &str, method: &str, path: &str, body: Value) -> Value {
+    let (status, v) = by_u(s, db, method, path, body);
+    assert!(status < 300, "u {db} {method} {path}: {status} {v}");
+    v
+}
+
+/// What u is shown of the cellset at `db` (b's own query at b), when the
+/// query runs and when its cellset is read again.
+fn shown(s: &Server, db: &str, expand: &str) -> (Value, Value) {
+    let from = if db == "b" { "[C]" } else { "[b].[C]" };
+    let first = ok_u(
+        s,
+        db,
+        "POST",
+        &format!("ExecuteMDX?$select=ID&$expand={expand}"),
+        json!({ "MDX": format!("{MDX}{from}") }),
+    );
+    let id = first["ID"].as_str().unwrap().to_string();
+    let again = ok_u(s, db, "GET", &format!("Cellsets('{id}')?$select=ID&$expand={expand}"), Value::Null);
+    let strip = |v: &Value| {
+        let mut v = bare(v);
+        v.as_object_mut().unwrap().remove("ID");
+        v
+    };
+    (strip(&first), strip(&again))
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|m| m["Name"].as_str().unwrap().to_string()).collect()
+}
+
+/// The members of the rows: those u may see in b.
+#[test]
+fn the_members_shown_are_those_the_user_may_see_there() {
+    let s = secured();
+    let expand = "Axes($expand=Tuples($expand=Members($select=Name)))";
+    let (want, again) = shown(&s, "b", expand);
+    assert_eq!(want, again);
+    let rows: Vec<&str> = want["Axes"][1]["Tuples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["Members"][0]["Name"].as_str().unwrap())
+        .collect();
+    assert_eq!(rows, ["Total", "r1", "r3"]);
+    for db in ["a", "n"] {
+        let (first, again) = shown(&s, db, expand);
+        assert_eq!(first, want, "{db} first");
+        assert_eq!(again, want, "{db} again");
+    }
+}
+
+/// A member's parent and children: those u may see in b.
+#[test]
+fn a_members_parent_and_children_are_those_the_user_may_see_there() {
+    let s = secured();
+    let expand =
+        "Axes($expand=Tuples($expand=Members($select=Name;$expand=Parent($select=Name),Children($select=Name))))";
+    let (want, again) = shown(&s, "b", expand);
+    assert_eq!(want, again);
+    let total = &want["Axes"][1]["Tuples"][0]["Members"][0];
+    assert_eq!(names(&total["Children"]), ["r1", "r3"]);
+    assert_eq!(want["Axes"][1]["Tuples"][2]["Members"][0]["Parent"]["Name"], "Total");
+    for db in ["a", "n"] {
+        let (first, again) = shown(&s, db, expand);
+        assert_eq!(first, want, "{db} first");
+        assert_eq!(again, want, "{db} again");
+    }
+}
+
+/// The axes' hierarchies and their members, elements and edges: those u
+/// may see in b.
+#[test]
+fn the_hierarchies_shown_are_as_the_user_may_see_them_there() {
+    let s = secured();
+    let expand = "Axes($expand=Hierarchies($select=Name;$expand=Members($select=Name),Elements($select=Name),\
+                  Edges($select=ParentName,ComponentName),DefaultMember($select=Name)))";
+    let (want, again) = shown(&s, "b", expand);
+    assert_eq!(want, again);
+    let rows = &want["Axes"][1]["Hierarchies"][0];
+    assert_eq!(names(&rows["Members"]), ["Total", "r1", "r3"]);
+    assert_eq!(names(&rows["Elements"]), ["Total", "r1", "r3"]);
+    for db in ["a", "n"] {
+        let (first, again) = shown(&s, db, expand);
+        assert_eq!(first, want, "{db} first");
+        assert_eq!(again, want, "{db} again");
+    }
+}
+
+/// The members' attributes: b's, stored and given by b's rules, not the
+/// rule a's attribute cube of the same name has.
+#[test]
+fn the_members_attributes_are_those_there() {
+    let s = secured();
+    for expand in [
+        "Axes($expand=Tuples($expand=Members($select=Name,Attributes)))",
+        "Axes($expand=Tuples($expand=Members($select=Name,Attributes/Label)))",
+        "Axes($expand=Tuples($expand=Members($select=Name;$expand=Element($select=Name,Attributes))))",
+        "Cells($select=Ordinal;$expand=Members($select=Name,Attributes/Label))",
+    ] {
+        let (want, again) = shown(&s, "b", expand);
+        assert_eq!(want, again, "{expand}");
+        for db in ["a", "n"] {
+            let (first, again) = shown(&s, db, expand);
+            assert_eq!(first, want, "{db} first {expand}");
+            assert_eq!(again, want, "{db} again {expand}");
+        }
+    }
+    // By hand: r1 stored, r3 by b's rule.
+    let (v, _) = shown(&s, "a", "Axes($expand=Tuples($expand=Members($select=Name,Attributes/Label)))");
+    let labels: Vec<&Value> =
+        v["Axes"][1]["Tuples"].as_array().unwrap().iter().map(|t| &t["Members"][0]["Attributes"]["Label"]).collect();
+    assert_eq!(labels, [&Value::Null, &json!("b one"), &json!("b three")]);
+}
+
+/// A text written through the cellset is checked against the picklist
+/// as b gives it to u (the elements of R u may see there).
+#[test]
+fn a_picklist_write_is_checked_as_the_user_may_see_the_list_there() {
+    let s = secured();
+    // As b shows it to u: Total, r1, r3.
+    let (_, cells) = {
+        let v = ok_u(
+            &s,
+            "b",
+            "POST",
+            "ExecuteMDX?$expand=Cells($select=PicklistValues)",
+            json!({ "MDX": format!("{MDX}[C]") }),
+        );
+        (v["ID"].clone(), v["Cells"].clone())
+    };
+    let list = cells[3]["PicklistValues"].clone();
+    assert_eq!(list, json!(["Total", "r1", "r3"]));
+    for db in ["b", "a", "n"] {
+        let from = if db == "b" { "[C]" } else { "[b].[C]" };
+        let v = ok_u(
+            &s,
+            db,
+            "POST",
+            "ExecuteMDX?$expand=Cells($select=Ordinal,PicklistValues)",
+            json!({ "MDX": format!("{MDX}{from}") }),
+        );
+        assert_eq!(v["Cells"][3]["PicklistValues"], list, "{db}");
+        let id = v["ID"].as_str().unwrap().to_string();
+        // (r1, p) is ordinal 3; r2 is not in u's list there, r1 and r3 are.
+        let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells");
+        let (status, v) = by_u(&s, db, "POST", &path, json!({ "Updates": [{ "Ordinal": 3, "Value": "r2" }] }));
+        assert_eq!(status, 400, "{db}: {v}");
+        for value in ["r1", "r3", ""] {
+            let (status, v) = by_u(&s, db, "POST", &path, json!({ "Updates": [{ "Ordinal": 3, "Value": value }] }));
+            assert_eq!(status, 204, "{db} {value}: {v}");
+        }
+    }
+}
+
+/// A large cellset, written as it is sent (later, on another thread): its
+/// members and attributes as u may see them in b.
+#[test]
+fn a_streamed_cellset_shows_the_members_as_the_user_may_see_them_there() {
+    let s = secured();
+    let rows: Vec<String> = (0..600).map(|i| format!("s{i}")).collect();
+    for db in ["b", "a"] {
+        s.dim(db, "S", &rows.join(" "), "");
+    }
+    s.cube("b", "Big", &["S", "M"]);
+    // b hides s1 from u, a hides s2; a's attribute rule names every S.
+    for (db, group, hidden) in [("b", "Gb", "s1"), ("a", "Ga", "s2")] {
+        s.cube(db, "}ElementSecurity_S", &["S", "}Groups"]);
+        for e in &rows {
+            let level = if e == hidden { "NONE" } else { "READ" };
+            s.put(db, "}ElementSecurity_S", &[("S", e), ("}Groups", group)], json!(level));
+        }
+    }
+    s.ok("a", "POST", "Dimensions('S')/Hierarchies('S')/ElementAttributes", json!({ "Name": "Tag", "Type": "String" }));
+    s.ok("b", "POST", "Dimensions('S')/Hierarchies('S')/ElementAttributes", json!({ "Name": "Tag", "Type": "String" }));
+    s.rules("a", "}ElementAttributes_S", "['Tag'] = S: 'a';");
+    s.put("b", "}ElementAttributes_S", &[("S", "s3"), ("}ElementAttributes_S", "Tag")], json!("b"));
+    let expand = "Cells($select=Ordinal,Value;$expand=Members($select=Name,Attributes/Tag))";
+    let mdx = |from: &str| format!("SELECT {{[M].[M].[v], [M].[M].[w]}} ON 0, {{[S].[S].Members}} ON 1 FROM {from}");
+    let first = |db: &str, from: &str| {
+        let v = ok_u(&s, db, "POST", &format!("ExecuteMDX?$select=ID&$expand={expand}"), json!({ "MDX": mdx(from) }));
+        let id = v["ID"].as_str().unwrap().to_string();
+        let again = ok_u(
+            &s,
+            db,
+            "GET",
+            &format!("Cellsets('{id}')/Cells?$select=Ordinal,Value&$expand=Members($select=Name,Attributes/Tag)"),
+            Value::Null,
+        );
+        (bare(&v["Cells"]), bare(&again["value"]))
+    };
+    let (want, again) = first("b", "[Big]");
+    assert_eq!(want, again);
+    let cells = want.as_array().unwrap();
+    assert_eq!(cells.len(), 1198);
+    // (s0 then s2: s1 hidden. s3's tag b's.)
+    assert_eq!(cells[2]["Members"][0]["Name"], "s2");
+    assert_eq!(cells[4]["Members"][0]["Attributes"]["Tag"], "b");
+    let (got, again) = first("a", "[b].[Big]");
+    assert_eq!(got, want, "first");
+    assert_eq!(again, want, "again");
+}
+
+/// A cellset of another database's cube is read again only while the
+/// user is a user there; deleted whenever.
+#[test]
+fn a_cellset_there_is_read_while_the_user_is_known_there() {
+    let s = secured();
+    let v = ok_u(&s, "a", "POST", "ExecuteMDX?$select=ID", json!({ "MDX": format!("{MDX}[b].[C]") }));
+    let id = v["ID"].as_str().unwrap().to_string();
+    let cells = format!("Cellsets('{id}')/Cells?$select=Value");
+    let v = ok_u(&s, "a", "GET", &cells, Value::Null);
+    assert_eq!(v["value"].as_array().unwrap().len(), 6);
+    s.ok("b", "DELETE", "Users('u')", Value::Null);
+    for path in [cells.clone(), format!("Cellsets('{id}')?$expand=Axes($expand=Tuples($expand=Members($select=Name)))")]
+    {
+        let (status, v) = by_u(&s, "a", "GET", &path, Value::Null);
+        assert_eq!((status, v["error"]["code"].as_str()), (400, Some("65")), "{path}: {v}");
+    }
+    let (status, v) = by_u(&s, "a", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": 1 }]));
+    assert_eq!((status, v["error"]["code"].as_str()), (400, Some("65")), "{v}");
+    let (status, v) = by_u(&s, "a", "DELETE", &format!("Cellsets('{id}')"), Value::Null);
+    assert_eq!(status, 204, "{v}");
+    assert_eq!(by_u(&s, "a", "GET", &cells, Value::Null).0, 404);
+}
+
+/// Cell and element security of the other database's cube: the cells u
+/// may not read there are empty, those u may not write there read-only
+/// and refused, whatever the caller's database's cube of the same name
+/// has.
+#[test]
+fn cell_and_element_security_are_those_there() {
+    let s = secured();
+    s.dim("a", "M", "v w p:S", "");
+    s.cube("a", "C", &["R", "M"]);
+    // b: (r1, v) hidden from Gb, (r3, v) to read only; Total to read only.
+    // a: (r3, v) hidden from Ga.
+    for (db, group, cells) in [("b", "Gb", &[("r1", "NONE"), ("r3", "READ")][..]), ("a", "Ga", &[("r3", "NONE")][..])] {
+        s.cube(db, "}CellSecurity_C", &["R", "M", "}Groups"]);
+        for (r, level) in cells {
+            s.put(db, "}CellSecurity_C", &[("R", r), ("M", "v"), ("}Groups", group)], json!(level));
+        }
+    }
+    s.put("b", "}ElementSecurity_R", &[("R", "Total"), ("}Groups", "Gb")], json!("READ"));
+    let props = "Ordinal,Value,Updateable";
+    let want = ok_u(
+        &s,
+        "b",
+        "POST",
+        &format!("ExecuteMDX?$expand=Cells($select={props})"),
+        json!({ "MDX": format!("{MDX}[C]") }),
+    );
+    let want = bare(&want["Cells"]);
+    // Rows Total, r1, r3 (r2 hidden); columns v, p.
+    let values: Vec<&Value> = want.as_array().unwrap().iter().map(|c| &c["Value"]).collect();
+    assert_eq!(values, [&json!(6), &json!(""), &Value::Null, &json!(""), &json!(3), &json!("")]);
+    let read_only = want[4]["Updateable"].clone();
+    assert_ne!(read_only, want[3]["Updateable"]);
+    for db in ["a", "n"] {
+        let v = ok_u(
+            &s,
+            db,
+            "POST",
+            &format!("ExecuteMDX?$expand=Cells($select={props})"),
+            json!({ "MDX": format!("{MDX}[b].[C]") }),
+        );
+        assert_eq!(bare(&v["Cells"]), want, "{db} first");
+        let id = v["ID"].as_str().unwrap().to_string();
+        let again = ok_u(&s, db, "GET", &format!("Cellsets('{id}')/Cells?$select={props}"), Value::Null);
+        assert_eq!(bare(&again["value"]), want, "{db} again");
+        let patch = |ordinal: u64, value: Value| {
+            by_u(&s, db, "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": ordinal, "Value": value }]))
+        };
+        // (r3, v) to read only; (r1, v) hidden; Total to read only.
+        for (ordinal, value) in [(4, json!(9)), (2, json!(9)), (0, json!("P60"))] {
+            let (status, v) = patch(ordinal, value);
+            assert!((400..500).contains(&status), "{db} {ordinal}: {status} {v}");
+        }
+        // (r1, p): written.
+        assert_eq!(patch(3, json!("r3")).0, 204, "{db}");
+        assert_eq!(patch(3, json!("")).0, 204, "{db}");
+    }
+    let v = s.values("b", &format!("{MDX}[C]"));
+    assert_eq!((&v[2], &v[6]), (&json!(1), &json!(3)), "{v:?}");
+}
+
+/// Attributes a query asks for itself (`DIMENSION PROPERTIES`), and an
+/// element's localized attributes: the other database's.
+#[test]
+fn dimension_properties_and_localized_attributes_are_those_there() {
+    let s = secured();
+    let props = "SELECT {[M].[M].[v]} ON 0, {[R].[R].Members} DIMENSION PROPERTIES [R].[R].[Label] ON 1 FROM ";
+    let expand = "Axes($expand=Tuples($expand=Members($select=Name,Attributes;$expand=Element($select=Name;$expand=LocalizedAttributes))))";
+    let run = |db: &str, from: &str| {
+        let first = ok_u(
+            &s,
+            db,
+            "POST",
+            &format!("ExecuteMDX?$select=ID&$expand={expand}"),
+            json!({ "MDX": format!("{props}{from}") }),
+        );
+        let id = first["ID"].as_str().unwrap().to_string();
+        let again = ok_u(&s, db, "GET", &format!("Cellsets('{id}')?$select=ID&$expand={expand}"), Value::Null);
+        (bare(&first["Axes"]), bare(&again["Axes"]))
+    };
+    let (want, again) = run("b", "[C]");
+    assert_eq!(want, again);
+    let r3 = &want[1]["Tuples"][2]["Members"][0];
+    assert_eq!((&r3["Name"], &r3["Attributes"]["Label"]), (&json!("r3"), &json!("b three")), "{want}");
+    for db in ["a", "n"] {
+        let (first, again) = run(db, "[b].[C]");
+        assert_eq!(first, want, "{db} first");
+        assert_eq!(again, want, "{db} again");
+    }
+}

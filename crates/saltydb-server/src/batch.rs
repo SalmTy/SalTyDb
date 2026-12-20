@@ -433,6 +433,41 @@ fn failed_dependency(sub: &Sub, outcomes: &HashMap<String, (u16, Option<String>)
         .map(|d| Reply::error(424, "424", format!("Not run: request '{d}', which this one depends on, failed.")))
 }
 
+thread_local! {
+    /// The cellsets made by the requests of the change set running on this
+    /// thread (`None`: none is running): see `run_group`.
+    static MADE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Notes a cellset made by a request of the change set running here.
+pub(crate) fn made_in_change_set(id: &str) {
+    MADE.with(|m| {
+        if let Some(made) = m.borrow_mut().as_mut() {
+            made.push(id.to_string());
+        }
+    });
+}
+
+/// Runs a change set's requests, noting the cellsets they make: those are
+/// let go when the change set is undone (its queries answered "not run",
+/// `424`; a cellset of a cube the change set made, and then took back,
+/// was kept and listed among the user's).
+fn noting_cellsets<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Reset(Option<Vec<String>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            MADE.with(|m| *m.borrow_mut() = outer);
+        }
+    }
+    let outer = MADE.with(|m| m.borrow_mut().replace(Vec::new()));
+    let reset = Reset(outer);
+    let out = run();
+    let made = MADE.with(|m| m.borrow_mut().take()).unwrap_or_default();
+    drop(reset);
+    (out, made)
+}
+
 /// Runs an atomicity group in one transaction: all or nothing.
 fn run_group(
     db: &Arc<Database>,
@@ -454,19 +489,27 @@ fn run_group(
     let mut txn = db.begin();
     let mut replies: Vec<Reply> = Vec::with_capacity(group.len());
     let mut local = outcomes.clone();
-    for sub in group {
-        let reply = run(&mut txn, svc, sub, roots, &local, budget);
-        record(&mut local, &sub.id, &reply);
-        let failed = reply.status >= 400;
-        replies.push(reply);
-        if failed {
-            break;
+    let ((), made) = noting_cellsets(|| {
+        for sub in group {
+            let reply = run(&mut txn, svc, sub, roots, &local, budget);
+            record(&mut local, &sub.id, &reply);
+            let failed = reply.status >= 400;
+            replies.push(reply);
+            if failed {
+                break;
+            }
         }
-    }
+    });
+    let undone = || {
+        for id in &made {
+            svc.cellsets.remove(id);
+        }
+    };
     let failed_at = replies.iter().position(|r| r.status >= 400);
     match failed_at {
         Some(at) => {
             drop(txn); // rollback
+            undone();
             let group_name = group[0].group.clone().unwrap_or_default();
             let failed_id = group[at].id.clone();
             let error = replies.swap_remove(at);
@@ -489,6 +532,7 @@ fn run_group(
         None => match txn.commit() {
             Ok(_) => replies,
             Err(e) => {
+                undone();
                 let r = Reply::from(e);
                 group.iter().map(|_| Reply::new(r.status, r.body.clone())).collect()
             }

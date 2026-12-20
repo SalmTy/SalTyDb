@@ -1953,8 +1953,8 @@ impl<'a> Evaluator<'a> {
                     _ => return Err(err(format!("{}SubsetToSet() expects a hierarchy", crate::compat::NAME_PREFIX))),
                 };
                 let name = Self::text(&self.eval_scalar(&args[1], ctx)?);
-                // A scope argument ("PUBLIC" / "PRIVATE") is accepted; private subsets win.
-                let subset = self.find_subset(h, &name).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+                // (Its scope argument: see `scoped_subset`.)
+                let subset = self.scoped_subset(h, &name, args.get(2), ctx)?;
                 V::Set(self.subset_set(h, &subset, limit)?)
             }
             Func::ExtSubsetall => {

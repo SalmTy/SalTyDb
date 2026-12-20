@@ -650,8 +650,37 @@ impl Node {
         let p = prop.to_ascii_lowercase();
         // Element security hides an element wherever it would show.
         let who = principal();
-        let readable =
-            |d: &Dimension, id: ElementId| who.element_allows(model, d.name(), id, saltydb_core::security::Level::Read);
+        // (A kept cellset's members are of its dimensions as its query had
+        // them: in one edited or made again since, where element security
+        // judges them, each is judged as the element of its name now, and
+        // hidden where there is none; the element now at its id may be
+        // another one.)
+        let now = std::cell::OnceCell::new();
+        let readable = |d: &Dimension, id: ElementId| {
+            let now = now.get_or_init(|| {
+                let secured = !who.admin
+                    && model.cube(&format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name())).is_ok();
+                model.dimension(d.name()).ok().filter(|_| secured).cloned()
+            });
+            let id = match now {
+                Some(now) if now.version() != d.version() => {
+                    if d.element(id).is_none() {
+                        return false;
+                    }
+                    let name = d.element_name(id);
+                    if now.element(id).is_some_and(|_| now.element_name(id) == name) {
+                        id
+                    } else {
+                        match now.hierarchies().find_map(|h| now.lookup_in(h, name).ok()) {
+                            Some(id) if now.element_name(id) == name => id,
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => id,
+            };
+            who.element_allows(model, d.name(), id, saltydb_core::security::Level::Read)
+        };
         // A dimension the caller may not read, reached through a cube or a
         // cellset that uses it, shows its name and no more (security M6).
         if let Node::Dimension(d) | Node::Hierarchy(d, _) = self {

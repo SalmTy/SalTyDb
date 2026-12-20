@@ -86,7 +86,7 @@ same error code.
   `Elements`, `Edges`, `Members` and levels' `Members`, an element's `Components` and `Parents`, a member's
   `Children` and `Parent`, a subset's `Elements` (static or dynamic).
 * A cellset is its user's: another user does not find it (`404`, to read or delete it); its user does, from any
-  session.
+  session. A user made later under the name of a deleted one is another user: they do not find the deleted one's.
 * Cellsets are snapshots; `tm1.UpdateCells` writes the cube but does not refresh values the
   cellset holds. Cube-level `tm1.UpdateCells` takes `{"Updates":[{"Tuple@odata.bind",
   "Value"}]}`.

@@ -152,6 +152,28 @@ impl<'a> Evaluator<'a> {
         self.filter.private_subset(hi.dim.name(), &hi.hier, name).or_else(|| self.h(h).subset(name).cloned())
     }
 
+    /// The subset the subset function names, by its scope argument:
+    /// "PUBLIC" (a public view's named subsets) takes the public subset of
+    /// the name alone; otherwise the user's session or private subset of
+    /// the name comes first.
+    pub(super) fn scoped_subset(
+        &mut self,
+        h: u16,
+        name: &str,
+        scope: Option<&Expr>,
+        ctx: &[Mem],
+    ) -> Result<crate::dimension::Subset> {
+        let public = match scope {
+            Some(a) => Self::text(&self.eval_scalar(a, ctx)?).eq_ignore_ascii_case("public"),
+            None => false,
+        };
+        match public {
+            true => self.h(h).subset(name).cloned(),
+            false => self.find_subset(h, name),
+        }
+        .ok_or_else(|| Error::not_found("Subset", name.to_string()))
+    }
+
     /// The members of a subset (dynamic subsets are evaluated).
     pub(super) fn subset_set(
         &mut self,

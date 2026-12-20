@@ -97,6 +97,70 @@ fn active_chores_run_on_schedule() {
     assert_eq!(count(&base), stopped, "a deactivated chore stops");
 }
 
+/// An active chore whose start time or frequency changes runs on its new
+/// schedule: the scheduler kept the next run it had worked out by the
+/// chore's name (a chore due in 2099 changed to start in the past, or one
+/// running every ten years changed to every second, never ran).
+#[test]
+fn an_active_chore_edited_runs_on_its_new_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    let ok = |r: (u16, Value)| assert!(r.0 < 300, "{r:?}");
+    for d in ["T", "M"] {
+        let element = if d == "T" { "n" } else { "v" };
+        ok(call(
+            &base,
+            "POST",
+            "Dimensions",
+            json!({ "Name": d, "Hierarchies": [{ "Name": d, "Elements": [{ "Name": element }] }] }),
+        ));
+    }
+    ok(call(
+        &base,
+        "POST",
+        "Cubes",
+        json!({ "Name": "C", "Dimensions@odata.bind": ["Dimensions('T')", "Dimensions('M')"] }),
+    ));
+    ok(call(
+        &base,
+        "POST",
+        "Processes",
+        json!({ "Name": "Tick", "PrologProcedure": "CellIncrementN(1, 'C', 'n', 'v');" }),
+    ));
+    let task = json!([{ "Step": 0, "Process@odata.bind": "Processes('Tick')", "Parameters": [] }]);
+    ok(call(
+        &base,
+        "POST",
+        "Chores",
+        json!({ "Name": "Later", "StartTime": "2099-01-01T00:00:00Z", "Frequency": "PT1S", "Active": true,
+                "Tasks": task }),
+    ));
+    ok(call(
+        &base,
+        "POST",
+        "Chores",
+        json!({ "Name": "Rarely", "StartTime": "2026-01-01T00:00:00Z", "Frequency": "P3650DT00H00M00S",
+                "Active": true, "Tasks": task }),
+    ));
+    // (Seen by the scheduler as they are: it looks every half second.)
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(count(&base), 0.0, "neither is due");
+    let runs = |least: f64, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count(&base) < least {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    ok(call(&base, "PATCH", "Chores('Later')", json!({ "StartTime": "2026-01-01T00:00:00Z" })));
+    runs(1.0, "a chore whose start time moved into the past did not run");
+    ok(call(&base, "POST", concat!("Chores('Later')/", schema_alias!(), ".Deactivate"), json!({})));
+    std::thread::sleep(Duration::from_millis(1000));
+    let before = count(&base);
+    ok(call(&base, "PATCH", "Chores('Rarely')", json!({ "Frequency": "PT1S" })));
+    runs(before + 2.0, "a chore whose frequency went from ten years to a second did not run");
+}
+
 /// The debugging REST API: start paused, step, breakpoints, call stack.
 #[test]
 fn process_debugging_over_rest() {

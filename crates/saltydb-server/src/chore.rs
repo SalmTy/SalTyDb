@@ -221,6 +221,10 @@ fn run(
     Ok(outcomes.iter().any(|t| t.failed()))
 }
 
+/// What a chore's next run is worked out of: its start time, frequency and
+/// DST setting.
+type Schedule = (i64, u64, bool);
+
 /// Runs the active chores of a database when they are due, until the
 /// database is dropped. On a cluster, only the catalog node schedules.
 /// Runs the active chores of `db` when they are due, until the database is
@@ -233,7 +237,13 @@ pub fn spawn_scheduler(
     stopping: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let _ = std::thread::Builder::new().name("saltydb-chores".into()).spawn(move || {
-        let mut due: HashMap<String, i64> = HashMap::new();
+        // (Each chore's next run, with the schedule it was worked out of: a
+        // chore whose start time, frequency or DST setting changed, or one
+        // made again under its name with another schedule, is due as it is
+        // now. Kept
+        // by name alone, the old schedule went on: a daily chore changed to
+        // run every second waited for the next day.)
+        let mut due: HashMap<String, (Schedule, i64)> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_millis(500));
             if stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -249,7 +259,15 @@ pub fn spawn_scheduler(
             due.retain(|name, _| active.iter().any(|c| c.name.eq_ignore_ascii_case(name)));
             for chore in active {
                 let key = chore.name.to_lowercase();
-                let next = *due.entry(key.clone()).or_insert_with(|| chore.next_run(now).unwrap_or(i64::MAX));
+                let schedule = (chore.start_ms, chore.frequency_secs, chore.dst_sensitive);
+                let next = match due.get(&key) {
+                    Some(&(was, next)) if was == schedule => next,
+                    _ => {
+                        let next = chore.next_run(now).unwrap_or(i64::MAX);
+                        due.insert(key.clone(), (schedule, next));
+                        next
+                    }
+                };
                 if next > now {
                     continue;
                 }
@@ -269,7 +287,7 @@ pub fn spawn_scheduler(
                     tracing::error!(chore = %chore.name, status = e.status, "scheduled chore failed");
                 }
                 // Missed runs are skipped.
-                due.insert(key, chore.next_run(crate::rest::now_ms() as i64 + 1).unwrap_or(i64::MAX));
+                due.insert(key, (schedule, chore.next_run(crate::rest::now_ms() as i64 + 1).unwrap_or(i64::MAX)));
             }
         }
     });

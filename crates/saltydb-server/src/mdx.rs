@@ -58,16 +58,23 @@ fn mdx_error(e: Error) -> Reply {
     }
 }
 
-/// The query of a view, its titles where the caller finds them.
-pub(crate) fn view_text(db: &dyn Backend, svc: &Services, view: &saltydb_core::view::View, cube: &str) -> R<String> {
-    let saltydb_core::view::ViewKind::Native(native) = &view.kind else { return Ok(view.mdx(cube)) };
+/// The query of a view, its titles where the caller finds them
+/// (`public`: a public view, whose named subsets are the public ones).
+pub(crate) fn view_text(
+    db: &dyn Backend,
+    svc: &Services,
+    view: &saltydb_core::view::View,
+    cube: &str,
+    public: bool,
+) -> R<String> {
+    let saltydb_core::view::ViewKind::Native(native) = &view.kind else { return Ok(view.mdx(cube, public)) };
     let model = db.model();
     let source = db.database().cloned();
     let p = crate::rest::principal();
     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
     let source = source.as_deref().map(|d| d as &dyn mdx::CellSource);
-    match native.settled(&model, svc.mdx, &filter, source).map_err(mdx_error)? {
-        Some(v) => Ok(v.to_mdx(cube)),
+    match native.settled(&model, svc.mdx, &filter, source, public).map_err(mdx_error)? {
+        Some(v) => Ok(v.to_mdx(cube, public)),
         None => Err(Reply::error(400, "92", "Unable to construct view array. Failed to execute view.")),
     }
 }
@@ -104,9 +111,10 @@ fn root_action_inner(
             if let Some(d) = query.cube.database.as_ref().filter(|d| NameKey::new(d) != NameKey::new(&svc.database)) {
                 let target = (svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?;
                 let identity = crate::rest::identity_in(&*db, svc, &target)?;
-                return crate::rest::with_principal(identity.principal(), || {
+                return crate::rest::in_database(&target, &identity, || {
                     execute_query(db, svc, query, text, opts, &identity)
-                });
+                })
+                .map(|reply| crate::rest::streamed_in(reply, &target, &identity));
             }
             execute_query(db, svc, query, text, opts, &svc.identity)
         }
@@ -175,6 +183,17 @@ impl mdx::MemberFilter for ForeignFilter {
     fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
         self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
     }
+}
+
+/// The other databases a query run in `own` by `identity` reads
+/// (`[database].[cube]`), each as that identity is a user there: for a
+/// query pushed to the node leading its cube (`cluster::serve`).
+pub(crate) fn other_databases(
+    own: &saltydb_core::Database,
+    identity: crate::auth::Identity,
+    resolve: Arc<dyn Fn(&str) -> Option<Arc<saltydb_core::Database>> + Send + Sync>,
+) -> impl mdx::Databases {
+    OtherDatabases { own: own.name().to_string(), mode: crate::config::security(own).mode, identity, resolve }
 }
 
 impl mdx::Databases for OtherDatabases {
@@ -257,21 +276,16 @@ fn execute_query(
     let result = match (&target, &svc.cluster) {
         // MDX pushdown: the leader of the cube's shard materializes the cellset.
         (Some(t), Some(cluster)) if !pin.run(|| t.serves_reads(&cube)) => {
-            let sandbox = db.sandbox().and_then(|(owner, name)| {
+            // (The request's sandbox and session subsets are its own
+            // database's: another database's cube is read without them,
+            // as where this node reads it.)
+            let sandbox = db.sandbox().filter(|_| database.is_none()).and_then(|(owner, name)| {
                 let revision = t.model().sandbox(&owner, &name)?.revision();
                 Some((owner, name, revision))
             });
+            let session_subsets = if database.is_none() { db.session_subsets() } else { Vec::new() };
             t.refuse_if_unfinished(cube.shard()).and_then(|()| {
-                cluster.execute_mdx(
-                    t.name(),
-                    cube.shard(),
-                    text,
-                    opts_mdx,
-                    &model,
-                    identity,
-                    sandbox,
-                    db.session_subsets(),
-                )
+                cluster.execute_mdx(t.name(), cube.shard(), text, opts_mdx, &model, identity, sandbox, session_subsets)
             })
         }
         // Materialize the cellset on the shard owning the cube, next to
@@ -324,15 +338,21 @@ fn execute_query(
             saltydb_core::sandbox::mark_changed(&model, cube, &mut result.cells);
         }
     }
+    let dimensions = model.cube(&result.cube).and_then(|c| model.cube_dimensions(c)).unwrap_or_default();
     let cellset = svc.cellsets.insert(
-        &svc.identity.user,
+        &svc.owner(),
         database,
         result.cube,
+        dimensions,
         result.axes,
         result.cells,
         result.cell_properties.as_deref(),
         result.flags_pending,
     );
+    // (Made inside a change set: it goes if the change set is undone.)
+    if db.database().is_none() {
+        crate::batch::made_in_change_set(&cellset.id);
+    }
     let context = format!("$metadata#Cellsets{}/$entity", select_expand_context("Cellset", opts, 0));
     if let Some(reply) = crate::rest::stream_cellset(&model, &cellset, opts, context.clone(), 201)? {
         return Ok(reply);
@@ -528,6 +548,13 @@ fn update_cellset_as(
         ));
     }
     let (other, _, _) = target?;
+    // Another database's cube takes no write from a change set of this one:
+    // it would be written at once, kept when the change set is undone.
+    if other.is_some() && db.database().is_none() {
+        return Err(bad_request(
+            "A cellset of another database's cube is not written inside a change set: write it outside one.",
+        ));
+    }
     let mut batches = Vec::new();
     if !hold_ops.is_empty() {
         batches.push(hold_ops);
@@ -689,6 +716,8 @@ fn expand_cell(
     pages: &mut GridPages,
 ) -> saltydb_core::Result<saltydb_core::spread::Expansion> {
     let Some(view) = cells.view(ordinal) else { return Err(Error::Invalid("No such cell.".into())) };
+    // (Of a cube or a dimension made again since the query: another cell.)
+    let gone = || Error::Invalid("The cell is no longer in the cube: run the query again.".into());
     let is_string_cell = matches!(view.value, crate::cellset::ValueView::String(_)) && !view.consolidated;
     if saltydb_core::spread::needs_grid(is_string_cell, &value) {
         let (cols_c, rows_c) = pages.consolidated.get_or_insert_with(|| page_consolidated(cs));
@@ -699,6 +728,9 @@ fn expand_cell(
             pages.page = Some((page_start, build_grid_page(cells, cols_c, rows_c, page_start, page_len)));
         }
         let (_, grid) = pages.page.as_ref().expect("laid out above");
+        if grid.cells.iter().filter_map(|c| c.coords.as_deref()).any(|k| !cs.addresses(model, cube, k)) {
+            return Err(gone());
+        }
         return saltydb_core::spread::expand_grid(model, src, cube, grid, ordinal - page_start, value, holds);
     }
     // (The cell alone as the grid: a command that is none, a calculated
@@ -710,6 +742,9 @@ fn expand_cell(
         col_consolidated: false,
         row_consolidated: false,
     };
+    if cell.coords.as_deref().is_some_and(|k| !cs.addresses(model, cube, k)) {
+        return Err(gone());
+    }
     let grid = saltydb_core::spread::Grid { cols: 1, cells: vec![cell] };
     saltydb_core::spread::expand_grid(model, src, cube, &grid, 0, value, holds)
 }
@@ -885,7 +920,16 @@ mod tests {
         let opts = saltydb_core::mdx::MdxOptions { cell_flags: true, ..Default::default() };
         let r = saltydb_core::mdx::execute(&model, &q, opts, &saltydb_core::mdx::AllowAll).unwrap();
         let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
-        let cs = store.insert("u", None, "Readings".into(), r.axes, r.cells, None, false);
+        let cs = store.insert(
+            &crate::cellset::TEST_OWNER,
+            None,
+            "Readings".into(),
+            model.cube_dimensions(model.cube("Readings").unwrap()).unwrap(),
+            r.axes,
+            r.cells,
+            None,
+            false,
+        );
         let cells = cs.cells.read();
         let n = cells.len();
         assert_eq!(n, 4 * 4 * 2);

@@ -772,6 +772,19 @@ impl Transaction<'_> {
             return Ok(self.db.wal.last_lsn());
         }
         self.db.refuse_if_broken()?;
+        // Writes into a sandbox that was there when the transaction began
+        // go into that one alone: deleted and made again under its name
+        // since, it is gone (they went into the new one).
+        let now = self.db.model();
+        for op in &self.ops {
+            if let Op::SandboxWrite { owner, name, .. } = op {
+                if let Some(then) = self.base.sandbox(owner, name) {
+                    if now.sandbox(owner, name).is_none_or(|s| s.instance() != then.instance()) {
+                        return Err(Error::not_found("Sandbox", name.clone()));
+                    }
+                }
+            }
+        }
         // Dimensions with sort settings are sorted once their structure changed.
         let sorts = sort_ops(&self.model, &self.ops);
         if !sorts.is_empty() {
