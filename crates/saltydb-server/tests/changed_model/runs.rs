@@ -51,7 +51,8 @@ fn a_process_executed_in_a_sandbox_works_there() {
 }
 
 /// Debugged in S and continued to its end, the process does what it does
-/// executed there: it read and wrote the base data.
+/// executed there: it reads and writes the sandbox (it read and wrote the
+/// base data).
 #[test]
 fn a_process_debugged_in_a_sandbox_works_there() {
     let s = with_process();
