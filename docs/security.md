@@ -208,11 +208,16 @@ server: a client obtains the token from the provider and sends it.
   `}DimensionSecurity`, `}ElementSecurity_*`, `}CellSecurity_*`, `}ProcessSecurity`, `}ChoreSecurity`,
   `}ApplicationSecurity`, `}Capabilities`, `}SecurityOverlayGlobal_*`) are read only by `ADMIN` and
   `SecurityAdmin`: for other users they do not exist (not listed, `404`, refused in MDX),
-  whatever `}CubeSecurity` says. Other control cubes (attributes, properties, picklists) stay readable
-  while they are not listed in `}Cubes`; one listed there is read by the rights `}CubeSecurity`
-  gives (none without one, as on the reference server: a user who may not read a cube's
-  `}PickList_<cube>` is shown none of its cells' picklists). A user
-  reads their own groups through `ActiveUser/Groups`.
+  whatever `}CubeSecurity` says. Other control cubes (attributes, properties, picklists) are read,
+  as on the reference server, only by the groups `}CubeSecurity` gives `READ` on them, and by
+  `ADMIN` and `DataAdmin`: for other users they are not listed, `404`, and refused in MDX
+  (`65`). `}Cubes` does not list control cubes by itself: to give a group a right on one, add
+  its name to `}Cubes` and write the right in `}CubeSecurity`. A user who may not read a cube's
+  `}PickList_<cube>` is shown none of its cells' picklists (from the attribute, a dimension or a
+  subset neither). Attribute values stay readable without a right on the attribute cube: element
+  listings, `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the
+  rights on the dimension and its elements. A user reads their own groups through
+  `ActiveUser/Groups`.
 * Built-in groups: `ADMIN`, `DataAdmin`, `SecurityAdmin`, `OperationsAdmin`. They cannot be
   deleted.
 
@@ -308,7 +313,8 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
 * A user's right is the highest right of any of their groups.
 * While a security cube does not exist, everything it would govern is fully accessible. Once it
   exists, an object without an entry for any of the user's groups is `NONE`.
-* Control objects (`}...`) that are not listed are readable.
+* Control dimensions (`}...`) that are not listed are readable. Control cubes are not: see
+  [Users and groups](#users-and-groups).
 
 Effect of the rights (checked against the reference server):
 

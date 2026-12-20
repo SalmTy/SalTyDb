@@ -448,17 +448,34 @@ impl Principal {
             Level::None
         } else {
             match (model.cube(CUBE_SECURITY), model.dimension(CUBES)) {
-                (Ok(sec), Ok(cubes)) => match cubes.default_hierarchy().and_then(|h| cubes.lookup_in(h, cube).ok()) {
-                    Some(id) => self.level_in(model, sec, id, Level::Admin),
-                    // Control cubes are not listed in }Cubes: readable.
-                    None if cube.starts_with('}') => Level::Read,
-                    None => Level::None,
-                },
+                (Ok(sec), Ok(cubes)) => {
+                    let entry = match cubes.default_hierarchy().and_then(|h| cubes.lookup_in(h, cube).ok()) {
+                        Some(id) => self.level_in(model, sec, id, Level::Admin),
+                        // A control cube not listed in }Cubes has no entry.
+                        None => Level::None,
+                    };
+                    entry.max(self.control_floor(cube))
+                }
                 _ => Level::Write,
             }
         };
         self.cubes.borrow_mut().insert(NameKey::new(cube), level);
         level
+    }
+
+    /// What a user reads of a control cube without an entry in
+    /// `}CubeSecurity`: nothing, as on the reference server (a control cube
+    /// is read only by the groups given `READ` on it), but for the
+    /// administrators of what it holds: `SecurityAdmin` reads the security
+    /// cubes, `DataAdmin` the others (attributes, picklists, properties).
+    fn control_floor(&self, cube: &str) -> Level {
+        let readable = cube.starts_with('}')
+            && if is_security_cube(cube) { self.can_manage_security() } else { self.can_change_model() };
+        if readable {
+            Level::Read
+        } else {
+            Level::None
+        }
     }
 
     /// Rights on a process: `READ` in `}ProcessSecurity` for one of the

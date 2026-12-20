@@ -955,3 +955,94 @@ fn cells_are_filtered_by_their_drill_as_they_show_it() {
     let a = s.get(&format!("Cellsets('{id}')/Cells?$filter=Value/Amount%20eq%201"));
     assert_eq!(a.status, 400, "{}", a.text);
 }
+
+/// Control cubes are read, as on the reference server, only by the groups
+/// given `READ` on them: without it (no entry, a blank cell, `NONE`) a user
+/// lists none, finds none (`404`) and queries none (`400`, `65`), and is
+/// shown no picklist of the cube's cells. Attribute values stay readable
+/// without a right on the attribute cube, through the elements and in MDX.
+/// `DataAdmin` reads the picklists and attributes without an entry,
+/// `SecurityAdmin` the security cubes.
+#[test]
+fn control_cubes_are_read_only_by_the_groups_given_a_right() {
+    let s = guarded();
+    admin(&s, "POST", "Dimensions('A')/Hierarchies('A')/ElementAttributes", json!({ "Name": "Cap", "Type": "String" }));
+    admin(&s, "POST", "Dimensions", dimension("}PickList", "Value:S", ""));
+    admin(&s, "POST", "Cubes", cube("}PickList_C", &["A", "M", "}PickList"]));
+    let put = |cube: &str, tuple: &[&str], v: &str| {
+        admin(
+            &s,
+            "POST",
+            &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
+            json!({ "Cells": [{ "Tuple": tuple }], "Value": v }),
+        );
+    };
+    put("}ElementAttributes_A", &["a", "Cap"], "capA");
+    put("}PickList_C", &["a", "v", "Value"], "static:k:l");
+    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
+    right(&s, "}CubeSecurity", "C", "G1", "WRITE");
+    add_user(&s, "d", &["DataAdmin"]);
+    add_user(&s, "sa", &["SecurityAdmin"]);
+    let queries = [
+        ("}PickList_C", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [}PickList_C] WHERE ([}PickList].[}PickList].[Value])"),
+        (
+            "}ElementAttributes_A",
+            "SELECT {[}ElementAttributes_A].[}ElementAttributes_A].[Cap]} ON 0, {[A].[A].[a]} ON 1 FROM [}ElementAttributes_A]",
+        ),
+        ("}CubeSecurity", "SELECT {[}Groups].[}Groups].[G1]} ON 0, {[}Cubes].[}Cubes].[C]} ON 1 FROM [}CubeSecurity]"),
+    ];
+    // Which control cubes a user reads, the listing, a lookup and a query
+    // agreeing on each.
+    let reads = |who: &str| -> Vec<&str> {
+        let listed = names(&s.by(who, "GET", "Cubes?$select=Name", Value::Null).body);
+        let mut read = Vec::new();
+        for (cube, q) in queries {
+            let found = s.by(who, "GET", &format!("Cubes('{}')", cube.replace('}', "%7D")), Value::Null).status;
+            let mdx = read_as(&s, who, q);
+            if listed.iter().any(|n| n == cube) {
+                assert_eq!((found, mdx.status), (200, 201), "{who} {cube}: {}", mdx.text);
+                read.push(cube);
+            } else {
+                assert_eq!(found, 404, "{who} {cube}");
+                assert_eq!((mdx.status, &mdx.body["error"]["code"]), (400, &json!("65")), "{who} {cube}: {}", mdx.text);
+            }
+        }
+        read
+    };
+    let has_picklist = || {
+        let r = s.by(
+            "u1",
+            "POST",
+            "ExecuteMDX?$expand=Cells($select=HasPicklist,PicklistValues)",
+            json!({ "MDX": "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]" }),
+        );
+        assert_eq!(r.status, 201, "{}", r.text);
+        r.body["Cells"][0]["HasPicklist"].as_bool().unwrap()
+    };
+    let attributes_read = || {
+        let e = s.by("u1", "GET", "Dimensions('A')/Hierarchies('A')/Elements('a')?$select=Attributes", Value::Null);
+        assert_eq!(e.body["Attributes"]["Cap"], "capA", "{}", e.text);
+        let q = "WITH MEMBER [M].[M].[x] AS [A].[A].CurrentMember.Properties(\"Cap\") \
+                 SELECT {[M].[M].[x]} ON 0, {[A].[A].[a]} ON 1 FROM [C]";
+        assert_eq!(read_as(&s, "u1", q).body["Cells"][0]["Value"], "capA");
+    };
+    // No entry: neither the control cubes nor the lists.
+    assert_eq!(reads("u1"), Vec::<&str>::new());
+    assert!(!has_picklist());
+    attributes_read();
+    for cube in ["}PickList_C", "}ElementAttributes_A"] {
+        admin(&s, "POST", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements", json!({ "Name": cube }));
+    }
+    for level in ["", "NONE", "READ", ""] {
+        for cube in ["}PickList_C", "}ElementAttributes_A"] {
+            right(&s, "}CubeSecurity", cube, "G1", level);
+        }
+        let want: &[&str] = if level == "READ" { &["}PickList_C", "}ElementAttributes_A"] } else { &[] };
+        assert_eq!(reads("u1"), want, "{level:?}");
+        assert_eq!(has_picklist(), level == "READ", "{level:?}");
+        attributes_read();
+    }
+    assert_eq!(reads("d"), ["}PickList_C", "}ElementAttributes_A"]);
+    assert_eq!(reads("sa"), ["}CubeSecurity"]);
+    assert_eq!(reads("Admin"), ["}PickList_C", "}ElementAttributes_A", "}CubeSecurity"]);
+}

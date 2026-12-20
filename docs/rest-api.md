@@ -240,9 +240,10 @@ consolidation, a rule's cell and a cell the reader may not write (security, a lo
 reservation) show `false` and `[]`, a list of their own or not. A user who may not read the
 cube's `}PickList_<cube>` control cube is shown no list of the cube's cells, from the attribute,
 a dimension or a subset neither; the values they write are held to the lists all the same.
-Control cubes are not listed in `}Cubes` and stay readable (see
-[security.md](security.md#users-and-groups)): to keep a group from the lists, add the control
-cube's name to `}Cubes` and give the group no right to it.
+As on the reference server, a control cube is read only by the groups given `READ` on it (see
+[security.md](security.md#users-and-groups)): without it a user is shown no list. To show a
+group the lists, add the control cube's name to `}Cubes` and give the group `READ` on it in
+`}CubeSecurity`. `DataAdmin` reads it without an entry.
 
 ## Views
 

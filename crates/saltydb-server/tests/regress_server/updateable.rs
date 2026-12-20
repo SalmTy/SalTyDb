@@ -56,8 +56,11 @@ fn model() -> Server {
     ok("POST", "Groups", json!({ "Name": "G" }));
     add_user(&s, "u", &["G"]);
     ok("POST", "Cubes", cube("}CubeSecurity", &["}Cubes", "}Groups"]));
-    // (Control cubes are readable: the picklists' sources too.)
     right(&s, "}CubeSecurity", "Q", "G", "WRITE");
+    // (As in the probe, G reads the control cube of picklists: without
+    // READ on it a user is shown no picklist.)
+    ok("POST", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements", json!({ "Name": "}PickList_Q" }));
+    right(&s, "}CubeSecurity", "}PickList_Q", "G", "READ");
     ok("POST", "Cubes", cube("}ElementSecurity_R", &["R", "}Groups"]));
     for (e, level) in [("r1", "WRITE"), ("r2", "READ"), ("r3", "NONE"), ("r4", "WRITE"), ("rT", "WRITE")] {
         right(&s, "}ElementSecurity_R", e, "G", level);
@@ -540,19 +543,21 @@ fn a_picklist_shows_only_where_updateable_has_its_bit() {
     }
 }
 
-/// A user who may not read the cube's control cube of picklists (listed
-/// in `}Cubes` with no right for their group: control cubes not listed
-/// stay readable) is shown no picklist of the cube's cells, those of the
-/// attribute, a dimension and a subset neither, as on the reference
-/// server: no bit 0x08, `HasPicklist` false, `PicklistValues` empty. A
-/// value they write is held to the cell's list all the same (refused:
-/// 243 through a cellset's `PATCH`, 285 through an update). `READ` shows
-/// the lists again; the administrator sees them throughout.
+/// A user who may not read the cube's control cube of picklists (no right
+/// for their group, the cell blank, or `NONE`) is shown no picklist of
+/// the cube's cells, those of the attribute, a dimension and a subset
+/// neither, as on the reference server: no bit 0x08, `HasPicklist` false,
+/// `PicklistValues` empty. A value they write is held to the cell's list
+/// all the same (refused: 243 through a cellset's `PATCH`, 285 through an
+/// update). `READ` shows the lists again; the administrator sees them
+/// throughout.
 #[test]
 fn picklists_are_hidden_from_a_user_who_may_not_read_the_control_cube() {
     let s = model();
-    admin(&s, "POST", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements", json!({ "Name": "}PickList_Q" }));
     let hidden: Vec<u64> = user_expected().iter().map(|&u| if u == LIST { PLAIN } else { u }).collect();
+    right(&s, "}CubeSecurity", "}PickList_Q", "G", "NONE");
+    check(&s, "u", &hidden);
+    right(&s, "}CubeSecurity", "}PickList_Q", "G", "");
     check(&s, "u", &hidden);
     check(&s, "Admin", &admin_expected());
     let id = cellset(&s, "u");
