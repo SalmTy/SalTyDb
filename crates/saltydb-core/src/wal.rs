@@ -1254,6 +1254,18 @@ impl SegmentReader {
         }
         let len = u32::from_le_bytes(frame[0..4].try_into().unwrap());
         let crc = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+        // A frame of zeros (a length and a checksum of zero, as a file grown
+        // and not yet written leaves it: the checksum of no bytes is zero)
+        // is no record, as no writer writes an empty one: cut away at the
+        // tail and refused in the middle, as a bad checksum is. (It passed
+        // its checksum and failed to decode, and the log was refused.)
+        if len == 0 {
+            if self.live {
+                return Ok(None);
+            }
+            truncate_tail(&self.path, self.is_last, self.offset, "empty record", true)?;
+            return Ok(None);
+        }
         // A log that is being written has grown since it was opened, and its
         // last record may be on its way into the file: one that is not
         // all there yet ends the read, as the end of the file does. (A
@@ -2097,5 +2109,34 @@ mod tests {
                 "record {lacking} without {field}: {refused}"
             );
         }
+    }
+
+    /// Zeros at the end of the last segment (a file grown and not yet
+    /// written: a frame of zeros passes its checksum, that of no bytes
+    /// being zero) are cut away, and kept aside; before a whole record
+    /// they are damage in the middle, refused. (The log was refused at
+    /// zeros at its end.)
+    #[test]
+    fn zeros_at_the_end_of_a_log_are_cut_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
+        wal.append(&[op("a")]).unwrap();
+        wal.append(&[op("b")]).unwrap();
+        drop(wal);
+        let (_, path) = list_segments(dir.path()).unwrap().pop().unwrap();
+        let whole = fs::read(&path).unwrap();
+        let mut zeros = whole.clone();
+        zeros.resize(whole.len() + 4096, 0);
+        fs::write(&path, &zeros).unwrap();
+        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 2);
+        assert_eq!(fs::read(&path).unwrap(), whole);
+        assert_eq!(fs::metadata(PathBuf::from(format!("{}.damaged", path.display()))).unwrap().len(), 4096);
+        let starts = frames(&path);
+        let mut middle = whole[..starts[1] as usize].to_vec();
+        middle.extend([0; 8]);
+        middle.extend(&whole[starts[1] as usize..]);
+        fs::write(&path, &middle).unwrap();
+        let e = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("damaged in its middle"), "{e}");
     }
 }
