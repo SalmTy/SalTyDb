@@ -58,8 +58,8 @@ fn model() -> Server {
     ok("POST", "Cubes", cube("}CubeSecurity", &["}Cubes", "}Groups"]));
     right(&s, "}CubeSecurity", "Q", "G", "WRITE");
     // (As in the probe, G reads the control cube of picklists: without
-    // READ on it a user is shown no picklist.)
-    ok("POST", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements", json!({ "Name": "}PickList_Q" }));
+    // READ on it a user is shown no picklist. Made before }CubeSecurity,
+    // the cube got no right when it was made.)
     right(&s, "}CubeSecurity", "}PickList_Q", "G", "READ");
     ok("POST", "Cubes", cube("}ElementSecurity_R", &["R", "}Groups"]));
     for (e, level) in [("r1", "WRITE"), ("r2", "READ"), ("r3", "NONE"), ("r4", "WRITE"), ("rT", "WRITE")] {

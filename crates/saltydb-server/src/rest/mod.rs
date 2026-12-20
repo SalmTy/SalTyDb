@@ -508,9 +508,17 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
         }
         match op {
             Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } => {
-                if cube.starts_with(ATTRIBUTES_PREFIX) {
-                    if !p.can_change_model() {
-                        return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                if cube.starts_with('}') && !saltydb_core::security::is_security_cube(cube) {
+                    // Attributes, picklists, properties: as `}CubeSecurity`
+                    // gives (the rights written when the cube was made among
+                    // them), `DataAdmin` without an entry; never
+                    // `SecurityAdmin` without one, as on the reference server.
+                    let c = model.cube(cube)?;
+                    if read_only_user(model, &p.user) {
+                        return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+                    }
+                    if !p.cube_level(model, c.name()).can_write() {
+                        return Err(denied("67", "ObjectSecurityNoWriteRights"));
                     }
                 } else if cube.starts_with('}') {
                     if !p.can_manage_security() {

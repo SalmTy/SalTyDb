@@ -589,7 +589,8 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A log of another version (format 3, without the account records) is refused
+/// A log of another version (format 5, written before control cubes were
+/// listed in `}Cubes` as they are made) is refused
 /// when the database opens, not read, with an error that says so (formats
 /// are not kept across versions in the beta).
 #[test]
@@ -607,8 +608,8 @@ fn a_log_of_another_version_is_refused() {
                 changed += as_other(&path);
             } else if path.extension().is_some_and(|x| x == "sdtl") {
                 let mut bytes = std::fs::read(&path).unwrap();
-                assert_eq!(bytes[8..12], 5u32.to_le_bytes());
-                bytes[8] = 3;
+                assert_eq!(bytes[8..12], 6u32.to_le_bytes());
+                bytes[8] = 5;
                 std::fs::write(&path, bytes).unwrap();
                 changed += 1;
             }
@@ -620,7 +621,7 @@ fn a_log_of_another_version_is_refused() {
         Ok(_) => panic!("a log of another version was read"),
         Err(e) => e.to_string(),
     };
-    assert!(refused.contains("unsupported log version 3"), "{refused}");
+    assert!(refused.contains("unsupported log version 5"), "{refused}");
     assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
 }
 

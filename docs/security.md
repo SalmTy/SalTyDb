@@ -203,21 +203,34 @@ server: a client obtains the token from the provider and sends it.
   when the user belongs to the group.
 * These objects appear when the first user or group is created, together with `}Cubes` and
   `}Dimensions`. Those two list the database's cubes and dimensions and follow every create and
-  delete.
+  delete. `}Cubes` lists the control cubes too (attributes, picklists, properties, security), as
+  on the reference server, so each has a row in `}CubeSecurity` where a right is written
+  directly; `}Dimensions` lists no control dimension.
 * The cubes that hold the security model (`}ClientGroups`, `}ClientProperties`, `}CubeSecurity`,
   `}DimensionSecurity`, `}ElementSecurity_*`, `}CellSecurity_*`, `}ProcessSecurity`, `}ChoreSecurity`,
   `}ApplicationSecurity`, `}Capabilities`, `}SecurityOverlayGlobal_*`) are read only by `ADMIN` and
   `SecurityAdmin`: for other users they do not exist (not listed, `404`, refused in MDX),
-  whatever `}CubeSecurity` says. Other control cubes (attributes, properties, picklists) are read,
-  as on the reference server, only by the groups `}CubeSecurity` gives `READ` on them, and by
-  `ADMIN` and `DataAdmin`: for other users they are not listed, `404`, and refused in MDX
-  (`65`). `}Cubes` does not list control cubes by itself: to give a group a right on one, add
-  its name to `}Cubes` and write the right in `}CubeSecurity`. A user who may not read a cube's
-  `}PickList_<cube>` is shown none of its cells' picklists (from the attribute, a dimension or a
-  subset neither). Attribute values stay readable without a right on the attribute cube: element
-  listings, `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the
-  rights on the dimension and its elements. A user reads their own groups through
-  `ActiveUser/Groups`.
+  whatever `}CubeSecurity` says (`SecurityAdmin` writes them without an entry). Other control
+  cubes (attributes, properties, picklists) are read and written, as on the reference server, by
+  the rights `}CubeSecurity` gives on them: without `READ` a user does not list one, finds none
+  (`404`), queries none (`400`, `65`), names none inside a query, and is shown none of a cube's
+  cells' picklists while they may not read its `}PickList_<cube>` (from the attribute, a
+  dimension or a subset neither); with `WRITE` they write its cells (attribute values among
+  them). `DataAdmin` reads and writes them without an entry; `SecurityAdmin` lists and queries
+  them without one, every value shown empty and read-only, and may not write them (`400`,
+  `67`).
+* Rights written when a control cube is made, once, as on the reference server (only where
+  `}CubeSecurity` exists then): an attribute cube (`}ElementAttributes_<dim>`, made with a
+  dimension's first attribute) gets `WRITE` for every group that exists then but the built-in
+  ones; a cube of picklists (`}PickList_<cube>`) gets `READ` for the groups whose right on
+  `<cube>` is `WRITE` or more then. A group made later gets nothing, a later attribute writes
+  nothing, and later changes of the cube's rights do not reach its picklists' cube. An attribute
+  cube goes, with its row of rights, when its dimension's last attribute goes; made again, it is
+  written again. (A right given in the same transaction, such as earlier in the same process,
+  is not yet seen when the cube is made: on the reference server it is.)
+* Attribute values stay readable without a right on the attribute cube: element listings,
+  `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the rights on the
+  dimension and its elements. A user reads their own groups through `ActiveUser/Groups`.
 * Built-in groups: `ADMIN`, `DataAdmin`, `SecurityAdmin`, `OperationsAdmin`. They cannot be
   deleted.
 
@@ -313,8 +326,9 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
 * A user's right is the highest right of any of their groups.
 * While a security cube does not exist, everything it would govern is fully accessible. Once it
   exists, an object without an entry for any of the user's groups is `NONE`.
-* Control dimensions (`}...`) that are not listed are readable. Control cubes are not: see
-  [Users and groups](#users-and-groups).
+* Control dimensions (`}...`) are not listed in `}Dimensions` and are readable. Control cubes are
+  listed in `}Cubes` and read by their rights: see [Users and groups](#users-and-groups). Without
+  `}CubeSecurity`, every user reads the control cubes and `DataAdmin` writes them.
 
 Effect of the rights (checked against the reference server):
 
@@ -322,6 +336,7 @@ Effect of the rights (checked against the reference server):
 | --- | --- |
 | Cube or dimension below `READ` | Hidden from collections. Direct access returns `404`. MDX returns `400`, code `65`. |
 | Cell write to a cube below `WRITE` | `400`, code `144` |
+| Cell write to a control cube other than a security cube below `WRITE` | `400`, code `67` (with `READ` on a cube of picklists the reference server answers `285`) |
 | Cell write to an element at `READ` | `400`, code `149` |
 | Element at `NONE` | Hidden from element lists, MDX sets and cellsets. Direct access and writes return `404`. |
 | MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). |

@@ -38,8 +38,12 @@ use crate::ops::Op;
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"SDTXLOG\0";
-/// The one version read: a log of another is refused.
-const VERSION: u32 = 5;
+/// The one version read: a log of another is refused. (6: control cubes
+/// are listed in `}Cubes` as they are made, so a record replayed puts the
+/// elements of `}Cubes` where it found them only in a log of its own
+/// version: the cells of `}CubeSecurity` a record writes name them by
+/// their place.)
+const VERSION: u32 = 6;
 const HEADER_LEN: u64 = 12;
 const MAX_RECORD: u32 = 1 << 30;
 

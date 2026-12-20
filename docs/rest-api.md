@@ -241,9 +241,11 @@ reservation) show `false` and `[]`, a list of their own or not. A user who may n
 cube's `}PickList_<cube>` control cube is shown no list of the cube's cells, from the attribute,
 a dimension or a subset neither; the values they write are held to the lists all the same.
 As on the reference server, a control cube is read only by the groups given `READ` on it (see
-[security.md](security.md#users-and-groups)): without it a user is shown no list. To show a
-group the lists, add the control cube's name to `}Cubes` and give the group `READ` on it in
-`}CubeSecurity`. `DataAdmin` reads it without an entry.
+[security.md](security.md#users-and-groups)): without it a user is shown no list. The groups
+with `WRITE` or more on the cube when its `}PickList_<cube>` is made are given `READ` on it
+then; to show another group the lists, give it `READ` on the control cube in `}CubeSecurity`
+(control cubes are listed in `}Cubes`). `DataAdmin` reads it without an entry;
+`SecurityAdmin`, which reads its values masked, is shown no list.
 
 ## Views
 

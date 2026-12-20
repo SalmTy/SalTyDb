@@ -322,5 +322,9 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
         }
     }
     model.note_attribute_rules();
+    // Every cube listed in }Cubes: a stored model of an earlier version
+    // lists no control cube (no right is written for them here: what
+    // `}CubeSecurity` holds stays as it was).
+    list_cubes(&mut model, &mut Vec::new(), cache_limit, now_ms())?;
     Ok(model)
 }

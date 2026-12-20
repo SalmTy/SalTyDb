@@ -216,7 +216,7 @@ against 19 MB, 46 ms and 366 ms as a list of `[coordinates, value]` pairs (the f
 of another version is refused when a database opens, not read: a data directory is made again by
 the version that uses it (port the model in again), and the nodes of a cluster are upgraded
 together. The same holds for a consensus group's folder (`raft/<group>/`): the file `format` in
-it names the version of what the folder keeps (2), and a folder of another version, or one with
+it names the version of what the folder keeps (4), and a folder of another version, or one with
 consensus state and no such file, stops the node's start with an error that names the folder and
 both versions.
 

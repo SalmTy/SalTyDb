@@ -642,9 +642,10 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Opt
 /// The version of what a group's folder keeps (the log's entries, the
 /// vote, the snapshot's metadata as the consensus library writes them),
 /// in the file `format`. A folder of another version is refused, not
-/// read (see `check_format`).
+/// read (see `check_format`). (4: control cubes listed in `}Cubes` as
+/// they are made, as the database log's version 6.)
 const FORMAT_FILE: &str = "format";
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// Refuses a group's folder written in another format, and marks a new
 /// one with this version's. A folder with consensus state and no mark is

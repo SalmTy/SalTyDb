@@ -291,8 +291,11 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             if model.locks.keys().any(|(k, a, _)| *k > 0 && *a == dkey) {
                 Arc::make_mut(&mut model.locks).retain(|(k, a, _), _| !(*k > 0 && *a == dkey));
             }
-            let ctrl = NameKey::new(&format!("{ATTRIBUTES_PREFIX}{}", d.name()));
-            forget_attribute_cube(model, &ctrl);
+            let ctrl = format!("{ATTRIBUTES_PREFIX}{}", d.name());
+            if model.cubes.contains_key(&NameKey::new(&ctrl)) {
+                forget_attribute_cube(model, &NameKey::new(&ctrl));
+                track_control_element(model, crate::security::CUBES, &ctrl, false, effects, cache_limit, now)?;
+            }
             track_control_element(model, crate::security::DIMENSIONS, name, false, effects, cache_limit, now)?;
         }
         Op::CreateHierarchy { dimension, name } => dim_mut(model, dimension)?.add_hierarchy(name)?,
@@ -418,15 +421,15 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         }
         Op::PlaceAttribute { dimension, name, after } => {
             dim_mut(model, dimension)?.place_attribute(name, after)?;
-            sync_attribute_objects(model, dimension, cache_limit, now)?;
+            stage_attribute_objects(model, dimension, effects, cache_limit, now)?;
         }
         Op::AddAttribute { dimension, name, kind } => {
             dim_mut(model, dimension)?.add_attribute(name, *kind)?;
-            sync_attribute_objects(model, dimension, cache_limit, now)?;
+            stage_attribute_objects(model, dimension, effects, cache_limit, now)?;
         }
         Op::DeleteAttribute { dimension, name } => {
             dim_mut(model, dimension)?.remove_attribute(name)?;
-            sync_attribute_objects(model, dimension, cache_limit, now)?;
+            stage_attribute_objects(model, dimension, effects, cache_limit, now)?;
         }
         Op::AddObjectAttribute { cubes, name, kind } => {
             use crate::security::*;
@@ -511,6 +514,7 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             }
             model.cubes.insert(key, Arc::new(Cube::new(name, names, &caps, cache_limit, now)));
             track_control_element(model, crate::security::CUBES, name, true, effects, cache_limit, now)?;
+            grant_on_making(model, name, effects)?;
         }
         Op::ClearCube { cube } => {
             let c = model.cube(cube)?.clone();
@@ -1415,8 +1419,6 @@ pub(super) fn ensure_security_objects(
     if model.dimensions.contains_key(&NameKey::new(CLIENTS)) {
         return Ok(());
     }
-    let cubes: Vec<String> =
-        model.cubes().filter(|c| !c.name().starts_with('}')).map(|c| c.name().to_string()).collect();
     let dims: Vec<String> =
         model.dimensions().filter(|d| !d.name().starts_with('}')).map(|d| d.name().to_string()).collect();
     let mut ops = vec![
@@ -1439,7 +1441,6 @@ pub(super) fn ensure_security_objects(
         name: (*g).into(),
         element_type: ElementType::String,
     }));
-    ops.extend(cubes.iter().map(|c| el(CUBES, c)));
     ops.extend(dims.iter().map(|d| el(DIMENSIONS, d)));
     for op in &ops {
         stage(model, op, effects, cache_limit, now)?;
@@ -1452,7 +1453,8 @@ pub(super) fn ensure_security_objects(
         NameKey::new(CLIENT_GROUPS),
         Arc::new(Cube::new(CLIENT_GROUPS, vec![CLIENTS.into(), GROUPS.into()], &caps, cache_limit, now)),
     );
-    Ok(())
+    // Every cube in }Cubes, the control cubes too.
+    list_cubes(model, effects, cache_limit, now)
 }
 
 /// Creates `}CubeProperties` and `}DimensionProperties` once security
@@ -1465,6 +1467,7 @@ pub(super) fn ensure_property_cubes(
     now: u64,
 ) -> Result<()> {
     use crate::security::*;
+    let cubes_before = model.cubes.len();
     if model.dimensions.contains_key(&NameKey::new(GROUPS)) && !model.cubes.contains_key(&NameKey::new(CAPABILITIES)) {
         for (dim, names) in [(FEATURES, FEATURE_NAMES), (PERMISSIONS, PERMISSION_NAMES)] {
             if !model.dimensions.contains_key(&NameKey::new(dim)) {
@@ -1622,6 +1625,10 @@ pub(super) fn ensure_property_cubes(
             Arc::new(Cube::new(cube, vec![objects.into(), cube.into()], &caps, cache_limit, now)),
         );
     }
+    // (The cubes made here listed in }Cubes.)
+    if model.cubes.len() != cubes_before {
+        list_cubes(model, effects, cache_limit, now)?;
+    }
     Ok(())
 }
 
@@ -1774,7 +1781,8 @@ pub(super) fn ensure_chores_dimension(
     Ok(())
 }
 
-/// Keeps }Cubes / }Dimensions / }Processes / }Chores in step with the database's objects.
+/// Keeps }Cubes / }Dimensions / }Processes / }Chores in step with the database's objects
+/// (see `control::list_cubes`).
 pub(super) fn track_control_element(
     model: &mut Model,
     dim: &str,
@@ -1784,7 +1792,9 @@ pub(super) fn track_control_element(
     cache_limit: usize,
     now: u64,
 ) -> Result<()> {
-    let skip_ctrl = name.starts_with('}') && !matches!(dim, crate::security::PROCESSES | crate::security::CHORES);
+    // (Control cubes are listed in }Cubes, as on the reference server;
+    // control dimensions are not in }Dimensions.)
+    let skip_ctrl = name.starts_with('}') && dim == crate::security::DIMENSIONS;
     if skip_ctrl || !model.dimensions.contains_key(&NameKey::new(dim)) {
         return Ok(());
     }

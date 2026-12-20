@@ -562,6 +562,15 @@ fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::C
     if p.admin {
         return;
     }
+    // A control cube read with its values masked: every cell empty and
+    // read-only (see `Principal::masks_values`).
+    if p.masks_values(model, cube.name()) {
+        for i in 0..n {
+            result.cells.restrict(i);
+            result.cells.hide(i);
+        }
+        return;
+    }
     // A user who may write nothing of the cube.
     if crate::rest::read_only_user(model, &p.user) || !p.cube_level(model, cube.name()).can_write() {
         for i in 0..n {

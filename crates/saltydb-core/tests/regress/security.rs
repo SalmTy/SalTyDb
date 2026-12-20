@@ -340,3 +340,129 @@ fn reservations_overlap_and_are_forced() {
     .unwrap();
     assert_eq!(db.model().reservations("C").count(), 0);
 }
+
+/// The cubes `}Cubes` lists, in its order.
+fn listed(db: &Database) -> Vec<String> {
+    let model = db.model();
+    let d = model.dimension("}Cubes").unwrap();
+    let h = d.default_hierarchy().unwrap();
+    h.members().map(|e| d.element_name(e).to_string()).collect()
+}
+
+/// What `}CubeSecurity` holds for a cube and a group.
+fn right_of(db: &Database, cube: &str, group: &str) -> String {
+    text(db, "}CubeSecurity", &[cube, group])
+}
+
+/// Making a control cube writes rights in `}CubeSecurity` once, as on the
+/// reference server: an attribute cube `WRITE` for every group then but the
+/// built-in ones; a control cube of picklists `READ` for the groups whose
+/// right on its cube is `WRITE` or more then. A group made later gets
+/// nothing, a later attribute writes nothing, and what the cube's rights
+/// become does not reach the picklists' cube; an attribute cube made again
+/// after its last attribute went writes again (what was written before
+/// went with it). `}Cubes` lists every control cube as it is made and
+/// lets it go as it goes.
+#[test]
+fn making_a_control_cube_writes_the_rights_of_the_reference_server() {
+    let db = guarded();
+    db.execute(vec![Op::CreateCube {
+        name: "}CubeSecurity".into(),
+        dimensions: vec!["}Cubes".into(), "}Groups".into()],
+    }])
+    .unwrap();
+    for g in ["GR", "GV", "GL", "GA"] {
+        db.execute(vec![Op::CreateGroup { name: g.into() }]).unwrap();
+    }
+    run_ok(
+        &db,
+        "CellPutS('WRITE','}CubeSecurity','C','G1'); CellPutS('READ','}CubeSecurity','C','G2'); \
+         CellPutS('RESERVE','}CubeSecurity','C','GV'); CellPutS('LOCK','}CubeSecurity','C','GL'); \
+         CellPutS('ADMIN','}CubeSecurity','C','GA');",
+    );
+    run_ok(
+        &db,
+        "AttrInsert('A','','Cap','S'); DimensionCreate('}PickList'); DimensionElementInsert('}PickList','','Value','S'); \
+         CubeCreate('}PickList_C','A','M','}PickList');",
+    );
+    let built_in = [ADMIN, DATA_ADMIN, SECURITY_ADMIN, "OperationsAdmin"];
+    for g in built_in {
+        assert_eq!(right_of(&db, "}ElementAttributes_A", g), "", "{g}");
+        assert_eq!(right_of(&db, "}PickList_C", g), "", "{g}");
+    }
+    for g in ["G1", "G2", "GR", "GV", "GL", "GA"] {
+        assert_eq!(right_of(&db, "}ElementAttributes_A", g), "WRITE", "{g}");
+    }
+    for (g, want) in [("G1", "READ"), ("G2", ""), ("GR", ""), ("GV", "READ"), ("GL", "READ"), ("GA", "READ")] {
+        assert_eq!(right_of(&db, "}PickList_C", g), want, "{g}");
+    }
+    let names = listed(&db);
+    for c in ["C", "}ClientGroups", "}CubeSecurity", "}CubeProperties", "}ElementAttributes_A", "}PickList_C"] {
+        assert!(names.iter().any(|n| n == c), "{c} in {names:?}");
+    }
+    // Written once: a group made later, a later attribute, a right changed.
+    db.execute(vec![Op::CreateGroup { name: "G9".into() }]).unwrap();
+    run_ok(&db, "AttrInsert('A','','Cap2','S'); CellPutS('NONE','}CubeSecurity','C','G1');");
+    assert_eq!(right_of(&db, "}ElementAttributes_A", "G9"), "");
+    assert_eq!(right_of(&db, "}PickList_C", "G1"), "READ");
+    // The attribute cube goes with its last attribute, and is made again.
+    run_ok(
+        &db,
+        "CellPutS('NONE','}CubeSecurity','}ElementAttributes_A','G1'); AttrDelete('A','Cap'); AttrDelete('A','Cap2');",
+    );
+    assert!(!listed(&db).iter().any(|n| n == "}ElementAttributes_A"));
+    run_ok(&db, "AttrInsert('A','','Cap','S');");
+    for g in ["G1", "G9"] {
+        assert_eq!(right_of(&db, "}ElementAttributes_A", g), "WRITE", "{g}");
+    }
+    run_ok(&db, "CubeDestroy('}PickList_C');");
+    assert!(!listed(&db).iter().any(|n| n == "}PickList_C"));
+}
+
+/// Without `}CubeSecurity` a control cube is made and listed, and no right
+/// is written (there is nowhere to write it).
+#[test]
+fn a_control_cube_made_without_cube_security_writes_no_right() {
+    let db = guarded();
+    run_ok(
+        &db,
+        "AttrInsert('A','','Cap','S'); DimensionCreate('}PickList'); DimensionElementInsert('}PickList','','Value','S'); \
+         CubeCreate('}PickList_C','A','M','}PickList');",
+    );
+    let names = listed(&db);
+    assert!(names.iter().any(|n| n == "}ElementAttributes_A") && names.iter().any(|n| n == "}PickList_C"));
+    assert!(db.model().cube("}CubeSecurity").is_err());
+}
+
+/// A stored model whose `}Cubes` lists no control cube (as one of an
+/// earlier version) lists them once it is read; no right is written for
+/// them: their `}CubeSecurity` cells stay blank.
+#[test]
+fn a_stored_model_lists_its_control_cubes_when_read_and_gains_no_right() {
+    let db = guarded();
+    db.execute(vec![Op::CreateCube {
+        name: "}CubeSecurity".into(),
+        dimensions: vec!["}Cubes".into(), "}Groups".into()],
+    }])
+    .unwrap();
+    run_ok(&db, "AttrInsert('A','','Cap','S');");
+    assert_eq!(right_of(&db, "}ElementAttributes_A", "G1"), "WRITE");
+    // (As an earlier version stored it: not listed, so no right either.)
+    db.execute(vec![
+        Op::DeleteElement { dimension: "}Cubes".into(), hierarchy: String::new(), name: "}ElementAttributes_A".into() },
+        Op::DeleteElement { dimension: "}Cubes".into(), hierarchy: String::new(), name: "}ClientGroups".into() },
+    ])
+    .unwrap();
+    assert!(!listed(&db).iter().any(|n| n == "}ElementAttributes_A"));
+    db.checkpoint().unwrap();
+    let db = db.reopen();
+    let names = listed(&db);
+    assert!(
+        names.iter().any(|n| n == "}ElementAttributes_A") && names.iter().any(|n| n == "}ClientGroups"),
+        "{names:?}"
+    );
+    for g in ["G1", "G2"] {
+        assert_eq!(right_of(&db, "}ElementAttributes_A", g), "", "{g}");
+        assert_eq!(right_of(&db, "}ClientGroups", g), "", "{g}");
+    }
+}

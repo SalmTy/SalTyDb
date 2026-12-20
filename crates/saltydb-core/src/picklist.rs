@@ -34,8 +34,18 @@ const ATTRIBUTE: &str = "Picklist";
 /// (each cell of a cellset held a copy: 80 MB for a million cells).
 pub type List = Arc<Vec<String>>;
 
+/// The name of a cube's control cube of picklists is this and the cube's.
+const CONTROL_PREFIX: &str = "}PickList_";
+
 fn control_cube(cube: &str) -> String {
-    format!("}}PickList_{cube}")
+    format!("{CONTROL_PREFIX}{cube}")
+}
+
+/// The cube whose picklists a control cube of picklists holds (`None`: not
+/// such a cube's name).
+pub fn cube_of_control(name: &str) -> Option<&str> {
+    let n = CONTROL_PREFIX.len();
+    (name.len() > n && name.get(..n)?.eq_ignore_ascii_case(CONTROL_PREFIX)).then(|| &name[n..])
 }
 
 /// Whether any picklist can apply to cells of a cube (cheap pre-check).
@@ -99,7 +109,7 @@ impl<'a> Sources<'a> {
         if control.is_none() && with_attribute.is_empty() {
             return None;
         }
-        if shown && control.is_some_and(|(pc, _)| !filter.cube_readable(pc)) {
+        if shown && control.is_some_and(|(pc, _)| !filter.cube_readable(pc) || filter.cube_masked(pc)) {
             return None;
         }
         Some(Sources {

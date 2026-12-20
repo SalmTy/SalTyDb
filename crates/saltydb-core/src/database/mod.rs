@@ -2488,6 +2488,9 @@ fn spawn_maintenance(db: Weak<Database>) {
 mod stage;
 pub use stage::*;
 
+mod control;
+use control::*;
+
 mod publish;
 use publish::publish_resolved;
 pub use publish::report_left_out;

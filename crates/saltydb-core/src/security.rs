@@ -266,7 +266,9 @@ pub struct Principal {
     pub admin: bool,
     /// Element rights per dimension (see `ElementRights`).
     elements: RefCell<HashMap<NameKey, ElementRights>>,
-    cubes: RefCell<HashMap<NameKey, Level>>,
+    /// Rights per cube, and whether its values are masked (see
+    /// `masks_values`).
+    cubes: RefCell<HashMap<NameKey, (Level, bool)>>,
     dimensions: RefCell<HashMap<NameKey, Level>>,
     /// The user's groups as elements of `}Groups`, for the `}Groups`
     /// dimension they were looked up in (by its address).
@@ -436,42 +438,68 @@ impl Principal {
 
     /// Rights on a cube.
     pub fn cube_level(&self, model: &Model, cube: &str) -> Level {
+        self.cube_rights(model, cube).0
+    }
+
+    /// Whether a cube the user lists and reads shows them no values: a
+    /// control cube other than a security cube, to a security
+    /// administrator whose groups have no `READ` on it in `}CubeSecurity`
+    /// (cells shown empty and read-only, as on the reference server).
+    pub fn masks_values(&self, model: &Model, cube: &str) -> bool {
+        self.cube_rights(model, cube).1
+    }
+
+    fn cube_rights(&self, model: &Model, cube: &str) -> (Level, bool) {
         if self.admin {
-            return Level::Admin;
+            return (Level::Admin, false);
         }
         if let Some(l) = self.cubes.borrow().get(&NameKey::new(cube)) {
             return *l;
         }
         // The cubes that say who is in which group and who may do what are
         // security administrators' whatever else says (security L1).
-        let level = if is_security_cube(cube) && !self.can_manage_security() {
-            Level::None
+        let rights = if is_security_cube(cube) && !self.can_manage_security() {
+            (Level::None, false)
         } else {
             match (model.cube(CUBE_SECURITY), model.dimension(CUBES)) {
                 (Ok(sec), Ok(cubes)) => {
                     let entry = match cubes.default_hierarchy().and_then(|h| cubes.lookup_in(h, cube).ok()) {
                         Some(id) => self.level_in(model, sec, id, Level::Admin),
-                        // A control cube not listed in }Cubes has no entry.
                         None => Level::None,
                     };
-                    entry.max(self.control_floor(cube))
+                    let floor = self.control_floor(cube);
+                    let masked = !entry.can_read() && floor == Level::Read && !is_security_cube(cube);
+                    (entry.max(floor), masked)
                 }
-                _ => Level::Write,
+                // (No cube security: every cube is written but the control
+                // cubes, read by all and written by their administrators.)
+                _ if cube.starts_with('}') => (self.control_floor(cube).max(Level::Read), false),
+                _ => (Level::Write, false),
             }
         };
-        self.cubes.borrow_mut().insert(NameKey::new(cube), level);
-        level
+        self.cubes.borrow_mut().insert(NameKey::new(cube), rights);
+        rights
     }
 
-    /// What a user reads of a control cube without an entry in
-    /// `}CubeSecurity`: nothing, as on the reference server (a control cube
-    /// is read only by the groups given `READ` on it), but for the
-    /// administrators of what it holds: `SecurityAdmin` reads the security
-    /// cubes, `DataAdmin` the others (attributes, picklists, properties).
+    /// What the administrators of a control cube's content have on it
+    /// without an entry in `}CubeSecurity`, as on the reference server:
+    /// `SecurityAdmin` writes the security cubes; `DataAdmin` writes the
+    /// others (attributes, picklists, properties), which `SecurityAdmin`
+    /// lists and reads with their values masked (see `masks_values`).
+    /// Anyone else has what `}CubeSecurity` gives them (the rights written
+    /// when the cube was made among them: see `database::stage`).
     fn control_floor(&self, cube: &str) -> Level {
-        let readable = cube.starts_with('}')
-            && if is_security_cube(cube) { self.can_manage_security() } else { self.can_change_model() };
-        if readable {
+        if !cube.starts_with('}') {
+            Level::None
+        } else if is_security_cube(cube) {
+            if self.can_manage_security() {
+                Level::Write
+            } else {
+                Level::None
+            }
+        } else if self.can_change_model() {
+            Level::Write
+        } else if self.can_manage_security() {
             Level::Read
         } else {
             Level::None
@@ -1144,6 +1172,11 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
         self.principal.cube_level(self.model, cube.name()).can_read()
     }
 
+    fn cube_masked(&self, cube: &Cube) -> bool {
+        self.on_its_thread_when_asked();
+        self.principal.masks_values(self.model, cube.name())
+    }
+
     fn hides_cells(&self, cube: &Cube) -> bool {
         self.on_its_thread_when_asked();
         let key = std::ptr::from_ref(cube) as usize;
@@ -1152,14 +1185,17 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
         }
         self.on_its_thread();
         // (A security cube that gives the user's groups READ or more
-        // wherever it gives them anything hides nothing.)
-        let hides = self.cell_security(cube, |s| s.is_some_and(|s| s.restricts(Level::Read)));
+        // wherever it gives them anything hides nothing; a cube whose
+        // values are masked hides every cell.)
+        let hides = self.principal.masks_values(self.model, cube.name())
+            || self.cell_security(cube, |s| s.is_some_and(|s| s.restricts(Level::Read)));
         self.hides.borrow_mut().push((key, hides));
         hides
     }
 
     fn cell_hidden(&self, cube: &Cube, coords: &[ElementId]) -> bool {
-        self.cell_security(cube, |s| s.is_some_and(|s| !s.allows(coords, Level::Read)))
+        self.principal.masks_values(self.model, cube.name())
+            || self.cell_security(cube, |s| s.is_some_and(|s| !s.allows(coords, Level::Read)))
     }
 }
 

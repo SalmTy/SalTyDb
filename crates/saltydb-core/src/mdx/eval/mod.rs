@@ -58,6 +58,12 @@ pub trait MemberFilter: Send + Sync {
     fn hides_cells(&self, _cube: &Cube) -> bool {
         false
     }
+    /// Whether the user reads `cube` with every value masked (listed and
+    /// queried, its cells empty and read-only): no picklist is shown from
+    /// such a control cube of picklists.
+    fn cube_masked(&self, _cube: &Cube) -> bool {
+        false
+    }
     /// The user's name.
     fn user(&self) -> &str {
         ""

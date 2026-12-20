@@ -956,62 +956,104 @@ fn cells_are_filtered_by_their_drill_as_they_show_it() {
     assert_eq!(a.status, 400, "{}", a.text);
 }
 
-/// Control cubes are read, as on the reference server, only by the groups
-/// given `READ` on them: without it (no entry, a blank cell, `NONE`) a user
-/// lists none, finds none (`404`) and queries none (`400`, `65`), and is
-/// shown no picklist of the cube's cells. Attribute values stay readable
-/// without a right on the attribute cube, through the elements and in MDX.
-/// `DataAdmin` reads the picklists and attributes without an entry,
-/// `SecurityAdmin` the security cubes.
-#[test]
-fn control_cubes_are_read_only_by_the_groups_given_a_right() {
+/// The model of the control-cube tests: `}CubeSecurity` first, G1 `WRITE`
+/// and G2 `READ` on C; then attribute `Cap` of A and `}PickList_C` (the
+/// rights written as they are made: see `database::control`), a value in
+/// each; then group G3 with user u3 (made after them: nothing written for
+/// it), `WRITE` on C; users d (`DataAdmin`) and sa (`SecurityAdmin`).
+fn control_model() -> Server {
     let s = guarded();
+    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
+    right(&s, "}CubeSecurity", "C", "G1", "WRITE");
+    right(&s, "}CubeSecurity", "C", "G2", "READ");
     admin(&s, "POST", "Dimensions('A')/Hierarchies('A')/ElementAttributes", json!({ "Name": "Cap", "Type": "String" }));
     admin(&s, "POST", "Dimensions", dimension("}PickList", "Value:S", ""));
     admin(&s, "POST", "Cubes", cube("}PickList_C", &["A", "M", "}PickList"]));
-    let put = |cube: &str, tuple: &[&str], v: &str| {
-        admin(
-            &s,
-            "POST",
-            &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
-            json!({ "Cells": [{ "Tuple": tuple }], "Value": v }),
-        );
-    };
-    put("}ElementAttributes_A", &["a", "Cap"], "capA");
-    put("}PickList_C", &["a", "v", "Value"], "static:k:l");
-    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
-    right(&s, "}CubeSecurity", "C", "G1", "WRITE");
+    put_as(&s, "Admin", "}ElementAttributes_A", &["a", "Cap"], "capA", 204);
+    put_as(&s, "Admin", "}PickList_C", &["a", "v", "Value"], "static:k:l", 204);
+    admin(&s, "POST", "Groups", json!({ "Name": "G3" }));
+    add_user(&s, "u3", &["G3"]);
+    right(&s, "}CubeSecurity", "C", "G3", "WRITE");
     add_user(&s, "d", &["DataAdmin"]);
     add_user(&s, "sa", &["SecurityAdmin"]);
-    let queries = [
-        ("}PickList_C", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [}PickList_C] WHERE ([}PickList].[}PickList].[Value])"),
-        (
-            "}ElementAttributes_A",
-            "SELECT {[}ElementAttributes_A].[}ElementAttributes_A].[Cap]} ON 0, {[A].[A].[a]} ON 1 FROM [}ElementAttributes_A]",
-        ),
-        ("}CubeSecurity", "SELECT {[}Groups].[}Groups].[G1]} ON 0, {[}Cubes].[}Cubes].[C]} ON 1 FROM [}CubeSecurity]"),
-    ];
-    // Which control cubes a user reads, the listing, a lookup and a query
-    // agreeing on each.
-    let reads = |who: &str| -> Vec<&str> {
-        let listed = names(&s.by(who, "GET", "Cubes?$select=Name", Value::Null).body);
-        let mut read = Vec::new();
-        for (cube, q) in queries {
-            let found = s.by(who, "GET", &format!("Cubes('{}')", cube.replace('}', "%7D")), Value::Null).status;
-            let mdx = read_as(&s, who, q);
-            if listed.iter().any(|n| n == cube) {
-                assert_eq!((found, mdx.status), (200, 201), "{who} {cube}: {}", mdx.text);
-                read.push(cube);
-            } else {
-                assert_eq!(found, 404, "{who} {cube}");
-                assert_eq!((mdx.status, &mdx.body["error"]["code"]), (400, &json!("65")), "{who} {cube}: {}", mdx.text);
-            }
+    s
+}
+
+/// Writes one cell as `who`, the status it must get.
+#[track_caller]
+fn put_as(s: &Server, who: &str, cube: &str, tuple: &[&str], v: &str, status: u16) -> Answer {
+    let r = s.by(
+        who,
+        "POST",
+        &format!("Cubes('{}')/{SCHEMA_ALIAS}.Update", cube.replace('}', "%7D")),
+        json!({ "Cells": [{ "Tuple": tuple }], "Value": v }),
+    );
+    assert_eq!(r.status, status, "{who} {cube}: {}", r.text);
+    r
+}
+
+const CONTROL_QUERIES: [(&str, &str); 3] = [
+    ("}PickList_C", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [}PickList_C] WHERE ([}PickList].[}PickList].[Value])"),
+    ("}ElementAttributes_A", "SELECT {[}ElementAttributes_A].[}ElementAttributes_A].[Cap]} ON 0, {[A].[A].[a]} ON 1 FROM [}ElementAttributes_A]"),
+    ("}CubeSecurity", "SELECT {[}Groups].[}Groups].[G1]} ON 0, {[}Cubes].[}Cubes].[C]} ON 1 FROM [}CubeSecurity]"),
+];
+
+/// Which control cubes a user reads, the listing, a lookup and a query
+/// agreeing on each, with the value and `Updateable` of each one's cell.
+fn reads(s: &Server, who: &str) -> Vec<(&'static str, Value, u64)> {
+    let listed = names(&s.by(who, "GET", "Cubes?$select=Name", Value::Null).body);
+    let mut read = Vec::new();
+    for (cube, q) in CONTROL_QUERIES {
+        let found = s.by(who, "GET", &format!("Cubes('{}')", cube.replace('}', "%7D")), Value::Null).status;
+        let mdx = s.by(who, "POST", "ExecuteMDX?$expand=Cells($select=Value,Updateable)", json!({ "MDX": q }));
+        if listed.iter().any(|n| n == cube) {
+            assert_eq!((found, mdx.status), (200, 201), "{who} {cube}: {}", mdx.text);
+            let c = &mdx.body["Cells"][0];
+            read.push((cube, c["Value"].clone(), c["Updateable"].as_u64().unwrap()));
+        } else {
+            assert_eq!(found, 404, "{who} {cube}");
+            assert_eq!((mdx.status, &mdx.body["error"]["code"]), (400, &json!("65")), "{who} {cube}: {}", mdx.text);
         }
-        read
-    };
-    let has_picklist = || {
+    }
+    read
+}
+
+/// The control cubes a user reads, by name.
+fn read_names(s: &Server, who: &str) -> Vec<&'static str> {
+    reads(s, who).into_iter().map(|(c, _, _)| c).collect()
+}
+
+/// Control cubes are read, as on the reference server, by the groups
+/// `}CubeSecurity` gives `READ` on them, the rights written when the cube
+/// was made among them: a group made before the attribute cube writes it
+/// (G1, G2), one with `WRITE` on C before `}PickList_C` reads it (G1, not
+/// G2 with `READ`); a group made after them (G3) has nothing, and without
+/// a right (no entry, a blank cell, `NONE`) lists none, finds none (`404`)
+/// and queries none (`400`, `65`), names none inside a query of C, and is
+/// shown no picklist of C's cells. `READ` given (the cubes are listed in
+/// `}Cubes`: no element to add) opens them. Attribute values stay readable
+/// without a right, through the elements and by `Properties`. `DataAdmin`
+/// writes the picklists and attributes without an entry and reads no
+/// security cube; `SecurityAdmin` writes the security cubes and lists the
+/// others, their values masked.
+#[test]
+fn control_cubes_are_read_only_by_the_groups_given_a_right() {
+    let s = control_model();
+    for (cube, group, want) in [
+        ("}ElementAttributes_A", "G1", "WRITE"),
+        ("}ElementAttributes_A", "G2", "WRITE"),
+        ("}ElementAttributes_A", "G3", ""),
+        ("}ElementAttributes_A", "DataAdmin", ""),
+        ("}PickList_C", "G1", "READ"),
+        ("}PickList_C", "G2", ""),
+        ("}PickList_C", "G3", ""),
+    ] {
+        let q = format!("SELECT {{[}}Groups].[}}Groups].[{group}]}} ON 0, {{[}}Cubes].[}}Cubes].[{cube}]}} ON 1 FROM [}}CubeSecurity]");
+        assert_eq!(read_as(&s, "Admin", &q).body["Cells"][0]["Value"], want, "{cube} {group}");
+    }
+    let has_picklist = |who: &str| {
         let r = s.by(
-            "u1",
+            who,
             "POST",
             "ExecuteMDX?$expand=Cells($select=HasPicklist,PicklistValues)",
             json!({ "MDX": "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]" }),
@@ -1019,30 +1061,127 @@ fn control_cubes_are_read_only_by_the_groups_given_a_right() {
         assert_eq!(r.status, 201, "{}", r.text);
         r.body["Cells"][0]["HasPicklist"].as_bool().unwrap()
     };
-    let attributes_read = || {
-        let e = s.by("u1", "GET", "Dimensions('A')/Hierarchies('A')/Elements('a')?$select=Attributes", Value::Null);
-        assert_eq!(e.body["Attributes"]["Cap"], "capA", "{}", e.text);
+    // The attribute cube named inside a query of C.
+    let named = |who: &str| {
+        read_as(
+            &s,
+            who,
+            "WITH MEMBER [M].[M].[x] AS [}ElementAttributes_A].([}ElementAttributes_A].[}ElementAttributes_A].[Cap]) \
+             SELECT {[M].[M].[x]} ON 0, {[A].[A].[a]} ON 1 FROM [C]",
+        )
+    };
+    let attributes_read = |who: &str| {
+        let e = s.by(who, "GET", "Dimensions('A')/Hierarchies('A')/Elements('a')?$select=Attributes", Value::Null);
+        assert_eq!(e.body["Attributes"]["Cap"], "capA", "{who}: {}", e.text);
         let q = "WITH MEMBER [M].[M].[x] AS [A].[A].CurrentMember.Properties(\"Cap\") \
                  SELECT {[M].[M].[x]} ON 0, {[A].[A].[a]} ON 1 FROM [C]";
-        assert_eq!(read_as(&s, "u1", q).body["Cells"][0]["Value"], "capA");
+        assert_eq!(read_as(&s, who, q).body["Cells"][0]["Value"], "capA", "{who}");
     };
-    // No entry: neither the control cubes nor the lists.
-    assert_eq!(reads("u1"), Vec::<&str>::new());
-    assert!(!has_picklist());
-    attributes_read();
-    for cube in ["}PickList_C", "}ElementAttributes_A"] {
-        admin(&s, "POST", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements", json!({ "Name": cube }));
-    }
+    // Groups made before the control cubes: what was written then.
+    assert_eq!(read_names(&s, "u1"), ["}PickList_C", "}ElementAttributes_A"]);
+    assert_eq!(read_names(&s, "u2"), ["}ElementAttributes_A"]);
+    assert!(has_picklist("u1"));
+    assert_eq!(named("u1").body["Cells"][0]["Value"], "capA");
+    attributes_read("u1");
+    // A group made after them: nothing until a right is given.
+    assert_eq!(read_names(&s, "u3"), Vec::<&str>::new());
+    assert!(!has_picklist("u3"));
+    let n = named("u3");
+    assert_eq!((n.status, &n.body["error"]["code"]), (400, &json!("65")), "{}", n.text);
+    attributes_read("u3");
     for level in ["", "NONE", "READ", ""] {
         for cube in ["}PickList_C", "}ElementAttributes_A"] {
-            right(&s, "}CubeSecurity", cube, "G1", level);
+            right(&s, "}CubeSecurity", cube, "G3", level);
         }
         let want: &[&str] = if level == "READ" { &["}PickList_C", "}ElementAttributes_A"] } else { &[] };
-        assert_eq!(reads("u1"), want, "{level:?}");
-        assert_eq!(has_picklist(), level == "READ", "{level:?}");
-        attributes_read();
+        assert_eq!(read_names(&s, "u3"), want, "{level:?}");
+        assert_eq!(has_picklist("u3"), level == "READ", "{level:?}");
+        assert_eq!(named("u3").status, if level == "READ" { 201 } else { 400 }, "{level:?}");
+        attributes_read("u3");
     }
-    assert_eq!(reads("d"), ["}PickList_C", "}ElementAttributes_A"]);
-    assert_eq!(reads("sa"), ["}CubeSecurity"]);
-    assert_eq!(reads("Admin"), ["}PickList_C", "}ElementAttributes_A", "}CubeSecurity"]);
+    // The administrators of the cubes' content, without an entry.
+    let (plain, read_only) = (json!(258), json!(0x1000_0101));
+    let d = reads(&s, "d");
+    assert_eq!(
+        d.iter().map(|(c, v, u)| (*c, v.clone(), json!(u))).collect::<Vec<_>>(),
+        [("}PickList_C", json!("static:k:l"), plain.clone()), ("}ElementAttributes_A", json!("capA"), plain.clone()),]
+    );
+    let sa = reads(&s, "sa");
+    assert_eq!(
+        sa.iter().map(|(c, v, u)| (*c, v.clone(), json!(u))).collect::<Vec<_>>(),
+        [
+            ("}PickList_C", Value::Null, read_only.clone()),
+            ("}ElementAttributes_A", Value::Null, read_only.clone()),
+            ("}CubeSecurity", json!("WRITE"), plain.clone()),
+        ]
+    );
+    let e = s.by("sa", "GET", "Dimensions('A')/Hierarchies('A')/Elements('a')?$select=Attributes", Value::Null);
+    assert_eq!(e.body["Attributes"]["Cap"], "capA", "{}", e.text);
+    // A security administrator who reads C (G3): the attribute cube named
+    // in a query of C reads empty, its values by `Properties` do not.
+    add_user(&s, "sa3", &["SecurityAdmin", "G3"]);
+    let n = named("sa3");
+    assert_eq!((n.status, &n.body["Cells"][0]["Value"]), (201, &Value::Null), "{}", n.text);
+    attributes_read("sa3");
+    // (Nor the picklists of a control cube read masked.)
+    assert!(!has_picklist("sa3"));
+    assert_eq!(read_names(&s, "Admin"), ["}PickList_C", "}ElementAttributes_A", "}CubeSecurity"]);
+}
+
+/// Control cubes are written as on the reference server: by a group with
+/// `WRITE` on them (the right written when an attribute cube is made lets
+/// its groups write attributes), by `DataAdmin` without an entry; not with
+/// `READ`, nor by `SecurityAdmin` without an entry (`67`), who writes the
+/// security cubes; nor by a user who may not read the cube (`404`).
+#[test]
+fn control_cubes_are_written_by_the_groups_given_write_and_by_data_admin() {
+    let s = control_model();
+    let attribute = |who: &str| {
+        let e = s.by(who, "GET", "Dimensions('A')/Hierarchies('A')/Elements('b')?$select=Attributes", Value::Null);
+        e.body["Attributes"]["Cap"].clone()
+    };
+    put_as(&s, "u1", "}ElementAttributes_A", &["b", "Cap"], "capU", 204);
+    assert_eq!(attribute("u1"), "capU");
+    // (A cube the user may not read is not found.)
+    put_as(&s, "u3", "}ElementAttributes_A", &["b", "Cap"], "capX", 404);
+    let r = put_as(&s, "u1", "}PickList_C", &["b", "v", "Value"], "static:x:y", 400);
+    assert_eq!(r.body["error"]["code"], "67", "{}", r.text);
+    right(&s, "}CubeSecurity", "}PickList_C", "G1", "WRITE");
+    put_as(&s, "u1", "}PickList_C", &["b", "v", "Value"], "static:x:y", 204);
+    put_as(&s, "d", "}ElementAttributes_A", &["b", "Cap"], "capD", 204);
+    put_as(&s, "d", "}PickList_C", &["c", "v", "Value"], "static:d:e", 204);
+    assert_eq!(attribute("Admin"), "capD");
+    for (cube, tuple) in [("}PickList_C", ["c", "w", "Value"].as_slice()), ("}ElementAttributes_A", &["c", "Cap"])] {
+        let r = put_as(&s, "sa", cube, tuple, "static:s:t", 400);
+        assert_eq!(r.body["error"]["code"], "67", "{cube}: {}", r.text);
+    }
+    put_as(&s, "sa", "}CubeSecurity", &["C", "G2"], "WRITE", 204);
+}
+
+/// `}Cubes` lists every cube, the control cubes too, as on the reference
+/// server: a right is given on one directly, with no element to add, and
+/// a control cube deleted leaves the listing.
+#[test]
+fn cubes_lists_the_control_cubes() {
+    let s = control_model();
+    let listing = || {
+        names(
+            &s.by("Admin", "GET", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements?$select=Name", Value::Null)
+                .body,
+        )
+    };
+    let all = listing();
+    for c in [
+        "C",
+        "}ClientGroups",
+        "}CubeSecurity",
+        "}CubeProperties",
+        "}ClientProperties",
+        "}PickList_C",
+        "}ElementAttributes_A",
+    ] {
+        assert!(all.iter().any(|n| n == c), "{c} in {all:?}");
+    }
+    admin(&s, "DELETE", "Cubes('%7DPickList_C')", Value::Null);
+    assert!(!listing().iter().any(|n| n == "}PickList_C"));
 }
