@@ -966,6 +966,7 @@ impl Wal {
         let next = self.flushed_lsn.load(Ordering::Acquire) + 1;
         self.roll(&mut segment, next)?;
         self.bytes_since_checkpoint.store(0, Ordering::Relaxed);
+        crate::checkpoint::step("log rotated");
         Ok(next)
     }
 
@@ -974,6 +975,7 @@ impl Wal {
         for (lsn, path) in list_segments(&self.dir)? {
             if lsn < first_needed_lsn {
                 fs::remove_file(&path)?;
+                crate::checkpoint::step("log segment removed");
             }
         }
         Ok(())
@@ -1230,7 +1232,12 @@ impl SegmentReader {
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut header = [0u8; HEADER_LEN as usize];
         if file_len < HEADER_LEN || reader.read_exact(&mut header).is_err() || &header[..8] != MAGIC {
-            if is_last {
+            // (A header not whole is of a segment a crash stopped making.
+            // One whole and not this format's, with bytes after it, is
+            // damage: a segment's header is on disk before its first
+            // record is written, and the records after it are not passed
+            // over as if there were none.)
+            if is_last && file_len <= HEADER_LEN {
                 tracing::warn!(path = %path.display(), "ignoring incomplete log segment header");
                 return Ok(None);
             }
@@ -1258,6 +1265,18 @@ impl SegmentReader {
         }
         let len = u32::from_le_bytes(frame[0..4].try_into().unwrap());
         let crc = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+        // A frame of zeros (a length and a checksum of zero, as a file grown
+        // and not yet written leaves it: the checksum of no bytes is zero)
+        // is no record, as no writer writes an empty one: cut away at the
+        // tail and refused in the middle, as a bad checksum is. (It passed
+        // its checksum and failed to decode, and the log was refused.)
+        if len == 0 {
+            if self.live {
+                return Ok(None);
+            }
+            truncate_tail(&self.path, self.is_last, self.offset, "empty record", true)?;
+            return Ok(None);
+        }
         // A log that is being written has grown since it was opened, and its
         // last record may be on its way into the file: one that is not
         // all there yet ends the read, as the end of the file does. (A
@@ -2102,4 +2121,58 @@ mod tests {
             );
         }
     }
+
+    /// Zeros at the end of the last segment (a file grown and not yet
+    /// written: a frame of zeros passes its checksum, that of no bytes
+    /// being zero) are cut away, and kept aside; before a whole record
+    /// they are damage in the middle, refused. (The log was refused at
+    /// zeros at its end.)
+    #[test]
+    fn zeros_at_the_end_of_a_log_are_cut_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
+        wal.append(&[op("a")]).unwrap();
+        wal.append(&[op("b")]).unwrap();
+        drop(wal);
+        let (_, path) = list_segments(dir.path()).unwrap().pop().unwrap();
+        let whole = fs::read(&path).unwrap();
+        let mut zeros = whole.clone();
+        zeros.resize(whole.len() + 4096, 0);
+        fs::write(&path, &zeros).unwrap();
+        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 2);
+        assert_eq!(fs::read(&path).unwrap(), whole);
+        assert_eq!(fs::metadata(PathBuf::from(format!("{}.damaged", path.display()))).unwrap().len(), 4096);
+        let starts = frames(&path);
+        let mut middle = whole[..starts[1] as usize].to_vec();
+        middle.extend([0; 8]);
+        middle.extend(&whole[starts[1] as usize..]);
+        fs::write(&path, &middle).unwrap();
+        let e = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("damaged in its middle"), "{e}");
+    }
+
+    /// The last segment whose header is whole and not the log's, with
+    /// records after it, is refused (a header is on disk before the first
+    /// record is written: it is damage). It was passed over as a header
+    /// not yet whole, and the database opened without its records.
+    #[test]
+    fn a_last_segment_of_another_magic_with_records_after_it_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
+        wal.append(&[op("a")]).unwrap();
+        drop(wal);
+        let (_, path) = list_segments(dir.path()).unwrap().pop().unwrap();
+        let whole = fs::read(&path).unwrap();
+        flip(&path, 2);
+        let e = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("bad segment header"), "{e}");
+        // A header alone of another magic holds nothing: passed over.
+        fs::write(&path, &fs::read(&path).unwrap()[..HEADER_LEN as usize]).unwrap();
+        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 0);
+        fs::write(&path, whole).unwrap();
+        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 1);
+    }
 }
+
+#[cfg(test)]
+pub(crate) mod state_tests;

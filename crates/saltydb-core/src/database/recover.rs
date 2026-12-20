@@ -26,20 +26,32 @@ pub(super) fn replay_record(
         )
     });
     for op in record.ops {
-        if let Op::SpilledCells { file, .. } = &op {
+        if let Op::SpilledCells { file, cells } = &op {
             // The cells of the file, a frame at a time, where the record
             // stands among the operations.
             Effect::apply_all(std::mem::take(&mut effects), ts, shards);
             let path = dir.join(file);
+            let mut read = 0u64;
             crate::wal::read_frames(&path, |ops| {
                 let mut effects: Vec<Effect> = Vec::new();
                 for op in &ops {
+                    if let Op::WriteCells { cells, .. } | Op::IncrementCells { cells, .. } = op {
+                        read += cells.len() as u64;
+                    }
                     stage(&mut staged, op, &mut effects, cache_limit, ts)?;
                 }
                 Effect::apply_all(effects, ts, shards);
                 Ok(())
             })
             .map_err(failed)?;
+            // (A file cut at the end of a frame, or empty, reads as whole:
+            // the record gives how many cells it holds.)
+            if read != *cells {
+                return Err(failed(Error::Log(format!(
+                    "{}: holds {read} cells, its record {cells}: cut short or damaged",
+                    path.display()
+                ))));
+            }
             spills.push((lsn, path));
             continue;
         }

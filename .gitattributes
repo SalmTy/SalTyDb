@@ -13,3 +13,8 @@
 *.ico binary
 *.zip binary
 *.gz binary
+# Stored formats (test fixtures).
+*.sdimg binary
+*.sdcp binary
+*.sdrun binary
+*.sdflt binary

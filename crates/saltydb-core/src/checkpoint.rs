@@ -19,8 +19,8 @@
 //!           9 filter ref (binary: a store's key filter held in a filter file)
 //!           11 count  (binary: how many numeric cells of one cube the numbers frames
 //!                      after it hold, so that their store is sized once)
-//! runs/run-<id>.sdrun := "SDRUN\0\0\0" run-frame* end
-//! runs/filter-<id>.sdflt := "SDFLT01\0" keys words word* crc32
+//! runs/run-<id>.sdrun := "SDRUN\0\0\x02" header sections (see store::open_run_file)
+//! runs/filter-<id>.sdflt := "SDFLT02\0" keys words word* crc32
 //! ```
 //! Runs are immutable, so a checkpoint file does not hold them: each run is
 //! written once to a run file of its own, and checkpoints refer to it for as
@@ -146,6 +146,9 @@ impl TablesIn {
                 );
                 new.push(p);
             }
+        }
+        if c.pos != buf.len() {
+            return Err(bad());
         }
         let layout = crate::store::Layout::from_tables(tables).ok_or_else(bad)?;
         self.read.extend(new.into_iter().map(|p| layout.tables()[p].clone()));
@@ -363,6 +366,55 @@ mod filter_file_tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called at each step of writing the files of a checkpoint, a backup
+    /// or a snapshot on this thread, with what was just done (tests: the
+    /// files as a crash right after it leaves them).
+    pub(crate) static AT_STEP: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A step of writing the files of an image is done (see `AT_STEP`;
+/// nothing outside the tests).
+#[inline]
+pub(crate) fn step(_what: &str) {
+    #[cfg(test)]
+    AT_STEP.with(|s| {
+        if let Some(f) = s.borrow_mut().as_mut() {
+            f(_what)
+        }
+    });
+}
+
+/// At open: removes what writes a stop cut short left in the data folder
+/// `dir`: files being written (`.tmp`), there and among the run files,
+/// and the folders of other names a backup gave run files (named
+/// `staging` first). (A run file being written before the first
+/// checkpoint was left among the run files, and the open, which took it
+/// for one a lost checkpoint named, refused the folder.)
+pub(crate) fn remove_temp_files(dir: &Path, staging: &str) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.path().extension().is_some_and(|x| x == "tmp") {
+                let _ = fs::remove_file(e.path());
+            }
+            if e.file_name().to_string_lossy().starts_with(staging) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    for e in fs::read_dir(runs_dir(dir)).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "tmp") && e.path().is_file() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Whether the file at `path` is named as a run or a filter file is.
+pub(crate) fn is_run_file(path: &Path) -> bool {
+    run_file_id(path).is_some()
+}
+
 /// The directory of a data directory's run files.
 pub(crate) fn runs_dir(dir: &Path) -> PathBuf {
     dir.join("runs")
@@ -428,12 +480,15 @@ impl<'a> RunFiles<'a> {
             let tmp = path.with_extension("sdrun.tmp");
             {
                 let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+                step("run file created");
                 let bytes = store.write_run_file(r, &mut w)?;
                 w.flush()?;
+                step("run file written");
                 w.get_ref().sync_all()?;
                 self.written.set(self.written.get() + bytes);
             }
             crate::wal::rename_over(&tmp, &path)?;
+            step("run file named");
             store.set_run_file(r, id);
         }
         self.used.borrow_mut().insert(id);
@@ -456,12 +511,15 @@ impl<'a> RunFiles<'a> {
             let tmp = path.with_extension("sdflt.tmp");
             {
                 let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+                step("filter file created");
                 let bytes = write_filter_words(&mut w, keys, words, |put| store.key_filter_words(put))?;
                 w.flush()?;
+                step("filter file written");
                 w.get_ref().sync_all()?;
                 self.written.set(self.written.get() + bytes);
             }
             crate::wal::rename_over(&tmp, &path)?;
+            step("filter file named");
             store.set_key_filter_file(id);
         }
         self.used.borrow_mut().insert(id);
@@ -486,8 +544,11 @@ impl<'a> RunFiles<'a> {
         let mut left = Vec::new();
         for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let path = e.path();
-            if run_file_id(&path).is_none_or(|id| !used.contains(&id)) && fs::remove_file(&path).is_err() {
-                left.push(path);
+            if run_file_id(&path).is_none_or(|id| !used.contains(&id)) {
+                match fs::remove_file(&path) {
+                    Ok(()) => step("unused run file removed"),
+                    Err(_) => left.push(path),
+                }
             }
         }
         left
@@ -812,18 +873,31 @@ fn encode_numbers(cube: u32, arity: usize, coords: &[ElementId], values: &[f64])
 fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
     let bad = || Error::Stored("numbers frame truncated".into());
     let mut pos = 0usize;
-    let cube = get_varint(buf, &mut pos)? as u32;
-    let arity = get_varint(buf, &mut pos)? as usize;
-    let n = get_varint(buf, &mut pos)? as usize;
+    // (What no writer writes is a damaged frame, said as one, not taken as
+    // something else: a count of cells or positions past the frame's
+    // bytes (each cell takes one at least, and each position of a packed
+    // frame), with no room made for it; a position wider than an id, or
+    // packed keys wider than a key; a key or an id out of its range.)
+    let at_most = |v: u128, most: usize| usize::try_from(v).ok().filter(|v| *v <= most).ok_or_else(bad);
+    let cube = u32::try_from(get_varint(buf, &mut pos)?).map_err(|_| bad())?;
+    let arity = at_most(get_varint(buf, &mut pos)?, buf.len())?;
+    let n = at_most(get_varint(buf, &mut pos)?, buf.len())?;
     let packed = *buf.get(pos).ok_or_else(bad)? == 1;
     pos += 1;
     let mut coords = Vec::with_capacity(n * arity);
     if packed {
         let widths = buf.get(pos..pos + arity).ok_or_else(bad)?.to_vec();
         pos += arity;
+        let total: u32 = widths.iter().map(|&w| w as u32).sum();
+        if widths.iter().any(|&w| w > 32) || total > 127 {
+            return Err(bad());
+        }
         let mut prev: i128 = 0;
         for _ in 0..n {
-            let k = prev + unzigzag(get_varint(buf, &mut pos)?);
+            let k = prev.checked_add(unzigzag(get_varint(buf, &mut pos)?)).ok_or_else(bad)?;
+            if k < 0 || k >> total != 0 {
+                return Err(bad());
+            }
             prev = k;
             let mut k = k as u128;
             for &w in &widths {
@@ -835,8 +909,8 @@ fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
         let mut prev = vec![0i128; arity];
         for _ in 0..n {
             for p in prev.iter_mut() {
-                *p += unzigzag(get_varint(buf, &mut pos)?);
-                coords.push(*p as ElementId);
+                *p = p.checked_add(unzigzag(get_varint(buf, &mut pos)?)).ok_or_else(bad)?;
+                coords.push(ElementId::try_from(*p).map_err(|_| bad())?);
             }
         }
     }
@@ -876,6 +950,12 @@ fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
             let x = lo.wrapping_add(off) as f64;
             values.push(if scale == 0 { x } else { x / POW10[scale] });
         }
+    }
+    // (Bytes after the last cell: not a numbers frame. A run frame whose
+    // kind was damaged to this one read as a frame of no cells, and the
+    // run was lost without a word.)
+    if pos != buf.len() {
+        return Err(Error::Stored("numbers frame: bytes after its cells".into()));
     }
     Ok(CellChunk { cube, numeric_coords: coords, numeric_values: values, ..Default::default() })
 }
@@ -1054,22 +1134,38 @@ pub(crate) fn read_image<R: Read>(
     let mut frames = 0u64;
     loop {
         let (kind, buf) = read_frame(&mut r)?;
-        let decode = |e: ciborium::de::Error<std::io::Error>| Error::Stored(format!("image decode: {e}"));
+        // (A frame's kind is not under its checksum: a payload is taken
+        // only whole, and only of the length its kind has, so that a kind
+        // damaged to another's is refused, not read as something else.)
+        fn whole<T: serde::de::DeserializeOwned>(mut buf: &[u8]) -> Result<T> {
+            let v = ciborium::from_reader(&mut buf).map_err(|e| Error::Stored(format!("image decode: {e}")))?;
+            if !buf.is_empty() {
+                return Err(Error::Stored("image decode: bytes after the value".into()));
+            }
+            Ok(v)
+        }
+        let sized = |len: usize| {
+            if buf.len() == len {
+                Ok(Cursor { buf: &buf, pos: 0 })
+            } else {
+                Err(Error::Stored(format!("image: malformed frame of kind {kind} ({} bytes)", buf.len())))
+            }
+        };
         match kind {
             HEADER => {
                 if catalog.is_some() || on_header.is_none() {
                     return Err(Error::Stored("image: two headers".into()));
                 }
-                catalog = Some(Assembling::new(ciborium::from_reader(&buf[..]).map_err(decode)?));
+                catalog = Some(Assembling::new(whole(&buf)?));
             }
             CATALOG => {
                 let catalog =
                     catalog.as_mut().ok_or_else(|| Error::Stored("image: a piece of the model out of place".into()))?;
-                catalog.add(ciborium::from_reader(&buf[..]).map_err(decode)?)?;
+                catalog.add(whole(&buf)?)?;
             }
             CELLS => {
                 deliver(&mut catalog, &mut on_header)?;
-                on_cells(ciborium::from_reader(&buf[..]).map_err(decode)?)?;
+                on_cells(whole(&buf)?)?;
             }
             NUMBERS => {
                 deliver(&mut catalog, &mut on_header)?;
@@ -1081,7 +1177,7 @@ pub(crate) fn read_image<R: Read>(
             }
             RUNREF => {
                 deliver(&mut catalog, &mut on_header)?;
-                let mut c = Cursor { buf: &buf, pos: 0 };
+                let mut c = sized(28)?;
                 let (cube, run, _count) = (c.u32()?, c.u32()?, c.u32()?);
                 let (file, live) = (c.u64()?, c.u64()?);
                 let (dir, ids) = runs.ok_or_else(|| Error::Stored("image: a run file outside a checkpoint".into()))?;
@@ -1092,7 +1188,7 @@ pub(crate) fn read_image<R: Read>(
             }
             FILTERREF => {
                 deliver(&mut catalog, &mut on_header)?;
-                let mut c = Cursor { buf: &buf, pos: 0 };
+                let mut c = sized(12)?;
                 let (cube, file) = (c.u32()?, c.u64()?);
                 let (dir, ids) =
                     runs.ok_or_else(|| Error::Stored("image: a filter file outside a checkpoint".into()))?;
@@ -1102,7 +1198,7 @@ pub(crate) fn read_image<R: Read>(
             }
             COUNT => {
                 deliver(&mut catalog, &mut on_header)?;
-                let mut c = Cursor { buf: &buf, pos: 0 };
+                let mut c = sized(12)?;
                 let (cube, count) = (c.u32()?, c.u64()?);
                 on_cells(CellChunk { cube, count: Some(count), ..Default::default() })?;
             }
@@ -1112,9 +1208,14 @@ pub(crate) fn read_image<R: Read>(
                 on_cells(CellChunk { cube, layout: Some(layout), ..Default::default() })?;
             }
             END => {
-                let count: u64 = ciborium::from_reader(&buf[..]).map_err(decode)?;
+                let count: u64 = whole(&buf)?;
                 if count != frames {
                     return Err(Error::Stored("image: frame count mismatch".into()));
+                }
+                // (Nothing follows the end: bytes after it are damage, or
+                // another image's.)
+                if r.read(&mut [0u8; 1])? != 0 {
+                    return Err(Error::Stored("image: bytes after its end".into()));
                 }
                 // (An image without cells: the model is all of it.)
                 if catalog.is_some() {
@@ -1250,8 +1351,11 @@ pub(crate) fn write_snapshot(
     use std::io::{Seek, SeekFrom};
     fs::create_dir_all(parts)?;
     let mut w = BufWriter::with_capacity(1 << 20, File::create(manifest)?);
+    step("snapshot manifest created");
     w.write_all(&[0u8; SNAPSHOT_HEAD as usize])?;
     let mut w = write_image(w, header, stores, Some(files))?;
+    w.flush()?;
+    step("snapshot image written");
     let image = w.stream_position()? - SNAPSHOT_HEAD;
     let used = files.used_files();
     let mut trailer = Vec::with_capacity(8 + used.len() * 17);
@@ -1259,6 +1363,7 @@ pub(crate) fn write_snapshot(
     for (i, (filter, id, path)) in used.iter().enumerate() {
         let to = part_path(parts, i);
         link_or_copy(path, &to)?;
+        step("snapshot part linked");
         trailer.push(u8::from(*filter));
         put_u64(&mut trailer, *id);
         put_u64(&mut trailer, fs::metadata(&to)?.len());
@@ -1266,6 +1371,8 @@ pub(crate) fn write_snapshot(
     let crc = crc32fast::hash(&trailer);
     put_u32(&mut trailer, crc);
     w.write_all(&trailer)?;
+    w.flush()?;
+    step("snapshot trailer written");
     let mut head = Vec::with_capacity(SNAPSHOT_HEAD as usize);
     head.extend_from_slice(SNAPSHOT_MAGIC);
     put_u64(&mut head, image);
@@ -1277,6 +1384,7 @@ pub(crate) fn write_snapshot(
     w.flush()?;
     w.get_ref().sync_all()?;
     sync_dir(parts);
+    step("snapshot written");
     Ok(())
 }
 
@@ -1365,6 +1473,7 @@ pub(crate) fn adopt_snapshot(
     note_unnamed(runs, &names)?;
     for (from, to) in &taken {
         link_or_copy(from, to)?;
+        step("snapshot part taken");
     }
     sync_dir(runs);
     sync_dir(parts);
@@ -1394,6 +1503,7 @@ fn note_unnamed(runs: &Path, names: &[String]) -> Result<()> {
     if let Some(dir) = marker.parent() {
         sync_dir(dir);
     }
+    step("unnamed files listed");
     Ok(())
 }
 
@@ -1402,6 +1512,7 @@ fn note_unnamed(runs: &Path, names: &[String]) -> Result<()> {
 pub(crate) fn named(dir: &Path) {
     if fs::remove_file(dir.join(UNNAMED)).is_ok() {
         sync_dir(dir);
+        step("unnamed list removed");
     }
 }
 
@@ -1819,12 +1930,15 @@ pub(crate) fn write(
     let tmp = final_path.with_extension("sdcp.tmp");
     {
         let file = File::create(&tmp)?;
+        step("image created");
         let mut w = write_image(BufWriter::with_capacity(1 << 20, file), header, stores, Some(files))?;
         w.flush()?;
+        step("image written");
         w.get_ref().sync_all()?;
     }
     crate::wal::rename_over(&tmp, &final_path)?;
     sync_dir(dir);
+    step("image named");
     Ok(final_path)
 }
 
@@ -1844,6 +1958,14 @@ pub(crate) fn decode(r: impl Read) -> Result<CheckpointData> {
         |c| {
             let mut cubes = cubes.borrow_mut();
             let s = cubes.get_mut(c.cube as usize).ok_or_else(|| Error::Stored("image: unknown cube".into()))?;
+            // (Each frame's coordinates are its own values': two frames that
+            // were not lined up again, and were read as other cells.)
+            let arity = s.dimensions.len().max(1);
+            if c.numeric_coords.len() != c.numeric_values.len() * arity
+                || c.text_coords.len() != c.text_values.len() * arity
+            {
+                return Err(Error::Stored("image: malformed cell data".into()));
+            }
             // A run's cells in the order they are applied: runs oldest
             // first, then the cells after them (zeros remove).
             if let Some(layout) = c.layout {
@@ -2130,3 +2252,12 @@ mod stored_fields_tests {
         assert_eq!((nulls, read), (vec!["cluster".to_string()], Vec::new()));
     }
 }
+
+#[cfg(test)]
+mod golden_model;
+
+#[cfg(test)]
+mod image_tests;
+
+#[cfg(test)]
+mod frame_tests;

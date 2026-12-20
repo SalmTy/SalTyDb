@@ -137,7 +137,11 @@ pub(crate) mod cell_frame {
             }
             let mut bytes = 0usize;
             for n in numbers().flatten() {
-                bytes += varint_len(zigzag(scaled(n, scale).expect("checked")));
+                // (A number taken at a smaller scale is not always held at
+                // the larger one a later number needed: a quadrillion at
+                // tenths is past what a scaled value holds. It panicked.)
+                let Some(i) = scaled(n, scale) else { return plain };
+                bytes += varint_len(zigzag(i));
             }
             if bytes < plain.1 {
                 (Values::Scaled(scale as u8), bytes)
@@ -495,9 +499,9 @@ impl Serialize for TxOps<'_> {
             }
         }
         // (The variants' places in `Op`.)
-        const WRITE: (u32, &str) = (66, "WriteCells");
-        const INCREMENT: (u32, &str) = (67, "IncrementCells");
-        const OLD: (u32, &str) = (79, "OldValues");
+        const WRITE: (u32, &str) = (68, "WriteCells");
+        const INCREMENT: (u32, &str) = (69, "IncrementCells");
+        const OLD: (u32, &str) = (81, "OldValues");
         let mut seq = serializer.serialize_seq(Some(
             self.clears.len() + self.overlays.len() + self.adds.len() + self.ops.len() + self.old.len(),
         ))?;
@@ -1321,6 +1325,21 @@ mod cell_write_tests {
         let amounts: Vec<f64> = (0..10_000).map(|i| f64::from(i % 63 + 1)).collect();
         let (bytes, _) = frame(&amounts);
         assert!(bytes.len() < 10_000 * 5, "{} bytes", bytes.len());
+    }
+
+    /// Numbers held at a smaller scale than the one later numbers need
+    /// and not at that one (a quadrillion beside tenths: past what a
+    /// scaled value holds) are framed as plain numbers (eight or four
+    /// bytes each), read back to the bit. (The frame's writer panicked.)
+    #[test]
+    fn a_large_number_beside_decimals_is_framed() {
+        use cell_frame::{decode, encode, Values};
+        for values in [vec![1e15, 0.5], vec![5e15, 0.1, 2.0], vec![8.9e15, 1.0000000001], vec![2.0, 1e14, 0.001]] {
+            let cells: Vec<CellWrite> =
+                values.iter().map(|v| CellWrite { coords: vec![1, 2], value: CellValue::Number(*v) }).collect();
+            assert_eq!(decode(&encode(&cells)).unwrap(), cells, "{values:?}");
+            assert!(!matches!(Values::of(|| values.iter().map(|v| Some(*v))), Values::Scaled(_)), "{values:?}");
+        }
     }
 
     /// The cells of a write are one block of bytes in the logs' format: read

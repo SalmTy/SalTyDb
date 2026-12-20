@@ -642,7 +642,7 @@ impl Database {
         let dir = config.storage.data_directory.clone();
         fs::create_dir_all(&dir)?;
         let lock = lock_directory(&dir)?;
-        remove_temp_files(&dir);
+        checkpoint::remove_temp_files(&dir, backup::STAGING_PREFIX);
         let cache_limit = config.engine.consolidation_cache_entries.max(1);
         let shards = Shards::new(&config);
 
@@ -680,10 +680,13 @@ impl Database {
                     )))
                 }
             }
-        } else if checkpoint::runs_dir(&dir)
-            .read_dir()
-            .is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| !undone.iter().any(|n| e.file_name() == n.as_str()))))
-        {
+        } else if checkpoint::runs_dir(&dir).read_dir().is_ok_and(|mut d| {
+            d.any(|e| {
+                e.is_ok_and(|e| {
+                    checkpoint::is_run_file(&e.path()) && !undone.iter().any(|n| e.file_name() == n.as_str())
+                })
+            })
+        }) {
             // (Run files with no checkpoint to name them: the checkpoint was
             // removed, not never written.)
             return Err(Error::Log(format!(
@@ -2160,8 +2163,8 @@ impl Database {
         drop(stores);
         self.wal.delete_segments_before(lsn + 1)?;
         self.spills.lock().retain(|(at, path)| {
-            if *at <= lsn {
-                let _ = fs::remove_file(path);
+            if *at <= lsn && fs::remove_file(path).is_ok() {
+                checkpoint::step("spill file removed");
             }
             *at > lsn
         });
@@ -2173,8 +2176,11 @@ impl Database {
         }
         let mut left = Vec::new();
         for (old, p) in checkpoint::list_checkpoints(dir)? {
-            if old < lsn && fs::remove_file(&p).is_err() {
-                left.push(p);
+            if old < lsn {
+                match fs::remove_file(&p) {
+                    Ok(()) => checkpoint::step("older image removed"),
+                    Err(_) => left.push(p),
+                }
             }
         }
         left.extend(files.remove_unused());
@@ -2388,20 +2394,6 @@ impl Drop for RestoreHolder {
     }
 }
 
-fn remove_temp_files(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            if e.path().extension().is_some_and(|x| x == "tmp") {
-                let _ = fs::remove_file(e.path());
-            }
-            // (The other names a backup that did not finish gave run files.)
-            if e.file_name().to_string_lossy().starts_with(backup::STAGING_PREFIX) {
-                let _ = fs::remove_dir_all(e.path());
-            }
-        }
-    }
-}
-
 /// Says that a thread the database relies on could not be started: without
 /// it there are no checkpoints, or prepared transactions are not finished,
 /// or leases are not renewed, and nothing else would tell (robustness D3).
@@ -2500,3 +2492,6 @@ mod broken_tests;
 
 #[cfg(test)]
 mod cluster_commit_tests;
+
+#[cfg(test)]
+mod storage_state_tests;

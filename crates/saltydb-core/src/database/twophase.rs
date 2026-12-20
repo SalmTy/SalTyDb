@@ -222,7 +222,7 @@ fn followed_here(model: &Model, w: &NamedCells) -> Option<(Arc<Cube>, Vec<CellWr
 
 /// Cell writes of a cube by element names, from ids of `model`, with what
 /// each name meant there (see [`NamedCells::meant`]).
-fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<NamedCells> {
+pub(super) fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<NamedCells> {
     let c = model.cube(cube)?;
     let dims = model.cube_dimensions(c)?;
     let mut seen: Vec<rustc_hash::FxHashSet<ElementId>> = vec![Default::default(); dims.len()];
@@ -255,7 +255,7 @@ fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<Na
     Ok(NamedCells { cube: c.name().to_string(), cells, add, meant, coords })
 }
 
-fn new_txid(db: &str) -> String {
+pub(super) fn new_txid(db: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!("{db}-{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
