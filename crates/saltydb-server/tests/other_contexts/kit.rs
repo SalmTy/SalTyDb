@@ -58,6 +58,12 @@ impl Server {
     }
 
     pub fn start_with(names: &[&str], secured: bool, default: Option<&str>) -> Server {
+        Server::start_trusting(names, secured, default, &[])
+    }
+
+    /// As `start_with`, where each `(target, caller)` of `trust` has the
+    /// target database take the caller database's users for its own.
+    pub fn start_trusting(names: &[&str], secured: bool, default: Option<&str>, trust: &[(&str, &str)]) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let databases = names
             .iter()
@@ -67,6 +73,8 @@ impl Server {
                 d.security.mode = if secured { SecurityMode::Basic } else { SecurityMode::None };
                 d.security.admin_password = ADMIN_PASSWORD.into();
                 d.security.password_minimum_length = 0;
+                d.security.trust_users_of =
+                    trust.iter().filter(|(t, _)| t == name).map(|(_, c)| c.to_string()).collect();
                 d
             })
             .collect();

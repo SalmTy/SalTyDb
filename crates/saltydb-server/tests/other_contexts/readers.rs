@@ -293,3 +293,41 @@ fn each_reader_lists_their_own_cellsets() {
     assert_eq!(rows("a1", &a[0]), strs(&["Tot", "r1", "r2"]));
     assert_eq!(rows("b1", &b[0]), strs(&["Tot", "r2", "r3"]));
 }
+
+/// A group deleted and made again under its name is another group: its
+/// users (put back in it) have none of the rights the deleted one had, in
+/// the session they had, until rights are given to the new one.
+#[test]
+fn a_group_made_again_has_none_of_the_deleted_groups_rights() {
+    let s = model();
+    assert_eq!(s.rows_as(D, Some("a1"), ROWS, 1), strs(&["Tot", "r1", "r2"]));
+    s.ok(D, "DELETE", "Groups('GA')", Value::Null);
+    s.ok(D, "POST", "Groups", json!({ "Name": "GA" }));
+    s.ok(D, "PATCH", "Users('a1')", json!({ "Groups@odata.bind": ["Groups('GA')"] }));
+    let (st, v) = s.by(D, "a1", "POST", "ExecuteMDX", json!({ "MDX": ROWS }));
+    assert!((400..500).contains(&st), "the deleted group's right on C: {st} {v}");
+    // Given C, the new group sees no element of R yet (the deleted one's
+    // element rights went with it).
+    s.put(D, "}CubeSecurity", &["C", "GA"], json!("READ"));
+    let v = s.ok_by(D, "a1", "GET", "Dimensions('R')/Hierarchies('R')/Elements?$select=Name", Value::Null);
+    assert_eq!(names(&v), Vec::<String>::new());
+    s.put(D, "}ElementSecurity_R", &["r3", "GA"], json!("READ"));
+    assert_eq!(s.rows_as(D, Some("a1"), ROWS, 1), strs(&["r3"]));
+    assert_eq!(s.rows_as(D, Some("b1"), ROWS, 1), strs(&["Tot", "r2", "r3"]));
+}
+
+/// A cube deleted and made again under its name: the groups' rights on
+/// the deleted one are not the new one's.
+#[test]
+fn a_cube_made_again_has_none_of_the_deleted_cubes_rights() {
+    let s = model();
+    assert_eq!(s.rows_as(D, Some("a1"), ROWS, 1), strs(&["Tot", "r1", "r2"]));
+    s.ok(D, "DELETE", "Cubes('C')", Value::Null);
+    s.cube(D, "C", &["R", "M"]);
+    let (st, v) = s.by(D, "a1", "POST", "ExecuteMDX", json!({ "MDX": ROWS }));
+    assert!((400..500).contains(&st), "the deleted cube's rights: {st} {v}");
+    let listed = s.ok_by(D, "a1", "GET", "Cubes?$select=Name", Value::Null);
+    assert!(!names(&listed).contains(&"C".to_string()));
+    s.put(D, "}CubeSecurity", &["C", "GA"], json!("READ"));
+    assert_eq!(s.rows_as(D, Some("a1"), ROWS, 1), strs(&["Tot", "r1", "r2"]));
+}
