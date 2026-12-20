@@ -9,7 +9,9 @@
 //! another database's, nor a 500.
 
 mod other_contexts {
+    pub mod caches;
     pub mod elsewhere;
+    pub mod kept;
     pub mod kit;
     pub mod namespaces;
     pub mod readers;

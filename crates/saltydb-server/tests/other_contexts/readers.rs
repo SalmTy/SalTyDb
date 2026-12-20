@@ -6,14 +6,14 @@ use super::kit::*;
 use saltydb_server::compat::SCHEMA_ALIAS;
 use serde_json::{json, Value};
 
-const D: &str = "d";
-const ROWS: &str = "SELECT {[M].[M].[v]} ON 0, {[R].[R].Members} ON 1 FROM [C]";
+pub const D: &str = "d";
+pub const ROWS: &str = "SELECT {[M].[M].[v]} ON 0, {[R].[R].Members} ON 1 FROM [C]";
 
 /// `d`: C (R x M), Tot = r1 + r2 + r3, v of r_k is k, w = v * 10 by a
 /// rule, p a text element whose picklist is R's elements. Users a1 (group
 /// GA: sees Tot, r1, r2; writes C) and b1 (group GB: sees Tot, r2, r3;
 /// reads C).
-fn model() -> Server {
+pub fn model() -> Server {
     let s = Server::start(&[D], true);
     s.dim(D, "R", "Tot:C r1 r2 r3", "Tot>r1 Tot>r2 Tot>r3");
     s.dim(D, "M", "v w p:S", "");
@@ -43,7 +43,7 @@ fn model() -> Server {
     s
 }
 
-fn strs(v: &[&str]) -> Vec<String> {
+pub fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
