@@ -418,6 +418,28 @@ fn update_cellset_as(
             let (_, target_model, _) = set.expect("picklists implies target");
             saltydb_core::security::ElementFilter::new(target_model, &principal)
         });
+        // In a `PATCH`, as on the reference server: a cube read with its
+        // values masked is refused 67 before any value is looked at (as the
+        // cube's update action is), and no cell of a cube read but not
+        // written is updatable (188; the update action answers 144 or 285).
+        // (Another database: as its rights say, below. The cellset's update
+        // action keeps its own codes.)
+        let masked_cube =
+            coded && set.is_some_and(|(other, m, c)| other.is_none() && principal.masks_values(m, c.name()));
+        let read_only_cube = coded
+            && !masked_cube
+            && set.is_some_and(|(other, m, c)| {
+                let level = principal.cube_level(m, c.name());
+                other.is_none() && level.can_read() && !level.can_write()
+            });
+        // A cell of a control cube with an element read but not written is
+        // refused 149 in a `PATCH`, as a data cube's is (the update action
+        // answers 285), as on the reference server.
+        let control_dims = set
+            .filter(|(other, _, c)| {
+                coded && !masked_cube && !read_only_cube && other.is_none() && c.name().starts_with('}')
+            })
+            .and_then(|(_, m, c)| m.cube_dimensions(c).ok());
         let mut pages = GridPages::default();
         let mut each = |event: crate::rest::ListEvent| -> R<()> {
             let (_, target_model, target_cube) = match &target {
@@ -444,6 +466,21 @@ fn update_cellset_as(
                 return Err(bad_request(
                     "Missing properties within Updates parameter. The CellsetUpdate complex type requires at least Ordinal and Value properties.",
                 ));
+            }
+            if masked_cube {
+                return Err(Error::AccessDenied { code: "67", message: "ObjectSecurityNoWriteRights".into() }.into());
+            }
+            if read_only_cube {
+                return Err(Reply::error(400, "188", "Attempt to update a non-updatable cell"));
+            }
+            if let Some(dims) = &control_dims {
+                use saltydb_core::security::Level;
+                if dims.iter().zip(cell_coords.iter()).any(|(d, &e)| {
+                    !principal.element_allows(target_model, d.name(), e, Level::Write)
+                        && principal.element_allows(target_model, d.name(), e, Level::Read)
+                }) {
+                    return Err(code("149", "No write access to an element of the cell."));
+                }
             }
             let value = json_to_cell_value(u.get("Value"))?;
             // Consolidated cells only accept spreading commands.

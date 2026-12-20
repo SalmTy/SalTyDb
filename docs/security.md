@@ -208,17 +208,28 @@ server: a client obtains the token from the provider and sends it.
   directly; `}Dimensions` lists no control dimension.
 * The cubes that hold the security model (`}ClientGroups`, `}ClientProperties`, `}CubeSecurity`,
   `}DimensionSecurity`, `}ElementSecurity_*`, `}CellSecurity_*`, `}ProcessSecurity`, `}ChoreSecurity`,
-  `}ApplicationSecurity`, `}Capabilities`, `}SecurityOverlayGlobal_*`) are read only by `ADMIN` and
-  `SecurityAdmin`: for other users they do not exist (not listed, `404`, refused in MDX),
-  whatever `}CubeSecurity` says (`SecurityAdmin` writes them without an entry). Other control
+  `}ApplicationSecurity`, `}Capabilities`, `}SecurityOverlayGlobal_*`) are written by `ADMIN` and
+  `SecurityAdmin` (without an entry). With `Security.SecurityCubesByRights` (the default), as on
+  the reference server, `DataAdmin` reads every one of them, every row, read-only, whatever its
+  other groups have on them, and everyone else has what `}CubeSecurity` gives: `READ` lists and
+  reads one (cells read-only; a write is refused `400`, code `285`), `WRITE` writes it (a
+  membership or a right written counts at once), `NONE` or no entry neither lists, finds
+  (`404`), queries (`400`, `65`) nor writes (`404`) it. Element security of a security cube's
+  own dimension applies to its rows as to any cube's: in `}ElementSecurity_<dim>` a user reads
+  only the rows of the elements they read, and writes only those they write (`285` at `READ`,
+  `404` at `NONE`). Memberships of `ADMIN` are written by administrators only (`400`, `63`),
+  whoever else may write `}ClientGroups`. Without the setting nobody else sees them: for other
+  users they do not exist (not listed, `404`, refused in MDX), whatever `}CubeSecurity` says.
+  Without `}CubeSecurity` no one but `ADMIN`, `SecurityAdmin` and (with the setting)
+  `DataAdmin` reads them. Other control
   cubes (attributes, properties, picklists) are read and written, as on the reference server, by
   the rights `}CubeSecurity` gives on them: without `READ` a user does not list one, finds none
   (`404`), queries none (`400`, `65`), names none inside a query, and is shown none of a cube's
   cells' picklists while they may not read its `}PickList_<cube>` (from the attribute, a
   dimension or a subset neither); with `WRITE` they write its cells (attribute values among
-  them). `DataAdmin` reads and writes them without an entry; `SecurityAdmin` lists and queries
-  them without one, every value shown empty and read-only, and may not write them (`400`,
-  `67`).
+  them; with `READ` alone a write is refused `400`, code `285`). `DataAdmin` reads and writes
+  them without an entry; `SecurityAdmin` lists and queries them, every value shown empty and
+  read-only, and may not write them (`400`, `67`), whatever its other groups have on them.
 * Rights written when a control cube is made, once, as on the reference server (only where
   `}CubeSecurity` exists then): an attribute cube (`}ElementAttributes_<dim>`, made with a
   dimension's first attribute) gets `WRITE` for every group that exists then but the built-in
@@ -232,13 +243,16 @@ server: a client obtains the token from the provider and sends it.
   `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the rights on the
   dimension and its elements. A user reads their own groups through `ActiveUser/Groups`.
 * Built-in groups: `ADMIN`, `DataAdmin`, `SecurityAdmin`, `OperationsAdmin`. They cannot be
-  deleted.
+  deleted. Their rights are fixed, as on the reference server: their cells in `}CubeSecurity`,
+  `}ProcessSecurity` and `}ElementSecurity_<dim>` take no value, from anyone (a write is
+  refused `400`, code `285`, a blank too; a process's `CellPutS` is a minor error, "Cell type
+  is consolidated"; `ElementSecurityPut` for one of them completes and writes nothing).
 
 | Group | May |
 | --- | --- |
 | `ADMIN` | Everything; security cubes do not apply. |
-| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets). |
-| `SecurityAdmin` | Manage users, groups and security cubes. |
+| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets). Read and write every cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
+| `SecurityAdmin` | Manage users, groups and security cubes (written without an entry). See every element of every dimension, and list every other cube: its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. |
 | `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`403`, `ObjectSecurityNoAdminRights`). |
 | `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), set the loggers and the configuration that can change. The event log and the loggers are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries` and set loggers; another database's read the lines that name their database (`database=<name>`). |
 
@@ -336,7 +350,9 @@ Effect of the rights (checked against the reference server):
 | --- | --- |
 | Cube or dimension below `READ` | Hidden from collections. Direct access returns `404`. MDX returns `400`, code `65`. |
 | Cell write to a cube below `WRITE` | `400`, code `144` |
-| Cell write to a control cube other than a security cube below `WRITE` | `400`, code `67` (with `READ` on a cube of picklists the reference server answers `285`) |
+| Cell write to a control cube with `READ`, or to an element of it at `READ` | `400`, code `285`, as on the reference server (a string cell read only); a number in a cube read but not written other than an attribute cube (`}ClientProperties`): `144`; a cellset's `PATCH` of a cell with an element at `READ`: `149` |
+| Cell write to a cube read with its values masked (`SecurityAdmin`, any cube but the security cubes) | `400`, code `67`, before the value is looked at (a picklist, a string to a numeric cell); a cellset's `PATCH` too |
+| Cellset `PATCH` of a cell of a cube read but not written | `400`, code `188` (the cube's update action: `144`, or `285` on a control cube) |
 | Cell write to an element at `READ` | `400`, code `149` |
 | Element at `NONE` | Hidden from element lists, MDX sets and cellsets. Direct access and writes return `404`. |
 | MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). |
@@ -371,7 +387,8 @@ listed and read by those who may put them there (`ADMIN`, `DataAdmin`).
 ## Cell security
 
 `}CellSecurity_<cube>` holds rights per cell for groups: its dimensions are some of the cube's (in
-order), then `}Groups`, as on the reference server. For users outside `ADMIN`:
+order), then `}Groups`, as on the reference server. For users outside `ADMIN` and `DataAdmin` (cell
+security does not reach `DataAdmin` on the reference server, an entry for it included):
 * the most permissive level among the user's groups applies to exactly that cell (an entry on a
   consolidation does not reach its children); cells without an entry are unrestricted;
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`

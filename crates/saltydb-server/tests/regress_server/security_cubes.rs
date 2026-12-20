@@ -1,0 +1,543 @@
+//! The security cubes read by the rights `}CubeSecurity` gives on them
+//! (`Security.SecurityCubesByRights`), and `DataAdmin` and `SecurityAdmin`
+//! on every cube, as the reference server has them (expected values as it
+//! answered the same requests).
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+use saltydb_server::type_namespace;
+
+use crate::*;
+
+const PLAIN: u64 = 258;
+const READ_ONLY: u64 = 0x1000_0101;
+
+/// Users who are not administrators of security reading security cubes.
+fn by_rights(s: &Server) {
+    admin(s, "POST", "Cubes", cube("}CubeSecurity", &["}Cubes", "}Groups"]));
+    admin(s, "POST", "Cubes", cube("}ElementSecurity_A", &["A", "}Groups"]));
+    right(s, "}CubeSecurity", "C", "G1", "WRITE");
+    for (e, level) in [("Tot", "WRITE"), ("a", "WRITE"), ("b", "READ"), ("c", "NONE")] {
+        right(s, "}ElementSecurity_A", e, "G1", level);
+    }
+    right(s, "}CubeSecurity", "}CubeSecurity", "G1", "READ");
+    right(s, "}CubeSecurity", "}ClientGroups", "G1", "WRITE");
+    right(s, "}CubeSecurity", "}ElementSecurity_A", "G1", "NONE");
+    right(s, "}CubeSecurity", "}CubeSecurity", "G2", "NONE");
+    right(s, "}CubeSecurity", "}ElementSecurity_A", "G2", "WRITE");
+    add_user(s, "d", &["DataAdmin"]);
+    add_user(s, "d2", &["DataAdmin", "G2"]);
+    add_user(s, "sa", &["SecurityAdmin"]);
+}
+
+/// The model of `by_rights` on a server whose `Security` section has
+/// `SecurityCubesByRights` as given.
+fn served(by: bool) -> Server {
+    let s = serve_with(|c| {
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
+        c.security.security_cubes_by_rights = by;
+    });
+    small_by(&s, &[("Authorization", &basic("Admin", ADMIN_PASSWORD))]);
+    for g in ["G1", "G2"] {
+        admin(&s, "POST", "Groups", json!({ "Name": g }));
+    }
+    add_user(&s, "u1", &["G1"]);
+    add_user(&s, "u2", &["G2"]);
+    by_rights(&s);
+    s
+}
+
+/// A cell written as `who`: the status, and the error code if any.
+fn put(s: &Server, who: &str, cube: &str, tuple: &[&str], v: Value) -> (u16, String) {
+    let r = s.by(
+        who,
+        "POST",
+        &format!("Cubes('{}')/{SCHEMA_ALIAS}.Update", cube.replace('}', "%7D")),
+        json!({ "Cells": [{ "Tuple": tuple }], "Value": v }),
+    );
+    (r.status, r.body["error"]["code"].as_str().unwrap_or("").to_string())
+}
+
+/// A query as `who`: the status, then each cell as (its row's member,
+/// value, `Updateable`), or the error code.
+fn cells(s: &Server, who: &str, q: &str) -> Result<Vec<(String, Value, u64)>, (u16, String)> {
+    let r = s.by(
+        who,
+        "POST",
+        "ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value,Updateable)",
+        json!({ "MDX": q }),
+    );
+    if r.status != 201 {
+        return Err((r.status, r.body["error"]["code"].as_str().unwrap_or("").to_string()));
+    }
+    let columns = r.body["Axes"][0]["Tuples"].as_array().map_or(1, |t| t.len());
+    let rows: Vec<String> = r.body["Axes"][1]["Tuples"]
+        .as_array()
+        .map(|t| t.iter().map(|t| t["Members"][0]["Name"].as_str().unwrap().to_string()).collect())
+        .unwrap_or_default();
+    Ok(r.body["Cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let row = rows.get(i / columns).cloned().unwrap_or_default();
+            (row, c["Value"].clone(), c["Updateable"].as_u64().unwrap())
+        })
+        .collect())
+}
+
+const CUBE_SECURITY: &str = "SELECT {[}Groups].[}Groups].[G1]} ON 0, {[}Cubes].[}Cubes].[C]} ON 1 FROM [}CubeSecurity]";
+const ELEMENT_SECURITY: &str =
+    "SELECT {[}Groups].[}Groups].[G1]} ON 0, {[A].[A].Members} ON 1 FROM [}ElementSecurity_A]";
+const CLIENT_GROUPS: &str =
+    "SELECT {[}Groups].[}Groups].[G1]} ON 0, {[}Clients].[}Clients].[u1]} ON 1 FROM [}ClientGroups]";
+
+/// The security cubes among those a user lists, and what looking one up says.
+fn security_listed(s: &Server, who: &str) -> Vec<String> {
+    let all = names(&s.by(who, "GET", "Cubes?$select=Name", Value::Null).body);
+    let listed: Vec<String> = ["}CubeSecurity", "}ClientGroups", "}ElementSecurity_A", "}ClientProperties"]
+        .into_iter()
+        .filter(|c| all.iter().any(|n| n == c))
+        .map(String::from)
+        .collect();
+    for c in ["}CubeSecurity", "}ClientGroups", "}ElementSecurity_A", "}ClientProperties"] {
+        let found = s.by(who, "GET", &format!("Cubes('{}')", c.replace('}', "%7D")), Value::Null).status;
+        assert_eq!(found, if listed.iter().any(|n| n == c) { 200 } else { 404 }, "{who} {c}");
+    }
+    listed
+}
+
+/// With `SecurityCubesByRights` (the default) a user reads and writes the
+/// security cubes as `}CubeSecurity` gives, as on the reference server:
+/// `READ` lists and reads one (cells read-only, a write refused `285`),
+/// `WRITE` writes it (a membership written counts at once), `NONE` or no
+/// entry neither lists, finds (`404`), queries (`65`) nor writes (`404`)
+/// it. Element security of the cube's own dimension applies to its rows: an
+/// element at `NONE` is no row (written: `404`), one at `READ` a row read
+/// only (`285`). `DataAdmin` reads every security cube, every row, cells
+/// read-only, whatever its other groups have on them (`NONE`, `WRITE`);
+/// `SecurityAdmin` writes them. Memberships of `ADMIN` stay the
+/// administrators' to give (`63`).
+#[test]
+fn security_cubes_are_read_by_the_rights_cube_security_gives() {
+    let s = served(true);
+    let pair = |w: &str, v: &str, u: u64| (w.to_string(), json!(v), u);
+    assert_eq!(security_listed(&s, "u1"), ["}CubeSecurity", "}ClientGroups"]);
+    assert_eq!(cells(&s, "u1", CUBE_SECURITY).unwrap(), [pair("C", "WRITE", READ_ONLY)]);
+    assert_eq!(cells(&s, "u1", CLIENT_GROUPS).unwrap(), [pair("u1", "G1", PLAIN)]);
+    assert_eq!(cells(&s, "u1", ELEMENT_SECURITY), Err((400, "65".into())));
+    let props = "SELECT {[}ClientProperties].[}ClientProperties].[STATUS]} ON 0, {[}Clients].[}Clients].[u1]} ON 1 FROM [}ClientProperties]";
+    assert_eq!(cells(&s, "u1", props), Err((400, "65".into())));
+    assert_eq!(put(&s, "u1", "}CubeSecurity", &["C", "G2"], json!("READ")), (400, "285".into()));
+    assert_eq!(put(&s, "u1", "}ElementSecurity_A", &["c", "G1"], json!("READ")).0, 404);
+    // WRITE on }ClientGroups: a membership given counts at once.
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "G2"], json!("G2")).0, 204);
+    let groups = names(&s.by("Admin", "GET", "Users('u1')/Groups?$select=Name", Value::Null).body);
+    assert_eq!(groups, ["G1", "G2"]);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "G2"], json!("")).0, 204);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "ADMIN"], json!("ADMIN")), (400, "63".into()));
+
+    // READ on the element security cube: the rows of the elements u1
+    // reads, read-only; WRITE on }CubeSecurity: a right given counts at once.
+    right(&s, "}CubeSecurity", "}ElementSecurity_A", "G1", "READ");
+    right(&s, "}CubeSecurity", "}CubeSecurity", "G1", "WRITE");
+    assert_eq!(security_listed(&s, "u1"), ["}CubeSecurity", "}ClientGroups", "}ElementSecurity_A"]);
+    assert_eq!(
+        cells(&s, "u1", ELEMENT_SECURITY).unwrap(),
+        [pair("Tot", "WRITE", READ_ONLY), pair("a", "WRITE", READ_ONLY), pair("b", "READ", READ_ONLY)]
+    );
+    assert_eq!(cells(&s, "u1", CUBE_SECURITY).unwrap(), [pair("C", "WRITE", PLAIN)]);
+    assert_eq!(put(&s, "u1", "}ElementSecurity_A", &["c", "G1"], json!("READ")).0, 404);
+    assert_eq!(put(&s, "u1", "}ElementSecurity_A", &["a", "G1"], json!("READ")), (400, "285".into()));
+    right(&s, "}ElementSecurity_A", "a", "G2", "READ");
+    assert_eq!(cells(&s, "u2", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]"), Err((400, "65".into())));
+    assert_eq!(put(&s, "u1", "}CubeSecurity", &["C", "G2"], json!("READ")).0, 204);
+    let u2 = cells(&s, "u2", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]").unwrap();
+    assert_eq!(u2, [("a".to_string(), Value::Null, READ_ONLY)]);
+    // WRITE on it: rows of elements at WRITE written, at READ read only.
+    right(&s, "}CubeSecurity", "}ElementSecurity_A", "G1", "WRITE");
+    let rows = cells(&s, "u1", ELEMENT_SECURITY).unwrap();
+    assert_eq!(rows, [pair("Tot", "WRITE", PLAIN), pair("a", "WRITE", PLAIN), pair("b", "READ", READ_ONLY)]);
+    assert_eq!(put(&s, "u1", "}ElementSecurity_A", &["b", "G1"], json!("WRITE")), (400, "285".into()));
+    assert_eq!(put(&s, "u1", "}ElementSecurity_A", &["a", "G2"], json!("READ")).0, 204);
+    // NONE and no entry again.
+    for level in ["NONE", ""] {
+        right(&s, "}CubeSecurity", "}CubeSecurity", "G1", level);
+        assert_eq!(security_listed(&s, "u1"), ["}ClientGroups", "}ElementSecurity_A"], "{level:?}");
+        assert_eq!(cells(&s, "u1", CUBE_SECURITY), Err((400, "65".into())), "{level:?}");
+        assert_eq!(put(&s, "u1", "}CubeSecurity", &["C", "G2"], json!("")).0, 404, "{level:?}");
+    }
+
+    // DataAdmin: every security cube read, every row, read-only (its
+    // other group's NONE on }CubeSecurity and WRITE on the element security
+    // cube changing nothing).
+    let every_row = [
+        pair("Tot", "WRITE", READ_ONLY),
+        pair("a", "WRITE", READ_ONLY),
+        pair("b", "READ", READ_ONLY),
+        pair("c", "NONE", READ_ONLY),
+    ];
+    for who in ["d", "d2"] {
+        assert_eq!(
+            security_listed(&s, who),
+            ["}CubeSecurity", "}ClientGroups", "}ElementSecurity_A", "}ClientProperties"]
+        );
+        assert_eq!(cells(&s, who, CUBE_SECURITY).unwrap(), [pair("C", "WRITE", READ_ONLY)], "{who}");
+        assert_eq!(cells(&s, who, CLIENT_GROUPS).unwrap(), [pair("u1", "G1", READ_ONLY)], "{who}");
+        assert_eq!(cells(&s, who, ELEMENT_SECURITY).unwrap(), every_row, "{who}");
+        assert_eq!(put(&s, who, "}CubeSecurity", &["C", "G2"], json!("READ")), (400, "285".into()), "{who}");
+        assert_eq!(put(&s, who, "}ElementSecurity_A", &["c", "G2"], json!("NONE")), (400, "285".into()), "{who}");
+    }
+    // SecurityAdmin writes them, every row.
+    assert_eq!(cells(&s, "sa", CUBE_SECURITY).unwrap(), [pair("C", "WRITE", PLAIN)]);
+    let rows = cells(&s, "sa", ELEMENT_SECURITY).unwrap();
+    assert_eq!(
+        rows.iter().map(|(r, _, u)| (r.as_str(), *u)).collect::<Vec<_>>(),
+        [("Tot", PLAIN), ("a", PLAIN), ("b", PLAIN), ("c", PLAIN)]
+    );
+    assert_eq!(put(&s, "sa", "}CubeSecurity", &["C", "G2"], json!("READ")).0, 204);
+    assert_eq!(put(&s, "sa", "}ElementSecurity_A", &["c", "G2"], json!("READ")).0, 204);
+}
+
+/// Without `SecurityCubesByRights` only `ADMIN` and `SecurityAdmin` see the
+/// security cubes, whatever `}CubeSecurity` gives on them.
+#[test]
+fn security_cubes_are_the_security_administrators_without_the_setting() {
+    let s = served(false);
+    for who in ["u1", "d", "d2"] {
+        assert_eq!(security_listed(&s, who), Vec::<String>::new(), "{who}");
+        assert_eq!(cells(&s, who, CUBE_SECURITY), Err((400, "65".into())), "{who}");
+    }
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "G2"], json!("G2")).0, 404);
+    assert_eq!(
+        security_listed(&s, "sa"),
+        ["}CubeSecurity", "}ClientGroups", "}ElementSecurity_A", "}ClientProperties"]
+    );
+    assert_eq!(cells(&s, "sa", CUBE_SECURITY).unwrap(), [("C".to_string(), json!("WRITE"), PLAIN)]);
+    assert_eq!(put(&s, "sa", "}CubeSecurity", &["C", "G2"], json!("READ")).0, 204);
+}
+
+/// `DataAdmin` reads and writes every data cube, with or without an entry
+/// (one of its other groups at `READ` or `NONE` changing nothing), every
+/// element and every cell, element and cell security notwithstanding, as
+/// on the reference server; a right a process puts for it on an element is
+/// not written. `SecurityAdmin` lists every data cube and reads it with
+/// every element and no values (cells empty and read-only, a write refused
+/// `67`), in a view and named inside a query of another cube too.
+#[test]
+fn data_admin_and_security_admin_on_data_cubes() {
+    let s = served(true);
+    admin(&s, "POST", "Cubes", cube("C2", &["A", "M"]));
+    for (a, v) in [("a", 1), ("b", 2), ("c", 3)] {
+        admin(&s, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update(a, "v", v));
+        admin(&s, "POST", &format!("Cubes('C2')/{SCHEMA_ALIAS}.Update"), update(a, "v", v * 10));
+    }
+    right(&s, "}CubeSecurity", "C", "G2", "NONE");
+    right(&s, "}CubeSecurity", "C2", "G2", "READ");
+    right(&s, "}ElementSecurity_A", "b", "G2", "READ");
+    right(&s, "}ElementSecurity_A", "c", "G2", "NONE");
+    admin(&s, "POST", "Cubes", cube("}CellSecurity_C", &["A", "M", "}Groups"]));
+    right3(&s, "}CellSecurity_C", ["a", "v", "G2"], "NONE");
+    let q = |c: &str| format!("SELECT {{[M].[M].[v]}} ON 0, {{[A].[A].Members}} ON 1 FROM [{c}]");
+    let row = |r: &str, v: Value, u: u64| (r.to_string(), v, u);
+    for who in ["d", "d2"] {
+        let listed = names(&s.by(who, "GET", "Cubes?$select=Name", Value::Null).body);
+        assert!(listed.iter().any(|n| n == "C") && listed.iter().any(|n| n == "C2"), "{who}: {listed:?}");
+        let seen = cells(&s, who, &q("C")).unwrap();
+        assert_eq!(
+            seen[1..],
+            [row("a", json!(1), PLAIN), row("b", json!(2), PLAIN), row("c", json!(3), PLAIN)],
+            "{who}"
+        );
+        assert_eq!((seen[0].0.as_str(), seen[0].2), ("Tot", PLAIN), "{who}");
+        assert_eq!(cells(&s, who, &q("C2")).unwrap().iter().map(|c| c.2).collect::<Vec<_>>(), [PLAIN; 4], "{who}");
+    }
+    for (cube, a, v) in [("C", "a", 101), ("C", "b", 102), ("C", "c", 103), ("C2", "a", 104)] {
+        assert_eq!(put(&s, "d2", cube, &[a, "v"], json!(v)).0, 204, "{cube} {a}");
+    }
+    let admin_values: Vec<Value> = cells(&s, "Admin", &q("C")).unwrap().into_iter().map(|c| c.1).collect();
+    assert_eq!(admin_values[1..], [json!(101), json!(102), json!(103)]);
+    // (u2, of G2 alone: C not read; C2 read with its elements' security.)
+    assert_eq!(cells(&s, "u2", &q("C")), Err((400, "65".into())));
+    let u2: Vec<String> = cells(&s, "u2", &q("C2")).unwrap().into_iter().map(|c| c.0).collect();
+    assert!(!u2.iter().any(|r| r == "c"), "{u2:?}");
+
+    // SecurityAdmin: listed, every element, no value, read-only, 67.
+    let listed = names(&s.by("sa", "GET", "Cubes?$select=Name", Value::Null).body);
+    assert!(listed.iter().any(|n| n == "C") && listed.iter().any(|n| n == "C2"), "{listed:?}");
+    for c in ["C", "C2"] {
+        let seen = cells(&s, "sa", &q(c)).unwrap();
+        assert_eq!(seen, ["Tot", "a", "b", "c"].map(|r| row(r, Value::Null, READ_ONLY)), "{c}");
+    }
+    assert_eq!(put(&s, "sa", "C", &["a", "v"], json!(5)), (400, "67".into()));
+    admin(
+        &s,
+        "POST",
+        "Cubes('C')/Views",
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "Name": "V", "MDX": "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]" }),
+    );
+    let views = names(&s.by("sa", "GET", "Cubes('C')/Views?$select=Name", Value::Null).body);
+    assert_eq!(views, ["V"]);
+    let v = s.by(
+        "sa",
+        "POST",
+        &format!("Cubes('C')/Views('V')/{SCHEMA_ALIAS}.Execute?$expand=Cells($select=Value,Updateable)"),
+        Value::Null,
+    );
+    assert_eq!(v.status, 201, "{}", v.text);
+    assert_eq!(v.body["Cells"][0]["Value"], Value::Null);
+    assert_eq!(v.body["Cells"][0]["Updateable"], READ_ONLY);
+    let named = "WITH MEMBER [M].[M].[x] AS [C2].([M].[M].[v]) SELECT {[M].[M].[v],[M].[M].[x]} ON 0, {[A].[A].[a]} ON 1 FROM [C]";
+    let seen: Vec<Value> = cells(&s, "sa", named).unwrap().into_iter().map(|c| c.1).collect();
+    assert_eq!(seen, [Value::Null, Value::Null]);
+    let seen: Vec<Value> = cells(&s, "d", named).unwrap().into_iter().map(|c| c.1).collect();
+    assert_eq!(seen, [json!(101), json!(104)]);
+
+    // A process putting element rights for the administrators' groups
+    // writes none.
+    let prolog = "ElementSecurityPut('NONE','A','a','DataAdmin');ElementSecurityPut('NONE','A','a','SecurityAdmin');";
+    let r = admin(&s, "POST", "ExecuteProcessWithReturn", json!({ "Process": { "PrologProcedure": prolog } }));
+    assert_eq!(r.body["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{}", r.text);
+    let q = "SELECT {[}Groups].[}Groups].[DataAdmin],[}Groups].[}Groups].[SecurityAdmin]} ON 0, {[A].[A].[a]} ON 1 FROM [}ElementSecurity_A]";
+    let stored: Vec<Value> = cells(&s, "Admin", q).unwrap().into_iter().map(|c| c.1).collect();
+    assert_eq!(stored, [json!(""), json!("")]);
+}
+
+/// Gives a right in a security cube of three dimensions (as the administrator).
+fn right3(s: &Server, cube: &str, tuple: [&str; 3], level: &str) {
+    admin(
+        s,
+        "POST",
+        &format!("Cubes('{}')/{SCHEMA_ALIAS}.Update", cube.replace('}', "%7D")),
+        json!({ "Cells": [{ "Tuple": tuple }], "Value": level }),
+    );
+}
+
+/// The rights of the built-in groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,
+/// `OperationsAdmin`) in the cubes of group rights take no value, from
+/// anyone, as on the reference server: the update action and a cellset's
+/// `PATCH` refuse it as a string cell (`285`, a blank too), a process's
+/// `CellPutS` is a minor error ("Cell type is consolidated"), and
+/// `ElementSecurityPut` for one of them writes nothing; a right of any
+/// other group is written as before. So `SecurityAdmin` given `READ` on a
+/// cube still reads it masked.
+#[test]
+fn the_built_in_groups_rights_take_no_value() {
+    let s = served(true);
+    admin(&s, "POST", "Processes", json!({ "Name": "P" }));
+    admin(
+        &s,
+        "POST",
+        "Cubes",
+        json!({ "Name": "}ProcessSecurity", "Dimensions@odata.bind": ["Dimensions('}Processes')", "Dimensions('}Groups')"] }),
+    );
+    for g in ["ADMIN", "DataAdmin", "SecurityAdmin", "OperationsAdmin"] {
+        for v in ["READ", ""] {
+            assert_eq!(put(&s, "Admin", "}CubeSecurity", &["C", g], json!(v)), (400, "285".into()), "{g} {v:?}");
+        }
+        assert_eq!(put(&s, "Admin", "}ElementSecurity_A", &["a", g], json!("READ")), (400, "285".into()), "{g}");
+        assert_eq!(put(&s, "Admin", "}ProcessSecurity", &["P", g], json!("READ")), (400, "285".into()), "{g}");
+    }
+    assert_eq!(put(&s, "sa", "}CubeSecurity", &["C", "SecurityAdmin"], json!("READ")), (400, "285".into()));
+    assert_eq!(put(&s, "Admin", "}ProcessSecurity", &["P", "G1"], json!("READ")).0, 204);
+    // A cellset's PATCH.
+    let r = s.by(
+        "Admin",
+        "POST",
+        "ExecuteMDX",
+        json!({ "MDX": "SELECT {[}Groups].[}Groups].[SecurityAdmin]} ON 0, {[}Cubes].[}Cubes].[C]} ON 1 FROM [}CubeSecurity]" }),
+    );
+    let id = r.body["ID"].as_str().unwrap().to_string();
+    let p = s.by("Admin", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": "READ" }]));
+    assert_eq!((p.status, p.body["error"]["code"].as_str()), (400, Some("285")), "{}", p.text);
+    // A process.
+    let prolog = "CellPutS('READ','}CubeSecurity','C','SecurityAdmin');CellPutS('READ','}CubeSecurity','C','G2');\
+                  ElementSecurityPut('READ','A','b','ADMIN');ElementSecurityPut('READ','A','b','OperationsAdmin');";
+    let r = admin(&s, "POST", "ExecuteProcessWithReturn", json!({ "Process": { "PrologProcedure": prolog } }));
+    assert_eq!(r.body["ProcessExecuteStatusCode"], "HasMinorErrors", "{}", r.text);
+    let builtin = "{[}Groups].[}Groups].[ADMIN],[}Groups].[}Groups].[DataAdmin],[}Groups].[}Groups].[SecurityAdmin],[}Groups].[}Groups].[OperationsAdmin]}";
+    let stored = |q: String| -> Vec<Value> { cells(&s, "Admin", &q).unwrap().into_iter().map(|c| c.1).collect() };
+    assert_eq!(
+        stored(format!("SELECT {builtin} ON 0, {{[}}Cubes].[}}Cubes].[C]}} ON 1 FROM [}}CubeSecurity]")),
+        vec![json!(""); 4]
+    );
+    assert_eq!(
+        stored(format!("SELECT {builtin} ON 0, {{[A].[A].[a],[A].[A].[b]}} ON 1 FROM [}}ElementSecurity_A]")),
+        vec![json!(""); 8]
+    );
+    let g2 = "SELECT {[}Groups].[}Groups].[G2]} ON 0, {[}Cubes].[}Cubes].[C]} ON 1 FROM [}CubeSecurity]";
+    assert_eq!(stored(g2.into()), [json!("READ")]);
+    // SecurityAdmin: C still masked.
+    let seen = cells(&s, "sa", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]").unwrap();
+    assert_eq!(seen, [("a".to_string(), Value::Null, READ_ONLY)]);
+}
+
+/// A write by `SecurityAdmin` to a cube it reads masked is refused `67`
+/// before the value is looked at (a value its picklist refuses, a string
+/// to a numeric leaf), in a sandbox too, and by a cellset's `PATCH`; a
+/// `PATCH` of a cell of a cube read but not written is refused `188` (the
+/// update action: `144`, or `285` on a security cube), as on the
+/// reference server.
+#[test]
+fn writes_to_a_cube_read_masked_or_read_only_are_refused_first() {
+    let s = served(true);
+    admin(
+        &s,
+        "POST",
+        "Dimensions('M')/Hierarchies('M')/ElementAttributes",
+        json!({ "Name": "Picklist", "Type": "String" }),
+    );
+    let attr = format!("Cubes('%7DElementAttributes_M')/{SCHEMA_ALIAS}.Update");
+    admin(&s, "POST", &attr, json!({ "Cells": [{ "Tuple": ["v", "Picklist"] }], "Value": "static:x:y" }));
+    assert_eq!(put(&s, "Admin", "C", &["a", "v"], json!(5)), (400, "243".into()));
+    for v in [json!(5), json!("x")] {
+        assert_eq!(put(&s, "sa", "C", &["a", "v"], v.clone()), (400, "67".into()), "{v}");
+    }
+    let sb = s.by("sa", "POST", "Sandboxes", json!({ "Name": "sb" }));
+    assert_eq!(sb.status, 201, "{}", sb.text);
+    let r = s.by(
+        "sa",
+        "POST",
+        &format!("Cubes('C')/{SCHEMA_ALIAS}.Update?!sandbox=sb"),
+        json!({ "Cells": [{ "Tuple": ["a", "v"] }], "Value": 5 }),
+    );
+    assert_eq!((r.status, r.body["error"]["code"].as_str()), (400, Some("67")), "{}", r.text);
+    let patch = |who: &str, q: &str, v: Value| {
+        let r = s.by(who, "POST", "ExecuteMDX", json!({ "MDX": q }));
+        assert_eq!(r.status, 201, "{}", r.text);
+        let id = r.body["ID"].as_str().unwrap().to_string();
+        let p = s.by(who, "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": v }]));
+        (p.status, p.body["error"]["code"].as_str().unwrap_or("").to_string())
+    };
+    let c = "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]";
+    assert_eq!(patch("sa", c, json!(5)), (400, "67".into()));
+    // READ: 188 by a PATCH, on a data cube and a security cube alike.
+    right(&s, "}CubeSecurity", "C", "G2", "READ");
+    right(&s, "}ElementSecurity_A", "a", "G2", "WRITE");
+    admin(&s, "POST", &attr, json!({ "Cells": [{ "Tuple": ["v", "Picklist"] }], "Value": "" }));
+    assert_eq!(patch("u2", c, json!(5)), (400, "188".into()));
+    assert_eq!(put(&s, "u2", "C", &["a", "v"], json!(5)), (400, "144".into()));
+    let groups = "SELECT {[}Groups].[}Groups].[G2]} ON 0, {[}Clients].[}Clients].[u1]} ON 1 FROM [}ClientGroups]";
+    right(&s, "}CubeSecurity", "}ClientGroups", "G1", "READ");
+    assert_eq!(patch("u1", groups, json!("G2")), (400, "188".into()));
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["u1", "G2"], json!("G2")), (400, "285".into()));
+    // WRITE: written.
+    right(&s, "}CubeSecurity", "}ClientGroups", "G1", "WRITE");
+    assert_eq!(patch("u1", groups, json!("G2")), (204, String::new()));
+}
+
+/// `SecurityAdmin` reads every cube but the security cubes masked and
+/// writes none of them (`67`), whatever its other groups have on them
+/// (`READ`, `WRITE`), a data cube and an attribute cube alike, as on the
+/// reference server (where such a user is made by writing the membership
+/// as a cell).
+#[test]
+fn security_admin_is_masked_whatever_its_other_groups_have() {
+    let s = served(true);
+    admin(&s, "POST", "Dimensions('M')/Hierarchies('M')/ElementAttributes", json!({ "Name": "Cap", "Type": "String" }));
+    let attr = format!("Cubes('%7DElementAttributes_M')/{SCHEMA_ALIAS}.Update");
+    admin(&s, "POST", &attr, json!({ "Cells": [{ "Tuple": ["v", "Cap"] }], "Value": "capv" }));
+    right(&s, "}CubeSecurity", "}ElementAttributes_M", "G1", "WRITE");
+    admin(&s, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update("a", "v", 7));
+    right(&s, "}ClientGroups", "u1", "SecurityAdmin", "SecurityAdmin");
+    let groups = names(&s.by("Admin", "GET", "Users('u1')/Groups?$select=Name", Value::Null).body);
+    assert_eq!(groups, ["SecurityAdmin", "G1"]);
+    // (G1: WRITE on C and on the attribute cube.)
+    let c = cells(&s, "u1", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]").unwrap();
+    assert_eq!(c, [("a".to_string(), Value::Null, READ_ONLY)]);
+    assert_eq!(put(&s, "u1", "C", &["a", "v"], json!(9)), (400, "67".into()));
+    let q = "SELECT {[}ElementAttributes_M].[}ElementAttributes_M].[Cap]} ON 0, {[M].[M].[v]} ON 1 FROM [}ElementAttributes_M]";
+    assert_eq!(cells(&s, "u1", q).unwrap(), [("v".to_string(), Value::Null, READ_ONLY)]);
+    assert_eq!(put(&s, "u1", "}ElementAttributes_M", &["v", "Cap"], json!("capw")), (400, "67".into()));
+    // Out of SecurityAdmin: G1's rights again.
+    right(&s, "}ClientGroups", "u1", "SecurityAdmin", "");
+    assert_eq!(put(&s, "u1", "C", &["a", "v"], json!(9)).0, 204);
+    assert_eq!(put(&s, "u1", "}ElementAttributes_M", &["v", "Cap"], json!("capw")).0, 204);
+}
+
+/// A cellset of one cell queried as `who`, its cell written by a `PATCH`:
+/// the status and the error code if any.
+fn patch_one(s: &Server, who: &str, q: &str, v: Value) -> (u16, String) {
+    let r = s.by(who, "POST", "ExecuteMDX", json!({ "MDX": q }));
+    assert_eq!(r.status, 201, "{}", r.text);
+    let id = r.body["ID"].as_str().unwrap().to_string();
+    let p = s.by(who, "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": v }]));
+    (p.status, p.body["error"]["code"].as_str().unwrap_or("").to_string())
+}
+
+/// A user in both `DataAdmin` and `SecurityAdmin` is a security
+/// administrator first, as on the reference server (where such a user is
+/// made by a process's `AssignClientToGroup`): data cubes and attribute
+/// cubes read masked (cells empty and read-only, writes refused `67`),
+/// every element shown, the security cubes written.
+#[test]
+fn a_data_administrator_also_in_security_admin_reads_data_masked() {
+    let s = served(true);
+    admin(&s, "POST", "Dimensions('M')/Hierarchies('M')/ElementAttributes", json!({ "Name": "Cap", "Type": "String" }));
+    let attr = format!("Cubes('%7DElementAttributes_M')/{SCHEMA_ALIAS}.Update");
+    admin(&s, "POST", &attr, json!({ "Cells": [{ "Tuple": ["v", "Cap"] }], "Value": "capv" }));
+    admin(&s, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update("a", "v", 7));
+    right(&s, "}ClientGroups", "d", "SecurityAdmin", "SecurityAdmin");
+    let groups = names(&s.by("Admin", "GET", "Users('d')/Groups?$select=Name", Value::Null).body);
+    assert_eq!(groups, ["DataAdmin", "SecurityAdmin"]);
+    let c = cells(&s, "d", "SELECT {[M].[M].[v]} ON 0, {[A].[A].Members} ON 1 FROM [C]").unwrap();
+    assert_eq!(c, ["Tot", "a", "b", "c"].map(|r| (r.to_string(), Value::Null, READ_ONLY)));
+    assert_eq!(put(&s, "d", "C", &["a", "v"], json!(9)), (400, "67".into()));
+    assert_eq!(
+        patch_one(&s, "d", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]", json!(9)),
+        (400, "67".into())
+    );
+    let q = "SELECT {[}ElementAttributes_M].[}ElementAttributes_M].[Cap]} ON 0, {[M].[M].[v]} ON 1 FROM [}ElementAttributes_M]";
+    assert_eq!(cells(&s, "d", q).unwrap(), [("v".to_string(), Value::Null, READ_ONLY)]);
+    assert_eq!(put(&s, "d", "}ElementAttributes_M", &["v", "Cap"], json!("capw")), (400, "67".into()));
+    assert_eq!(cells(&s, "d", CLIENT_GROUPS).unwrap(), [("u1".to_string(), json!("G1"), PLAIN)]);
+    let c = cells(&s, "Admin", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]").unwrap();
+    assert_eq!(c[0].1, json!(7));
+    // Out of SecurityAdmin: DataAdmin's again.
+    right(&s, "}ClientGroups", "d", "SecurityAdmin", "");
+    assert_eq!(put(&s, "d", "C", &["a", "v"], json!(9)).0, 204);
+}
+
+/// What refuses a write to a cell of a control cube a user reads but may
+/// not write, as on the reference server: the update action, a number of
+/// a cube read but not written (`}ClientProperties`) `144`, but a number of
+/// an attribute cube and any string `285`, and an element read but not
+/// written `285`; a cellset's `PATCH` of a cell with an element read but
+/// not written `149` (an attribute cube's numbers and strings, a security
+/// cube's rows alike).
+#[test]
+fn writes_to_control_cube_cells_read_only_are_refused_as_on_the_reference_server() {
+    let s = served(true);
+    for (name, kind) in [("Num", "Numeric"), ("Txt", "String")] {
+        admin(&s, "POST", "Dimensions('A')/Hierarchies('A')/ElementAttributes", json!({ "Name": name, "Type": kind }));
+    }
+    // (G1: WRITE on the attribute cube, written when it was made; elements
+    // a WRITE, b READ.)
+    assert_eq!(put(&s, "u1", "}ElementAttributes_A", &["a", "Num"], json!(1)).0, 204);
+    assert_eq!(put(&s, "u1", "}ElementAttributes_A", &["b", "Num"], json!(1)), (400, "285".into()));
+    assert_eq!(put(&s, "u1", "}ElementAttributes_A", &["b", "Txt"], json!("x")), (400, "285".into()));
+    let attr = |e: &str, a: &str| {
+        format!("SELECT {{[}}ElementAttributes_A].[}}ElementAttributes_A].[{a}]}} ON 0, {{[A].[A].[{e}]}} ON 1 FROM [}}ElementAttributes_A]")
+    };
+    assert_eq!(patch_one(&s, "u1", &attr("b", "Num"), json!(2)), (400, "149".into()));
+    assert_eq!(patch_one(&s, "u1", &attr("b", "Txt"), json!("x")), (400, "149".into()));
+    assert_eq!(patch_one(&s, "u1", &attr("a", "Txt"), json!("x")), (204, String::new()));
+    right(&s, "}CubeSecurity", "}ElementSecurity_A", "G1", "WRITE");
+    let row_b = "SELECT {[}Groups].[}Groups].[G2]} ON 0, {[A].[A].[b]} ON 1 FROM [}ElementSecurity_A]";
+    assert_eq!(patch_one(&s, "u1", row_b, json!("READ")), (400, "149".into()));
+    assert_eq!(put(&s, "u1", "}ElementSecurity_A", &["b", "G2"], json!("READ")), (400, "285".into()));
+    // The attribute cube read but not written: numbers and strings 285.
+    right(&s, "}CubeSecurity", "}ElementAttributes_A", "G1", "READ");
+    assert_eq!(put(&s, "u1", "}ElementAttributes_A", &["a", "Num"], json!(3)), (400, "285".into()));
+    assert_eq!(put(&s, "u1", "}ElementAttributes_A", &["a", "Txt"], json!("y")), (400, "285".into()));
+    assert_eq!(patch_one(&s, "u1", &attr("a", "Num"), json!(3)), (400, "188".into()));
+    // }ClientProperties read but not written: a number 144, a string 285
+    // (DataAdmin, reading every security cube, alike).
+    right(&s, "}CubeSecurity", "}ClientProperties", "G1", "READ");
+    for who in ["u1", "d"] {
+        assert_eq!(put(&s, who, "}ClientProperties", &["u1", "MaximumPorts"], json!(3)), (400, "144".into()), "{who}");
+        assert_eq!(put(&s, who, "}ClientProperties", &["u1", "UniqueID"], json!("x")), (400, "285".into()), "{who}");
+    }
+    right(&s, "}CubeSecurity", "}ClientProperties", "G1", "WRITE");
+    assert_eq!(put(&s, "u1", "}ClientProperties", &["u1", "MaximumPorts"], json!(3)).0, 204);
+}

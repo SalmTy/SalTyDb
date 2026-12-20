@@ -128,7 +128,7 @@ pub fn with_stack_of<R>(room: usize, size: usize, f: impl FnOnce() -> R) -> R {
 
 pub use checkpoint::{snapshot_files, snapshot_stream_manifest, snapshot_stream_parts, SNAPSHOT_STREAM_HEAD};
 pub use config::{
-    ClusterMembership, ClusterRole, DatabaseConfig, HostSettings, MemberNode, PasswordRules, ShardingConfig,
+    ClusterMembership, ClusterRole, DatabaseConfig, HostSettings, MemberNode, SecurityRules, ShardingConfig,
 };
 pub use cube::{CellKind, Cube};
 pub use database::{

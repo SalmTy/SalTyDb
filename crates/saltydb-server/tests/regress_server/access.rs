@@ -528,14 +528,14 @@ fn dynamic_subset_materialization_respects_cube_cell_and_element_security() {
     assert_eq!(elems, vec!["a"]);
 }
 
-/// A public dynamic subset made a list by a data administrator under
-/// element security (by `DELETE` of one of its elements, or by binding
-/// elements to it) keeps the members that administrator cannot see: the
-/// subset is shared, and they were dropped for everyone. A cell its
-/// expression reads through an element hidden from the administrator is
-/// still empty to it: the list tells nothing of that cell.
+/// A public dynamic subset made a list by a data administrator (by
+/// `DELETE` of one of its elements, or by binding elements to it) keeps
+/// every member: element security does not reach `DataAdmin`, its other
+/// groups' rights notwithstanding, as on the reference server, so the
+/// administrator sees and keeps them all, and its expression reads the
+/// cells of elements those groups may not read.
 #[test]
-fn a_public_subset_made_a_list_keeps_the_members_its_writer_cannot_see() {
+fn a_public_subset_made_a_list_by_a_data_administrator_keeps_every_member() {
     let s = guarded();
     add_user(&s, "da", &["DataAdmin", "G1"]);
     admin(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("b", "v", 555));
@@ -558,12 +558,12 @@ fn a_public_subset_made_a_list_keeps_the_members_its_writer_cannot_see() {
     let del = s.by("da", "DELETE", &format!("{h}/Subsets('by delete')/Elements('c')"), Value::Null);
     assert_eq!(del.status, 204, "{}", del.text);
     let without_c: Vec<String> = every.iter().filter(|e| *e != "c").cloned().collect();
-    assert_eq!(names("Admin", "by delete"), without_c, "the members da cannot see stay");
-    assert!(!names("da", "by delete").iter().any(|e| e == "b"), "da is still not sent b");
+    assert_eq!(names("Admin", "by delete"), without_c, "every other member stays");
+    assert_eq!(names("da", "by delete"), without_c, "da sees b");
 
     let bind = s.by("da", "PATCH", &format!("{h}/Subsets('by bind')"), json!({ "Elements@odata.bind": [] }));
     assert_eq!(bind.status, 200, "{}", bind.text);
-    assert_eq!(names("Admin", "by bind"), every, "the members da cannot see stay");
+    assert_eq!(names("Admin", "by bind"), every, "every member stays");
 
     admin(
         &s,
@@ -574,7 +574,7 @@ fn a_public_subset_made_a_list_keeps_the_members_its_writer_cannot_see() {
     assert_eq!(names("Admin", "probe"), ["a"]);
     let bind = s.by("da", "PATCH", &format!("{h}/Subsets('probe')"), json!({ "Elements@odata.bind": [] }));
     assert_eq!(bind.status, 200, "{}", bind.text);
-    assert_eq!(names("Admin", "probe"), Vec::<String>::new(), "b's cell is empty to da");
+    assert_eq!(names("Admin", "probe"), ["a"], "b's cell is read by da");
 }
 
 /// A document upload (`Contents('Blobs')/Contents('<id>')/Content`) is
@@ -1033,9 +1033,9 @@ fn read_names(s: &Server, who: &str) -> Vec<&'static str> {
 /// shown no picklist of C's cells. `READ` given (the cubes are listed in
 /// `}Cubes`: no element to add) opens them. Attribute values stay readable
 /// without a right, through the elements and by `Properties`. `DataAdmin`
-/// writes the picklists and attributes without an entry and reads no
-/// security cube; `SecurityAdmin` writes the security cubes and lists the
-/// others, their values masked.
+/// writes the picklists and attributes without an entry and reads the
+/// security cubes (`Security.SecurityCubesByRights`); `SecurityAdmin`
+/// writes the security cubes and lists the others, their values masked.
 #[test]
 fn control_cubes_are_read_only_by_the_groups_given_a_right() {
     let s = control_model();
@@ -1104,7 +1104,11 @@ fn control_cubes_are_read_only_by_the_groups_given_a_right() {
     let d = reads(&s, "d");
     assert_eq!(
         d.iter().map(|(c, v, u)| (*c, v.clone(), json!(u))).collect::<Vec<_>>(),
-        [("}PickList_C", json!("static:k:l"), plain.clone()), ("}ElementAttributes_A", json!("capA"), plain.clone()),]
+        [
+            ("}PickList_C", json!("static:k:l"), plain.clone()),
+            ("}ElementAttributes_A", json!("capA"), plain.clone()),
+            ("}CubeSecurity", json!("WRITE"), read_only.clone()),
+        ]
     );
     let sa = reads(&s, "sa");
     assert_eq!(
@@ -1117,12 +1121,18 @@ fn control_cubes_are_read_only_by_the_groups_given_a_right() {
     );
     let e = s.by("sa", "GET", "Dimensions('A')/Hierarchies('A')/Elements('a')?$select=Attributes", Value::Null);
     assert_eq!(e.body["Attributes"]["Cap"], "capA", "{}", e.text);
-    // A security administrator who reads C (G3): the attribute cube named
-    // in a query of C reads empty, its values by `Properties` do not.
+    // A security administrator whose other group (G3) reads C: C is read
+    // masked all the same, as on the reference server, so the attribute
+    // cube named in a query of C and its values by `Properties` read
+    // empty there; the element still shows its attribute.
     add_user(&s, "sa3", &["SecurityAdmin", "G3"]);
     let n = named("sa3");
     assert_eq!((n.status, &n.body["Cells"][0]["Value"]), (201, &Value::Null), "{}", n.text);
-    attributes_read("sa3");
+    let e = s.by("sa3", "GET", "Dimensions('A')/Hierarchies('A')/Elements('a')?$select=Attributes", Value::Null);
+    assert_eq!(e.body["Attributes"]["Cap"], "capA", "{}", e.text);
+    let q = "WITH MEMBER [M].[M].[x] AS [A].[A].CurrentMember.Properties(\"Cap\") \
+             SELECT {[M].[M].[x]} ON 0, {[A].[A].[a]} ON 1 FROM [C]";
+    assert_eq!(read_as(&s, "sa3", q).body["Cells"][0]["Value"], Value::Null);
     // (Nor the picklists of a control cube read masked.)
     assert!(!has_picklist("sa3"));
     assert_eq!(read_names(&s, "Admin"), ["}PickList_C", "}ElementAttributes_A", "}CubeSecurity"]);
@@ -1131,8 +1141,9 @@ fn control_cubes_are_read_only_by_the_groups_given_a_right() {
 /// Control cubes are written as on the reference server: by a group with
 /// `WRITE` on them (the right written when an attribute cube is made lets
 /// its groups write attributes), by `DataAdmin` without an entry; not with
-/// `READ`, nor by `SecurityAdmin` without an entry (`67`), who writes the
-/// security cubes; nor by a user who may not read the cube (`404`).
+/// `READ` (`285`, as a string cell read only), nor by `SecurityAdmin`
+/// without an entry (`67`), who writes the security cubes; nor by a user
+/// who may not read the cube (`404`).
 #[test]
 fn control_cubes_are_written_by_the_groups_given_write_and_by_data_admin() {
     let s = control_model();
@@ -1145,7 +1156,7 @@ fn control_cubes_are_written_by_the_groups_given_write_and_by_data_admin() {
     // (A cube the user may not read is not found.)
     put_as(&s, "u3", "}ElementAttributes_A", &["b", "Cap"], "capX", 404);
     let r = put_as(&s, "u1", "}PickList_C", &["b", "v", "Value"], "static:x:y", 400);
-    assert_eq!(r.body["error"]["code"], "67", "{}", r.text);
+    assert_eq!(r.body["error"]["code"], "285", "{}", r.text);
     right(&s, "}CubeSecurity", "}PickList_C", "G1", "WRITE");
     put_as(&s, "u1", "}PickList_C", &["b", "v", "Value"], "static:x:y", 204);
     put_as(&s, "d", "}ElementAttributes_A", &["b", "Cap"], "capD", 204);

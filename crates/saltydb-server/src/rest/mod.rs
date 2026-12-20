@@ -484,6 +484,18 @@ pub(crate) fn read_only_user(model: &Model, user: &str) -> bool {
 }
 
 pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, ops: &[Op]) -> saltydb_core::Result<()> {
+    // The rights of the built-in groups in the cubes of group rights take
+    // no value, from anyone: a string cell refused, as on the reference
+    // server.
+    for op in ops {
+        if let Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } = op {
+            if saltydb_core::security::is_group_rights_cube(cube)
+                && cells.iter().any(|c| saltydb_core::security::fixed_group_right(model, cube, &c.coords))
+            {
+                return Err(denied("285", "StringCellUpdateError"));
+            }
+        }
+    }
     if p.admin {
         return Ok(());
     }
@@ -491,7 +503,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     // they are when it acts as another user: who is one, an administrator's
     // password, tokens and account are an administrator's to change. (A
     // security administrator made itself one otherwise.)
-    use saltydb_core::security::{Principal, ADMIN, CLIENT_GROUPS, GROUPS};
+    use saltydb_core::security::{Principal, ADMIN};
     let is_admin = |user: &str| Principal::for_user(model, user).is_some_and(|u| u.admin);
     let admins_only = || denied("63", "ObjectSecurityNoAdminRights");
     // A publish: as the writes and the discard it needs rights for.
@@ -508,36 +520,17 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
         }
         match op {
             Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } => {
-                if cube.starts_with('}') && !saltydb_core::security::is_security_cube(cube) {
-                    // Attributes, picklists, properties: as `}CubeSecurity`
-                    // gives (the rights written when the cube was made among
-                    // them), `DataAdmin` without an entry; never
-                    // `SecurityAdmin` without one, as on the reference server.
-                    let c = model.cube(cube)?;
-                    if read_only_user(model, &p.user) {
-                        return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
-                    }
-                    if !p.cube_level(model, c.name()).can_write() {
-                        return Err(denied("67", "ObjectSecurityNoWriteRights"));
-                    }
-                } else if cube.starts_with('}') {
-                    if !p.can_manage_security() {
-                        return Err(denied("63", "ObjectSecurityNoAdminRights"));
-                    }
-                    // (Memberships written as cells: the same.)
-                    if cube.eq_ignore_ascii_case(CLIENT_GROUPS) {
-                        let admins = model
-                            .dimension(GROUPS)
-                            .ok()
-                            .and_then(|g| g.default_hierarchy().and_then(|h| g.lookup_in(h, ADMIN).ok()));
-                        if admins.is_some_and(|a| cells.iter().any(|c| c.coords.get(1) == Some(&a))) {
-                            return Err(admins_only());
-                        }
-                    }
+                if cube.starts_with('}') {
+                    writes::check_control_cube_write(model, p, cube, cells)?;
                 } else {
                     let c = model.cube(cube)?;
                     if read_only_user(model, &p.user) {
                         return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+                    }
+                    // (A cube read masked: as a control cube's, as on the
+                    // reference server.)
+                    if p.masks_values(model, c.name()) {
+                        return Err(denied("67", "ObjectSecurityNoWriteRights"));
                     }
                     if !p.cube_level(model, c.name()).can_write() {
                         return Err(denied("144", "No write access to the cube."));

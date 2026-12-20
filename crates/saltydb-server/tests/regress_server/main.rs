@@ -24,6 +24,7 @@ mod requests;
 mod runs;
 mod sandboxes;
 mod schema;
+mod security_cubes;
 mod sessions;
 mod updateable;
 
