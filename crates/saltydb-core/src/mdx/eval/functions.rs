@@ -1959,18 +1959,8 @@ impl<'a> Evaluator<'a> {
                     _ => return Err(err(format!("{}SubsetToSet() expects a hierarchy", crate::compat::NAME_PREFIX))),
                 };
                 let name = Self::text(&self.eval_scalar(&args[1], ctx)?);
-                // A scope argument: "PUBLIC" takes the public subset alone
-                // (a public view's named subsets); otherwise the user's
-                // session or private subset of the name comes first.
-                let public = match args.get(2) {
-                    Some(a) => Self::text(&self.eval_scalar(a, ctx)?).eq_ignore_ascii_case("public"),
-                    None => false,
-                };
-                let subset = match public {
-                    true => self.h(h).subset(&name).cloned(),
-                    false => self.find_subset(h, &name),
-                }
-                .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+                // (Its scope argument: see `scoped_subset`.)
+                let subset = self.scoped_subset(h, &name, args.get(2), ctx)?;
                 V::Set(self.subset_set(h, &subset, limit)?)
             }
             Func::ExtSubsetall => {
