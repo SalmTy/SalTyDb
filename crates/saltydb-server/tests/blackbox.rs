@@ -594,6 +594,7 @@ scenarios! {
     s47_tie_paths => "47_tie_paths.json",
     s48_tie_leaves => "48_tie_leaves.json",
     s49_tie_rule_hierarchies => "49_tie_rule_hierarchies.json",
+    s50_display_info => "50_display_info.json",
 }
 
 /// Every scenario file has its tests: a file added to the folder without a

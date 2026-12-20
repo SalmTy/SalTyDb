@@ -209,6 +209,58 @@ impl<'a> Evaluator<'a> {
         order
     }
 
+    /// `hier_order`, kept for the rest of the query.
+    pub(super) fn hier_order_kept(&mut self, h: u16) -> Arc<HashMap<ElementId, usize>> {
+        if let Some(ord) = self.hier_orders.get(&h) {
+            return ord.clone();
+        }
+        let ord = Arc::new(self.hier_order(h));
+        self.hier_orders.insert(h, ord.clone());
+        ord
+    }
+
+    /// Hierarchize of a set holding members reached under a second parent:
+    /// each member stands under the parent it was reached through (its
+    /// first parent otherwise), by its place among its parent's children
+    /// at every step from its root; with `post`, below its descendants.
+    /// Tuples at the same place keep their order. Calculated members come
+    /// last.
+    pub(super) fn hierarchize_by_paths(&self, set: Vec<Tuple>, post: bool) -> Vec<Tuple> {
+        let path = |m: Mem| -> Vec<usize> {
+            let h = self.h(m.h);
+            let mut out = Vec::new();
+            let mut at = m;
+            loop {
+                let e = match at.id {
+                    MId::Element(e) => e,
+                    MId::Calc(c) => return vec![usize::MAX - 1_000_000 + c as usize],
+                };
+                match self.parent(at) {
+                    Some(p @ Mem { id: MId::Element(pe), .. }) => {
+                        out.push(h.children(pe).iter().position(|(c, _)| *c == e).unwrap_or(usize::MAX));
+                        at = p;
+                    }
+                    _ => {
+                        out.push(h.roots().position(|r| r == e).unwrap_or(usize::MAX));
+                        break;
+                    }
+                }
+            }
+            out.reverse();
+            out
+        };
+        let cmp = |a: &Vec<usize>, b: &Vec<usize>| -> std::cmp::Ordering {
+            let n = a.len().min(b.len());
+            a[..n].cmp(&b[..n]).then_with(|| if post { b.len().cmp(&a.len()) } else { a.len().cmp(&b.len()) })
+        };
+        let mut keyed: Vec<(Vec<Vec<usize>>, Tuple)> =
+            set.into_iter().map(|t| (t.iter().map(|m| path(*m)).collect(), t)).collect();
+        keyed.sort_by(|(a, _), (b, _)| {
+            a.iter().zip(b).map(|(x, y)| cmp(x, y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        keyed.into_iter().map(|(_, t)| t).collect()
+    }
+
     /// (`upto`: no more members than this are wanted.)
     pub(super) fn descendants(&self, m: Mem, flag: &str, target_depth: Option<u32>, upto: usize) -> Vec<Mem> {
         let base = self.mdepth(m);
