@@ -1,0 +1,3681 @@
+{
+  "description": "DisplayInfo and DisplayInfoAbove over more axis shapes: three-hierarchy crossjoins with the middle hierarchy drilled and outer members repeated, GENERATE, a consolidated element and a leaf with a second parent one level deeper than the first, HIERARCHIZE of an upward chain, ORDER with BDESC over three hierarchies, zero suppression on both axes, UNION with ALL, a calculated member in the middle hierarchy, a third axis, tuples paged with $skip and $top, and an MDX view executed. Expected outputs are captured from the reference server.",
+  "oracle": "reference",
+  "steps": [
+    {
+      "name": "dimension zdwA",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zdwA",
+        "Hierarchies": [
+          {
+            "Name": "zdwA",
+            "Elements": [
+              {
+                "Name": "W",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "X1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Y1",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "z1"
+              },
+              {
+                "Name": "z2"
+              },
+              {
+                "Name": "Y2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "z3"
+              },
+              {
+                "Name": "z4"
+              },
+              {
+                "Name": "X2",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "Y3",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "z5"
+              },
+              {
+                "Name": "z6"
+              },
+              {
+                "Name": "U",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "V",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "L"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "W",
+                "ComponentName": "X1"
+              },
+              {
+                "ParentName": "W",
+                "ComponentName": "X2"
+              },
+              {
+                "ParentName": "X1",
+                "ComponentName": "Y1"
+              },
+              {
+                "ParentName": "X1",
+                "ComponentName": "Y2"
+              },
+              {
+                "ParentName": "Y1",
+                "ComponentName": "z1"
+              },
+              {
+                "ParentName": "Y1",
+                "ComponentName": "z2"
+              },
+              {
+                "ParentName": "Y2",
+                "ComponentName": "z3"
+              },
+              {
+                "ParentName": "Y2",
+                "ComponentName": "z4"
+              },
+              {
+                "ParentName": "X2",
+                "ComponentName": "Y3"
+              },
+              {
+                "ParentName": "X2",
+                "ComponentName": "z6"
+              },
+              {
+                "ParentName": "Y3",
+                "ComponentName": "z5"
+              },
+              {
+                "ParentName": "U",
+                "ComponentName": "V"
+              },
+              {
+                "ParentName": "V",
+                "ComponentName": "Y2"
+              },
+              {
+                "ParentName": "V",
+                "ComponentName": "z5"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "dimension zdwB",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zdwB",
+        "Hierarchies": [
+          {
+            "Name": "zdwB",
+            "Elements": [
+              {
+                "Name": "B",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "b1"
+              },
+              {
+                "Name": "b2"
+              },
+              {
+                "Name": "b3"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "B",
+                "ComponentName": "b1"
+              },
+              {
+                "ParentName": "B",
+                "ComponentName": "b2"
+              },
+              {
+                "ParentName": "B",
+                "ComponentName": "b3"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "dimension zdwC",
+      "method": "POST",
+      "path": "/api/v1/Dimensions",
+      "body": {
+        "Name": "zdwC",
+        "Hierarchies": [
+          {
+            "Name": "zdwC",
+            "Elements": [
+              {
+                "Name": "C",
+                "Type": "Consolidated"
+              },
+              {
+                "Name": "c1"
+              },
+              {
+                "Name": "c2"
+              }
+            ],
+            "Edges": [
+              {
+                "ParentName": "C",
+                "ComponentName": "c1"
+              },
+              {
+                "ParentName": "C",
+                "ComponentName": "c2"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "cube zdwQ",
+      "method": "POST",
+      "path": "/api/v1/Cubes",
+      "body": {
+        "Name": "zdwQ",
+        "Dimensions@odata.bind": [
+          "Dimensions('zdwA')",
+          "Dimensions('zdwB')",
+          "Dimensions('zdwC')"
+        ]
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "cells zdwQ",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zdwQ')/tm1.UpdateCells",
+      "body": {
+        "Updates": [
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zdwA')/Hierarchies('zdwA')/Elements('z1')",
+              "Dimensions('zdwB')/Hierarchies('zdwB')/Elements('b1')",
+              "Dimensions('zdwC')/Hierarchies('zdwC')/Elements('c1')"
+            ],
+            "Value": 4
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zdwA')/Hierarchies('zdwA')/Elements('z3')",
+              "Dimensions('zdwB')/Hierarchies('zdwB')/Elements('b2')",
+              "Dimensions('zdwC')/Hierarchies('zdwC')/Elements('c1')"
+            ],
+            "Value": 8
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zdwA')/Hierarchies('zdwA')/Elements('z4')",
+              "Dimensions('zdwB')/Hierarchies('zdwB')/Elements('b2')",
+              "Dimensions('zdwC')/Hierarchies('zdwC')/Elements('c2')"
+            ],
+            "Value": 1
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zdwA')/Hierarchies('zdwA')/Elements('z5')",
+              "Dimensions('zdwB')/Hierarchies('zdwB')/Elements('b3')",
+              "Dimensions('zdwC')/Hierarchies('zdwC')/Elements('c1')"
+            ],
+            "Value": 6
+          },
+          {
+            "Tuple@odata.bind": [
+              "Dimensions('zdwA')/Hierarchies('zdwA')/Elements('z6')",
+              "Dimensions('zdwB')/Hierarchies('zdwB')/Elements('b1')",
+              "Dimensions('zdwC')/Hierarchies('zdwC')/Elements('c2')"
+            ],
+            "Value": 2
+          }
+        ]
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "view zdwM",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zdwQ')/Views",
+      "body": {
+        "@odata.type": "ibm.tm1.api.v1.MDXView",
+        "Name": "zdwM",
+        "MDX": "SELECT NON EMPTY {DRILLDOWNMEMBER({[zdwB].[zdwB].[B]}, {[zdwB].[zdwB].[B]})} ON 0, NON EMPTY {HIERARCHIZE(DESCENDANTS([zdwA].[zdwA].[W]), POST)} * {[zdwC].[zdwC].[C], [zdwC].[zdwC].[c1]} ON 1 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201
+      }
+    },
+    {
+      "name": "dw: xj3 middle drilled, inner children before parent, outer repeats",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {[zdwA].[zdwA].[X1], [zdwA].[zdwA].[Y1], [zdwA].[zdwA].[X1]} * {DRILLDOWNMEMBER({[zdwB].[zdwB].[B]}, {[zdwB].[zdwB].[B]})} * {[zdwC].[zdwC].[c1], [zdwC].[zdwC].[c2], [zdwC].[zdwC].[C]} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 36,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 9,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 10,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 11,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 12,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 13,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 14,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 15,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 16,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 17,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 18,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 19,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 20,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 21,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 22,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 23,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 24,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 25,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 26,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 27,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 28,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 29,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 30,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 31,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 32,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 33,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 34,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 35,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: xj3 middle post-ordered, outer second parent path",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {[zdwA].[zdwA].[U], [zdwA].[zdwA].[V]} * {HIERARCHIZE({[zdwB].[zdwB].[B], [zdwB].[zdwB].[b2], [zdwB].[zdwB].[b3]}, POST)} * {[zdwC].[zdwC].[C]} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "U",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "U",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "U",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131329
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: generate member then children",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {GENERATE({[zdwA].[zdwA].[X1], [zdwA].[zdwA].[X2], [zdwA].[zdwA].[V]}, {[zdwA].[zdwA].CurrentMember, [zdwA].[zdwA].CurrentMember.Children})} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 9,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "z6",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: descendants of a deeper second parent",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {DESCENDANTS([zdwA].[zdwA].[U])} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "U",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 328194,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 262915,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131843,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: second parent path then first parent path",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {[zdwA].[zdwA].[U], [zdwA].[zdwA].[V], [zdwA].[zdwA].[V].FirstChild, [zdwA].[zdwA].[V].FirstChild.FirstChild, [zdwA].[zdwA].[X1], [zdwA].[zdwA].[Y2], [zdwA].[zdwA].[z4]} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 7,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "U",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 66050,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 771,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: hierarchize upward chain",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {HIERARCHIZE({[zdwA].[zdwA].[z3], [zdwA].[zdwA].[Y2], [zdwA].[zdwA].[V], [zdwA].[zdwA].[U], [zdwA].[zdwA].[X1]})} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 5,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "U",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: hierarchize post both parents of a leaf",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {HIERARCHIZE({DESCENDANTS([zdwA].[zdwA].[V]), DESCENDANTS([zdwA].[zdwA].[X2])}, POST)} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 9,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 514
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 196865
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "z6",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131586
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262658
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 196865
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262401
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: leaf of two parents named after each",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {[zdwA].[zdwA].[X2], [zdwA].[zdwA].[Y3], [zdwA].[zdwA].[z5], [zdwA].[zdwA].[V], [zdwA].[zdwA].[z5], [zdwA].[zdwA].[Y3]} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "V",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 257
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: order bdesc by name on a three-hierarchy crossjoin",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {ORDER({[zdwA].[zdwA].[W], [zdwA].[zdwA].[X1], [zdwA].[zdwA].[Y1]} * {[zdwB].[zdwB].[B], [zdwB].[zdwB].[b1]} * {[zdwC].[zdwC].[C], [zdwC].[zdwC].[c2]}, [zdwB].[zdwB].CurrentMember.Name, BDESC)} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 12,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 257
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 513
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 513
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 9,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 10,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 11,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: order asc keeps hierarchy in a crossjoin",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {[zdwC].[zdwC].[c1]} ON 0, {ORDER(DESCENDANTS([zdwA].[zdwA].[X1]) * {[zdwB].[zdwB].[B], [zdwB].[zdwB].[b2]}, [zdwC].[zdwC].[c1], ASC)} ON 1 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 14,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 327937,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 327937,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 262658,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 262658,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "z2",
+                      "DisplayInfo": 131586,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "z2",
+                      "DisplayInfo": 131586,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 9,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 10,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 262658,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 11,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 262658,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 12,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131586,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 13,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131586,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: non empty both axes three hierarchies",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT NON EMPTY {DESCENDANTS([zdwC].[zdwC].[C])} ON 0, NON EMPTY {DESCENDANTS([zdwA].[zdwA].[W])} * {[zdwB].[zdwB].[B], [zdwB].[zdwB].[b1], [zdwB].[zdwB].[b2], [zdwB].[zdwB].[b3]} ON 1 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 3,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "c2",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 26,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 327937,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 327937,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 327937,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 328194,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 328194,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 9,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 771,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 10,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 771,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 11,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 66050,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 12,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 66050,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 13,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 262915,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 14,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 262915,
+                      "DisplayInfoAbove": 131072
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 15,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131843,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 16,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131843,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 17,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 18,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 19,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 20,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 328194,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 21,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 328194,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 22,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 771,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 23,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 771,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 24,
+                  "Members": [
+                    {
+                      "Name": "z6",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 25,
+                  "Members": [
+                    {
+                      "Name": "z6",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: recursive drill of a member and its descendant",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {TM1DRILLDOWNMEMBER({[zdwA].[zdwA].[X1], [zdwA].[zdwA].[Y2]}, ALL, RECURSIVE)} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 4,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 262658,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131586,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: union all keeps repeats apart",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {UNION({[zdwA].[zdwA].[X1], [zdwA].[zdwA].[Y1], [zdwA].[zdwA].[z1]}, {[zdwA].[zdwA].[Y1], [zdwA].[zdwA].[z2], [zdwA].[zdwA].[X1]}, ALL)} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 327937,
+                      "DisplayInfoAbove": 257
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 514
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 65793,
+                      "DisplayInfoAbove": 327937
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "z2",
+                      "DisplayInfo": 514,
+                      "DisplayInfoAbove": 513
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: calculated member in the middle hierarchy",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "WITH MEMBER [zdwB].[zdwB].[zdwCalc] AS [zdwB].[zdwB].[b1] + [zdwB].[zdwB].[b2] SELECT {[zdwA].[zdwA].[X1], [zdwA].[zdwA].[Y1]} * {[zdwB].[zdwB].[B], [zdwB].[zdwB].[zdwCalc], [zdwB].[zdwB].[b1]} * {[zdwC].[zdwC].[C]} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 6,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "zdwCalc",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "zdwCalc",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: a third axis",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {[zdwB].[zdwB].[B]} ON 0, {[zdwC].[zdwC].[C]} ON 1, {DESCENDANTS([zdwA].[zdwA].[X1], 1, SELF_AND_BEFORE), [zdwA].[zdwA].[z1]} ON 2 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 2,
+              "Cardinality": 4,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 513,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: tuples paged by top and skip",
+      "method": "POST",
+      "path": "/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($skip=2;$top=3;$expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {
+        "MDX": "SELECT {[zdwA].[zdwA].[W], [zdwA].[zdwA].[X1], [zdwA].[zdwA].[Y1], [zdwA].[zdwA].[z1], [zdwA].[zdwA].[z2], [zdwA].[zdwA].[Y2], [zdwA].[zdwA].[X2]} ON 0 FROM [zdwQ]"
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 7,
+              "Tuples": [
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 328194,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 262915,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "z2",
+                      "DisplayInfo": 131843,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 1,
+              "Tuples": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dw: mdx view executed",
+      "method": "POST",
+      "path": "/api/v1/Cubes('zdwQ')/Views('zdwM')/tm1.Execute?$expand=Axes($expand=Tuples($expand=Members($select=Name,DisplayInfo,DisplayInfoAbove)))",
+      "body": {},
+      "expect": {
+        "status": 201,
+        "body": {
+          "@odata.context": "../../$metadata#Cellsets(Axes(Tuples+(Members+(Name,DisplayInfo,DisplayInfoAbove))))/$entity",
+          "ID": "$any",
+          "Axes": [
+            {
+              "Ordinal": 0,
+              "Cardinality": 4,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "B",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "b1",
+                      "DisplayInfo": 262401,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "b2",
+                      "DisplayInfo": 393473,
+                      "DisplayInfoAbove": 131072
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "b3",
+                      "DisplayInfo": 131329,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "Ordinal": 1,
+              "Cardinality": 20,
+              "Tuples": [
+                {
+                  "Ordinal": 0,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 771
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 1,
+                  "Members": [
+                    {
+                      "Name": "z1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 771
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 2,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 66050
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 3,
+                  "Members": [
+                    {
+                      "Name": "Y1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 66050
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 4,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131843
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 5,
+                  "Members": [
+                    {
+                      "Name": "z3",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 131843
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 6,
+                  "Members": [
+                    {
+                      "Name": "z4",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262915
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 7,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 328194
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 8,
+                  "Members": [
+                    {
+                      "Name": "Y2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 328194
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 9,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65793
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 10,
+                  "Members": [
+                    {
+                      "Name": "X1",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65793
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 11,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 771
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 12,
+                  "Members": [
+                    {
+                      "Name": "z5",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 771
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 13,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 197122
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 14,
+                  "Members": [
+                    {
+                      "Name": "Y3",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 197122
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 15,
+                  "Members": [
+                    {
+                      "Name": "z6",
+                      "DisplayInfo": 131072,
+                      "DisplayInfoAbove": 262658
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 16,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 327937
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 17,
+                  "Members": [
+                    {
+                      "Name": "X2",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 327937
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 18,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "C",
+                      "DisplayInfo": 65536,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                },
+                {
+                  "Ordinal": 19,
+                  "Members": [
+                    {
+                      "Name": "W",
+                      "DisplayInfo": 0,
+                      "DisplayInfoAbove": 65536
+                    },
+                    {
+                      "Name": "c1",
+                      "DisplayInfo": 257,
+                      "DisplayInfoAbove": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -284,7 +284,7 @@ impl<'a> Evaluator<'a> {
         let name = match m.id {
             MId::Element(e) => {
                 let mut path = Vec::new();
-                Self::member_path(&mut path, self.h(m.h), e, (m.via != NO_VIA).then_some(m.via));
+                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref());
                 path.iter().rev().map(|id| hi.dim.element_name(*id)).collect::<Vec<_>>().join("^")
             }
             MId::Calc(_) => self.member_name(m),
@@ -1458,24 +1458,18 @@ impl<'a> Evaluator<'a> {
                     Some(a) => Self::flag(&self.eval(a, ctx, None)?).as_deref() == Some("POST"),
                     None => false,
                 };
+                // (A member reached under a second parent stands there.)
+                if set.iter().flatten().any(|m| m.via != NO_VIA) {
+                    return Ok(V::Set(self.secure(self.hierarchize_by_paths(set, post), limit)));
+                }
                 let mut orders: HashMap<u16, Arc<HashMap<ElementId, usize>>> = HashMap::default();
                 let mut keyed: Vec<(Vec<(usize, u32)>, Tuple)> = Vec::with_capacity(set.len());
                 for t in set {
                     let mut key = Vec::with_capacity(t.len());
                     for m in &t {
-                        let ord = match orders.get(&m.h) {
-                            Some(ord) => ord,
-                            None => {
-                                let ord = match self.hier_orders.get(&m.h) {
-                                    Some(ord) => ord.clone(),
-                                    None => {
-                                        let ord = Arc::new(self.hier_order(m.h));
-                                        self.hier_orders.insert(m.h, ord.clone());
-                                        ord
-                                    }
-                                };
-                                orders.entry(m.h).or_insert(ord)
-                            }
+                        let ord = match orders.entry(m.h) {
+                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(v) => v.insert(self.hier_order_kept(m.h)),
                         };
                         let pos = match m.id {
                             MId::Element(e) => ord.get(&e).copied().unwrap_or(usize::MAX),

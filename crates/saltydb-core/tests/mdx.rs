@@ -1743,3 +1743,94 @@ fn extreme_scalar_arguments_do_not_panic() {
         }
     }
 }
+
+/// Members below an element reached through its second parent are under
+/// that occurrence all the way down, as on the reference server (answers
+/// captured from it): their drill levels, the order `HIERARCHIZE` puts
+/// them in, their depth, their unique names and parents.
+#[test]
+fn members_below_a_second_parent_keep_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("M", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = vec![Op::CreateDimension { name: "zdvO".into() }, Op::CreateDimension { name: "zdvK".into() }];
+    for (n, t) in [("Top", 1), ("P1", 1), ("Q1", 1), ("r1", 0), ("r2", 0), ("Q2", 1), ("r3", 0), ("P2", 1)]
+        .into_iter()
+        .chain([("Q3", 1), ("r4", 0), ("r5", 0), ("r6", 0), ("K", 1)])
+    {
+        ops.push(add("zdvO", n, if t == 1 { ElementType::Consolidated } else { ElementType::Numeric }));
+    }
+    for (p, ch) in [("Top", "P1"), ("Top", "P2"), ("P1", "Q1"), ("P1", "Q2"), ("Q1", "r1"), ("Q1", "r2"), ("Q2", "r3")]
+        .into_iter()
+        .chain([("P2", "Q3"), ("P2", "r6"), ("Q3", "r4"), ("Q3", "r5"), ("K", "Q1"), ("K", "r6")])
+    {
+        ops.push(edge("zdvO", p, ch, 1.0));
+    }
+    ops.push(add("zdvK", "v", ElementType::Numeric));
+    ops.push(Op::CreateCube { name: "zdvP".into(), dimensions: vec!["zdvO".into(), "zdvK".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let ask = |q: &str| {
+        let q = mdx::parse_query(q).unwrap();
+        mdx::execute(&model, &q, MdxOptions { strict_names: false, ..Default::default() }, &AllowAll).unwrap()
+    };
+    let info = |set: &str| -> Vec<(String, i64, i64)> {
+        ask(&format!("SELECT {set} ON 0 FROM [zdvP]")).axes[0]
+            .tuples
+            .iter()
+            .map(|t| (t[0].name.to_string(), t.first().unwrap().display_info, t.first().unwrap().display_info_above))
+            .collect()
+    };
+    let o = |n: &str| format!("[zdvO].[zdvO].[{n}]");
+    let row = |n: &str, i: i64, a: i64| (n.to_string(), i, a);
+    // K, then Q1 and r6 under it, then r1 and r2 under K^Q1.
+    assert_eq!(
+        info(&format!("{{DESCENDANTS({})}}", o("K"))),
+        [row("K", 65536, 0), row("Q1", 327937, 0), row("r1", 262658, 131072), row("r2", 131586, 0), row("r6", 257, 0)]
+    );
+    // An element named by itself is its first occurrence: r1 after K^Q1 is
+    // not under it; reached from K^Q1, or named by its path, it is.
+    assert_eq!(
+        info(&format!("{{{}, {}.FirstChild, {}}}", o("K"), o("K"), o("r1"))),
+        [row("K", 65536, 0), row("Q1", 257, 0), row("r1", 0, 0)]
+    );
+    assert_eq!(
+        info(&format!("{{{}, [zdvO].[zdvO].[K^Q1], [zdvO].[zdvO].[K^Q1^r1], [zdvO].[zdvO].[P1^Q1^r2]}}", o("K"))),
+        [row("K", 65536, 0), row("Q1", 65793, 0), row("r1", 514, 0), row("r2", 0, 0)]
+    );
+    let names = |set: &str| -> Vec<String> { info(set).into_iter().map(|(n, _, _)| n).collect() };
+    assert_eq!(
+        names(&format!("{{HIERARCHIZE({{DESCENDANTS({}), DESCENDANTS({})}}, POST)}}", o("K"), o("P1"))),
+        ["r1", "r2", "Q1", "r3", "Q2", "P1", "r1", "r2", "Q1", "r6", "K"]
+    );
+    assert_eq!(names(&format!("{{DESCENDANTS({}, 2)}}", o("K"))), ["r1", "r2"]);
+    let r = ask(&format!(
+        "WITH MEMBER [zdvK].[zdvK].[u] AS [zdvO].[zdvO].CurrentMember.UniqueName \
+         MEMBER [zdvK].[zdvK].[p] AS [zdvO].[zdvO].CurrentMember.Parent.UniqueName \
+         SELECT {{DESCENDANTS({}), {}, {}}} ON 0, {{[zdvK].[zdvK].[u], [zdvK].[zdvK].[p]}} ON 1 FROM [zdvP]",
+        o("K"),
+        o("r1"),
+        o("Q1")
+    ));
+    let got: Vec<String> = values(&r).into_iter().map(|v| v.trim_matches('\'').to_string()).collect();
+    assert_eq!(
+        got,
+        [
+            "[zdvO].[K]",
+            "[zdvO].[K^Q1]",
+            "[zdvO].[K^Q1^r1]",
+            "[zdvO].[K^Q1^r2]",
+            "[zdvO].[K^r6]",
+            "[zdvO].[P1^Q1^r1]",
+            "[zdvO].[P1^Q1]",
+            "",
+            "[zdvO].[K]",
+            "[zdvO].[K^Q1]",
+            "[zdvO].[K^Q1]",
+            "[zdvO].[K]",
+            "[zdvO].[P1^Q1]",
+            "[zdvO].[P1]"
+        ]
+    );
+}

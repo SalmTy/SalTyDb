@@ -1417,6 +1417,8 @@ impl<'a> Evaluator<'a> {
         // identical outer members, and consecutive repeats of a member
         // count once.
         let (mut uniq, mut map): (Vec<Mem>, Vec<u32>) = (Vec::new(), Vec::new());
+        // (Kept for every run: a run is often a few members.)
+        let (mut fwd, mut rev, mut scratch) = (Vec::new(), Vec::new(), ShownScratch::default());
         for col in 0..width {
             let mut start = 0;
             while start < set.len() {
@@ -1432,9 +1434,9 @@ impl<'a> Evaluator<'a> {
                     }
                     map.push(uniq.len() as u32 - 1);
                 }
-                let fwd = self.display_info(&uniq);
+                self.display_info(&uniq, &mut fwd, &mut scratch);
                 uniq.reverse();
-                let rev = self.display_info(&uniq);
+                self.display_info(&uniq, &mut rev, &mut scratch);
                 for (row, at) in (start..end).zip(&map) {
                     let place = &mut places[row * width + col];
                     // (Flags of 19 bits.)
@@ -1461,7 +1463,10 @@ impl<'a> Evaluator<'a> {
         let (element, ordinal, weight) = match m.id {
             MId::Element(e) => {
                 let tables = h.member_tables();
-                let parent = if m.via != NO_VIA { Some(m.via) } else { tables.parent(e) };
+                let parent = match self.via_parent(m) {
+                    Some(Mem { id: MId::Element(p), .. }) => Some(p),
+                    _ => tables.parent(e),
+                };
                 let w = parent
                     .and_then(|p| {
                         // (The first edge to a child counts, as a search in order finds it.)
@@ -1506,25 +1511,57 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The reference server `DisplayInfo` flags for a sequence of members of one hierarchy:
-    /// low byte = number of ancestors shown earlier, second byte = depth
-    /// below the outermost of them, 0x10000 = next member is a descendant,
-    /// 0x20000 = previous member is a different member with the same parent,
-    /// 0x40000 = parent shown above and a later sibling follows in its block.
-    pub(super) fn display_info(&self, seq: &[Mem]) -> Vec<i64> {
-        let mut out = Vec::with_capacity(seq.len());
-        let mut stack: Vec<Mem> = Vec::new();
+    /// low byte = number of ancestors shown earlier (the ancestors among
+    /// the members before it, each of them an ancestor of every member
+    /// since), second byte = its depth below the outermost of them,
+    /// 0x10000 = the next member is a descendant, 0x20000 = the previous
+    /// member is a different member with the same parent, 0x40000 = an
+    /// ancestor is shown earlier and the first member after its own
+    /// descendants is a sibling (or the member itself again, not next to
+    /// it). A member stands under the parent it was
+    /// reached through, its first parent otherwise; a calculated member
+    /// stands under nothing.
+    /// (Into `out`, with the room of `scratch`.)
+    pub(super) fn display_info(&self, seq: &[Mem], out: &mut Vec<i64>, scratch: &mut ShownScratch) {
+        out.clear();
+        let ShownScratch { stack, parents, after } = scratch;
+        stack.clear();
         // Each member's parent, asked for by the member itself and by its
         // neighbours: looked up once.
-        let parents: Vec<Option<Mem>> = seq.iter().map(|m| self.parent(*m)).collect();
+        parents.clear();
+        parents.extend(seq.iter().map(|m| self.shown_parent(*m)));
+        // In a hierarchy where no member has two parents a descendant's
+        // descendants are the member's too: the members held are each an
+        // ancestor of the next (those above a member are the first of
+        // them), and the first place after a member that holds none of its
+        // descendants is found passing whole runs of them at once.
+        let single = seq.first().is_some_and(|m| self.h(m.h).member_tables().is_single());
+        after.clear();
+        if single {
+            after.resize(seq.len(), seq.len());
+            for i in (0..seq.len()).rev() {
+                let mut j = i + 1;
+                while j < seq.len() && self.shown_above(seq[i], seq[j]) {
+                    j = after[j];
+                }
+                after[i] = j;
+            }
+        }
         for (i, &m) in seq.iter().enumerate() {
-            stack.retain(|a| self.is_ancestor(*a, m));
+            if single {
+                while stack.last().is_some_and(|a| !self.shown_above(*a, m)) {
+                    stack.pop();
+                }
+            } else {
+                stack.retain(|a| self.shown_above(*a, m));
+            }
             let mut flags: i64 = 0;
             if let Some(&outer) = stack.first() {
                 let depth = self.mdepth(m).saturating_sub(self.mdepth(outer)) as i64;
                 flags |= (stack.len() as i64 & 0xff) | ((depth & 0xff) << 8);
             }
             if let Some(&next) = seq.get(i + 1) {
-                if self.is_ancestor(m, next) {
+                if self.shown_above(m, next) {
                     flags |= 0x10000;
                 }
             }
@@ -1535,25 +1572,61 @@ impl<'a> Evaluator<'a> {
                     flags |= 0x20000;
                 }
             }
-            if let Some(p) = parent {
-                if stack.contains(&p) {
-                    for (&later, later_parent) in seq[i + 1..].iter().zip(&parents[i + 1..]) {
-                        // (A child of `p` is under it: no walk up needed.)
-                        if *later_parent != Some(p) && !self.is_ancestor(p, later) {
-                            break;
-                        }
-                        if *later_parent == Some(p) && later != m {
-                            flags |= 0x40000;
-                            break;
-                        }
-                    }
+            if parent.is_some() && !stack.is_empty() {
+                let next = match single {
+                    true => Some(after[i]).filter(|j| *j < seq.len()),
+                    false => (i + 1..seq.len()).find(|j| !self.shown_above(m, seq[*j])),
+                };
+                if next.is_some_and(|j| parents[j] == parent) {
+                    flags |= 0x40000;
                 }
             }
             out.push(flags);
             stack.push(m);
         }
-        out
     }
+
+    /// A member's parent as an axis shows it: the one it was reached
+    /// through, its first otherwise; none of a calculated member.
+    fn shown_parent(&self, m: Mem) -> Option<Mem> {
+        match m.id {
+            MId::Calc(_) => None,
+            MId::Element(_) => self.parent(m),
+        }
+    }
+
+    /// Whether `a` is an ancestor of `b` as an axis shows them: on the way
+    /// up from `b` through `shown_parent` (not through another parent of
+    /// a member with several).
+    fn shown_above(&self, a: Mem, b: Mem) -> bool {
+        let (MId::Element(x), MId::Element(_)) = (a.id, b.id) else {
+            return false;
+        };
+        if a.h != b.h || a.id == b.id || self.hiers[a.h as usize].dim.element_type(x).is_leaf() {
+            return false;
+        }
+        if b.via == NO_VIA && self.h(a.h).member_tables().is_single() {
+            return self.is_ancestor(a, b);
+        }
+        // (The occurrence of `a` itself: an element under two parents is
+        // a member under each, and so is all below it.)
+        let mut at = b;
+        while let Some(p) = self.parent(at) {
+            if p == a {
+                return true;
+            }
+            at = p;
+        }
+        false
+    }
+}
+
+/// The room `display_info` works in, kept between its calls.
+#[derive(Default)]
+pub(super) struct ShownScratch {
+    stack: Vec<Mem>,
+    parents: Vec<Option<Mem>>,
+    after: Vec<usize>,
 }
 
 /// Where coordinates of `len` ids begin in a column of them that holds

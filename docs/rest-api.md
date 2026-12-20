@@ -668,8 +668,30 @@ See [mdx.md](mdx.md) for the language.
 
 Member properties: `Name`, `UniqueName` (caret path), `Type` (`Regular` or `Formula`),
 `Ordinal`, `IsPlaceholder`, `Weight`, `Attributes`, and for tuple members `DisplayInfo` and
-`DisplayInfoAbove` (TM1's tree-drawing flags). Navigation: `Hierarchy`, `Element`, `Parent`,
+`DisplayInfoAbove` (TM1's tree-drawing flags, below). Navigation: `Hierarchy`, `Element`, `Parent`,
 `Children`.
+
+`DisplayInfo` describes a tuple member relative to the members before it on the axis;
+`DisplayInfoAbove` is the same reading the axis backwards (for children shown above their
+parent). Both are 32-bit integers, as the reference server's `$metadata` describes them on
+`TupleMember`:
+
+| Bits | Mask | Meaning (`DisplayInfo`; `DisplayInfoAbove` with "before" and "after" swapped) |
+|---|---|---|
+| 0-7 | `0x000000FF` | Drill level: how many of the member's ancestors are shown before it without the ancestry being broken (each of them an ancestor of every member between it and this one) |
+| 8-15 | `0x0000FF00` | The member's depth below the outermost of those ancestors (0 when there are none) |
+| 16 | `0x00010000` | Drilled down: the next member is a descendant of this one |
+| 17 | `0x00020000` | The previous member is a different member with the same parent |
+| 18 | `0x00040000` | An ancestor is shown before the member, and the first member after its own descendants is a sibling (the member itself shown again counts) |
+| 19-31 | | Not used (0) |
+
+On an axis of several hierarchies each column is read within the runs of tuples whose outer
+members are the same, and a member repeated in consecutive tuples counts once. A member
+with several parents is under the parent it was reached through (`.Members`, `Children` of
+that parent), under its first parent otherwise, and so is everything below it reached from
+there (`DESCENDANTS` of `K` has `K^Q1^r1` under `K^Q1`); a member named by itself is its first
+occurrence. A calculated member is under no parent, even
+one named in its definition. `ExecuteMDXSetExpression` gives its tuples the same flags.
 
 Cell properties: `Ordinal`, `Status` (`Data` or `Null`), `Value`, `FormatString`,
 `FormattedValue`, `Updateable`, `RuleDerived`, `Annotated`, `Consolidated`, `NullIntersected`,
