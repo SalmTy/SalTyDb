@@ -1185,3 +1185,79 @@ fn cubes_lists_the_control_cubes() {
     admin(&s, "DELETE", "Cubes('%7DPickList_C')", Value::Null);
     assert!(!listing().iter().any(|n| n == "}PickList_C"));
 }
+
+/// A cube deleted takes its cube of picklists with it, as on the reference
+/// server (by REST and by a process alike), and leaves `}Cubes` without
+/// either: a cube made again with the name gets no picklists, nor the
+/// rights written when the old cube's were made.
+#[test]
+fn a_cube_deleted_takes_its_cube_of_picklists_with_it() {
+    let s = control_model();
+    let listing = || {
+        names(
+            &s.by("Admin", "GET", "Dimensions('%7DCubes')/Hierarchies('%7DCubes')/Elements?$select=Name", Value::Null)
+                .body,
+        )
+    };
+    admin(&s, "DELETE", "Cubes('C')", Value::Null);
+    assert_eq!(s.by("Admin", "GET", "Cubes('%7DPickList_C')", Value::Null).status, 404);
+    let all = listing();
+    assert!(!all.iter().any(|n| n == "C" || n == "}PickList_C"), "{all:?}");
+    admin(&s, "POST", "Cubes", cube("C", &["A", "M"]));
+    let r = s.by(
+        "Admin",
+        "POST",
+        "ExecuteMDX?$expand=Cells($select=HasPicklist)",
+        json!({ "MDX": "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]" }),
+    );
+    assert_eq!(r.body["Cells"][0]["HasPicklist"], false, "{}", r.text);
+}
+
+/// A cell traced is read as a query reads it, as on the reference server:
+/// a control cube read masked is refused (`65`), an element the user may
+/// not read is not found (`404`), a cell that cell security hides traces
+/// empty.
+#[test]
+fn a_traced_cell_is_read_as_a_query_reads_it() {
+    let s = control_model();
+    let trace = |who: &str, cube: &str, tuple: [(&str, &str); 2]| {
+        let binds = tuple.map(|(d, e)| format!("Dimensions('{d}')/Hierarchies('{d}')/Elements('{e}')"));
+        s.by(
+            who,
+            "POST",
+            &format!("Cubes('{}')/{SCHEMA_ALIAS}.TraceCellCalculation", cube.replace('}', "%7D")),
+            json!({ "Tuple@odata.bind": binds }),
+        )
+    };
+    let attribute = [("A", "a"), ("}ElementAttributes_A", "Cap")];
+    let d = trace("d", "}ElementAttributes_A", attribute);
+    assert_eq!((d.status, &d.body["Value"]), (201, &json!("capA")), "{}", d.text);
+    let sa = trace("sa", "}ElementAttributes_A", attribute);
+    assert_eq!((sa.status, &sa.body["error"]["code"]), (400, &json!("65")), "{}", sa.text);
+    for (a, v) in [("a", 5), ("b", 7)] {
+        admin(&s, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update(a, "w", v));
+    }
+    sec_cube(&s, "}CellSecurity_C", &["A", "M", "}Groups"]);
+    admin(
+        &s,
+        "POST",
+        &format!("Cubes('%7DCellSecurity_C')/{SCHEMA_ALIAS}.UpdateCells"),
+        json!({ "Updates": [
+            { "Tuple": ["a", "w", "G1"], "Value": "NONE" },
+            { "Tuple": ["b", "w", "G1"], "Value": "READ" }
+        ] }),
+    );
+    let value = |who: &str, a: &str| {
+        let r = trace(who, "C", [("A", a), ("M", "w")]);
+        assert_eq!(r.status, 201, "{who} {a}: {}", r.text);
+        r.body["Value"].clone()
+    };
+    assert_eq!(value("u1", "a"), "");
+    assert_eq!(value("u1", "b"), 7);
+    assert_eq!(value("Admin", "a"), 5);
+    sec_cube(&s, "}ElementSecurity_A", &["A", "}Groups"]);
+    right(&s, "}ElementSecurity_A", "a", "G1", "READ");
+    let r = trace("u1", "C", [("A", "b"), ("M", "w")]);
+    assert_eq!(r.status, 404, "{}", r.text);
+    assert_eq!(value("u1", "a"), "");
+}

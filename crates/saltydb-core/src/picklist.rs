@@ -37,7 +37,8 @@ pub type List = Arc<Vec<String>>;
 /// The name of a cube's control cube of picklists is this and the cube's.
 const CONTROL_PREFIX: &str = "}PickList_";
 
-fn control_cube(cube: &str) -> String {
+/// The name of the control cube that holds `cube`'s picklists.
+pub fn control_cube(cube: &str) -> String {
     format!("{CONTROL_PREFIX}{cube}")
 }
 

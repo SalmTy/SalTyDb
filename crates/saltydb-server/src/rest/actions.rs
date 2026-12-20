@@ -418,7 +418,22 @@ fn cube_action(
         "tracecellcalculation" => {
             let coords = resolve_tuple(model, cube, body)?;
             let dims = model.cube_dimensions(cube)?;
+            // As a query reads the cell, as on the reference server: a cube
+            // read masked is refused (65), an element the user may not read
+            // is not found, a cell that cell security hides is empty.
+            let p = principal();
+            if p.masks_values(model, cube.name()) {
+                return Err(Reply::error(400, "65", "ObjectSecurityNoReadRights"));
+            }
+            use saltydb_core::security::Level;
+            if let Some((d, &e)) =
+                dims.iter().zip(&coords).find(|(d, &e)| !p.element_allows(model, d.name(), e, Level::Read))
+            {
+                return Err(Error::not_found("Element", d.element_name(e)).into());
+            }
+            let hidden = !p.admin && p.cell_level(model, cube, &coords).is_some_and(|l| !l.can_read());
             let value = match db.read_cell(model, cube, &coords)? {
+                _ if hidden => Value::String(String::new()),
                 CellValue::Number(n) => num(n),
                 CellValue::String(s) => Value::String(s),
             };

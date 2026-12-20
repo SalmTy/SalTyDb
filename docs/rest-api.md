@@ -245,7 +245,8 @@ As on the reference server, a control cube is read only by the groups given `REA
 with `WRITE` or more on the cube when its `}PickList_<cube>` is made are given `READ` on it
 then; to show another group the lists, give it `READ` on the control cube in `}CubeSecurity`
 (control cubes are listed in `}Cubes`). `DataAdmin` reads it without an entry;
-`SecurityAdmin`, which reads its values masked, is shown no list.
+`SecurityAdmin`, which reads its values masked, is shown no list. A cube deleted (by REST or by
+a process) takes its `}PickList_<cube>` with it, as on the reference server.
 
 ## Views
 
@@ -329,7 +330,7 @@ and are computed from their weighted leaves. Numeric cells accept numbers or num
 
 | Request | Description |
 | --- | --- |
-| `POST Cubes('c')/tm1.TraceCellCalculation` | `{"Tuple@odata.bind": [...]}`: how the cell gets its value. `Type` is `Simple` (stored), `Consolidation` or `Rule`; `Value`; `Statements` holds the rule statement that calculates the cell; `Status`, `Components` |
+| `POST Cubes('c')/tm1.TraceCellCalculation` | `{"Tuple@odata.bind": [...]}`: how the cell gets its value. `Type` is `Simple` (stored), `Consolidation` or `Rule`; `Value`; `Statements` holds the rule statement that calculates the cell; `Status`, `Components`. The cell is read as a query reads it: a cube read masked is refused (`400`, `65`), an element the user may not read is not found (`404`), a cell that cell security hides gives `""` |
 | `POST Cubes('c')/tm1.TraceFeeders`, `tm1.CheckFeeders` | Answered for clients that call them: no cell feeds another and no cell is unfed (`FedCells`, `Statements` and the list of unfed cells are empty), because consolidations need no feeders here |
 
 ### Entity tags

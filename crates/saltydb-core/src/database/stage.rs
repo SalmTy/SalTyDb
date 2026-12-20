@@ -563,6 +563,14 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             if !name.starts_with(crate::drill::CUBE_PREFIX) && model.cubes.contains_key(&NameKey::new(&drill)) {
                 stage(model, &Op::DeleteCube { name: drill }, effects, cache_limit, now)?;
             }
+            // And its cube of picklists, as on the reference server (by REST
+            // and by a process alike): left, it would give its picklists and
+            // the rights written when it was made to a cube made later with
+            // the name.
+            let picklists = crate::picklist::control_cube(name);
+            if !name.starts_with('}') && model.cubes.contains_key(&NameKey::new(&picklists)) {
+                stage(model, &Op::DeleteCube { name: picklists }, effects, cache_limit, now)?;
+            }
         }
         _ => unreachable!("stage_cubes is given only its own operations"),
     }
