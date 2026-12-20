@@ -265,3 +265,71 @@ fn old_values_in_a_record_are_read_as_it_is_encoded() {
     drop((model, db));
     check(&Database::open(c).unwrap());
 }
+
+/// The folder and the rows the helper below writes in a process of its own.
+const FRESH_DIR: &str = "SALTYDB_TEST_SPILL_DIR";
+const FRESH_ROWS: &str = "SALTYDB_TEST_SPILL_ROWS";
+
+/// Writes the rows given (`FRESH_ROWS`, as `first..end`) of `Grid` in one
+/// transaction large enough to be logged through a file, in the folder
+/// given, and stops: run in a process of its own by
+/// `files_of_cells_written_after_a_restart_leave_those_before_them`, where
+/// transactions are numbered from the start again.
+#[test]
+#[ignore = "run in a process of its own by files_of_cells_written_after_a_restart_leave_those_before_them"]
+fn spill_rows_in_a_process_of_its_own() {
+    let (Ok(dir), Ok(rows)) = (std::env::var(FRESH_DIR), std::env::var(FRESH_ROWS)) else { return };
+    let (first, end) = rows.split_once("..").unwrap();
+    let (first, end): (usize, usize) = (first.parse().unwrap(), end.parse().unwrap());
+    saltydb_core::database::set_spill_cells(1000);
+    let db = Database::open(cfg(std::path::Path::new(&dir))).unwrap();
+    let model = db.model();
+    let cube = model.cube("Grid").unwrap();
+    let cells: Vec<CellWrite> = (first..end)
+        .flat_map(|r| (0..10).map(move |c| (r, c)))
+        .map(|(r, c)| CellWrite {
+            coords: model.resolve(cube, &[format!("r{r}").as_str().into(), format!("c{c}").as_str().into()]).unwrap(),
+            value: CellValue::Number(first as f64 + 1.0),
+        })
+        .collect();
+    let mut txn = db.begin();
+    txn.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    txn.commit().unwrap();
+    db.shutdown().unwrap();
+}
+
+/// Two large transactions, each in a process of its own and the first
+/// in the folder's logs (no checkpoint between them): each is logged
+/// through a file of its own, and both are there after the restart. The
+/// file was named after the transaction's number, which every process
+/// counts from 1: the second wrote over the first's file, which the first
+/// record still named, and the restart read the second's cells for both.
+#[test]
+fn files_of_cells_written_after_a_restart_leave_those_before_them() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        build(&db);
+        db.shutdown().unwrap();
+    }
+    for rows in ["0..100", "100..200"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "spill_rows_in_a_process_of_its_own", "--ignored", "--test-threads=1", "--quiet"])
+            .env(FRESH_DIR, dir.path())
+            .env(FRESH_ROWS, rows)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the process writing rows {rows}");
+    }
+    assert_eq!(spill_files(dir.path()).len(), 2, "a file for each: {:?}", spill_files(dir.path()));
+    for _ in 0..2 {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        let read = |r: &str, c: &str| db.read_cell("Grid", &[r.into(), c.into()]).unwrap();
+        assert_eq!(read("r0", "c0"), CellValue::Number(1.0));
+        assert_eq!(read("r99", "c9"), CellValue::Number(1.0));
+        assert_eq!(read("r100", "c0"), CellValue::Number(101.0));
+        assert_eq!(read("All", "c3"), CellValue::Number(100.0 + 100.0 * 101.0));
+        assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 2000);
+        db.shutdown().unwrap();
+    }
+}

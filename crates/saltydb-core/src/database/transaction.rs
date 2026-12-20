@@ -2072,8 +2072,19 @@ fn spill_cells(
     added: &[(Arc<Cube>, crate::store::Overlay)],
     old: bool,
 ) -> Result<SpillFile> {
-    let name = format!("cells-{id:016x}.{SPILL_EXTENSION}");
-    let path = db.config.storage.data_directory.join(&name);
+    // (Transactions are numbered from 1 again in every process: the file
+    // of one before a restart, which its record still names, can have the
+    // name. Writing over it lost that transaction's cells at the next
+    // open. No other process writes in the folder, and the numbers of
+    // this one's transactions are their own.)
+    let dir = &db.config.storage.data_directory;
+    let mut name = format!("cells-{id:016x}.{SPILL_EXTENSION}");
+    let mut n = 1;
+    while fs::symlink_metadata(dir.join(&name)).is_ok() {
+        n += 1;
+        name = format!("cells-{id:016x}-{n}.{SPILL_EXTENSION}");
+    }
+    let path = dir.join(&name);
     let file = SpillFile { name, path: Some(path.clone()) };
     let mut out = crate::wal::FrameWriter::create(&path)?;
     let both = streamed.iter().map(|s| (s, false)).chain(added.iter().map(|s| (s, true)));
