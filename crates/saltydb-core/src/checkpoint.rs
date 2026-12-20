@@ -387,8 +387,11 @@ pub(crate) fn step(_what: &str) {
 }
 
 /// At open: removes what writes a stop cut short left in the data folder
-/// `dir`: files being written (`.tmp`) and the folders of other names
-/// a backup gave run files (named `staging` first).
+/// `dir`: files being written (`.tmp`), there and among the run files,
+/// and the folders of other names a backup gave run files (named
+/// `staging` first). (A run file being written before the first
+/// checkpoint was left among the run files, and the open, which took it
+/// for one a lost checkpoint named, refused the folder.)
 pub(crate) fn remove_temp_files(dir: &Path, staging: &str) {
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
@@ -400,6 +403,16 @@ pub(crate) fn remove_temp_files(dir: &Path, staging: &str) {
             }
         }
     }
+    for e in fs::read_dir(runs_dir(dir)).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "tmp") && e.path().is_file() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Whether the file at `path` is named as a run or a filter file is.
+pub(crate) fn is_run_file(path: &Path) -> bool {
+    run_file_id(path).is_some()
 }
 
 /// The directory of a data directory's run files.

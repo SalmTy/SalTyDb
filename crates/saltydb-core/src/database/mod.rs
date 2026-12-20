@@ -680,10 +680,13 @@ impl Database {
                     )))
                 }
             }
-        } else if checkpoint::runs_dir(&dir)
-            .read_dir()
-            .is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| !undone.iter().any(|n| e.file_name() == n.as_str()))))
-        {
+        } else if checkpoint::runs_dir(&dir).read_dir().is_ok_and(|mut d| {
+            d.any(|e| {
+                e.is_ok_and(|e| {
+                    checkpoint::is_run_file(&e.path()) && !undone.iter().any(|n| e.file_name() == n.as_str())
+                })
+            })
+        }) {
             // (Run files with no checkpoint to name them: the checkpoint was
             // removed, not never written.)
             return Err(Error::Log(format!(

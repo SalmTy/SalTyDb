@@ -561,3 +561,57 @@ fn a_broken_database_takes_no_more_changes() {
     assert!(t.commit().is_err());
     assert!(db.model().dimension("D").is_ok() && db.model().dimension("E").is_err());
 }
+
+/// A stop while the first checkpoint (or a backup or a shard snapshot
+/// before any checkpoint) wrote a run or filter file leaves it under the
+/// name it is written under, beside the list of the files no checkpoint
+/// names, which gives the name it was to have. The database opens from
+/// its logs, the files being written removed; a file among the run files
+/// that is neither a run nor a filter file does not stop it either. (The
+/// open took both for run files a lost checkpoint named, and refused the
+/// folder.) A run file nothing lists still does.
+#[test]
+fn files_being_written_before_the_first_checkpoint_do_not_stop_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("B", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let cell = |db: &Database| db.read_cell("X", &["e".into(), "e".into()]).unwrap();
+    {
+        let db = Database::open(c.clone()).unwrap();
+        let mut ops = Vec::new();
+        for name in ["A", "B"] {
+            ops.push(Op::CreateDimension { name: name.into() });
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: "e".into(),
+                element_type: crate::ElementType::Numeric,
+            });
+        }
+        ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
+        db.execute(ops).unwrap();
+        db.execute(vec![Op::WriteCells {
+            cube: "X".into(),
+            cells: vec![CellWrite { coords: vec![0, 0], value: CellValue::Number(2.0) }],
+        }])
+        .unwrap();
+        db.shutdown().unwrap();
+    }
+    let runs = checkpoint::runs_dir(dir.path());
+    fs::create_dir_all(&runs).unwrap();
+    for name in ["run-0000000000000001.sdrun.tmp", "filter-0000000000000002.sdflt.tmp", "desktop.ini"] {
+        fs::write(runs.join(name), b"half written").unwrap();
+    }
+    fs::write(dir.path().join("runs.unnamed"), "run-0000000000000001.sdrun\nfilter-0000000000000002.sdflt\n").unwrap();
+    for _ in 0..2 {
+        let db = Database::open(c.clone()).unwrap();
+        assert_eq!(cell(&db), CellValue::Number(2.0));
+        db.shutdown().unwrap();
+    }
+    let left: Vec<String> =
+        fs::read_dir(&runs).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+    assert_eq!(left, ["desktop.ini"], "the files being written are removed");
+    fs::write(runs.join("run-0000000000000003.sdrun"), b"named by a lost checkpoint").unwrap();
+    let Err(e) = Database::open(c) else { panic!("a run file nothing lists opened") };
+    assert!(e.to_string().contains("no checkpoint"), "{e}");
+}
