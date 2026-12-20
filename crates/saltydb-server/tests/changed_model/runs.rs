@@ -96,3 +96,39 @@ fn a_process_in_a_sandbox_deleted() {
     );
     assert_eq!(bare(&v["Cells"]), json!([{ "Value": 1 }, { "Value": 2 }]));
 }
+
+/// A process paused in sandbox S while S is deleted and made again: the
+/// run's sandbox is gone, and the new S of the name is another one; the
+/// run's writes go into neither it nor the base data (they went into the
+/// new sandbox).
+#[test]
+fn a_process_paused_in_a_sandbox_made_again() {
+    let s = with_process();
+    let v = s.ok("POST", &format!("Processes('P')/{SCHEMA_ALIAS}.Debug?!sandbox=S"), json!({ "Parameters": [] }));
+    let id = v["ID"].as_str().unwrap().to_string();
+    assert_eq!(v["Status"], json!("Paused"));
+    s.delete("Sandboxes('S')");
+    s.ok("POST", "Sandboxes", json!({ "Name": "S" }));
+    s.ok(
+        "POST",
+        &format!("Cubes('C')/{SCHEMA_ALIAS}.Update?!sandbox=S"),
+        json!({ "Cells": [{ "Tuple": ["r1", "v"] }], "Value": 7 }),
+    );
+    // (Its writes go nowhere: the run ends refused.)
+    let mut status = String::new();
+    for _ in 0..20 {
+        let v = s.ok("POST", &format!("ProcessDebugContexts('{id}')/{SCHEMA_ALIAS}.Continue"), json!({}));
+        status = v["Status"].as_str().unwrap_or("").to_string();
+        if status == "Complete" {
+            break;
+        }
+    }
+    assert_eq!(status, "Complete");
+    assert_eq!(r1_v(&s), (json!(1), json!(7)), "base, the new sandbox");
+    let v = s.ok(
+        "POST",
+        "ExecuteMDX?!sandbox=S&$expand=Cells($select=Value)",
+        json!({ "MDX": "SELECT {[M].[M].[v]} ON 0, {[R].[R].[r2]} ON 1 FROM [C]" }),
+    );
+    assert_eq!(v["Cells"][0]["Value"], json!(2), "r2 of the new sandbox");
+}
