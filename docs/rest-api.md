@@ -784,7 +784,7 @@ node without the cube's cells asks the node that has them, which answers through
 the sandbox. Relative spreading inside a sandbox is answered by the node that leads the cube's
 shard; another node refuses it (`400`) instead of answering without the cells.
 
-**Processes inside a sandbox.** A process executed with `!sandbox=<name>` (or the sandbox
+**Processes inside a sandbox.** A process executed or debugged (`tm1.Debug`) with `!sandbox=<name>` (or the sandbox
 header) works in that sandbox: `CellGetN`/`CellGetS` and a view data source read the data as
 the sandbox shows it, and `CellPutN`, `CellPutS`, `CellIncrementN` and `ViewZeroOut` change
 the sandbox, not the base data. Everything else a process does (dimensions, attributes,
