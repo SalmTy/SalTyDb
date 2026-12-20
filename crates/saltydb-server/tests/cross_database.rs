@@ -612,5 +612,7 @@ fn a_cellset_of_another_database_shows_the_holds_there() {
 
 #[path = "cross_database/kit.rs"]
 mod kit;
+#[path = "cross_database/secured.rs"]
+mod secured;
 #[path = "cross_database/writes.rs"]
 mod writes;

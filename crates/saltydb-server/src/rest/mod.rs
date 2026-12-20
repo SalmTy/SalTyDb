@@ -28,6 +28,7 @@ mod actions;
 mod admin;
 mod body;
 mod cells;
+mod elsewhere;
 mod graph;
 mod render;
 mod writes;
@@ -35,6 +36,8 @@ pub(crate) use actions::*;
 use admin::*;
 pub(crate) use body::*;
 pub(crate) use cells::*;
+use elsewhere::{attributes_of, cellset_elsewhere, Elsewhere};
+pub(crate) use elsewhere::{in_database, streamed_in};
 pub(crate) use graph::*;
 pub(crate) use render::*;
 use writes::*;
@@ -309,7 +312,8 @@ fn with_plain<T>(plain: bool, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Runs `f` as another principal (requests that reach another database).
+/// Runs `f` as another principal.
+#[cfg(test)]
 pub(crate) fn with_principal<T>(p: saltydb_core::security::Principal, f: impl FnOnce() -> T) -> T {
     let _scope = RequestScope::enter(
         std::rc::Rc::new(p),
@@ -1489,16 +1493,29 @@ fn not_found(reply: &Reply, req: &Request) -> bool {
 
 fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     let principal = std::rc::Rc::new(svc.identity.principal());
-    let model = db.model();
-    let attributes = model.has_attribute_rules().then(|| Attributes { db: db.database().cloned(), model });
-    let scope = RequestScope::enter(principal.clone(), svc.sessions.clone(), attributes.clone());
+    // A cellset of another database's cube is read there.
+    let elsewhere = match cellset_elsewhere(&*db, svc, req) {
+        Ok(e) => e,
+        Err(reply) => return reply,
+    };
+    let (scoped, attributes, identity) = match &elsewhere {
+        Some((target, identity)) => (
+            std::rc::Rc::new(identity.principal()),
+            attributes_of(target.model(), Some(target.clone())),
+            identity.clone(),
+        ),
+        None => (principal.clone(), attributes_of(db.model(), db.database().cloned()), svc.identity.clone()),
+    };
+    let scope = RequestScope::enter(scoped, svc.sessions.clone(), attributes.clone());
     let fresh = signed_in_lately(&*db, svc);
     let mut secured = Secured { inner: db, principal, fresh };
     // The session's own subsets are part of the model the request sees.
     let mine = svc.session_subsets.of(&svc.session_key());
-    let run = |b: &mut dyn Backend| match mine.is_empty() {
-        true => dispatch_secured(b, svc, req),
-        false => {
+    let there = elsewhere.map(|(target, _)| target.model());
+    let run = |b: &mut dyn Backend| match (&there, mine.is_empty()) {
+        (Some(model), _) => dispatch_secured(&mut Elsewhere { inner: b, model: model.clone() }, svc, req),
+        (None, true) => dispatch_secured(b, svc, req),
+        (None, false) => {
             dispatch_secured(&mut InSession { inner: b, subsets: mine.clone(), seen: Default::default() }, svc, req)
         }
     };
@@ -1512,7 +1529,7 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     drop(scope);
     // A streamed body is written later, on another thread: as this request.
     if let Body::Stream(f) = &reply.body {
-        let (f, identity, sessions) = (f.clone(), svc.identity.clone(), svc.sessions.clone());
+        let (f, sessions) = (f.clone(), svc.sessions.clone());
         reply.body = Body::Stream(Arc::new(move |w| {
             let _scope =
                 RequestScope::enter(std::rc::Rc::new(identity.principal()), sessions.clone(), attributes.clone());

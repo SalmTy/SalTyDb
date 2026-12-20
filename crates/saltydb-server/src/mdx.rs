@@ -104,9 +104,10 @@ fn root_action_inner(
             if let Some(d) = query.cube.database.as_ref().filter(|d| NameKey::new(d) != NameKey::new(&svc.database)) {
                 let target = (svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?;
                 let identity = crate::rest::identity_in(&*db, svc, &target)?;
-                return crate::rest::with_principal(identity.principal(), || {
+                return crate::rest::in_database(&target, &identity, || {
                     execute_query(db, svc, query, text, opts, &identity)
-                });
+                })
+                .map(|reply| crate::rest::streamed_in(reply, &target, &identity));
             }
             execute_query(db, svc, query, text, opts, &svc.identity)
         }
