@@ -1,9 +1,8 @@
 //! The checkpoint image, state by state: every way positions and cubes
 //! share element orders in layout frames (enumerated), every layout frame
 //! of written and referred tables a reader can be given, every frame shape
-//! a store writes and their order, chunk boundaries, pieces of the model
-//! out of order and at a frame's size, and the images earlier releases
-//! wrote.
+//! a store writes and their order, chunk boundaries, the reader's order
+//! errors, damage at every byte, and the images earlier releases wrote.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -759,7 +758,119 @@ fn cells_at_the_size_of_a_frame_are_cut_where_the_format_says() {
     }
 }
 
-// ----- pieces out of order -----
+// ----- frames out of order and damaged images -----
+
+/// The frames of a small image: header, a catalog piece, a layout, runs,
+/// a count, numbers, cells, END.
+pub(super) fn small_image() -> (Vec<u8>, Vec<Vec<usize>>) {
+    let (a, ca) = shaped(Shape::RunsAndRecent);
+    let (b, cb) = shaped(Shape::Mixed);
+    let mut header = bare_header(&[ca.len(), cb.len()]);
+    let mut d = Dimension::new("Small").unwrap();
+    for e in ["a", "b"] {
+        d.add_element("Small", e, crate::dimension::ElementType::Numeric).unwrap();
+    }
+    header.dimensions.push(Arc::new(d));
+    header.decisions.push(("tx".into(), false));
+    (write_image(Vec::new(), &header, &[&a, &b], None).unwrap(), vec![ca, cb])
+}
+
+/// The errors an image's frames out of their order are refused with:
+/// two headers, a piece of the model before the header or after cells,
+/// cells before the header, a count at the end that is not the frames',
+/// frame kinds no writer writes, an image that stops before its end, has
+/// bytes after it or has no header, and run and filter files referred to outside a
+/// checkpoint or not there.
+#[test]
+fn frames_out_of_their_order_are_refused_with_what_is_wrong() {
+    let (image, caps) = small_image();
+    let frames = frames_of(&image);
+    let n = frames.len();
+    let header = frames[0].clone();
+    let piece = frames.iter().find(|(k, _)| *k == CATALOG).unwrap().clone();
+    let numbers = frames.iter().find(|(k, _)| *k == NUMBERS).unwrap().clone();
+    let said = |frames: Vec<(u8, Vec<u8>)>| -> String {
+        let image = image_of(&frames);
+        let a = load(&image, None, &caps).err().map(|e| e.to_string());
+        let b = decode(&image[..]).err().map(|e| e.to_string());
+        assert_eq!(a.is_some(), b.is_some(), "{a:?} {b:?}");
+        a.unwrap_or_default()
+    };
+    let with_end = |mut f: Vec<(u8, Vec<u8>)>| {
+        let count = f.len() as u64;
+        f.push((END, end_of(count)));
+        f
+    };
+    // As written: read.
+    assert_eq!(said(frames.clone()), "");
+    let body = &frames[..n - 1];
+    let mut two = vec![header.clone()];
+    two.extend_from_slice(body);
+    assert!(said(with_end(two)).contains("two headers"));
+    let mut before = vec![piece.clone()];
+    before.extend_from_slice(body);
+    assert!(said(with_end(before)).contains("a piece of the model out of place"));
+    let mut after = body.to_vec();
+    after.push(piece.clone());
+    assert!(said(with_end(after)).contains("a piece of the model out of place"));
+    let mut cells_first = vec![numbers.clone()];
+    cells_first.extend_from_slice(body);
+    assert!(said(with_end(cells_first)).contains("cells before the header"));
+    for count in [0, n as u64 - 2, n as u64, u64::MAX] {
+        let mut f = body.to_vec();
+        f.push((END, end_of(count)));
+        assert!(said(f).contains("frame count mismatch"), "{count}");
+    }
+    for kind in [0u8, 7, 12, 128, 255] {
+        let mut f = body.to_vec();
+        f.insert(3, (kind, vec![1, 2, 3]));
+        assert!(said(with_end(f)).contains(&format!("unknown frame kind {kind}")), "{kind}");
+    }
+    assert!(said(body.to_vec()).contains("image truncated"));
+    // Bytes after the end: refused (they were read past without a word).
+    for after in [&[0u8][..], &[3], &image[..]] {
+        let longer = [image.as_slice(), after].concat();
+        assert!(decode(&longer[..]).err().unwrap().to_string().contains("bytes after its end"));
+        assert!(load(&longer, None, &caps).err().unwrap().to_string().contains("bytes after its end"));
+    }
+    // An image of no header: nothing read (`decode` says so).
+    let none = image_of(&[(END, end_of(0))]);
+    assert!(decode(&none[..]).err().unwrap().to_string().contains("no header"));
+    assert!(load(&none, None, &caps).err().unwrap().to_string().contains("no header"));
+    // Only the header: the model, no cells.
+    let only = image_of(&[header.clone(), (END, end_of(1))]);
+    let d = decode(&only[..]).unwrap();
+    assert_eq!(d.decisions, vec![("tx".to_string(), false)]);
+    assert!(d.cubes.iter().all(|c| c.numeric_values.is_empty()));
+    // Run and filter files: not outside a checkpoint, not when missing.
+    let mut runref = Vec::new();
+    for x in [0u32, 0, 1] {
+        put_u32(&mut runref, x);
+    }
+    put_u64(&mut runref, 77);
+    put_u64(&mut runref, 5);
+    let mut filterref = Vec::new();
+    put_u32(&mut filterref, 0);
+    put_u64(&mut filterref, 78);
+    let with_ref = |kind: u8, buf: &Vec<u8>| with_end(vec![header.clone(), (kind, buf.clone())]);
+    assert!(said(with_ref(RUNREF, &runref)).contains("a run file outside a checkpoint"));
+    assert!(said(with_ref(FILTERREF, &filterref)).contains("a filter file outside a checkpoint"));
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, buf) in [(RUNREF, &runref), (FILTERREF, &filterref)] {
+        let image = image_of(&with_ref(kind, buf));
+        assert!(load(&image, Some(dir.path()), &caps).is_err(), "{kind}");
+        // An image made elsewhere: a file not among its parts.
+        let ids = std::collections::HashMap::from([(1u64, 1u64)]);
+        let e = read_image(&image[..], Some((dir.path(), Some(&ids))), |_| Ok(()), |_| Ok(())).err().unwrap();
+        assert!(e.to_string().contains("is not among its parts"), "{e}");
+    }
+    // Not an image, another version, cut inside the magic.
+    assert!(decode(&b"SDCKPX\0\0\x0d\0\0\0"[..]).err().unwrap().to_string().contains("not an image"));
+    let mut other = image.clone();
+    other[8] = 12;
+    assert!(decode(&other[..]).err().unwrap().to_string().contains("unsupported image version 12"));
+    assert!(decode(&image[..7]).err().unwrap().to_string().contains("not an image"));
+}
 
 /// The pieces of a model out of their order are refused: a sandbox's
 /// cells before any sandbox, a piece of a dimension before its start,
@@ -835,6 +946,81 @@ fn pieces_of_the_model_out_of_their_order_are_refused() {
 /// An image of a header and nothing else.
 fn image_of_header(h: &CheckpointData) -> Vec<u8> {
     write_image(Vec::new(), h, &[], None).unwrap()
+}
+
+/// What is wrong with reading `image`, damaged: it must give an error, or
+/// the model and cells of `model`/`cells` (damage that changes nothing is
+/// no damage); never a panic or another model.
+fn damaged_read(image: &[u8], caps: &[Vec<usize>], model: &[u8], cells: &[Cells]) -> Option<String> {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(image, None, caps)));
+    match read {
+        Err(_) => return Some("a panic".into()),
+        Ok(Err(_)) => {}
+        Ok(Ok((h, stores))) => {
+            if model_bytes(&h) != model {
+                return Some("read as another model".into());
+            }
+            let got: Vec<Cells> = stores.iter().map(cells_of).collect();
+            if got != cells {
+                return Some(format!("read as other cells: {got:?}"));
+            }
+        }
+    }
+    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode(image).map(|mut d| {
+            let got: Vec<Cells> = d.cubes.iter().map(applied).collect();
+            for c in &mut d.cubes {
+                (c.numeric_coords, c.numeric_values, c.text_coords, c.text_values) = Default::default();
+            }
+            (model_bytes(&d), got)
+        })
+    }));
+    match decoded {
+        Err(_) => Some("a panic decoding".into()),
+        Ok(Ok((m, _))) if m != model => Some("decoded as another model".into()),
+        Ok(Ok((_, got))) if got != cells => Some(format!("decoded as other cells: {got:?}")),
+        _ => None,
+    }
+}
+
+/// A small image cut at every byte is refused (it has no end), and with
+/// each bit of every byte flipped is refused or reads as it was written:
+/// never a panic, never another model or other cells.
+#[test]
+fn an_image_cut_or_flipped_anywhere_is_refused_or_unchanged() {
+    let (image, caps) = small_image();
+    let (h, stores) = load(&image, None, &caps).unwrap();
+    let model = model_bytes(&h);
+    let cells: Vec<Cells> = stores.iter().map(cells_of).collect();
+    for cut in 0..image.len() {
+        assert!(load(&image[..cut], None, &caps).is_err(), "cut at {cut}");
+        assert!(decode(&image[..cut]).is_err(), "cut at {cut}");
+    }
+    // (A frame's payload is under its checksum, which finds any one bit
+    // flipped: one bit of each of its bytes; every bit of the bytes no
+    // checksum covers, the file's head and each frame's.)
+    let mut heads: Vec<usize> = (0..12).collect();
+    let mut at = 12;
+    while at < image.len() {
+        heads.extend(at..at + 9);
+        at += 9 + u32::from_le_bytes(image[at + 1..at + 5].try_into().unwrap()) as usize;
+    }
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut flipped = image.clone();
+    let mut wrongs = Vec::new();
+    for at in 0..image.len() {
+        let bits = if heads.contains(&at) { 0..8 } else { at % 8..at % 8 + 1 };
+        for bit in bits {
+            flipped[at] ^= 1 << bit;
+            if let Some(wrong) = damaged_read(&flipped, &caps, &model, &cells) {
+                wrongs.push(format!("byte {at} bit {bit}: {wrong}"));
+            }
+            flipped[at] ^= 1 << bit;
+        }
+    }
+    std::panic::set_hook(hook);
+    assert!(wrongs.is_empty(), "{} of {} bytes: {:#?}", wrongs.len(), image.len(), &wrongs[..wrongs.len().min(20)]);
 }
 
 // ----- images earlier releases wrote -----
@@ -967,7 +1153,7 @@ fn this_release_writes_the_images_0_9_0_beta_25_wrote() {
     }
 }
 
-// ----- the model's pieces at a frame's size -----
+// ----- the model's pieces, layouts that do not fit, runs out of order -----
 
 /// The name of a catalog frame's piece (a dimension's: its own).
 fn piece_name(buf: &[u8]) -> String {
@@ -1088,4 +1274,117 @@ fn dimensions_at_the_size_of_a_piece_read_back_as_written() {
         let back = decode(&image[..]).unwrap();
         assert_eq!(model_bytes(&back), model_bytes(&h), "{leaves}");
     }
+}
+
+/// Runs whose element order is not the one given them are refused, not
+/// decoded under another: a layout of other positions than the cube's,
+/// one of other orders, one given to another cube, none at all. So are
+/// runs out of their order (a later run without the one before), as run
+/// frames and as run files. A count of loose cells that is not theirs
+/// sizes and does not bound: the cells read are those that follow.
+#[test]
+fn runs_without_their_element_order_or_out_of_order_are_refused() {
+    let next = std::sync::atomic::AtomicU64::new(1);
+    let dir = tempfile::tempdir().unwrap();
+    for files in [false, true] {
+        let (a, ca) = shaped(Shape::Shared);
+        let (b, cb) = shaped(Shape::RunsAndRecent);
+        let caps = vec![ca, cb];
+        let header = bare_header(&[3, 2]);
+        let rf = files.then(|| RunFiles::new(dir.path(), &next));
+        let image = write_image(Vec::new(), &header, &[&a, &b], rf.as_ref()).unwrap();
+        let runs = files.then(|| runs_dir(dir.path()));
+        let read = |frames: Vec<(u8, Vec<u8>)>| load(&image_of(&frames), runs.as_deref(), &caps).map(|_| ());
+        let frames = frames_of(&image);
+        assert!(read(frames.clone()).is_ok());
+        let at = frames.iter().position(|(k, _)| *k == LAYOUT).unwrap();
+        let with_layout = |payload: Vec<u8>| {
+            let mut f = frames.clone();
+            f[at].1 = payload;
+            f
+        };
+        let layout = |cube: u32, tables: &[&[ElementId]]| {
+            let l = Layout::from_tables(tables.iter().map(|t| t.to_vec()).collect()).unwrap();
+            TablesOut::default().frame(cube, &l)
+        };
+        let x4: &[ElementId] = &X4;
+        let other: &[ElementId] = &[0, 1, 3, 2];
+        for (what, payload) in [
+            ("two positions for three", layout(0, &[x4, &[]])),
+            ("four positions for three", layout(0, &[x4, &[], x4, &[]])),
+            ("other orders", layout(0, &[other, &[], x4])),
+            ("another cube's", layout(1, &[x4, &[], x4])),
+        ] {
+            let e = read(with_layout(payload)).err().unwrap_or_else(|| panic!("{what} taken (files {files})"));
+            assert!(e.to_string().contains("element order is missing"), "{what}: {e}");
+        }
+        let mut none = frames.clone();
+        none.remove(at);
+        let n = none.len() as u64 - 1;
+        none.last_mut().unwrap().1 = end_of(n);
+        assert!(read(none).err().unwrap().to_string().contains("element order is missing"));
+        // Cube 1's first run left out: its second is out of order.
+        let kind = if files { RUNREF } else { RUN };
+        let first = frames
+            .iter()
+            .position(|(k, buf)| *k == kind && u32::from_le_bytes(buf[..4].try_into().unwrap()) == 1)
+            .unwrap();
+        let mut skipped = frames.clone();
+        skipped.remove(first);
+        let n = skipped.len() as u64 - 1;
+        skipped.last_mut().unwrap().1 = end_of(n);
+        let e = read(skipped).expect_err("refused");
+        assert!(e.to_string().contains("sorted run 1 out of order"), "{e}");
+        // Counts that are not the cells': the cells that follow are read.
+        let count_at = frames.iter().position(|(k, _)| *k == COUNT).unwrap();
+        for count in [0u64, 1, u32::MAX as u64, u64::MAX] {
+            let mut f = frames.clone();
+            let cube = f[count_at].1[..4].to_vec();
+            f[count_at].1 = [cube, count.to_le_bytes().to_vec()].concat();
+            let (_, back) = load(&image_of(&f), runs.as_deref(), &caps).unwrap();
+            assert_eq!(cells_of(&back[0]), cells_of(&a), "count {count}");
+            assert_eq!(cells_of(&back[1]), cells_of(&b), "count {count}");
+        }
+    }
+}
+
+/// A cells frame whose coordinates are not its values' (by the cube's
+/// positions) is refused, by a decoded image as by a loaded one: the
+/// cells of two such frames lined up again, and were read as other cells.
+#[test]
+fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
+    let header = bare_header(&[2]);
+    let head = frames_of(&image_of_header(&header))[0].clone();
+    let cells = |coords: Vec<ElementId>, values: Vec<&str>| {
+        let c = CellChunk {
+            cube: 0,
+            text_coords: coords,
+            text_values: values.into_iter().map(str::to_string).collect(),
+            ..Default::default()
+        };
+        let mut b = Vec::new();
+        ciborium::into_writer(&c, &mut b).unwrap();
+        (CELLS, b)
+    };
+    let image = |frames: Vec<(u8, Vec<u8>)>| {
+        let mut f = vec![head.clone()];
+        f.extend(frames);
+        let n = f.len() as u64;
+        f.push((END, end_of(n)));
+        image_of(&f)
+    };
+    let good = image(vec![cells(vec![1, 2, 3, 4], vec!["a", "b"])]);
+    assert_eq!(applied(&decode(&good[..]).unwrap().cubes[0]).1.len(), 2);
+    let lined_up = image(vec![cells(vec![1, 2, 3], vec!["a"]), cells(vec![4], vec!["b"])]);
+    let e = decode(&lined_up[..]).err().expect("refused");
+    assert!(e.to_string().contains("malformed cell data"), "{e}");
+    assert!(load(&lined_up, None, &[vec![5, 5]]).err().unwrap().to_string().contains("malformed cell data"));
+    // (A zero of either sign is no cell: none is written.)
+    let mut s = CellStore::new(2, &[3, 3]);
+    s.set_number(&[1, 1], 5.0);
+    s.set_number(&[1, 1], -0.0);
+    s.set_number(&[2, 2], -0.0);
+    assert_eq!(s.numeric_len(), 0);
+    let frames = frames_of(&write_image(Vec::new(), &header, &[&s], None).unwrap());
+    assert_eq!(frames.len(), 2, "a header and the end");
 }

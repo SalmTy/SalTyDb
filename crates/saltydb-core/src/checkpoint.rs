@@ -147,6 +147,9 @@ impl TablesIn {
                 new.push(p);
             }
         }
+        if c.pos != buf.len() {
+            return Err(bad());
+        }
         let layout = crate::store::Layout::from_tables(tables).ok_or_else(bad)?;
         self.read.extend(new.into_iter().map(|p| layout.tables()[p].clone()));
         Ok((cube, layout))
@@ -812,18 +815,31 @@ fn encode_numbers(cube: u32, arity: usize, coords: &[ElementId], values: &[f64])
 fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
     let bad = || Error::Stored("numbers frame truncated".into());
     let mut pos = 0usize;
-    let cube = get_varint(buf, &mut pos)? as u32;
-    let arity = get_varint(buf, &mut pos)? as usize;
-    let n = get_varint(buf, &mut pos)? as usize;
+    // (What no writer writes is a damaged frame, said as one, not taken as
+    // something else: a count of cells or positions past the frame's
+    // bytes (each cell takes one at least, and each position of a packed
+    // frame), with no room made for it; a position wider than an id, or
+    // packed keys wider than a key; a key or an id out of its range.)
+    let at_most = |v: u128, most: usize| usize::try_from(v).ok().filter(|v| *v <= most).ok_or_else(bad);
+    let cube = u32::try_from(get_varint(buf, &mut pos)?).map_err(|_| bad())?;
+    let arity = at_most(get_varint(buf, &mut pos)?, buf.len())?;
+    let n = at_most(get_varint(buf, &mut pos)?, buf.len())?;
     let packed = *buf.get(pos).ok_or_else(bad)? == 1;
     pos += 1;
     let mut coords = Vec::with_capacity(n * arity);
     if packed {
         let widths = buf.get(pos..pos + arity).ok_or_else(bad)?.to_vec();
         pos += arity;
+        let total: u32 = widths.iter().map(|&w| w as u32).sum();
+        if widths.iter().any(|&w| w > 32) || total > 127 {
+            return Err(bad());
+        }
         let mut prev: i128 = 0;
         for _ in 0..n {
-            let k = prev + unzigzag(get_varint(buf, &mut pos)?);
+            let k = prev.checked_add(unzigzag(get_varint(buf, &mut pos)?)).ok_or_else(bad)?;
+            if k < 0 || k >> total != 0 {
+                return Err(bad());
+            }
             prev = k;
             let mut k = k as u128;
             for &w in &widths {
@@ -835,8 +851,8 @@ fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
         let mut prev = vec![0i128; arity];
         for _ in 0..n {
             for p in prev.iter_mut() {
-                *p += unzigzag(get_varint(buf, &mut pos)?);
-                coords.push(*p as ElementId);
+                *p = p.checked_add(unzigzag(get_varint(buf, &mut pos)?)).ok_or_else(bad)?;
+                coords.push(ElementId::try_from(*p).map_err(|_| bad())?);
             }
         }
     }
@@ -876,6 +892,12 @@ fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
             let x = lo.wrapping_add(off) as f64;
             values.push(if scale == 0 { x } else { x / POW10[scale] });
         }
+    }
+    // (Bytes after the last cell: not a numbers frame. A run frame whose
+    // kind was damaged to this one read as a frame of no cells, and the
+    // run was lost without a word.)
+    if pos != buf.len() {
+        return Err(Error::Stored("numbers frame: bytes after its cells".into()));
     }
     Ok(CellChunk { cube, numeric_coords: coords, numeric_values: values, ..Default::default() })
 }
@@ -1054,22 +1076,38 @@ pub(crate) fn read_image<R: Read>(
     let mut frames = 0u64;
     loop {
         let (kind, buf) = read_frame(&mut r)?;
-        let decode = |e: ciborium::de::Error<std::io::Error>| Error::Stored(format!("image decode: {e}"));
+        // (A frame's kind is not under its checksum: a payload is taken
+        // only whole, and only of the length its kind has, so that a kind
+        // damaged to another's is refused, not read as something else.)
+        fn whole<T: serde::de::DeserializeOwned>(mut buf: &[u8]) -> Result<T> {
+            let v = ciborium::from_reader(&mut buf).map_err(|e| Error::Stored(format!("image decode: {e}")))?;
+            if !buf.is_empty() {
+                return Err(Error::Stored("image decode: bytes after the value".into()));
+            }
+            Ok(v)
+        }
+        let sized = |len: usize| {
+            if buf.len() == len {
+                Ok(Cursor { buf: &buf, pos: 0 })
+            } else {
+                Err(Error::Stored(format!("image: malformed frame of kind {kind} ({} bytes)", buf.len())))
+            }
+        };
         match kind {
             HEADER => {
                 if catalog.is_some() || on_header.is_none() {
                     return Err(Error::Stored("image: two headers".into()));
                 }
-                catalog = Some(Assembling::new(ciborium::from_reader(&buf[..]).map_err(decode)?));
+                catalog = Some(Assembling::new(whole(&buf)?));
             }
             CATALOG => {
                 let catalog =
                     catalog.as_mut().ok_or_else(|| Error::Stored("image: a piece of the model out of place".into()))?;
-                catalog.add(ciborium::from_reader(&buf[..]).map_err(decode)?)?;
+                catalog.add(whole(&buf)?)?;
             }
             CELLS => {
                 deliver(&mut catalog, &mut on_header)?;
-                on_cells(ciborium::from_reader(&buf[..]).map_err(decode)?)?;
+                on_cells(whole(&buf)?)?;
             }
             NUMBERS => {
                 deliver(&mut catalog, &mut on_header)?;
@@ -1081,7 +1119,7 @@ pub(crate) fn read_image<R: Read>(
             }
             RUNREF => {
                 deliver(&mut catalog, &mut on_header)?;
-                let mut c = Cursor { buf: &buf, pos: 0 };
+                let mut c = sized(28)?;
                 let (cube, run, _count) = (c.u32()?, c.u32()?, c.u32()?);
                 let (file, live) = (c.u64()?, c.u64()?);
                 let (dir, ids) = runs.ok_or_else(|| Error::Stored("image: a run file outside a checkpoint".into()))?;
@@ -1092,7 +1130,7 @@ pub(crate) fn read_image<R: Read>(
             }
             FILTERREF => {
                 deliver(&mut catalog, &mut on_header)?;
-                let mut c = Cursor { buf: &buf, pos: 0 };
+                let mut c = sized(12)?;
                 let (cube, file) = (c.u32()?, c.u64()?);
                 let (dir, ids) =
                     runs.ok_or_else(|| Error::Stored("image: a filter file outside a checkpoint".into()))?;
@@ -1102,7 +1140,7 @@ pub(crate) fn read_image<R: Read>(
             }
             COUNT => {
                 deliver(&mut catalog, &mut on_header)?;
-                let mut c = Cursor { buf: &buf, pos: 0 };
+                let mut c = sized(12)?;
                 let (cube, count) = (c.u32()?, c.u64()?);
                 on_cells(CellChunk { cube, count: Some(count), ..Default::default() })?;
             }
@@ -1112,9 +1150,14 @@ pub(crate) fn read_image<R: Read>(
                 on_cells(CellChunk { cube, layout: Some(layout), ..Default::default() })?;
             }
             END => {
-                let count: u64 = ciborium::from_reader(&buf[..]).map_err(decode)?;
+                let count: u64 = whole(&buf)?;
                 if count != frames {
                     return Err(Error::Stored("image: frame count mismatch".into()));
+                }
+                // (Nothing follows the end: bytes after it are damage, or
+                // another image's.)
+                if r.read(&mut [0u8; 1])? != 0 {
+                    return Err(Error::Stored("image: bytes after its end".into()));
                 }
                 // (An image without cells: the model is all of it.)
                 if catalog.is_some() {
@@ -1844,6 +1887,14 @@ pub(crate) fn decode(r: impl Read) -> Result<CheckpointData> {
         |c| {
             let mut cubes = cubes.borrow_mut();
             let s = cubes.get_mut(c.cube as usize).ok_or_else(|| Error::Stored("image: unknown cube".into()))?;
+            // (Each frame's coordinates are its own values': two frames that
+            // were not lined up again, and were read as other cells.)
+            let arity = s.dimensions.len().max(1);
+            if c.numeric_coords.len() != c.numeric_values.len() * arity
+                || c.text_coords.len() != c.text_values.len() * arity
+            {
+                return Err(Error::Stored("image: malformed cell data".into()));
+            }
             // A run's cells in the order they are applied: runs oldest
             // first, then the cells after them (zeros remove).
             if let Some(layout) = c.layout {
@@ -2136,3 +2187,6 @@ mod golden_model;
 
 #[cfg(test)]
 mod image_tests;
+
+#[cfg(test)]
+mod frame_tests;

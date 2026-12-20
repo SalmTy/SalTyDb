@@ -40,6 +40,33 @@ pub struct RunFrame {
 }
 
 impl RunFrame {
+    /// Whether the frame's parts fit one another as a store writes them:
+    /// a block for each 128 keys (the last one short), each of them a key
+    /// width and a value block, widths a key and a value can have, key
+    /// bits a key holds and a Bloom filter of whole blocks. (A frame of
+    /// more keys than blocks, its checksum right, ended the server reading
+    /// a block past the last.)
+    pub fn check(&self) -> crate::Result<()> {
+        let blocks = (self.nkeys as usize).div_ceil(BLOCK);
+        let fits = self.fences.len() == blocks
+            && self.widths.len() == blocks
+            && self.key_starts.len() == blocks
+            && self.vblocks.len() == blocks
+            && self.widths.iter().all(|&w| w <= 128)
+            && self
+                .vblocks
+                .iter()
+                .all(|&(_, scale, width, _)| width == RAW || (width <= 64 && (scale as usize) < POW10.len()))
+            && self.bits.iter().all(|&b| b <= 32)
+            && self.bits.iter().map(|&b| u32::from(b)).sum::<u32>() <= 128
+            && self.bloom.len().is_multiple_of(BLOOM_BLOCK_WORDS);
+        if fits {
+            Ok(())
+        } else {
+            Err(crate::Error::Stored("sorted run frame malformed".into()))
+        }
+    }
+
     /// Visits the frame's cells in key order (removal markers as zeros);
     /// `layout` is the element order its store was written with, if any.
     pub fn for_each_cell(
@@ -47,6 +74,7 @@ impl RunFrame {
         layout: Option<&std::sync::Arc<Layout>>,
         mut f: impl FnMut(&[ElementId], f64),
     ) -> crate::Result<()> {
+        self.check()?;
         let codec = stored_codec(&self.bits, self.layout, layout)?;
         let (mut keys, mut values) = (PackedKeys::default(), PackedValues::default());
         keys.append_frame(self);
@@ -533,6 +561,17 @@ impl Loader {
         Ok(false)
     }
 
+    /// Runs come oldest first, each after the one before: a run numbered
+    /// past the next is damage, refused (room was made for as many runs as
+    /// its number said: a bit flipped in it under a right checksum asked
+    /// for 40 GB and ended the process).
+    fn next_run(&self, run: u32) -> crate::Result<()> {
+        if run as usize > self.loaded.len() {
+            return Err(crate::Error::Stored(format!("sorted run {run} out of order")));
+        }
+        Ok(())
+    }
+
     /// The element order the runs that follow are stored under (an image
     /// gives it before a store's runs).
     pub fn set_layout(&mut self, layout: std::sync::Arc<Layout>) {
@@ -556,6 +595,7 @@ impl Loader {
             }
             return Ok(());
         }
+        self.next_run(run)?;
         self.loaded_live = Some(live);
         while self.loaded.len() <= run as usize {
             self.loaded.push((PackedKeys::default(), PackedValues::default(), Vec::new(), Buf::default(), 0));
@@ -565,6 +605,7 @@ impl Loader {
     }
 
     pub fn push_run_frame(&mut self, f: RunFrame) -> crate::Result<()> {
+        f.check()?;
         if !self.takes_layout(&f.bits, f.layout)? {
             // Another layout: decode the frame's cells and store them normally.
             let layout = self.layout.clone();
@@ -576,6 +617,7 @@ impl Loader {
                 }
             });
         }
+        self.next_run(f.run)?;
         self.loaded_live = Some(f.live);
         while self.loaded.len() <= f.run as usize {
             self.loaded.push((PackedKeys::default(), PackedValues::default(), Vec::new(), Buf::default(), 0));
