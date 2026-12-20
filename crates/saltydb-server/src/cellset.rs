@@ -93,10 +93,11 @@ pub struct Cellset {
     /// only with the cells' lock held for writing.
     picklists_paged: Mutex<Vec<u64>>,
     /// The generation of the model the owner's holds were last looked up
-    /// in (`u64::MAX`: never), and the holds the cells were marked with
-    /// (see `refresh_holds`).
+    /// in (`u64::MAX`: never), and the holds the cells were marked with,
+    /// with the versions of the cube's dimensions then (see
+    /// `refresh_holds`).
     holds_at: AtomicU64,
-    holds_marked: Mutex<Option<Arc<saltydb_core::spread::Holds>>>,
+    holds_marked: Mutex<(Option<Arc<saltydb_core::spread::Holds>>, Vec<u64>)>,
 }
 
 /// Which of what a query left out of its cells a reader needs (see
@@ -340,10 +341,18 @@ impl Cellset {
         // again since the query, of the cells it still has alone.)
         let cube = model.cube(&self.cube).ok();
         let now = model.holds(&self.owner, &self.cube).filter(|h| !h.is_empty()).cloned();
+        // (The same holds over dimensions edited since mark other cells:
+        // an element deleted is no cell of the cube any more.)
+        let versions: Vec<u64> = match (&now, cube) {
+            (Some(_), Some(cube)) => {
+                model.cube_dims(cube).map(|d| d.iter().map(|d| d.version()).collect()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
         let mut marked = self.holds_marked.lock();
-        let same = match (&*marked, &now) {
+        let same = match (&marked.0, &now) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) && marked.1 == versions,
             _ => false,
         };
         if !same {
@@ -353,7 +362,7 @@ impl Cellset {
                 let address = self.addressing(model, cube);
                 mark_holds_where(&mut cells, holds, |coords| address.holds(coords));
             }
-            *marked = now;
+            *marked = (now, versions);
         }
         self.holds_at.store(model.generation, Ordering::Release);
     }
@@ -554,7 +563,7 @@ impl CellsetStore {
             picklists_pending: std::sync::atomic::AtomicBool::new(flags_pending),
             picklists_paged: Mutex::new(Vec::new()),
             holds_at: AtomicU64::new(u64::MAX),
-            holds_marked: Mutex::new(None),
+            holds_marked: Mutex::new((None, Vec::new())),
             database,
             cube,
             dimensions,

@@ -11,6 +11,7 @@ mod changed_model {
     pub mod batches;
     pub mod cellsets;
     pub mod kit;
+    pub mod lifetimes;
     pub mod objects;
     pub mod runs;
     pub mod secured;

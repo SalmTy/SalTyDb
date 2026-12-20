@@ -133,6 +133,9 @@ impl Server {
         );
         assert!(s < 300 || s == 409 || s == 400, "{s} {v}");
         let attrs = format!("}}ElementAttributes_{dim}");
+        // (The element's own list, where it has one, holds its attribute's
+        // cell too: emptied first.)
+        self.put(&attrs, &[element, "Picklist"], json!(""));
         self.put(&attrs, &[element, "Picklist"], json!(list));
     }
 

@@ -41,6 +41,7 @@ Entries marked *(pull request 4)* were contributed by Dariusz Danielewski ([@Dar
 
 ### Fixed
 
+- REST: a kept cellset read again after an element of its cube was deleted still showed the reader's hold (`Updateable` 0x200) at the cells of that element, until the reader's holds themselves changed. The holds are marked again when the cube's dimensions changed since they were marked, at the cells the cube still has.
 - $batch: a query (`ExecuteMDX`, a view's `Execute`) inside an atomicity group (a change set) that was undone answered "not run" (424), yet its cellset was kept and listed among the user's (`Cellsets`), of a cube the change set may have made and then taken back. The cellsets a change set made now go when it is undone; those of one that commits stay.
 - Processes: a process debugged in a sandbox (`Processes('p')/tm1.Debug?!sandbox=S`) read and wrote the base data; executed there, it works in the sandbox. Debugged, it now works in the sandbox the request names too.
 - REST: a user deleted and made again under the same name found the deleted user's kept cellsets (listed them, read the values the deleted user was allowed to read through them, wrote and deleted through them) for as long as the cellsets were kept. A cellset is now kept for the user it was made for, not their name, as an asynchronous request's result is: another user of that name gets `404`.
