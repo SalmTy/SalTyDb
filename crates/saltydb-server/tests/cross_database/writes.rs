@@ -206,3 +206,38 @@ fn a_cellset_of_a_cube_made_again_there_writes_nothing() {
         }
     }
 }
+
+/// A write through a cellset of another database's cube inside an atomic
+/// group of a `$batch` (a change set of the caller's database), whose
+/// other request fails: undone with the group, as a write to the caller's
+/// own cube is, or refused; never left in the other database alone.
+#[test]
+fn a_write_there_in_a_change_set_that_fails_is_not_kept() {
+    let s = matrix(&["same"]);
+    let there = s.cellset("same", &foreign());
+    let here = s.cellset("same", &format!("{QUERY}[C]"));
+    let json_header = json!({ "Content-Type": "application/json" });
+    let w = |id: &str, cs: &str, ordinal: u64, value: Value| json!({ "id": id, "atomicityGroup": "g", "method": "PATCH", "url": format!("Cellsets('{cs}')/Cells"), "headers": json_header, "body": [{ "Ordinal": ordinal, "Value": value }] });
+    let bad = json!({ "id": "bad", "atomicityGroup": "g", "method": "DELETE", "url": "Dimensions('Nope')" });
+    let v = s.ok(
+        "same",
+        "POST",
+        "$batch",
+        json!({ "requests": [w("1", &there, 3, json!(55)), w("2", &here, 3, json!(66)), bad] }),
+    );
+    let first = v["responses"].as_array().unwrap().iter().find(|r| r["id"] == "1").unwrap();
+    assert!(first["status"].as_i64().unwrap() >= 400, "{v}");
+    let here_now = s.values("same", "SELECT {[M].[M].[v]} ON 0, {[R].[R].[r1]} ON 1 FROM [C]");
+    assert_eq!(here_now, [json!(100)], "the caller's own write was undone");
+    assert_eq!(b_cells(&s)[0], json!(1), "the write to b was kept: {v}");
+    // Alone in its group: refused all the same (it cannot be undone).
+    let v = s.ok("same", "POST", "$batch", json!({ "requests": [w("1", &there, 3, json!(55))] }));
+    assert_eq!(v["responses"][0]["status"], 400, "{v}");
+    assert_eq!(b_cells(&s)[0], json!(1));
+    // Outside a group: written.
+    let mut alone = w("1", &there, 3, json!(55));
+    alone.as_object_mut().unwrap().remove("atomicityGroup");
+    let v = s.ok("same", "POST", "$batch", json!({ "requests": [alone] }));
+    assert_eq!(v["responses"][0]["status"], 204, "{v}");
+    assert_eq!(b_cells(&s)[0], json!(55));
+}

@@ -494,6 +494,13 @@ fn update_cellset_as(
         ));
     }
     let (other, _, _) = target?;
+    // Another database's cube takes no write from a change set of this one:
+    // it would be written at once, kept when the change set is undone.
+    if other.is_some() && db.database().is_none() {
+        return Err(bad_request(
+            "A cellset of another database's cube is not written inside a change set: write it outside one.",
+        ));
+    }
     let mut batches = Vec::new();
     if !hold_ops.is_empty() {
         batches.push(hold_ops);
