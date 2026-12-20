@@ -16,6 +16,7 @@ the cell a query reads.
 | `icon/saltydb-icon-{64,128,180,192,256,512,1024}.png` | App icon (dark) as PNG; 180 for Apple touch icons, 192 and 512 for web app manifests |
 | `icon/saltydb-favicon.svg`, `icon/favicon.ico`, `icon/saltydb-favicon-{16,32,48}.png` | Simplified icon for 16–48 px: the cube fills the tile, two terraces |
 | `icon/saltydb-mark-dark.svg`, `icon/saltydb-mark-light.svg`, `icon/saltydb-mark-*-512.png` | The mark alone, on a transparent background (dark backgrounds / light backgrounds) |
+| `sponsors/tier-{grain,crystal,hopper,feature}.svg` | Sponsor tier icons, drawn by `sponsors/generate.mjs`: the crystal as it grows, a grain of salt, a crystal with two terraces, the full hopper crystal down to the coral leaf cell, and the leaf cell alone for a one-time feature |
 
 ## Colours and type
 
