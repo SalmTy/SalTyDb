@@ -204,6 +204,24 @@ impl Node {
         assert_eq!(s, 201, "{db} {query}: {mdx}: {v}");
         v["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect()
     }
+
+    /// The member names of the rows of a query asked at `db`.
+    #[track_caller]
+    fn rows(&self, db: &str, mdx: &str) -> Vec<String> {
+        let (s, v) = self.call(
+            db,
+            "POST",
+            "ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name)))",
+            json!({ "MDX": mdx }),
+        );
+        assert_eq!(s, 201, "{db}: {mdx}: {v}");
+        v["Axes"][1]["Tuples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["Members"][0]["Name"].as_str().unwrap().to_string())
+            .collect()
+    }
 }
 
 fn basic(user: &str, password: &str) -> String {
@@ -314,6 +332,79 @@ fn the_other_databases_cubes_read_at_either_node_are_its_own() {
     put(cl.n(other), W, "C1", "r1", "", json!(1000));
     for i in 0..2 {
         assert_eq!(cl.n(i).values(E, "", &grid("[west].[C1]")), nums(&[1000, 210, 1520]), "node {}", IDS[i]);
+    }
+}
+
+/// A sandbox of the same name in both databases, with other values: a
+/// query of west's cube asked at east in east's sandbox reads west's base
+/// data, on whichever node leads the cube (as a query of another
+/// database's cube on one node does); east's own cube reads east's
+/// sandbox.
+#[test]
+fn a_query_of_the_other_databases_cube_in_a_sandbox_reads_its_base_data_on_every_node() {
+    let cl = model();
+    let a = cl.n(0);
+    for db in [E, W] {
+        a.ok(db, "POST", "Sandboxes", json!({ "Name": "S" }));
+    }
+    cl.settle();
+    for (db, value) in [(E, 7), (W, 7000)] {
+        for cube in ["C0", "C1"] {
+            put(a, db, cube, "r2", "?!sandbox=S", json!(value));
+        }
+    }
+    for i in 0..2 {
+        let n = cl.n(i);
+        for cube in ["C0", "C1"] {
+            let plus = if cube == "C1" { 10 } else { 0 };
+            assert_eq!(
+                n.values(E, "!sandbox=S&", &grid(&format!("[west].[{cube}]"))),
+                nums(&[100 + plus, 200 + plus, 600 + 3 * plus]),
+                "west's {cube} from east's sandbox at node {}",
+                IDS[i]
+            );
+            assert_eq!(
+                n.values(E, "!sandbox=S&", &grid(&format!("[{cube}]"))),
+                nums(&[1 + plus, 7, 7 + 3 + 1 + 2 * plus]),
+                "east's {cube} in its sandbox at node {}",
+                IDS[i]
+            );
+            assert_eq!(
+                n.values(W, "!sandbox=S&", &grid(&format!("[{cube}]"))),
+                nums(&[100 + plus, 7000, 7000 + 300 + 100 + 2 * plus]),
+                "west's {cube} in its sandbox at node {}",
+                IDS[i]
+            );
+        }
+    }
+}
+
+/// A session subset of east and a public subset of the same name of west:
+/// a query of west's cube asked at east uses west's subset on every node,
+/// whichever node leads the cube.
+#[test]
+fn a_session_subset_is_not_used_by_a_query_of_the_other_databases_cube_on_any_node() {
+    let cl = model();
+    let a = cl.n(0);
+    a.ok(W, "POST", "Dimensions('R')/Hierarchies('R')/Subsets", json!({ "Name": "X", "Expression": "{[R].[R].[r2]}" }));
+    cl.settle();
+    let set = format!("{{{}([R].[R], \"X\")}}", saltydb_core::compat::SUBSET_TO_SET);
+    for i in 0..2 {
+        let n = cl.n(i);
+        // (A request without a session: the subset is the caller's, at this node.)
+        n.ok(
+            E,
+            "POST",
+            &format!("Dimensions('R')/Hierarchies('R')/{SCHEMA_ALIAS}.CreateSessionSubset"),
+            json!({ "Subset": { "Name": "X", "Expression": "{[R].[R].[r1]}" } }),
+        );
+        for cube in ["C0", "C1"] {
+            let here = format!("SELECT {{[M].[M].[v]}} ON 0, {set} ON 1 FROM [{cube}]");
+            assert_eq!(n.rows(E, &here), ["r1"], "east's {cube} at node {}", IDS[i]);
+            let there = here.replace(&format!("[{cube}]"), &format!("[west].[{cube}]"));
+            assert_eq!(n.rows(E, &there), ["r2"], "west's {cube} from east at node {}", IDS[i]);
+            assert_eq!(n.rows(W, &here), ["r2"], "west's {cube} at node {}", IDS[i]);
+        }
     }
 }
 

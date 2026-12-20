@@ -276,21 +276,16 @@ fn execute_query(
     let result = match (&target, &svc.cluster) {
         // MDX pushdown: the leader of the cube's shard materializes the cellset.
         (Some(t), Some(cluster)) if !pin.run(|| t.serves_reads(&cube)) => {
-            let sandbox = db.sandbox().and_then(|(owner, name)| {
+            // (The request's sandbox and session subsets are its own
+            // database's: another database's cube is read without them,
+            // as where this node reads it.)
+            let sandbox = db.sandbox().filter(|_| database.is_none()).and_then(|(owner, name)| {
                 let revision = t.model().sandbox(&owner, &name)?.revision();
                 Some((owner, name, revision))
             });
+            let session_subsets = if database.is_none() { db.session_subsets() } else { Vec::new() };
             t.refuse_if_unfinished(cube.shard()).and_then(|()| {
-                cluster.execute_mdx(
-                    t.name(),
-                    cube.shard(),
-                    text,
-                    opts_mdx,
-                    &model,
-                    identity,
-                    sandbox,
-                    db.session_subsets(),
-                )
+                cluster.execute_mdx(t.name(), cube.shard(), text, opts_mdx, &model, identity, sandbox, session_subsets)
             })
         }
         // Materialize the cellset on the shard owning the cube, next to
