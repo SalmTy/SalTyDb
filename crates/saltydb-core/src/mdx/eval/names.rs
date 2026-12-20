@@ -30,9 +30,9 @@ impl<'a> Evaluator<'a> {
         dim: &Dimension,
         h: &Hierarchy,
         e: ElementId,
-        via: Option<ElementId>,
+        ups: Option<&[ElementId]>,
     ) {
-        Self::member_path(path, h, e, via);
+        Self::member_path(path, h, e, ups);
         out.reserve(16 + dim.name().len() + h.name().len() + 16 * path.len());
         out.push('[');
         push_esc(out, dim.name());
@@ -55,23 +55,30 @@ impl<'a> Evaluator<'a> {
     /// family and under new launches: `Family A^P-10009`, `New
     /// Launches^P-10009`). Element first, then up. (The whole path from the
     /// root was written before.)
-    pub(super) fn member_path(path: &mut Vec<ElementId>, h: &Hierarchy, e: ElementId, via: Option<ElementId>) {
+    /// (`ups`: the occurrence's ancestors, its parent first, when it is
+    /// not the element's first occurrence.)
+    pub(super) fn member_path(path: &mut Vec<ElementId>, h: &Hierarchy, e: ElementId, ups: Option<&[ElementId]>) {
         path.clear();
         path.push(e);
         let tables = h.member_tables();
-        if tables.is_single() || (h.parents(e).len() <= 1 && via.is_none() && Self::occurs_once(h, e)) {
+        if tables.is_single() || (h.parents(e).len() <= 1 && ups.is_none() && Self::occurs_once(h, e)) {
             return;
         }
-        // This occurrence's ancestors: the parent it was reached through,
-        // then first parents up.
+        // This occurrence's ancestors: those it was reached through, or
+        // first parents up.
         let mut own = vec![e];
-        let mut cur = via.or_else(|| tables.parent(e));
-        while let Some(p) = cur {
-            own.push(p);
-            if own.len() > 10_000 {
-                break;
+        match ups {
+            Some(ups) => own.extend_from_slice(ups),
+            None => {
+                let mut cur = tables.parent(e);
+                while let Some(p) = cur {
+                    own.push(p);
+                    if own.len() > 10_000 {
+                        break;
+                    }
+                    cur = tables.parent(p);
+                }
             }
-            cur = tables.parent(p);
         }
         // Every occurrence's ancestors (a few; capped).
         let mut all: Vec<Vec<ElementId>> = Vec::new();
@@ -129,7 +136,7 @@ impl<'a> Evaluator<'a> {
                     &hi.dim,
                     self.h(m.h),
                     e,
-                    (m.via != NO_VIA).then_some(m.via),
+                    self.occurrence_ups(m).as_deref(),
                 );
                 out
             }
@@ -188,17 +195,20 @@ impl<'a> Evaluator<'a> {
         }
         let hi = &self.hiers[h as usize];
         let e = hi.dim.lookup_in(self.h(h), leaf).ok()?;
-        // A caret path selects the member under a specific parent.
-        let via = name
-            .rsplit('^')
-            .nth(1)
-            .and_then(|p| hi.dim.lookup_in(self.h(h), p).ok())
-            .filter(|p| {
-                let parents = self.h(h).parents(e);
-                parents.len() > 1 && parents.contains(p) && self.h(h).member_tables().parent(e) != Some(*p)
-            })
-            .unwrap_or(NO_VIA);
-        Some(Mem { h, id: MId::Element(e), via })
+        // A caret path selects the member under specific parents: each
+        // step a child of the one before (any other path is the element's
+        // first occurrence).
+        let mut steps = name.split('^').map(|s| hi.dim.lookup_in(self.h(h), s).ok());
+        let mut at = steps.next().flatten().map(|top| Mem::el(h, top));
+        for step in steps {
+            at = match (at, step) {
+                (Some(m @ Mem { id: MId::Element(p), .. }), Some(c)) if self.h(h).parents(c).contains(&p) => {
+                    Some(self.child_under(m, c))
+                }
+                _ => None,
+            };
+        }
+        Some(at.filter(|m| m.id == MId::Element(e)).unwrap_or(Mem::el(h, e)))
     }
 
     /// Depth-first walk of a hierarchy (the reference server `.Members`): roots in index order,

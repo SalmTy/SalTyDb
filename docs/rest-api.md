@@ -687,7 +687,9 @@ parent). Both are 32-bit integers, as the reference server's `$metadata` describ
 On an axis of several hierarchies each column is read within the runs of tuples whose outer
 members are the same, and a member repeated in consecutive tuples counts once. A member
 with several parents is under the parent it was reached through (`.Members`, `Children` of
-that parent), under its first parent otherwise. A calculated member is under no parent, even
+that parent), under its first parent otherwise, and so is everything below it reached from
+there (`DESCENDANTS` of `K` has `K^Q1^r1` under `K^Q1`); a member named by itself is its first
+occurrence. A calculated member is under no parent, even
 one named in its definition. `ExecuteMDXSetExpression` gives its tuples the same flags.
 
 Cell properties: `Ordinal`, `Status` (`Data` or `Null`), `Value`, `FormatString`,

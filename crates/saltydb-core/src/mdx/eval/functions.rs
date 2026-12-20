@@ -284,7 +284,7 @@ impl<'a> Evaluator<'a> {
         let name = match m.id {
             MId::Element(e) => {
                 let mut path = Vec::new();
-                Self::member_path(&mut path, self.h(m.h), e, (m.via != NO_VIA).then_some(m.via));
+                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref());
                 path.iter().rev().map(|id| hi.dim.element_name(*id)).collect::<Vec<_>>().join("^")
             }
             MId::Calc(_) => self.member_name(m),

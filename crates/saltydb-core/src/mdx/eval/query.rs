@@ -78,6 +78,7 @@ impl<'a> Evaluator<'a> {
             sets: HashMap::default(),
             inline_sets: HashMap::default(),
             levels: Default::default(),
+            occurrences: Default::default(),
             cache: Default::default(),
             depth: 0,
             sparse_exact: false,

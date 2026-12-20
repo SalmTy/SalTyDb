@@ -34,25 +34,53 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Children of a member. A child records the parent it was reached
-    /// through only when that matters, i.e. for an element with several
-    /// parents reached through a parent other than its first one: like the reference server,
-    /// `[D].[H].[X]` and the first-parent `X` are the same member.
+    /// through only when that matters, i.e. when it is not on the way down
+    /// the first parents: an element with several parents reached through
+    /// another than its first, and everything below it. Like the reference
+    /// server, `[D].[H].[X]` and the first-parent `X` are the same member.
     pub(super) fn children(&self, m: Mem) -> Vec<Mem> {
         match m.id {
-            MId::Element(e) => {
-                let hier = self.h(m.h);
-                let tables = hier.member_tables();
-                hier.children(e)
-                    .iter()
-                    .map(|(c, _)| {
-                        let parents = hier.parents(*c);
-                        let via = if parents.len() > 1 && tables.parent(*c) != Some(e) { e } else { NO_VIA };
-                        Mem { h: m.h, id: MId::Element(*c), via }
-                    })
-                    .collect()
-            }
+            MId::Element(e) => self.h(m.h).children(e).iter().map(|(c, _)| self.child_under(m, *c)).collect(),
             MId::Calc(_) => vec![],
         }
+    }
+
+    /// The member an element is as a child of `parent` (see `children`).
+    pub(super) fn child_under(&self, parent: Mem, child: ElementId) -> Mem {
+        let first = match parent.id {
+            MId::Element(p) => parent.via == NO_VIA && self.h(parent.h).member_tables().parent(child) == Some(p),
+            MId::Calc(_) => true,
+        };
+        if first {
+            return Mem::el(parent.h, child);
+        }
+        let mut held = self.occurrences.borrow_mut();
+        let next = held.parents.len() as u32;
+        let via = *held.at.entry(parent).or_insert(next);
+        if via == next {
+            held.parents.push(parent);
+        }
+        Mem { h: parent.h, id: MId::Element(child), via }
+    }
+
+    /// The parent a member was reached through (none for one on the way
+    /// down the first parents).
+    pub(super) fn via_parent(&self, m: Mem) -> Option<Mem> {
+        (m.via != NO_VIA).then(|| self.occurrences.borrow().parents[m.via as usize])
+    }
+
+    /// The ancestors of a member reached through another parent than its
+    /// first (its parent first), `None` for one on the way down the first
+    /// parents.
+    pub(super) fn occurrence_ups(&self, m: Mem) -> Option<Vec<ElementId>> {
+        self.via_parent(m)?;
+        let mut ups = Vec::new();
+        let mut at = m;
+        while let Some(p @ Mem { id: MId::Element(e), .. }) = self.parent(at) {
+            ups.push(e);
+            at = p;
+        }
+        Some(ups)
     }
 
     /// First root of a hierarchy: The reference server's default member.
@@ -115,7 +143,7 @@ impl<'a> Evaluator<'a> {
 
     pub(super) fn parent(&self, m: Mem) -> Option<Mem> {
         match m.id {
-            MId::Element(_) if m.via != NO_VIA => Some(Mem::el(m.h, m.via)),
+            MId::Element(_) if m.via != NO_VIA => self.via_parent(m),
             MId::Element(e) => self.h(m.h).member_tables().parent(e).map(|p| Mem::el(m.h, p)),
             MId::Calc(c) => self.calcs[c as usize].parent,
         }
@@ -158,7 +186,7 @@ impl<'a> Evaluator<'a> {
         // were made, so the previous member of one was another region's.
         // Every occurrence at that depth, as the depth-first walk meets them
         // (an element under two parents at that depth is there twice).
-        let mut place: HashMap<(MId, ElementId), usize> = HashMap::default();
+        let mut place: HashMap<(MId, u32), usize> = HashMap::default();
         let mut members: Vec<Mem> = Vec::new();
         for m in self.dfs_members(h) {
             if self.mdepth(m) == depth && !place.contains_key(&(m.id, m.via)) {

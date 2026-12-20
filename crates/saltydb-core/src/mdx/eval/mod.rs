@@ -290,16 +290,26 @@ pub enum MId {
 
 /// A member of a query hierarchy (`h` indexes the query's hierarchy table).
 /// Like the reference server, members are path-aware: an element with several parents is a
-/// different member under each parent (`via` = the parent it was reached
-/// through, `NO_VIA` = its first parent).
+/// different member under each parent, and so is every descendant of it
+/// (`via` = the occurrence of the parent it was reached through, an index
+/// into `Evaluator::occurrences`; `NO_VIA` = its first parent, and theirs
+/// up to the root).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mem {
     pub h: u16,
     pub id: MId,
-    pub via: ElementId,
+    pub via: u32,
 }
 
-const NO_VIA: ElementId = ElementId::MAX;
+const NO_VIA: u32 = u32::MAX;
+
+/// The parents members were reached through (see `Mem::via`), each held
+/// once.
+#[derive(Default)]
+pub(super) struct Occurrences {
+    parents: Vec<Mem>,
+    at: rustc_hash::FxHashMap<Mem, u32>,
+}
 
 /// What a cell shows whose calculated member leads back to the cell itself
 /// (the reference server's text).
@@ -347,7 +357,7 @@ pub fn inline_sets_kept() -> u64 {
 struct Level {
     members: Vec<Mem>,
     /// By element and the parent it is reached through.
-    place: HashMap<(MId, ElementId), usize>,
+    place: HashMap<(MId, u32), usize>,
 }
 
 /// A set a function only reads: one of the query's or a kept one where it
@@ -702,6 +712,8 @@ pub struct Evaluator<'a> {
     inline_sets: HashMap<u64, Vec<(Expr, InlineSet)>>,
     /// The levels asked for so far (see [`Self::level`]).
     levels: std::cell::RefCell<HashMap<(u16, u32), Arc<Level>>>,
+    /// The parents members were reached through (see `Mem::via`).
+    occurrences: std::cell::RefCell<Occurrences>,
     /// Cells worked out by calculated members, by their context; no more
     /// than `CELL_MEMO` (memory audit 16: one entry per calculated cell,
     /// some 250 bytes, without a bound).
@@ -881,6 +893,7 @@ impl<'a> Evaluator<'a> {
             sets: HashMap::default(),
             inline_sets: HashMap::default(),
             levels: Default::default(),
+            occurrences: Default::default(),
             cache: Default::default(),
             depth: 0,
             sparse_exact: false,
@@ -976,12 +989,15 @@ impl<'a> Evaluator<'a> {
             // (see `MemberTables`), or the one under the parent it was
             // reached through.
             MId::Element(e) => {
-                let tables = self.h(m.h).member_tables();
-                if m.via != NO_VIA {
-                    tables.depth(m.via).map_or(0, |d| d + 1)
-                } else {
-                    tables.depth(e).unwrap_or(0)
+                let (mut at, mut below) = (m, 0);
+                while let Some(p) = self.via_parent(at) {
+                    (at, below) = (p, below + 1);
                 }
+                let e = match at.id {
+                    MId::Element(top) => top,
+                    MId::Calc(_) => e,
+                };
+                self.h(m.h).member_tables().depth(e).unwrap_or(0) + below
             }
             MId::Calc(c) => self.calcs[c as usize].parent.map_or(0, |p| self.mdepth(p) + 1),
         }

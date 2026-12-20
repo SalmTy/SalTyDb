@@ -1463,7 +1463,10 @@ impl<'a> Evaluator<'a> {
         let (element, ordinal, weight) = match m.id {
             MId::Element(e) => {
                 let tables = h.member_tables();
-                let parent = if m.via != NO_VIA { Some(m.via) } else { tables.parent(e) };
+                let parent = match self.via_parent(m) {
+                    Some(Mem { id: MId::Element(p), .. }) => Some(p),
+                    _ => tables.parent(e),
+                };
                 let w = parent
                     .and_then(|p| {
                         // (The first edge to a child counts, as a search in order finds it.)
@@ -1604,9 +1607,11 @@ impl<'a> Evaluator<'a> {
         if b.via == NO_VIA && self.h(a.h).member_tables().is_single() {
             return self.is_ancestor(a, b);
         }
+        // (The occurrence of `a` itself: an element under two parents is
+        // a member under each, and so is all below it.)
         let mut at = b;
         while let Some(p) = self.parent(at) {
-            if p.id == a.id {
+            if p == a {
                 return true;
             }
             at = p;
