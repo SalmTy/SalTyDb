@@ -525,3 +525,103 @@ fn a_query_pushed_to_another_node_reads_the_other_databases_cubes_as_its_user_th
         }
     }
 }
+
+/// The ID of a cellset of `mdx` made at `db` on `n`.
+fn cellset(n: &Node, db: &str, mdx: &str) -> String {
+    n.ok(db, "POST", "ExecuteMDX?$select=ID", json!({ "MDX": mdx }))["ID"].as_str().unwrap().to_string()
+}
+
+/// Cellsets of east's and west's C1 made at east on both nodes (by a query
+/// the node runs itself or one it pushes to the other node), written
+/// through at the node that made them: each value lands in its own
+/// database's cube and is read so at both nodes; the other database's
+/// cube of the name is left as it was.
+#[test]
+fn values_written_through_cellsets_of_either_database_land_in_its_cube_on_every_node() {
+    let cl = model();
+    let rows = "SELECT {[M].[M].[v]} ON 0, {[R].[R].[r1], [R].[R].[r2]} ON 1 FROM ";
+    // r2 of east's and of west's C1.
+    let (mut east, mut west) = (12, 210);
+    for (i, (from, value)) in
+        [(0, ("[C1]", 50)), (0, ("[west].[C1]", 5000)), (1, ("[C1]", 60)), (1, ("[west].[C1]", 6000))]
+    {
+        let n = cl.n(i);
+        let id = cellset(n, E, &format!("{rows}{from}"));
+        let (s, v) = n.call(E, "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 1, "Value": value }]));
+        assert_eq!(s, 204, "{from} at node {}: {v}", IDS[i]);
+        if from == "[C1]" {
+            east = value;
+        } else {
+            west = value;
+        }
+        for j in 0..2 {
+            assert_eq!(
+                cl.n(j).values(E, "", &format!("{rows}[C1]")),
+                nums(&[11, east]),
+                "after {from} at node {}",
+                IDS[i]
+            );
+            assert_eq!(
+                cl.n(j).values(W, "", &format!("{rows}[C1]")),
+                nums(&[110, west]),
+                "after {from} at node {}",
+                IDS[i]
+            );
+        }
+    }
+}
+
+/// A cellset of west's C1 made at east, read again at the node that made
+/// it with its members' attributes, parents and children: west's, at
+/// both nodes (one ran the query, the other pushed it), and again after
+/// east's dimension of the name was given other attribute values.
+#[test]
+fn members_of_a_cellset_of_the_other_databases_cube_are_its_own_on_every_node() {
+    let cl = model();
+    let a = cl.n(0);
+    for (db, label) in [(E, "east"), (W, "west")] {
+        a.ok(
+            db,
+            "POST",
+            "Dimensions('R')/Hierarchies('R')/ElementAttributes",
+            json!({ "Name": "Label", "Type": "String" }),
+        );
+        cl.settle();
+        for r in ["r1", "r2"] {
+            a.ok(
+                db,
+                "POST",
+                &format!("Cubes('%7DElementAttributes_R')/{SCHEMA_ALIAS}.Update"),
+                json!({ "Cells": [{ "Tuple": [r, "Label"] }], "Value": format!("{label} {r}") }),
+            );
+        }
+    }
+    let mdx = "SELECT {[M].[M].[v]} ON 0, {[R].[R].[r1], [R].[R].[r2]} ON 1 FROM [west].[C1]";
+    let expand = "Axes($expand=Tuples($expand=Members($select=Name,Attributes/Label;$expand=Parent($select=Name))))";
+    let read = |n: &Node, id: &str| -> Vec<String> {
+        let v = n.ok(E, "GET", &format!("Cellsets('{id}')?$expand={expand}"), Value::Null);
+        v["Axes"][1]["Tuples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let m = &t["Members"][0];
+                format!("{}|{}|{}", m["Name"].as_str().unwrap(), m["Attributes"]["Label"], m["Parent"]["Name"])
+            })
+            .collect()
+    };
+    let want = ["r1|\"west r1\"|\"Tot\"", "r2|\"west r2\"|\"Tot\""];
+    for i in 0..2 {
+        let n = cl.n(i);
+        let id = cellset(n, E, mdx);
+        assert_eq!(read(n, &id), want, "node {}", IDS[i]);
+        a.ok(
+            E,
+            "POST",
+            &format!("Cubes('%7DElementAttributes_R')/{SCHEMA_ALIAS}.Update"),
+            json!({ "Cells": [{ "Tuple": ["r1", "Label"] }], "Value": format!("east again {i}") }),
+        );
+        cl.settle();
+        assert_eq!(read(n, &id), want, "node {} after east's attribute changed", IDS[i]);
+    }
+}

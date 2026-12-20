@@ -8,9 +8,9 @@ use super::kit::*;
 use saltydb_server::compat::SCHEMA_ALIAS;
 use serde_json::{json, Value};
 
-const E: &str = "east";
-const W: &str = "west";
-const VW: &str =
+pub const E: &str = "east";
+pub const W: &str = "west";
+pub const VW: &str =
     "SELECT {[M].[M].[v], [M].[M].[w]} ON 0, {[R].[R].[Tot], [R].[R].[r1], [R].[R].[r2], [R].[R].[r3]} ON 1 FROM [C]";
 
 /// `east` and `west`, each with C (R x M) and Mults (Mk x M):
@@ -19,7 +19,7 @@ const VW: &str =
 /// - west: R in the order r3, r2, r1, Tot (other ids), Tot = r1 - r2 + r3 * 2;
 ///   v of r_k is 100 k; w = v * Mults (3); its members in the order Tot,
 ///   r3, r2, r1.
-fn twins(secured: bool) -> Server {
+pub fn twins(secured: bool) -> Server {
     let s = Server::start(&[E, W], secured);
     s.dim(E, "R", "Tot:C r1 r2 r3", "Tot>r1 Tot>r2 Tot>r3");
     s.dim(W, "R", "r3 r2 r1 Tot:C", "Tot>r3*2 Tot>r2*-1 Tot>r1");
@@ -37,12 +37,12 @@ fn twins(secured: bool) -> Server {
     s
 }
 
-fn east_values() -> Vec<Value> {
+pub fn east_values() -> Vec<Value> {
     // Tot v, w; r1 v, w; r2; r3.
     [6, 12, 1, 2, 2, 4, 3, 6].iter().map(|v| json!(v)).collect()
 }
 
-fn west_values() -> Vec<Value> {
+pub fn west_values() -> Vec<Value> {
     // Tot = 100 - 200 + 600 = 500; w = 3 v (Tot of w: 300 - 600 + 1800).
     [500, 1500, 100, 300, 200, 600, 300, 900].iter().map(|v| json!(v)).collect()
 }
