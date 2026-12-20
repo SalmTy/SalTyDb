@@ -96,9 +96,9 @@ fn a_static_subset_after_its_dimension_changed() {
             "C made again, swapped" => format!("SELECT {rows} ON 0, {{[M].[M].[v]}} ON 1 FROM [C]"),
             _ => format!("SELECT {{[M].[M].[v]}} ON 0, {rows} ON 1 FROM [C]"),
         };
-        let (st, rows, _) = query(&s, "ExecuteMDX", &cube_rows("{TM1SubsetToSet([R].[R], \"S\")}"));
+        let (st, rows, _) = query(&s, "ExecuteMDX", &cube_rows(&subset_of_r("S")));
         if name != "C made again, swapped" {
-            assert_eq!((st, rows), (201, left.clone()), "{name}: TM1SubsetToSet");
+            assert_eq!((st, rows), (201, left.clone()), "{name}: the subset function");
             let (st, rows, _) = query(&s, "ExecuteMDX", &cube_rows("{[R].[R].[S]}"));
             assert_eq!((st, rows), (201, left.clone()), "{name}: by its name");
         }
@@ -191,7 +191,7 @@ fn views_and_subsets_go_with_their_cube_and_dimension() {
     let (st, v) = s.call("GET", "Cubes('C')/Views", Value::Null);
     assert_eq!((st, v["value"].clone()), (200, json!([])), "{v}");
     let (st, _, _) =
-        query(&s, "ExecuteMDX", "SELECT {[M].[M].[v]} ON 0, {TM1SubsetToSet([R].[R], \"S\")} ON 1 FROM [C]");
+        query(&s, "ExecuteMDX", &format!("SELECT {{[M].[M].[v]}} ON 0, {} ON 1 FROM [C]", subset_of_r("S")));
     assert_eq!(st, 400);
 }
 
@@ -228,7 +228,7 @@ fn a_session_subset_after_its_dimension_changed() {
             continue;
         }
         let (st, rows, cells) =
-            query(&s, "ExecuteMDX", "SELECT {[M].[M].[v]} ON 0, {TM1SubsetToSet([R].[R], \"S\")} ON 1 FROM [C]");
+            query(&s, "ExecuteMDX", &format!("SELECT {{[M].[M].[v]}} ON 0, {} ON 1 FROM [C]", subset_of_r("S")));
         assert_eq!((st, &rows), (201, &left), "{name}");
         let want: Vec<Value> = left
             .iter()

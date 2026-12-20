@@ -105,7 +105,7 @@ fn a_users_own_objects_go_with_them() {
         "POST",
         "ExecuteMDX",
         json!({ "MDX":
-        "SELECT {[M].[M].[v]} ON 0, {TM1SubsetToSet([R].[R], \"PS\")} ON 1 FROM [C]" }),
+        format!("SELECT {{[M].[M].[v]}} ON 0, {} ON 1 FROM [C]", subset_of_r("PS")) }),
     );
     assert_eq!(st, 400, "{v}");
 }

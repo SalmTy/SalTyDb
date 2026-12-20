@@ -166,6 +166,12 @@ impl Server {
     }
 }
 
+/// The set of a subset of R by the subset function (its name as the
+/// engine knows it).
+pub fn subset_of_r(name: &str) -> String {
+    format!("{{{}([R].[R], \"{name}\")}}", saltydb_core::compat::SUBSET_TO_SET)
+}
+
 /// `}` escaped for a path.
 pub fn esc(name: &str) -> String {
     name.replace('}', "%7D")
