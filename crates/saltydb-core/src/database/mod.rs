@@ -2489,3 +2489,6 @@ mod broken_tests;
 
 #[cfg(test)]
 mod cluster_commit_tests;
+
+#[cfg(test)]
+mod storage_state_tests;

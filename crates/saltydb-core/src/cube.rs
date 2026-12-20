@@ -2150,6 +2150,23 @@ impl Cube {
         self.store.read().store.image_copy()
     }
 
+    /// Sorts the cells written since the last run (a thousand or more) into
+    /// a run of their own now, merged with no other (tests).
+    #[cfg(test)]
+    pub(crate) fn freeze_now(&self) {
+        self.store.write().store.freeze_settled();
+    }
+
+    /// Keys the store's runs under the element orders `tables` (one a
+    /// position, empty for stored order) now (tests). Whether it took them.
+    #[cfg(test)]
+    pub(crate) fn relay_now(&self, tables: Vec<Vec<ElementId>>) -> bool {
+        let mut c = self.store.write();
+        let Some(job) = c.store.relayout_job(tables) else { return false };
+        let built = job.run();
+        c.store.complete_relayout(job, built)
+    }
+
     /// Replaces every cell (snapshot readers then see the new cells).
     pub(crate) fn load_store(&self, mut store: CellStore) {
         store.compact();

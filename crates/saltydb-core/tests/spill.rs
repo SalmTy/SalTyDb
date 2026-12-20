@@ -453,3 +453,42 @@ fn a_file_of_cells_in_every_state_is_applied_whole_or_refused() {
     let db = Database::open(cfg(dir.path())).unwrap();
     check(&db);
 }
+
+/// A checkpoint that covers a large transaction's record removes its file
+/// of cells once the checkpoint is named; a crash between the two leaves
+/// the file: the open removes it (no record after the checkpoint names
+/// it) and reads the cells from the checkpoint, at two opens in a row.
+#[test]
+fn a_file_of_cells_a_checkpoint_covers_and_a_crash_left_is_removed_at_the_open() {
+    saltydb_core::database::set_spill_cells(1000);
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(cfg(dir.path())).unwrap();
+    build(&db);
+    let model = db.model();
+    let cube = model.cube("Grid").unwrap();
+    let cells: Vec<CellWrite> = (0..200)
+        .flat_map(|r| (0..10).map(move |c| (r, c)))
+        .map(|(r, c)| CellWrite {
+            coords: model.resolve(cube, &[format!("r{r}").as_str().into(), format!("c{c}").as_str().into()]).unwrap(),
+            value: CellValue::Number(2.0),
+        })
+        .collect();
+    let mut txn = db.begin();
+    txn.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    txn.commit().unwrap();
+    drop(model);
+    let file = spill_files(dir.path()).pop().unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    db.checkpoint().unwrap();
+    assert!(spill_files(dir.path()).is_empty());
+    db.shutdown().unwrap();
+    drop(db);
+    std::fs::write(&file, &bytes).unwrap();
+    for _ in 0..2 {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        assert!(spill_files(dir.path()).is_empty(), "the file the checkpoint covers is left");
+        assert_eq!(db.read_cell("Grid", &["All".into(), "c3".into()]).unwrap(), CellValue::Number(400.0));
+        assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 2000);
+        db.shutdown().unwrap();
+    }
+}
