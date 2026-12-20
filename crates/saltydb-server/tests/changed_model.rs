@@ -15,4 +15,5 @@ mod changed_model {
     pub mod objects;
     pub mod runs;
     pub mod secured;
+    pub mod users;
 }

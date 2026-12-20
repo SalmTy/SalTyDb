@@ -684,6 +684,16 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             if model.sandboxes.keys().any(|(u, _)| *u == key) {
                 Arc::make_mut(&mut model.sandboxes).retain(|(u, _), _| *u != key);
             }
+            // Nor do others' sandboxes stay shared with them: a user made
+            // later under the name is another, and read and wrote them.
+            let shared = |s: &crate::sandbox::Sandbox| s.shared_with.iter().any(|u| NameKey::new(u) == key);
+            if model.sandboxes.values().any(|s| shared(s)) {
+                for s in Arc::make_mut(&mut model.sandboxes).values_mut() {
+                    if shared(s) {
+                        Arc::make_mut(s).shared_with.retain(|u| NameKey::new(u) != key);
+                    }
+                }
+            }
             if model.private_views.keys().any(|(u, _)| *u == key) {
                 Arc::make_mut(&mut model.private_views).retain(|(u, _), _| *u != key);
             }
