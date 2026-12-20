@@ -223,3 +223,64 @@ fn reservations_survive_restart_and_checkpoint() {
     db.execute(vec![Op::DeleteUser { name: "u1".into() }]).unwrap();
     assert_eq!(db.model().reservations("K").count(), 0, "a deleted user's reservations go away");
 }
+
+/// A deleted user's locks go away with them, as their reservations do, the
+/// `LOCK` property of a cube or dimension cleared: a user made later under
+/// the name unlocked them. Through the logged deletion, so a database
+/// opened again (from its log, and from a checkpoint taken while the locks
+/// were held) agrees.
+#[test]
+fn a_deleted_users_locks_are_released_and_stay_released_when_opened_again() {
+    use saltydb_core::ops::LockTarget;
+    let dir = tempfile::tempdir().unwrap();
+    let add = |d: &str, n: &str| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type: saltydb_core::ElementType::Numeric,
+    };
+    let lock = |t: LockTarget, owner: &str| Op::SetLock { target: t, owner: Some(owner.into()) };
+    let element = || LockTarget::Element { dimension: "R".into(), element: "a".into() };
+    let property = |db: &Database, cube: &str, name: &str| match db.read_cell(cube, &[name.into(), "LOCK".into()]) {
+        Ok(saltydb_core::CellValue::String(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        db.execute(vec![
+            user("u1"),
+            user("u2"),
+            Op::CreateDimension { name: "R".into() },
+            add("R", "a"),
+            Op::CreateDimension { name: "M".into() },
+            add("M", "x"),
+            Op::CreateCube { name: "K".into(), dimensions: vec!["R".into(), "M".into()] },
+        ])
+        .unwrap();
+        db.execute(vec![
+            lock(LockTarget::Cube("K".into()), "u1"),
+            lock(LockTarget::Dimension("R".into()), "U1"),
+            lock(element(), "u1"),
+            lock(LockTarget::Dimension("M".into()), "u2"),
+        ])
+        .unwrap();
+        assert_eq!(property(&db, "}CubeProperties", "K"), "u1");
+        db.checkpoint().unwrap();
+        db.execute(vec![Op::DeleteUser { name: "u1".into() }]).unwrap();
+    }
+    for round in 0..2 {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        let m = db.model();
+        assert_eq!(m.lock_owner(&LockTarget::Cube("K".into())), None, "round {round}");
+        assert_eq!(m.lock_owner(&LockTarget::Dimension("R".into())), None, "round {round}");
+        assert_eq!(m.lock_owner(&element()), None, "round {round}");
+        assert_eq!(m.lock_owner(&LockTarget::Dimension("M".into())), Some("u2"), "round {round}");
+        assert_eq!(property(&db, "}CubeProperties", "K"), "", "round {round}");
+        assert_eq!(property(&db, "}DimensionProperties", "R"), "", "round {round}");
+        assert_eq!(property(&db, "}DimensionProperties", "M"), "u2", "round {round}");
+        db.write_cell("K", &["a".into(), "x".into()], 1.0).unwrap();
+        if round == 0 {
+            db.checkpoint().unwrap();
+        }
+    }
+}

@@ -415,6 +415,19 @@ impl Principal {
         self.admin || self.in_group(SECURITY_ADMIN)
     }
 
+    /// Whether a cell of `cube` is a membership of `ADMIN` that the user
+    /// may read but not write: a security administrator's (whatever its
+    /// other groups may write), as on the reference server, where the
+    /// `ADMIN` column of `}ClientGroups` is read-only to `SecurityAdmin`.
+    /// (Any other writer of `}ClientGroups` writes it.)
+    pub fn admin_membership_read_only(&self, model: &Model, cube: &str, coords: &[ElementId]) -> bool {
+        if self.admin || !self.in_group(SECURITY_ADMIN) || !cube.eq_ignore_ascii_case(CLIENT_GROUPS) {
+            return false;
+        }
+        let (Ok(groups), Some(&g)) = (model.dimension(GROUPS), coords.get(1)) else { return false };
+        groups.element(g).is_some() && groups.element_name(g).eq_ignore_ascii_case(ADMIN)
+    }
+
     /// May run the server: see and cancel everyone's threads and sessions,
     /// read the logs, set the loggers and the configuration that can change.
     pub fn can_operate(&self) -> bool {

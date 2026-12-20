@@ -376,7 +376,6 @@ pub(crate) fn run(db: &mut dyn Backend, svc: &Services, p: &Process, body: &Valu
         args.push((name.to_string(), value));
     }
     let mut env = environment(&database, svc);
-    env.security_access = principal().admin || p.has_security_access;
     env.refuse = refused_lately(&database, svc);
     // Run inside a sandbox (`!sandbox=`): its cell functions work there.
     env.sandbox = db.sandbox();

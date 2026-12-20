@@ -1179,7 +1179,6 @@ pub(super) fn check_control_cube_write(
     cube: &str,
     cells: &[saltydb_core::ops::CellWrite],
 ) -> saltydb_core::Result<()> {
-    use saltydb_core::security::{ADMIN, CLIENT_GROUPS, GROUPS};
     // Control cubes (attributes, picklists, properties, the security cubes):
     // as `Principal::cube_level` gives (`}CubeSecurity`, the rights written
     // when the cube was made among them, the administrators' groups), and the
@@ -1219,17 +1218,14 @@ pub(super) fn check_control_cube_write(
     {
         return Err(denied("144", "No write access to the cube."));
     }
+    // A writer of `}ClientGroups` writes memberships of `ADMIN` too, as on
+    // the reference server (a user makes itself an administrator), but for
+    // a security administrator, to whom they are read-only.
+    if cells.iter().any(|cell| p.admin_membership_read_only(model, c.name(), &cell.coords)) {
+        read_only = true;
+    }
     if read_only {
         return Err(denied("285", "StringCellUpdateError"));
-    }
-    // Memberships of `ADMIN` are the administrators' to give, whoever else
-    // may write memberships as cells.
-    if cube.eq_ignore_ascii_case(CLIENT_GROUPS) {
-        let admins =
-            model.dimension(GROUPS).ok().and_then(|g| g.default_hierarchy().and_then(|h| g.lookup_in(h, ADMIN).ok()));
-        if admins.is_some_and(|a| cells.iter().any(|c| c.coords.get(1) == Some(&a))) {
-            return Err(denied("63", "ObjectSecurityNoAdminRights"));
-        }
     }
     Ok(())
 }

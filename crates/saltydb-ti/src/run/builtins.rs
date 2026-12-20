@@ -276,6 +276,15 @@ impl<'db> Run<'db, '_> {
             Builtin::CellPutN | Builtin::CellPutS | Builtin::CellIncrementN => {
                 let model = self.model();
                 let (cube, dims, coords) = self.cell_with_dims(&model, &a, 1)?;
+                // A security cube (memberships, rights) is written only by a
+                // run with security access, as the security functions are:
+                // the reference server aborts the run.
+                if !self.security && saltydb_core::security::is_security_cube(cube.name()) {
+                    return Err(Signal::Fatal(format!(
+                        "{}: the process has no security access (HasSecurityAccess)",
+                        spec.name
+                    )));
+                }
                 // An attribute cube's cell is the attribute's kind: a
                 // consolidated element holds its attributes like any other.
                 let kind = match cube.attribute_dimension() {
@@ -737,7 +746,7 @@ impl<'db> Run<'db, '_> {
             | Builtin::DeleteGroup
             | Builtin::AssignClientToGroup
             | Builtin::RemoveClientFromGroup
-                if !self.env.security_access =>
+                if !self.security =>
             {
                 // The reference server aborts the run.
                 Err(Signal::Fatal(format!("{}: the process has no security access (HasSecurityAccess)", spec.name)))

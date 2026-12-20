@@ -715,6 +715,14 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             if model.reservations.iter().any(|r| NameKey::new(&r.user) == key) {
                 Arc::make_mut(&mut model.reservations).retain(|r| NameKey::new(&r.user) != key);
             }
+            // Nor do their locks stay (the `LOCK` property cleared): a user
+            // made later under the name unlocked them.
+            let held: Vec<LockTarget> =
+                model.locks.values().filter(|(_, o)| NameKey::new(o) == key).map(|(t, _)| t.clone()).collect();
+            for target in held {
+                record_lock(model, &target, None, effects, cache_limit, now)?;
+                Arc::make_mut(&mut model.locks).shift_remove(&target.key());
+            }
             stage(
                 model,
                 &Op::DeleteElement {

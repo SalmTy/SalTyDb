@@ -156,12 +156,7 @@ fn start(
         args.push((name.to_string(), value));
     }
     let cfg = db.config();
-    let mut env = crate::process::run_env(
-        db,
-        &svc.error_logs,
-        &principal().user,
-        principal().admin || process.has_security_access,
-    );
+    let mut env = crate::process::run_env(db, &svc.error_logs, &principal().user, principal().admin);
     env.refuse = crate::process::refused_lately(db, svc);
     env.sandbox = sandbox;
     let timeout = Duration::from_secs(cfg.processes.debug_timeout_seconds.max(1));
