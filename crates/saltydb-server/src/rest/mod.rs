@@ -253,6 +253,15 @@ impl Services {
     pub(crate) fn session_key(&self) -> String {
         self.session.clone().unwrap_or_else(|| format!("user:{}", self.identity.user.to_lowercase()))
     }
+
+    /// Whom the request's cellsets are kept for: its user, as its database
+    /// has them now (a user made later under the name of a deleted one is
+    /// another; see `server::principal_of`).
+    pub(crate) fn owner(&self) -> crate::cellset::Owner<'_> {
+        let principal =
+            (self.resolve)(&self.database).and_then(|db| crate::server::principal_of(&db, &self.identity.user));
+        crate::cellset::Owner { user: &self.identity.user, principal }
+    }
 }
 
 thread_local! {
@@ -1307,7 +1316,7 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                 };
                 Target2::Entity(Node::Cellset(
                     svc.cellsets
-                        .get(id, &svc.identity.user)
+                        .get(id, &svc.owner())
                         .ok_or_else(|| Reply::from(Error::not_found("Cellset", id.clone())))?,
                 ))
             }
@@ -1862,7 +1871,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
     // cells are not listed here).
     if let ("GET", [Segment { name, key: None }]) = (req.method, &segs[..]) {
         if name == "Cellsets" {
-            let ids = svc.cellsets.ids_of(&svc.identity.user);
+            let ids = svc.cellsets.ids_of(&svc.owner());
             if count_only {
                 return Ok(Reply::new(200, Body::Text(ids.len().to_string())));
             }

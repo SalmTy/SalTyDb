@@ -11,4 +11,5 @@ mod changed_model {
     pub mod cellsets;
     pub mod kit;
     pub mod objects;
+    pub mod secured;
 }

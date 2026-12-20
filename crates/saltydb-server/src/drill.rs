@@ -151,7 +151,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     }
     let cs = segs[0]
         .key_text()
-        .and_then(|id| svc.cellsets.get(id, &svc.identity.user))
+        .and_then(|id| svc.cellsets.get(id, &svc.owner()))
         .ok_or_else(|| Reply::error(404, "278", "Cellset not found"))?;
     let i: usize =
         segs[1].key_text().and_then(|k| k.parse().ok()).ok_or_else(|| Reply::error(404, "278", "Cell not found"))?;

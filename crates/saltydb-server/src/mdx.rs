@@ -327,7 +327,7 @@ fn execute_query(
     }
     let dimensions = model.cube(&result.cube).and_then(|c| model.cube_dimensions(c)).unwrap_or_default();
     let cellset = svc.cellsets.insert(
-        &svc.identity.user,
+        &svc.owner(),
         database,
         result.cube,
         dimensions,
@@ -858,7 +858,7 @@ mod tests {
         let r = saltydb_core::mdx::execute(&model, &q, opts, &saltydb_core::mdx::AllowAll).unwrap();
         let store = crate::cellset::CellsetStore::new(std::time::Duration::from_secs(60), 100, 0);
         let cs = store.insert(
-            "u",
+            &crate::cellset::TEST_OWNER,
             None,
             "Readings".into(),
             model.cube_dimensions(model.cube("Readings").unwrap()).unwrap(),

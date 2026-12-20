@@ -64,6 +64,8 @@ pub struct Cellset {
     /// The user it was made for: only they read it, as on the reference
     /// server (any of their sessions).
     pub owner: String,
+    /// Which user of that name (see `Owner`).
+    principal: Option<saltydb_core::ElementId>,
     /// Database the queried cube lives in (`None` = the hosting database).
     pub database: Option<String>,
     pub cube: String,
@@ -532,7 +534,7 @@ impl CellsetStore {
     /// Stores a result and returns it with its new id.
     pub fn insert(
         &self,
-        owner: &str,
+        owner: &Owner<'_>,
         database: Option<String>,
         cube: String,
         dimensions: Vec<Arc<saltydb_core::Dimension>>,
@@ -545,7 +547,8 @@ impl CellsetStore {
         let bytes = size_of_result(&axes, &cells);
         let cs = Arc::new(Cellset {
             id: id.clone(),
-            owner: owner.to_string(),
+            owner: owner.user.to_string(),
+            principal: owner.principal,
             bytes: std::sync::atomic::AtomicUsize::new(bytes),
             rules_pending: std::sync::atomic::AtomicBool::new(flags_pending),
             picklists_pending: std::sync::atomic::AtomicBool::new(flags_pending),
@@ -604,22 +607,19 @@ impl CellsetStore {
         self.sets.lock().by_id.values().map(|(c, _)| c.bytes()).sum()
     }
 
-    /// A cellset of `user` (another's is not there for them).
-    pub fn get(&self, id: &str, user: &str) -> Option<Arc<Cellset>> {
+    /// A cellset of `owner` (another's is not there for them).
+    pub fn get(&self, id: &str, owner: &Owner<'_>) -> Option<Arc<Cellset>> {
         let kept = self.sets.lock();
-        kept.by_id
-            .get(id)
-            .filter(|(c, t)| t.elapsed() < self.retention && c.owner.eq_ignore_ascii_case(user))
-            .map(|(c, _)| c.clone())
+        kept.by_id.get(id).filter(|(c, t)| t.elapsed() < self.retention && owner.holds(c)).map(|(c, _)| c.clone())
     }
 
-    /// The ids of the cellsets `user` holds, oldest first.
-    pub fn ids_of(&self, user: &str) -> Vec<String> {
+    /// The ids of the cellsets `owner` holds, oldest first.
+    pub fn ids_of(&self, owner: &Owner<'_>) -> Vec<String> {
         let kept = self.sets.lock();
         let mut mine: Vec<(Instant, &String)> = kept
             .by_id
             .iter()
-            .filter(|(_, (c, t))| t.elapsed() < self.retention && c.owner.eq_ignore_ascii_case(user))
+            .filter(|(_, (c, t))| t.elapsed() < self.retention && owner.holds(c))
             .map(|(id, (_, t))| (*t, id))
             .collect();
         mine.sort();
@@ -637,6 +637,27 @@ impl CellsetStore {
             }
             None => false,
         }
+    }
+}
+
+/// Whom a cellset is kept for: a user by name, and which user of that
+/// name (their element among the database's users, whose id is never
+/// given to another; `None`: the database has no users, or none of that
+/// name). A user made later under the name of a deleted one does not find
+/// the deleted one's cellsets (nor read their values through them, nor
+/// write through them), as an asynchronous request's result.
+pub struct Owner<'a> {
+    pub user: &'a str,
+    pub principal: Option<saltydb_core::ElementId>,
+}
+
+/// The owner of the cellsets of unit tests.
+#[cfg(test)]
+pub const TEST_OWNER: Owner<'static> = Owner { user: "u", principal: None };
+
+impl Owner<'_> {
+    fn holds(&self, cs: &Cellset) -> bool {
+        cs.owner.eq_ignore_ascii_case(self.user) && cs.principal == self.principal
     }
 }
 
@@ -703,7 +724,16 @@ mod tests {
             })
             .collect();
         let store = CellsetStore::new(Duration::from_secs(60), 100, 0);
-        let cs = store.insert("u", None, "C".into(), Vec::new(), Vec::new(), with_coords, None, false);
+        let cs = store.insert(
+            &crate::cellset::TEST_OWNER,
+            None,
+            "C".into(),
+            Vec::new(),
+            Vec::new(),
+            with_coords,
+            None,
+            false,
+        );
         // A numeric cell of three coordinates: 21 bytes.
         assert!(cs.bytes() <= 1000 * 21 + 64, "{}", cs.bytes());
         assert_eq!(store.bytes(), cs.bytes());
@@ -786,7 +816,7 @@ mod tests {
             assert!(r.flags_pending);
             // (The cube's dimensions as the query had them: see `Cellset::addressing`.)
             let dims = model.cube_dimensions(model.cube("K").unwrap()).unwrap();
-            store.insert("u", None, "K".into(), dims, r.axes, r.cells, None, true)
+            store.insert(&crate::cellset::TEST_OWNER, None, "K".into(), dims, r.axes, r.cells, None, true)
         };
         let admin = saltydb_core::security::Principal::new("Admin".into(), Vec::new(), true);
         crate::rest::with_principal(admin, || {
@@ -857,18 +887,53 @@ mod tests {
         let one = size_of_result(&[], &cells(1000));
         let store = CellsetStore::new(Duration::from_secs(60), 100, one * 3 + one / 2);
         let ids: Vec<String> = (0..5)
-            .map(|_| store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(1000), None, false).id.clone())
+            .map(|_| {
+                store
+                    .insert(
+                        &crate::cellset::TEST_OWNER,
+                        None,
+                        "C".into(),
+                        Vec::new(),
+                        Vec::new(),
+                        cells(1000),
+                        None,
+                        false,
+                    )
+                    .id
+                    .clone()
+            })
             .collect();
         assert_eq!(store.bytes(), one * 3);
-        assert!(store.get(&ids[0], "u").is_none() && store.get(&ids[1], "u").is_none());
-        assert!(ids[2..].iter().all(|id| store.get(id, "u").is_some()));
-        let large = store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(10_000), None, false);
+        assert!(
+            store.get(&ids[0], &crate::cellset::TEST_OWNER).is_none()
+                && store.get(&ids[1], &crate::cellset::TEST_OWNER).is_none()
+        );
+        assert!(ids[2..].iter().all(|id| store.get(id, &crate::cellset::TEST_OWNER).is_some()));
+        let large = store.insert(
+            &crate::cellset::TEST_OWNER,
+            None,
+            "C".into(),
+            Vec::new(),
+            Vec::new(),
+            cells(10_000),
+            None,
+            false,
+        );
         assert_eq!(store.bytes(), large.bytes());
-        assert!(store.get(&large.id, "u").is_some());
+        assert!(store.get(&large.id, &crate::cellset::TEST_OWNER).is_some());
         // No budget: nothing goes.
         let store = CellsetStore::new(Duration::from_secs(60), 100, 0);
         for _ in 0..5 {
-            store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(1000), None, false);
+            store.insert(
+                &crate::cellset::TEST_OWNER,
+                None,
+                "C".into(),
+                Vec::new(),
+                Vec::new(),
+                cells(1000),
+                None,
+                false,
+            );
         }
         assert_eq!(store.bytes(), one * 5);
     }
@@ -880,25 +945,34 @@ mod tests {
     fn the_oldest_kept_goes_first_after_deletes() {
         let one = size_of_result(&[], &cells(10));
         let put = |store: &CellsetStore| {
-            store.insert("u", None, "C".into(), Vec::new(), Vec::new(), cells(10), None, false).id.clone()
+            store
+                .insert(&crate::cellset::TEST_OWNER, None, "C".into(), Vec::new(), Vec::new(), cells(10), None, false)
+                .id
+                .clone()
         };
         let store = CellsetStore::new(Duration::from_secs(60), 3, 0);
         let (a, b, c) = (put(&store), put(&store), put(&store));
         assert!(store.remove(&a) && !store.remove(&a));
         let d = put(&store);
-        assert!([&b, &c, &d].iter().all(|id| store.get(id, "u").is_some()));
+        assert!([&b, &c, &d].iter().all(|id| store.get(id, &crate::cellset::TEST_OWNER).is_some()));
         let e = put(&store);
-        assert!(store.get(&b, "u").is_none());
-        assert!([&c, &d, &e].iter().all(|id| store.get(id, "u").is_some()));
+        assert!(store.get(&b, &crate::cellset::TEST_OWNER).is_none());
+        assert!([&c, &d, &e].iter().all(|id| store.get(id, &crate::cellset::TEST_OWNER).is_some()));
         assert_eq!(store.bytes(), one * 3);
         let store = CellsetStore::new(Duration::from_secs(60), 100, one * 2 + one / 2);
         let (a, b) = (put(&store), put(&store));
         store.remove(&a);
         let c = put(&store);
-        assert!(store.get(&b, "u").is_some() && store.get(&c, "u").is_some());
+        assert!(
+            store.get(&b, &crate::cellset::TEST_OWNER).is_some()
+                && store.get(&c, &crate::cellset::TEST_OWNER).is_some()
+        );
         let d = put(&store);
-        assert!(store.get(&b, "u").is_none());
-        assert!(store.get(&c, "u").is_some() && store.get(&d, "u").is_some());
+        assert!(store.get(&b, &crate::cellset::TEST_OWNER).is_none());
+        assert!(
+            store.get(&c, &crate::cellset::TEST_OWNER).is_some()
+                && store.get(&d, &crate::cellset::TEST_OWNER).is_some()
+        );
         assert_eq!(store.bytes(), one * 2);
     }
 }

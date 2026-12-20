@@ -28,6 +28,12 @@ impl Server {
         Server::with(false)
     }
 
+    /// A database whose users sign in; the requests of `call` are the
+    /// administrator's.
+    pub fn secured() -> Server {
+        Server::with(true)
+    }
+
     fn with(secured: bool) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let served = saltydb_server::testkit::serve_database("db", dir.path(), |c| {
@@ -76,6 +82,12 @@ impl Server {
 
     pub fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
         self.send(method, path, &[], &body)
+    }
+
+    /// A request by `user` (password `pw`).
+    pub fn by(&self, user: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let cookie = self.cookie(user, "pw");
+        self.send(method, path, &[("Cookie", &cookie)], &body)
     }
 
     #[track_caller]
@@ -218,5 +230,15 @@ pub fn bare(v: &Value) -> Value {
         ),
         Value::Array(a) => Value::Array(a.iter().map(bare).collect()),
         v => v.clone(),
+    }
+}
+
+impl Server {
+    /// A user of `groups`, password `pw`.
+    pub fn user(&self, name: &str, groups: &[&str]) {
+        let binds: Vec<String> = groups.iter().map(|g| format!("Groups('{g}')")).collect();
+        self.ok("POST", "Users", json!({ "Name": name, "Password": "pw", "Groups@odata.bind": binds }));
+        // (A user of that name made before is another: signed in anew.)
+        self.cookies.lock().unwrap().remove(name);
     }
 }

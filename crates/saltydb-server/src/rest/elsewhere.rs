@@ -52,8 +52,7 @@ pub(super) fn cellset_elsewhere(
         return Ok(None);
     }
     let Ok(segs) = parse_path(first) else { return Ok(None) };
-    let Some(cs) = segs.first().and_then(|s| s.key_text()).and_then(|id| svc.cellsets.get(id, &svc.identity.user))
-    else {
+    let Some(cs) = segs.first().and_then(|s| s.key_text()).and_then(|id| svc.cellsets.get(id, &svc.owner())) else {
         return Ok(None);
     };
     let Some(d) = &cs.database else { return Ok(None) };
