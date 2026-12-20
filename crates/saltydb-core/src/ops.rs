@@ -499,9 +499,9 @@ impl Serialize for TxOps<'_> {
             }
         }
         // (The variants' places in `Op`.)
-        const WRITE: (u32, &str) = (66, "WriteCells");
-        const INCREMENT: (u32, &str) = (67, "IncrementCells");
-        const OLD: (u32, &str) = (79, "OldValues");
+        const WRITE: (u32, &str) = (68, "WriteCells");
+        const INCREMENT: (u32, &str) = (69, "IncrementCells");
+        const OLD: (u32, &str) = (81, "OldValues");
         let mut seq = serializer.serialize_seq(Some(
             self.clears.len() + self.overlays.len() + self.adds.len() + self.ops.len() + self.old.len(),
         ))?;

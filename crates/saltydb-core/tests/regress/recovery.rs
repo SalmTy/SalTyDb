@@ -954,3 +954,117 @@ fn settings_of_the_engine_hold_in_a_replay() {
     put_s(&db, "C", &["a", "s"], " x ");
     assert_eq!(text(&db, "C", &["a", "s"]), " x ");
 }
+
+/// What a crash can leave of a log's last record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tail {
+    Whole,
+    /// Cut short inside it.
+    Torn,
+    /// Gone.
+    Missing,
+    /// Its bytes zeros (the file grown, its bytes not yet written).
+    Zeros,
+}
+
+/// The log (the segments of `dir` holding records) left with its last
+/// record as `tail` leaves it.
+fn leave_last_record(dir: &Path, tail: Tail) {
+    let mut segments: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "sdtl") && std::fs::metadata(p).unwrap().len() > 12)
+        .collect();
+    segments.sort();
+    let path = segments.pop().expect("a segment with records");
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut at, mut last) = (12usize, 12usize);
+    while at + 8 <= bytes.len() {
+        last = at;
+        at += 8 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    }
+    let kept = match tail {
+        Tail::Whole => bytes,
+        Tail::Torn => bytes[..bytes.len() - 3].to_vec(),
+        Tail::Missing => bytes[..last].to_vec(),
+        Tail::Zeros => [&bytes[..last], &vec![0; bytes.len() - last][..]].concat(),
+    };
+    std::fs::write(&path, kept).unwrap();
+}
+
+/// The last record of the catalog's log (a model change, or a write into
+/// a sandbox, which no cell write waits for) and the last of the shard's
+/// (a cell write after it), each whole, torn, missing or zeros: the
+/// database opens with the records whole in each log, less the cell
+/// writes of the shard that depend on a model change that is lost, and
+/// opens the same again.
+#[test]
+fn the_last_records_of_the_catalog_and_the_shard_in_every_state_open_as_what_is_whole() {
+    const TAILS: [Tail; 4] = [Tail::Whole, Tail::Torn, Tail::Missing, Tail::Zeros];
+    for sandbox in [false, true] {
+        let db = small();
+        put(&db, "C", &["a", "v"], 1.0);
+        db.execute(vec![Op::CreateSandbox { owner: "ann".into(), name: "S".into() }]).unwrap();
+        // The catalog's last record.
+        match sandbox {
+            false => db.execute(vec![add("A", "", "late", ElementType::Numeric)]).unwrap(),
+            true => db
+                .execute(vec![Op::SandboxWrite {
+                    owner: "ann".into(),
+                    name: "S".into(),
+                    cube: "C".into(),
+                    cells: vec![saltydb_core::CellWrite {
+                        coords: ids(&db, "C", &["b", "v"]),
+                        value: CellValue::Number(9.0),
+                    }],
+                }])
+                .unwrap(),
+        };
+        // The shard's last two: one at the element (where there is one),
+        // then one at an element there was before.
+        if !sandbox {
+            put(&db, "C", &["late", "v"], 5.0);
+        }
+        put(&db, "C", &["a", "v"], 2.0);
+        let Db { dir, db } = db;
+        db.shutdown().unwrap();
+        drop(db);
+        for catalog in TAILS {
+            for shard in TAILS {
+                let what = format!("sandbox {sandbox}, catalog {catalog:?}, shard {shard:?}");
+                let copy = tempfile::tempdir().unwrap();
+                copy_dir(dir.path(), copy.path());
+                leave_last_record(copy.path(), catalog);
+                leave_last_record(&copy.path().join("shards").join("0"), shard);
+                let kept = catalog == Tail::Whole;
+                // (The writes after a model change depend on it; those after a
+                // write into a sandbox do not.)
+                let a = match (shard == Tail::Whole, kept || sandbox) {
+                    (true, true) => 2.0,
+                    _ => 1.0,
+                };
+                for open in 0..2 {
+                    let again =
+                        Database::open(config(copy.path())).unwrap_or_else(|e| panic!("{what}, open {open}: {e}"));
+                    assert_eq!(num(&again, "C", &["a", "v"]), a, "{what}, open {open}");
+                    let model = again.model();
+                    if sandbox {
+                        let view = model.sandbox("ann", "S").unwrap().view(&model);
+                        let c = view.cube("C").unwrap();
+                        let b = view.read_cell(c, &view.resolve(c, &specs(&["b", "v"])).unwrap()).unwrap();
+                        assert_eq!(b.as_number().unwrap(), if kept { 9.0 } else { 0.0 }, "{what}, open {open}");
+                    } else {
+                        let d = model.dimension("A").unwrap();
+                        let late = d.find_in(d.default_hierarchy().unwrap(), "late").is_some();
+                        assert_eq!(late, kept, "{what}, open {open}");
+                        if late {
+                            assert_eq!(num(&again, "C", &["late", "v"]), 5.0, "{what}, open {open}");
+                        }
+                    }
+                    drop(model);
+                    again.shutdown().unwrap();
+                }
+            }
+        }
+    }
+}

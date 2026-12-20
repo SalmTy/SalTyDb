@@ -2167,3 +2167,6 @@ mod tests {
         assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 1);
     }
 }
+
+#[cfg(test)]
+mod state_tests;
