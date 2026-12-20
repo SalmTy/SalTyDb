@@ -1,0 +1,436 @@
+//! A cluster of two nodes hosting two databases, `east` and `west`, with
+//! cubes of the same names led by one node or the other: a query of the
+//! other database's cube asked at either node, in the caller's sandbox or
+//! with the caller's session subsets, answers as it does where the cube is
+//! read on the node asked (its own database's base data and subsets), and
+//! a query pushed to the node leading its cube may read the other
+//! database's cubes as on one node.
+
+use saltydb_core::config::SyncMode;
+use saltydb_server::compat::SCHEMA_ALIAS;
+use saltydb_server::config::{ClusterConfig, ClusterNode, Config, DatabaseConfig, SecurityMode};
+use saltydb_server::testkit::free_port;
+use saltydb_server::testkit::http::{self, Answered};
+use saltydb_server::{router, Registry};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const E: &str = "east";
+const W: &str = "west";
+const IDS: [&str; 2] = ["a", "b"];
+const ADMIN_PASSWORD: &str = "admin-pw";
+
+/// The clusters of this binary take turns: side by side they starve each
+/// other's consensus timers into elections.
+static TURNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct Node {
+    registry: Arc<Registry>,
+    origin: String,
+    server: tokio::task::JoinHandle<()>,
+    /// The user and password its requests are sent as (none: no
+    /// security).
+    as_user: std::sync::Mutex<Option<(String, String)>>,
+}
+
+struct Cluster {
+    _rt: tokio::runtime::Runtime,
+    nodes: Vec<Node>,
+    _dir: tempfile::TempDir,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+fn config(me: usize, dir: &Path, peers: &[u16], secured: bool) -> Config {
+    let databases = [E, W]
+        .iter()
+        .map(|name| {
+            let mut db = DatabaseConfig::in_dir(name, dir.join(IDS[me]).join(name));
+            db.storage.sync_mode = SyncMode::Never;
+            if secured {
+                db.security.mode = SecurityMode::Basic;
+                db.security.admin_password = ADMIN_PASSWORD.into();
+                db.security.password_minimum_length = 0;
+                db.security.trust_users_of = vec![if *name == E { W } else { E }.into()];
+            }
+            db
+        })
+        .collect();
+    let cluster = Some(ClusterConfig {
+        node_id: IDS[me].into(),
+        catalog_node: "a".into(),
+        secret: saltydb_server::testkit::cluster_secret().into(),
+        secret_file: None,
+        shards: 0,
+        replicas: 1,
+        snapshot_every_entries: 0,
+        snapshot_after_log_mb: 0,
+        log_entries_to_keep: 1000,
+        listen: None,
+        follower_reads: true,
+        election_timeout_ms: 0,
+        tls: None,
+        allow_unencrypted: false,
+        nodes: (0..peers.len())
+            .map(|i| ClusterNode {
+                id: IDS[i].into(),
+                address: format!("127.0.0.1:{}", peers[i]),
+                shards: vec![],
+                failure_domain: None,
+            })
+            .collect(),
+    });
+    Config { databases, cluster, ..Config::default() }
+}
+
+fn retry<T>(what: &str, mut f: impl FnMut() -> Result<T, String>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match f() {
+            Ok(v) => return v,
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{what}: {e}"),
+        }
+    }
+}
+
+impl Cluster {
+    fn start(secured: bool) -> Cluster {
+        let turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let peers: Vec<u16> = IDS.iter().map(|_| free_port()).collect();
+        let nodes = (0..IDS.len())
+            .map(|me| {
+                let registry = Arc::new(Registry::open(&config(me, dir.path(), &peers, secured)).unwrap());
+                retry("the cluster node", || registry.start_cluster().map_err(|e| e.to_string()));
+                let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                listener.set_nonblocking(true).unwrap();
+                let reg = registry.clone();
+                let server = rt.spawn(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    axum::serve(listener, router(reg)).await.unwrap();
+                });
+                let as_user = secured.then(|| ("admin".to_string(), ADMIN_PASSWORD.to_string()));
+                Node { registry, origin: format!("http://127.0.0.1:{port}"), server, as_user: as_user.into() }
+            })
+            .collect();
+        Cluster { _rt: rt, nodes, _dir: dir, _turn: turn }
+    }
+
+    fn n(&self, i: usize) -> &Node {
+        &self.nodes[i]
+    }
+
+    /// The node that leads `cube` of `db`, and the other one.
+    fn leader_of(&self, db: &str, cube: &str) -> (usize, usize) {
+        let i = retry("a leader of the cube", || {
+            (0..2)
+                .find(|&i| {
+                    let d = self.nodes[i].registry.get(db).unwrap();
+                    d.model().cube(cube).is_ok_and(|c| d.serves_reads(c))
+                })
+                .ok_or_else(|| format!("no node leads {db}.{cube}"))
+        });
+        (i, 1 - i)
+    }
+
+    /// Both nodes at the same catalog position in both databases.
+    fn settle(&self) {
+        retry("catalog replication", || {
+            for db in [E, W] {
+                let lsn = |i: usize| self.nodes[i].registry.get(db).unwrap().last_lsn();
+                if lsn(0) != lsn(1) {
+                    return Err(format!("{db}: {} and {}", lsn(0), lsn(1)));
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for n in self.nodes.drain(..) {
+            n.server.abort();
+            n.registry.shutdown();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+impl Node {
+    fn call(&self, db: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let url = format!("{}/{db}/api/v1/{path}", self.origin);
+        let text = (!body.is_null()).then(|| body.to_string());
+        let auth = self.as_user.lock().unwrap().as_ref().map(|(u, pw)| basic(u, pw));
+        let mut headers = vec![("Content-Type", "application/json")];
+        if let Some(a) = &auth {
+            headers.push(("Authorization", a));
+        }
+        let r = http::send(method, &url, &headers, text.as_deref().map(str::as_bytes))
+            .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+        let status = r.code();
+        let text = r.into_string().unwrap_or_default();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    /// A change, sent again while the catalog or a shard has no leader yet
+    /// or did not confirm it (a moment after the nodes started).
+    #[track_caller]
+    fn ok(&self, db: &str, method: &str, path: &str, body: Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (s, v) = self.call(db, method, path, body.clone());
+            if s < 300 {
+                return v;
+            }
+            assert!(s == 503 && Instant::now() < deadline, "{db} {method} {path}: {s} {v}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The values of a query's cells asked at `db`, with a query string
+    /// prefix (`!sandbox=S&`).
+    #[track_caller]
+    fn values(&self, db: &str, query: &str, mdx: &str) -> Vec<Value> {
+        let (s, v) =
+            self.call(db, "POST", &format!("ExecuteMDX?{query}$expand=Cells($select=Value)"), json!({ "MDX": mdx }));
+        assert_eq!(s, 201, "{db} {query}: {mdx}: {v}");
+        v["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect()
+    }
+}
+
+fn basic(user: &str, password: &str) -> String {
+    use base64::Engine;
+    format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")))
+}
+
+fn dimension(name: &str, leaves: &[&str]) -> Value {
+    let mut els: Vec<Value> = leaves.iter().map(|e| json!({ "Name": e, "Type": "Numeric" })).collect();
+    els.push(json!({ "Name": "Tot", "Type": "Consolidated" }));
+    let edges: Vec<Value> =
+        leaves.iter().map(|e| json!({ "ParentName": "Tot", "ComponentName": e, "Weight": 1.0 })).collect();
+    json!({ "Name": name, "Hierarchies": [{ "Name": name, "Elements": els, "Edges": edges }] })
+}
+
+/// In each database R (r1, r2, r3 under Tot) and M (v), and cubes C0 and
+/// C1 of R x M (C0 led by one node, C1 by the other); v of r_k is k in
+/// east and 100 k in west, in both cubes, plus 10 in C1.
+fn model() -> Cluster {
+    model_of(false)
+}
+
+fn model_of(secured: bool) -> Cluster {
+    let cl = Cluster::start(secured);
+    let a = cl.n(0);
+    for db in [E, W] {
+        a.ok(db, "POST", "Dimensions", dimension("R", &["r1", "r2", "r3"]));
+        a.ok(db, "POST", "Dimensions", dimension("M", &["v"]));
+        for cube in ["C0", "C1"] {
+            a.ok(
+                db,
+                "POST",
+                "Cubes",
+                json!({ "Name": cube, "Dimensions@odata.bind": ["Dimensions('R')", "Dimensions('M')"] }),
+            );
+        }
+    }
+    cl.settle();
+    // (C1 moved to the other shard where both landed on one: with
+    // security, the control cubes take shards too.)
+    for db in [E, W] {
+        let shard = |cube: &str| a.registry.get(db).unwrap().model().cube(cube).unwrap().shard();
+        if shard("C0") == shard("C1") {
+            a.ok(db, "POST", "Cubes('C1')/saltydb.MoveToShard", json!({ "Shard": 1 - shard("C0") }));
+            let staging = format!("{}C1", saltydb_core::MOVING_PREFIX);
+            retry("the move", || {
+                let moving = cl.nodes.iter().any(|n| n.registry.get(db).unwrap().model().cube(&staging).is_ok());
+                if moving {
+                    Err("moving".into())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    cl.settle();
+    for (db, scale) in [(E, 1), (W, 100)] {
+        for (cube, plus) in [("C0", 0), ("C1", 10)] {
+            for k in 1..=3 {
+                put(a, db, cube, &format!("r{k}"), "", json!(k * scale + plus));
+            }
+        }
+    }
+    let (e0, _) = cl.leader_of(E, "C0");
+    let (e1, _) = cl.leader_of(E, "C1");
+    let (w0, _) = cl.leader_of(W, "C0");
+    let (w1, _) = cl.leader_of(W, "C1");
+    assert!(e0 != e1 && w0 != w1, "C0 and C1 of each database are led by other nodes");
+    cl
+}
+
+fn put(n: &Node, db: &str, cube: &str, r: &str, query: &str, value: Value) {
+    n.ok(
+        db,
+        "POST",
+        &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update{query}"),
+        json!({ "Cells": [{ "Tuple": [r, "v"] }], "Value": value }),
+    );
+}
+
+fn grid(from: &str) -> String {
+    format!("SELECT {{[M].[M].[v]}} ON 0, {{[R].[R].[r1], [R].[R].[r2], [R].[R].[Tot]}} ON 1 FROM {from}")
+}
+
+fn nums(v: &[i64]) -> Vec<Value> {
+    v.iter().map(|v| json!(v)).collect()
+}
+
+/// West's cubes, asked at east on each node, by a query the node runs
+/// itself and one it pushes to the other node: west's values every time,
+/// and east's own cubes east's.
+#[test]
+fn the_other_databases_cubes_read_at_either_node_are_its_own() {
+    let cl = model();
+    for i in 0..2 {
+        let n = cl.n(i);
+        for _ in 0..2 {
+            assert_eq!(n.values(E, "", &grid("[west].[C0]")), nums(&[100, 200, 600]), "node {}", IDS[i]);
+            assert_eq!(n.values(E, "", &grid("[west].[C1]")), nums(&[110, 210, 630]), "node {}", IDS[i]);
+            assert_eq!(n.values(E, "", &grid("[C0]")), nums(&[1, 2, 6]), "node {}", IDS[i]);
+            assert_eq!(n.values(E, "", &grid("[C1]")), nums(&[11, 12, 36]), "node {}", IDS[i]);
+            assert_eq!(n.values(W, "", &grid("[east].[C1]")), nums(&[11, 12, 36]), "node {}", IDS[i]);
+        }
+    }
+    // Written in west through the node that does not lead the cube: read
+    // so at once from east on both nodes.
+    let (_, other) = cl.leader_of(W, "C1");
+    put(cl.n(other), W, "C1", "r1", "", json!(1000));
+    for i in 0..2 {
+        assert_eq!(cl.n(i).values(E, "", &grid("[west].[C1]")), nums(&[1000, 210, 1520]), "node {}", IDS[i]);
+    }
+}
+
+/// A query of east's cube, led by either node, whose calculated member
+/// reads west's cube of the same name and another one: the answer on both
+/// nodes is that of one node (the node leading east's cube reads west's
+/// cubes, wherever they are led).
+#[test]
+fn a_query_pushed_to_another_node_reads_the_other_databases_cubes() {
+    let cl = model();
+    for cube in ["C0", "C1"] {
+        let mdx = format!(
+            "WITH MEMBER [M].[M].[There] AS [west].[{cube}].([M].[M].[v]) \
+             MEMBER [M].[M].[Other] AS [west].[{}].([M].[M].[v]) \
+             SELECT {{[M].[M].[v], [M].[M].[There], [M].[M].[Other]}} ON 0, \
+             {{[R].[R].[r1], [R].[R].[Tot]}} ON 1 FROM [{cube}]",
+            if cube == "C0" { "C1" } else { "C0" }
+        );
+        let (p, q) = if cube == "C0" { (0, 10) } else { (10, 0) };
+        let want = nums(&[1 + p, 100 + p, 100 + q, 6 + 3 * p, 600 + 3 * p, 600 + 3 * q]);
+        for i in 0..2 {
+            for _ in 0..2 {
+                assert_eq!(cl.n(i).values(E, "", &mdx), want, "east's {cube} at node {}", IDS[i]);
+            }
+        }
+    }
+}
+
+/// East's and west's cubes of one name read in turns at both nodes, each
+/// after the other was written: no answer is the other database's, or
+/// the answer before the write.
+#[test]
+fn cubes_of_one_name_in_both_databases_read_in_turns_after_writes() {
+    let cl = model();
+    for round in 1..=3i64 {
+        let (w, _) = cl.leader_of(W, "C1");
+        put(cl.n(1 - w), W, "C1", "r3", "", json!(round * 1000));
+        let (e, _) = cl.leader_of(E, "C1");
+        put(cl.n(e), E, "C1", "r3", "", json!(round));
+        for i in 0..2 {
+            let n = cl.n(i);
+            assert_eq!(n.values(E, "", &grid("[C1]")), nums(&[11, 12, 23 + round]), "round {round} node {}", IDS[i]);
+            assert_eq!(
+                n.values(W, "", &grid("[C1]")),
+                nums(&[110, 210, 320 + round * 1000]),
+                "round {round} node {}",
+                IDS[i]
+            );
+            assert_eq!(
+                n.values(E, "", &grid("[west].[C1]")),
+                nums(&[110, 210, 320 + round * 1000]),
+                "round {round} node {}",
+                IDS[i]
+            );
+            assert_eq!(
+                n.values(W, "", &grid("[east].[C1]")),
+                nums(&[11, 12, 23 + round]),
+                "round {round} node {}",
+                IDS[i]
+            );
+        }
+    }
+}
+
+/// With security, user u of both databases (west trusts east's users), of
+/// group G given READ on east's cubes and on west's C1 alone: a query of
+/// east's cube whose calculated member reads west's C1, and one reading
+/// west's C0, answer alike at both nodes, whichever node leads east's cube:
+/// west's C1 read as u, west's C0 refused; west's C1 refused once u's
+/// right there is taken back.
+#[test]
+fn a_query_pushed_to_another_node_reads_the_other_databases_cubes_as_its_user_there() {
+    let cl = model_of(true);
+    let a = cl.n(0);
+    for db in [E, W] {
+        a.ok(db, "POST", "Groups", json!({ "Name": "G" }));
+        a.ok(db, "POST", "Users", json!({ "Name": "u", "Password": "pw", "Groups@odata.bind": ["Groups('G')"] }));
+        a.ok(db, "POST", "Cubes", json!({ "Name": "}CubeSecurity", "Dimensions@odata.bind": ["Dimensions('}Cubes')", "Dimensions('}Groups')"] }));
+    }
+    let grant = |db: &str, cube: &str, level: &str| {
+        a.ok(
+            db,
+            "POST",
+            &format!("Cubes('%7DCubeSecurity')/{SCHEMA_ALIAS}.Update"),
+            json!({ "Cells": [{ "Tuple": [cube, "G"] }], "Value": level }),
+        );
+    };
+    grant(E, "C0", "READ");
+    grant(E, "C1", "READ");
+    grant(W, "C1", "READ");
+    cl.settle();
+    for n in &cl.nodes {
+        *n.as_user.lock().unwrap() = Some(("u".into(), "pw".into()));
+    }
+    let query = |cube: &str, there: &str| {
+        format!(
+            "WITH MEMBER [M].[M].[There] AS [west].[{there}].([M].[M].[v]) \
+             SELECT {{[M].[M].[v], [M].[M].[There]}} ON 0, {{[R].[R].[r2]}} ON 1 FROM [{cube}]"
+        )
+    };
+    for cube in ["C0", "C1"] {
+        let plus = if cube == "C1" { 10 } else { 0 };
+        for i in 0..2 {
+            let n = cl.n(i);
+            assert_eq!(n.values(E, "", &query(cube, "C1")), nums(&[2 + plus, 210]), "east's {cube} at node {}", IDS[i]);
+            let (s, v) = n.call(E, "POST", "ExecuteMDX", json!({ "MDX": query(cube, "C0") }));
+            assert_eq!(s, 400, "west's C0 for u, from east's {cube} at node {}: {v}", IDS[i]);
+        }
+    }
+    *a.as_user.lock().unwrap() = Some(("admin".into(), ADMIN_PASSWORD.into()));
+    grant(W, "C1", "NONE");
+    cl.settle();
+    *a.as_user.lock().unwrap() = Some(("u".into(), "pw".into()));
+    for cube in ["C0", "C1"] {
+        for i in 0..2 {
+            let (s, v) = cl.n(i).call(E, "POST", "ExecuteMDX", json!({ "MDX": query(cube, "C1") }));
+            assert_eq!(s, 400, "west's C1 taken back, from east's {cube} at node {}: {v}", IDS[i]);
+        }
+    }
+}

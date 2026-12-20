@@ -185,6 +185,17 @@ impl mdx::MemberFilter for ForeignFilter {
     }
 }
 
+/// The other databases a query run in `own` by `identity` reads
+/// (`[database].[cube]`), each as that identity is a user there: for a
+/// query pushed to the node leading its cube (`cluster::serve`).
+pub(crate) fn other_databases(
+    own: &saltydb_core::Database,
+    identity: crate::auth::Identity,
+    resolve: Arc<dyn Fn(&str) -> Option<Arc<saltydb_core::Database>> + Send + Sync>,
+) -> impl mdx::Databases {
+    OtherDatabases { own: own.name().to_string(), mode: crate::config::security(own).mode, identity, resolve }
+}
+
 impl mdx::Databases for OtherDatabases {
     fn open(&self, database: &str, cube: &str) -> saltydb_core::Result<Option<mdx::ForeignCube>> {
         if NameKey::new(database) == NameKey::new(&self.own) {
