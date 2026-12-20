@@ -295,3 +295,93 @@ fn a_cellset_there_is_read_while_the_user_is_known_there() {
     assert_eq!(status, 204, "{v}");
     assert_eq!(by_u(&s, "a", "GET", &cells, Value::Null).0, 404);
 }
+
+/// Cell and element security of the other database's cube: the cells u
+/// may not read there are empty, those u may not write there read-only
+/// and refused, whatever the caller's database's cube of the same name
+/// has.
+#[test]
+fn cell_and_element_security_are_those_there() {
+    let s = secured();
+    s.dim("a", "M", "v w p:S", "");
+    s.cube("a", "C", &["R", "M"]);
+    // b: (r1, v) hidden from Gb, (r3, v) to read only; Total to read only.
+    // a: (r3, v) hidden from Ga.
+    for (db, group, cells) in [("b", "Gb", &[("r1", "NONE"), ("r3", "READ")][..]), ("a", "Ga", &[("r3", "NONE")][..])] {
+        s.cube(db, "}CellSecurity_C", &["R", "M", "}Groups"]);
+        for (r, level) in cells {
+            s.put(db, "}CellSecurity_C", &[("R", r), ("M", "v"), ("}Groups", group)], json!(level));
+        }
+    }
+    s.put("b", "}ElementSecurity_R", &[("R", "Total"), ("}Groups", "Gb")], json!("READ"));
+    let props = "Ordinal,Value,Updateable";
+    let want = ok_u(
+        &s,
+        "b",
+        "POST",
+        &format!("ExecuteMDX?$expand=Cells($select={props})"),
+        json!({ "MDX": format!("{MDX}[C]") }),
+    );
+    let want = bare(&want["Cells"]);
+    // Rows Total, r1, r3 (r2 hidden); columns v, p.
+    let values: Vec<&Value> = want.as_array().unwrap().iter().map(|c| &c["Value"]).collect();
+    assert_eq!(values, [&json!(6), &json!(""), &Value::Null, &json!(""), &json!(3), &json!("")]);
+    let read_only = want[4]["Updateable"].clone();
+    assert_ne!(read_only, want[3]["Updateable"]);
+    for db in ["a", "n"] {
+        let v = ok_u(
+            &s,
+            db,
+            "POST",
+            &format!("ExecuteMDX?$expand=Cells($select={props})"),
+            json!({ "MDX": format!("{MDX}[b].[C]") }),
+        );
+        assert_eq!(bare(&v["Cells"]), want, "{db} first");
+        let id = v["ID"].as_str().unwrap().to_string();
+        let again = ok_u(&s, db, "GET", &format!("Cellsets('{id}')/Cells?$select={props}"), Value::Null);
+        assert_eq!(bare(&again["value"]), want, "{db} again");
+        let patch = |ordinal: u64, value: Value| {
+            by_u(&s, db, "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": ordinal, "Value": value }]))
+        };
+        // (r3, v) to read only; (r1, v) hidden; Total to read only.
+        for (ordinal, value) in [(4, json!(9)), (2, json!(9)), (0, json!("P60"))] {
+            let (status, v) = patch(ordinal, value);
+            assert!((400..500).contains(&status), "{db} {ordinal}: {status} {v}");
+        }
+        // (r1, p): written.
+        assert_eq!(patch(3, json!("r3")).0, 204, "{db}");
+        assert_eq!(patch(3, json!("")).0, 204, "{db}");
+    }
+    let v = s.values("b", &format!("{MDX}[C]"));
+    assert_eq!((&v[2], &v[6]), (&json!(1), &json!(3)), "{v:?}");
+}
+
+/// Attributes a query asks for itself (`DIMENSION PROPERTIES`), and an
+/// element's localized attributes: the other database's.
+#[test]
+fn dimension_properties_and_localized_attributes_are_those_there() {
+    let s = secured();
+    let props = "SELECT {[M].[M].[v]} ON 0, {[R].[R].Members} DIMENSION PROPERTIES [R].[R].[Label] ON 1 FROM ";
+    let expand = "Axes($expand=Tuples($expand=Members($select=Name,Attributes;$expand=Element($select=Name;$expand=LocalizedAttributes))))";
+    let run = |db: &str, from: &str| {
+        let first = ok_u(
+            &s,
+            db,
+            "POST",
+            &format!("ExecuteMDX?$select=ID&$expand={expand}"),
+            json!({ "MDX": format!("{props}{from}") }),
+        );
+        let id = first["ID"].as_str().unwrap().to_string();
+        let again = ok_u(&s, db, "GET", &format!("Cellsets('{id}')?$select=ID&$expand={expand}"), Value::Null);
+        (bare(&first["Axes"]), bare(&again["Axes"]))
+    };
+    let (want, again) = run("b", "[C]");
+    assert_eq!(want, again);
+    let r3 = &want[1]["Tuples"][2]["Members"][0];
+    assert_eq!((&r3["Name"], &r3["Attributes"]["Label"]), (&json!("r3"), &json!("b three")), "{want}");
+    for db in ["a", "n"] {
+        let (first, again) = run(db, "[b].[C]");
+        assert_eq!(first, want, "{db} first");
+        assert_eq!(again, want, "{db} again");
+    }
+}
