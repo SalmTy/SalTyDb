@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.26
+
+**Before upgrading:** a data folder made by 0.9.0-beta.25 or earlier does not open with this version (log format 6, consensus folder format 4). Make the data folder again with this version.
+
 Entries marked *(pull request 4)* were contributed by Dariusz Danielewski ([@DarekDan](https://github.com/DarekDan)) in [pull request 4](https://github.com/SalmTy/SalTyDb/pull/4), up to its commit aa7055f; the times they give are the contributor's measurements. The roll-forward speed-up below, its commit 44b325a, is credited in its own entry; its times were measured here.
 
 ### Changed
