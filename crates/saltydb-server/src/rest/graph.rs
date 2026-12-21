@@ -14,8 +14,9 @@ pub(crate) enum Node {
     /// A public cube view.
     /// (cube, view, private)
     View(Arc<Cube>, Arc<saltydb_core::view::View>, bool),
-    /// A user and its groups.
-    User(Box<saltydb_core::security::UserInfo>, Vec<String>),
+    /// A user, its groups, and whether it is an administrator (in `ADMIN`,
+    /// or the configured administrator).
+    User(Box<saltydb_core::security::UserInfo>, Vec<String>, bool),
     Group(String),
     /// The request's session (`ActiveSession`).
     Session,
@@ -96,7 +97,7 @@ impl Node {
             Node::ElementAttribute(_, _, a) => a.clone(),
             Node::Subset(_, _, s, _) => s.name.clone(),
             Node::View(_, v, _) => v.name.clone(),
-            Node::User(u, _) => u.name.clone(),
+            Node::User(u, ..) => u.name.clone(),
             Node::Group(g) => g.clone(),
             Node::Session => String::new(),
             Node::Cube(c, _) => c.name().to_string(),
@@ -448,7 +449,7 @@ impl Node {
                     m.insert("Type".into(), def.kind.as_str().into());
                 }
             }
-            Node::User(u, groups) => {
+            Node::User(u, _, administrator) => {
                 if keep("Name") {
                     m.insert("Name".into(), u.name.clone().into());
                 }
@@ -458,9 +459,8 @@ impl Node {
                 if keep("Password") {
                     m.insert("Password".into(), Value::Null);
                 }
-                let admin = groups.iter().any(|g| g.eq_ignore_ascii_case(saltydb_core::security::ADMIN));
                 if keep("Type") {
-                    m.insert("Type".into(), if admin { "Admin" } else { "User" }.into());
+                    m.insert("Type".into(), if *administrator { "Admin" } else { "User" }.into());
                 }
                 if keep("IsActive") {
                     m.insert("IsActive".into(), user_active(&u.name).into());
@@ -910,7 +910,7 @@ impl Node {
                 }
                 None => Nav::Null("Level"),
             },
-            (Node::User(_, groups), "groups") => Nav::Many(groups.iter().cloned().map(Node::Group).collect()),
+            (Node::User(_, groups, _), "groups") => Nav::Many(groups.iter().cloned().map(Node::Group).collect()),
             // (The users a group has, as `Users` lists them: all of them to
             // those who manage security, oneself to everybody else.)
             (Node::Group(g), "users") => Nav::Many(
@@ -918,7 +918,7 @@ impl Node {
                     .users()
                     .filter(|u| who.can_manage_security() || u.name.eq_ignore_ascii_case(&who.user))
                     .filter_map(|u| user_node(model, &u.name))
-                    .filter(|n| matches!(n, Node::User(_, gs) if gs.iter().any(|x| x.eq_ignore_ascii_case(g))))
+                    .filter(|n| matches!(n, Node::User(_, gs, _) if gs.iter().any(|x| x.eq_ignore_ascii_case(g))))
                     .collect(),
             ),
             (Node::Hierarchy(d, h), "elements") => {
@@ -1665,8 +1665,9 @@ pub(super) fn api_token_json(user: &str, t: &saltydb_core::security::ApiToken) -
 
 pub(super) fn user_node(model: &Model, name: &str) -> Option<Node> {
     let info = model.user(name)?.clone();
-    let groups = saltydb_core::security::Principal::for_user(model, &info.name).map(|p| p.groups).unwrap_or_default();
-    Some(Node::User(Box::new(info), groups))
+    let (groups, admin) =
+        saltydb_core::security::Principal::for_user(model, &info.name).map(|p| (p.groups, p.admin)).unwrap_or_default();
+    Some(Node::User(Box::new(info), groups, admin))
 }
 
 /// A key given by the name of its property (`Cubes(Name='c')`).

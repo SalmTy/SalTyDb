@@ -2204,13 +2204,11 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     // An administrator still may all of it.
     assert!(call(&admin, "PATCH", "Users('kim')", json!({ "Groups@odata.bind": ["Groups('ADMIN')"] })).status < 300);
     assert_eq!(call(&admin, "DELETE", "Users('boss')", Value::Null).status, 204);
-    // The configured administrator is made at its first sign-in while there
-    // is no administrator, not again once there are others: deleted (by
-    // kim, an administrator now), its configured password signs nobody in.
+    // The configured administrator is not deleted, by another administrator
+    // (kim, one now) either, as the reference server's built-in `Admin`.
     let kim = auth("kim", "another-long-one");
-    assert_eq!(call(&kim, "DELETE", "Users('Admin')", Value::Null).status, 204);
-    assert_eq!(call(&admin, "GET", "Dimensions", Value::Null).status, 401);
-    assert_eq!(call(&kim, "GET", "Users('Admin')", Value::Null).status, 404);
+    assert_eq!(call(&kim, "DELETE", "Users('Admin')", Value::Null).status, 400);
+    assert_eq!(call(&admin, "GET", "Dimensions", Value::Null).status, 200);
 }
 
 /// A session is its user's as the user is now: an administrator taken out

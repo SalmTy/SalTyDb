@@ -730,6 +730,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 }
                 let reaches_admins = match op {
                     Op::UpdateUser { name, .. } | Op::DeleteUser { name } => is_admin(name),
+                    // (The configured administrator, while it is not there,
+                    // is one as it is made.)
+                    Op::CreateUser { name, .. } => model.is_admin_user(name),
                     Op::SetUserGroups { user, groups } => {
                         is_admin(user) || groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN))
                     }
@@ -1300,6 +1303,7 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                             last_active_ms: 0,
                         }),
                         p.groups.clone(),
+                        p.admin,
                     )),
                 }
             }
@@ -1995,17 +1999,17 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         }
         // A user's application tokens: listed (no secrets), made (the token
         // shown once), revoked. The user's own, or anyone's for security admins.
-        ("GET", Target2::Action { parent: Node::User(u, _), name })
+        ("GET", Target2::Action { parent: Node::User(u, ..), name })
             if name.eq_ignore_ascii_case("saltydb.ApiTokens") =>
         {
             api_tokens(&u, &call)
         }
-        ("POST", Target2::Action { parent: Node::User(u, _), name })
+        ("POST", Target2::Action { parent: Node::User(u, ..), name })
             if name.eq_ignore_ascii_case("saltydb.CreateApiToken") =>
         {
             create_api_token(db, &u, &call)
         }
-        ("POST", Target2::Action { parent: Node::User(u, _), name })
+        ("POST", Target2::Action { parent: Node::User(u, ..), name })
             if name.eq_ignore_ascii_case("saltydb.RevokeApiToken") =>
         {
             revoke_api_token(db, &u, &call)
@@ -2047,6 +2051,13 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
                 };
                 if model.cubes().any(|c| model.views(c).iter().any(|v| used(v))) {
                     return Err(Reply::error(400, "75", format!("Subset \"{}\" is used by a view.", s.name)));
+                }
+            }
+            // The configured administrator stays (as the reference server's
+            // built-in `Admin`).
+            if let Node::User(u, ..) = &node {
+                if model.is_admin_user(&u.name) {
+                    return Err(Reply::error(400, "20", format!("May not delete {}.", u.name)));
                 }
             }
             db.execute(vec![delete_op(&node)?])?;
@@ -2311,7 +2322,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
     let mut body = parse_body(body)?;
     // (Never a property of the user: taken out before the change.)
     let current = body.as_object_mut().and_then(|m| m.remove("CurrentPassword"));
-    if let (Node::User(u, _), Some(pw)) = (&node, body.get("Password").and_then(Value::as_str)) {
+    if let (Node::User(u, ..), Some(pw)) = (&node, body.get("Password").and_then(Value::as_str)) {
         // (Hashed once, by the change itself.)
         password_allowed(&*db, Some(u), pw)?;
         // A change of one's own password gives the current one, where that
@@ -2329,7 +2340,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
     let model = db.model();
     // (A user's other sessions end with a change of their password; the
     // session that changed it goes on.)
-    if let (Node::User(u, _), Some(_), Some(sessions), Some(token)) =
+    if let (Node::User(u, ..), Some(_), Some(sessions), Some(token)) =
         (&node, body.get("Password"), &svc.sessions, &svc.session)
     {
         if u.name.eq_ignore_ascii_case(&svc.identity.user) {
@@ -2473,7 +2484,7 @@ fn refresh(model: &Model, node: &Node) -> R<Node> {
                 if *private { model.private_view(&principal().user, &c, &v.name)? } else { model.view(&c, &v.name)? };
             Node::View(c, v, *private)
         }
-        Node::User(u, _) => {
+        Node::User(u, ..) => {
             user_node(model, &u.name).ok_or_else(|| Reply::from(Error::not_found("User", u.name.clone())))?
         }
         other => other.clone(),

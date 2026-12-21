@@ -716,7 +716,7 @@ pub(super) fn delete_op(node: &Node) -> R<Op> {
             Op::DeletePrivateView { user: principal().user.clone(), cube: c.name().into(), name: v.name.clone() }
         }
         Node::View(c, v, false) => Op::DeleteView { cube: c.name().into(), name: v.name.clone() },
-        Node::User(u, _) => Op::DeleteUser { name: u.name.clone() },
+        Node::User(u, ..) => Op::DeleteUser { name: u.name.clone() },
         Node::Group(g) => Op::DeleteGroup { name: g.clone() },
         Node::Cube(c, _) => Op::DeleteCube { name: c.name().into() },
         _ => return Err(Reply::error(405, "278", "This resource does not take DELETE requests.")),
@@ -813,7 +813,24 @@ pub(super) fn patch_ops(
             }
             Err(bad_request("Element PATCH is not supported for the given properties."))
         }
-        Node::User(u, _) => {
+        Node::User(u, current, _) => {
+            // The configured administrator is not disabled, nor taken out
+            // of `ADMIN` here (a process or a writer of `}ClientGroups`
+            // may: it stays an administrator), as the reference server's
+            // built-in `Admin`.
+            if model.is_admin_user(&u.name) {
+                if body.get("Enabled").and_then(Value::as_bool) == Some(false) {
+                    return Err(Reply::error(400, "67", "Cannot enable or disable an admin or security admin."));
+                }
+                let in_admin = |gs: &[String]| gs.iter().any(|g| g.eq_ignore_ascii_case(saltydb_core::security::ADMIN));
+                if group_binds(body)?.is_some_and(|gs| !in_admin(&gs)) && in_admin(current) {
+                    return Err(Reply::error(
+                        400,
+                        "19",
+                        format!("Cannot remove the default {} user from the ADMIN group.", u.name),
+                    ));
+                }
+            }
             let mut ops = vec![Op::UpdateUser {
                 name: u.name.clone(),
                 friendly_name: body.get("FriendlyName").and_then(Value::as_str).map(String::from),

@@ -953,3 +953,52 @@ fn a_database_that_takes_tokens_only() {
     assert_eq!(site.who("Bearer").0, 401);
     assert_eq!(site.who(&format!("{boss} and more")).0, 401);
 }
+
+/// The configured administrator (`Security.AdminUser`) is an administrator
+/// whatever its groups, in a database that takes tokens only too: a
+/// provider's token naming it does not make it (whoever named an account
+/// so at the provider were the administrator), and is refused while it is
+/// not there; made in the database by an administrator, it is the user
+/// such a token signs in as, an administrator in no group.
+#[test]
+fn a_token_does_not_make_the_configured_administrator() {
+    let authority = Authority::start();
+    let key = rsa("o", true);
+    let all = providers();
+    let p = all.iter().find(|p| p.name == "Okta").unwrap();
+    let jwks_url = authority.publish_provider(p.issuer, p.jwks_path, std::slice::from_ref(&key.jwk));
+    let mut oauth = oauth_for(p, jwks_url);
+    oauth.administrator_groups_from_token = true;
+    let dir = tempfile::tempdir().unwrap();
+    let served = saltydb_server::testkit::serve_database("db", dir.path(), |c| {
+        c.security.mode = SecurityMode::OAuth;
+        c.security.admin_user = p.account.into();
+        c.security.oauth = Some(oauth);
+    });
+    let base = served.api();
+    let who = |auth: &str| {
+        let a = send(&base, auth, "GET", "ActiveUser?$select=Name&$expand=Groups($select=Name)", Value::Null);
+        (a.status, a.json())
+    };
+    let configured = token(Algorithm::RS256, &key, &(p.claims)(p, &[]));
+    assert_eq!(who(&configured).0, 401);
+    let mut claims = (p.claims)(p, &["ADMIN"]);
+    claims["sub"] = json!("erin@harbor.example.test");
+    let boss = token(Algorithm::RS256, &key, &claims);
+    let users = send(&base, &boss, "GET", "Users?$select=Name", Value::Null).json();
+    assert_eq!(users["value"], json!([{ "Name": "erin@harbor.example.test" }]), "{users}");
+    // A security administrator makes users, not that one.
+    claims["sub"] = json!("sol@harbor.example.test");
+    claims["groups"] = json!(["SecurityAdmin"]);
+    let security = token(Algorithm::RS256, &key, &claims);
+    let refused = send(&base, &security, "POST", "Users", json!({ "Name": p.account, "Password": "Pier-Lamp-7741" }));
+    assert_eq!((refused.status, &refused.json()["error"]["code"]), (400, &json!("63")), "{}", refused.text);
+    let made = send(&base, &security, "POST", "Users", json!({ "Name": "rue@harbor.example.test" }));
+    assert_eq!(made.status, 201, "{}", made.text);
+    let made = send(&base, &boss, "POST", "Users", json!({ "Name": p.account }));
+    assert_eq!(made.status, 201, "{}", made.text);
+    let (status, me) = who(&configured);
+    assert_eq!((status, &me["Name"], &me["Groups"]), (200, &json!(p.account), &json!([])), "{me}");
+    let a = send(&base, &configured, "POST", "Groups", json!({ "Name": GROUP }));
+    assert_eq!(a.status, 201, "{}", a.text);
+}
