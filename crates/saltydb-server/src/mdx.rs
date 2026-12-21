@@ -322,7 +322,7 @@ fn execute_query(
     }
     .map_err(mdx_error)?;
     let mut result = result;
-    apply_cell_security(&model, &mut result);
+    apply_cell_security(&model, &mut result, opts_mdx.cell_flags);
     // The caller's holds on another database's cube are marked here, with
     // its model (a later reader has its own database's: see
     // `Cellset::refresh_holds`, which marks those of a cube of its own).
@@ -348,6 +348,7 @@ fn execute_query(
         result.cells,
         result.cell_properties.as_deref(),
         result.flags_pending,
+        !opts_mdx.cell_flags,
     );
     // (Made inside a change set: it goes if the change set is undone.)
     if db.database().is_none() {
@@ -589,40 +590,40 @@ fn spread_error(e: Error) -> Reply {
     }
 }
 
-/// What the caller may do with each cell, as `Updateable` shows it (see
-/// `cellset::updateable`): cells they may not write are read-only (a
-/// lock, and for users other than administrators read-only users, cube,
-/// element and cell security, the security overlay and data reservations,
-/// as a write is refused) and cells without `READ` show no value. (The
+/// What the caller may see of each cell, and (`writes`) what they may do
+/// with it, as `Updateable` shows it (see `cellset::updateable`): cells
+/// without `READ` show no value, cells cell security leaves below `WRITE`
+/// are read-only, and with `writes` every other cell a write is refused
+/// at too (see `restrict_writes`). Without `writes` those are left to
+/// the first reader of a property that shows them (`Cellset::complete_flags`):
+/// a request that shows values alone does not work them out. (The
 /// caller's holds are marked as each reader comes: see
 /// `Cellset::refresh_holds`.)
-pub(crate) fn apply_cell_security(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::CellsetResult) {
-    restrict_cells(model, result);
+pub(crate) fn apply_cell_security(
+    model: &saltydb_core::Model,
+    result: &mut saltydb_core::mdx::CellsetResult,
+    writes: bool,
+) {
+    let Ok(cube) = model.cube(&result.cube) else { return };
+    if writes {
+        restrict_writes(model, cube, &mut result.cells, &crate::rest::principal(), |_| true);
+    }
+    hide_cells(model, cube, &mut result.cells);
     // A cell the caller may not write that a rule leaves its value (`STET`)
     // shows as a rule's (where the rule flags were worked out with the
     // cells; otherwise as they are: see `Cellset::complete_flags`).
-    if !result.flags_pending {
-        if let Ok(cube) = model.cube(&result.cube) {
-            if let Ok(Some(rules)) = saltydb_core::mdx::RuleFlags::new(model, cube) {
-                rules.mark_read_only(&mut result.cells);
-            }
+    if writes && !result.flags_pending {
+        if let Ok(Some(rules)) = saltydb_core::mdx::RuleFlags::new(model, cube) {
+            rules.mark_read_only(&mut result.cells);
         }
     }
 }
 
-fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::CellsetResult) {
-    let Ok(cube) = model.cube(&result.cube) else { return };
-    let n = result.cells.len();
-    // Locked cubes and elements take no writes from anyone.
-    if model.has_locks() {
-        if let Ok(dims) = model.cube_dimensions(cube) {
-            for i in 0..n {
-                if result.cells.coords(i).is_some_and(|k| saltydb_core::database::cell_locked(model, cube, &dims, k)) {
-                    result.cells.restrict(i);
-                }
-            }
-        }
-    }
+/// The cells the caller may not read show no value (cell security, and a
+/// control cube read with its values masked); those cell security leaves
+/// below `WRITE` are read-only. Done as the query runs: values depend on it.
+fn hide_cells(model: &saltydb_core::Model, cube: &saltydb_core::Cube, cells: &mut saltydb_core::mdx::Cells) {
+    let n = cells.len();
     let p = crate::rest::principal();
     if p.admin {
         return;
@@ -631,15 +632,69 @@ fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::C
     // read-only (see `Principal::masks_values`).
     if p.masks_values(model, cube.name()) {
         for i in 0..n {
-            result.cells.restrict(i);
-            result.cells.hide(i);
+            cells.restrict(i);
+            cells.hide(i);
         }
+        return;
+    }
+    // (Resolved once for the cellset; none at all: nothing to do.)
+    let Some(security) = p.cell_security(model, cube) else { return };
+    // (A security cube that gives the user's groups WRITE or more wherever
+    // it gives them anything marks no cell.)
+    if !security.restricts(saltydb_core::security::Level::Write) {
+        return;
+    }
+    for i in 0..n {
+        let Some(level) = cells.coords(i).and_then(|k| security.level(k)) else { continue };
+        if !level.can_write() {
+            cells.restrict(i);
+        }
+        if !level.can_read() {
+            cells.hide(i);
+        }
+    }
+}
+
+/// Marks read-only the cells of `cube` `p` may not write for every other
+/// reason a write is refused: a lock, and for users other than
+/// administrators a read-only user, cube and element security, the
+/// security overlay, data reservations and the `ADMIN` memberships a
+/// security administrator may not change. What depends on a cell's
+/// elements is worked out of the cells `holds` says the cube still has
+/// alone (a cellset read after its dimensions changed: the ids of the
+/// others are of other elements, see `Cellset::addressing`); those are
+/// left as the query left them, as their rules and picklists are.
+/// (Element security alone asked the rights of every element of every
+/// cell: a query of 180 cells that showed values alone spent more on it
+/// than on its cells.)
+pub(crate) fn restrict_writes(
+    model: &saltydb_core::Model,
+    cube: &saltydb_core::Cube,
+    cells: &mut saltydb_core::mdx::Cells,
+    p: &saltydb_core::security::Principal,
+    holds: impl Fn(&[saltydb_core::ElementId]) -> bool,
+) {
+    let n = cells.len();
+    // Locked cubes and elements take no writes from anyone.
+    if model.has_locks() {
+        if let Ok(dims) = model.cube_dimensions(cube) {
+            for i in 0..n {
+                if cells
+                    .coords(i)
+                    .is_some_and(|k| holds(k) && saltydb_core::database::cell_locked(model, cube, &dims, k))
+                {
+                    cells.restrict(i);
+                }
+            }
+        }
+    }
+    if p.admin {
         return;
     }
     // A user who may write nothing of the cube.
     if crate::rest::read_only_user(model, &p.user) || !p.cube_level(model, cube.name()).can_write() {
         for i in 0..n {
-            result.cells.restrict(i);
+            cells.restrict(i);
         }
     } else {
         // Element security, of the dimensions that have it.
@@ -655,7 +710,7 @@ fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::C
         let dims = if reserved { model.cube_dimensions(cube).ok() } else { None };
         if !secured.is_empty() || overlay.is_some() || dims.is_some() {
             for i in 0..n {
-                let Some(k) = result.cells.coords(i) else { continue };
+                let Some(k) = cells.coords(i).filter(|k| holds(k)) else { continue };
                 let element_read_only = secured.iter().any(|(at, d)| {
                     k.get(*at).is_some_and(|&e| !p.element_allows(model, d, e, saltydb_core::security::Level::Write))
                 });
@@ -667,7 +722,7 @@ fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::C
                     })
                 };
                 if element_read_only || locked() || reservation() {
-                    result.cells.restrict(i);
+                    cells.restrict(i);
                 }
             }
         }
@@ -675,25 +730,9 @@ fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::C
     // Memberships of `ADMIN`: read-only to a security administrator.
     if cube.name().eq_ignore_ascii_case(saltydb_core::security::CLIENT_GROUPS) {
         for i in 0..n {
-            if result.cells.coords(i).is_some_and(|k| p.admin_membership_read_only(model, cube.name(), k)) {
-                result.cells.restrict(i);
+            if cells.coords(i).is_some_and(|k| holds(k) && p.admin_membership_read_only(model, cube.name(), k)) {
+                cells.restrict(i);
             }
-        }
-    }
-    // (Resolved once for the cellset; none at all: nothing to do.)
-    let Some(security) = p.cell_security(model, cube) else { return };
-    // (A security cube that gives the user's groups WRITE or more wherever
-    // it gives them anything marks no cell.)
-    if !security.restricts(saltydb_core::security::Level::Write) {
-        return;
-    }
-    for i in 0..n {
-        let Some(level) = result.cells.coords(i).and_then(|k| security.level(k)) else { continue };
-        if !level.can_write() {
-            result.cells.restrict(i);
-        }
-        if !level.can_read() {
-            result.cells.hide(i);
         }
     }
 }
@@ -937,6 +976,7 @@ mod tests {
             r.axes,
             r.cells,
             None,
+            false,
             false,
         );
         let cells = cs.cells.read();

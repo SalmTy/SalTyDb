@@ -87,6 +87,11 @@ pub struct Cellset {
     /// `complete_flags`. Each is worked out by its own first reader.
     rules_pending: std::sync::atomic::AtomicBool,
     picklists_pending: std::sync::atomic::AtomicBool,
+    /// Which cells the owner may not write for a reason other than cell
+    /// security was not worked out when the query ran (the request showed
+    /// nothing that says it): see `complete_writes`. Worked out before
+    /// anything else a reader needs, all of which says it.
+    writes_pending: std::sync::atomic::AtomicBool,
     /// The cells whose picklists a page worked out while the cellset's
     /// were still to do (a bit a cell; empty until a page does): they keep
     /// them, as every cell keeps what its first reader worked out. Changed
@@ -208,6 +213,9 @@ impl Cellset {
     /// reader of the rules alone works no picklist out: those of a million
     /// cells took half a second and 80 MB).
     pub fn complete_flags(&self, model: &saltydb_core::Model, need: Need) {
+        if need != Need::NOTHING {
+            self.complete_writes(model);
+        }
         if need.holds {
             self.refresh_holds(model);
         }
@@ -278,6 +286,9 @@ impl Cellset {
         need: Need,
         cells: impl ExactSizeIterator<Item = usize>,
     ) {
+        if need != Need::NOTHING {
+            self.complete_writes(model);
+        }
         let all = self.cells.read().len();
         if !need.picklists || !self.picklists_pending.load(Ordering::Acquire) || cells.len().saturating_mul(16) >= all {
             return self.complete_flags(model, need);
@@ -323,6 +334,37 @@ impl Cellset {
 }
 
 impl Cellset {
+    /// Marks read-only the cells the owner may not write (`Updateable`
+    /// 0x01; see `mdx::restrict_writes`), where the query left it out: by
+    /// the first reader of anything that says it (`Updateable`, and
+    /// `RuleDerived` and the picklists, which a read-only cell changes),
+    /// with the rights as they are then. (Element security asked the
+    /// rights of every element of every cell of every query, of requests
+    /// that showed values alone.)
+    pub fn complete_writes(&self, model: &saltydb_core::Model) {
+        if !self.writes_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut cells = self.cells.write();
+        if !self.writes_pending.load(Ordering::Acquire) {
+            return;
+        }
+        // (No cube of its name any more: nothing is worked out, as of its
+        // rules and picklists.)
+        if let Ok(cube) = model.cube(&self.cube) {
+            let address = self.addressing(model, cube);
+            let principal = crate::rest::principal();
+            crate::mdx::restrict_writes(model, cube, &mut cells, &principal, |coords| address.holds(coords));
+        }
+        self.writes_pending.store(false, Ordering::Release);
+    }
+
+    /// Whether the cells the owner may not write are still to be worked
+    /// out (see `complete_writes`).
+    pub fn writes_pending(&self) -> bool {
+        self.writes_pending.load(Ordering::Acquire)
+    }
+
     /// Marks the cells with the owner's holds as they are in `model`, as
     /// the reference server shows them: a cellset read again after a hold
     /// was set or released shows it so. Looked up once a model (a hold
@@ -551,7 +593,11 @@ impl CellsetStore {
         cells: Cells,
         cell_properties: Option<&[String]>,
         flags_pending: bool,
+        writes_pending: bool,
     ) -> Arc<Cellset> {
+        // (Another database's cube: a later reader has its own database's
+        // model, not the cube's, so the query works them out.)
+        debug_assert!(!(writes_pending && database.is_some()), "write checks left out of another database's cellset");
         let id = self.new_id();
         let bytes = size_of_result(&axes, &cells);
         let cs = Arc::new(Cellset {
@@ -561,6 +607,7 @@ impl CellsetStore {
             bytes: std::sync::atomic::AtomicUsize::new(bytes),
             rules_pending: std::sync::atomic::AtomicBool::new(flags_pending),
             picklists_pending: std::sync::atomic::AtomicBool::new(flags_pending),
+            writes_pending: std::sync::atomic::AtomicBool::new(writes_pending),
             picklists_paged: Mutex::new(Vec::new()),
             holds_at: AtomicU64::new(u64::MAX),
             holds_marked: Mutex::new((None, Vec::new())),
@@ -620,6 +667,12 @@ impl CellsetStore {
     pub fn get(&self, id: &str, owner: &Owner<'_>) -> Option<Arc<Cellset>> {
         let kept = self.sets.lock();
         kept.by_id.get(id).filter(|(c, t)| t.elapsed() < self.retention && owner.holds(c)).map(|(c, _)| c.clone())
+    }
+
+    /// Cellset `id`, whoever holds it (tests).
+    #[cfg(feature = "test-support")]
+    pub fn find(&self, id: &str) -> Option<Arc<Cellset>> {
+        self.sets.lock().by_id.get(id).map(|(c, _)| c.clone())
     }
 
     /// The ids of the cellsets `owner` holds, oldest first.
@@ -742,6 +795,7 @@ mod tests {
             with_coords,
             None,
             false,
+            false,
         );
         // A numeric cell of three coordinates: 21 bytes.
         assert!(cs.bytes() <= 1000 * 21 + 64, "{}", cs.bytes());
@@ -825,7 +879,7 @@ mod tests {
             assert!(r.flags_pending);
             // (The cube's dimensions as the query had them: see `Cellset::addressing`.)
             let dims = model.cube_dimensions(model.cube("K").unwrap()).unwrap();
-            store.insert(&crate::cellset::TEST_OWNER, None, "K".into(), dims, r.axes, r.cells, None, true)
+            store.insert(&crate::cellset::TEST_OWNER, None, "K".into(), dims, r.axes, r.cells, None, true, false)
         };
         let admin = saltydb_core::security::Principal::new("Admin".into(), Vec::new(), true);
         crate::rest::with_principal(admin, || {
@@ -907,6 +961,7 @@ mod tests {
                         cells(1000),
                         None,
                         false,
+                        false,
                     )
                     .id
                     .clone()
@@ -927,6 +982,7 @@ mod tests {
             cells(10_000),
             None,
             false,
+            false,
         );
         assert_eq!(store.bytes(), large.bytes());
         assert!(store.get(&large.id, &crate::cellset::TEST_OWNER).is_some());
@@ -942,6 +998,7 @@ mod tests {
                 cells(1000),
                 None,
                 false,
+                false,
             );
         }
         assert_eq!(store.bytes(), one * 5);
@@ -955,7 +1012,17 @@ mod tests {
         let one = size_of_result(&[], &cells(10));
         let put = |store: &CellsetStore| {
             store
-                .insert(&crate::cellset::TEST_OWNER, None, "C".into(), Vec::new(), Vec::new(), cells(10), None, false)
+                .insert(
+                    &crate::cellset::TEST_OWNER,
+                    None,
+                    "C".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    cells(10),
+                    None,
+                    false,
+                    false,
+                )
                 .id
                 .clone()
         };
