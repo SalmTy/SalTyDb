@@ -182,7 +182,10 @@ pub(in crate::rules) fn expand_inner(
         if combos == 1 && checked.is_empty() && filter.as_ref().is_none_or(|f| f.holds.is_none()) {
             let kept = (0..arity).filter(|q| !options.iter().any(|(o, _)| o == q));
             if let Some((keys, keep)) = src.projected(kept) {
-                let placed: u128 = options.iter().map(|(q, o)| p.place(*q, o[0])).sum();
+                // (A position named twice holds its element once: added up,
+                // a reference naming a dimension twice listed twice the
+                // element's id there, another element's cells.)
+                let placed = options.iter().fold(0u128, |all, (q, o)| all | p.place(*q, o[0]));
                 let out: Vec<u128> = keys.iter().map(|k| (k & keep) | placed).collect();
                 return Some(KeySet::from_packed(p.clone(), out));
             }

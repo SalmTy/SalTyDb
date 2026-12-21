@@ -740,6 +740,13 @@ pub(super) mod expand_tests {
         region[0] = Some(Arc::new((0..9).filter(|e| e % 2 == 0).collect()));
         let three = expand(&src, &[1], &region, true, None).expect("listed");
         assert_eq!(three, plain(&[2, 11, 14], true));
+        // The replaced position named twice (a reference may name a
+        // dimension twice): its one element, once.
+        region[1] = Some(Arc::new([4].into_iter().collect()));
+        region[0] = None;
+        let twice = expand(&src, &[1, 1], &region, false, None).expect("listed");
+        assert!(twice.iter().all(|k| k[1] == 4), "an element of {:?}", twice.iter().next().map(|k| k[1]));
+        assert_eq!(twice, one);
     }
 
     /// Seeds widened as merged runs give the cells the plain listing does,
