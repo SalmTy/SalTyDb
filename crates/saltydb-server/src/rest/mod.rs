@@ -730,8 +730,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 }
                 let reaches_admins = match op {
                     Op::UpdateUser { name, .. } | Op::DeleteUser { name } => is_admin(name),
-                    // (The configured administrator, while it is not there,
-                    // is one as it is made.)
+                    // (The configured administrator is one as it is made.)
                     Op::CreateUser { name, .. } => model.is_admin_user(name),
                     Op::SetUserGroups { user, groups } => {
                         is_admin(user) || groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN))
@@ -2053,14 +2052,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
                     return Err(Reply::error(400, "75", format!("Subset \"{}\" is used by a view.", s.name)));
                 }
             }
-            // The configured administrator stays (as the reference server's
-            // built-in `Admin`).
-            if let Node::User(u, ..) = &node {
-                if model.is_admin_user(&u.name) {
-                    return Err(Reply::error(400, "20", format!("May not delete {}.", u.name)));
-                }
-            }
-            db.execute(vec![delete_op(&node)?])?;
+            db.execute(vec![delete_op(&model, &node)?])?;
             Ok(Reply::no_content())
         }
         // `[{"Ordinal": n, "Value": v}, ...]`

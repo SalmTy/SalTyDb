@@ -689,8 +689,13 @@ fn check_view_query(cube: &Cube, mdx: &str, code: &str, what: &str) -> R<()> {
     Ok(())
 }
 
-pub(super) fn delete_op(node: &Node) -> R<Op> {
+pub(super) fn delete_op(model: &Model, node: &Node) -> R<Op> {
     Ok(match node {
+        // The configured administrator stays (as the reference server's
+        // built-in `Admin`).
+        Node::User(u, ..) if model.is_admin_user(&u.name) => {
+            return Err(Reply::error(400, "20", format!("May not delete {}.", u.name)));
+        }
         Node::Dimension(d) => Op::DeleteDimension { name: d.name().into() },
         Node::Hierarchy(d, h) => Op::DeleteHierarchy { dimension: d.name().into(), name: h.clone() },
         Node::Element(d, h, id) => {
