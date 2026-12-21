@@ -13,8 +13,12 @@
 // printed line with the numbers taken out, so tests need no changes to be
 // measured; a line whose wording changes is a new figure (reported as such).
 //
-// Work counters do not depend on the machine's load: they are always
-// compared, and more than 10% more work fails the run. Times and rates are
+// Work counters do not depend on the machine's load, except where the
+// engine chooses by a time it measured (a set kept for the regions inside
+// it once it took `tuning::WIDE_SET_MICROS` to list, rule leaves kept from
+// `tuning::KEPT_LEAF_NANOS` each): a measurement near such a time counts
+// more work in one run than in the next unless its test sets the time.
+// Counters are always compared, and more than 10% more work fails the run. Times and rates are
 // compared at 15% and fail it only with --gate-time (on a quiet machine;
 // --repeat N keeps each figure's best of N runs).
 //
