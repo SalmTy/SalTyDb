@@ -187,18 +187,6 @@ impl LeafWeights {
         self.iter().map(|(e, _)| e)
     }
 
-    /// The ids of leaves that all count once, as they are held (`None` for
-    /// other weights).
-    #[inline]
-    pub fn unit_ids(&self) -> Option<&[ElementId]> {
-        match self {
-            LeafWeights::None => Some(&[]),
-            LeafWeights::One(id) => Some(std::slice::from_ref(id)),
-            LeafWeights::Unit(ids) => Some(ids),
-            LeafWeights::Weighted(_) => None,
-        }
-    }
-
     /// The `i`th leaf with its weight.
     #[inline]
     pub fn get(&self, i: usize) -> (ElementId, f64) {

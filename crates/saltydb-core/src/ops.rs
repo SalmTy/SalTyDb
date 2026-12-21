@@ -1210,10 +1210,6 @@ pub enum Op {
 }
 
 impl Op {
-    pub fn is_cell_write(&self) -> bool {
-        matches!(self, Op::WriteCells { .. } | Op::IncrementCells { .. })
-    }
-
     /// The cube and cells of a cell write or increment.
     pub fn cell_writes(&self) -> Option<(&str, &[CellWrite])> {
         match self {

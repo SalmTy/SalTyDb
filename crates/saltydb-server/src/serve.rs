@@ -4,10 +4,10 @@
 //! (`axum::serve` gives its connections no timer, and without one the HTTP
 //! library applies no header timeout.)
 //!
-//! Every connection carries its peer's address (`ConnectInfo<Peer>`), as
-//! `into_make_service_with_connect_info` gave it. On shutdown the loop stops
-//! accepting, every connection finishes the request it is serving and
-//! closes, and `serve` returns once all of them have.
+//! Every connection carries its peer's address (`ConnectInfo<Peer>`). On
+//! shutdown the loop stops accepting, every connection finishes the
+//! request it is serving and closes, and `serve` returns once all of them
+//! have.
 
 use std::future::Future;
 use std::net::SocketAddr;

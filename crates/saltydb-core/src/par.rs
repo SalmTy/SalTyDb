@@ -44,7 +44,7 @@ struct State {
 }
 
 impl Pool {
-    pub fn new(most: usize) -> Pool {
+    pub(crate) fn new(most: usize) -> Pool {
         Pool { state: Mutex::new(State::default()), work: Condvar::new(), most }
     }
 
@@ -56,7 +56,8 @@ impl Pool {
     }
 
     /// Threads the pool has now.
-    pub fn threads(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn threads(&self) -> usize {
         self.state.lock().threads
     }
 
@@ -147,7 +148,7 @@ where
 }
 
 /// [`scope`] on the threads of `pool`.
-pub fn scope_in<'env, F, T>(pool: &'static Pool, f: F) -> T
+pub(crate) fn scope_in<'env, F, T>(pool: &'static Pool, f: F) -> T
 where
     F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
 {
@@ -173,11 +174,9 @@ where
     out
 }
 
-/// A part started with [`spawn`]: on a thread of the pool, or done already.
-pub enum Part<'scope, T> {
-    Running(Arc<Slot<T>>, PhantomData<&'scope ()>),
-    Done(T),
-}
+/// A part started with [`spawn`]: on a thread of the pool, or done on the
+/// caller's already (its result is in the slot either way).
+pub struct Part<'scope, T>(Arc<Slot<T>>, PhantomData<&'scope ()>);
 
 /// Where a part on a thread leaves its result.
 pub struct Slot<T> {
@@ -190,18 +189,14 @@ pub struct Slot<T> {
 impl<T> Part<'_, T> {
     /// The part's result (as `ScopedJoinHandle::join`).
     pub fn join(self) -> std::thread::Result<T> {
-        match self {
-            Part::Running(slot, _) => {
-                slot.joined.store(true, Ordering::Relaxed);
-                let mut result = slot.result.lock();
-                loop {
-                    if let Some(result) = result.take() {
-                        return result;
-                    }
-                    slot.done.wait(&mut result);
-                }
+        let slot = self.0;
+        slot.joined.store(true, Ordering::Relaxed);
+        let mut result = slot.result.lock();
+        loop {
+            if let Some(result) = result.take() {
+                return result;
             }
-            Part::Done(t) => Ok(t),
+            slot.done.wait(&mut result);
         }
     }
 }
@@ -247,7 +242,7 @@ where
     if let Err(job) = scope.pool.submit(job) {
         job();
     }
-    Part::Running(slot, PhantomData)
+    Part(slot, PhantomData)
 }
 
 /// A part started with [`spawn_thread`].

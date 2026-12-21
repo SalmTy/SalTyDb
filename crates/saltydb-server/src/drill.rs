@@ -235,11 +235,9 @@ fn reply(
     relational: bool,
 ) -> R<Reply> {
     if let Some(log) = &outcome.log {
-        let name = svc.error_logs.add(log);
+        svc.error_logs.add(log);
         if matches!(outcome.status, ti::Status::Aborted) {
-            let text = log.lines.join("\r\n");
-            let _ = name;
-            return Err(Reply::error(400, "248", text));
+            return Err(Reply::error(400, "248", log.lines.join("\r\n")));
         }
     }
     match outcome.drill {

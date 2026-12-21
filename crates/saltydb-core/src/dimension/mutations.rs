@@ -226,22 +226,12 @@ impl Dimension {
         self.hierarchies.iter_mut().find(|(k, _)| is_leaves_key(k)).map(|(_, h)| h)
     }
 
-    /// Whether no hierarchy holds an element.
-    pub(super) fn release_would_end(&self, id: ElementId) -> bool {
-        !self.hierarchies.iter().any(|(_, h)| h.contains(id))
-    }
-
-    /// Marks an element dead when no hierarchy holds it.
+    /// Marks an element dead when no hierarchy (`Leaves` included) holds it.
     pub(super) fn release_if_orphan(&mut self, id: ElementId) -> bool {
-        if !self.release_would_end(id) {
+        if self.hierarchies.values().any(|h| h.contains(id)) {
             return false;
         }
         let name = self.pool[id as usize].name.clone();
-        if let Some(lh) = self.leaves_hierarchy_mut() {
-            if lh.contains(id) {
-                lh.remove_member(id, &name);
-            }
-        }
         let entry = self.pool.at_mut(id as usize);
         entry.alive = false;
         if entry.etype.is_leaf() {

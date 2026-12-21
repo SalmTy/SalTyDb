@@ -994,9 +994,9 @@ impl LogStore {
     fn purge_upto(&self, log_id: LogId) -> std::io::Result<()> {
         let mut inner = self.inner.lock();
         let cut = inner.offsets.partition_point(|(i, _, _)| *i <= log_id.index);
-        let mut buf = vec![0u8; 8];
+        let mut buf = Vec::new();
         ciborium::into_writer(&log_id, &mut buf).map_err(io)?;
-        write_atomic(&inner.dir.clone(), PURGED_FILE, &buf[8..], true)?;
+        write_atomic(&inner.dir, PURGED_FILE, &buf, true)?;
         if cut > 0 {
             let start = inner.offsets.get(cut).map_or(inner.end, |o| o.1);
             inner.file.flush()?;
@@ -1095,6 +1095,7 @@ impl LogStore {
     /// append is told), until the purge before them is recorded, minutes
     /// for a large snapshot's install. Consensus messages for the group are
     /// refused meanwhile, not queued behind it (see `serve::handle`).
+    #[cfg(test)]
     pub fn holds_acks(&self) -> bool {
         self.holding.load(Ordering::Acquire)
     }

@@ -1100,12 +1100,6 @@ pub fn identity_in(
 static FAILED_LOGINS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(String, String), u32>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Counts a failed login; past `Security.MaximumLoginAttempts` the account
-/// is disabled (an administrator enables it again).
-/// Whether a sign-in is the first of its user, from its address, by its
-/// means, in five minutes. A client that sends its password with every
-/// request and keeps no cookie opens a session each time: each was a line
-/// of the audit log (a thousand requests a second, 13 GB a day).
 /// Refused sign-ins of an address written to the audit log one by one in a
 /// minute; the rest of the minute are counted, and the count written.
 const REFUSALS_WRITTEN: u32 = 10;
@@ -1195,6 +1189,10 @@ pub fn audit_refusal(db: &Database, user: &str, method: &str, path: &str) {
     }
 }
 
+/// Whether a sign-in is the first of its user, from its address, by its
+/// means, in five minutes. A client that sends its password with every
+/// request and keeps no cookie opens a session each time: each was a line
+/// of the audit log (a thousand requests a second, 13 GB a day).
 fn first_sign_in_lately(db: &Database, user: &str, from: &str, how: &str) -> bool {
     type Key = (String, String, String, String);
     static RECENT: std::sync::LazyLock<Mutex<HashMap<Key, Instant>>> = std::sync::LazyLock::new(Default::default);
@@ -1216,6 +1214,8 @@ fn first_sign_in_lately(db: &Database, user: &str, from: &str, how: &str) -> boo
     }
 }
 
+/// Counts a failed login; past `Security.MaximumLoginAttempts` the account
+/// is disabled (an administrator enables it again).
 fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
     if max == 0 {
         return;

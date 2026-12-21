@@ -30,9 +30,6 @@ impl Cube {
         dims.last().zip(coords.last()).is_some_and(|(d, &c)| d.element_type(c) == ElementType::String)
     }
 
-    /// Reads one cell. `dims` must be the cube's dimensions from the same
-    /// model snapshot that produced `coords`; `model_generation` identifies
-    /// that snapshot for cache validation.
     /// What the cube stores at `coords` now, as a number or (`text`) a
     /// text: 0 or the empty text where nothing is stored. Under the cube's
     /// commit lock, what a write about to be applied replaces.
@@ -66,6 +63,9 @@ impl Cube {
         (numbers, texts)
     }
 
+    /// Reads one cell. `dims` must be the cube's dimensions from the same
+    /// model snapshot that produced `coords`; `model_generation` identifies
+    /// that snapshot for cache validation.
     pub fn read(&self, dims: &[Arc<Dimension>], coords: &[ElementId], model_generation: u64) -> CellValue {
         let at = self.snapshot_version();
         match Self::classify(dims, coords) {
@@ -216,13 +216,6 @@ impl Cube {
         });
     }
 
-    /// Reads many cells at once. Consolidations not cached are computed as
-    /// one slice: a single pass over the stored cells when that is cheaper
-    /// than computing them one by one.
-    /// The numeric leaf cells among `coords` read by one region scan, in
-    /// the order of `coords` (zero for the other kinds of cell); `None`
-    /// when the cells are not a grid worth scanning (consolidated cells
-    /// among them, or a region holding far more cells than the grid).
     /// The numeric leaves of a large block of cells (0 for the others),
     /// read on several threads, each looking for a cell near the one
     /// before. `None` when there is one core to spare or less: a sparse
@@ -258,6 +251,10 @@ impl Cube {
         Some(out)
     }
 
+    /// The numeric leaf cells among `coords` read by one region scan, in
+    /// the order of `coords` (zero for the other kinds of cell); `None`
+    /// when the cells are not a grid worth scanning (consolidated cells
+    /// among them, or a region holding far more cells than the grid).
     pub(super) fn leaf_grid(
         &self,
         v: &StoreView<'_>,
@@ -360,6 +357,9 @@ impl Cube {
         )
     }
 
+    /// Reads many cells at once. Consolidations not cached are computed as
+    /// one slice: a single pass over the stored cells when that is cheaper
+    /// than computing them one by one.
     pub fn read_many(&self, dims: &[Arc<Dimension>], coords: &[&[ElementId]], model_generation: u64) -> Vec<CellValue> {
         let _charging = self.charging();
         let at = self.snapshot_version();

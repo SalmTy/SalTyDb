@@ -232,9 +232,9 @@ pub fn add_to_keyring(description: &str, key: &[u8; 32], persistent: bool) -> Re
 }
 
 /// Takes the key of `description` out of the keyrings it is found in
-/// (Linux; tests).
-#[doc(hidden)]
-pub fn remove_from_keyring(description: &str) -> Result<()> {
+/// (Linux).
+#[cfg(test)]
+fn remove_from_keyring(description: &str) -> Result<()> {
     keyring::remove(description).map_err(Error::invalid)
 }
 
@@ -251,6 +251,7 @@ mod keyring {
     const KEYCTL_UNLINK: c_long = 9;
     const KEYCTL_SEARCH: c_long = 10;
     const KEYCTL_READ: c_long = 11;
+    #[cfg(test)]
     const KEYCTL_INVALIDATE: c_long = 21;
     const KEYCTL_GET_PERSISTENT: c_long = 22;
     /// Its possessor may do anything; the user's other processes may find
@@ -354,6 +355,7 @@ mod keyring {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn remove(description: &str) -> Result<(), String> {
         while let Ok(id) = find(description) {
             // SAFETY: plain integer arguments.
@@ -377,6 +379,7 @@ mod keyring {
         Err(LINUX.into())
     }
 
+    #[cfg(test)]
     pub(super) fn remove(_: &str) -> Result<(), String> {
         Err(LINUX.into())
     }

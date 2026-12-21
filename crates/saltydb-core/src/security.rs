@@ -342,12 +342,6 @@ struct ElementRights {
 /// once the cells read so far come to an eighth of the rights stored.
 const ELEMENT_SCAN_AFTER: usize = 64;
 
-impl Clone for Principal {
-    fn clone(&self) -> Self {
-        Principal::new(self.user.clone(), self.groups.clone(), self.admin)
-    }
-}
-
 impl Principal {
     pub fn new(user: String, groups: Vec<String>, admin: bool) -> Principal {
         let member = |g: &str| groups.iter().any(|m| m.eq_ignore_ascii_case(g));
@@ -365,11 +359,6 @@ impl Principal {
             group_ids: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
         }
-    }
-
-    /// Everything allowed (security disabled, internal work).
-    pub fn system() -> Principal {
-        Principal::new("Admin".into(), vec![ADMIN.into()], true)
     }
 
     /// The groups of a user, from `}ClientGroups`.
@@ -638,17 +627,12 @@ impl Principal {
         Some(CellSecurity { principal: self, model, sec, positions, groups, rights: RefCell::new(Some(rights)) })
     }
 
-    /// Whether a security overlay locks a cell against this user's writes:
-    /// a non-zero value in `}SecurityOverlayGlobal_<cube>` at exactly that
-    /// cell (its dimensions are some of the cube's, then `}SecurityOverlay`).
-    /// Administrators are not held back (as on the reference server).
-    pub fn overlay_locked(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> bool {
-        self.overlay(model, cube).is_some_and(|o| o.locked(coords))
-    }
-
     /// The security overlay of a cube for this user, resolved once for many
-    /// cells (see `overlay_locked`): `None` when it locks nothing (no
-    /// overlay cube, or an administrator).
+    /// cells: a cell is locked against this user's writes by a non-zero
+    /// value in `}SecurityOverlayGlobal_<cube>` at exactly that cell (its
+    /// dimensions are some of the cube's, then `}SecurityOverlay`). `None`
+    /// when it locks nothing (no overlay cube, or an administrator:
+    /// administrators are not held back, as on the reference server).
     pub fn overlay<'m>(&self, model: &'m Model, cube: &Cube) -> Option<Overlay<'m>> {
         if self.admin {
             return None;
@@ -1191,6 +1175,13 @@ impl<'a> ElementFilter<'a> {
     fn on_its_thread(&self) {
         assert!(this_thread() == self.owner, "the member filter was asked on another thread than its request's");
     }
+
+    /// See `on_its_thread`.
+    #[inline]
+    fn on_its_thread_when_asked(&self) {
+        #[cfg(debug_assertions)]
+        self.on_its_thread();
+    }
 }
 
 // SAFETY: the evaluator must be `Sync` to hand its grids to worker threads,
@@ -1200,15 +1191,6 @@ impl<'a> ElementFilter<'a> {
 // builds check this on every call; every build checks it where the filter
 // writes what it keeps about a cube (`on_its_thread`): another thread
 // asking about a cube first ends in a panic, not in a race.
-/// See `ElementFilter::on_its_thread`.
-impl ElementFilter<'_> {
-    #[inline]
-    fn on_its_thread_when_asked(&self) {
-        #[cfg(debug_assertions)]
-        self.on_its_thread();
-    }
-}
-
 unsafe impl Sync for ElementFilter<'_> {}
 unsafe impl Send for ElementFilter<'_> {}
 

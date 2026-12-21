@@ -259,6 +259,17 @@ impl Database {
         })
     }
 
+    /// The last cells of shard entries this process left out as it applied
+    /// them, each with why (the cube, the entry and its shard): what a node
+    /// whose copy of a cube lacks cells its leader holds is asked first.
+    /// Cells a publish or a merge of a sandbox left out for a rule are
+    /// among them (see `publish_ops`).
+    /// (Of every database of the process: a diagnosis, not an account.)
+    #[doc(hidden)]
+    pub fn shard_writes_left_out() -> Vec<String> {
+        LEFT_OUT.lock().iter().cloned().collect()
+    }
+
     /// The cell writes of a shard entry as this node applies them: the
     /// operations kept (for the log) and their validated cells. Writes to
     /// cubes deleted or re-created since the leader validated them, and
@@ -279,17 +290,6 @@ impl Database {
     /// the copy's end is of an earlier stay of the cube on the shard, and
     /// is left out.
     #[allow(clippy::type_complexity)]
-    /// The last cells of shard entries this process left out as it applied
-    /// them, each with why (the cube, the entry and its shard): what a node
-    /// whose copy of a cube lacks cells its leader holds is asked first.
-    /// Cells a publish or a merge of a sandbox left out for a rule are
-    /// among them (see `publish_ops`).
-    /// (Of every database of the process: a diagnosis, not an account.)
-    #[doc(hidden)]
-    pub fn shard_writes_left_out() -> Vec<String> {
-        LEFT_OUT.lock().iter().cloned().collect()
-    }
-
     fn stage_shard_write(
         model: &Model,
         shard: u32,
@@ -390,7 +390,7 @@ impl Database {
             }
             if let Some(c) = to {
                 // (Taken by the leader: see `validate_writes_as`.)
-                let b = validate_writes_as(model, c.name(), &live, op.adds(), true)?;
+                let b = validate_writes_as(model, c.name(), &live, op.adds())?;
                 kept.push(op.with_cells(c.name().to_string(), live));
                 batches.push((b, op.adds()));
             }

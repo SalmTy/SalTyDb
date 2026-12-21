@@ -718,61 +718,38 @@ fn arities(name: &str) -> Option<&'static [usize]> {
 }
 
 fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
-    let arity = |n: usize| {
-        if a.len() == n {
-            Ok(())
-        } else {
-            Err(InvalidRequest)
-        }
-    };
+    // (Counted as the filter was parsed: see `arities`.)
+    debug_assert!(arities(name).is_some_and(|n| n.contains(&a.len())), "{name}");
     Ok(match name {
-        "startswith" | "endswith" | "contains" => {
-            arity(2)?;
-            match (s(&a[0]), s(&a[1])) {
-                (Some(x), Some(y)) => Val::Bool(match name {
-                    "startswith" => x.starts_with(y),
-                    "endswith" => x.ends_with(y),
-                    _ => x.contains(y),
-                }),
-                _ => Val::Bool(false),
-            }
-        }
-        "substringof" => {
-            arity(2)?;
-            match (s(&a[0]), s(&a[1])) {
-                (Some(sub), Some(x)) => Val::Bool(x.contains(sub)),
-                _ => Val::Bool(false),
-            }
-        }
-        "tolower" | "toupper" | "trim" => {
-            arity(1)?;
-            match s(&a[0]) {
-                Some(x) => Val::Str(match name {
-                    "tolower" => x.to_lowercase(),
-                    "toupper" => upper_one_to_one(x),
-                    _ => x.trim().to_string(),
-                }),
-                None => Val::Null,
-            }
-        }
-        "length" => {
-            arity(1)?;
-            s(&a[0]).map(|x| Val::Num(x.chars().count() as f64)).unwrap_or(Val::Null)
-        }
-        "indexof" => {
-            arity(2)?;
-            match (s(&a[0]), s(&a[1])) {
-                (Some(x), Some(y)) => Val::Num(match x.find(y) {
-                    Some(byte) => x[..byte].chars().count() as f64,
-                    None => -1.0,
-                }),
-                _ => Val::Null,
-            }
-        }
+        "startswith" | "endswith" | "contains" => match (s(&a[0]), s(&a[1])) {
+            (Some(x), Some(y)) => Val::Bool(match name {
+                "startswith" => x.starts_with(y),
+                "endswith" => x.ends_with(y),
+                _ => x.contains(y),
+            }),
+            _ => Val::Bool(false),
+        },
+        "substringof" => match (s(&a[0]), s(&a[1])) {
+            (Some(sub), Some(x)) => Val::Bool(x.contains(sub)),
+            _ => Val::Bool(false),
+        },
+        "tolower" | "toupper" | "trim" => match s(&a[0]) {
+            Some(x) => Val::Str(match name {
+                "tolower" => x.to_lowercase(),
+                "toupper" => upper_one_to_one(x),
+                _ => x.trim().to_string(),
+            }),
+            None => Val::Null,
+        },
+        "length" => s(&a[0]).map(|x| Val::Num(x.chars().count() as f64)).unwrap_or(Val::Null),
+        "indexof" => match (s(&a[0]), s(&a[1])) {
+            (Some(x), Some(y)) => Val::Num(match x.find(y) {
+                Some(byte) => x[..byte].chars().count() as f64,
+                None => -1.0,
+            }),
+            _ => Val::Null,
+        },
         "substring" => {
-            if a.len() != 2 && a.len() != 3 {
-                return Err(InvalidRequest);
-            }
             let Some(x) = s(&a[0]) else {
                 return Ok(Val::Null);
             };
@@ -793,13 +770,10 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
             };
             Val::Str(chars[start..end].iter().collect())
         }
-        "concat" => {
-            arity(2)?;
-            match (s(&a[0]), s(&a[1])) {
-                (Some(x), Some(y)) => Val::Str(format!("{x}{y}")),
-                _ => Val::Null,
-            }
-        }
+        "concat" => match (s(&a[0]), s(&a[1])) {
+            (Some(x), Some(y)) => Val::Str(format!("{x}{y}")),
+            _ => Val::Null,
+        },
         _ => return Err(InvalidRequest),
     })
 }

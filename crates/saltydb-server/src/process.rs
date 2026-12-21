@@ -495,7 +495,6 @@ fn process_id(p: &Process) -> String {
     crate::rest::entity("Processes", &p.name)
 }
 
-/// The properties of a process, as rendered.
 /// Whether the caller sees what a process does: its code and its data
 /// source (names of files and servers, a user). Whoever may only run it
 /// sees its name and parameters (security L10).
@@ -504,6 +503,7 @@ fn shows_code() -> bool {
     who.admin || who.can_change_model()
 }
 
+/// The properties of a process, as rendered.
 fn render(p: &Process) -> Map<String, Value> {
     let code = shows_code();
     let shown = |t: &String| Value::String(if code { t.clone() } else { String::new() });

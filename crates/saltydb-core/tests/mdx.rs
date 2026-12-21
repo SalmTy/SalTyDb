@@ -1548,18 +1548,16 @@ fn member_at_index_and_ignore_bad_tuples() {
         &AllowAll,
     );
     assert!(refused.unwrap_err().to_string().contains("incorrect dimensionality"));
-    // The tuples of an axis put together again from their members, as
-    // another node's result is: a member that repeats is held once.
+    // The tuples of an axis put together again from its members and
+    // places, as another node's result is: a member that repeats is held
+    // once.
     let r = run(
         &db,
         &format!("SELECT {{{R}.Members}} * {{{MO}.[Jan], {MO}.[Feb]}} ON 0 FROM [Sales] WHERE ({ME}.[Sales])"),
     );
-    let sent: Vec<Vec<_>> = r.axes[0]
-        .tuples
-        .iter()
-        .map(|t| t.iter().map(|m| (m.member.clone(), m.display_info, m.display_info_above)).collect())
-        .collect();
-    let again = mdx::Tuples::from_members(sent);
+    let sent = &r.axes[0].tuples;
+    let (width, len, places) = sent.places();
+    let again = mdx::Tuples::from_places(sent.members().to_vec(), width, len, places).unwrap();
     let shown = |t: &mdx::Tuples| -> Vec<String> {
         t.iter()
             .flat_map(|t| {

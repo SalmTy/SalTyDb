@@ -332,11 +332,7 @@ fn parse_expand(s: &str, depth: usize) -> Result<Vec<ExpandItem>, ODataError> {
             }
             options = QueryOptions::from_map(|k| map.get(k).map(String::as_str), depth + 1)?;
         }
-        if prop.trim() == "*" {
-            out.push(ExpandItem { property: "*".into(), options });
-        } else {
-            out.push(ExpandItem { property: prop.trim().to_string(), options });
-        }
+        out.push(ExpandItem { property: prop.trim().to_string(), options });
     }
     Ok(out)
 }

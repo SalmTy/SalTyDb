@@ -820,14 +820,6 @@ impl<'db> Run<'db, '_> {
         Ok(f.files.get_mut(&p).expect("opened above"))
     }
 
-    /// Appends a line to an output file; the first write of a procedure
-    /// starts the file afresh.
-    #[allow(dead_code)]
-    pub(super) fn write_line(&mut self, f: &mut Frame<'_>, file: &str, line: &str) -> Flow<()> {
-        let w = self.file_writer(f, file)?;
-        w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\r\n")).map_err(|e| Signal::Minor(e.to_string()))
-    }
-
     pub(super) fn execute_process(&mut self, f: &mut Frame<'_>, args: &[Expr]) -> Flow<Val> {
         let a = self.args(f, args)?;
         let name = a.first().map(Val::text).unwrap_or_default();

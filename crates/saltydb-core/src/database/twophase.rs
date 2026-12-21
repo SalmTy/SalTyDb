@@ -165,12 +165,12 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
         let Some((c, found)) = followed_here(model, w) else { continue };
         let cells: Vec<CellWrite> = found
             .into_iter()
-            .filter(|cell| validate_writes_as(model, c.name(), std::slice::from_ref(cell), w.add, true).is_ok())
+            .filter(|cell| validate_writes_as(model, c.name(), std::slice::from_ref(cell), w.add).is_ok())
             .collect();
         if cells.is_empty() {
             continue;
         }
-        let (cube, writes) = validate_writes_as(model, c.name(), &cells, w.add, true)?;
+        let (cube, writes) = validate_writes_as(model, c.name(), &cells, w.add)?;
         effects.push(if w.add { Effect::Increments { cube, writes } } else { Effect::Writes { cube, writes } });
     }
     Ok(())
@@ -594,16 +594,9 @@ impl Database {
         Ok(if elsewhere { self.routed(check) } else { check() }?.0)
     }
 
-    /// Leader-side check of a transaction op: `CommitTx` / `AbortTx` wait
+    /// Leader-side check of a `CommitTx` (`commit`) or `AbortTx`: waits
     /// until the matching decision has reached this node's catalog.
-    pub(super) fn prepare_tx_op(&self, op: &Op) -> Result<()> {
-        let (txid, commit) = match op {
-            // The cubes may not exist yet (created by the same transaction).
-            Op::PrepareTx { .. } => return Ok(()),
-            Op::CommitTx { txid, .. } => (txid, true),
-            Op::AbortTx { txid, .. } => (txid, false),
-            _ => return Ok(()),
-        };
+    pub(super) fn prepare_tx_op(&self, txid: &str, commit: bool) -> Result<()> {
         let deadline = std::time::Instant::now() + DECISION_WAIT;
         loop {
             match self.model().decisions.get(txid) {
@@ -1080,7 +1073,7 @@ mod tests {
         let txid = new_txid(db.name());
         db.execute(vec![Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![shard] }]).unwrap();
         let abort = Op::AbortTx { txid: txid.clone(), shard };
-        db.prepare_tx_op(&abort).unwrap();
+        db.prepare_tx_op(&txid, false).unwrap();
         let mut next = db.applied_lsn(Some(shard)) + 1;
         db.apply_shard_tx(shard, next, 0, std::slice::from_ref(&abort)).unwrap().unwrap();
         assert_eq!((db.prepared_transactions(), cell()), (0, CellValue::Number(2.0)), "nothing prepared");

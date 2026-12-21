@@ -87,11 +87,8 @@ pub struct Breakpoint {
 }
 
 impl Breakpoint {
-    /// Counts a hit; whether it pauses.
+    /// Counts a hit of an enabled breakpoint; whether it pauses.
     fn hit(&mut self) -> bool {
-        if !self.enabled {
-            return false;
-        }
         self.hits += 1;
         match self.hit_mode {
             HitMode::BreakAlways => true,
@@ -489,11 +486,10 @@ impl DebugSession {
         Some(s.clone())
     }
 
+    /// Adds a breakpoint under a new id (one past the highest taken).
     pub fn add_breakpoint(&self, mut b: Breakpoint) -> Breakpoint {
         let mut s = self.lock();
-        if b.id <= 0 || s.breakpoints.iter().any(|x| x.id == b.id) {
-            b.id = s.breakpoints.iter().map(|x| x.id).max().unwrap_or(0) + 1;
-        }
+        b.id = s.breakpoints.iter().map(|x| x.id).max().unwrap_or(0) + 1;
         b.hits = 0;
         s.breakpoints.push(b.clone());
         b

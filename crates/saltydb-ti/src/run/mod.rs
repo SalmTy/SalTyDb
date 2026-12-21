@@ -1543,9 +1543,7 @@ fn element_function(model: &Model, op: Builtin, a: &[Val], hier: Option<&str>) -
     }
     let Some((d, named)) = dimension_named(model, &s(0)) else {
         return match op {
-            Builtin::Dimnm | Builtin::Dtype | Builtin::Elpar | Builtin::Elcomp | Builtin::Tabdim | Builtin::Attrs => {
-                text(String::new())
-            }
+            Builtin::Dimnm | Builtin::Dtype | Builtin::Elpar | Builtin::Elcomp | Builtin::Attrs => text(String::new()),
             _ => num(0.0),
         };
     };

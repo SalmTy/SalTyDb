@@ -276,7 +276,7 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
     }
     let names: Vec<String> = model.dimensions().map(|d| d.name().to_string()).collect();
     for n in names {
-        sync_attribute_objects(&mut model, &n, cache_limit, now_ms())?;
+        sync_attribute_objects(&mut model, &n, now_ms())?;
     }
     for cs in data.cubes {
         let caps: Vec<usize> =

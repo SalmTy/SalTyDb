@@ -40,12 +40,6 @@ pub struct Hosted {
     service_roots: Vec<String>,
 }
 
-/// Keeps what the caches of every cube of the server's databases hold
-/// together within `budget` bytes (`Server.CacheMemoryMb`): every two
-/// seconds the cache clock moves on and, past the budget, cubes give their
-/// caches up in `eviction_order` until nine tenths of it are left (memory
-/// audit 1, 2, 8: each cache was bounded per cube by entries, none across
-/// cubes). Runs while the databases do.
 /// The memory the rule engine keeps its sets of non-zero cells and of
 /// single statements in, for databases holding `stored` cells between
 /// them: room for an address of each (16 bytes, 8 for the statements'), at
@@ -144,6 +138,12 @@ fn eviction_order(now: u64, cubes: &[(u64, usize, Duration)]) -> Vec<usize> {
     order
 }
 
+/// Keeps what the caches of every cube of the server's databases hold
+/// together within `budget` bytes (`Server.CacheMemoryMb`): every two
+/// seconds the cache clock moves on and, past the budget, cubes give their
+/// caches up in `eviction_order` until nine tenths of it are left (memory
+/// audit 1, 2, 8: each cache was bounded per cube by entries, none across
+/// cubes). Runs while the databases do.
 fn keep_caches_within(registry: &Registry, budget: usize) {
     saltydb_core::cube::set_cache_budget(budget);
     if budget == 0 {

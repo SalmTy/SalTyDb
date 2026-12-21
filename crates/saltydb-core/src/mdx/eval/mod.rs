@@ -94,7 +94,6 @@ pub struct ForeignCube {
     pub readable: Option<Box<dyn Fn(&Model, &Cube, &[ElementId]) -> bool + Send + Sync>>,
 }
 
-/// No security (every member visible).
 /// Where cell values come from (a database reads other nodes' shards
 /// remotely; without a source, cells are read from the model).
 pub trait CellSource: Sync {
@@ -179,6 +178,7 @@ const PREFETCH_MAX: usize = 1_000_000;
 /// something (`NonEmpty` where the cells do not narrow it).
 const NON_EMPTY_BLOCK: usize = 1 << 16;
 
+/// No security (every member visible).
 pub struct AllowAll;
 
 impl MemberFilter for AllowAll {
@@ -832,7 +832,6 @@ pub struct Evaluator<'a> {
 /// to its first tuple.
 type KeptKey = (usize, usize, u8, Vec<Mem>);
 
-/// What `Evaluator::kept_set` found.
 /// Most cells of calculated members one query keeps; past it, the rest
 /// are worked out again where they are asked for again (memory audit 16).
 const CELL_MEMO: usize = 1 << 20;
@@ -841,6 +840,7 @@ const CELL_MEMO: usize = 1 << 20;
 /// are the same everywhere; past it, they are computed again.
 pub(super) const KEPT_TUPLES: usize = 1 << 21;
 
+/// What `Evaluator::kept_set` found.
 enum Kept {
     Done(Vec<Tuple>),
     /// The key to keep the result under, if it is to be kept, and the set

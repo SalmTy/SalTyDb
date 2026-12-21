@@ -342,10 +342,6 @@ pub(super) fn unsent(e: Error) -> Error {
     }
 }
 
-pub(super) fn is_unsent(e: &Error) -> bool {
-    matches!(e, Error::Cluster { sent: false, .. })
-}
-
 /// How long a reply is waited for.
 #[derive(Clone, Copy)]
 pub(super) enum Wait<'a> {

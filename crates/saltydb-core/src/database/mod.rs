@@ -1020,8 +1020,8 @@ impl Database {
             }
             _ => false,
         });
-        if let Some(role) = self.config.sharding.role.clone() {
-            return self.execute_on_cluster(ops, cells_only, role.catalog);
+        if self.config.sharding.role.is_some() {
+            return self.execute_on_cluster(ops, cells_only);
         }
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
             return self.execute_sandbox_writes(ops);
@@ -1037,7 +1037,7 @@ impl Database {
     /// writes through the group of the cubes' shard. Transactions spanning
     /// shards, or mixing model changes and cell writes, need two-phase commit
     /// (stage S4) and are rejected.
-    fn execute_clustered(&self, ops: Vec<Op>, cells_only: bool, _catalog: bool) -> Result<u64> {
+    fn execute_clustered(&self, ops: Vec<Op>, cells_only: bool) -> Result<u64> {
         let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
         if !cells_only {
             if ops
@@ -1156,9 +1156,8 @@ impl Database {
                     // (Once no other owner holds them: see `validate_prepared`.)
                     self.validate_prepared(&model, shard, writes)?;
                 }
-                op if twophase::is_tx_op(op) => {
-                    self.prepare_tx_op(op)?;
-                }
+                Op::CommitTx { txid, .. } => self.prepare_tx_op(txid, true)?,
+                Op::AbortTx { txid, .. } => self.prepare_tx_op(txid, false)?,
                 _ => return Err(Error::invalid("shard transactions may only write cells")),
             }
         }
@@ -1178,16 +1177,16 @@ impl Database {
         }
     }
 
-    /// Shards placed on this node by the cluster's membership: this node
-    /// keeps their cells from here on. A shard taken away is not dropped:
-    /// its group stops sending entries once this node has left it, and the
-    /// cells it holds are stale copies that no read is served from.
     /// Whether the cells of a shard are kept here (every shard outside a
     /// cluster).
     pub fn holds_shard(&self, shard: u32) -> bool {
         self.shards.is_local(shard)
     }
 
+    /// Shards placed on this node by the cluster's membership: this node
+    /// keeps their cells from here on. A shard taken away is not dropped:
+    /// its group stops sending entries once this node has left it, and the
+    /// cells it holds are stale copies that no read is served from.
     pub fn add_local_shards(&self, shards: &BTreeSet<u32>) {
         let mut local = self.shards.local.write();
         match local.as_mut() {
@@ -1196,10 +1195,6 @@ impl Database {
         }
     }
 
-    /// Plans a placement of the cubes over the shards: cubes bound by rules
-    /// (`DB()`) stay together where they fit, shards end up with about the
-    /// same number of stored cells, and as few cubes move as that allows
-    /// (see the sharding design, "Placement"). Returns the moves.
     /// Cells of `source` that the rules of `reader` read from another node
     /// so far, as this node saw it.
     pub fn observed_cross_reads(&self, reader: &str, source: &str) -> u64 {
@@ -1464,15 +1459,6 @@ impl Database {
         self.wait_catalog(lsn, most)
     }
 
-    /// Waits until this node's catalog includes `lsn` (read-your-writes
-    /// after a change forwarded to the catalog node).
-    /// Waits, to apply a shard's entry, for this node's catalog to reach
-    /// the LSN the entry was validated against: for as long as it takes, a
-    /// log line every two minutes, until the database shuts down. (A deadline
-    /// made the wait a storage error, on which the consensus library stops
-    /// the shard's group on this node for good: a node cut off from the
-    /// catalog's leader for two minutes lost its replicas until a restart;
-    /// robustness D1.)
     /// Waits, to apply a catalog record that takes cells written through a
     /// shard's log (a cube move), for this node to have applied that log up
     /// to `lsn`: for as long as it takes, as `wait_catalog_to_apply` does
@@ -1509,6 +1495,13 @@ impl Database {
         Ok(())
     }
 
+    /// Waits, to apply a shard's entry, for this node's catalog to reach
+    /// the LSN the entry was validated against: for as long as it takes, a
+    /// log line every two minutes, until the database shuts down. (A deadline
+    /// made the wait a storage error, on which the consensus library stops
+    /// the shard's group on this node for good: a node cut off from the
+    /// catalog's leader for two minutes lost its replicas until a restart;
+    /// robustness D1.)
     fn wait_catalog_to_apply(&self, lsn: u64) -> Result<()> {
         // (How long it waits before it looks whether the database shuts
         // down; short in tests, which wait out several.)
@@ -1535,6 +1528,8 @@ impl Database {
         }
     }
 
+    /// Waits until this node's catalog includes `lsn` (read-your-writes
+    /// after a change forwarded to the catalog node).
     pub(crate) fn wait_catalog(&self, lsn: u64, timeout: Duration) -> Result<()> {
         let _waiting = crate::cancel::waiting_for(|| format!("this node's catalog to reach LSN {lsn}"));
         let deadline = std::time::Instant::now() + timeout;

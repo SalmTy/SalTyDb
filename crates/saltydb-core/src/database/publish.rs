@@ -10,9 +10,9 @@ impl Database {
     /// the writes were checked, here or as a shard's leader prepared them,
     /// refuses them (see `commit_two_phase`): worked out again, on the
     /// model as it is then.
-    pub(super) fn execute_on_cluster(&self, ops: Vec<Op>, cells_only: bool, catalog: bool) -> Result<u64> {
+    pub(super) fn execute_on_cluster(&self, ops: Vec<Op>, cells_only: bool) -> Result<u64> {
         if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
-            return self.execute_clustered(ops, cells_only, catalog);
+            return self.execute_clustered(ops, cells_only);
         }
         for attempt in 0.. {
             let (resolved, left) = self.routed(|| publish_resolved(&self.model(), ops.clone()))?;
@@ -20,7 +20,7 @@ impl Database {
             if let Some(meanwhile) = transaction::PUBLISH_RESOLVED.with(|h| h.borrow_mut().take()) {
                 meanwhile(self);
             }
-            match self.execute_clustered(resolved, cells_only, catalog) {
+            match self.execute_clustered(resolved, cells_only) {
                 Err(Error::RuleApplies(_) | Error::StringCellUpdate(_)) if attempt < 16 => continue,
                 done => {
                     if done.is_ok() {

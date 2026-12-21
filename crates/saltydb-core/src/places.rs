@@ -132,7 +132,6 @@ impl LeafCells {
     /// Leaves of `width` ids each.
     pub fn of(leaves: &[(Vec<ElementId>, f64)], width: usize) -> Result<LeafCells> {
         let mut places = Places::with_capacity(width, leaves.len());
-        places.width = width as u32;
         let mut values = Vec::with_capacity(leaves.len());
         for (k, v) in leaves {
             if k.len() != width {

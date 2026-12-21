@@ -269,8 +269,6 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    /// Stages operations. If any of them fails, none of them is staged and
-    /// the transaction stays usable.
     /// Writes one cell (`add`: increments it), as `execute` does with one
     /// `WriteCells` or `IncrementCells` of that cell. A process writing
     /// cell by cell comes here for every cell: once a cube's writes are
@@ -327,6 +325,8 @@ impl Transaction<'_> {
         Ok(())
     }
 
+    /// Stages operations. If any of them fails, none of them is staged and
+    /// the transaction stays usable.
     pub fn execute(&mut self, ops: Vec<Op>) -> Result<()> {
         if self.refuse.is_some_and(|which| ops.iter().any(which)) {
             self.refused = true;
@@ -1286,10 +1286,9 @@ thread_local! {
 }
 
 /// A model staged again, what it does to the cells, and the operations
-/// whose cell addresses were followed to other ids (by their place among
-/// the operations; `None`: left out, every element it addressed is gone).
-/// The model staged again, its effects, and the operations logged in place
-/// of some (by position: none where an operation is gone).
+/// logged in place of some whose cell addresses were followed to other ids
+/// (by their place among the operations; none where every element an
+/// operation addressed is gone).
 type Restaged = (Model, Vec<Effect>, Vec<(usize, Vec<Op>)>);
 
 /// What an operation's cell addresses meant when it was staged.

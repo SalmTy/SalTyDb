@@ -2060,10 +2060,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         ("PATCH", Target2::Entity(Node::Cell(cs, i))) => {
             let body = parse_body(req.body)?;
             let fields = body.as_object().ok_or_else(|| bad_request("a cell is patched with an object"))?;
-            if let Some((k, _)) =
-                fields.iter().find(|(k, _)| !matches!(k.as_str(), "Value" | "Ordinal" | "@odata.etag"))
-            {
-                let _ = k;
+            if fields.keys().any(|k| !matches!(k.as_str(), "Value" | "Ordinal" | "@odata.etag")) {
                 return Err(bad_request("Invalid CellsetCell property encountered in payload."));
             }
             if fields.get("Ordinal").is_some_and(|o| o.as_u64() != Some(i as u64)) {
@@ -2217,7 +2214,6 @@ fn get_view_axis(
     ))
 }
 
-/// An entity read.
 /// A selected property that the entity does not have is an error, as on the
 /// reference server (asked of the entities of the model's own kinds).
 fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
@@ -2249,6 +2245,7 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
     Ok(())
 }
 
+/// An entity read.
 fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
     let Call { opts, prefix, .. } = *call;
     check_select(&node, opts)?;

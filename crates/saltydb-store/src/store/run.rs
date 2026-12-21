@@ -892,8 +892,6 @@ pub(super) const MAX_RUNS: usize = 12;
 /// log3(cells / buffer) times over a load).
 pub(super) const MERGE_RATIO: usize = 2;
 
-/// Numeric cells: a hash map of recent writes over sorted, shared runs.
-/// String cells: a hash map.
 /// A Bloom filter over every key a store has held (narrow keys): a write
 /// of a key never stored skips the search of every layer for the value it
 /// replaces (the common case of a load), and a read of an absent cell

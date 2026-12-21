@@ -1177,11 +1177,9 @@ pub(super) fn stream_entity(model: &Arc<Model>, node: &Node, opts: &QueryOptions
 /// Entities looked at when deciding whether expansions are large.
 pub(super) const STREAM_PROBE: usize = 10_000;
 
-/// Applies `$filter`, then `$orderby` (a stable sort, so ties keep the
-/// natural order).
 /// How many of the filtered and ordered items a page shows from the
 /// start (`$skip` + `$top`), for a caller that needs no count of them all:
-/// `filter_items` may stop there.
+/// `pick_items` may stop there.
 pub(super) fn page_end(opts: &QueryOptions) -> Option<usize> {
     opts.top.map(|top| opts.skip.unwrap_or(0).saturating_add(top))
 }

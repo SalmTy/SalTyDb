@@ -180,8 +180,6 @@ impl Tuples {
             + self.members.iter().map(names).sum::<usize>()
     }
 
-    /// From tuples of members with their display flags (another node's
-    /// result): a member that is there again is held once.
     /// The axis as it is held, for sending it as it is: the width of a
     /// tuple, the number of tuples, and for every place of every tuple, in
     /// order, the index of its member in [`Self::members`] and the two
@@ -206,25 +204,6 @@ impl Tuples {
         }
         Some(Tuples { members, places, width, len })
     }
-
-    pub fn from_members(tuples: Vec<Vec<(AxisMember, i64, i64)>>) -> Tuples {
-        let width = tuples.first().map_or(0, Vec::len);
-        let len = tuples.len();
-        let mut members: Vec<AxisMember> = Vec::new();
-        let mut seen: rustc_hash::FxHashMap<(Arc<str>, Arc<str>, Arc<str>, i64), u32> = Default::default();
-        let mut places = Vec::with_capacity(width * len);
-        for (m, info, above) in tuples.into_iter().flatten() {
-            let key = (Arc::from(m.dimension.name()), m.hierarchy.clone(), m.unique_name.clone(), m.ordinal);
-            let member = *seen.entry(key).or_insert_with(|| {
-                members.push(m);
-                members.len() as u32 - 1
-            });
-            places.push(Place { member, info: info as u32, above: above as u32 });
-        }
-        // (Tuples of one axis are of one width: the sender checked it.)
-        let len = places.len().checked_div(width).unwrap_or(len);
-        Tuples { members, places, width, len }
-    }
 }
 
 impl<'a> IntoIterator for &'a Tuples {
@@ -235,41 +214,20 @@ impl<'a> IntoIterator for &'a Tuples {
     }
 }
 
-/// The element coordinates of a cell: a stretch of a buffer the cells of
-/// one result share (a grid of a million cells holds one buffer, not a
-/// vector per cell).
+/// The element coordinates of a cell.
 #[derive(Debug, Clone)]
-pub struct Coords {
-    pub(super) buf: Arc<[ElementId]>,
-    // (Two words less in every cell of a result than a place and a length
-    // of the machine's size.)
-    pub(super) at: u32,
-    pub(super) len: u32,
-}
-
-impl Coords {
-    /// The `len` ids at `at` of a buffer many cells share.
-    pub fn shared(buf: &Arc<[ElementId]>, at: usize, len: usize) -> Coords {
-        debug_assert!(at + len <= buf.len());
-        match (u32::try_from(at), u32::try_from(len)) {
-            (Ok(at), Ok(len)) => Coords { buf: buf.clone(), at, len },
-            // (Past 4G ids in one buffer: a buffer of its own.)
-            _ => Coords::from(buf[at..at + len].to_vec()),
-        }
-    }
-}
+pub struct Coords(Arc<[ElementId]>);
 
 impl std::ops::Deref for Coords {
     type Target = [ElementId];
     fn deref(&self) -> &[ElementId] {
-        &self.buf[self.at as usize..(self.at + self.len) as usize]
+        &self.0
     }
 }
 
 impl From<Vec<ElementId>> for Coords {
     fn from(v: Vec<ElementId>) -> Coords {
-        let len = v.len() as u32;
-        Coords { buf: v.into(), at: 0, len }
+        Coords(v.into())
     }
 }
 

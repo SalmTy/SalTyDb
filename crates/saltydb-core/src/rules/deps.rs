@@ -42,8 +42,6 @@ pub(super) fn rules_key(model: &Model, cube: &Cube) -> RulesKey {
     (model.generation, cube.instance() as usize, model.cube_rules(cube).map_or(0, |r| r.id))
 }
 
-/// The cubes and dimensions the values of a cube's rules depend on, through
-/// the rules of every cube they read (`None`: any cube).
 /// The leaf cells of a region that rules can make non-zero (stored cells
 /// included), flat, for a cube whose rules only calculate numeric leaves;
 /// `None` when the rules also calculate consolidations or strings, or the
@@ -284,11 +282,11 @@ pub(super) fn cells_only(e: &CExpr, refs: &mut Vec<Vec<(usize, ElementId)>>) -> 
         CExpr::Num(n) => *n == 0.0,
         CExpr::Neg(x) => cells_only(x, refs),
         CExpr::Bin(Op::Add | Op::Sub, a, b) => cells_only(a, refs) && cells_only(b, refs),
+        // (A number is `dim_only` too.)
         CExpr::Bin(Op::Mul, a, b) => {
-            let mut positions = Vec::new();
-            if dim_only(a, &mut positions) || matches!(**a, CExpr::Num(_)) {
+            if dim_only(a, &mut Vec::new()) {
                 cells_only(b, refs)
-            } else if dim_only(b, &mut positions) || matches!(**b, CExpr::Num(_)) {
+            } else if dim_only(b, &mut Vec::new()) {
                 cells_only(a, refs)
             } else {
                 cells_only(a, refs) && cells_only(b, refs)
@@ -319,7 +317,7 @@ pub fn cache_report(model: &Model) -> String {
                 .and_then(|c| c.downcast_ref::<Arc<KeptCells>>())
                 .map_or(0, |k| k.len.load(std::sync::atomic::Ordering::Relaxed))
         });
-        let (leaves, values, _) = cube.slice_cache().lock().held();
+        let (leaves, values) = cube.slice_cache().lock().held();
         let totals = cube.rule_cache_len();
         let rule_leaves = super::kept_leaves(cube);
         if kept + leaves + values + totals + rule_leaves > 0 {
@@ -340,6 +338,8 @@ pub fn direct_dependencies(model: &Model, cube: &Cube) -> Option<Vec<String>> {
     compiled.as_ref().as_ref().ok()?.deps.clone()
 }
 
+/// The cubes and dimensions the values of a cube's rules depend on, through
+/// the rules of every cube they read (`None`: any cube).
 pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<Arc<Reach>> {
     let key = rules_key(model, cube);
     if let Some(hit) = REACH.with(|m| m.borrow().get(&key).cloned()) {

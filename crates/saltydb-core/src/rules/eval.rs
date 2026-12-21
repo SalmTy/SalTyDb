@@ -63,7 +63,6 @@ pub(super) fn area_matches(s: &CStmt, coords: &[ElementId]) -> bool {
     s.area.iter().all(|(p, ids)| ids.binary_search(&coords[*p]).is_ok())
 }
 
-/// Whether a statement's qualifier admits cells of a kind.
 /// What kind of cell one is to the rules: the cells of an attribute cube
 /// are all text to them, those of numeric attributes and of consolidated
 /// elements too (as on the reference server).
@@ -74,6 +73,7 @@ pub(super) fn kind_of(cube: &Cube, dims: &[Arc<Dimension>], coords: &[ElementId]
     Cube::classify(dims, coords)
 }
 
+/// Whether a statement's qualifier admits cells of a kind.
 pub(super) fn qualifier_applies(q: &Qualifier, kind: CellKind) -> bool {
     matches!(
         (q, kind),
@@ -98,7 +98,7 @@ pub(super) fn statement_for<'a>(compiled: &'a Compiled, coords: &'a [ElementId],
 }
 
 thread_local! {
-    /// Cells being evaluated (only with SALTYDB_RULE_TRACE).
+    /// Cells being evaluated (only with `SALTYDB_RULE_CHAIN`).
     pub(super) static CHAIN: std::cell::RefCell<Vec<(String, Vec<ElementId>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1618,8 +1618,9 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
         }
         // A function of numbers alone: called as found when the rules were
         // compiled (it was found by its name again at every cell, after a
-        // vector of its arguments was made).
-        FuncKind::Scalar if f.numeric.is_some() && evaluated.is_some() => {
+        // vector of its arguments was made). (Its arguments are evaluated:
+        // it is not `IF`.)
+        FuncKind::Scalar if f.numeric.is_some() => {
             let (Some((function, _)), Some(vals)) = (f.numeric, &evaluated) else { unreachable!() };
             let n = |i: usize| vals.get(i).map_or(0.0, RV::num);
             RV::Num(function(n(0), n(1)))
@@ -1644,7 +1645,3 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
         FuncKind::Other => return Err(Error::invalid(format!("unknown rule function {f}"))),
     })
 }
-
-// ---------------------------------------------------------------------------
-// Feeder-less consolidation
-// ---------------------------------------------------------------------------

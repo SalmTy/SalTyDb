@@ -507,6 +507,9 @@ pub fn loaders_told() -> u64 {
     LOADERS_TOLD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Builds a store from many cells at once (checkpoint loads): numeric cells
+/// are collected and sorted into one run instead of passing through the
+/// write buffer and merges.
 pub struct Loader {
     pub(super) store: CellStore,
     /// Narrow cells not yet added to a run (at most `LOAD_CHUNK`).
@@ -539,9 +542,6 @@ impl Loader {
         self.store.arity
     }
 
-    /// Adds a frame of a sorted run. Frames come in order (runs oldest
-    /// first, blocks in order); the cells pushed afterwards are newer than
-    /// every run.
     /// Whether runs of the key layout `bits` can be taken as they are:
     /// it is the store's, or nothing is stored yet and the store takes it
     /// (ids beyond it repack the store when they are written, as always).
@@ -604,6 +604,9 @@ impl Loader {
         Ok(())
     }
 
+    /// Adds a frame of a sorted run. Frames come in order (runs oldest
+    /// first, blocks in order); the cells pushed afterwards are newer than
+    /// every run.
     pub fn push_run_frame(&mut self, f: RunFrame) -> crate::Result<()> {
         f.check()?;
         if !self.takes_layout(&f.bits, f.layout)? {

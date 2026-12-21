@@ -55,10 +55,9 @@ pub struct Cube {
     /// Serializes "append to log + apply" for writers of this cube so the
     /// in-memory order always matches log order.
     pub(crate) commit: Mutex<()>,
-    /// The transaction that has written this cube and not committed yet (0:
-    /// none). Other writers of the cube wait for it.
     /// The owning transaction (0: none) and, for an owner on another node
-    /// of a cluster, when its lease lapses.
+    /// of a cluster, when its lease lapses. Other writers of the cube wait
+    /// for it.
     owner: Mutex<(u64, Option<std::time::Instant>)>,
     owner_released: parking_lot::Condvar,
     /// Writes the leader of the cube's shard has taken for the cube and not
@@ -1708,7 +1707,6 @@ impl Cube {
         self.data_version.store(version, Ordering::Release);
     }
 
-    /// Runs `f` on the cells as of the version this thread reads.
     /// The cells as of the current snapshot, held without the cells' lock.
     pub(crate) fn detached_view(&self) -> crate::store::DetachedView {
         let at = self.snapshot_version();
@@ -1786,6 +1784,7 @@ impl Cube {
         })
     }
 
+    /// Runs `f` on the cells as of the version this thread reads.
     pub fn with_store<R>(&self, f: impl FnOnce(&StoreView<'_>) -> R) -> R {
         let at = self.snapshot_version();
         // Large stores are scanned without the cells' lock (writers carry on).
@@ -2196,8 +2195,6 @@ pub(crate) fn is_private_version(version: u64) -> bool {
     version >= PRIVATE_VERSIONS_FROM
 }
 
-/// A consolidation of a cube with rules as last computed: for one rules
-/// structure, one version of the cube and of the cubes its rules lead to.
 /// The consolidations of a cube with rules as last computed, and the
 /// versions of the cubes its rules read that the last of them was of.
 #[derive(Default)]
@@ -2214,6 +2211,8 @@ impl RuleLatests {
     }
 }
 
+/// A consolidation of a cube with rules as last computed: for one rules
+/// structure, one version of the cube and of the cubes its rules lead to.
 #[derive(Debug, Clone)]
 pub(crate) struct RuleLatest {
     pub structure: u64,

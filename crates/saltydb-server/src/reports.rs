@@ -128,6 +128,7 @@ impl Reporter {
         }))
     }
 
+    #[cfg(test)]
     pub fn directory(&self) -> &Path {
         &self.dir
     }

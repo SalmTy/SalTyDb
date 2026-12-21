@@ -9,7 +9,8 @@ use super::*;
 impl Database {
     /// The cell changes still in the write-ahead logs (since the last
     /// checkpoint), log by log, oldest first; `each` returns false to stop.
-    /// Only what a log record holds is given: no user, no old value.
+    /// Only what a log record holds is given: the user where the record
+    /// names one, the old value only with `Engine.LogOldValues`.
     /// Changes to cubes or elements deleted since are passed over.
     pub fn logged_changes(&self, mut each: impl FnMut(LoggedChange) -> bool) -> Result<()> {
         for (shard, path, upto) in self.change_logs() {

@@ -573,7 +573,7 @@ fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view:
     if !ty.ends_with("NativeView") && !ty.is_empty() {
         return Err(bad_request(format!("unknown view type '{ty}'")));
     }
-    let parts = parse_native_parts(model, cube, body)?;
+    let parts = parse_native_parts(body)?;
     let native = NativeView {
         columns: parts.columns.unwrap_or_default(),
         rows: parts.rows.unwrap_or_default(),
@@ -606,9 +606,8 @@ struct NativeParts {
     titles: Option<Vec<saltydb_core::view::ViewTitle>>,
 }
 
-fn parse_native_parts(model: &Model, cube: &Cube, body: &Value) -> R<NativeParts> {
+fn parse_native_parts(body: &Value) -> R<NativeParts> {
     use saltydb_core::view::{SubsetRef, ViewAxis, ViewTitle};
-    let _ = (model, cube);
     let last_key = |path: &str, what: &str| -> R<(String, String, Option<String>)> {
         let segs = bind_path(path)?;
         let mut d = None;
@@ -953,7 +952,7 @@ pub(super) fn patch_ops(
             let mut patch = saltydb_core::view::ViewPatch::default();
             let mut view = (**v).clone();
             if let saltydb_core::view::ViewKind::Native(_) = &view.kind {
-                let parsed = parse_native_parts(model, c, body)?;
+                let parsed = parse_native_parts(body)?;
                 patch.columns = parsed.columns;
                 patch.rows = parsed.rows;
                 patch.titles = parsed.titles;

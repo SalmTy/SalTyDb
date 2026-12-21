@@ -481,9 +481,8 @@ fn cube_action(
             let ctx = format!("../$metadata#Collection({})", crate::compat::type_name("FedCellDescriptor"));
             Ok(Reply::json(201, json!({ "@odata.context": ctx, "value": [] })))
         }
-        // Vendor extension until MDX lands: read cells by tuple. Values follow
-        // The reference server cellset semantics (empty numeric cells are null).
-        // Compiles the cube's rules and reports errors (the reference server RuleSyntaxError).
+        // Compiles the cube's rules and reports errors (the reference server's
+        // `RuleSyntaxError`).
         "checkrules" => {
             // (Those given, else the cube's own.)
             let given = body.get("Rules").and_then(Value::as_str);

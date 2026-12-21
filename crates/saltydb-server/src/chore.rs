@@ -225,11 +225,10 @@ fn run(
 /// DST setting.
 type Schedule = (i64, u64, bool);
 
-/// Runs the active chores of a database when they are due, until the
-/// database is dropped. On a cluster, only the catalog node schedules.
 /// Runs the active chores of `db` when they are due, until the database is
 /// gone or `stopping` is set (the server stops: its running work is waited
-/// for, and none is started).
+/// for, and none is started). On a cluster, only the catalog node
+/// schedules.
 pub fn spawn_scheduler(
     db: Weak<Database>,
     logs: Arc<ErrorLogs>,

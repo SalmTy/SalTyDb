@@ -393,7 +393,6 @@ fn split_fixed(line: &str, widths: &[(usize, usize)]) -> Vec<String> {
         .collect()
 }
 
-/// Assigns a record's fields to the data source variables.
 /// Where a process's data source variables and the two separator variables
 /// live: looked up once per data source, not per record.
 pub(crate) struct Slots {
@@ -424,6 +423,7 @@ pub(crate) fn slots(program: &Program, process: &Process) -> Slots {
     }
 }
 
+/// Assigns a record's fields to the data source variables.
 pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, data: &RecordData) -> Result<(), String> {
     // Borrow separators without cloning unless one of the variables being bound
     // overwrites the separator slot itself (impossible for normal variables,

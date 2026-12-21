@@ -22,12 +22,6 @@ pub struct Gauge {
     users: parking_lot::Mutex<BTreeMap<Arc<str>, usize>>,
 }
 
-impl Default for Gauge {
-    fn default() -> Self {
-        Gauge::new()
-    }
-}
-
 static QUERIES: Gauge = Gauge::new();
 
 /// The gauge of the process's queries.
@@ -36,7 +30,7 @@ pub fn queries() -> &'static Gauge {
 }
 
 impl Gauge {
-    pub const fn new() -> Gauge {
+    pub(crate) const fn new() -> Gauge {
         Gauge {
             held: AtomicUsize::new(0),
             per_query: AtomicUsize::new(0),
@@ -53,7 +47,8 @@ impl Gauge {
     }
 
     /// Bytes the queries of `user` hold now.
-    pub fn held_by(&self, user: &str) -> usize {
+    #[cfg(test)]
+    fn held_by(&self, user: &str) -> usize {
         self.users.lock().get(user).copied().unwrap_or(0)
     }
 

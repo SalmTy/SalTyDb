@@ -523,11 +523,7 @@ impl Parser<'_> {
                             current = outer;
                             current.push(Stmt::If { arms, otherwise, line });
                         }
-                        Some(other) => {
-                            stack.push(other);
-                            return self.error_at(first, "ENDIF without IF");
-                        }
-                        None => return self.error_at(first, "ENDIF without IF"),
+                        _ => return self.error_at(first, "ENDIF without IF"),
                     }
                 }
                 Some("WHILE") if self.next_is_paren() => {
@@ -546,11 +542,7 @@ impl Parser<'_> {
                             current = outer;
                             current.push(Stmt::While { cond, body, line });
                         }
-                        Some(other) => {
-                            stack.push(other);
-                            return self.error_at(first, "END without WHILE");
-                        }
-                        None => return self.error_at(first, "END without WHILE"),
+                        _ => return self.error_at(first, "END without WHILE"),
                     }
                 }
                 // Out of the innermost loop.

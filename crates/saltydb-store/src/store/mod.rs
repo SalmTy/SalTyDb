@@ -27,6 +27,8 @@ mod advice;
 pub use advice::*;
 use text::*;
 
+/// Numeric cells: a hash map of recent writes over sorted, shared runs.
+/// String cells: a hash map.
 #[derive(Debug, Clone)]
 pub struct CellStore {
     arity: usize,
@@ -199,9 +201,6 @@ impl ScanTask {
     }
 }
 
-/// Builds a store from many cells at once (checkpoint loads): numeric cells
-/// are collected and sorted into one run instead of passing through the
-/// write buffer and merges.
 /// Cells a loader collects before adding them to a run.
 const LOAD_CHUNK: usize = 1 << 20;
 
@@ -376,7 +375,6 @@ impl CellStore {
         self.codec.is_some()
     }
 
-    /// A loader for a new store (see [`Loader`]).
     /// The sorted runs as frames (oldest run first), for an image; `false`
     /// when the store has none to write this way (wide keys, or no runs),
     /// and then every cell goes through [`Self::for_each_number`].
@@ -587,6 +585,7 @@ impl CellStore {
         }
     }
 
+    /// A loader for a new store (see [`Loader`]).
     pub fn loader(arity: usize, initial_caps: &[usize]) -> Loader {
         Loader {
             store: CellStore::new(arity, initial_caps),
@@ -604,7 +603,6 @@ impl CellStore {
         }
     }
 
-    /// Runs and their sizes (for statistics and tests).
     /// The bits each position of a key takes in this store, when its keys
     /// are packed (every id stored fits in them, unless the store keeps an
     /// element order of its own).
@@ -628,6 +626,7 @@ impl CellStore {
         self.scan_tasks(1, region).iter().map(ScanTask::cells).sum()
     }
 
+    /// Runs and their sizes (for statistics and tests).
     pub fn run_lengths(&self) -> Vec<usize> {
         self.runs.iter().map(|r| r.len()).collect()
     }

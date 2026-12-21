@@ -64,7 +64,7 @@ pub fn acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, String> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-/// A listener of TLS connections for `axum::serve`.
+/// A listener of TLS connections for the accept loop (`serve`).
 pub struct TlsListener {
     local: SocketAddr,
     ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
@@ -104,31 +104,10 @@ impl TlsListener {
     }
 }
 
-/// The address a request's connection comes from (see
-/// `Router::into_make_service_with_connect_info`), over TLS or not.
+/// The address a request's connection comes from, over TLS or not (put on
+/// every request as `ConnectInfo<Peer>` by the accept loop: see `serve`).
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for Peer {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
-        Peer(*stream.remote_addr())
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for Peer {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Peer(*stream.remote_addr())
-    }
-}
-
-impl<L> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Capped<L>>> for Peer
-where
-    L: axum::serve::Listener<Addr = SocketAddr>,
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, Capped<L>>) -> Self {
-        Peer(*stream.remote_addr())
-    }
-}
 
 /// A listener that keeps no more than so many connections open at once
 /// (`Server.MaxConnections`): the ones beyond wait, unaccepted, until one

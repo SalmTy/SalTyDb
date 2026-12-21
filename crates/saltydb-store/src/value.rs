@@ -83,7 +83,8 @@ impl Sum {
     }
 }
 
-/// A cell value: The reference server cells are either double precision numbers or strings.
+/// A cell value: as on the reference server, a double precision number or
+/// a string.
 /// An empty numeric cell reads as `0`, an empty string cell as `""`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CellValue {

@@ -1235,9 +1235,6 @@ impl Kernel<'_> {
 }
 
 impl<'a> Kernel<'a> {
-    /// Remembers a consolidated cell's value for the rest of the run;
-    /// started afresh past as many as the memo holds (memory audit 8: the
-    /// sums of a run had no bound).
     /// A large total of a cube with rules from what the cube keeps of it,
     /// not walked leaf by leaf. As the cells were: the value kept for the
     /// version they were at, when the cubes its rules read are as they
@@ -1387,6 +1384,9 @@ impl<'a> Kernel<'a> {
         now.kernels.get(at)?.consolidated(now, coords, 0).filter(|v| v.is_finite())
     }
 
+    /// Remembers a consolidated cell's value for the rest of the run;
+    /// started afresh past as many as the memo holds (memory audit 8: the
+    /// sums of a run had no bound).
     fn keep_sum(&self, coords: &[ElementId], v: f64) {
         let mut sums = self.sums.borrow_mut();
         if sums.len() >= KERNEL_MEMO_CELLS {
@@ -1861,9 +1861,6 @@ impl<'a> Kernel<'a> {
         Some(v)
     }
 
-    /// What a statement gives a cell, as in the general evaluation: a
-    /// value, or `STET` or `CONTINUE` as its result (or as the branch an
-    /// `IF` takes).
     /// The first of the named positions whose element has children at the
     /// cell, with them (`ConsolidateChildren`).
     pub(super) fn children_of(&self, ps: &[usize], coords: &[ElementId]) -> Option<(usize, &[(ElementId, f64)])> {
@@ -1876,6 +1873,9 @@ impl<'a> Kernel<'a> {
         })
     }
 
+    /// What a statement gives a cell, as in the general evaluation: a
+    /// value, or `STET` or `CONTINUE` as its result (or as the branch an
+    /// `IF` takes).
     pub(super) fn statement(&self, all: &Kernels<'a>, e: &CExpr, coords: &[ElementId], depth: u32) -> Option<Flow> {
         match e {
             CExpr::Stet => Some(Flow::Stet),

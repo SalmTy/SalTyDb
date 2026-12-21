@@ -422,7 +422,8 @@ pub(in crate::rules) fn pred_keys_inner(
             return Ok(Some(KeySet::empty(arity)));
         }
     }
-    // Remaining positions range over the region.
+    // Remaining positions range over the region (one that is not bounded
+    // there counts as too many: `partials` is not empty).
     let free: Vec<usize> = (0..arity).filter(|q| !bound.contains(q)).collect();
     let count = partials.len() / arity.max(1);
     let total = free
@@ -430,11 +431,6 @@ pub(in crate::rules) fn pred_keys_inner(
         .fold(count as u128, |a, q| a.saturating_mul(sets[*q].as_ref().map_or(u128::MAX, |s| s.len() as u128)));
     if total > DENSE_LIMIT {
         return Ok(None);
-    }
-    for q in &free {
-        if sets[*q].is_none() {
-            return Ok(None);
-        }
     }
     // One position bound at most (a predicate over one dimension): every
     // combination of what is left of each position, listed in key order

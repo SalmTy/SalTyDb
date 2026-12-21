@@ -23,14 +23,14 @@ pub(crate) fn stream_cellset(
         return Ok(None);
     }
     let items = expand_items(&Node::Cellset(cs.clone()), opts)?;
+    // (Every cell option is streamed: a `$filter` or an `$orderby` picks
+    // the cells first, see `picked_cells`.)
     let Some((_, cell_opts)) = items.iter().find(|(p, _)| p.eq_ignore_ascii_case("Cells")) else { return Ok(None) };
-    if !streamable(cell_opts) {
-        return Ok(None);
-    }
     let cell_opts = cell_opts.clone();
+    // Compact: `{"@odata.context", "value": [id, axes.., [cells]]}`.
+    let compact = compact_format() && cell_opts.expand.is_empty();
     // (The compact format has no place for a count: the general form.)
-    let compact_asked = compact_format() && cell_opts.expand.is_empty();
-    if compact_asked && wants_count(&cell_opts) {
+    if compact && wants_count(&cell_opts) {
         return Ok(None);
     }
     let (pick, total) = picked_cells(model, cs, &cell_opts)?;
@@ -39,8 +39,6 @@ pub(crate) fn stream_cellset(
         expand: opts.expand.iter().filter(|e| !e.property.eq_ignore_ascii_case("Cells")).cloned().collect(),
         ..opts.clone()
     };
-    // Compact: `{"@odata.context", "value": [id, axes.., [cells]]}`.
-    let compact = compact_format() && cell_opts.expand.is_empty();
     let head = match if compact { None } else { cellset_head(model, cs, &rest, &items, &context) } {
         Some(head) => head,
         None => Head {
@@ -195,7 +193,7 @@ pub(super) fn stream_cell_collection(
     context: String,
 ) -> Option<Reply> {
     let n = cs.cells.read().len();
-    if n < STREAM_CELLS || !streamable(opts) {
+    if n < STREAM_CELLS {
         return None;
     }
     // (A filter that cannot be worked out: the general form says why.)
@@ -216,12 +214,6 @@ pub(super) fn stream_cell_collection(
         w.write_all(b"]}")
     };
     Some(Reply::new(200, Body::Stream(Arc::new(write))))
-}
-
-/// Cell options the streamed form covers: all of them (a `$filter` or an
-/// `$orderby` picks the cells first, see `picked_cells`).
-fn streamable(_: &QueryOptions) -> bool {
-    true
 }
 
 /// The cells a cell `$filter` and `$orderby` leave, in their order (by
@@ -249,20 +241,6 @@ fn picked_cells(model: &Model, cs: &Arc<Cellset>, opts: &QueryOptions) -> R<(Opt
 
 /// The properties of a cell, in the order they are rendered.
 const CELL_PROPS: [&str; 14] = super::graph::CELL_PROPERTIES;
-
-/// Cells `from..to` without expansions, written straight from the cells:
-/// the selected properties are worked out once (as `render_entity` selects
-/// them for a cell), not a property map per cell.
-fn write_cells_plain(
-    w: &mut dyn std::io::Write,
-    model: &Model,
-    cs: &Arc<Cellset>,
-    opts: &QueryOptions,
-    from: usize,
-    to: usize,
-) -> std::io::Result<()> {
-    write_cells_picked(w, model, cs, opts, from, to, None)
-}
 
 /// The cells of a box of a cellset (`GetPartition`): from one corner to
 /// the other, in the order of their ordinals. The `k`th of them is worked
@@ -398,8 +376,11 @@ impl Pick<'_> {
     }
 }
 
-/// [`write_cells_plain`] for the picked cells `from..to` when cells are
-/// picked. In the compact format a cell is the array of its values.
+/// Cells `from..to` without expansions (of the picked cells, when cells
+/// are picked), written straight from the cells: the selected properties
+/// are worked out once (as `render_entity` selects them for a cell), not
+/// a property map per cell. In the compact format a cell is the array of
+/// its values.
 pub(super) fn write_cells_picked(
     w: &mut dyn std::io::Write,
     model: &Model,
@@ -633,10 +614,7 @@ fn write_cells(
     let skip = opts.skip.unwrap_or(0);
     let end = n.min(skip.saturating_add(opts.top.unwrap_or(usize::MAX)));
     if opts.expand.is_empty() {
-        return match pick {
-            Some(_) => write_cells_picked(w, model, cs, opts, skip.min(end), end, pick),
-            None => write_cells_plain(w, model, cs, opts, skip.min(end), end),
-        };
+        return write_cells_picked(w, model, cs, opts, skip.min(end), end, pick);
     }
     for k in skip.min(end)..end {
         if k > skip {

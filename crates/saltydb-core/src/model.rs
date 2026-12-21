@@ -282,12 +282,12 @@ impl Model {
         self.users.values().find_map(|u| u.tokens.iter().find(|t| t.hash == hash).map(|t| (u, t)))
     }
 
-    /// A user's private views of a cube, in creation order.
     /// The database's cell annotations.
     pub fn annotations(&self) -> &crate::annotation::Annotations {
         &self.annotations
     }
 
+    /// A user's private views of a cube, in creation order.
     pub fn private_views(&self, user: &str, cube: &Cube) -> Vec<Arc<crate::view::View>> {
         self.private_views
             .get(&(NameKey::new(user), NameKey::new(cube.name())))

@@ -967,21 +967,19 @@ impl SliceCache {
         bytes + self.stored.iter().map(|(_, _, cells, _)| vec(cells)).sum::<usize>()
     }
 
-    /// Leaf values and totals the kept slices hold, and about the bytes
-    /// of the leaf values.
-    pub(crate) fn held(&self) -> (usize, usize, usize) {
-        let (mut leaves, mut values, mut bytes) = (0, 0, 0);
+    /// Leaf values and totals the kept slices hold.
+    pub(crate) fn held(&self) -> (usize, usize) {
+        let (mut leaves, mut values) = (0, 0);
         for (_, _, slot) in &self.slots {
             // (Not waited for: a slot's lock is held while its cells are
             // worked out, which may need the cache this is asked under. A
             // slot busy now is left out of the count.)
             if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.as_ref()) {
                 leaves += e.leaves.as_ref().map_or(0, |l| l.len());
-                bytes += e.leaves.as_ref().map_or(0, |l| l.bytes(0));
                 values += e.sums.len();
             }
         }
-        (leaves, values, bytes)
+        (leaves, values)
     }
 
     /// Whether these cells, as one grid, were found to be totals none of
@@ -1452,7 +1450,7 @@ mod tests {
         let target: &[ElementId] = &[1, 2];
         let slot = cache.slot(&[target, target], 7);
         let busy = slot.lock();
-        assert_eq!(cache.held(), (0, 0, 0));
+        assert_eq!(cache.held(), (0, 0));
         drop(busy);
     }
 

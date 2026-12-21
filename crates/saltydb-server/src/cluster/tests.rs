@@ -202,7 +202,7 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
     cluster.peers.write().insert("b".into(), peer.clone());
     let began = Instant::now();
     let e = cluster.call("b", &Msg::Clock, true, Wait::For(Duration::from_secs(1))).unwrap_err();
-    assert!(is_unsent(&e), "{e}");
+    assert!(matches!(e, Error::Cluster { sent: false, .. }), "{e}");
     assert!(began.elapsed() < CONNECT_TIMEOUT * 2, "the first attempt waited {:?}", began.elapsed());
     let began = Instant::now();
     assert!(cluster.connect(&peer).is_err());

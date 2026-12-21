@@ -199,9 +199,6 @@ pub(in crate::rules) fn choose_parts(
                 }
                 continue;
             };
-            if used & (1 << i) != 0 {
-                continue;
-            }
             // A second part is listed only unless a sample of what
             // the first gave lies mostly inside it too: parts over
             // the same cells (`['Units'] * ['Price']`) would list

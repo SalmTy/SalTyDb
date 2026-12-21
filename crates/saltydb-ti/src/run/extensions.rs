@@ -85,7 +85,6 @@ struct CopyJob {
     add: bool,
     batch: Vec<CellWrite>,
     written: u64,
-    skipped: u64,
     failed: Option<Error>,
 }
 
@@ -460,7 +459,6 @@ impl<'db> Run<'db, '_> {
             add: false,
             batch: Vec::new(),
             written: 0,
-            skipped: 0,
             failed: None,
         };
         if clear {
@@ -510,7 +508,6 @@ impl<'db> Run<'db, '_> {
         }
         // (A cell a rule gives takes no value, as with `CellPutN`.)
         if job.model.rule_applies(&job.target, &coords).unwrap_or(false) {
-            job.skipped += 1;
             return;
         }
         job.batch.push(CellWrite { coords, value });

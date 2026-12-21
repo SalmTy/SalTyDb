@@ -59,7 +59,7 @@ pub fn set_hook(hook: Box<dyn Fn(&Deadlock) + Send + Sync>) {
 }
 
 /// The waits of one database's transactions.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Waits {
     database: String,
     waits: Mutex<FxHashMap<u64, Wait>>,

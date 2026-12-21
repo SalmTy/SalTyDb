@@ -802,10 +802,8 @@ impl Cluster {
         for s in m.shards.iter_mut() {
             if s.contains(&id) {
                 s.retain(|n| *n != id);
-                let fewest = m.nodes.iter().filter(|n| !s.contains(&n.id)).map(|n| n.id).min_by_key(|n| {
-                    // (Placement so far; `m.shards` is being edited, so count here.)
-                    *n
-                });
+                // (The lowest id of the nodes that do not hold the shard.)
+                let fewest = m.nodes.iter().filter(|n| !s.contains(&n.id)).map(|n| n.id).min();
                 if let Some(n) = fewest {
                     s.push(n);
                 }
@@ -1560,14 +1558,10 @@ impl Cluster {
                 // the node may have applied it (an increment would count
                 // twice, and a value written again could replace one
                 // written and acknowledged since).
-                Err(e) if is_transport(&e) && !idempotent && !is_unsent(&e) => {
+                Err(Error::Cluster { sent: true, message }) if !idempotent => {
                     self.hints.lock().remove(&(db.to_string(), group));
-                    let why = match &e {
-                        Error::Cluster { message, .. } => message.clone(),
-                        other => other.to_string(),
-                    };
                     return Err(io_err(format!(
-                        "the change was sent to the leader of {} and not confirmed ({why}); whether it was applied is not known",
+                        "the change was sent to the leader of {} and not confirmed ({message}); whether it was applied is not known",
                         group_name(db, group)
                     )));
                 }

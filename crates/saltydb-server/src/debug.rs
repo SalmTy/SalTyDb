@@ -17,18 +17,13 @@ use crate::rest::{bad_request, parse_body, prepend_context, principal, Backend, 
 
 /// Debugging sessions of one database (completed ones are kept for
 /// inspection until newer sessions push them out).
+#[derive(Default)]
 pub struct DebugSessions {
     sessions: Mutex<VecDeque<Arc<DebugSession>>>,
     counter: std::sync::atomic::AtomicU64,
 }
 
 const MAX_SESSIONS: usize = 100;
-
-impl Default for DebugSessions {
-    fn default() -> Self {
-        DebugSessions { sessions: Mutex::new(VecDeque::new()), counter: Default::default() }
-    }
-}
 
 impl DebugSessions {
     fn add(&self, s: Arc<DebugSession>) {
@@ -352,21 +347,16 @@ fn parse_breakpoint(v: &Value, old: Option<&Breakpoint>) -> R<Breakpoint> {
 const CONTEXT_NAVS: &[&str] = &["CurrentBreakpoint", "CallStack", "Breakpoints"];
 const FRAME_NAVS: &[&str] = &["Process", "Variables"];
 
-fn expansions<'a>(opts: &'a QueryOptions, order: &[&str]) -> Vec<(&'static str, &'a QueryOptions)> {
-    let mut out: Vec<(&'static str, &QueryOptions)> = Vec::new();
-    for name in order {
-        if let Some(e) = opts.expand.iter().find(|e| e.property.eq_ignore_ascii_case(name)) {
-            let canonical: &'static str = match *name {
-                "CurrentBreakpoint" => "CurrentBreakpoint",
-                "CallStack" => "CallStack",
-                "Breakpoints" => "Breakpoints",
-                "Process" => "Process",
-                _ => "Variables",
-            };
-            out.push((canonical, &e.options));
-        }
-    }
-    out
+/// The navigation properties of `order` that are expanded, in that order,
+/// by their names there.
+fn expansions<'a>(opts: &'a QueryOptions, order: &[&'static str]) -> Vec<(&'static str, &'a QueryOptions)> {
+    order
+        .iter()
+        .filter_map(|name| {
+            let e = opts.expand.iter().find(|e| e.property.eq_ignore_ascii_case(name))?;
+            Some((*name, &e.options))
+        })
+        .collect()
 }
 
 fn context_url(opts: &QueryOptions, depth: usize) -> String {

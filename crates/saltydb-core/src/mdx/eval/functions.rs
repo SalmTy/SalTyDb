@@ -615,8 +615,6 @@ impl<'a> Evaluator<'a> {
         self.read_named(&target, ids)
     }
 
-    /// A cell of a cube by its elements, read once per query (and asked for
-    /// with the others when cells are read ahead).
     /// Whether cells of a cube an expression names may be hidden from the
     /// user; an error when the user may not read the cube at all (the
     /// reference server's, as for the cube of a query).
@@ -633,6 +631,8 @@ impl<'a> Evaluator<'a> {
         Ok(hides)
     }
 
+    /// A cell of a cube by its elements, read once per query (and asked for
+    /// with the others when cells are read ahead).
     pub(super) fn read_named(&mut self, target: &Arc<Cube>, ids: Vec<ElementId>) -> Result<V> {
         // A cell the user may not read is empty to an expression, by its
         // cube's name as by its members alone (see `cell`).
@@ -694,12 +694,9 @@ impl<'a> Evaluator<'a> {
                 let m = given.iter().rev().find(|m| self.hiers[m.h as usize].pos == Some(p)).unwrap_or(current);
                 match m.id {
                     MId::Element(e) if m == current || !self.must_meet(*current, *m) => ids.push(e),
-                    // (A member of another hierarchy than the cell's: met.)
-                    MId::Element(_) => {
-                        let c = self.apply_tuple(ctx, &given);
-                        return self.cell(&c);
-                    }
-                    MId::Calc(_) => {
+                    // (A calculated member, or a member of another
+                    // hierarchy than the cell's: met.)
+                    MId::Element(_) | MId::Calc(_) => {
                         let c = self.apply_tuple(ctx, &given);
                         return self.cell(&c);
                     }
@@ -823,7 +820,6 @@ impl<'a> Evaluator<'a> {
             // that is not there.
             Func::Periodstodate | Func::Openingperiod | Func::Closingperiod if args.is_empty() => V::Member(None),
             Func::Periodstodate | Func::Openingperiod | Func::Closingperiod => {
-                need(1)?;
                 let lv = self.eval(&args[0], ctx, None)?;
                 let V::Level(h, depth) = lv else {
                     return Err(err(format!("{}() expects a level", name.to_ascii_uppercase())));
@@ -1923,7 +1919,6 @@ impl<'a> Evaluator<'a> {
             }
             Func::Parallelperiod if args.is_empty() => V::Member(None),
             Func::Parallelperiod => {
-                need(1)?;
                 let lv = self.eval(&args[0], ctx, None)?;
                 let n = match args.get(1) {
                     Some(a) => Self::num(&self.eval_scalar(a, ctx)?) as i64,

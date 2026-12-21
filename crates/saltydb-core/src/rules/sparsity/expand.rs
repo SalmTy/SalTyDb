@@ -207,14 +207,13 @@ pub(in crate::rules) fn expand_inner(
         PredUse::Narrow { fixed, .. } => fixed.is_empty(),
         PredUse::Each => false,
     });
+    // (`combos > 1`: there are options; `made >= 2048`: there are seeds.)
     if packing.is_none()
         && combos > 1
         && made >= 2048
-        && !options.is_empty()
         && options.windows(2).all(|w| w[0].0 < w[1].0)
         && each.is_empty()
         && stateless_narrow
-        && !src.is_empty()
         && src.boxes().is_empty()
     {
         let min_free = options[0].0;
@@ -247,7 +246,6 @@ pub(in crate::rules) fn expand_inner(
             let filtered_combos = filtered_opts.iter().fold(1usize, |a, (_, o)| a.saturating_mul(o.len()));
             // (The seeds kept, by index: not a copy of the source.)
             let mut valid_seeds: Vec<usize> = Vec::new();
-            let mut tmp = vec![0 as ElementId; arity];
             for (n, s) in src.iter().enumerate() {
                 let s: &[ElementId] = &s;
                 if !checked
@@ -257,8 +255,7 @@ pub(in crate::rules) fn expand_inner(
                     continue;
                 }
                 if let Some(holds) = filter.as_deref_mut().and_then(|f| f.holds.as_mut()) {
-                    tmp.copy_from_slice(s);
-                    if !(0..uses.len()).all(|i| !matches!(uses[i], PredUse::Whole) || holds.one(i, &tmp)) {
+                    if !(0..uses.len()).all(|i| !matches!(uses[i], PredUse::Whole) || holds.one(i, s)) {
                         continue;
                     }
                 }

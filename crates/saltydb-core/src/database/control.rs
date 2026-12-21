@@ -47,7 +47,7 @@ pub(super) fn stage_attribute_objects(
 ) -> Result<()> {
     let ctrl = format!("{ATTRIBUTES_PREFIX}{}", model.dimension(dim)?.name());
     let had = model.cubes.contains_key(&NameKey::new(&ctrl));
-    sync_attribute_objects(model, dim, cache_limit, now)?;
+    sync_attribute_objects(model, dim, now)?;
     let has = model.cubes.contains_key(&NameKey::new(&ctrl));
     if has && !had {
         track_control_element(model, CUBES, &ctrl, true, effects, cache_limit, now)?;

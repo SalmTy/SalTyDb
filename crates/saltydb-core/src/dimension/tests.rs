@@ -269,7 +269,8 @@ fn leaf_lists_of_unit_weights_are_ids_held_once() {
     assert_eq!(net.to_vec(), vec![(a, 1.0), (b, -1.0)]);
     assert_eq!((net.weight_of(b), net.position(b), net.weight_of(9999)), (Some(-1.0), Some(1), None));
     let one = list("D", "a");
-    assert_eq!((one.len(), one.get(0), one.unit_ids()), (1, (a, 1.0), Some(&[a][..])));
+    assert!(matches!(one, LeafWeights::One(id) if id == a) && one.unit());
+    assert_eq!((one.len(), one.get(0)), (1, (a, 1.0)));
 }
 
 #[test]

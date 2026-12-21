@@ -228,8 +228,6 @@ pub fn numbr(s: &str) -> f64 {
     }
 }
 
-/// Evaluates a pure function (uppercase name) on evaluated arguments, or
-/// `None` when `name` is not one. Missing arguments read as 0 / empty.
 /// A function of at most two numbers that gives a number (an argument not
 /// given is 0).
 pub type NumFn = fn(f64, f64) -> f64;
@@ -290,6 +288,8 @@ pub fn numeric(name: &str) -> Option<NumFn> {
     })
 }
 
+/// Evaluates a pure function (uppercase name) on evaluated arguments, or
+/// `None` when `name` is not one. Missing arguments read as 0 / empty.
 pub fn call(name: &str, args: &[Scalar]) -> Option<Scalar> {
     let num = |i: usize| args.get(i).map_or(0.0, Scalar::num);
     let text = |i: usize| args.get(i).map(Scalar::text).unwrap_or_default();
@@ -420,8 +420,6 @@ fn annuity(name: &str, amount: f64, rate: f64, periods: f64) -> f64 {
     }
 }
 
-/// `TIMVL`: a part of a serial date and time: `Y` the year, `M` the
-/// month, `D` the day, `H` the hour, `I` the minute, `S` the second.
 /// A serial date as dates are written of it: of the hundred years from 1960
 /// (36,525 days), unless the years past them are asked for.
 pub fn windowed(serial: f64, extended: f64) -> f64 {
@@ -432,6 +430,8 @@ pub fn windowed(serial: f64, extended: f64) -> f64 {
     }
 }
 
+/// `TIMVL`: a part of a serial date and time: `Y` the year, `M` the
+/// month, `D` the day, `H` the hour, `I` the minute, `S` the second.
 pub fn timvl(serial: f64, part: &str) -> f64 {
     let (y, m, d) = civil(serial.floor() as i64);
     let seconds = (serial.fract() * 86_400.0 + 1e-6).floor() as i64;

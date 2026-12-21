@@ -820,22 +820,19 @@ impl Node {
             (Node::Subset(d, h, ..), "hierarchy") => Nav::One(Node::Hierarchy(d.clone(), h.clone())),
             (Node::Subset(d, h, s, _), "elements") => {
                 let hh = hier(d, h);
-                let elements = match Some(&**s) {
-                    Some(x) => match &x.expression {
-                        None => x.elements.clone(),
-                        // Dynamic subsets list their current members, worked
-                        // out as the caller may see them (a top count or a
-                        // filter over hidden members would shape the list).
-                        Some(expr) => saltydb_core::mdx::execute_set(
-                            model,
-                            expr,
-                            saltydb_core::mdx::MdxOptions::default(),
-                            &saltydb_core::security::ElementFilter::new(model, &principal()),
-                        )
-                        .map(|a| a.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())
-                        .unwrap_or_default(),
-                    },
-                    None => Vec::new(),
+                let elements = match &s.expression {
+                    None => s.elements.clone(),
+                    // Dynamic subsets list their current members, worked
+                    // out as the caller may see them (a top count or a
+                    // filter over hidden members would shape the list).
+                    Some(expr) => saltydb_core::mdx::execute_set(
+                        model,
+                        expr,
+                        saltydb_core::mdx::MdxOptions::default(),
+                        &saltydb_core::security::ElementFilter::new(model, &principal()),
+                    )
+                    .map(|a| a.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())
+                    .unwrap_or_default(),
                 };
                 let shared: Arc<str> = h.as_str().into();
                 Nav::Many(
@@ -1186,10 +1183,6 @@ fn plain_member_with(
     }
 }
 
-/// `Attributes` object of an element, as the reference server renders it: `Caption` first (the
-/// element name unless a `Caption` attribute is set), then attributes in
-/// definition order. Numeric values appear when non-zero, strings when set,
-/// aliases always (defaulting to the element name).
 /// An element's attributes written as `element_attributes` gives them,
 /// byte for byte (an entity tag is taken over them), without the map: a
 /// name and a text copied per attribute of every element shown were most of
@@ -1266,6 +1259,11 @@ pub(super) fn element_attribute_value(d: &Dimension, id: ElementId, attr: &str) 
     }
 }
 
+/// `Attributes` object of an element, as the reference server renders it:
+/// `Caption` first (the element name unless a `Caption` attribute is set),
+/// then attributes in definition order. Numeric values appear when
+/// non-zero, strings when set, aliases always (defaulting to the element
+/// name).
 pub(super) fn element_attributes(d: &Dimension, id: ElementId) -> Value {
     let read = ElementAttributes::new(d, id);
     let mut attrs = Map::new();
@@ -1533,11 +1531,10 @@ impl Target for FilterNode<'_> {
             }
         }
         // A member's level: `Level/Number` (its depth), `Level/Name`.
-        if let (Node::Member(m, _), [level, part]) = (&self.node, path) {
+        if let (Node::Member(..), [level, part]) = (&self.node, path) {
             if level.eq_ignore_ascii_case("Level") {
                 if let Some(Nav::One(l @ Node::Level(..))) = self.node.nav(self.model, "level") {
                     let props = l.props();
-                    let _ = m;
                     return props.iter().find(|(k, _)| k.eq_ignore_ascii_case(part)).map(|(_, v)| v.clone());
                 }
             }
@@ -1650,7 +1647,6 @@ fn group_names(model: &Model) -> Vec<String> {
     }
 }
 
-/// A user entity with its groups.
 /// An application token as listed (never the token itself).
 pub(super) fn api_token_json(user: &str, t: &saltydb_core::security::ApiToken) -> Value {
     let time = |ms: u64| saltydb_core::reservation::timestamp(ms / 1000);
@@ -1663,6 +1659,7 @@ pub(super) fn api_token_json(user: &str, t: &saltydb_core::security::ApiToken) -
     })
 }
 
+/// A user entity with its groups.
 pub(super) fn user_node(model: &Model, name: &str) -> Option<Node> {
     let info = model.user(name)?.clone();
     let groups = saltydb_core::security::Principal::for_user(model, &info.name).map(|p| p.groups).unwrap_or_default();

@@ -1755,10 +1755,9 @@ pub(super) fn text_support(e: &CExpr, model: &Model) -> Support {
             }
         }
         // Text from elements and attributes alone: where it is any length.
-        e => match Func::named("LONG") {
-            Some(long) => dim_predicate(&CExpr::Call(long, vec![e.clone()])).unwrap_or(Support::All),
-            None => Support::All,
-        },
+        e => Func::named("LONG")
+            .and_then(|long| dim_predicate(&CExpr::Call(long, vec![e.clone()])))
+            .unwrap_or(Support::All),
     }
 }
 
@@ -1825,10 +1824,6 @@ pub(super) fn against_constant(e: &CExpr) -> Option<(&CExpr, Op, f64)> {
     }
 }
 
-/// `/` as the reference server computes it: a non-zero numerator over zero
-/// is infinite (an error cell); zero over zero is zero here (the reference
-/// gives an error, but only in cells its feeders reach, which a zero
-/// numerator does not).
 /// `l * r` of the rules: 0 when either factor is, an error cell (an
 /// infinity or NaN) times 0 included. A product is non-zero only where
 /// both factors are, which is the cells sparsity finds for it (`inter`);
@@ -1845,6 +1840,10 @@ pub(super) fn times(l: f64, r: f64) -> f64 {
     }
 }
 
+/// `/` as the reference server computes it: a non-zero numerator over zero
+/// is infinite (an error cell); zero over zero is zero here (the reference
+/// gives an error, but only in cells its feeders reach, which a zero
+/// numerator does not).
 pub(super) fn divide(l: f64, r: f64) -> f64 {
     if r == 0.0 && l == 0.0 {
         0.0
@@ -2391,7 +2390,3 @@ pub(super) fn mark_plain_cells(e: &mut CExpr, areas: &[Vec<(usize, Vec<ElementId
 
 mod diagnose;
 pub use diagnose::*;
-
-// ---------------------------------------------------------------------------
-// Evaluation
-// ---------------------------------------------------------------------------

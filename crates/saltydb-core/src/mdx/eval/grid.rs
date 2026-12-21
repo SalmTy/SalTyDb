@@ -6,11 +6,6 @@ use super::*;
 /// Edge weights by parent (and hierarchy) and child.
 type AxisWeights = rustc_hash::FxHashMap<(u16, ElementId), rustc_hash::FxHashMap<ElementId, f64>>;
 
-/// The coordinates of a grid's cells in their order (the first axis
-/// fastest). They are made a stretch of the first axis at a time, copied and
-/// then set a position at a time: made cell by cell they were a tenth of a
-/// million-cell grid, and more or less with how the compiler laid out the
-/// function they were made in.
 /// What the tuples of an axis set: per tuple, the positions of the cube
 /// and the element at each, one tuple after another in two arrays. (A
 /// vector a tuple before, of sixteen bytes a member: as much again as the
@@ -47,6 +42,11 @@ impl AxisSets {
     }
 }
 
+/// The coordinates of a grid's cells in their order (the first axis
+/// fastest). They are made a stretch of the first axis at a time, copied and
+/// then set a position at a time: made cell by cell they were a tenth of a
+/// million-cell grid, and more or less with how the compiler laid out the
+/// function they were made in.
 struct Coordinates<'s> {
     /// The context's elements.
     base: &'s [ElementId],
@@ -157,9 +157,6 @@ impl<'a> Evaluator<'a> {
             axes.iter().map(|a| a.iter().filter(|t| of_elements(t)).cloned().collect()).collect();
         let Some(cells) = self.element_grid(ctx, &mut part, &vec![false; axes.len()])? else { return Ok(None) };
         for i in 0..cells.len() {
-            if cells.view(i).is_some_and(|c| c.hidden) {
-                continue;
-            }
             if let (Some(coords), Some(value)) = (cells.coords(i), cells.value(i)) {
                 self.prefetched.insert(coords.to_vec(), value);
             }
@@ -744,11 +741,9 @@ impl<'a> Evaluator<'a> {
             return Ok(None);
         }
         let n = self.dims.len();
-        let Some(total) =
-            axes.iter().try_fold(1usize, |acc, a| acc.checked_mul(a.len())).filter(|t| *t <= MAX_SET_TUPLES)
-        else {
-            return Ok(None);
-        };
+        // (Within `MAX_SET_TUPLES`: `element_grid`, asked first, refuses a
+        // larger grid.)
+        let total: usize = axes.iter().map(Vec::len).product();
         if ctx.len() < n || total < PREFETCH_MIN {
             return Ok(None);
         }

@@ -383,7 +383,7 @@ impl KeySet {
             Keys::Packed(packing, keys) => {
                 let mut mask = !0u128;
                 for (p, (shift, bits)) in packing.fields.iter().enumerate() {
-                    if !kept(p) && *bits > 0 {
+                    if !kept(p) {
                         mask &= !((u128::MAX >> (128 - bits)) << shift);
                     }
                 }

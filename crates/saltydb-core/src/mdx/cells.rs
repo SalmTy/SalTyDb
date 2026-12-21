@@ -185,10 +185,6 @@ impl<'a> CellView<'a> {
 }
 
 impl Cells {
-    pub fn new() -> Cells {
-        Cells::default()
-    }
-
     /// For `n` cells.
     pub fn with_capacity(n: usize) -> Cells {
         Cells { values: Vec::with_capacity(n), flags: Vec::with_capacity(n), ..Cells::default() }
@@ -788,7 +784,7 @@ mod tests {
                     assert_eq!(cells.is_calculated(i), c.calculated);
                 }
                 // Column to column.
-                let mut copy = Cells::new();
+                let mut copy = Cells::default();
                 for i in (0..n).rev() {
                     copy.push_from(&cells, i);
                 }

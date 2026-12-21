@@ -60,8 +60,7 @@ fn forget_attribute_cube(model: &mut Model, key: &NameKey) {
 }
 
 /// Rebuilds (or removes) the attribute control dimension and cube of `dim`.
-pub(super) fn sync_attribute_objects(model: &mut Model, dim: &str, cache_limit: usize, now: u64) -> Result<()> {
-    let _ = cache_limit;
+pub(super) fn sync_attribute_objects(model: &mut Model, dim: &str, now: u64) -> Result<()> {
     let d = model.dimension(dim)?.clone();
     let ctrl = format!("{ATTRIBUTES_PREFIX}{}", d.name());
     let key = NameKey::new(&ctrl);
@@ -2053,10 +2052,10 @@ impl Cells<'_> {
     }
 }
 
-/// `validate_writes`, for cells a node applies from its shard's log
-/// (`accepted`): the shard's leader took the write against the catalog as
-/// it was then, and whether a rule gives a cell its value or a lock holds
-/// it is not asked again. A node applies its shards' logs and the
+/// `validate_writes`, for cells a node applies from its shard's log: the
+/// shard's leader took the write against the catalog as it was then, and
+/// whether a rule gives a cell its value or a lock holds it is not asked
+/// again. A node applies its shards' logs and the
 /// catalog's each at its own pace: asked again against the catalog as the
 /// node has it by then, a write taken before rules were set over its cells
 /// was refused by a node that had the rules already, and that node's copy
@@ -2068,9 +2067,8 @@ pub(super) fn validate_writes_as(
     cube_name: &str,
     cells: &[CellWrite],
     add: bool,
-    accepted: bool,
 ) -> Result<(Arc<Cube>, Writes)> {
-    validate_cells(model, cube_name, Cells::Lent(cells), add, accepted)
+    validate_cells(model, cube_name, Cells::Lent(cells), add, true)
 }
 
 fn validate_cells(

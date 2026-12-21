@@ -386,7 +386,6 @@ static ALIASES: &[(&str, &str)] = &[
     ("setinputcharacterset", "savedataall"),
     ("dimensiontopelementinsertdirect", "dimensiontopelementinsert"),
     ("hierarchytopelementinsertdirect", "hierarchytopelementinsert"),
-    ("subsetcreatebymdx", "subsetcreatebymdx"),
 ];
 
 /// Pure functions shared with rules, by uppercase name.

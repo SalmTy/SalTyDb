@@ -8,25 +8,21 @@
 
 use jsonwebtoken::crypto::{CryptoProvider, JwtSigner, JwtVerifier, KeyUtils};
 use jsonwebtoken::errors::{Error, ErrorKind, Result};
-use jsonwebtoken::jwk::{EllipticCurve, ThumbprintHash};
 use jsonwebtoken::signature::{self, Signer, Verifier};
 use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, EncodingKey};
+use ring::hmac;
 use ring::rand::SystemRandom;
-use ring::signature::{self as sig, KeyPair};
-use ring::{digest, hmac};
+use ring::signature as sig;
 
 /// The provider: every algorithm of the token library (HMAC, RSA PKCS#1 and
-/// PSS, ECDSA P-256 and P-384, Ed25519).
+/// PSS, ECDSA P-256 and P-384, Ed25519). Its key utilities (making a key
+/// set entry of a signing key, a key's thumbprint) are not given: the
+/// server only checks tokens against the keys an identity provider
+/// publishes (`DecodingKey::from_jwk`) and signs its own with HMAC.
 pub static PROVIDER: CryptoProvider = CryptoProvider {
     signer_factory: new_signer,
     verifier_factory: new_verifier,
-    key_utils: KeyUtils {
-        rsa_pub_components_from_private_key,
-        rsa_pub_components_from_public_key,
-        ec_pub_components_from_private_key,
-        ed_pub_components_from_private_key,
-        compute_digest,
-    },
+    key_utils: KeyUtils::new_unimplemented(),
 };
 
 /// Makes [`PROVIDER`] the process's token cryptography (once; later calls
@@ -202,95 +198,11 @@ fn new_verifier(alg: &Algorithm, key: &DecodingKey) -> Result<Box<dyn JwtVerifie
     Ok(Box::new(RingVerifier { alg, key }))
 }
 
-fn rsa_pub_components_from_private_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    let pair = sig::RsaKeyPair::from_der(der).map_err(|e| ErrorKind::InvalidRsaKey(e.to_string()))?;
-    let public = sig::RsaPublicKeyComponents::<Vec<u8>>::from(pair.public());
-    Ok((public.n, public.e))
-}
-
-/// The modulus and exponent of a PKCS#1 `RSAPublicKey` (a DER sequence of
-/// two integers; ring reads such keys but does not hand out their parts).
-fn rsa_pub_components_from_public_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    fn invalid() -> Error {
-        ErrorKind::InvalidRsaKey("not a PKCS#1 RSA public key".into()).into()
-    }
-    /// One DER element of `tag`: its contents and what follows it.
-    fn element(input: &[u8], tag: u8) -> Result<(&[u8], &[u8])> {
-        let (&found, rest) = input.split_first().ok_or_else(invalid)?;
-        let (&first, rest) = rest.split_first().ok_or_else(invalid)?;
-        if found != tag {
-            return Err(invalid());
-        }
-        let (len, rest) = if first < 0x80 {
-            (usize::from(first), rest)
-        } else {
-            let octets = usize::from(first & 0x7f);
-            if octets == 0 || octets > 4 || rest.len() < octets {
-                return Err(invalid());
-            }
-            let len = rest[..octets].iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
-            (len, &rest[octets..])
-        };
-        if rest.len() < len {
-            return Err(invalid());
-        }
-        Ok(rest.split_at(len))
-    }
-    /// An unsigned integer without the zero octet DER puts before a high bit.
-    fn unsigned(int: &[u8]) -> Vec<u8> {
-        let skip = int.iter().take_while(|b| **b == 0).count().min(int.len().saturating_sub(1));
-        int[skip..].to_vec()
-    }
-    let (sequence, trailing) = element(der, 0x30)?;
-    let (n, rest) = element(sequence, 0x02)?;
-    let (e, rest) = element(rest, 0x02)?;
-    if !trailing.is_empty() || !rest.is_empty() || n.is_empty() || e.is_empty() {
-        return Err(invalid());
-    }
-    Ok((unsigned(n), unsigned(e)))
-}
-
-fn ec_pub_components_from_private_key(pkcs8: &[u8], alg: Algorithm) -> Result<(EllipticCurve, Vec<u8>, Vec<u8>)> {
-    let (signing, curve, half) = match alg {
-        Algorithm::ES256 => (&sig::ECDSA_P256_SHA256_FIXED_SIGNING, EllipticCurve::P256, 32),
-        Algorithm::ES384 => (&sig::ECDSA_P384_SHA384_FIXED_SIGNING, EllipticCurve::P384, 48),
-        _ => return Err(ErrorKind::InvalidEcdsaKey.into()),
-    };
-    let pair = sig::EcdsaKeyPair::from_pkcs8(signing, pkcs8, &SystemRandom::new())
-        .map_err(|_| Error::from(ErrorKind::InvalidEcdsaKey))?;
-    let point = pair.public_key().as_ref();
-    if point.len() != 1 + 2 * half || point[0] != 4 {
-        return Err(ErrorKind::InvalidEcdsaKey.into());
-    }
-    let (x, y) = point[1..].split_at(half);
-    Ok((curve, x.to_vec(), y.to_vec()))
-}
-
-fn ed_pub_components_from_private_key(pkcs8: &[u8], curve: &EllipticCurve) -> Result<Vec<u8>> {
-    match curve {
-        EllipticCurve::Ed25519 => Ok(sig::Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
-            .map_err(|_| Error::from(ErrorKind::InvalidEddsaKey))?
-            .public_key()
-            .as_ref()
-            .to_vec()),
-        _ => Err(ErrorKind::InvalidAlgorithm.into()),
-    }
-}
-
-fn compute_digest(data: &[u8], hash: ThumbprintHash) -> Result<Vec<u8>> {
-    let alg = match hash {
-        ThumbprintHash::SHA256 => &digest::SHA256,
-        ThumbprintHash::SHA384 => &digest::SHA384,
-        ThumbprintHash::SHA512 => &digest::SHA512,
-        other => return Err(ErrorKind::Provider(format!("no digest {other:?}")).into()),
-    };
-    Ok(digest::digest(alg, data).as_ref().to_vec())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine;
+    use ring::signature::KeyPair;
     use serde_json::{json, Value};
 
     const RSA_PEM: &[u8] = include_bytes!("../tests/data/sso/authority-rsa.pem");
@@ -411,58 +323,5 @@ mod tests {
         // (And the other way: an HMAC secret is no RSA key.)
         let secret = EncodingKey::from_secret(rsa.as_bytes()).unwrap();
         assert!(new_signer(&Algorithm::RS256, &secret).is_err());
-    }
-
-    #[test]
-    fn the_key_utilities_give_the_published_parts_of_a_key() {
-        install();
-        let rsa = EncodingKey::from_rsa_pem(RSA_PEM).unwrap();
-        let jwk: Value = serde_json::from_str(RSA_JWK).unwrap();
-        let (n, e) = rsa_pub_components_from_private_key(rsa.as_bytes()).unwrap();
-        assert_eq!(
-            (b64(&n), b64(&e)),
-            (jwk["n"].as_str().unwrap().to_string(), jwk["e"].as_str().unwrap().to_string())
-        );
-        let public = sig::RsaKeyPair::from_der(rsa.as_bytes()).unwrap().public().as_ref().to_vec();
-        assert_eq!(rsa_pub_components_from_public_key(&public).unwrap(), (n, e));
-        assert!(rsa_pub_components_from_public_key(&public[..public.len() - 1]).is_err());
-        assert!(rsa_pub_components_from_public_key(&[public.as_slice(), &[0]].concat()).is_err());
-
-        let rng = SystemRandom::new();
-        let pkcs8 = sig::EcdsaKeyPair::generate_pkcs8(&sig::ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
-        let point = sig::EcdsaKeyPair::from_pkcs8(&sig::ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap()
-            .public_key()
-            .as_ref()
-            .to_vec();
-        let (curve, x, y) = ec_pub_components_from_private_key(pkcs8.as_ref(), Algorithm::ES384).unwrap();
-        assert_eq!((curve, [x, y].concat()), (EllipticCurve::P384, point[1..].to_vec()));
-
-        assert_eq!(
-            b64(&compute_digest(b"abc", ThumbprintHash::SHA256).unwrap()),
-            "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
-        );
-        // (The thumbprint of a key set's RSA key, through the provider.)
-        let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_str(RSA_JWK).unwrap();
-        assert_eq!(jwk.thumbprint(ThumbprintHash::SHA256).unwrap().len(), 43);
-    }
-
-    #[test]
-    fn the_published_key_of_a_signing_key_checks_its_tokens() {
-        // (The key set entry the library makes of a signing key, through the
-        // key utilities: RSA and both ECDSA curves. The library makes an
-        // Ed25519 entry only of a key without its public half, which ring
-        // does not write, so that one is checked on its own below.)
-        install();
-        for alg in ALL.into_iter().filter(|a| matches!(a.family(), AlgorithmFamily::Rsa | AlgorithmFamily::Ec)) {
-            let (signing, _, _) = keys(alg);
-            let jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&signing, alg).unwrap();
-            let published = DecodingKey::from_jwk(&jwk).unwrap();
-            assert!(decodes(&encode(alg, &signing), alg, &published), "{alg:?}: its published key refused its token");
-        }
-        let pkcs8 = sig::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let public = sig::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap().public_key().as_ref().to_vec();
-        assert_eq!(ed_pub_components_from_private_key(pkcs8.as_ref(), &EllipticCurve::Ed25519).unwrap(), public);
-        assert!(ed_pub_components_from_private_key(pkcs8.as_ref(), &EllipticCurve::P256).is_err());
     }
 }
