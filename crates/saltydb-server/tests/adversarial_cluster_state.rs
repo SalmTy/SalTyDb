@@ -545,6 +545,18 @@ impl Raw {
         Raw(s)
     }
 
+    /// A connection that has told this release's wire version and heard
+    /// the node's, as every connection between nodes begins.
+    fn opened(port: u16) -> Raw {
+        let mut raw = Raw::connect(port);
+        let ours = saltydb_server::cluster::wire_opening();
+        raw.0.write_all(&ours).unwrap();
+        let mut theirs = [0u8; 8];
+        raw.0.read_exact(&mut theirs).expect("the node tells its wire version");
+        assert_eq!(theirs, ours, "the node speaks this release's wire version");
+        raw
+    }
+
     fn frame(msg: &Value) -> Vec<u8> {
         let mut buf = vec![0u8; 4];
         ciborium::into_writer(msg, &mut buf).unwrap();
@@ -600,7 +612,7 @@ impl Raw {
 
     /// A connection that has shown the secret, as node `node` would.
     fn admitted(port: u16, node: &str) -> Raw {
-        let mut raw = Raw::connect(port);
+        let mut raw = Raw::opened(port);
         let ours: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(port as u8)).collect();
         assert!(raw.send(&json!({ "Greet": { "node": node, "nonce": ours } })));
         let prove = raw.recv().unwrap().expect("the node answers a greeting");
@@ -2401,8 +2413,12 @@ fn garbage_on_the_peer_port_is_closed_and_the_nodes_go_on() {
         json!({ "Greet": { "node": "a" } }),
         json!({ "Greet": { "node": 5, "nonce": "x" } }),
     ];
+    // (Messages out of place: with no wire version before them, and after
+    // this release's.)
     for m in &out_of_place {
         payloads.push(("a message out of place", Raw::frame(m)));
+        let told = [&saltydb_server::cluster::wire_opening()[..], &Raw::frame(m)].concat();
+        payloads.push(("a message out of place after the wire version", told));
     }
     for port in &t.cl.peer_ports {
         for (what, bytes) in &payloads {
@@ -2414,6 +2430,46 @@ fn garbage_on_the_peer_port_is_closed_and_the_nodes_go_on() {
     }
     works(&n, "K0", 1.0);
     // And a node still takes a peer that knows the secret.
+    let mut raw = Raw::admitted(t.cl.peer_ports[1], "a");
+    assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
+    drop(n);
+    t.end();
+}
+
+/// Hazard: nodes of different releases reading each other's messages (a
+/// message that happens to decode, applied as another). Every connection
+/// tells a wire version first: one that tells a lower or a higher one
+/// than the node's is told the node's and closed, with no message of it
+/// read or answered; one that tells none (a release from before the wire
+/// version begins with a greeting) is closed with nothing sent. The
+/// cluster goes on, and a peer of the node's version is taken.
+#[test]
+fn a_peer_of_another_wire_version_is_told_the_nodes_and_closed() {
+    let t = three(1);
+    let n = t.refs();
+    let ours = saltydb_server::cluster::wire_opening();
+    let version = u32::from_le_bytes(ours[4..].try_into().unwrap());
+    let greeting = Raw::frame(&json!({ "Greet": { "node": "b", "nonce": vec![7u8; 32] } }));
+    let rest = |raw: &mut Raw| {
+        let mut heard = Vec::new();
+        let _ = raw.0.read_to_end(&mut heard);
+        heard
+    };
+    for port in &t.cl.peer_ports {
+        for other in [version - 1, version + 1, 0, u32::MAX] {
+            let began = Instant::now();
+            let mut raw = Raw::connect(*port);
+            raw.0.write_all(&[&ours[..4], &other.to_le_bytes()[..], &greeting[..]].concat()).unwrap();
+            let heard = rest(&mut raw);
+            assert_eq!(heard, ours, "wire version {other}: told the node's version and no more");
+            assert!(began.elapsed() < Duration::from_secs(4), "wire version {other}: {:?}", began.elapsed());
+        }
+        // (No wire version: the greeting of a release from before it.)
+        let mut raw = Raw::connect(*port);
+        raw.0.write_all(&greeting).unwrap();
+        assert_eq!(rest(&mut raw), Vec::<u8>::new(), "a greeting with no wire version is answered nothing");
+    }
+    works(&n, "K0", 1.0);
     let mut raw = Raw::admitted(t.cl.peer_ports[1], "a");
     assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
     drop(n);
@@ -2432,6 +2488,7 @@ fn a_greeting_that_never_ends_is_dropped_at_the_deadline() {
     let port = t.cl.peer_ports[0];
     let began = Instant::now();
     let mut half = Raw::connect(port);
+    half.0.write_all(&saltydb_server::cluster::wire_opening()).unwrap();
     half.0.write_all(&[200, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
     let mut silent = Raw::connect(port);
     let mut slow = Raw::connect(port);
@@ -2439,6 +2496,7 @@ fn a_greeting_that_never_ends_is_dropped_at_the_deadline() {
     let drip = std::thread::spawn(move || {
         let mut s = dripping;
         let greeting = Raw::frame(&json!({ "Greet": { "node": "b", "nonce": vec![7u8; 32] } }));
+        let greeting = [&saltydb_server::cluster::wire_opening()[..], &greeting].concat();
         for b in greeting.iter().cycle().take(40) {
             if s.write_all(&[*b]).is_err() {
                 return;
@@ -2475,7 +2533,7 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
     // What the node answers to a greeting, then to what is sent in place
     // of a right proof: never `Ok`, and no request is answered after it.
     let refused = |what: &str, node: &str, nonce: &[u8], second: &dyn Fn(&Value) -> Option<Value>| -> Option<Value> {
-        let mut raw = Raw::connect(port);
+        let mut raw = Raw::opened(port);
         assert!(raw.send(&json!({ "Greet": { "node": node, "nonce": nonce } })));
         let prove = raw.recv().unwrap_or(None);
         if let Some(p) = &prove {
@@ -2514,7 +2572,7 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
     // on a new one with the same greeting: the node's nonce is another.
     let recorded = std::cell::RefCell::new((Vec::new(), Vec::new()));
     {
-        let mut raw = Raw::connect(port);
+        let mut raw = Raw::opened(port);
         assert!(raw.send(&json!({ "Greet": { "node": "b", "nonce": nonce } })));
         let prove = raw.recv().unwrap().unwrap();
         let theirs = bytes_of(&prove["Prove"]["nonce"]);

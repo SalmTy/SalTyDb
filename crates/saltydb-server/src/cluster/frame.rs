@@ -204,15 +204,21 @@ pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> bool 
 /// told this node's (it says so in its event log, as this node does in
 /// its own) and nothing more is read of it as a message.
 pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours: u32) -> bool {
+    let from = |s: &Wire| s.peer_addr().map_or_else(|| "an unknown address".to_string(), |a| a.to_string());
+    // (The mark alone first: what begins otherwise is closed at once,
+    // not waited on for four bytes more.)
     let mut theirs = [0u8; 8];
-    if read_by(s, deadline, &mut theirs).is_err() {
+    if read_by(s, deadline, &mut theirs[..4]).is_err() {
         return false;
     }
-    let from = |s: &Wire| s.peer_addr().map_or_else(|| "an unknown address".to_string(), |a| a.to_string());
-    let Some(theirs) = version_of(&theirs) else {
+    if !marked(&theirs) {
         cluster.turned.away(Instant::now(), &from(s), None, ours);
         return false;
-    };
+    }
+    if read_by(s, deadline, &mut theirs[4..]).is_err() {
+        return false;
+    }
+    let Some(theirs) = version_of(&theirs) else { return false };
     if s.write_all(&opening(ours)).and_then(|()| s.flush()).is_err() {
         return false;
     }

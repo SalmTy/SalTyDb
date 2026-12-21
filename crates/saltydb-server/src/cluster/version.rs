@@ -37,10 +37,22 @@ pub(super) fn opening(version: u32) -> [u8; 8] {
     bytes
 }
 
+/// The first eight bytes of a connection between nodes of this release
+/// (tests that speak to a node's peer port by hand).
+#[cfg(feature = "test-support")]
+pub fn wire_opening() -> [u8; 8] {
+    opening(WIRE_VERSION)
+}
+
+/// Whether these bytes begin as an opening does.
+pub(super) fn marked(opening: &[u8; 8]) -> bool {
+    opening[..4] == MARK
+}
+
 /// The version an opening tells, when it is one.
 pub(super) fn version_of(opening: &[u8; 8]) -> Option<u32> {
-    let (mark, version) = opening.split_at(4);
-    (mark == MARK).then(|| u32::from_le_bytes([version[0], version[1], version[2], version[3]]))
+    let version = [opening[4], opening[5], opening[6], opening[7]];
+    marked(opening).then(|| u32::from_le_bytes(version))
 }
 
 /// What both nodes say of a connection between two versions.

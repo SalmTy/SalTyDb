@@ -283,6 +283,8 @@ use frame::*;
 pub use net::{Net, NetFactory};
 pub use serve::start;
 use serve::*;
+#[cfg(feature = "test-support")]
+pub use version::wire_opening;
 use version::*;
 pub use wire::WireError;
 use wire::*;
