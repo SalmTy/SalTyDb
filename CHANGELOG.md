@@ -6,6 +6,15 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Changed
+
+- Rules: the first read of a total under a rule that reads another cell of the same cube (a condition on it, several references) is quicker on cubes of four dimensions or fewer and on small cubes of more: the cells of the source are listed for the target by copying them whole with the target's element put in, not written out one at a time. Measured on first reads: 18 to 31% less for a condition or eight references over 480,000 cells of three dimensions and 96,000 of six; nothing on a product of two figures or on large cubes of many dimensions, which were already listed in place. The idea comes from [pull request 4](https://github.com/SalmTy/SalTyDb/pull/4) (its commit 6cd139e, by [@DarekDan](https://github.com/DarekDan)), written again here; the values carried with the listing and the indexed slots of that commit are not taken (wrong totals in two cases and more memory held for the first; no gain alone for the second).
+
+### Fixed
+
+- Rules: a reference that names a dimension twice (`['base', 'units']`, the last is read) over a large cube gave a wrong total: the element's place was put into the listing once for each naming, so another element was listed, or the next dimension's. The place is put in once.
+- Rules: the same reference, where the listing is made from merged runs, takes the dimension's elements once, not once for each naming.
+
 ## 0.9.0-beta.26
 
 **Before upgrading:** a data folder made by 0.9.0-beta.25 or earlier does not open with this version (log format 6, consensus folder format 4). Make the data folder again with this version.
