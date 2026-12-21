@@ -200,8 +200,7 @@ impl<'a> Evaluator<'a> {
             ("levels", V::Hier(h)) => match arg(0) {
                 Some(a) => match self.eval_scalar(a, ctx)? {
                     V::Num(n) => {
-                        let depths = self.h(h).depth_table(self.hiers[h as usize].dim.id_capacity());
-                        let deepest = depths.iter().copied().filter(|d| *d != u32::MAX).max().unwrap_or(0);
+                        let deepest = self.h(h).level_count().saturating_sub(1);
                         // (A level the hierarchy does not have is an error, as on the
                         // reference server.)
                         if n < 0.0 || n as u32 > deepest {
@@ -218,10 +217,7 @@ impl<'a> Evaluator<'a> {
                 },
                 None => V::Levels(h),
             },
-            ("count", V::Levels(h)) => {
-                let depths = self.h(h).depth_table(self.hiers[h as usize].dim.id_capacity());
-                V::Num(depths.iter().copied().filter(|d| *d != u32::MAX).max().map_or(0.0, |d| d as f64 + 1.0))
-            }
+            ("count", V::Levels(h)) => V::Num(f64::from(self.h(h).level_count())),
             // Runtime errors the reference server reports as the cell value.
             ("ordinal", V::Member(_)) => V::Str("ORDINAL: Object not a level (rte 160)".into()),
             ("membervalue", V::Member(_)) => V::Str("MEMBERVALUE: the member has no value of its own".into()),
@@ -394,7 +390,7 @@ impl<'a> Evaluator<'a> {
         if let MId::Element(e) = m.id {
             let dim = &self.hiers[m.h as usize].dim;
             match (dim.attribute(p).map(|a| a.kind), self.model.attribute(dim, p, e)?.as_deref()) {
-                (_, Some(AttrValue::Number(n))) => return Ok(crate::dimension::format_number(*n)),
+                (_, Some(AttrValue::Number(n))) => return Ok(crate::scalar::number_text(*n)),
                 (Some(crate::dimension::AttributeKind::Alias), None) => return Ok(self.member_name(m)),
                 (Some(crate::dimension::AttributeKind::Alias), Some(AttrValue::Text(t))) if t.is_empty() => {
                     return Ok(self.member_name(m))

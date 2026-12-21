@@ -2032,7 +2032,7 @@ fn validate_cells(
                     let text = match &cell.value {
                         CellValue::String(s) if model.trim_text => s.trim().to_string(),
                         CellValue::String(s) => s.clone(),
-                        CellValue::Number(n) => format_number(*n),
+                        CellValue::Number(n) => number_text(*n),
                     };
                     // Process security knows only READ and NONE (the reference server).
                     if read_or_none() && !matches!(text.trim().to_ascii_uppercase().as_str(), "" | "READ" | "NONE") {

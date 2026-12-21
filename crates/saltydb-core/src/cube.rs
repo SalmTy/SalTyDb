@@ -1792,27 +1792,15 @@ impl Cube {
                 store.for_each_number_in(region, |k, v| each(&mut w, k, v));
                 return vec![w];
             };
-            let cores = crate::numa::cores();
-            let busy = SCANNING.load(Ordering::Relaxed);
-            let threads = cores.saturating_sub(busy).clamp(MIN_SCAN_THREADS.min(cores), cores);
-            let tasks = base.scan_tasks(threads * 4, region);
-            let spanned: usize = tasks.iter().map(|t| t.cells()).sum();
-            let threads = threads.min(spanned / CELLS_PER_SCAN_THREAD);
-            if threads <= 1 || tasks.len() <= 2 {
+            let (tasks, busy) = scan_plan(base, region);
+            let Some(busy) = busy else {
                 let mut w = make();
                 for task in tasks {
                     base.scan_task(task, region, &mut |k, v| each(&mut w, k, v));
                 }
                 return vec![w];
-            }
-            SCANNING.fetch_add(threads, Ordering::Relaxed);
-            struct Done(usize);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    SCANNING.fetch_sub(self.0, Ordering::Relaxed);
-                }
-            }
-            let _done = Done(threads);
+            };
+            let threads = busy.0;
             let next = std::sync::atomic::AtomicUsize::new(0);
             crate::par::scope(|s| {
                 let workers: Vec<_> = (0..threads)

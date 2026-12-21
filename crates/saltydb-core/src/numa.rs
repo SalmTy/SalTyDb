@@ -124,12 +124,8 @@ fn parse_cpulist(s: &str) -> Vec<u32> {
 
 /// Pins the calling thread to the CPUs of a node. Best effort: returns
 /// `false` when the platform refuses or is unsupported.
-pub fn pin_current_thread(node: &NumaNode) -> bool {
-    pin_impl(node)
-}
-
 #[cfg(windows)]
-fn pin_impl(node: &NumaNode) -> bool {
+pub fn pin_current_thread(node: &NumaNode) -> bool {
     use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadGroupAffinity};
     let mask = node.cpus.iter().filter(|c| **c < usize::BITS).fold(0usize, |m, c| m | (1usize << c));
@@ -143,8 +139,10 @@ fn pin_impl(node: &NumaNode) -> bool {
     unsafe { SetThreadGroupAffinity(GetCurrentThread(), &aff, std::ptr::null_mut()) != 0 }
 }
 
+/// Pins the calling thread to the CPUs of a node. Best effort: returns
+/// `false` when the platform refuses.
 #[cfg(target_os = "linux")]
-fn pin_impl(node: &NumaNode) -> bool {
+pub fn pin_current_thread(node: &NumaNode) -> bool {
     // SAFETY: cpu_set_t is plain data; sched_setaffinity on the calling thread.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -155,8 +153,9 @@ fn pin_impl(node: &NumaNode) -> bool {
     }
 }
 
+/// Pinning a thread is not supported here.
 #[cfg(not(any(windows, target_os = "linux")))]
-fn pin_impl(_node: &NumaNode) -> bool {
+pub fn pin_current_thread(_node: &NumaNode) -> bool {
     false
 }
 

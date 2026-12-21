@@ -48,19 +48,24 @@ impl Cube {
     pub(crate) fn stored_now_of(&self, cells: &crate::store::Overlay) -> (Vec<f64>, Vec<String>) {
         #[cfg(test)]
         STORED_NOW_READS.with(|n| n.set(n.get() + cells.len() as u64));
-        let mut numbers = Vec::with_capacity(cells.len());
-        let mut keys = cells.numbers().map(|(k, _)| k).peekable();
-        while keys.peek().is_some() {
-            self.with_view(None, |v| numbers.extend(keys.by_ref().take(STORED_NOW_PART).map(|k| v.get_number(k))));
-        }
-        let mut texts = Vec::new();
-        let mut keys = cells.texts().map(|(k, _)| k).peekable();
-        while keys.peek().is_some() {
-            self.with_view(None, |v| {
-                texts.extend(keys.by_ref().take(STORED_NOW_PART).map(|k| v.get_text(k).to_string()))
-            });
-        }
+        let numbers = self.read_now_in_parts(cells.numbers().map(|(k, _)| k), |v, k| v.get_number(k));
+        let texts = self.read_now_in_parts(cells.texts().map(|(k, _)| k), |v, k| v.get_text(k).to_string());
         (numbers, texts)
+    }
+
+    /// What `read` makes of each of `keys` in the cells now, the cells'
+    /// lock taken once for each `STORED_NOW_PART` of them.
+    fn read_now_in_parts<'k, T>(
+        &self,
+        keys: impl Iterator<Item = &'k [ElementId]>,
+        read: impl Fn(&StoreView<'_>, &[ElementId]) -> T,
+    ) -> Vec<T> {
+        let mut out = Vec::with_capacity(keys.size_hint().0);
+        let mut keys = keys.peekable();
+        while keys.peek().is_some() {
+            self.with_view(None, |v| out.extend(keys.by_ref().take(STORED_NOW_PART).map(|k| read(v, k))));
+        }
+        out
     }
 
     /// Reads one cell. `dims` must be the cube's dimensions from the same
@@ -77,7 +82,7 @@ impl Cube {
         }
     }
 
-    pub(super) fn read_consolidated(
+    fn read_consolidated(
         &self,
         dims: &[Arc<Dimension>],
         coords: &[ElementId],
@@ -114,8 +119,7 @@ impl Cube {
                         self.lists_writes.store(true, Ordering::Relaxed);
                     }
                     if let Some(changed) = self.changes.lock().changed(version, state.1, LATEST_CHANGES) {
-                        let weights: Vec<LeafWeights> =
-                            dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
+                        let weights = leaf_weights_of(dims, coords);
                         let mut moved = 0.0;
                         for (k, old) in &changed {
                             let new = v.get_number(k);
@@ -220,12 +224,7 @@ impl Cube {
     /// read on several threads, each looking for a cell near the one
     /// before. `None` when there is one core to spare or less: a sparse
     /// grid of 100,000 leaves took 18 ms on one.
-    pub(super) fn leaves_on_threads(
-        &self,
-        at: Option<u64>,
-        dims: &[Arc<Dimension>],
-        coords: &[&[ElementId]],
-    ) -> Option<Vec<f64>> {
+    fn leaves_on_threads(&self, at: Option<u64>, dims: &[Arc<Dimension>], coords: &[&[ElementId]]) -> Option<Vec<f64>> {
         let busy = take_threads();
         let threads = busy.0.min(coords.len() / 8192);
         if threads < 2 {
@@ -255,12 +254,7 @@ impl Cube {
     /// the order of `coords` (zero for the other kinds of cell); `None`
     /// when the cells are not a grid worth scanning (consolidated cells
     /// among them, or a region holding far more cells than the grid).
-    pub(super) fn leaf_grid(
-        &self,
-        v: &StoreView<'_>,
-        dims: &[Arc<Dimension>],
-        coords: &[&[ElementId]],
-    ) -> Option<Vec<CellValue>> {
+    fn leaf_grid(&self, v: &StoreView<'_>, dims: &[Arc<Dimension>], coords: &[&[ElementId]]) -> Option<Vec<CellValue>> {
         let store = v.plain()?;
         let n = dims.len();
         // Distinct ids per position (each checked once); every coordinate
@@ -292,45 +286,14 @@ impl Cube {
         }
         let region: Vec<Option<Vec<ElementId>>> =
             per_pos.iter().zip(dims).map(|(ids, d)| (ids.len() * 2 < d.id_capacity()).then(|| ids.clone())).collect();
-        let tasks = {
-            let busy = crate::cube::take_threads();
-            let tasks = store.scan_tasks(busy.0 * 4, &region);
-            let spanned: usize = tasks.iter().map(|t| t.cells()).sum();
-            if spanned > coords.len() * 4 {
-                return None;
-            }
-            (tasks, busy)
-        };
-        let (tasks, busy) = tasks;
-        // Index of every id at every position, and the grid in mixed radix.
-        let index: Vec<Vec<u32>> = per_pos
-            .iter()
-            .zip(dims)
-            .map(|(ids, d)| {
-                let mut t = vec![u32::MAX; d.id_capacity()];
-                for (i, &e) in ids.iter().enumerate() {
-                    if let Some(slot) = t.get_mut(e as usize) {
-                        *slot = i as u32;
-                    }
-                }
-                t
-            })
-            .collect();
-        let mut strides = vec![1usize; n];
-        for p in (0..n.saturating_sub(1)).rev() {
-            strides[p] = strides[p + 1] * per_pos[p + 1].len();
+        let busy = take_threads();
+        let tasks = store.scan_tasks(busy.0 * 4, &region);
+        let spanned: usize = tasks.iter().map(|t| t.cells()).sum();
+        if spanned > coords.len() * 4 {
+            return None;
         }
-        let slot = |k: &[ElementId]| -> Option<usize> {
-            let mut at = 0usize;
-            for p in 0..n {
-                let i = *index[p].get(k[p] as usize)?;
-                if i == u32::MAX {
-                    return None;
-                }
-                at += i as usize * strides[p];
-            }
-            Some(at)
-        };
+        let index = GridIndex::new(&per_pos);
+        let slot = |k: &[ElementId]| index.slot(k);
         let grid: Vec<std::sync::atomic::AtomicU64> =
             (0..combos).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -445,7 +408,7 @@ impl Cube {
     /// Consolidations of many cells at version `state.1`: from a cached
     /// slice of the same cells, brought up to date with the cells changed
     /// since, or computed (and cached).
-    pub(super) fn slice_values(
+    fn slice_values(
         &self,
         v: &StoreView<'_>,
         dims: &[Arc<Dimension>],

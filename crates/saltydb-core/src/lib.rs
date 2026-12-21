@@ -111,12 +111,12 @@ pub fn on_new_stack<R>(size: usize, f: impl FnOnce() -> R) -> R {
 }
 
 /// Room a statement, a total or a part of a work keeps on the stack before
-/// it runs, and the piece added when there is less: as `STACK_ROOM`, larger
+/// it runs (`STACK_ROOM`), and the piece added when there is less: larger
 /// in an unoptimized build, whose frames are several times an optimized
 /// one's (256 KB there let a rule at the operator limit, done on a thread of
 /// a request's stack, run off it between two questions when the threads
 /// for the parts of a work were busy and its parts were done in place).
-pub(crate) const PART_ROOM: usize = if cfg!(debug_assertions) { 1024 * 1024 } else { 256 * 1024 };
+pub(crate) const PART_ROOM: usize = STACK_ROOM;
 pub(crate) const PART_PIECE: usize = if cfg!(debug_assertions) { 8 * 1024 * 1024 } else { 4 * 1024 * 1024 };
 
 /// Runs `f` with at least `room` bytes of stack: on a new piece of `size`

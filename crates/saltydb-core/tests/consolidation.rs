@@ -673,9 +673,10 @@ fn spreading_leaves_what_is_beneath_a_child_of_weight_zero() {
         let cube = model.cube("Pottery").unwrap();
         let at = id(&db, "Pottery", &["Heap", "Baked"]);
         let source = saltydb_core::spread::LocalSource(&model);
-        let cells = saltydb_core::spread::expand(&model, &source, cube, at, CellValue::String(command.into()), None)
-            .unwrap()
-            .writes;
+        let cells =
+            saltydb_core::spread::expand(&model, &source, cube, at, CellValue::String(command.into()), None, None)
+                .unwrap()
+                .writes;
         db.execute(vec![Op::WriteCells { cube: "Pottery".into(), cells }]).unwrap();
     };
     let read = || -> Vec<f64> {
@@ -1185,7 +1186,7 @@ fn a_spread_does_not_depend_on_how_the_cells_were_written() {
             let at = model.resolve(cube, &at.map(ElementSpec::new)).unwrap();
             let source = saltydb_core::spread::LocalSource(&model);
             let cells =
-                saltydb_core::spread::expand(&model, &source, cube, at, CellValue::String(command.into()), None)
+                saltydb_core::spread::expand(&model, &source, cube, at, CellValue::String(command.into()), None, None)
                     .unwrap()
                     .writes;
             assert!(!cells.is_empty());

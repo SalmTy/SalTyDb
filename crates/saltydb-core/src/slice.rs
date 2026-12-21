@@ -128,8 +128,15 @@ impl Slice {
     }
 
     /// The region as sorted ids per position (for region scans).
-    pub(crate) fn region_sorted(&self) -> Vec<Option<Vec<ElementId>>> {
-        self.ids.iter().map(|v| Some(v.clone())).collect()
+    pub(crate) fn region_sorted(&self) -> &[Vec<ElementId>] {
+        &self.ids
+    }
+
+    /// Gives the targets that repeat an earlier one its value.
+    fn fill_repeats(&self, values: &mut [crate::value::Sum]) {
+        for &(t, first) in &self.repeats {
+            values[t] = values[first];
+        }
     }
 
     /// The entries of a leaf at a position (empty: not a leaf of the slice).
@@ -143,14 +150,11 @@ impl Slice {
 
     /// An accumulator for the slice's cells.
     pub(crate) fn sums(&self) -> Sums<'_> {
-        let n = self.ids.len();
         Sums {
             slice: self,
             values: vec![crate::value::Sum::default(); self.count],
             moved: Vec::new(),
-            key: vec![0; n],
-            lists: Vec::with_capacity(n),
-            idx: vec![0; n],
+            scratch: Scratch::new(self.ids.len()),
         }
     }
 
@@ -182,9 +186,33 @@ pub(crate) struct Sums<'a> {
     /// Per cell, how much was added and taken away in all (only where kept
     /// sums are moved forward).
     moved: Vec<f64>,
+    scratch: Scratch<'a>,
+}
+
+/// What `each_target` works in, made once per accumulator.
+struct Scratch<'a> {
+    /// Per position, the requested element's index.
     key: Vec<u32>,
+    /// Per position, the leaf's entries.
     lists: Vec<&'a [(u32, f64)]>,
+    /// Per position, the entry the odometer over them is at.
     idx: Vec<usize>,
+}
+
+impl Scratch<'_> {
+    fn new(n: usize) -> Self {
+        Scratch { key: vec![0; n], lists: Vec::with_capacity(n), idx: vec![0; n] }
+    }
+}
+
+/// The requested cell of these per-position element indexes (`code`: its
+/// place in the grid), or `NONE`.
+#[inline(always)]
+fn target_at(slice: &Slice, code: usize, key: &[u32]) -> u32 {
+    match &slice.grid {
+        Some(g) => g[code],
+        None => slice.targets.get(key).map_or(NONE, |&t| t as u32),
+    }
 }
 
 /// Calls `f` with every requested cell a leaf rolls up to and the leaf's
@@ -193,9 +221,7 @@ pub(crate) struct Sums<'a> {
 #[inline(always)]
 fn each_target<'a>(
     slice: &'a Slice,
-    key: &mut [u32],
-    lists: &mut Vec<&'a [(u32, f64)]>,
-    idx: &mut [usize],
+    Scratch { key, lists, idx }: &mut Scratch<'a>,
     leaf: &[ElementId],
     value: f64,
     mut f: impl FnMut(usize, f64),
@@ -225,10 +251,7 @@ fn each_target<'a>(
             code += i as usize * slice.strides[p];
             key[p] = i;
         }
-        let t = match &slice.grid {
-            Some(g) => g[code],
-            None => slice.targets.get(&key[..]).map_or(NONE, |&t| t as u32),
-        };
+        let t = target_at(slice, code, key);
         if t != NONE {
             f(t as usize, w);
         }
@@ -247,10 +270,7 @@ fn each_target<'a>(
             }
             code += i as usize * slice.strides[p];
         }
-        let t = match &slice.grid {
-            Some(g) => g[code],
-            None => slice.targets.get(&key[..]).map_or(NONE, |&t| t as u32),
-        };
+        let t = target_at(slice, code, key);
         if t != NONE {
             f(t as usize, w);
         }
@@ -279,8 +299,8 @@ impl<'a> Sums<'a> {
     /// Adds a leaf's value into every requested cell it rolls up to.
     #[inline]
     pub(crate) fn add(&mut self, leaf: &[ElementId], value: f64) {
-        let Sums { slice, values, key, lists, idx, .. } = self;
-        each_target(slice, key, lists, idx, leaf, value, |t, w| values[t].add(w));
+        let Sums { slice, values, scratch, .. } = self;
+        each_target(slice, scratch, leaf, value, |t, w| values[t].add(w));
     }
 
     /// A leaf whose value changed, in sums made by [`Slice::moving`]: its
@@ -289,10 +309,10 @@ impl<'a> Sums<'a> {
     /// and what a large amount leaves behind when it goes is then not the
     /// sum of the cells that stayed.)
     pub(crate) fn change(&mut self, leaf: &[ElementId], new: f64, old: f64) {
-        let Sums { slice, values, moved, key, lists, idx } = self;
+        let Sums { slice, values, moved, scratch } = self;
         for term in [new, -old] {
             if term != 0.0 {
-                each_target(slice, key, lists, idx, leaf, term, |t, w| {
+                each_target(slice, scratch, leaf, term, |t, w| {
                     values[t].add(w);
                     moved[t] += w.abs();
                 });
@@ -303,9 +323,7 @@ impl<'a> Sums<'a> {
     /// The cells' sums with the digits they kept (to be added to others'
     /// or to be moved forward later).
     pub(crate) fn finish_sums(mut self) -> Vec<crate::value::Sum> {
-        for &(t, first) in &self.slice.repeats {
-            self.values[t] = self.values[first];
-        }
+        self.slice.fill_repeats(&mut self.values);
         self.values
     }
 
@@ -343,13 +361,10 @@ pub(crate) struct SharedSums<'a> {
 impl<'a> SharedSums<'a> {
     /// A thread's way into the sums.
     pub(crate) fn local(&'a self) -> LocalSums<'a> {
-        let n = self.slice.ids.len();
         LocalSums {
             shared: self,
             held: vec![Vec::new(); self.parts.len()],
-            key: vec![0; n],
-            lists: Vec::with_capacity(n),
-            idx: vec![0; n],
+            scratch: Scratch::new(self.slice.ids.len()),
         }
     }
 
@@ -362,9 +377,7 @@ impl<'a> SharedSums<'a> {
         for p in self.parts {
             values.extend(p.into_inner());
         }
-        for &(t, first) in &self.slice.repeats {
-            values[t] = values[first];
-        }
+        self.slice.fill_repeats(&mut values);
         values
     }
 }
@@ -375,18 +388,16 @@ pub(crate) struct LocalSums<'a> {
     shared: &'a SharedSums<'a>,
     /// Per part: (cell, term).
     held: Vec<Vec<(u32, f64)>>,
-    key: Vec<u32>,
-    lists: Vec<&'a [(u32, f64)]>,
-    idx: Vec<usize>,
+    scratch: Scratch<'a>,
 }
 
 impl LocalSums<'_> {
     /// Adds a leaf's value into every requested cell it rolls up to.
     #[inline]
     pub(crate) fn add(&mut self, leaf: &[ElementId], value: f64) {
-        let LocalSums { shared, held, key, lists, idx } = self;
+        let LocalSums { shared, held, scratch } = self;
         let stripe = shared.stripe;
-        each_target(shared.slice, key, lists, idx, leaf, value, |t, w| {
+        each_target(shared.slice, scratch, leaf, value, |t, w| {
             let s = t / stripe;
             let h = &mut held[s];
             if h.capacity() == 0 {
@@ -560,16 +571,10 @@ impl RecentChanges {
                 let i = self.free.pop().unwrap_or(self.cells.len() as u32);
                 self.index.insert_key(&key, i);
                 let cell = Written { key: Some(key), writes: Vec::new(), before: NO_CELL, after: NO_CELL };
-                let i = match (i as usize) < self.cells.len() {
-                    true => {
-                        self.cells[i as usize] = cell;
-                        i
-                    }
-                    false => {
-                        self.cells.push(cell);
-                        i
-                    }
-                };
+                match self.cells.get_mut(i as usize) {
+                    Some(free) => *free = cell,
+                    None => self.cells.push(cell),
+                }
                 self.link_last(i);
                 i
             }
@@ -632,8 +637,7 @@ impl RecentChanges {
         self.unasked += 1;
         if self.unasked > crate::cube::LATEST_CHANGES {
             self.unasked = 0;
-            self.clear();
-            self.covered_from = version;
+            self.reset(version);
             return false;
         }
         if self.writes >= crate::cube::LATEST_CHANGES {
@@ -920,9 +924,9 @@ impl Targets {
 pub(crate) struct SliceCache {
     slots: Vec<(Targets, u64, Slot)>,
     /// Grids of totals none of whose leaves a rule gives: the structure
-    /// they were found so under, their number, their cells end to end,
-    /// and the state of the data they were last asked for at.
-    stored: Vec<(u64, usize, Vec<ElementId>, u64)>,
+    /// they were found so under, their cells, and the state of the data
+    /// they were last asked for at.
+    stored: Vec<(u64, Targets, u64)>,
 }
 
 /// Grids remembered as read from the cube's own sums (see
@@ -964,7 +968,7 @@ impl SliceCache {
                 bytes += e.slice.as_ref().map_or(0, |s| std::mem::size_of::<Slice>() + s.bytes(arity));
             }
         }
-        bytes + self.stored.iter().map(|(_, _, cells, _)| vec(cells)).sum::<usize>()
+        bytes + self.stored.iter().map(|(_, cells, _)| cells.bytes()).sum::<usize>()
     }
 
     /// Leaf values and totals the kept slices hold.
@@ -990,19 +994,14 @@ impl SliceCache {
     }
 
     fn stored_at(&self, targets: &[&[ElementId]], structure: u64) -> Option<usize> {
-        self.stored.iter().position(|(s, n, flat, _)| {
-            *s == structure && *n == targets.len() && {
-                let arity = flat.len() / targets.len().max(1);
-                flat.chunks_exact(arity.max(1)).zip(targets).all(|(a, b)| a == *b)
-            }
-        })
+        self.stored.iter().position(|(s, cells, _)| *s == structure && cells.same(targets))
     }
 
     /// As [`Self::all_stored`], and whether the grid was asked for at this
     /// state of the data (`stamp`) before: `None` when it is not such a grid.
     pub(crate) fn stored_again(&mut self, targets: &[&[ElementId]], structure: u64, stamp: u64) -> Option<bool> {
         let i = self.stored_at(targets, structure)?;
-        Some(std::mem::replace(&mut self.stored[i].3, stamp) == stamp)
+        Some(std::mem::replace(&mut self.stored[i].2, stamp) == stamp)
     }
 
     /// Remembers that these cells are such totals.
@@ -1014,7 +1013,7 @@ impl SliceCache {
         if self.stored.len() >= STORED_GRIDS {
             self.stored.remove(0);
         }
-        self.stored.push((structure, targets.len(), targets.iter().flat_map(|t| t.iter().copied()).collect(), 0));
+        self.stored.push((structure, Targets::of(targets), 0));
     }
 
     /// A kept slice whose cells include all of these (same structure), with
@@ -1035,29 +1034,26 @@ impl SliceCache {
             let mapping: Option<Vec<usize>> = targets.iter().map(|x| at.get(x).copied()).collect();
             Some((i, mapping?))
         })?;
-        let slot = self.slots.remove(found);
-        let (cells, _, out) = slot.clone();
-        self.slots.push(slot);
+        let (cells, _, out) = self.touch(found).clone();
         Some((out, cells, mapping))
+    }
+
+    /// The kept slice at `i`, made the most recently used (the last).
+    fn touch(&mut self, i: usize) -> &(Targets, u64, Slot) {
+        let slot = self.slots.remove(i);
+        self.slots.push(slot);
+        &self.slots[self.slots.len() - 1]
     }
 
     /// The slot kept for exactly these cells, if any.
     pub(crate) fn exact(&mut self, targets: &[&[ElementId]], structure: u64) -> Option<Slot> {
         let i = self.slots.iter().position(|(t, s, _)| *s == structure && t.same(targets))?;
-        let slot = self.slots.remove(i);
-        let out = slot.2.clone();
-        self.slots.push(slot);
-        Some(out)
+        Some(self.touch(i).2.clone())
     }
 
     /// The slot for these cells (created empty when new).
     pub(crate) fn slot(&mut self, targets: &[&[ElementId]], structure: u64) -> Slot {
-        let found = self.slots.iter().position(|(t, s, _)| *s == structure && t.same(targets));
-        if let Some(i) = found {
-            // Most recently used last.
-            let slot = self.slots.remove(i);
-            let out = slot.2.clone();
-            self.slots.push(slot);
+        if let Some(out) = self.exact(targets, structure) {
             return out;
         }
         let slot: Slot = Default::default();

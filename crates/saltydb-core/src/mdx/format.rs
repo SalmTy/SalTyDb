@@ -9,7 +9,7 @@ pub fn format_number(n: f64, fmt: &str) -> String {
     }
     let f = fmt.trim();
     if f.is_empty() || f.eq_ignore_ascii_case("general") {
-        return crate::dimension::format_number(n);
+        return crate::scalar::number_text(n);
     }
     // The common plain formats ("0.00", "0", "0.0000"): one formatting.
     if let Some(decimals) = plain_decimals(f) {
@@ -253,7 +253,7 @@ impl Sections {
         }
         // A format without a place for the number still shows it.
         if !first.number {
-            return crate::dimension::format_number(n);
+            return crate::scalar::number_text(n);
         }
         if n == 0.0 {
             return self.list.get(2).unwrap_or(first).write(n, self.style, decimal, thousands).0;

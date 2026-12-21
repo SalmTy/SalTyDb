@@ -120,11 +120,7 @@ impl<T: Default> Striped<T> {
 
     /// Every stripe emptied.
     pub(crate) fn clear(&self) {
-        if let Some(all) = self.stripes.get() {
-            for s in all.iter() {
-                *s.0.write() = T::default();
-            }
-        }
+        self.each_mut(|s| *s = T::default());
     }
 }
 

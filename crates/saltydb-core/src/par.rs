@@ -76,24 +76,14 @@ impl Pool {
         }
         state.threads += 1;
         drop(state);
-        // (Handed over through a slot: a spawn that fails consumes what it
-        // was given, and the part is still to be done.)
-        let slot = Arc::new(Mutex::new(Some(job)));
-        let theirs = slot.clone();
-        let spawned = std::thread::Builder::new().name("saltydb-part".into()).spawn(move || {
-            let first = theirs.lock().take().expect("the thread's first part, taken once");
-            drop(theirs);
-            self.serve(first)
+        let spawned = spawn_or_return(job, |theirs| {
+            std::thread::Builder::new().name("saltydb-part".into()).spawn(move || {
+                let first = theirs.lock().take().expect("the thread's first part, taken once");
+                drop(theirs);
+                self.serve(first)
+            })
         });
-        match spawned {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                self.state.lock().threads -= 1;
-                static TOLD: std::sync::Once = std::sync::Once::new();
-                TOLD.call_once(|| tracing::warn!(error = %e, "no thread for a part of a work: done on the caller's"));
-                Err(slot.lock().take().expect("the part, not taken by a thread never started"))
-            }
-        }
+        spawned.map(drop).inspect_err(|_| self.state.lock().threads -= 1)
     }
 
     /// A thread of the pool: its first part, then those handed to it, until
@@ -268,22 +258,29 @@ where
     T: Send + 'scope,
     F: FnOnce() -> T + Send + 'scope,
 {
-    let slot = Arc::new(Mutex::new(Some(f)));
-    let theirs = slot.clone();
     let carried = crate::context::Carried::capture();
-    let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
-        let f = theirs.lock().take().expect("the part's work, taken once");
-        carried.run(f)
+    let spawned = spawn_or_return(f, |theirs| {
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            let f = theirs.lock().take().expect("the part's work, taken once");
+            carried.run(f)
+        })
     });
     match spawned {
         Ok(h) => Threaded::Spawned(h),
-        Err(e) => {
-            static TOLD: std::sync::Once = std::sync::Once::new();
-            TOLD.call_once(|| tracing::warn!(error = %e, "no thread for a part of a work: done on the caller's"));
-            let f = slot.lock().take().expect("the part's work, not taken by a thread never started");
-            Threaded::Done(f())
-        }
+        Err(f) => Threaded::Done(f()),
     }
+}
+
+/// Starts a thread with `spawn`, `work` handed to it through a slot (a
+/// spawn that fails consumes what it was given, and the work is still to be
+/// done): the work back when the system gives no thread (told once).
+fn spawn_or_return<W, H>(work: W, spawn: impl FnOnce(Arc<Mutex<Option<W>>>) -> std::io::Result<H>) -> Result<H, W> {
+    let slot = Arc::new(Mutex::new(Some(work)));
+    spawn(slot.clone()).map_err(|e| {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| tracing::warn!(error = %e, "no thread for a part of a work: done on the caller's"));
+        slot.lock().take().expect("the work, not taken by a thread never started")
+    })
 }
 
 #[cfg(test)]

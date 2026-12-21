@@ -29,9 +29,10 @@ use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cube::{CellKind, Cube};
-use crate::dimension::{format_number, AttrValue, AttributeKind, Dimension, ElementId, ElementType};
+use crate::dimension::{AttrValue, AttributeKind, Dimension, ElementId, ElementType};
 use crate::model::Model;
 use crate::name::NameKey;
+use crate::scalar::number_text;
 use crate::value::CellValue;
 use crate::{Error, Result};
 

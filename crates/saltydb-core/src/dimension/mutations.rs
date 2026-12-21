@@ -222,6 +222,10 @@ impl Dimension {
         ids
     }
 
+    pub(super) fn hierarchy_at_mut(&mut self, at: usize) -> &mut Hierarchy {
+        self.hierarchies.get_index_mut(at).expect("a place among the hierarchies").1
+    }
+
     pub(super) fn leaves_hierarchy_mut(&mut self) -> Option<&mut Hierarchy> {
         self.hierarchies.iter_mut().find(|(k, _)| is_leaves_key(k)).map(|(_, h)| h)
     }
@@ -277,7 +281,7 @@ impl Dimension {
         if !weight.is_finite() {
             return Err(Error::invalid("edge weight must be finite"));
         }
-        self.editable_hierarchy(hierarchy)?;
+        let at = self.editable_hierarchy(hierarchy)?;
         let p = self.lookup(hierarchy, parent)?;
         let c = self.lookup(hierarchy, child)?;
         let hkey = NameKey::new(hierarchy);
@@ -300,7 +304,7 @@ impl Dimension {
             }
         }
         {
-            let h = self.hierarchies.get_mut(&hkey).expect("checked");
+            let h = self.hierarchy_at_mut(at);
             if h.is_ancestor(c, p) {
                 return Err(Error::Cycle { parent: pname.to_string(), child: cname.to_string() });
             }
@@ -337,11 +341,11 @@ impl Dimension {
         if !weight.is_finite() {
             return Err(Error::invalid("edge weight must be finite"));
         }
-        self.editable_hierarchy(hierarchy)?;
+        let at = self.editable_hierarchy(hierarchy)?;
         let p = self.lookup(hierarchy, parent)?;
         let c = self.lookup(hierarchy, child)?;
-        let h = self.editable_hierarchy(hierarchy)?;
-        let slot = h
+        let slot = self
+            .hierarchy_at_mut(at)
             .children
             .get_mut(&p)
             .and_then(|kids| Arc::make_mut(kids).iter_mut().find(|(k, _)| *k == c))
@@ -360,15 +364,15 @@ impl Dimension {
         let names: Vec<NameKey> = self.pool.iter().map(|e| NameKey::new(&e.name)).collect();
         let hnames: Vec<NameKey> = self.hierarchies.keys().cloned().collect();
         for hk in hnames {
+            let h = &self.hierarchies[&hk];
+            if h.is_leaves() {
+                continue;
+            }
             let levels: FxHashMap<ElementId, u32> = {
-                let h = &self.hierarchies[&hk];
                 let levels = self.levels(h);
                 h.members().map(|id| (id, levels.of(id))).collect()
             };
             let h = self.hierarchies.get_mut(&hk).expect("listed");
-            if h.is_leaves() {
-                continue;
-            }
             if components.eq_ignore_ascii_case("ByName") {
                 let with_children: Vec<ElementId> = h.children.iter().map(|(p, _)| *p).collect();
                 for p in with_children {
@@ -424,8 +428,6 @@ impl Dimension {
                 _ => {}
             }
             h.members = members.into_iter().collect();
-            h.places_cache = std::sync::OnceLock::new();
-            h.leaf_cache.write().clear();
         }
     }
 
@@ -436,7 +438,8 @@ impl Dimension {
         level_names: &[String],
         default_member: Option<&str>,
     ) -> Result<()> {
-        let h = self.editable_hierarchy(hierarchy)?;
+        let at = self.editable_hierarchy(hierarchy)?;
+        let h = self.hierarchy_at_mut(at);
         h.level_names = level_names.to_vec();
         while h.level_names.last().is_some_and(String::is_empty) {
             h.level_names.pop();
@@ -457,11 +460,10 @@ impl Dimension {
                 first.push(id);
             }
         }
-        let h = self.editable_hierarchy(hierarchy)?;
+        let at = self.editable_hierarchy(hierarchy)?;
+        let h = self.hierarchy_at_mut(at);
         let rest: Vec<ElementId> = h.members.iter().copied().filter(|id| !named.contains(id)).collect();
         h.members = first.into_iter().chain(rest).collect();
-        h.places_cache = std::sync::OnceLock::new();
-        h.leaf_cache.write().clear();
         Ok(())
     }
 
@@ -510,17 +512,15 @@ impl Dimension {
         }
         debug_assert_eq!(order.len(), members.len());
         h.members = order.into_iter().collect();
-        h.places_cache = std::sync::OnceLock::new();
-        h.leaf_cache.write().clear();
         Ok(())
     }
 
     pub fn remove_edge(&mut self, hierarchy: &str, parent: &str, child: &str) -> Result<()> {
         self.forget();
-        self.editable_hierarchy(hierarchy)?;
+        let at = self.editable_hierarchy(hierarchy)?;
         let p = self.lookup(hierarchy, parent)?;
         let c = self.lookup(hierarchy, child)?;
-        let h = self.editable_hierarchy(hierarchy)?;
+        let h = self.hierarchy_at_mut(at);
         let found = match h.children.get_mut(&p) {
             Some(kids) => {
                 let kids = Arc::make_mut(kids);

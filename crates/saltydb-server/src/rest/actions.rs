@@ -661,7 +661,7 @@ impl<'a> CellUpdates<'a> {
         }
         spread_capabilities(model, cube, &at, &value)?;
         let target = self.picklists.then(|| at.clone());
-        let e = saltydb_core::spread::expand_with(
+        let e = saltydb_core::spread::expand(
             model,
             &*spread_source(self.db, model),
             cube,
@@ -700,6 +700,7 @@ impl<'a> CellUpdates<'a> {
             first,
             value,
             self.holds.as_deref(),
+            None,
         )?;
         check_picklist(model, cube, target, &e.writes)?;
         self.spread |= code && e.writes.len() > 1;

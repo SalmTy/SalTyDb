@@ -12,8 +12,15 @@ fn spread_at(db: &Database, at: &[&str], command: &str, user: Option<&str>) -> s
     let c = model.cube("C").unwrap();
     let holds = user.and_then(|u| model.holds(u, "C").cloned());
     let coords = ids(db, "C", at);
-    let x =
-        spread::expand(&model, &LocalSource(&model), c, coords, CellValue::String(command.into()), holds.as_deref())?;
+    let x = spread::expand(
+        &model,
+        &LocalSource(&model),
+        c,
+        coords,
+        CellValue::String(command.into()),
+        holds.as_deref(),
+        None,
+    )?;
     match x.holds {
         Some(change) => {
             db.execute(vec![Op::SetHolds { user: user.unwrap_or("ann").into(), cube: "C".into(), change }])?;
@@ -131,7 +138,7 @@ fn a_spread_in_a_second_hierarchy() {
     let model = db.model();
     let c = model.cube("C").unwrap();
     let at = model.resolve(c, &specs(&["Alt::X", "v"])).unwrap();
-    let x = spread::expand(&model, &LocalSource(&model), c, at, CellValue::String("P40".into()), None).unwrap();
+    let x = spread::expand(&model, &LocalSource(&model), c, at, CellValue::String("P40".into()), None, None).unwrap();
     db.execute(vec![Op::WriteCells { cube: "C".into(), cells: x.writes }]).unwrap();
     assert_eq!(row(&db, "v"), [1.0, 10.0, 30.0]);
 }

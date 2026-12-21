@@ -190,8 +190,8 @@ pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellVal
     })
 }
 
+/// The list of a definition (trimmed).
 fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<String>> {
-    let def = def.trim();
     if def.is_empty() {
         return None;
     }

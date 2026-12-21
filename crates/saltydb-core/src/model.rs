@@ -522,14 +522,14 @@ impl Model {
         Ok(dims)
     }
 
-    /// User cubes that use a dimension (attribute control cubes excluded).
+    /// User cubes that use a dimension (attribute control cubes excluded),
+    /// with the dimension's position.
     pub fn user_cubes_using(&self, dimension: &str) -> Vec<(Arc<Cube>, usize)> {
-        self.cubes_using(dimension).into_iter().filter(|(c, _)| c.attribute_dimension().is_none()).collect()
-    }
-
-    /// Cubes that use a dimension, with the dimension's position.
-    pub fn cubes_using(&self, dimension: &str) -> Vec<(Arc<Cube>, usize)> {
-        self.cubes.values().filter_map(|c| c.dimension_position(dimension).map(|p| (c.clone(), p))).collect()
+        self.cubes
+            .values()
+            .filter(|c| c.attribute_dimension().is_none())
+            .filter_map(|c| c.dimension_position(dimension).map(|p| (c.clone(), p)))
+            .collect()
     }
 
     /// Reads a cell addressed by element ids.
@@ -540,73 +540,27 @@ impl Model {
     /// Reads many cells of a cube at once (consolidations computed together
     /// as a slice).
     pub fn read_many(&self, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
+        if cube.attribute_dimension().is_some() && self.compiled_attribute_rules(cube).is_some() {
+            return coords.iter().map(|c| self.read_cell(cube, c)).collect();
+        }
+        let Some(compiled) = self.compiled_rules(cube) else { return self.read_many_plain(cube, coords) };
         let dims = self.cube_dims(cube)?;
         for c in coords {
-            if c.len() != dims.len() {
-                return Err(Error::WrongArity { expected: dims.len(), got: c.len() });
-            }
-            for (d, &e) in dims.iter().zip(c.iter()) {
-                if d.element(e).is_none() {
-                    return Err(Error::not_found("Element", format!("#{e}")));
-                }
-            }
+            check_coords(&dims, c)?;
         }
-        if cube.attribute_dimension().is_some() {
-            if self.compiled_attribute_rules(cube).is_some() {
-                return coords.iter().map(|c| self.read_cell(cube, c)).collect();
-            }
-            // Straight from the attribute store, an attribute's name and
-            // kind found once for the cells of it that follow one another
-            // (each cell looked the cube's rules and dimensions up again
-            // and was checked a second time).
-            let mut last: Option<(ElementId, &str, Option<AttributeKind>)> = None;
-            return Ok(coords
-                .iter()
-                .map(|c| {
-                    let (attr, kind) = match last {
-                        Some((id, attr, kind)) if id == c[1] => (attr, kind),
-                        _ => {
-                            let attr = dims[1].element_name(c[1]);
-                            let kind = dims[0].attribute(attr).map(|a| a.kind);
-                            last = Some((c[1], attr, kind));
-                            (attr, kind)
-                        }
-                    };
-                    attribute_cell(kind, dims[0].attribute_value(attr, c[0]))
-                })
-                .collect());
-        }
-        if let Some(compiled) = self.compiled_rules(cube) {
-            let c = compiled.as_ref().as_ref().expect("filtered to compiled rules");
-            return crate::rules::read_many(self, cube, c, &dims, coords);
-        }
-        Ok(cube.read_many(&dims, coords, crate::model::structure_stamp(&dims)))
+        let c = compiled.as_ref().as_ref().expect("filtered to compiled rules");
+        crate::rules::read_many(self, cube, c, &dims, coords)
     }
 
     /// Reads a cell and reports whether a rule calculated it.
     pub fn read_cell_ex(&self, cube: &Cube, coords: &[ElementId]) -> Result<(CellValue, bool)> {
-        if cube.attribute_dimension().is_none() {
-            if let Some(compiled) = self.compiled_rules(cube) {
-                // The stored value is read only if no rule gives the cell's.
-                let dims = self.cube_dims(cube)?;
-                if coords.len() != dims.len() {
-                    return Err(Error::WrongArity { expected: dims.len(), got: coords.len() });
-                }
-                if let Some((_, &c)) = dims.iter().zip(coords).find(|(d, c)| d.element(**c).is_none()) {
-                    return Err(Error::not_found("Element", format!("#{c}")));
-                }
-                let c = compiled.as_ref().as_ref().expect("filtered to compiled rules");
-                return crate::rules::read(self, cube, c, &dims, coords);
-            }
-        } else if let Some(compiled) = self.compiled_attribute_rules(cube) {
-            let dims = self.cube_dims(cube)?;
-            if coords.len() != dims.len() {
-                return Err(Error::WrongArity { expected: dims.len(), got: coords.len() });
-            }
-            let c = compiled.as_ref().as_ref().expect("filtered to compiled rules");
-            return crate::rules::read(self, cube, c, &dims, coords);
-        }
-        Ok((self.read_cell_plain(cube, coords)?, false))
+        let compiled = self.compiled_rules(cube).or_else(|| self.compiled_attribute_rules(cube));
+        let Some(compiled) = compiled else { return Ok((self.read_cell_plain(cube, coords)?, false)) };
+        // The stored value is read only if no rule gives the cell's.
+        let dims = self.cube_dims(cube)?;
+        check_coords(&dims, coords)?;
+        let c = compiled.as_ref().as_ref().expect("filtered to compiled rules");
+        crate::rules::read(self, cube, c, &dims, coords)
     }
 
     /// Whether a rule calculates a cell (such cells cannot be written).
@@ -632,14 +586,7 @@ impl Model {
     /// sum of the stored cells beneath it.
     pub fn read_cell_plain(&self, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         let dims = self.cube_dims(cube)?;
-        if coords.len() != dims.len() {
-            return Err(Error::WrongArity { expected: dims.len(), got: coords.len() });
-        }
-        for (d, &c) in dims.iter().zip(coords) {
-            if d.element(c).is_none() {
-                return Err(Error::not_found("Element", format!("#{c}")));
-            }
-        }
+        check_coords(&dims, coords)?;
         if cube.attribute_dimension().is_some() {
             // Attribute cubes read the attribute store directly; there is no
             // consolidation in attribute cubes.
@@ -655,17 +602,31 @@ impl Model {
     /// [`Model::read_cell_plain`] for many cells of a cube: the totals
     /// worked out together as a slice.
     pub fn read_many_plain(&self, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
-        if cube.attribute_dimension().is_some() {
-            return coords.iter().map(|c| self.read_cell_plain(cube, c)).collect();
-        }
         let dims = self.cube_dims(cube)?;
         for c in coords {
-            if c.len() != dims.len() {
-                return Err(Error::WrongArity { expected: dims.len(), got: c.len() });
-            }
-            if let Some((_, &e)) = dims.iter().zip(c.iter()).find(|(d, e)| d.element(**e).is_none()) {
-                return Err(Error::not_found("Element", format!("#{e}")));
-            }
+            check_coords(&dims, c)?;
+        }
+        if cube.attribute_dimension().is_some() {
+            // Straight from the attribute store, an attribute's name and
+            // kind found once for the cells of it that follow one another
+            // (each cell looked the cube's rules and dimensions up again
+            // and was checked a second time).
+            let mut last: Option<(ElementId, &str, Option<AttributeKind>)> = None;
+            return Ok(coords
+                .iter()
+                .map(|c| {
+                    let (attr, kind) = match last {
+                        Some((id, attr, kind)) if id == c[1] => (attr, kind),
+                        _ => {
+                            let attr = dims[1].element_name(c[1]);
+                            let kind = dims[0].attribute(attr).map(|a| a.kind);
+                            last = Some((c[1], attr, kind));
+                            (attr, kind)
+                        }
+                    };
+                    attribute_cell(kind, dims[0].attribute_value(attr, c[0]))
+                })
+                .collect());
         }
         Ok(cube.read_many(&dims, coords, structure_stamp(&dims)))
     }
@@ -686,6 +647,18 @@ impl Model {
                 }
             })
             .collect()
+    }
+}
+
+/// Refuses an address of the wrong length, or naming an element id its
+/// dimension does not have.
+fn check_coords(dims: &[Arc<Dimension>], coords: &[ElementId]) -> Result<()> {
+    if coords.len() != dims.len() {
+        return Err(Error::WrongArity { expected: dims.len(), got: coords.len() });
+    }
+    match dims.iter().zip(coords).find(|(d, c)| d.element(**c).is_none()) {
+        Some((_, c)) => Err(Error::not_found("Element", format!("#{c}"))),
+        None => Ok(()),
     }
 }
 

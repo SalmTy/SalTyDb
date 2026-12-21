@@ -285,7 +285,7 @@ fn leaf_expansion_with_weights() {
     // Jan appears via Q1 (+1) and directly (-1) => 0.
     assert_eq!(w.iter().find(|(e, _)| *e == jan).unwrap().1, 0.0);
     assert_eq!(w.len(), 3);
-    assert_eq!(d.default_hierarchy().unwrap().level(net), 2);
+    assert_eq!(d.element_level(d.default_hierarchy().unwrap(), net), 2);
 }
 
 #[test]

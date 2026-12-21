@@ -253,7 +253,7 @@ pub fn apply_holds(dims: &[Arc<Dimension>], holds: &mut Holds, change: &HoldChan
         }
         match change.action {
             HoldAction::Hold => {
-                for leaf in leaf_tuples(dims, cell)? {
+                for (leaf, _) in weighted_leaf_tuples(dims, cell)? {
                     holds.leaves.insert(leaf);
                 }
             }
@@ -287,14 +287,15 @@ fn beneath(dims: &[Arc<Dimension>], outer: &[ElementId], inner: &[ElementId]) ->
     })
 }
 
-/// Every leaf tuple beneath a cell (string leaves excluded).
-fn leaf_tuples(dims: &[Arc<Dimension>], cell: &[ElementId]) -> Result<Vec<Vec<ElementId>>> {
+/// Every leaf tuple beneath a cell (string leaves excluded), with its
+/// weight in the cell; refused beyond `MAX_EQUAL_LEAVES`.
+fn weighted_leaf_tuples(dims: &[Arc<Dimension>], cell: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>> {
     let weights: Vec<Vec<(ElementId, f64)>> = dims.iter().zip(cell).map(|(d, &c)| d.leaf_weights(c).to_vec()).collect();
     let count = weights.iter().fold(1u128, |a, w| a.saturating_mul(w.len() as u128));
     if count > MAX_EQUAL_LEAVES {
         return Err(spread_failed());
     }
-    Ok(product(&weights).into_iter().map(|(k, _)| k).collect())
+    Ok(product(&weights))
 }
 
 /// Cross product of weighted leaf lists: (tuple, combined weight).
@@ -380,12 +381,7 @@ impl SpreadSource for LocalSource<'_> {
 
 /// Non-empty stored numeric leaves beneath a cell, from the local store.
 pub fn stored_leaves(model: &Model, cube: &Cube, under: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>> {
-    let dims = model.cube_dimensions(cube)?;
-    if under.len() != dims.len() {
-        return Err(Error::WrongArity { expected: dims.len(), got: under.len() });
-    }
-    known(&dims, under)?;
-    Ok(scan_region(cube, &leaf_region(&dims, under)))
+    Ok(stored_leaves_many(model, cube, &[under])?.pop().expect("one list a cell"))
 }
 
 /// Every element of a place one its dimension has (a place asked for by a
@@ -451,6 +447,9 @@ pub fn stored_leaves_many(
         known(&dims, u)?;
     }
     let regions: Vec<Vec<Vec<ElementId>>> = unders.iter().map(|u| leaf_region(&dims, u)).collect();
+    if regions.len() < 2 {
+        return Ok(regions.iter().map(|r| scan_region(cube, r)).collect());
+    }
     let size = |r: &[Vec<ElementId>]| r.iter().fold(1u128, |a, ids| a.saturating_mul(ids.len() as u128));
     let mut union: Vec<Vec<ElementId>> = vec![Vec::new(); dims.len()];
     for r in &regions {
@@ -463,7 +462,7 @@ pub fn stored_leaves_many(
         u.dedup();
     }
     let apart = regions.iter().fold(0u128, |a, r| a.saturating_add(size(r)));
-    if regions.len() < 2 || size(&union) > apart {
+    if size(&union) > apart {
         return Ok(regions.iter().map(|r| scan_region(cube, r)).collect());
     }
     let mut lists = vec![Vec::new(); regions.len()];
@@ -533,21 +532,24 @@ struct Ctx<'a> {
 
 type HeldLeaves = std::cell::RefCell<FxHashMap<Vec<ElementId>, std::rc::Rc<Vec<(Vec<ElementId>, f64)>>>>;
 
-/// Turns a value written to a cell into leaf writes (spreading commands on
-/// numeric cells; everything else is written as is) or a hold change.
-pub fn expand(
-    model: &Model,
-    src: &dyn SpreadSource,
-    cube: &Cube,
-    coords: Vec<ElementId>,
-    value: CellValue,
-    holds: Option<&Holds>,
-) -> Result<Expansion> {
-    expand_with(model, src, cube, coords, value, holds, None)
+impl<'a> Ctx<'a> {
+    fn new(model: &'a Model, src: &'a dyn SpreadSource, cube: &'a Cube, holds: Option<&'a Holds>) -> Result<Self> {
+        Ok(Ctx {
+            model,
+            src,
+            cube,
+            dims: model.cube_dims(cube)?,
+            holds: holds.filter(|h| !h.is_empty()),
+            held_leaves: Default::default(),
+            listed: Default::default(),
+        })
+    }
 }
 
-/// [`expand`] with the reference cell of a relative spread.
-pub fn expand_with(
+/// Turns a value written to a cell into leaf writes (spreading commands on
+/// numeric cells; everything else is written as is) or a hold change;
+/// `reference`: the reference cell of a relative spread.
+pub fn expand(
     model: &Model,
     src: &dyn SpreadSource,
     cube: &Cube,
@@ -556,20 +558,11 @@ pub fn expand_with(
     holds: Option<&Holds>,
     reference: Option<&Reference>,
 ) -> Result<Expansion> {
-    let dims = model.cube_dims(cube)?;
-    if coords.len() != dims.len() {
+    let ctx = Ctx::new(model, src, cube, holds)?;
+    if coords.len() != ctx.dims.len() {
         return Ok(Expansion::writes(vec![CellWrite { coords, value }])); // reported by validation
     }
-    let kind = Cube::classify(&dims, &coords);
-    let ctx = Ctx {
-        model,
-        src,
-        cube,
-        dims,
-        holds: holds.filter(|h| !h.is_empty()),
-        held_leaves: Default::default(),
-        listed: Default::default(),
-    };
+    let kind = Cube::classify(&ctx.dims, &coords);
     let text = match &value {
         CellValue::String(t) if kind != CellKind::String => t.clone(),
         CellValue::Number(n) if kind == CellKind::Numeric => return Ok(Expansion::writes(ctx.leaf(coords, *n)?)),
@@ -612,20 +605,20 @@ pub fn expand_with(
             Code::Clear => 0.0,
             _ => return Err(not_updatable()),
         };
-        return Ok(Expansion::writes(ctx.leaf(coords, ctx.modified(cmd, current, v))?));
+        return Ok(Expansion::writes(ctx.leaf(coords, modified(cmd, current, v))?));
     }
     let current = src.value(cube, &coords)?;
     let spread = match cmd.code {
         Code::Clear => Spread::Clear,
-        Code::Percent => Spread::Total(ctx.modified(cmd, current, current * (cmd.a / 100.0)), false),
+        Code::Percent => Spread::Total(modified(cmd, current, current * (cmd.a / 100.0)), false),
         Code::RepeatLeaves => Spread::Repeat(cmd.a, cmd.modifier),
-        Code::Proportional => Spread::Total(ctx.modified(cmd, current, cmd.a), true),
+        Code::Proportional => Spread::Total(modified(cmd, current, cmd.a), true),
         Code::Equal | Code::Repeat | Code::StraightLine | Code::Growth => {
-            Spread::Total(ctx.modified(cmd, current, cmd.a), false)
+            Spread::Total(modified(cmd, current, cmd.a), false)
         }
         Code::EqualLeaves => Spread::EqualFilled(cmd.a, cmd.modifier),
         Code::RelativeProportional => match reference {
-            None => Spread::Total(ctx.modified(cmd, current, cmd.a), false),
+            None => Spread::Total(modified(cmd, current, cmd.a), false),
             Some(r) => return Ok(Expansion::writes(ctx.relative(&coords, r, cmd)?)),
         },
         _ => return Err(not_updatable()),
@@ -636,11 +629,15 @@ pub fn expand_with(
 /// Whether `value` written to a non-string cell parses as a directional
 /// spreading command (so the cellset's 2D page grid is required).
 pub fn needs_grid(cell_is_string: bool, value: &CellValue) -> bool {
+    matches!(grid_command(cell_is_string, value), Some(Ok(c)) if c.dirs.any())
+}
+
+/// The spreading command `value` written to a cell of a grid is, if it is
+/// one (not a number, and no commas: those part a number's thousands).
+fn grid_command(cell_is_string: bool, value: &CellValue) -> Option<Result<Command>> {
     match value {
-        CellValue::String(t) if !cell_is_string && !t.trim().is_empty() && !t.contains(',') => {
-            matches!(parse(t), Some(Ok(c)) if c.dirs.any())
-        }
-        _ => false,
+        CellValue::String(t) if !cell_is_string && !t.trim().is_empty() && !t.contains(',') => parse(t),
+        _ => None,
     }
 }
 
@@ -657,28 +654,15 @@ pub fn expand_grid(
     holds: Option<&Holds>,
 ) -> Result<Expansion> {
     let cell = &grid.cells[origin];
-    let cmd = match &value {
-        CellValue::String(t) if !cell.string && !t.trim().is_empty() && !t.contains(',') => parse(t),
-        _ => None,
-    };
-    let cmd = match cmd {
+    let cmd = match grid_command(cell.string, &value) {
         Some(Ok(c)) if c.dirs.any() => c,
         Some(Err(e)) => return Err(e),
         _ => {
             let coords = cell.coords.clone().ok_or_else(spread_failed)?;
-            return expand(model, src, cube, coords, value, holds);
+            return expand(model, src, cube, coords, value, holds, None);
         }
     };
-    let dims = model.cube_dims(cube)?;
-    let ctx = Ctx {
-        model,
-        src,
-        cube,
-        dims,
-        holds: holds.filter(|h| !h.is_empty()),
-        held_leaves: Default::default(),
-        listed: Default::default(),
-    };
+    let ctx = Ctx::new(model, src, cube, holds)?;
     let cols = grid.cols.max(1);
     let rows = grid.cells.len() / cols;
     let (r0, c0) = (origin / cols, origin % cols);
@@ -731,26 +715,26 @@ pub fn expand_grid(
     let current: Vec<f64> = src.values(cube, &coords.iter().map(|c| c.as_slice()).collect::<Vec<_>>())?;
     let n = range.len();
     let targets: Vec<Option<f64>> = match cmd.code {
-        Code::Repeat => current.iter().map(|&c| Some(ctx.modified(cmd, c, cmd.a))).collect(),
-        Code::Equal => current.iter().map(|&c| Some(ctx.modified(cmd, c, cmd.a / n as f64))).collect(),
+        Code::Repeat => current.iter().map(|&c| Some(modified(cmd, c, cmd.a))).collect(),
+        Code::Equal => current.iter().map(|&c| Some(modified(cmd, c, cmd.a / n as f64))).collect(),
         Code::Proportional => {
             let total: f64 = current.iter().sum();
             if total == 0.0 {
                 return Err(Error::Invalid("A proportional spread needs cells whose total is not zero.".into()));
             }
-            current.iter().map(|&c| Some(ctx.modified(cmd, c, c * cmd.a / total))).collect()
+            current.iter().map(|&c| Some(modified(cmd, c, c * cmd.a / total))).collect()
         }
-        Code::Percent => current.iter().map(|&c| Some(ctx.modified(cmd, c, c * cmd.a / 100.0))).collect(),
+        Code::Percent => current.iter().map(|&c| Some(modified(cmd, c, c * cmd.a / 100.0))).collect(),
         Code::Clear => vec![None; n],
         Code::StraightLine => (0..n)
             .map(|i| if n == 1 { cmd.a } else { cmd.a + (cmd.b - cmd.a) * i as f64 / (n - 1) as f64 })
             .zip(&current)
-            .map(|(v, &c)| Some(ctx.modified(cmd, c, v)))
+            .map(|(v, &c)| Some(modified(cmd, c, v)))
             .collect(),
         Code::Growth => (0..n)
             .map(|i| cmd.a * (1.0 + cmd.b / 100.0).powi(i as i32))
             .zip(&current)
-            .map(|(v, &c)| Some(ctx.modified(cmd, c, v)))
+            .map(|(v, &c)| Some(modified(cmd, c, v)))
             .collect(),
         _ => return Err(spread_failed()),
     };
@@ -799,13 +783,23 @@ enum Spread {
     Clear,
 }
 
+/// `v` as a command's modifier makes it of a cell's `current` value:
+/// added, subtracted, or in its place.
+fn modified(cmd: Command, current: f64, v: f64) -> f64 {
+    match cmd.modifier {
+        1 => current + v,
+        -1 => current - v,
+        _ => v,
+    }
+}
+
 impl Ctx<'_> {
-    fn modified(&self, cmd: Command, current: f64, v: f64) -> f64 {
-        match cmd.modifier {
-            1 => current + v,
-            -1 => current - v,
-            _ => v,
-        }
+    /// Takes the cells a rule gives out of a list.
+    fn drop_ruled<T>(&self, list: &mut Vec<(Vec<ElementId>, T)>) -> Result<()> {
+        let cells: Vec<&[ElementId]> = list.iter().map(|(k, _)| k.as_slice()).collect();
+        let mut given = self.src.ruled_many(self.cube, &cells)?.into_iter();
+        list.retain(|_| !given.next().unwrap_or(false));
+        Ok(())
     }
 
     fn held_leaf(&self, k: &[ElementId], target: &[ElementId]) -> bool {
@@ -866,11 +860,9 @@ impl Ctx<'_> {
                     let mut others: Vec<(Vec<ElementId>, f64)> =
                         listed.iter().filter(|(k, _)| *k != coords && !h.leaves.contains(k)).cloned().collect();
                     if crate::rules::gives_leaves(self.model, self.cube, &self.dims, hc) {
-                        let cells: Vec<&[ElementId]> = others.iter().map(|(k, _)| k.as_slice()).collect();
-                        let mut given = self.src.ruled_many(self.cube, &cells)?.into_iter();
-                        others.retain(|_| !given.next().unwrap_or(false));
+                        self.drop_ruled(&mut others)?;
                     }
-                    let others_w: f64 = others.iter().map(|(k, v)| v * weight_of(&weights, k)).sum();
+                    let others_w = weighted(&others, &weights);
                     if others_w == 0.0 {
                         return Err(consolidation_hold());
                     }
@@ -949,8 +941,8 @@ impl Ctx<'_> {
                 }))
             }
             Spread::Total(n, equal_when_empty) => {
-                let held_w: f64 = held.iter().map(|(k, v)| v * weight_of(&weights, k)).sum();
-                let free_w: f64 = free.iter().map(|(k, v)| v * weight_of(&weights, k)).sum();
+                let held_w = weighted(&held, &weights);
+                let free_w = weighted(&free, &weights);
                 let given = if ruled { self.of_rules(coords, &weights, &[&held, &free])? } else { 0.0 };
                 let remaining = n - held_w - given;
                 if !free.is_empty() && free_w != 0.0 {
@@ -961,18 +953,13 @@ impl Ctx<'_> {
                     return Err(not_updatable());
                 }
                 // Every unheld leaf gets x with sum(weight * x) = remaining.
-                let lists: Vec<Vec<(ElementId, f64)>> =
-                    self.dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c).to_vec()).collect();
-                let count = lists.iter().fold(1u128, |a, w| a.saturating_mul(w.len() as u128));
-                if count == 0 || count > MAX_EQUAL_LEAVES {
+                let mut targets = weighted_leaf_tuples(&self.dims, coords)?;
+                if targets.is_empty() {
                     return Err(spread_failed());
                 }
-                let mut targets: Vec<(Vec<ElementId>, f64)> =
-                    product(&lists).into_iter().filter(|(k, _)| !self.held_leaf(k, coords)).collect();
+                targets.retain(|(k, _)| !self.held_leaf(k, coords));
                 if ruled {
-                    let cells: Vec<&[ElementId]> = targets.iter().map(|(k, _)| k.as_slice()).collect();
-                    let mut given = self.src.ruled_many(self.cube, &cells)?.into_iter();
-                    targets.retain(|_| !given.next().unwrap_or(false));
+                    self.drop_ruled(&mut targets)?;
                 }
                 let weight_sum: f64 = targets.iter().map(|(_, w)| w).sum();
                 if targets.is_empty() {
@@ -1028,14 +1015,14 @@ impl Ctx<'_> {
             self.src.leaves(r.cube, &r.coords)?.into_iter().map(|(k, v)| (map(&k), v)).collect(),
             coords,
         )?;
-        let total: f64 = refs.iter().map(|(k, v)| v * weight_of(&weights, k)).sum();
+        let total = weighted(&refs, &weights);
         if total == 0.0 {
             return Err(spread_failed());
         }
         let (held, free) = self.part(ruled, self.src.leaves(self.cube, coords)?, coords)?;
         let mut amount = cmd.a;
         if cmd.modifier == 0 {
-            amount -= held.iter().map(|(k, v)| v * weight_of(&weights, k)).sum::<f64>();
+            amount -= weighted(&held, &weights);
             if ruled {
                 amount -= self.of_rules(coords, &weights, &[&held, &free])?;
             }
@@ -1045,7 +1032,7 @@ impl Ctx<'_> {
         let share: FxHashMap<&Vec<ElementId>, f64> = refs.iter().map(|(k, v)| (k, amount * v / total)).collect();
         for (k, s) in &share {
             let cur = current.get(*k).copied().unwrap_or(0.0);
-            out.push(CellWrite { coords: (*k).clone(), value: CellValue::Number(self.modified(cmd, cur, *s)) });
+            out.push(CellWrite { coords: (*k).clone(), value: CellValue::Number(modified(cmd, cur, *s)) });
         }
         if cmd.modifier == 0 {
             // Leaves without a reference value end up empty.
@@ -1059,6 +1046,11 @@ impl Ctx<'_> {
 
 fn weight_of(weights: &[FxHashMap<ElementId, f64>], k: &[ElementId]) -> f64 {
     k.iter().zip(weights).map(|(e, w)| w.get(e).copied().unwrap_or(0.0)).product()
+}
+
+/// The values of leaves times their weights in a cell, summed.
+fn weighted(leaves: &[(Vec<ElementId>, f64)], weights: &[FxHashMap<ElementId, f64>]) -> f64 {
+    leaves.iter().map(|(k, v)| v * weight_of(weights, k)).sum()
 }
 
 #[cfg(test)]

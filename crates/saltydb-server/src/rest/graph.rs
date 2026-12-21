@@ -409,7 +409,7 @@ impl Node {
                     m.insert("Name".into(), name.into());
                 }
                 if wants("Cardinality") {
-                    m.insert("Cardinality".into(), hh.depths().values().filter(|x| **x == *n).count().into());
+                    m.insert("Cardinality".into(), hh.depth_table().iter().filter(|x| **x == *n).count().into());
                 }
                 if keep("Type") {
                     m.insert("Type".into(), 1.into());
@@ -705,7 +705,7 @@ impl Node {
             },
             (Node::Hierarchy(d, _), "dimension") => Nav::One(Node::Dimension(d.clone())),
             (Node::Hierarchy(d, h), "levels") => {
-                let levels = hier(d, h).depths().values().copied().max().map_or(0, |m| m + 1);
+                let levels = hier(d, h).level_count();
                 Nav::Many((0..levels).map(|n| Node::Level(d.clone(), h.clone(), n)).collect())
             }
             (Node::Hierarchy(d, h), "defaultmember") => {
@@ -772,11 +772,11 @@ impl Node {
             (Node::Level(d, h, _), "hierarchy") => Nav::One(Node::Hierarchy(d.clone(), h.clone())),
             (Node::Level(d, h, n), "members") => {
                 let hh = hier(d, h);
-                let depths = hh.depths();
+                let depths = hh.depth_table();
                 let mut weights = std::collections::HashMap::new();
                 Nav::Many(
                     hh.members()
-                        .filter(|e| depths.get(e) == Some(n) && readable(d, *e))
+                        .filter(|e| depths.get(*e as usize) == Some(n) && readable(d, *e))
                         .map(|e| Node::Member(Box::new(plain_member_with(d, h, e, &mut weights)), None))
                         .collect(),
                 )
@@ -1072,8 +1072,7 @@ impl Node {
                     .trim()
                     .parse()
                     .map_err(|_| bad_request("Invalid level number specified. Non negative integer value expected."))?;
-                let levels = hier(d, h).depths().values().copied().max().map_or(0, |m| m + 1);
-                if n >= levels {
+                if n >= hier(d, h).level_count() {
                     return Err(Error::not_found("Level", n.to_string()).into());
                 }
                 Ok(Node::Level(d.clone(), h.clone(), n))

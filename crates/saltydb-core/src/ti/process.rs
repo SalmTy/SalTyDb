@@ -67,7 +67,7 @@ impl SourceValue {
     pub fn text(&self) -> String {
         match self {
             SourceValue::Text(t) => t.clone(),
-            SourceValue::Number(n) => crate::dimension::format_number(*n),
+            SourceValue::Number(n) => crate::scalar::number_text(*n),
             SourceValue::Bool(b) => b.to_string(),
         }
     }

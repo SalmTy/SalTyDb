@@ -98,10 +98,7 @@ impl Clone for Sandbox {
     /// one would be wrong for the other. The cells are shared until either
     /// is written.
     fn clone(&self) -> Sandbox {
-        let mut state = self.state.lock().clone();
-        for c in state.cubes.values_mut() {
-            c.built = Arc::default();
-        }
+        let state = self.detached_state();
         Sandbox {
             name: self.name.clone(),
             owner: self.owner.clone(),
@@ -222,6 +219,16 @@ impl Sandbox {
         self.state.lock().clone()
     }
 
+    /// [`Self::contents`] without what was built for reads of it: for a
+    /// copy changed apart from here on.
+    fn detached_state(&self) -> State {
+        let mut state = self.contents();
+        for c in state.cubes.values_mut() {
+            c.built = Arc::default();
+        }
+        state
+    }
+
     /// The number of changed cells (a cell written twice counts once).
     pub fn changed_cells(&self) -> usize {
         self.state.lock().cubes.values().map(|c| c.cells.len()).sum()
@@ -311,12 +318,9 @@ impl Sandbox {
     /// A copy for another user (or under another name): the same changes,
     /// shared with nobody. The cells are shared until either is written.
     pub(crate) fn copy_for(&self, owner: &str, name: &str) -> Sandbox {
-        let mut state = self.contents();
+        let mut state = self.detached_state();
         // (A change a cube, as when the copy was written a cube at a time.)
         state.revision = state.cubes.len() as u64;
-        for c in state.cubes.values_mut() {
-            c.built = Arc::default();
-        }
         let copy = Sandbox::new(owner, name);
         *copy.state.lock() = state;
         copy
@@ -627,7 +631,7 @@ fn fit(
         (CellKind::Numeric, CellValue::String(s)) => {
             Some(CellValue::Number(s.trim().parse::<f64>().ok().filter(|n| n.is_finite())?))
         }
-        (CellKind::String, CellValue::Number(n)) => Some(CellValue::String(crate::dimension::format_number(*n))),
+        (CellKind::String, CellValue::Number(n)) => Some(CellValue::String(crate::scalar::number_text(*n))),
     };
     if let Some(rules) = rules {
         let takes = match always {
@@ -663,25 +667,30 @@ fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Ov
         }
         fit(model, cube, &dims, rules, !locks, k, v)
     };
-    let as_is = cells.numbers().all(|(k, n)| matches!(check(k, &CellValue::Number(n)), Some(None)))
-        && cells.texts().all(|(k, s)| matches!(check(k, &CellValue::String(s.to_string())), Some(None)));
-    if as_is {
-        return None;
-    }
-    let mut kept = Overlay::default();
-    for (k, n) in cells.numbers() {
-        let v = CellValue::Number(n);
-        if let Some(as_written) = check(k, &v) {
+    let all = || {
+        let texts = cells.texts().map(|(k, s)| (k, CellValue::String(s.to_string())));
+        cells.numbers().map(|(k, n)| (k, CellValue::Number(n))).chain(texts)
+    };
+    // Each cell checked once: the cells are copied from the first that
+    // does not fit as it is (those before it as they are).
+    let mut out: Option<Overlay> = None;
+    for (i, (k, v)) in all().enumerate() {
+        let fits = check(k, &v);
+        if out.is_none() {
+            if matches!(fits, Some(None)) {
+                continue;
+            }
+            let mut before = Overlay::default();
+            for (k, v) in all().take(i) {
+                before.put(k, &v);
+            }
+            out = Some(before);
+        }
+        if let (Some(kept), Some(as_written)) = (out.as_mut(), fits) {
             kept.put(k, as_written.as_ref().unwrap_or(&v));
         }
     }
-    for (k, s) in cells.texts() {
-        let v = CellValue::String(s.to_string());
-        if let Some(as_written) = check(k, &v) {
-            kept.put(k, as_written.as_ref().unwrap_or(&v));
-        }
-    }
-    Some(kept)
+    out
 }
 
 /// A sandbox held for writes (see [`Sandbox::writer`]).

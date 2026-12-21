@@ -326,3 +326,22 @@ fn an_alias_a_rule_gives_is_a_name_of_its_element() {
     rules(&db, ATTRIBUTES, "");
     assert!(db.read_cell("Stock", &["The two 5".into(), "Units".into()]).is_err());
 }
+
+/// A cell of an attribute cube with rules, asked for by an element id its
+/// dimension does not have, is not found, as in any other cube (only the
+/// length of the address was checked there).
+#[test]
+fn an_unknown_element_of_an_attribute_cube_with_rules_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    build(&db);
+    rules(&db, ATTRIBUTES, "['Code'] = S: 'x';");
+    let model = db.model();
+    let cube = model.cube(ATTRIBUTES).unwrap();
+    let at = model.resolve(cube, &["a".into(), "Code".into()]).unwrap();
+    assert_eq!(model.read_cell(cube, &at).unwrap(), CellValue::String("x".into()));
+    for unknown in [[9_999, at[1]], [at[0], 9_999]] {
+        let read = model.read_cell(cube, &unknown);
+        assert!(matches!(read, Err(Error::NotFound { kind: "Element", .. })), "{unknown:?}: {read:?}");
+    }
+}

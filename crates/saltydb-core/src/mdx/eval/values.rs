@@ -154,7 +154,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn text(v: &V) -> String {
         match v {
             V::Str(s) => s.clone(),
-            V::Num(n) => crate::dimension::format_number(*n),
+            V::Num(n) => crate::scalar::number_text(*n),
             V::Bool(b) => {
                 if *b {
                     "True".into()

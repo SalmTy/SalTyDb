@@ -284,6 +284,16 @@ enum WeakList {
     Weighted(std::sync::Weak<[(ElementId, f64)]>),
 }
 
+impl WeakList {
+    /// Whether a hierarchy still holds the list.
+    fn alive(&self) -> bool {
+        match self {
+            WeakList::Unit(w) => w.strong_count() > 0,
+            WeakList::Weighted(w) => w.strong_count() > 0,
+        }
+    }
+}
+
 impl Clone for LeafLists {
     fn clone(&self) -> Self {
         LeafLists::default()
@@ -334,10 +344,7 @@ impl LeafLists {
                 _ => {}
             }
         }
-        held.retain(|w| match w {
-            WeakList::Unit(w) => w.strong_count() > 0,
-            WeakList::Weighted(w) => w.strong_count() > 0,
-        });
+        held.retain(WeakList::alive);
         held.push(match &list {
             LeafWeights::Unit(ids) => WeakList::Unit(Arc::downgrade(ids)),
             LeafWeights::Weighted(pairs) => WeakList::Weighted(Arc::downgrade(pairs)),
@@ -346,10 +353,7 @@ impl LeafLists {
         // What no hierarchy holds any more is let go of now and then.
         if map.len() > 1024 && map.len().is_power_of_two() {
             map.retain(|_, held| {
-                held.retain(|w| match w {
-                    WeakList::Unit(w) => w.strong_count() > 0,
-                    WeakList::Weighted(w) => w.strong_count() > 0,
-                });
+                held.retain(WeakList::alive);
                 !held.is_empty()
             });
         }
@@ -442,6 +446,7 @@ impl ParentTable {
     }
 }
 
+#[derive(Clone)]
 pub struct Hierarchy {
     name: String,
     /// Members in hierarchy order; the position is the element `Index`.
@@ -462,28 +467,40 @@ pub struct Hierarchy {
     level_names: Vec<String>,
     /// The default member's name (`}HierarchyProperties`), if set.
     default_member: Option<String>,
-    /// Lazily computed leaf expansions. Hierarchies are immutable once
-    /// committed, so the cache never needs invalidation; clones start empty.
-    leaf_cache: RwLock<FxHashMap<ElementId, LeafWeights>>,
-    /// The hierarchy's `Structure`, once worked out (as the leaf cache:
-    /// forgotten with every change).
-    structure_cache: std::sync::OnceLock<u8>,
+    caches: HierarchyCaches,
+}
+
+/// What was worked out about a hierarchy as it is, each once asked for:
+/// forgotten with every change (`Hierarchy::forget`); a copy starts with
+/// none.
+#[derive(Default)]
+struct HierarchyCaches {
+    /// Weighted leaf expansions.
+    leaf: RwLock<FxHashMap<ElementId, LeafWeights>>,
+    /// The hierarchy's `Structure`.
+    structure: std::sync::OnceLock<u8>,
     /// The members counted once per path to them (see `instances`).
-    instances_cache: std::sync::OnceLock<usize>,
-    /// The depth of every member by element id, once a query asked for it
-    /// (forgotten with every change, as the caches above).
-    depth_cache: std::sync::OnceLock<Arc<Vec<u32>>>,
-    /// Every member's first parent and place in the order, by element id
-    /// (as the depths: once asked for, until the next change).
-    tables_cache: std::sync::OnceLock<Arc<MemberTables>>,
-    /// Every member's place in the order, by element id (likewise).
-    places_cache: std::sync::OnceLock<Arc<Vec<u32>>>,
-    /// The level of every consolidation, once a caller asked for many
-    /// (likewise; see `Dimension::levels`).
-    levels_cache: std::sync::OnceLock<Arc<LevelTable>>,
-    /// What the hierarchy holds, as a number (likewise; see
-    /// `Dimension::fingerprint`).
-    fingerprint_cache: std::sync::OnceLock<u64>,
+    instances: std::sync::OnceLock<usize>,
+    /// The depth of every member by element id.
+    depth: std::sync::OnceLock<Arc<Vec<u32>>>,
+    /// Every member's first parent and place in the order, by element id.
+    tables: std::sync::OnceLock<Arc<MemberTables>>,
+    /// Every member's place in the order, by element id.
+    places: std::sync::OnceLock<Arc<Vec<u32>>>,
+    /// The level of every consolidation, for a caller that asks for many
+    /// (see `Dimension::levels`).
+    levels: std::sync::OnceLock<Arc<LevelTable>>,
+    /// The levels of consolidations asked for one by one (see
+    /// `Dimension::element_level`).
+    level_memo: parking_lot::Mutex<FxHashMap<ElementId, u32>>,
+    /// What the hierarchy holds, as a number (see `Dimension::fingerprint`).
+    fingerprint: std::sync::OnceLock<u64>,
+}
+
+impl Clone for HierarchyCaches {
+    fn clone(&self) -> Self {
+        HierarchyCaches::default()
+    }
 }
 
 /// The members of a hierarchy in their order. A copy of a hierarchy shares
@@ -624,29 +641,6 @@ impl MemberTables {
     }
 }
 
-impl Clone for Hierarchy {
-    fn clone(&self) -> Self {
-        Hierarchy {
-            name: self.name.clone(),
-            members: self.members.clone(),
-            by_name: self.by_name.clone(),
-            children: self.children.clone(),
-            parents: self.parents.clone(),
-            subsets: self.subsets.clone(),
-            level_names: self.level_names.clone(),
-            default_member: self.default_member.clone(),
-            leaf_cache: RwLock::new(FxHashMap::default()),
-            structure_cache: std::sync::OnceLock::new(),
-            instances_cache: std::sync::OnceLock::new(),
-            depth_cache: std::sync::OnceLock::new(),
-            tables_cache: std::sync::OnceLock::new(),
-            places_cache: std::sync::OnceLock::new(),
-            levels_cache: std::sync::OnceLock::new(),
-            fingerprint_cache: std::sync::OnceLock::new(),
-        }
-    }
-}
-
 /// A public subset of a hierarchy: dynamic (an MDX set expression) or
 /// static (a list of element names, kept in order).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -657,12 +651,21 @@ pub struct Subset {
     pub elements: Vec<String>,
 }
 
+/// Refuses a dynamic subset: its elements are what its expression gives,
+/// and they are `done` a static one.
+fn static_only(sub: &Subset, done: &str) -> Result<()> {
+    match &sub.expression {
+        Some(_) => {
+            Err(Error::invalid(format!("Subset '{}' is dynamic: elements are {done} a static subset", sub.name)))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Puts elements into a static subset (a dynamic one is refused): before
 /// the listing at index `at`, or at the end (`None`, or an index past it).
 pub fn add_to_static_subset(sub: &mut Subset, elements: &[String], at: Option<usize>) -> Result<()> {
-    if sub.expression.is_some() {
-        return Err(Error::invalid(format!("Subset '{}' is dynamic: elements are added to a static subset", sub.name)));
-    }
+    static_only(sub, "added to")?;
     let at = at.map_or(sub.elements.len(), |i| i.min(sub.elements.len()));
     sub.elements.splice(at..at, elements.iter().cloned());
     Ok(())
@@ -680,12 +683,7 @@ pub fn kept_without_one_listing(
     element: &str,
     at: usize,
 ) -> Result<Vec<String>> {
-    if sub.expression.is_some() {
-        return Err(Error::invalid(format!(
-            "Subset '{}' is dynamic: elements are taken out of a static subset",
-            sub.name
-        )));
-    }
+    static_only(sub, "taken out of")?;
     let id = d.try_lookup_in(h, element);
     let names = |listed: &String| {
         crate::name::names_equal(listed, element) || id.is_some_and(|id| d.try_lookup_in(h, listed) == Some(id))
@@ -714,12 +712,7 @@ pub fn kept_in_static_subset(
     sub: &Subset,
     elements: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    if sub.expression.is_some() {
-        return Err(Error::invalid(format!(
-            "Subset '{}' is dynamic: elements are taken out of a static subset",
-            sub.name
-        )));
-    }
+    static_only(sub, "taken out of")?;
     let Some(elements) = elements else { return Ok(Vec::new()) };
     let listed: Vec<Option<ElementId>> = sub.elements.iter().map(|e| d.try_lookup_in(h, e)).collect();
     let mut out = Vec::with_capacity(elements.len());
@@ -764,30 +757,35 @@ impl Hierarchy {
             subsets: IndexMap::default(),
             level_names: Vec::new(),
             default_member: None,
-            leaf_cache: RwLock::new(FxHashMap::default()),
-            structure_cache: std::sync::OnceLock::new(),
-            instances_cache: std::sync::OnceLock::new(),
-            depth_cache: std::sync::OnceLock::new(),
-            tables_cache: std::sync::OnceLock::new(),
-            places_cache: std::sync::OnceLock::new(),
-            levels_cache: std::sync::OnceLock::new(),
-            fingerprint_cache: std::sync::OnceLock::new(),
+            caches: HierarchyCaches::default(),
         }
     }
 
-    /// MDX depth of every member (roots = 0; an element reached through
-    /// several parents counts at its shallowest position).
-    pub fn depths(&self) -> FxHashMap<ElementId, u32> {
-        let mut depth: FxHashMap<ElementId, u32> = FxHashMap::default();
+    /// One more than the highest member id (the length of the tables by
+    /// element id).
+    fn id_bound(&self) -> usize {
+        self.members.iter().map(|id| *id as usize + 1).max().unwrap_or(0)
+    }
+
+    /// MDX depth of every member by element id (roots = 0; an element
+    /// reached through several parents counts at its shallowest position;
+    /// `u32::MAX` for an id that is no member). Worked out once per state
+    /// of the hierarchy and shared by the queries over it.
+    pub fn depth_table(&self) -> Arc<Vec<u32>> {
+        self.caches.depth.get_or_init(|| Arc::new(self.work_out_depths())).clone()
+    }
+
+    fn work_out_depths(&self) -> Vec<u32> {
+        let mut depth = vec![u32::MAX; self.id_bound()];
         let mut queue: std::collections::VecDeque<ElementId> = self.roots().collect();
         for r in &queue {
-            depth.insert(*r, 0);
+            depth[*r as usize] = 0;
         }
         while let Some(e) = queue.pop_front() {
-            let d = depth[&e];
+            let d = depth[e as usize];
             for &(c, _) in self.children(e) {
-                if let std::collections::hash_map::Entry::Vacant(v) = depth.entry(c) {
-                    v.insert(d + 1);
+                if let Some(slot @ &mut u32::MAX) = depth.get_mut(c as usize) {
+                    *slot = d + 1;
                     queue.push_back(c);
                 }
             }
@@ -795,36 +793,17 @@ impl Hierarchy {
         depth
     }
 
-    /// MDX depth of every member by element id (`u32::MAX` for an id that
-    /// is no member), for a dimension holding `capacity` ids. Worked out
-    /// once per state of the hierarchy and shared by the queries over it.
-    pub fn depth_table(&self, capacity: usize) -> Arc<Vec<u32>> {
-        self.depth_cache
-            .get_or_init(|| {
-                let mut depth = vec![u32::MAX; capacity];
-                let mut queue: std::collections::VecDeque<ElementId> = self.roots().collect();
-                for r in &queue {
-                    depth[*r as usize] = 0;
-                }
-                while let Some(e) = queue.pop_front() {
-                    let d = depth[e as usize];
-                    for &(c, _) in self.children(e) {
-                        if depth[c as usize] == u32::MAX {
-                            depth[c as usize] = d + 1;
-                            queue.push_back(c);
-                        }
-                    }
-                }
-                Arc::new(depth)
-            })
-            .clone()
+    /// How many MDX levels (depths) the hierarchy has: one more than its
+    /// deepest member's depth, 0 when it has no members.
+    pub fn level_count(&self) -> u32 {
+        self.depth_table().iter().copied().filter(|d| *d != u32::MAX).max().map_or(0, |d| d + 1)
     }
 
     /// The members' first parents and places by element id, worked out once
     /// per state of the hierarchy.
     pub fn member_tables(&self) -> &MemberTables {
-        self.tables_cache.get_or_init(|| {
-            let capacity = self.members.iter().map(|id| *id as usize + 1).max().unwrap_or(0);
+        self.caches.tables.get_or_init(|| {
+            let capacity = self.id_bound();
             let mut parent = vec![ElementId::MAX; capacity];
             let mut depth = vec![u32::MAX; capacity];
             let single = self.members.iter().all(|id| self.parents(*id).len() <= 1);
@@ -873,30 +852,7 @@ impl Hierarchy {
             // Each element's ordinal: a subtree met before is passed over by
             // the members under it (under every parent counted), not walked
             // again.
-            let mut under = vec![0u64; capacity];
-            let mut state = vec![0u8; capacity];
-            let mut stack: Vec<ElementId> = self.roots().collect();
-            while let Some(&e) = stack.last() {
-                match state.get(e as usize).copied() {
-                    Some(0) => {
-                        state[e as usize] = 1;
-                        for (c, _) in self.children(e) {
-                            if state.get(*c as usize) == Some(&0) {
-                                stack.push(*c);
-                            }
-                        }
-                    }
-                    Some(1) => {
-                        stack.pop();
-                        let below = self.children(e).iter().map(|(c, _)| under.get(*c as usize).copied().unwrap_or(0));
-                        under[e as usize] = below.fold(1u64, u64::saturating_add);
-                        state[e as usize] = 2;
-                    }
-                    _ => {
-                        stack.pop();
-                    }
-                }
-            }
+            let under = self.instances_under(capacity);
             let mut ordinal = vec![0u64; capacity];
             let mut at = 0u64;
             let mut todo: Vec<ElementId> = self.roots().collect();
@@ -917,12 +873,42 @@ impl Hierarchy {
         })
     }
 
+    /// The members under each element (by id, of `capacity`), itself
+    /// included and each counted once per path to it (0: not reached from
+    /// a root).
+    fn instances_under(&self, capacity: usize) -> Vec<u64> {
+        let mut under = vec![0u64; capacity];
+        let mut state = vec![0u8; capacity];
+        let mut stack: Vec<ElementId> = self.roots().collect();
+        while let Some(&e) = stack.last() {
+            match state.get(e as usize).copied() {
+                Some(0) => {
+                    state[e as usize] = 1;
+                    for (c, _) in self.children(e) {
+                        if state.get(*c as usize) == Some(&0) {
+                            stack.push(*c);
+                        }
+                    }
+                }
+                Some(1) => {
+                    stack.pop();
+                    let below = self.children(e).iter().map(|(c, _)| under.get(*c as usize).copied().unwrap_or(0));
+                    under[e as usize] = below.fold(1u64, u64::saturating_add);
+                    state[e as usize] = 2;
+                }
+                _ => {
+                    stack.pop();
+                }
+            }
+        }
+        under
+    }
+
     /// The members' places in the order by element id (`u32::MAX`: no
     /// member), worked out once per state of the hierarchy.
     fn places(&self) -> &[u32] {
-        self.places_cache.get_or_init(|| {
-            let capacity = self.members.iter().map(|id| *id as usize + 1).max().unwrap_or(0);
-            let mut places = vec![u32::MAX; capacity];
+        self.caches.places.get_or_init(|| {
+            let mut places = vec![u32::MAX; self.id_bound()];
             for (at, id) in self.members.iter().enumerate() {
                 places[*id as usize] = at as u32;
             }
@@ -984,23 +970,13 @@ impl Hierarchy {
     /// The members counted once per place in the hierarchy: an element
     /// under two parents counts twice, and so does everything below it.
     pub fn instances(&self) -> usize {
-        *self.instances_cache.get_or_init(|| self.count_instances())
-    }
-
-    fn count_instances(&self) -> usize {
-        if !self.members().any(|m| self.parents(m).len() > 1) {
-            return self.len();
-        }
-        fn count(h: &Hierarchy, id: ElementId, memo: &mut FxHashMap<ElementId, usize>) -> usize {
-            if let Some(n) = memo.get(&id) {
-                return *n;
+        *self.caches.instances.get_or_init(|| {
+            if !self.members().any(|m| self.parents(m).len() > 1) {
+                return self.len();
             }
-            let n = h.children(id).iter().fold(1usize, |n, (c, _)| n.saturating_add(count(h, *c, memo)));
-            memo.insert(id, n);
-            n
-        }
-        let mut memo = FxHashMap::default();
-        self.roots().fold(0usize, |n, r| n.saturating_add(count(self, r, &mut memo)))
+            let under = self.instances_under(self.id_bound());
+            self.roots().fold(0usize, |n, r| n.saturating_add(under[r as usize] as usize))
+        })
     }
 
     /// Members in hierarchy order.
@@ -1041,56 +1017,30 @@ impl Hierarchy {
         self.members.iter().copied().filter(move |id| self.parents(*id).is_empty())
     }
 
-    /// The reference server element level: 0 for leaves, 1 + max(child level) for consolidations.
-    pub fn level(&self, id: ElementId) -> u32 {
-        fn go(h: &Hierarchy, id: ElementId, depth: u32) -> u32 {
-            let kids = h.children(id);
-            if kids.is_empty() || depth > 10_000 {
-                return 0;
-            }
-            1 + kids.iter().map(|(c, _)| go(h, *c, depth + 1)).max().unwrap_or(0)
-        }
-        go(self, id, 0)
-    }
-
     /// The reference server `Structure`: 0 when every bottom element sits at the same depth
     /// below its root (balanced), 2 otherwise (unbalanced).
     pub fn structure(&self) -> u8 {
-        *self.structure_cache.get_or_init(|| self.work_out_structure())
+        *self.caches.structure.get_or_init(|| self.work_out_structure())
     }
 
     /// Forgets what was worked out about the hierarchy as it was.
     fn forget(&mut self) {
-        let cache = self.leaf_cache.get_mut();
-        if !cache.is_empty() {
-            cache.clear();
-        }
-        self.structure_cache = std::sync::OnceLock::new();
-        self.instances_cache = std::sync::OnceLock::new();
-        self.depth_cache = std::sync::OnceLock::new();
-        self.tables_cache = std::sync::OnceLock::new();
-        self.places_cache = std::sync::OnceLock::new();
-        self.levels_cache = std::sync::OnceLock::new();
-        self.fingerprint_cache = std::sync::OnceLock::new();
+        self.caches = HierarchyCaches::default();
     }
 
     fn work_out_structure(&self) -> u8 {
-        let mut depth: FxHashMap<ElementId, u32> = FxHashMap::default();
-        let mut queue: std::collections::VecDeque<ElementId> = self.roots().collect();
-        for r in &queue {
-            depth.insert(*r, 0);
-        }
-        while let Some(e) = queue.pop_front() {
-            let d = depth[&e];
-            for &(c, _) in self.children(e) {
-                if let std::collections::hash_map::Entry::Vacant(e) = depth.entry(c) {
-                    e.insert(d + 1);
-                    queue.push_back(c);
-                }
-            }
-        }
-        let mut leaf_depths =
-            self.members.iter().filter(|m| self.children(**m).is_empty()).filter_map(|m| depth.get(m));
+        // (The depths kept, where a query asked for them; else worked out
+        // for this and let go.)
+        let depth = match self.caches.depth.get() {
+            Some(kept) => kept.clone(),
+            None => Arc::new(self.work_out_depths()),
+        };
+        let mut leaf_depths = self
+            .members
+            .iter()
+            .filter(|m| self.children(**m).is_empty())
+            .map(|m| depth[*m as usize])
+            .filter(|d| *d != u32::MAX);
         match leaf_depths.next() {
             None => 0,
             Some(first) => {
@@ -1141,8 +1091,6 @@ impl Hierarchy {
     /// dimension and each hierarchy a leaf is in held a copy of their own,
     /// an allocation each. Memory audit 12.)
     fn insert_member(&mut self, id: ElementId, key: NameKey, leaf: bool) {
-        self.places_cache = std::sync::OnceLock::new();
-        self.tables_cache = std::sync::OnceLock::new();
         self.members.insert(id);
         if !leaf {
             self.by_name.insert(key, id);
@@ -1150,8 +1098,6 @@ impl Hierarchy {
     }
 
     fn remove_member(&mut self, id: ElementId, name: &str) {
-        self.places_cache = std::sync::OnceLock::new();
-        self.tables_cache = std::sync::OnceLock::new();
         if let Some(kids) = self.children.remove(&id) {
             for (c, _) in kids.iter() {
                 self.parents.remove(*c, id);
@@ -1179,7 +1125,7 @@ impl Hierarchy {
     /// total one, and spreading into the total leaves it alone). A leaf
     /// whose weights cancel over several paths stays, with weight 0.
     fn leaf_weights(&self, id: ElementId, pool: &PartVec<ElementEntry>, lists: &LeafLists) -> LeafWeights {
-        if let Some(hit) = self.leaf_cache.read().get(&id) {
+        if let Some(hit) = self.caches.leaf.read().get(&id) {
             return hit.clone();
         }
         let mut acc: FxHashMap<ElementId, f64> = FxHashMap::default();
@@ -1205,7 +1151,7 @@ impl Hierarchy {
             LeafWeights::Weighted(v.into())
         };
         let list = lists.intern(list);
-        self.leaf_cache.write().insert(id, list.clone());
+        self.caches.leaf.write().insert(id, list.clone());
         list
     }
 }
@@ -1232,8 +1178,6 @@ pub struct Dimension {
     detached: FxHashMap<(NameKey, NameKey), ElementId>,
     /// Changes whenever the dimension changes (cache validity).
     version: u64,
-    /// Element levels worked out so far, for one version of the dimension.
-    levels: LevelCache,
     /// The rules of its attribute cube, which may give aliases.
     pub(crate) ruled: Option<Arc<crate::rules::CubeRules>>,
 }
@@ -1272,17 +1216,6 @@ impl Levels<'_> {
     }
 }
 
-/// Levels by (hierarchy, element) for the dimension version they were
-/// worked out at. A copy of a dimension starts with none.
-#[derive(Debug, Default)]
-struct LevelCache(parking_lot::Mutex<(u64, FxHashMap<(usize, ElementId), u32>)>);
-
-impl Clone for LevelCache {
-    fn clone(&self) -> Self {
-        LevelCache::default()
-    }
-}
-
 /// Dimension versions: unique across the process, so a changed dimension
 /// never reuses a version.
 static NEXT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1297,47 +1230,50 @@ impl Dimension {
         self.version
     }
 
-    /// Marks the dimension as changed.
+    /// Marks the dimension as changed. (What its hierarchies worked out is
+    /// forgotten by each change itself: see `forget`.)
     pub(crate) fn touch(&mut self) {
         self.version = next_version();
-        self.forget();
     }
 
     /// A dimension changed again (inside one transaction, say) is changed
     /// in place: what its hierarchies worked out before no longer holds.
+    /// Every change of its hierarchies' members or edges calls it first.
     fn forget(&mut self) {
         for h in self.hierarchies.values_mut() {
             h.forget();
         }
     }
 
-    pub fn new(name: &str) -> Result<Self> {
-        validate_name("Dimension", name)?;
-        let mut hierarchies = IndexMap::default();
-        hierarchies.insert(NameKey::new(name), Hierarchy::new(name));
-        Ok(Dimension {
-            name: name.to_string(),
+    /// A dimension with nothing in it, not even a hierarchy.
+    fn bare(name: String) -> Self {
+        Dimension {
+            name,
             pool: PartVec::default(),
             leaves: PartMap::default(),
-            hierarchies,
+            hierarchies: IndexMap::default(),
             attributes: IndexMap::default(),
             attr_values: FxHashMap::default(),
             aliases: PartMap::default(),
             detached: FxHashMap::default(),
             version: next_version(),
-            levels: LevelCache::default(),
             leaf_lists: LeafLists::default(),
             ruled: None,
-        })
+        }
+    }
+
+    pub fn new(name: &str) -> Result<Self> {
+        let mut d = Dimension::new_empty(name)?;
+        d.hierarchies.insert(NameKey::new(name), Hierarchy::new(name));
+        Ok(d)
     }
 
     /// A dimension without any hierarchy, as the reference server creates one when no
     /// hierarchy is supplied. Creating a hierarchy with the dimension's name
     /// later makes it the default hierarchy.
     pub fn new_empty(name: &str) -> Result<Self> {
-        let mut d = Dimension::new(name)?;
-        d.hierarchies.clear();
-        Ok(d)
+        validate_name("Dimension", name)?;
+        Ok(Dimension::bare(name.to_string()))
     }
 
     pub fn name(&self) -> &str {
@@ -1406,14 +1342,19 @@ impl Dimension {
         self.hierarchy(name).ok_or_else(|| Error::not_found("Hierarchy", name))
     }
 
-    /// Mutable access for user edits of what `Leaves` has none of (edges, an
-    /// order, level names).
-    fn editable_hierarchy(&mut self, name: &str) -> Result<&mut Hierarchy> {
+    fn hierarchy_mut(&mut self, name: &str) -> Result<&mut Hierarchy> {
+        self.hierarchies.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Hierarchy", name))
+    }
+
+    /// The place of a hierarchy among the dimension's, for user edits of
+    /// what `Leaves` has none of (edges, an order, level names).
+    fn editable_hierarchy(&self, name: &str) -> Result<usize> {
         let key = NameKey::new(name);
-        if is_leaves_key(&key) && self.hierarchies.contains_key(&key) {
+        let at = self.hierarchies.get_index_of(&key).ok_or_else(|| Error::not_found("Hierarchy", name))?;
+        if is_leaves_key(&key) {
             return Err(Error::LeafConsolidation(format!("the Leaves hierarchy of '{}' holds leaves only", self.name)));
         }
-        self.hierarchies.get_mut(&key).ok_or_else(|| Error::not_found("Hierarchy", name))
+        Ok(at)
     }
 
     /// Whether another hierarchy has a consolidation of this name.
@@ -1569,36 +1510,29 @@ impl Dimension {
         if self.pool[id as usize].etype.is_leaf() {
             return 0;
         }
-        if let Some(table) = h.levels_cache.get() {
+        if let Some(table) = h.caches.levels.get() {
             if let Some(l) = table.by_id.get(&id) {
                 return *l;
             }
         }
-        // Remembered per version of the dimension: one walk of a subtree
+        // Remembered until the hierarchy changes: one walk of a subtree
         // gives the level of every consolidation in it.
-        fn go(
-            d: &Dimension,
-            h: &Hierarchy,
-            id: ElementId,
-            depth: u32,
-            key: usize,
-            known: &mut FxHashMap<(usize, ElementId), u32>,
-        ) -> u32 {
-            if d.pool[id as usize].etype.is_leaf() || depth > 10_000 {
-                return 0;
-            }
-            if let Some(l) = known.get(&(key, id)) {
-                return *l;
-            }
-            let l = 1 + h.children(id).iter().map(|(c, _)| go(d, h, *c, depth + 1, key, known)).max().unwrap_or(0);
-            known.insert((key, id), l);
-            l
+        self.level_walk(h, id, 0, &mut h.caches.level_memo.lock())
+    }
+
+    /// The level of an element (see `element_level`), at `depth` below
+    /// where the walk began, with every consolidation's met on the way
+    /// remembered in `known`.
+    fn level_walk(&self, h: &Hierarchy, id: ElementId, depth: u32, known: &mut FxHashMap<ElementId, u32>) -> u32 {
+        if self.pool[id as usize].etype.is_leaf() || depth > 10_000 {
+            return 0;
         }
-        let mut cache = self.levels.0.lock();
-        if cache.0 != self.version {
-            *cache = (self.version, FxHashMap::default());
+        if let Some(l) = known.get(&id) {
+            return *l;
         }
-        go(self, h, id, 0, std::ptr::from_ref(h) as usize, &mut cache.1)
+        let l = 1 + h.children(id).iter().map(|(c, _)| self.level_walk(h, *c, depth + 1, known)).max().unwrap_or(0);
+        known.insert(id, l);
+        l
     }
 
     /// Every level of a hierarchy, for a caller that asks for many: worked
@@ -1607,34 +1541,13 @@ impl Dimension {
     /// are known by their type and take no room.)
     pub fn levels<'a>(&'a self, h: &'a Hierarchy) -> Levels<'a> {
         let table = h
-            .levels_cache
+            .caches
+            .levels
             .get_or_init(|| {
                 let mut by_id = FxHashMap::default();
-                let mut walk = |id: ElementId| {
-                    // The subtree walk of `element_level`, into this table.
-                    fn go(
-                        d: &Dimension,
-                        h: &Hierarchy,
-                        id: ElementId,
-                        depth: u32,
-                        known: &mut FxHashMap<ElementId, u32>,
-                    ) -> u32 {
-                        if d.pool[id as usize].etype.is_leaf() || depth > 10_000 {
-                            return 0;
-                        }
-                        if let Some(l) = known.get(&id) {
-                            return *l;
-                        }
-                        let l =
-                            1 + h.children(id).iter().map(|(c, _)| go(d, h, *c, depth + 1, known)).max().unwrap_or(0);
-                        known.insert(id, l);
-                        l
-                    }
-                    go(self, h, id, 0, &mut by_id)
-                };
                 let mut max = 0;
                 for id in h.members() {
-                    max = max.max(walk(id));
+                    max = max.max(self.level_walk(h, id, 0, &mut by_id));
                 }
                 by_id.shrink_to_fit();
                 Arc::new(LevelTable { by_id, max })
@@ -1661,7 +1574,7 @@ impl Dimension {
     /// same (entity tags). Worked out once per version.
     pub fn fingerprint(&self, h: &Hierarchy) -> u64 {
         use std::hash::Hasher;
-        *h.fingerprint_cache.get_or_init(|| {
+        *h.caches.fingerprint.get_or_init(|| {
             let mut hash = rustc_hash::FxHasher::default();
             for id in h.members() {
                 hash.write(self.element_name(id).as_bytes());
@@ -1752,13 +1665,16 @@ impl Dimension {
         elements: &[String],
         at: Option<usize>,
     ) -> Result<()> {
-        let hname = self.hierarchy_or_err(hierarchy)?.name().to_string();
         for e in elements {
-            self.lookup(&hname, e)?;
+            self.lookup(hierarchy, e)?;
         }
-        let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
-        let sub = h.subsets.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))?;
-        add_to_static_subset(sub, elements, at)
+        add_to_static_subset(self.subset_mut(hierarchy, name)?, elements, at)
+    }
+
+    /// A public subset of a hierarchy, to change.
+    fn subset_mut(&mut self, hierarchy: &str, name: &str) -> Result<&mut Subset> {
+        let h = self.hierarchy_mut(hierarchy)?;
+        h.subsets.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))
     }
 
     /// Takes elements out of a static subset as it is now (`None`: all of
@@ -1772,7 +1688,6 @@ impl Dimension {
         at: Option<usize>,
     ) -> Result<()> {
         let h = self.hierarchy_or_err(hierarchy)?;
-        let hname = h.name().to_string();
         let sub = h.subsets.get(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))?;
         let kept = match (at, elements) {
             (Some(at), Some([one])) => kept_without_one_listing(self, h, sub, one, at)?,
@@ -1783,8 +1698,7 @@ impl Dimension {
             }
             (None, _) => kept_in_static_subset(self, h, sub, elements)?,
         };
-        let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
-        h.subsets.get_mut(&NameKey::new(name)).expect("checked").elements = kept;
+        self.subset_mut(hierarchy, name)?.elements = kept;
         Ok(())
     }
 
@@ -1792,24 +1706,15 @@ impl Dimension {
     /// hierarchy as it is now, in the hierarchy's order.
     pub fn set_subset_all(&mut self, hierarchy: &str, name: &str) -> Result<()> {
         let h = self.hierarchy_or_err(hierarchy)?;
-        let hname = h.name().to_string();
-        if h.subset(name).is_none() {
-            return Err(Error::not_found("Subset", name));
-        }
-        let all: Vec<String> =
-            (0..h.len()).filter_map(|i| h.member_at(i)).map(|id| self.element_name(id).to_string()).collect();
-        let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
-        let sub = h.subsets.get_mut(&NameKey::new(name)).expect("checked");
+        let all: Vec<String> = h.members().map(|id| self.element_name(id).to_string()).collect();
+        let sub = self.subset_mut(hierarchy, name)?;
         sub.expression = None;
         sub.elements = all;
         Ok(())
     }
 
     pub fn remove_subset(&mut self, hierarchy: &str, name: &str) -> Result<()> {
-        let h = self
-            .hierarchies
-            .get_mut(&NameKey::new(hierarchy))
-            .ok_or_else(|| Error::not_found("Hierarchy", hierarchy))?;
+        let h = self.hierarchy_mut(hierarchy)?;
         h.subsets.shift_remove(&NameKey::new(name)).map(|_| ()).ok_or_else(|| Error::not_found("Subset", name))
     }
 
@@ -1900,7 +1805,7 @@ impl Dimension {
                 }
             }
             (_, Some(AttrValue::Text(t))) => (!t.is_empty()).then_some(AttrValue::Text(t)),
-            (_, Some(AttrValue::Number(n))) => Some(AttrValue::Text(format_number(n))),
+            (_, Some(AttrValue::Number(n))) => Some(AttrValue::Text(crate::scalar::number_text(n))),
         };
         if def.kind == AttributeKind::Alias {
             if let Some(AttrValue::Text(new)) = &value {
@@ -2017,20 +1922,7 @@ pub(crate) struct DimensionBuilder {
 
 impl DimensionBuilder {
     pub(crate) fn new(name: String, attributes: Vec<AttributeDef>) -> Self {
-        let mut dim = Dimension {
-            name,
-            pool: PartVec::default(),
-            leaves: PartMap::default(),
-            hierarchies: IndexMap::default(),
-            attributes: IndexMap::default(),
-            attr_values: FxHashMap::default(),
-            aliases: PartMap::default(),
-            detached: FxHashMap::default(),
-            version: next_version(),
-            levels: LevelCache::default(),
-            leaf_lists: LeafLists::default(),
-            ruled: None,
-        };
+        let mut dim = Dimension::bare(name);
         for def in attributes {
             let key = NameKey::new(&def.name);
             dim.attr_values.insert(key.clone(), PartMap::default());
@@ -2129,8 +2021,6 @@ impl DimensionBuilder {
         builder.unwrap().finish()
     }
 }
-
-pub(crate) use crate::scalar::number_text as format_number;
 
 /// The owner of a hierarchy's consolidations (see [`Owner`]).
 fn owner(key: &NameKey) -> Result<Owner> {

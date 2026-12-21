@@ -19,25 +19,23 @@ pub(super) fn leaf_term(weights: &[LeafWeights], key: &[ElementId], value: f64) 
 /// The weight of a leaf cell in a consolidation with these leaf weights per
 /// dimension (`None`: it is not one of its leaves).
 pub(crate) fn leaf_weight(weights: &[LeafWeights], key: &[ElementId]) -> Option<f64> {
-    let mut w = 1.0;
-    for (ws, e) in weights.iter().zip(key) {
-        w *= ws.weight_of(*e)?;
-    }
-    Some(w)
+    leaf_term(weights, key, 1.0)
+}
+
+/// The leaf combinations of a consolidation (every position's leaves
+/// crossed; 0 when it has none).
+fn leaf_combos(weights: &[LeafWeights]) -> u128 {
+    weights.iter().fold(1u128, |acc, w| acc.saturating_mul(w.len() as u128))
+}
+
+pub(super) fn leaf_weights_of(dims: &[Arc<Dimension>], coords: &[ElementId]) -> Vec<LeafWeights> {
+    dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect()
 }
 
 /// Whether a consolidation is computed by looking its leaf combinations up
-/// one by one (few of them) rather than by a scan.
+/// one by one (few of them, or none) rather than by a scan.
 pub(super) fn enumerates(dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
-    let mut combos: u128 = 1;
-    for (d, &c) in dims.iter().zip(coords) {
-        let n = d.leaf_weights(c).len() as u128;
-        if n == 0 {
-            return true;
-        }
-        combos = combos.saturating_mul(n);
-    }
-    combos <= ENUMERATE_LIMIT
+    leaf_combos(&leaf_weights_of(dims, coords)) <= ENUMERATE_LIMIT
 }
 
 /// How a consolidation is summed.
@@ -53,11 +51,11 @@ pub(super) enum Summing {
 /// Looking every leaf combination of a consolidation up, or scanning the
 /// stretch of the store its leaves span: whichever is less work.
 pub(super) fn summing(store: &StoreView<'_>, dims: &[Arc<Dimension>], coords: &[ElementId]) -> Summing {
-    let weights: Vec<LeafWeights> = dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
-    if weights.iter().any(|w| w.is_empty()) {
+    let weights = leaf_weights_of(dims, coords);
+    let combos = leaf_combos(&weights);
+    if combos == 0 {
         return Summing::Nothing;
     }
-    let combos = weights.iter().fold(1u128, |acc, w| acc.saturating_mul(w.len() as u128));
     if combos <= ENUMERATE_LIMIT {
         return Summing::Lookups(weights, combos);
     }
@@ -73,7 +71,7 @@ pub(super) fn summing(store: &StoreView<'_>, dims: &[Arc<Dimension>], coords: &[
 
 /// The stored cells a scan of a region visits.
 pub(crate) fn spanned(store: &StoreView<'_>, region: &[Option<Vec<ElementId>>]) -> usize {
-    store.plain().map_or(store.numeric_len(), |s| s.scan_tasks(1, region).iter().map(|t| t.cells()).sum())
+    store.plain().map_or(store.numeric_len(), |s| s.region_span_cells(region))
 }
 
 /// Sums the weighted leaf cells under a (partly) consolidated address.
@@ -182,7 +180,12 @@ pub(super) fn consolidate_many(store: &StoreView<'_>, dims: &[Arc<Dimension>], t
 /// ids, or `None` where they are most of the dimension (which does not
 /// narrow a scan).
 pub(super) fn slice_region(dims: &[Arc<Dimension>], slice: &crate::slice::Slice) -> Vec<Option<Vec<ElementId>>> {
-    slice.region_sorted().into_iter().zip(dims).map(|(r, d)| r.filter(|ids| ids.len() * 2 < d.id_capacity())).collect()
+    slice
+        .region_sorted()
+        .iter()
+        .zip(dims)
+        .map(|(ids, d)| (ids.len() * 2 < d.id_capacity()).then(|| ids.clone()))
+        .collect()
 }
 
 /// Consolidations summed in one pass over the stored cells inside the
@@ -203,24 +206,9 @@ pub(super) fn scan_region(
     targets: usize,
 ) -> Vec<Sum> {
     if let Some(base) = store.plain() {
-        // The cores other scans leave free (a lone scan takes them all,
-        // concurrent scans share the machine), at least MIN_SCAN_THREADS;
-        // no more threads than the cells to visit keep busy.
-        let cores = crate::numa::cores();
-        let busy = SCANNING.load(Ordering::Relaxed);
-        let threads = cores.saturating_sub(busy).clamp(MIN_SCAN_THREADS.min(cores), cores);
-        let tasks = base.scan_tasks(threads * 4, region);
-        let spanned: usize = tasks.iter().map(|t| t.cells()).sum();
-        let threads = threads.min(spanned / CELLS_PER_SCAN_THREAD);
-        if threads > 1 && tasks.len() > 2 {
-            SCANNING.fetch_add(threads, Ordering::Relaxed);
-            struct Done(usize);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    SCANNING.fetch_sub(self.0, Ordering::Relaxed);
-                }
-            }
-            let _done = Done(threads);
+        let (tasks, busy) = scan_plan(base, region);
+        if let Some(busy) = busy {
+            let threads = busy.0;
             let next = std::sync::atomic::AtomicUsize::new(0);
             // Many cells: one table of them the threads add to together,
             // not one each (see `SharedSums`).
@@ -301,6 +289,25 @@ pub(super) const MIN_SCAN_THREADS: usize = 2;
 /// Scan threads running now, over every cube.
 pub(super) static SCANNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The parts a scan of a region of a store is split into and, where more
+/// than one thread is worth it, the threads it takes (busy until the guard
+/// drops): the cores other scans leave free (a lone scan takes them all,
+/// concurrent scans share the machine), at least MIN_SCAN_THREADS, no more
+/// than the cells to visit keep busy.
+pub(super) fn scan_plan(
+    base: &crate::store::CellStore,
+    region: &[Option<Vec<ElementId>>],
+) -> (Vec<crate::store::ScanTask>, Option<BusyThreads>) {
+    let cores = crate::numa::cores();
+    let busy = SCANNING.load(Ordering::Relaxed);
+    let threads = cores.saturating_sub(busy).clamp(MIN_SCAN_THREADS.min(cores), cores);
+    let tasks = base.scan_tasks(threads * 4, region);
+    let spanned: usize = tasks.iter().map(|t| t.cells()).sum();
+    let threads = threads.min(spanned / CELLS_PER_SCAN_THREAD);
+    let busy = (threads > 1 && tasks.len() > 2).then(|| BusyThreads::take(threads));
+    (tasks, busy)
+}
+
 /// Threads a parallel piece of work (a scan, a rule kernel pass) may take
 /// now: the cores other such work leaves free, at least MIN_SCAN_THREADS,
 /// at most the cores; one (the work is done on its caller's thread) once
@@ -312,11 +319,17 @@ pub(crate) fn take_threads() -> BusyThreads {
     let busy = SCANNING.load(Ordering::Relaxed);
     let threads =
         if busy >= cores * 2 { 1 } else { cores.saturating_sub(busy).clamp(MIN_SCAN_THREADS.min(cores), cores) };
-    SCANNING.fetch_add(threads, Ordering::Relaxed);
-    BusyThreads(threads)
+    BusyThreads::take(threads)
 }
 
 pub(crate) struct BusyThreads(pub usize);
+
+impl BusyThreads {
+    fn take(threads: usize) -> BusyThreads {
+        SCANNING.fetch_add(threads, Ordering::Relaxed);
+        BusyThreads(threads)
+    }
+}
 
 impl Drop for BusyThreads {
     fn drop(&mut self) {
@@ -328,6 +341,49 @@ impl Drop for BusyThreads {
 /// each) to be read by a scan and added in the order of lookups.
 pub(super) const HELD_CELLS: u128 = 1 << 20;
 
+/// Where each combination of per-position sorted ids sits in a grid of them
+/// all (mixed radix, the last position turning fastest).
+pub(super) struct GridIndex {
+    /// Per position, by id: its place among the position's ids (`u32::MAX`:
+    /// not one of them).
+    ordinals: Vec<Vec<u32>>,
+    strides: Vec<usize>,
+}
+
+impl GridIndex {
+    pub(super) fn new(ids: &[Vec<ElementId>]) -> GridIndex {
+        let n = ids.len();
+        let mut strides = vec![1usize; n];
+        for p in (0..n.saturating_sub(1)).rev() {
+            strides[p] = strides[p + 1] * ids[p + 1].len();
+        }
+        let ordinals = ids
+            .iter()
+            .map(|v| {
+                let mut table = vec![u32::MAX; v.last().map_or(0, |&m| m as usize + 1)];
+                for (i, &id) in v.iter().enumerate() {
+                    table[id as usize] = i as u32;
+                }
+                table
+            })
+            .collect();
+        GridIndex { ordinals, strides }
+    }
+
+    /// A combination's place in the grid (`None`: not one of its).
+    #[inline]
+    pub(super) fn slot(&self, k: &[ElementId]) -> Option<usize> {
+        let mut at = 0usize;
+        for ((table, &stride), &e) in self.ordinals.iter().zip(&self.strides).zip(k) {
+            match table.get(e as usize) {
+                Some(&o) if o != u32::MAX => at += o as usize * stride,
+                _ => return None,
+            }
+        }
+        Some(at)
+    }
+}
+
 /// Odometer over every leaf combination of a slice's region, each cell
 /// found added to the totals above it: a total is given its leaves in the
 /// order `enumerate` gives them (ascending ids, the last position turning
@@ -338,120 +394,103 @@ pub(super) fn enumerate_slice(
     slice: &crate::slice::Slice,
     scan: Option<&[Option<Vec<ElementId>>]>,
 ) -> Vec<Sum> {
-    let ids: Vec<Vec<ElementId>> = slice.region_sorted().into_iter().flatten().collect();
+    let ids = slice.region_sorted();
     let mut sums = slice.sums();
     if ids.iter().any(|v| v.is_empty()) {
         return sums.finish_sums();
     }
-    let n = ids.len();
-    let mut idx = vec![0usize; n];
-    let mut key: Vec<ElementId> = ids.iter().map(|v| v[0]).collect();
     let held: Option<Vec<f64>> = scan.map(|region| {
-        let mut strides = vec![1usize; n];
-        for p in (0..n.saturating_sub(1)).rev() {
-            strides[p] = strides[p + 1] * ids[p + 1].len();
-        }
-        let ordinals: Vec<Vec<u32>> = ids
-            .iter()
-            .map(|v| {
-                let mut table = vec![u32::MAX; v.last().map_or(0, |&m| m as usize + 1)];
-                for (i, &id) in v.iter().enumerate() {
-                    table[id as usize] = i as u32;
-                }
-                table
-            })
-            .collect();
+        let grid = GridIndex::new(ids);
         let mut cells = vec![0.0; ids.iter().map(Vec::len).product()];
         store.for_each_number_in(region, |k, v| {
-            let mut at = 0usize;
-            for p in 0..n {
-                match ordinals[p].get(k[p] as usize) {
-                    Some(&o) if o != u32::MAX => at += o as usize * strides[p],
-                    _ => return,
-                }
+            if let Some(at) = grid.slot(k) {
+                cells[at] = v;
             }
-            cells[at] = v;
         });
         cells
     });
     let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
     let id_at = |d: usize, i: usize| ids[d][i];
-    let mut ahead = Ahead::new(&lens, &key, id_at);
+    let mut cell = Odometer::new(&lens, id_at);
+    let mut ahead = cell.ahead(&lens, id_at);
     let mut at = 0usize;
     loop {
         let v = match &held {
             Some(cells) => cells[at],
             None => {
-                ahead.next(store, &lens, id_at);
-                store.get_number(&key)
+                ahead.prefetch(store, &lens, id_at);
+                store.get_number(&cell.key)
             }
         };
         at += 1;
         if v != 0.0 {
-            sums.add(&key, v);
+            sums.add(&cell.key, v);
         }
-        let mut d = n;
-        loop {
-            if d == 0 {
-                return sums.finish_sums();
-            }
-            d -= 1;
-            idx[d] += 1;
-            if idx[d] < ids[d].len() {
-                key[d] = ids[d][idx[d]];
-                break;
-            }
-            idx[d] = 0;
-            key[d] = ids[d][0];
+        if !cell.step(&lens, id_at) {
+            return sums.finish_sums();
         }
     }
 }
 
 /// Lookups an enumeration of leaf combinations asks the store's key filter
-/// to bring into the cache ahead of it (see `Ahead`).
+/// to bring into the cache ahead of it (see `Odometer::ahead`).
 pub(super) const LOOKUPS_AHEAD: usize = 16;
 
-/// A second odometer over the leaf combinations an enumeration looks up,
-/// `LOOKUPS_AHEAD` of them in front: each combination it passes has its
-/// block of the key filter, the first thing a lookup reads (a cache miss a
-/// combination on a large store), asked for while the lookups behind it
-/// run.
-pub(super) struct Ahead {
+/// Odometer over every combination of one choice a position (`lens[d]` at
+/// position `d`, `at(d, i)` the id of the `i`th), the last position turning
+/// fastest. (Every position has at least one.)
+#[derive(Clone)]
+pub(super) struct Odometer {
     idx: Vec<usize>,
     key: Vec<ElementId>,
+    /// Past the last combination.
     done: bool,
 }
 
-impl Ahead {
-    fn new(lens: &[usize], first: &[ElementId], at: impl Fn(usize, usize) -> ElementId) -> Ahead {
-        let mut a = Ahead { idx: vec![0; lens.len()], key: first.to_vec(), done: false };
+impl Odometer {
+    /// At the first combination.
+    fn new(lens: &[usize], at: impl Fn(usize, usize) -> ElementId) -> Odometer {
+        Odometer { idx: vec![0; lens.len()], key: (0..lens.len()).map(|d| at(d, 0)).collect(), done: false }
+    }
+
+    /// A second odometer over the combinations an enumeration looks up,
+    /// `LOOKUPS_AHEAD` of them in front: each combination it passes has its
+    /// block of the key filter, the first thing a lookup reads (a cache miss
+    /// a combination on a large store), asked for while the lookups behind
+    /// it run (see `prefetch`).
+    fn ahead(&self, lens: &[usize], at: impl Fn(usize, usize) -> ElementId) -> Odometer {
+        let mut a = self.clone();
         for _ in 0..LOOKUPS_AHEAD {
-            a.step(lens, &at);
+            if !a.step(lens, &at) {
+                break;
+            }
         }
         a
     }
 
-    /// Asks for the combination in front, and moves on.
+    /// Asks for the combination it is at, and moves on.
     #[inline]
-    fn next(&mut self, store: &StoreView<'_>, lens: &[usize], at: impl Fn(usize, usize) -> ElementId) {
+    fn prefetch(&mut self, store: &StoreView<'_>, lens: &[usize], at: impl Fn(usize, usize) -> ElementId) {
         if !self.done {
             store.prefetch_number(&self.key);
             self.step(lens, at);
         }
     }
 
-    fn step(&mut self, lens: &[usize], at: impl Fn(usize, usize) -> ElementId) {
+    /// Moves to the next combination (`false`: there is none).
+    #[inline]
+    fn step(&mut self, lens: &[usize], at: impl Fn(usize, usize) -> ElementId) -> bool {
         let mut d = lens.len();
         loop {
             if d == 0 {
                 self.done = true;
-                return;
+                return false;
             }
             d -= 1;
             self.idx[d] += 1;
             if self.idx[d] < lens[d] {
                 self.key[d] = at(d, self.idx[d]);
-                return;
+                return true;
             }
             self.idx[d] = 0;
             self.key[d] = at(d, 0);
@@ -461,38 +500,24 @@ impl Ahead {
 
 /// Odometer over every leaf combination, probing the hash map for each.
 pub(super) fn enumerate(store: &StoreView<'_>, weights: &[LeafWeights]) -> Sum {
-    let n = weights.len();
-    let mut idx = vec![0usize; n];
-    let mut key: Vec<ElementId> = weights.iter().map(|w| w.get(0).0).collect();
-    let mut sum = Sum::default();
     let lens: Vec<usize> = weights.iter().map(LeafWeights::len).collect();
     let at = |d: usize, i: usize| weights[d].get(i).0;
-    let mut ahead = Ahead::new(&lens, &key, at);
+    let mut cell = Odometer::new(&lens, at);
+    let mut ahead = cell.ahead(&lens, at);
+    let mut sum = Sum::default();
     loop {
-        ahead.next(store, &lens, at);
-        let v = store.get_number(&key);
+        ahead.prefetch(store, &lens, at);
+        let v = store.get_number(&cell.key);
         if v != 0.0 {
             // (Weight by weight, as `leaf_term`.)
             let mut term = v;
-            for (&i, ws) in idx.iter().zip(weights) {
+            for (&i, ws) in cell.idx.iter().zip(weights) {
                 term *= ws.get(i).1;
             }
             sum.add(term);
         }
-        // advance
-        let mut d = n;
-        loop {
-            if d == 0 {
-                return sum;
-            }
-            d -= 1;
-            idx[d] += 1;
-            if idx[d] < weights[d].len() {
-                key[d] = weights[d].get(idx[d]).0;
-                break;
-            }
-            idx[d] = 0;
-            key[d] = weights[d].get(0).0;
+        if !cell.step(&lens, at) {
+            return sum;
         }
     }
 }
@@ -555,8 +580,7 @@ mod ahead_tests {
                 }
             }
         }
-        let first: Vec<ElementId> = ids.iter().map(|v| v[0]).collect();
-        let mut ahead = Ahead::new(&lens, &first, at);
+        let mut ahead = Odometer::new(&lens, at).ahead(&lens, at);
         let mut passed = Vec::new();
         while !ahead.done {
             passed.push(ahead.key.clone());
@@ -565,7 +589,8 @@ mod ahead_tests {
         assert_eq!(passed, all[LOOKUPS_AHEAD..].to_vec());
         // Fewer combinations than that: nothing in front.
         let few = [2usize, 3];
-        let ahead = Ahead::new(&few, &[0, 0], |_, i| i as ElementId);
+        let at = |_: usize, i: usize| i as ElementId;
+        let ahead = Odometer::new(&few, at).ahead(&few, at);
         assert!(ahead.done);
     }
 }

@@ -23,7 +23,7 @@ impl RV {
     pub(super) fn text(&self) -> String {
         match self {
             RV::Str(s) => s.clone(),
-            RV::Num(n) => format_number(*n),
+            RV::Num(n) => number_text(*n),
             _ => String::new(),
         }
     }
@@ -32,7 +32,7 @@ impl RV {
     pub(super) fn as_text(&self) -> std::borrow::Cow<'_, str> {
         match self {
             RV::Str(s) => std::borrow::Cow::Borrowed(s),
-            RV::Num(n) => std::borrow::Cow::Owned(format_number(*n)),
+            RV::Num(n) => std::borrow::Cow::Owned(number_text(*n)),
             _ => std::borrow::Cow::Borrowed(""),
         }
     }
