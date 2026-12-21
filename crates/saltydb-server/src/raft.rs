@@ -2,7 +2,8 @@
 //! catalog (every node is a voter) and one per shard (its replicas).
 //!
 //! * The **Raft log** of a group lives in `<data>/raft/<group>/`: an
-//!   append-only file of CRC-framed CBOR entries plus the current vote.
+//!   append-only file of CRC-framed entries (each its log id, then its
+//!   payload as CBOR: see `ID_BYTES`) plus the current vote.
 //! * The **state machine** is the database itself. Entry `i` of the catalog
 //!   group becomes catalog record `i`, entry `i` of a shard group shard record
 //!   `i` (blank and membership entries become empty records), so the
@@ -596,8 +597,7 @@ pub type StoredMembership = StoredMembershipOf<TypeConfig>;
 pub type SnapshotMeta = SnapshotMetaOf<TypeConfig>;
 pub type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
 
-/// A log id (tests).
-#[cfg(test)]
+/// The leader of a log id.
 pub(crate) fn leader(term: u64, node: NodeId) -> openraft::type_config::alias::CommittedLeaderIdOf<TypeConfig> {
     openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig> { term, node_id: node }
 }
@@ -642,10 +642,52 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Opt
 /// The version of what a group's folder keeps (the log's entries, the
 /// vote, the snapshot's metadata as the consensus library writes them),
 /// in the file `format`. A folder of another version is refused, not
-/// read (see `check_format`). (4: control cubes listed in `}Cubes` as
-/// they are made, as the database log's version 6.)
+/// read (see `check_format`). (5: a frame of the log holds its entry's
+/// log id before the entry's payload, and the id is not in the CBOR.)
 const FORMAT_FILE: &str = "format";
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
+
+/// A frame of the log file is a length (u32) and a checksum (CRC-32, u32)
+/// of what follows: the entry's index, its term and the node that led the
+/// term (u64 each), then the entry's payload as CBOR. All numbers low byte
+/// first. Opening a log reads the ids and decodes no entry: decoding took
+/// nine tenths of the time to open a log of single-cell writes (0.6 s of
+/// 64 MB, 321,000 entries).
+const ID_BYTES: usize = 24;
+
+fn id_bytes(id: &LogId) -> [u8; ID_BYTES] {
+    let mut b = [0u8; ID_BYTES];
+    b[..8].copy_from_slice(&id.index.to_le_bytes());
+    b[8..16].copy_from_slice(&id.leader_id.term.to_le_bytes());
+    b[16..].copy_from_slice(&id.leader_id.node_id.to_le_bytes());
+    b
+}
+
+/// The log id at the start of a frame's content (`ID_BYTES` or more).
+fn id_of(b: &[u8]) -> LogId {
+    let n = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    LogId::new(leader(n(8), n(16)), n(0))
+}
+
+/// The entry of a frame's content.
+fn entry_of(content: &[u8]) -> Result<Entry, String> {
+    if content.len() < ID_BYTES {
+        return Err(format!("a frame of {} bytes holds no entry", content.len()));
+    }
+    let payload = ciborium::from_reader(&content[ID_BYTES..]).map_err(|e| e.to_string())?;
+    Ok(Entry { log_id: id_of(content), payload })
+}
+
+/// An entry of the log file that is whole by its checksum and no entry.
+fn unreadable(path: &Path, offset: u64, why: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{}: the entry at offset {offset} cannot be read ({why}). It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
+            path.display()
+        ),
+    )
+}
 
 /// Refuses a group's folder written in another format, and marks a new
 /// one with this version's. A folder with consensus state and no mark is
@@ -866,10 +908,11 @@ impl LogStore {
         let file = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
         let len = file.metadata()?.len();
         // Index the log, truncating a torn tail.
-        let mut offsets = Vec::new();
+        let mut offsets: Vec<(u64, u64, u64)> = Vec::new();
         let mut last_log_id = None;
         let mut reader = BufReader::new(File::open(&path)?);
         let mut pos = 0u64;
+        let mut buf = Vec::new();
         while pos + 8 <= len {
             let mut hdr = [0u8; 8];
             if reader.read_exact(&mut hdr).is_err() {
@@ -880,7 +923,7 @@ impl LogStore {
             if pos + 8 + n > len {
                 break;
             }
-            let mut buf = vec![0u8; n as usize];
+            buf.resize(n as usize, 0);
             if reader.read_exact(&mut buf).is_err() || crc32fast::hash(&buf) != crc {
                 break;
             }
@@ -890,17 +933,19 @@ impl LogStore {
             if n == 0 {
                 break;
             }
-            let entry: Entry = ciborium::from_reader(&buf[..]).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "{}: the entry at offset {pos} cannot be read ({e}). It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
-                        path.display()
-                    ),
-                )
-            })?;
-            offsets.push((entry.log_id.index, pos, 8 + n));
-            last_log_id = Some(entry.log_id);
+            // The entry's id is read and the entry is not decoded (one that
+            // is whole by its checksum and cannot be decoded is refused
+            // where it is read: `read_range`). The ids are checked: the
+            // index is what entries are found by, in order.
+            if buf.len() < ID_BYTES {
+                return Err(unreadable(&path, pos, &format!("a frame of {n} bytes holds no entry")));
+            }
+            let id = id_of(&buf);
+            if let Some(&(before, _, _)) = offsets.last().filter(|l| l.0 >= id.index) {
+                return Err(unreadable(&path, pos, &format!("entry {} follows entry {before}", id.index)));
+            }
+            offsets.push((id.index, pos, 8 + n));
+            last_log_id = Some(id);
             pos += 8 + n;
         }
         if pos < len {
@@ -908,7 +953,7 @@ impl LogStore {
             // write cut short. Cut there, entries this node acknowledged
             // were dropped without a word (robustness X6): the log is
             // refused as it is.
-            let whole = |payload: &[u8]| ciborium::from_reader::<Entry, _>(payload).is_ok();
+            let whole = |content: &[u8]| entry_of(content).is_ok();
             if let Some(later) = saltydb_core::wal::frame_after(&path, pos, whole)? {
                 return Err(std::io::Error::other(format!(
                     "{}: a damaged entry at offset {pos}, and whole entries after it (from offset {later}): the consensus log is damaged in its middle. It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
@@ -962,23 +1007,34 @@ impl LogStore {
         let mut f = File::open(&inner.path)?;
         f.seek(SeekFrom::Start(inner.offsets[first].1))?;
         let mut r = BufReader::new(f);
-        for &(idx, _, n) in &inner.offsets[first..] {
+        for &(idx, at, n) in &inner.offsets[first..] {
             if idx >= end_excl {
                 break;
             }
             let mut buf = vec![0u8; n as usize];
             r.read_exact(&mut buf)?;
-            out.push(ciborium::from_reader(&buf[8..]).map_err(io)?);
+            // (Checked as it is read: opening the log decoded no entry.)
+            if crc32fast::hash(&buf[8..]).to_le_bytes() != buf[4..8] {
+                return Err(unreadable(&inner.path, at, "its checksum does not match"));
+            }
+            out.push(entry_of(&buf[8..]).map_err(|e| unreadable(&inner.path, at, &e))?);
         }
         Ok(out)
     }
 
     /// Log id of entry `index`, if present (or the last purged one).
     pub fn log_id_at(&self, index: u64) -> Option<LogId> {
-        if let Some(p) = self.inner.lock().last_purged.filter(|p| p.index == index) {
+        let inner = self.inner.lock();
+        if let Some(p) = inner.last_purged.filter(|p| p.index == index) {
             return Some(p);
         }
-        self.read_range(index, index + 1).ok()?.into_iter().next().map(|e| e.log_id)
+        // (The id alone, from its frame: the entry is not decoded.)
+        let at = inner.offsets[inner.offsets.binary_search_by_key(&index, |o| o.0).ok()?].1;
+        let mut id = [0u8; ID_BYTES];
+        let mut f = File::open(&inner.path).ok()?;
+        f.seek(SeekFrom::Start(at + 8)).ok()?;
+        f.read_exact(&mut id).ok()?;
+        Some(id_of(&id))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1171,13 +1227,16 @@ impl LogStore {
         let mut frames = Vec::new();
         let mut appended = Vec::new();
         for e in entries {
-            let mut payload = Vec::new();
-            ciborium::into_writer(&e, &mut payload).map_err(io)?;
-            let n = payload.len() as u64;
-            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-            buf.extend_from_slice(&payload);
-            frames.push((e.log_id, n));
+            // (Written where it goes: the length and the checksum after.)
+            let at = buf.len();
+            buf.extend_from_slice(&[0; 8]);
+            buf.extend_from_slice(&id_bytes(&e.log_id));
+            ciborium::into_writer(&e.payload, &mut buf).map_err(io)?;
+            let n = buf.len() - at - 8;
+            let crc = crc32fast::hash(&buf[at + 8..]);
+            buf[at..at + 4].copy_from_slice(&(n as u32).to_le_bytes());
+            buf[at + 4..at + 8].copy_from_slice(&crc.to_le_bytes());
+            frames.push((e.log_id, n as u64));
             appended.push(e);
         }
         inner.file.write_all(&buf)?;
@@ -1741,6 +1800,9 @@ pub fn members(ids: &[NodeId]) -> BTreeMap<NodeId, BasicNode> {
 
 #[cfg(test)]
 mod staged_tests;
+
+#[cfg(test)]
+mod log_tests;
 
 #[cfg(test)]
 mod tests {
