@@ -101,6 +101,10 @@ As on the reference server (probed):
 * It is not renamed: users have no rename (a `Name` in a `PATCH` is passed over, as there).
 * A security administrator does not make it (`POST Users` with its name while it is not there is
   refused `400`, code `63`), as it does not change, disable or delete it.
+* A security administrator does not set its password, nor any administrator's (`400`, code
+  `67`, "You lack the security privileges to change an ADMIN's password.", as there).
+* It is known by any spelling of its name that names the same user (case and spaces aside, as
+  every name in a model): `DeleteClient('ad MIN')` is refused as `DeleteClient('Admin')` is.
 
 While no user of that name exists, nobody is an administrator by it: the first Basic login
 with the configured password makes it (while the database has no administrator), or an
@@ -110,7 +114,8 @@ provider's token naming it never makes it, though `AutoCreateUsers` makes other 
 in the database (an administrator from the token's groups, with `AdministratorGroupsFromToken`,
 or in `Mixed` mode), and its tokens then sign in as the administrator. A user of that name with
 a password is the database's own, and a token naming it is refused as for any such user.
-Changing `AdminUser` in the configuration makes the newly named user the administrator from the
+A database where a user of that name had been taken out of `ADMIN` finds it an administrator
+again. Changing `AdminUser` in the configuration makes the newly named user the administrator from the
 next start, and the one named before an ordinary user (an administrator only while in
 `ADMIN`).
 

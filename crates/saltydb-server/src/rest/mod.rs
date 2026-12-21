@@ -728,6 +728,10 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 if !p.can_manage_security() {
                     return Err(denied("63", "ObjectSecurityNoAdminRights"));
                 }
+                // (An administrator's password, in the reference server's words.)
+                if matches!(op, Op::UpdateUser { name, password_hash: Some(_), .. } if is_admin(name)) {
+                    return Err(denied("67", "You lack the security privileges to change an ADMIN's password."));
+                }
                 let reaches_admins = match op {
                     Op::UpdateUser { name, .. } | Op::DeleteUser { name } => is_admin(name),
                     // (The configured administrator is one as it is made.)

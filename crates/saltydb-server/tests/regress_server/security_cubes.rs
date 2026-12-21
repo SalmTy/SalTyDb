@@ -797,3 +797,62 @@ fn the_configured_administrator_is_one_whatever_its_groups() {
     }
     assert_eq!(groups_of(&s, "Admin"), ["ADMIN", "G2"]);
 }
+
+/// The configured administrator outside `ADMIN`, more of what the
+/// reference server answered for its built-in `Admin` (probed): in
+/// `SecurityAdmin` and `DataAdmin` only it is `Type` `Admin`; in a group
+/// with `NONE` on a cell it reads and writes that cell (`Updateable`
+/// plain), writes `}CubeSecurity` and makes an administrator; a security
+/// administrator setting its password is refused (`67`, as for any
+/// administrator); it puts itself back in `ADMIN`. It is known by any
+/// spelling of its name: a process's `DeleteClient` of it in other case
+/// and spacing is a minor error, it stays.
+#[test]
+fn the_configured_administrator_outside_admin_by_any_spelling() {
+    let s = served(true);
+    admin(&s, "POST", "Cubes", cube("}CellSecurity_C", &["A", "M", "}Groups"]));
+    right3(&s, "}CellSecurity_C", ["a", "v", "G1"], "NONE");
+    let me =
+        |s: &Server| s.by("sa", "GET", "Users('Admin')?$select=Type&$expand=Groups($select=Name)", Value::Null).body;
+    // (u1 writes }ClientGroups, through G1.)
+    for (g, v) in [("SecurityAdmin", "SecurityAdmin"), ("DataAdmin", "DataAdmin"), ("ADMIN", "")] {
+        assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", g], json!(v)).0, 204);
+    }
+    // (In the order of `}Groups`; the reference server listed them as given.)
+    let m = me(&s);
+    assert_eq!(
+        (&m["Type"], names(&json!({ "value": m["Groups"] }))),
+        (&json!("Admin"), vec!["DataAdmin".into(), "SecurityAdmin".into()])
+    );
+    for (g, v) in [("G1", "G1"), ("SecurityAdmin", ""), ("DataAdmin", "")] {
+        assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", g], json!(v)).0, 204);
+    }
+    assert_eq!(groups_of(&s, "Admin"), ["G1"]);
+    let q = "SELECT {[A].[A].[a]} ON 0, {[M].[M].[v]} ON 1 FROM [C]";
+    assert_eq!(cells(&s, "Admin", q).unwrap()[0].2, PLAIN);
+    assert_ne!(cells(&s, "u1", q).unwrap()[0].2, PLAIN);
+    assert_eq!(put(&s, "Admin", "C", &["a", "v"], json!(11)).0, 204);
+    assert_eq!(put(&s, "Admin", "}CubeSecurity", &["C", "G2"], json!("READ")).0, 204);
+    let made = s.by(
+        "Admin",
+        "POST",
+        "Users",
+        json!({ "Name": "n", "Password": "pw", "Groups@odata.bind": ["Groups('ADMIN')"] }),
+    );
+    assert_eq!((made.status, &made.body["Type"]), (201, &json!("Admin")), "{}", made.text);
+    let r = s.by("sa", "PATCH", "Users('Admin')", json!({ "Password": "Tide-Rope-90311" }));
+    assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("67")), "{}", r.text);
+    let r = s.by("sa", "PATCH", "Users('n')", json!({ "Password": "Tide-Rope-90311" }));
+    assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("67")), "{}", r.text);
+    let run = s.by(
+        "n",
+        "POST",
+        "ExecuteProcessWithReturn",
+        json!({ "Process": { "PrologProcedure": "DeleteClient('ad MIN');" } }),
+    );
+    assert_eq!(run.body["ProcessExecuteStatusCode"], json!("HasMinorErrors"), "{}", run.text);
+    assert_eq!(s.by("n", "GET", "Users('Admin')?$select=Name", Value::Null).status, 200);
+    let back = json!({ "Groups@odata.bind": ["Groups('ADMIN')"] });
+    assert_eq!(s.by("Admin", "PATCH", "Users('Admin')", back).status, 200);
+    assert_eq!(groups_of(&s, "Admin"), ["ADMIN"]);
+}

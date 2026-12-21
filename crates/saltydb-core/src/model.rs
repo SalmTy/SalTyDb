@@ -116,9 +116,10 @@ impl Model {
     }
 
     /// Whether `user` is the configured administrator (`Security.AdminUser`),
-    /// an administrator whatever its groups.
+    /// an administrator whatever its groups: by any spelling of the name
+    /// that names the same user (case and spaces aside).
     pub fn is_admin_user(&self, user: &str) -> bool {
-        !self.admin_user.is_empty() && self.admin_user.eq_ignore_ascii_case(user)
+        !self.admin_user.is_empty() && crate::name::names_equal(&self.admin_user, user)
     }
 }
 
