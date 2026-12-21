@@ -328,6 +328,9 @@ impl KeySet {
     pub(crate) fn from_packed(packing: Arc<Packing>, mut keys: Vec<u128>) -> KeySet {
         let arity = packing.arity();
         if !keys.windows(2).all(|w| w[0] < w[1]) {
+            // (Counted like a flat listing's sort: uncounted, a packed
+            // listing read as never sorted whatever order it came in.)
+            super::stats::bump(|s| s.listings_sorted += 1);
             keys.sort_unstable();
             keys.dedup();
         }
@@ -1491,12 +1494,17 @@ mod tests {
             for at in [0, arity / 2, arity - 1] {
                 let what = format!("arity {arity} n {n} at {at}");
                 let as_listed = replaced_as_listed(&keys, &[(at, 2)]);
+                crate::rules::stats::take();
                 let got = replaced_checked(&keys, &[(at, 2)], &what);
+                let sorted = crate::rules::stats::take().listings_sorted;
                 // (The first position turns fastest: replaced, the addresses
-                // come out of order and repeat.)
+                // come out of order and repeat. The sort is counted, of a
+                // packed set as of a flat one: what lets the count of none
+                // elsewhere say that nothing was sorted.)
                 if at == 0 {
                     assert!(!strictly_ascending(&as_listed), "{what}");
                     assert!(got.len() < keys.len(), "{what}");
+                    assert_eq!(sorted, 1, "{what}: sorts counted");
                 }
             }
             if arity >= 3 {
