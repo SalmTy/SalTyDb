@@ -41,7 +41,7 @@ impl Database {
             self.notify_catalog();
             return outcome;
         }
-        let cache_limit = self.config.engine.consolidation_cache_entries.max(1);
+        let cache_limit = self.config.engine.cache_limit();
         let ts = timestamp_us / 1000;
         let mut model = (*self.model()).clone();
         // (The changed cells a user's sandboxes may hold were counted where
@@ -146,19 +146,16 @@ impl Database {
     ) -> Result<Result<u64>> {
         // Until the entry's cells are written, readers take the shard as
         // applied up to where it was before (see [`Self::visible_lsn`]).
-        struct Applying<'a>(&'a Shards, u32);
-        impl Drop for Applying<'_> {
-            fn drop(&mut self) {
-                self.0.applying.lock().remove(&self.1);
-            }
+        let _applying = self.shards.mark_applying(shard, || self.applied_lsn(Some(shard)));
+        if lsn <= self.applied_lsn(Some(shard)) {
+            return Ok(Ok(lsn));
         }
-        {
-            let mut applying = self.shards.applying.lock();
-            let before = self.applied_lsn(Some(shard));
-            applying.insert(shard, before);
+        self.wait_catalog_to_apply(write.catalog_lsn)?;
+        if ops.iter().any(twophase::is_tx_op) {
+            return self.apply_shard_tx(shard, lsn, timestamp_us, ops);
         }
-        let _applying = Applying(&self.shards, shard);
-        self.apply_shard_entry_logged(shard, lsn, timestamp_us, write, ops)
+        let mut outcomes = self.apply_shard_writes(shard, lsn, &[(timestamp_us, write, ops, None)], false)?;
+        Ok(outcomes.pop().expect("one outcome per write"))
     }
 
     /// The shard's log position whose cells readers on this node can see:
@@ -169,60 +166,6 @@ impl Database {
             Some(before) => *before,
             None => self.applied_lsn(Some(shard)),
         }
-    }
-
-    fn apply_shard_entry_logged(
-        &self,
-        shard: u32,
-        lsn: u64,
-        timestamp_us: u64,
-        write: &ShardWrite,
-        ops: &[Op],
-    ) -> Result<Result<u64>> {
-        if lsn <= self.applied_lsn(Some(shard)) {
-            return Ok(Ok(lsn));
-        }
-        self.wait_catalog_to_apply(write.catalog_lsn)?;
-        if ops.iter().any(twophase::is_tx_op) {
-            return self.apply_shard_tx(shard, lsn, timestamp_us, ops);
-        }
-        let _gate = crate::cancel::read(&self.gate, || "the database's model changes to end".into());
-        let model = self.model();
-        let (kept, batches, failure, refused) = match Self::stage_shard_write(&model, shard, lsn, write, ops) {
-            Ok((kept, batches, refused)) => (kept, batches, None, refused),
-            Err(e) => {
-                left_out(format!("entry {lsn} of shard {shard}: refused as it was applied: {e}"));
-                (Vec::new(), Vec::new(), Some(e), None)
-            }
-        };
-        let log = self.shards.log(shard)?;
-        let mut cubes: Vec<Arc<Cube>> = batches.iter().map(|((c, _), _)| c.clone()).collect();
-        cubes.sort_by_key(|c| NameKey::new(c.name()));
-        cubes.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let _commit: Vec<_> = cubes
-            .iter()
-            .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
-            .collect();
-        // Tag with the catalog position at apply time on this node, which is
-        // where recovery must replay it.
-        let catalog_lsn = self.wal.last_lsn();
-        let mut kept = kept;
-        let old = self.old_values(&model, &kept);
-        kept.extend(old);
-        if let Some(e) = failure {
-            log.append_record(&LogRecord::new(lsn, timestamp_us, Vec::new(), catalog_lsn))?;
-            return Ok(Err(e));
-        }
-        log.append_record(&LogRecord::new(lsn, timestamp_us, kept, catalog_lsn))?;
-        let ts = timestamp_us / 1000;
-        let _applying = crate::cube::Applying::begin();
-        for ((cube, writes), add) in batches {
-            cell_effect(cube, writes, add).apply(ts, &self.shards);
-        }
-        Ok(match refused {
-            Some(e) => Err(e),
-            None => Ok(lsn),
-        })
     }
 
     /// The last cells of shard entries this process left out as it applied
@@ -393,23 +336,29 @@ impl Database {
         lsn: u64,
         writes: &[(u64, &ShardWrite, &[Op], Option<&str>)],
     ) -> Result<Vec<Result<u64>>> {
-        struct Applying<'a>(&'a Shards, u32);
-        impl Drop for Applying<'_> {
-            fn drop(&mut self) {
-                self.0.applying.lock().remove(&self.1);
-            }
-        }
-        {
-            let mut applying = self.shards.applying.lock();
-            let before = self.applied_lsn(Some(shard));
-            applying.insert(shard, before);
-        }
-        let _applying = Applying(&self.shards, shard);
+        let _applying = self.shards.mark_applying(shard, || self.applied_lsn(Some(shard)));
         if lsn <= self.applied_lsn(Some(shard)) {
             return Ok(writes.iter().map(|_| Ok(lsn)).collect());
         }
         let catalog = writes.iter().map(|(_, w, _, _)| w.catalog_lsn).max().unwrap_or(0);
         self.wait_catalog_to_apply(catalog)?;
+        self.apply_shard_writes(shard, lsn, writes, true)
+    }
+
+    /// The writes of shard entry `lsn` (each with its time, what it was
+    /// validated against, its operations and its user) applied, the
+    /// catalog applied as far as they need: one record of the shard's log
+    /// for all of them. Each write is applied or rejected by itself, in
+    /// order; one outcome per write. `shared`: the entry is shared, and a
+    /// write of anything but cell writes is refused (it has an entry of its
+    /// own, whose other operations are left out here).
+    fn apply_shard_writes(
+        &self,
+        shard: u32,
+        lsn: u64,
+        writes: &[(u64, &ShardWrite, &[Op], Option<&str>)],
+        shared: bool,
+    ) -> Result<Vec<Result<u64>>> {
         let _gate = crate::cancel::read(&self.gate, || "the database's model changes to end".into());
         let model = self.model();
         let mut outcomes = Vec::with_capacity(writes.len());
@@ -418,9 +367,9 @@ impl Database {
         // Whose the operations kept are, as runs (see `LogRecord::users`).
         let mut users: Vec<(u32, Option<String>)> = Vec::new();
         for (timestamp_us, write, ops, user) in writes {
-            // (Anything but cell writes has an entry of its own.)
-            let result = if Self::batchable(ops) {
+            let result = if !shared || Self::batchable(ops) {
                 Self::stage_shard_write(&model, shard, lsn, write, ops)
+                    .inspect_err(|e| left_out(format!("entry {lsn} of shard {shard}: refused as it was applied: {e}")))
             } else {
                 Err(Error::invalid("only cell writes share a log entry"))
             };
@@ -443,12 +392,8 @@ impl Database {
         let log = self.shards.log(shard)?;
         let mut cubes: Vec<Arc<Cube>> =
             staged.iter().flat_map(|(_, b)| b.iter().map(|((c, _), _)| c.clone())).collect();
-        cubes.sort_by_key(|c| NameKey::new(c.name()));
-        cubes.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let _commit: Vec<_> = cubes
-            .iter()
-            .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
-            .collect();
+        Cube::in_lock_order(&mut cubes);
+        let _commit = Cube::lock_writers(&cubes);
         let timestamp_us = writes.iter().map(|(t, _, _, _)| *t).max().unwrap_or(0);
         // (After the runs of users: of no user's.)
         let old = self.old_values(&model, &kept);
@@ -461,6 +406,8 @@ impl Database {
         if users.len() <= 1 {
             users.clear();
         }
+        // (Tagged with the catalog position at apply time on this node,
+        // which is where recovery must replay it.)
         log.append_record(&LogRecord {
             lsn,
             timestamp_us,
@@ -470,13 +417,12 @@ impl Database {
             users,
             depends: None,
         })?;
-        let applying = crate::cube::Applying::begin();
+        let _applying = crate::cube::Applying::begin();
         for (timestamp_us, batches) in staged {
             for ((cube, cells), add) in batches {
                 cell_effect(cube, cells, add).apply(timestamp_us / 1000, &self.shards);
             }
         }
-        drop(applying);
         Ok(outcomes)
     }
 }

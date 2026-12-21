@@ -535,7 +535,7 @@ fn local_rules_run() {
     // `SALTYDB_LOCAL_UNSETTLED=1` reads them as the load left them.
     if std::env::var_os("SALTYDB_LOCAL_UNSETTLED").is_none() {
         for c in db.model().cubes() {
-            c.compact_now();
+            c.merge_all();
         }
     }
     for c in sketch.cubes.values() {

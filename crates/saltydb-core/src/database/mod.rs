@@ -72,15 +72,14 @@ pub trait Remote: Send + Sync {
     /// Commits a transaction through a consensus group: the catalog
     /// (`shard: None`, model changes) or a shard (cell writes). Returns once
     /// the group's leader has applied it.
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted>;
+    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+        self.execute_as(database, shard, ops, &Holder::default())
+    }
     /// [`Self::execute`] on behalf of a transaction (see [`Holder`]): the
     /// shard leader lets the writes of a cube's owner through, holds other
     /// writers off while a cube is owned, and refuses the writes of a
     /// transaction to a cube it owned and owns there no more.
-    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
-        let _ = holder;
-        self.execute(database, shard, ops)
-    }
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted>;
     /// Makes transaction `holder` the owner of a cube at the leader of its
     /// shard (waiting up to `wait` for another owner), for `lease` at most.
     /// Returns the shard log position the leader had applied, which this
@@ -203,9 +202,6 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
             return Ok(Vec::new());
         }
         let read = self.db.read_cells(self.model, cube, Places::of(cells)?)?;
-        if read.len() != cells.len() {
-            return Err(Error::Remote("remote read returned the wrong number of values".into()));
-        }
         Ok(read.into_iter().map(|v| v.as_number().unwrap_or(0.0)).collect())
     }
 
@@ -274,12 +270,7 @@ impl crate::mdx::CellSource for Database {
     }
 
     fn read_cells(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
-        let n = coords.len();
-        let values = self.routed(|| Database::read_cells(self, model, cube, coords))?;
-        if values.len() != n {
-            return Err(Error::Remote("remote read returned the wrong number of values".into()));
-        }
-        Ok(values)
+        self.routed(|| Database::read_cells(self, model, cube, coords))
     }
 
     fn read_total(
@@ -289,21 +280,21 @@ impl crate::mdx::CellSource for Database {
         coords: &[ElementId],
         totals: &crate::rules::Totals,
     ) -> Result<Option<CellValue>> {
-        if self.remote.read().is_none() || self.serves_reads(cube) {
+        if self.serves_reads(cube) {
             return self.routed(|| crate::rules::read_total(model, cube, coords, totals)).map(Some);
         }
         Ok(None)
     }
 
     fn read_cells_ref(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
-        if self.remote.read().is_none() || self.serves_reads(cube) {
+        if self.serves_reads(cube) {
             return self.routed(|| model.read_many(cube, coords));
         }
         crate::mdx::CellSource::read_cells(self, model, cube, Places::of(coords)?)
     }
 
     fn is_remote(&self, _model: &Model, cube: &Cube) -> bool {
-        !self.is_local_cube(cube) && self.remote.read().is_some()
+        !self.shards.keeps_cells(cube) && self.remote.read().is_some()
     }
 }
 
@@ -632,7 +623,7 @@ impl Database {
         fs::create_dir_all(&dir)?;
         let lock = lock_directory(&dir)?;
         checkpoint::remove_temp_files(&dir, backup::STAGING_PREFIX);
-        let cache_limit = config.engine.consolidation_cache_entries.max(1);
+        let cache_limit = config.engine.cache_limit();
         let shards = Shards::new(&config);
 
         let started = std::time::Instant::now();
@@ -835,7 +826,7 @@ impl Database {
             // records take the numbers those were tagged with, and a later
             // recovery would find them due (or place the records kept after
             // the catalog's new records). (Not opened without it.)
-            db.checkpoint_with(true)?;
+            db.checkpoint_leaving(true)?;
         }
         Ok(db)
     }
@@ -844,11 +835,9 @@ impl Database {
     /// audit log, when it is on.
     pub fn audit_event(&self, user: &str, object_type: &str, object_name: &str, description: String) {
         if self.config.engine.audit_log {
-            let time =
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             self.audit.append(vec![crate::audit::AuditEntry {
                 id: 0,
-                time,
+                time: now_ms(),
                 user: user.to_string(),
                 description,
                 object_type: object_type.to_string(),
@@ -1008,7 +997,7 @@ impl Database {
             return self.execute_on_cluster(ops, cells_only);
         }
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
-            return self.execute_sandbox_writes(ops);
+            return self.execute_sandbox_writes(ops, None);
         }
         if cells_only {
             self.execute_cells(ops)
@@ -1101,21 +1090,20 @@ impl Database {
     ///
     /// The cubes written count the write as on its way until what is
     /// returned with it is dropped: a transaction that comes to own one of
-    /// them meanwhile waits for it (see `Cube::accept_write`). To be held
+    /// them meanwhile waits for it (see `Cube::accept`). To be held
     /// until the write is applied here.
     pub fn prepare_shard(&self, shard: u32, ops: &[Op], holder: &Holder) -> Result<(ShardWrite, WritesAccepted)> {
         let mut model = self.model();
         let mut incarnations = Vec::new();
         let mut accepted = WritesAccepted::default();
-        let deadline = std::time::Instant::now() + Duration::from_secs(self.config.engine.lock_wait_seconds.max(1));
+        let deadline = std::time::Instant::now() + self.config.engine.lock_wait();
         for op in ops {
             match op {
                 Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } => {
-                    let c = self.validate_shard_write(&model, cube, cells, op.adds())?;
-                    let c = match c.attribute_dimension() {
-                        None => self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?,
-                        Some(_) => c,
-                    };
+                    // (Writes of attribute and control cubes go through the
+                    // catalog: these are of data cubes.)
+                    self.validate_shard_write(&model, cube, cells, op.adds())?;
+                    let c = self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?;
                     incarnations.push((c.name().to_string(), c.created_ms()));
                 }
                 // A transaction's writes kept for a two-phase commit: held to
@@ -1188,24 +1176,28 @@ impl Database {
         *self.remote.write() = Some(remote);
     }
 
-    /// Whether the cells of a cube are stored on this node.
-    pub fn is_local_cube(&self, cube: &Cube) -> bool {
-        cube.is_control() || self.shards.is_local(cube.shard())
-    }
-
     /// Reads cells of a cube, from another node when this node does not
     /// serve its reads (see [`Self::serves_reads`]; within a query, the
     /// same place as the query's other reads).
     pub fn read_cells(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
-        let remote = self.remote.read().clone();
-        let here = remote.is_none() || self.serves_reads(cube);
-        if here {
-            let refs = coords.refs();
-            return model.read_many(cube, &refs);
+        if self.serves_reads(cube) {
+            return model.read_many(cube, &coords.refs());
         }
+        self.read_remote(cube, coords)
+    }
+
+    /// Reads cells of a cube this node does not serve the reads of from the
+    /// node that does, one value per place.
+    fn read_remote(&self, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
+        let remote = self.remote.read().clone().expect("a node that does not serve a cube's reads has others");
         self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
-        remote.expect("checked").read_cells(self.name(), cube.shard(), cube.name(), coords)
+        let n = coords.len();
+        let values = remote.read_cells(self.name(), cube.shard(), cube.name(), coords)?;
+        if values.len() != n {
+            return Err(Error::Remote("remote read returned the wrong number of values".into()));
+        }
+        Ok(values)
     }
 
     /// [`Self::read_cells`] of one cell. (Read here, as the one cell it is:
@@ -1213,15 +1205,11 @@ impl Database {
     /// of the three allocations a cell an MDX query or a spreading reads
     /// alone; the list of the one value read is still made.)
     pub fn read_one(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        if self.remote.read().is_none() || self.serves_reads(cube) {
-            return model
-                .read_many(cube, std::slice::from_ref(&coords))?
-                .pop()
-                .ok_or_else(|| Error::Remote("remote read returned no value".into()));
-        }
-        self.read_cells(model, cube, Places::one(coords))?
-            .pop()
-            .ok_or_else(|| Error::Remote("remote read returned no value".into()))
+        let mut read = match self.serves_reads(cube) {
+            true => model.read_many(cube, std::slice::from_ref(&coords))?,
+            false => self.read_remote(cube, Places::one(coords))?,
+        };
+        read.pop().ok_or_else(|| Error::Remote("remote read returned no value".into()))
     }
 
     /// Reads cells of a cube this node does not serve as a sandbox shows
@@ -1447,30 +1435,49 @@ impl Database {
     /// those of a catalog that has the record.
     fn wait_shard_to_apply(&self, shard: u32, lsn: u64, catalog_lsn: u64) -> Result<()> {
         let _waiting = crate::cancel::waiting_for(|| format!("this node's copy of shard {shard} to reach LSN {lsn}"));
-        let started = std::time::Instant::now();
-        let mut told = Duration::ZERO;
         let snapshot_holds_it =
             || self.shards.installing.lock().get(&shard).is_some_and(|(s, c)| *s >= lsn && *c >= catalog_lsn);
-        while self.visible_lsn(shard) < lsn && !snapshot_holds_it() {
-            if self.shutdown.load(Ordering::Acquire) {
-                return Err(Error::Remote(format!(
-                    "shard {shard} did not reach LSN {lsn} before the database shut down"
-                )));
-            }
-            let waited = started.elapsed();
-            if waited >= told + Duration::from_secs(120) {
-                told = waited;
+        self.wait_logged(
+            |seconds| {
                 tracing::warn!(
                     database = self.name(),
                     shard,
                     lsn,
-                    seconds = waited.as_secs(),
+                    seconds,
                     "a cube move in the catalog waits for this node's copy of the cube's new shard to catch up"
-                );
+                )
+            },
+            |waited| {
+                if self.visible_lsn(shard) >= lsn || snapshot_holds_it() {
+                    return Ok(true);
+                }
+                if self.shutdown.load(Ordering::Acquire) {
+                    return Err(Error::Remote(format!(
+                        "shard {shard} did not reach LSN {lsn} before the database shut down"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(if waited < Duration::from_millis(50) { 1 } else { 10 }));
+                Ok(false)
+            },
+        )
+    }
+
+    /// Waits until `done` (given how long it has waited, and waiting a
+    /// while itself where it is not) says it is done or fails, for as long
+    /// as that takes, with `warn` told the seconds waited every two minutes.
+    fn wait_logged(&self, warn: impl Fn(u64), mut done: impl FnMut(Duration) -> Result<bool>) -> Result<()> {
+        let started = std::time::Instant::now();
+        let mut told = Duration::ZERO;
+        loop {
+            let waited = started.elapsed();
+            if done(waited)? {
+                return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(if waited < Duration::from_millis(50) { 1 } else { 10 }));
+            if waited >= told + Duration::from_secs(120) {
+                told = waited;
+                warn(waited.as_secs());
+            }
         }
-        Ok(())
     }
 
     /// Waits, to apply a shard's entry, for this node's catalog to reach
@@ -1484,26 +1491,21 @@ impl Database {
         // (How long it waits before it looks whether the database shuts
         // down; short in tests, which wait out several.)
         const LOOKS_EVERY: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 10_000 });
-        let started = std::time::Instant::now();
-        let mut told = Duration::ZERO;
-        loop {
-            match self.wait_catalog(lsn, LOOKS_EVERY) {
-                Ok(()) => return Ok(()),
-                Err(_) if !self.shutdown.load(Ordering::Acquire) => {
-                    let waited = started.elapsed();
-                    if waited >= told + Duration::from_secs(120) {
-                        told = waited;
-                        tracing::warn!(
-                            database = self.name(),
-                            lsn,
-                            seconds = waited.as_secs(),
-                            "a shard's entry waits for this node's catalog to catch up"
-                        );
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        self.wait_logged(
+            |seconds| {
+                tracing::warn!(
+                    database = self.name(),
+                    lsn,
+                    seconds,
+                    "a shard's entry waits for this node's catalog to catch up"
+                )
+            },
+            |_| match self.wait_catalog(lsn, LOOKS_EVERY) {
+                Ok(()) => Ok(true),
+                Err(_) if !self.shutdown.load(Ordering::Acquire) => Ok(false),
+                Err(e) => Err(e),
+            },
+        )
     }
 
     /// Waits until this node's catalog includes `lsn` (read-your-writes
@@ -1602,7 +1604,7 @@ impl Database {
     }
 
     fn execute_cells(&self, mut ops: Vec<Op>) -> Result<u64> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(self.config.engine.lock_wait_seconds.max(1));
+        let deadline = std::time::Instant::now() + self.config.engine.lock_wait();
         let given = gives_cells(&ops, self.config.engine.log_old_values);
         loop {
             let gate = crate::cancel::read(&self.gate, || "the database's model changes to end".into());
@@ -1618,12 +1620,8 @@ impl Database {
                 .map(|((cube, writes), add)| if *add { None } else { cube.prepare_writes(writes) })
                 .collect();
             let mut cubes: Vec<Arc<Cube>> = batches.iter().map(|((c, _), _)| c.clone()).collect();
-            cubes.sort_by_key(|c| NameKey::new(c.name()));
-            cubes.dedup_by(|a, b| Arc::ptr_eq(a, b));
-            let locks: Vec<_> = cubes
-                .iter()
-                .map(|c| crate::cancel::lock_briefly(&c.commit, || format!("the writers of cube '{}'", c.name())))
-                .collect();
+            Cube::in_lock_order(&mut cubes);
+            let locks = Cube::lock_writers_briefly(&cubes);
             if let Some(owned) = cubes.iter().find(|c| c.owner() != 0).cloned() {
                 // A transaction holds the cube: wait for it without holding
                 // any lock (its commit needs the gate), then validate again.
@@ -1728,19 +1726,16 @@ impl Database {
     /// node: under the gate shared and the sandboxes' own locks, logged to
     /// the catalog and written into the sandboxes in place. The model is not
     /// copied, and model changes are only held off while it is logged.
-    pub(super) fn execute_sandbox_writes(&self, ops: Vec<Op>) -> Result<u64> {
-        self.execute_sandbox_writes_staged(ops, None)
-    }
-
-    /// As [`Self::execute_sandbox_writes`], for writes whose addresses are
-    /// ids of `staged_on` (a transaction's model): where the model has
-    /// changed since, each address is followed to the element it named
-    /// (see `transaction::follow`), and cells of an element deleted
-    /// meanwhile are left out, as the delete would have purged them had
-    /// the writes come first. (They were checked against the model as it
+    ///
+    /// `staged_on`: the model the addresses are ids of (a transaction's),
+    /// if not the current one. Where the model has changed since, each
+    /// address is followed to the element it named (see
+    /// `transaction::follow`), and cells of an element deleted meanwhile
+    /// are left out, as the delete would have purged them had the writes
+    /// come first. (They were checked against the model as it
     /// is alone: a write after such a delete failed whole, and one after an
     /// element was added could not tell.)
-    pub(super) fn execute_sandbox_writes_staged(&self, ops: Vec<Op>, staged_on: Option<&Model>) -> Result<u64> {
+    pub(super) fn execute_sandbox_writes(&self, ops: Vec<Op>, staged_on: Option<&Model>) -> Result<u64> {
         let mut encoded = Wal::encode_ops(&ops)?;
         let gate = crate::cancel::read(&self.gate, || "the database's model changes to end".into());
         self.refuse_if_broken()?;
@@ -2002,6 +1997,13 @@ impl Database {
         by_shard
     }
 
+    /// A new transaction number, distinct across a cluster: the node's
+    /// number leads.
+    pub(super) fn next_transaction_id(&self) -> u64 {
+        let node = self.config.sharding.role.as_ref().map_or(0, |r| r.node);
+        (node << 48) | (NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed) & ((1 << 48) - 1))
+    }
+
     /// Starts a multi-step transaction (process runs, OData atomicity groups).
     ///
     /// The transaction works on a snapshot of the model plus private copies
@@ -2015,11 +2017,9 @@ impl Database {
         // (Before the model: see `Transaction::sandbox_writes`.)
         let sandbox_writes = self.sandbox_writes();
         let base = self.model();
-        // Ids are distinct across a cluster: the node's number leads.
-        let node = self.config.sharding.role.as_ref().map_or(0, |r| r.node);
         Transaction {
             db: self,
-            id: (node << 48) | (NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed) & ((1 << 48) - 1)),
+            id: self.next_transaction_id(),
             owned: Vec::new(),
             owned_remote: Vec::new(),
             named: Vec::new(),
@@ -2066,21 +2066,12 @@ impl Database {
         model.read_cell(c, &coords)
     }
 
-    /// Reads a cell addressed by element ids within a given model snapshot.
-    pub fn read_cell_ids(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        model.read_cell(cube, coords)
-    }
-
     // ----- checkpoints -----
 
     /// Writes a checkpoint of the catalog and every shard and deletes the log
     /// segments it covers. Returns the catalog LSN of the checkpoint.
     pub fn checkpoint(&self) -> Result<u64> {
-        self.checkpoint_with(false)
-    }
-
-    fn checkpoint_with(&self, force: bool) -> Result<u64> {
-        Ok(self.checkpoint_leaving(force)?.0)
+        Ok(self.checkpoint_leaving(false)?.0)
     }
 
     /// Writes a checkpoint (see [`Self::checkpoint`]); gives its position
@@ -2401,7 +2392,7 @@ fn spawn_lease_renewal(db: Weak<Database>) {
         if db.shutdown.load(Ordering::Acquire) {
             return;
         }
-        let lease = Duration::from_secs(db.config.engine.lock_lease_seconds.max(1));
+        let lease = db.config.engine.lock_lease();
         db.renew_leases();
         let pause = (lease / 5).clamp(Duration::from_millis(200), Duration::from_secs(5));
         drop(db);

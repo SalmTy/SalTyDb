@@ -43,8 +43,7 @@ impl Database {
         // (Under the gate: the model published is that of this LSN.)
         let catalog_lsn = self.wal.last_lsn();
         let model = self.model();
-        let cubes: Vec<Arc<Cube>> =
-            model.cubes().filter(|c| c.attribute_dimension().is_none() && c.shard() == shard).cloned().collect();
+        let cubes = shard_cubes(&model, shard);
         let stores: Vec<CellStore> = cubes.iter().map(|c| c.clone_store()).collect();
         drop(gate);
         let data = CheckpointData {
@@ -71,7 +70,7 @@ impl Database {
     /// their cells (minus cells of deleted elements); the state is made
     /// durable with a checkpoint.
     pub fn install_catalog_image(&self, lsn: u64, image: impl std::io::Read) -> Result<()> {
-        let cache_limit = self.config.engine.consolidation_cache_entries.max(1);
+        let cache_limit = self.config.engine.cache_limit();
         // (Read a frame at a time, as a checkpoint is: the cells of the
         // control cubes were held whole, then put into their stores.)
         let (mut model, _) = restore_streamed(
@@ -190,8 +189,7 @@ impl Database {
             let image = checkpoint::snapshot_image(manifest, &layout)?;
             let _gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
             let model = self.model();
-            let cubes: Vec<Arc<Cube>> =
-                model.cubes().filter(|c| c.attribute_dimension().is_none() && c.shard() == shard).cloned().collect();
+            let cubes = shard_cubes(&model, shard);
             let mut loaders: Vec<crate::store::Loader> = Vec::with_capacity(cubes.len());
             for c in &cubes {
                 let caps = model.capacities(c.dimensions())?;
@@ -237,7 +235,13 @@ impl Database {
         // Forced: the restarted shard log has nothing in it yet, so an
         // ordinary checkpoint could be skipped and leave the old shard
         // position recorded (a gap on the next start).
-        self.checkpoint_with(true)?;
+        self.checkpoint_leaving(true)?;
         Ok(())
     }
+}
+
+/// The cubes whose cells a snapshot of `shard` holds (attribute cubes are
+/// the catalog's).
+fn shard_cubes(model: &Model, shard: u32) -> Vec<Arc<Cube>> {
+    model.cubes().filter(|c| c.attribute_dimension().is_none() && c.shard() == shard).cloned().collect()
 }

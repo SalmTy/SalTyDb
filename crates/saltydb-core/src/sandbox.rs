@@ -655,15 +655,7 @@ fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Ov
         if model.lock_owner(&crate::ops::LockTarget::Cube(cube.name().to_string())).is_some() {
             return (!cells.is_empty()).then(Overlay::default);
         }
-        for (t, _) in model.locks.values() {
-            if let crate::ops::LockTarget::Element { dimension, element } = t {
-                if let Some(i) = cube.dimension_position(dimension) {
-                    if let Some(e) = dims[i].lookup_default(element) {
-                        locked.push((i, e));
-                    }
-                }
-            }
-        }
+        locked = crate::database::locked_elements(model, cube, &dims);
     }
     let check = |k: &[ElementId], v: &CellValue| -> Option<Option<CellValue>> {
         if locked.iter().any(|&(i, e)| k.get(i) == Some(&e)) {

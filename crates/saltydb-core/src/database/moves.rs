@@ -26,10 +26,9 @@ impl Database {
             return Ok(());
         }
         let remote = self.remote.read().clone();
-        let wait = Duration::from_secs(self.config.engine.lock_wait_seconds.max(1));
-        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
-        let holder = (self.config.sharding.role.as_ref().map_or(0, |r| r.node) << 48)
-            | (NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed) & ((1 << 48) - 1));
+        let wait = self.config.engine.lock_wait();
+        let lease = self.config.engine.lock_lease();
+        let holder = self.next_transaction_id();
         // Own the cube where it is: nothing changes it while it is copied.
         let lock = |db: &Database| -> Result<()> {
             match &remote {
@@ -38,9 +37,9 @@ impl Database {
                 }
                 Some(r) => {
                     r.settle_owners(db.name(), from)?;
-                    c.acquire_owner(holder, wait, Some(lease))
+                    c.acquire_owner(holder, wait, Some(lease), None)
                 }
-                None => c.acquire_owner(holder, wait, Some(lease)),
+                None => c.acquire_owner(holder, wait, Some(lease), None),
             }
         };
         // Kept from then on: this fails once the cube is not the move's any
@@ -56,12 +55,6 @@ impl Database {
             }
         };
         lock(self)?;
-        let unlock = || match &remote {
-            Some(r) if !r.serves_reads(self.name(), from) => {
-                let _ = r.unlock_cube(self.name(), from, cube, holder);
-            }
-            _ => c.release_owner(holder),
-        };
         let unsure = std::cell::Cell::new(false);
         let result = self.move_cube_owned(&c, to, &lock, &renew, &remote, &unsure);
         // A completed move replaced the cube everywhere: the owned object is
@@ -70,8 +63,8 @@ impl Database {
         // unless it is not known whether its switch was made: then the cube
         // stays held until the hold lapses (see `move_cube_held`).
         if result.is_ok() || !unsure.get() {
-            if result.is_err() {
-                unlock();
+            if let Some(r) = remote.as_ref().filter(|r| result.is_err() && !r.serves_reads(self.name(), from)) {
+                let _ = r.unlock_cube(self.name(), from, cube, holder);
             }
             c.release_owner(holder);
         }
@@ -144,7 +137,7 @@ impl Database {
         staged: &str,
         unsure: &std::cell::Cell<bool>,
     ) -> Result<()> {
-        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
+        let lease = self.config.engine.lock_lease();
         lock(self)?;
         let hold = MoveHold {
             lease,
@@ -273,7 +266,6 @@ impl Database {
                 Ok(false) | Err(_) => break,
             }
         }
-        hold.done.store(true, Ordering::Release);
         // The staging cube goes: every node that has the switch has the
         // cells, and one that has not applies the switch before this.
         if let Err(e) = self.execute(vec![Op::DeleteCube { name: staged.clone() }]) {

@@ -1209,7 +1209,12 @@ impl Op {
 
     /// The same kind of cell write (write or increment) with other cells.
     pub fn with_cells(&self, cube: String, cells: Vec<CellWrite>) -> Op {
-        if self.adds() {
+        Op::cells(cube, cells, self.adds())
+    }
+
+    /// A write of `cells` of `cube`, or an increment of them where `add`.
+    pub fn cells(cube: String, cells: Vec<CellWrite>, add: bool) -> Op {
+        if add {
             Op::IncrementCells { cube, cells }
         } else {
             Op::WriteCells { cube, cells }

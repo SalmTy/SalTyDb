@@ -387,7 +387,7 @@ fn a_purge_leaves_no_deleted_value_in_the_data_folder() {
     put(&db, "C", &["c", "v"], 5.0);
     // (Sorted into a run, which the checkpoint writes into a run file.)
     for c in db.model().cubes() {
-        c.compact_now();
+        c.merge_all();
     }
     db.checkpoint().unwrap();
     put(&db, "C", &["a", "v"], 0.0);

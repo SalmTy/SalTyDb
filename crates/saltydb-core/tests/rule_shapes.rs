@@ -511,7 +511,7 @@ fn consolidations_over_many_statements() {
     // Read before and after the store's cells are sorted into a run.
     for settled in [false, true] {
         if settled {
-            db.model().cube("Lines").unwrap().compact_now();
+            db.model().cube("Lines").unwrap().merge_all();
         }
         let model = db.model();
         let cube = model.cube("Lines").unwrap().clone();

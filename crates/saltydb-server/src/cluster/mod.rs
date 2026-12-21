@@ -2003,10 +2003,6 @@ fn is_transport(e: &Error) -> bool {
 use saltydb_core::time::now_us;
 
 impl Remote for Cluster {
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        self.execute_as(database, shard, ops, &saltydb_core::Holder::default())
-    }
-
     fn execute_as(
         &self,
         database: &str,

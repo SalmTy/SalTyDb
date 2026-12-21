@@ -172,7 +172,7 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
             continue;
         }
         let (cube, writes) = validate_writes_as(model, c.name(), &cells, w.add)?;
-        effects.push(if w.add { Effect::Increments { cube, writes } } else { Effect::Writes { cube, writes } });
+        effects.push(cell_effect(cube, writes, w.add));
     }
     Ok(())
 }
@@ -187,23 +187,9 @@ fn followed_here(model: &Model, w: &NamedCells) -> Option<(Arc<Cube>, Vec<CellWr
     if w.meant.len() != dims.len() || w.coords.len() != w.cells.len() {
         return None;
     }
-    // Per dimension, each element meant (by its id where the writes were
-    // staged, and by its name) and its element here (`None`: none of that
-    // name, type and hierarchy).
-    let meant: Vec<rustc_hash::FxHashMap<ElementId, Option<ElementId>>> = w
-        .meant
-        .iter()
-        .zip(&dims)
-        .map(|(named, d)| {
-            named
-                .iter()
-                .map(|e| {
-                    let h = e.hierarchy.as_deref().map(NameKey::new);
-                    (e.id, d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
-                })
-                .collect()
-        })
-        .collect();
+    // Per dimension, each element meant where the writes were staged and
+    // its element here.
+    let meant = transaction::meant_ids(&w.meant, &dims);
     let mut cells = Vec::with_capacity(w.cells.len());
     'cells: for ((names, value), at) in w.cells.iter().zip(&w.coords) {
         if names.len() != dims.len() || at.len() != dims.len() {
@@ -232,24 +218,8 @@ pub(super) fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -
     let cells = cells
         .iter()
         .map(|w| {
-            let names = dims
-                .iter()
-                .zip(&w.coords)
-                .enumerate()
-                .map(|(k, (d, &id))| {
-                    if seen[k].insert(id) {
-                        if let Some(e) = d.element(id) {
-                            meant[k].push(AddressedElement {
-                                id,
-                                name: e.name.to_string(),
-                                element_type: e.etype,
-                                hierarchy: e.hierarchy.as_ref().map(|h| h.as_str().to_string()),
-                            });
-                        }
-                    }
-                    d.element_name(id).to_string()
-                })
-                .collect();
+            transaction::addressed_elements(&dims, &w.coords, &mut seen, &mut meant);
+            let names = dims.iter().zip(&w.coords).map(|(d, &id)| d.element_name(id).to_string()).collect();
             (names, w.value.clone())
         })
         .collect();
@@ -597,18 +567,10 @@ impl Database {
     /// Leader-side check of a `CommitTx` (`commit`) or `AbortTx`: waits
     /// until the matching decision has reached this node's catalog.
     pub(super) fn prepare_tx_op(&self, txid: &str, commit: bool) -> Result<()> {
-        let deadline = std::time::Instant::now() + DECISION_WAIT;
-        loop {
-            match self.model().decisions.get(txid) {
-                Some(d) if *d == commit => return Ok(()),
-                Some(_) => return Err(Error::invalid(format!("transaction {txid} was decided otherwise"))),
-                None => {}
-            }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return Err(Error::Remote(format!("no decision on transaction {txid} yet")));
-            }
-            self.wait_for_catalog_after(self.wal.last_lsn(), left.min(Duration::from_millis(200)));
+        match self.decision_within(txid, DECISION_WAIT) {
+            Some(d) if d == commit => Ok(()),
+            Some(_) => Err(Error::invalid(format!("transaction {txid} was decided otherwise"))),
+            None => Err(Error::Remote(format!("no decision on transaction {txid} yet"))),
         }
     }
 
@@ -616,7 +578,7 @@ impl Database {
     /// abort) through staging; deterministic on every replica.
     pub(super) fn apply_shard_tx(&self, shard: u32, lsn: u64, timestamp_us: u64, ops: &[Op]) -> Result<Result<u64>> {
         let gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
-        let cache_limit = self.config.engine.consolidation_cache_entries.max(1);
+        let cache_limit = self.config.engine.cache_limit();
         let ts = timestamp_us / 1000;
         let current = self.model();
         let mut model = (*current).clone();
@@ -764,6 +726,31 @@ mod tests {
         holders: Mutex<Vec<u64>>,
     }
 
+    /// Database `name` in `dir`, which does not sync its logs.
+    fn scratch(name: &str, dir: &std::path::Path) -> Arc<Database> {
+        let mut c = DatabaseConfig::in_dir(name, dir);
+        c.storage.sync_mode = SyncMode::Never;
+        Database::open(c).unwrap()
+    }
+
+    impl AnswerLost {
+        /// Every answer given, by the leaders of node `db`.
+        fn new(db: &Arc<Database>) -> AnswerLost {
+            AnswerLost {
+                db: Mutex::new(Arc::downgrade(db)),
+                made: true,
+                seen: Mutex::new(Vec::new()),
+                shard_lsns: (1, Mutex::new(Some(1))),
+                replica: false,
+                refuse: None,
+                lost: Vec::new(),
+                abort_lost: false,
+                holders: Mutex::new(Vec::new()),
+                commit_takes: Duration::ZERO,
+            }
+        }
+    }
+
     impl Remote for AnswerLost {
         fn execute(&self, _database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
             let what = match &ops[ops.len() - 1] {
@@ -864,21 +851,8 @@ mod tests {
 
     fn with_answers_lost(name: &str, made: bool) -> (tempfile::TempDir, Arc<Database>, Arc<AnswerLost>) {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = DatabaseConfig::in_dir(name, dir.path());
-        c.storage.sync_mode = SyncMode::Never;
-        let db = Database::open(c).unwrap();
-        let remote = Arc::new(AnswerLost {
-            db: Mutex::new(Arc::downgrade(&db)),
-            made,
-            seen: Mutex::new(Vec::new()),
-            shard_lsns: (1, Mutex::new(Some(1))),
-            replica: false,
-            refuse: None,
-            lost: Vec::new(),
-            abort_lost: false,
-            holders: Mutex::new(Vec::new()),
-            commit_takes: Duration::ZERO,
-        });
+        let db = scratch(name, dir.path());
+        let remote = Arc::new(AnswerLost { made, ..AnswerLost::new(&db) });
         db.set_remote(remote.clone());
         (dir, db, remote)
     }
@@ -916,18 +890,7 @@ mod tests {
     fn a_shard_that_refuses_its_prepare_aborts_the_transaction_at_the_others() {
         let shards = BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]);
         let (_dir, db, _) = with_answers_lost("Refused", true);
-        let remote = Arc::new(AnswerLost {
-            db: Mutex::new(Arc::downgrade(&db)),
-            made: true,
-            seen: Mutex::new(Vec::new()),
-            shard_lsns: (1, Mutex::new(Some(1))),
-            replica: false,
-            refuse: Some(1),
-            lost: Vec::new(),
-            abort_lost: false,
-            holders: Mutex::new(Vec::new()),
-            commit_takes: Duration::ZERO,
-        });
+        let remote = Arc::new(AnswerLost { refuse: Some(1), ..AnswerLost::new(&db) });
         db.set_remote(remote.clone());
         let holder = Holder { tx: 9, owns: vec!["Sales".into()] };
         let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
@@ -968,18 +931,7 @@ mod tests {
     fn a_prepare_whose_answer_was_lost_is_aborted_at_its_shard_too() {
         for lost in [vec![1u32], vec![0, 1]] {
             let (_dir, db, _) = with_answers_lost("Lost", true);
-            let remote = Arc::new(AnswerLost {
-                db: Mutex::new(Arc::downgrade(&db)),
-                made: true,
-                seen: Mutex::new(Vec::new()),
-                shard_lsns: (1, Mutex::new(Some(1))),
-                replica: false,
-                refuse: None,
-                lost: lost.clone(),
-                abort_lost: false,
-                holders: Mutex::new(Vec::new()),
-                commit_takes: Duration::ZERO,
-            });
+            let remote = Arc::new(AnswerLost { lost: lost.clone(), ..AnswerLost::new(&db) });
             db.set_remote(remote.clone());
             let failed = db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]));
             assert!(matches!(failed, Err(Error::Cluster { sent: true, .. })), "{lost:?}: {failed:?}");
@@ -1001,18 +953,7 @@ mod tests {
     fn a_failed_prepare_whose_abort_got_no_answer_fails_at_once() {
         for lost in [vec![1u32], vec![0, 1]] {
             let (_dir, db, _) = with_answers_lost("AbortLost", true);
-            let remote = Arc::new(AnswerLost {
-                db: Mutex::new(Arc::downgrade(&db)),
-                made: true,
-                seen: Mutex::new(Vec::new()),
-                shard_lsns: (1, Mutex::new(Some(1))),
-                replica: false,
-                refuse: None,
-                lost: lost.clone(),
-                abort_lost: true,
-                holders: Mutex::new(Vec::new()),
-                commit_takes: Duration::ZERO,
-            });
+            let remote = Arc::new(AnswerLost { lost: lost.clone(), abort_lost: true, ..AnswerLost::new(&db) });
             db.set_remote(remote.clone());
             let began = std::time::Instant::now();
             let failed = db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]));
@@ -1032,9 +973,7 @@ mod tests {
     #[test]
     fn an_abort_where_nothing_is_prepared_and_an_abort_sent_again_do_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = DatabaseConfig::in_dir("Again", dir.path());
-        c.storage.sync_mode = SyncMode::Never;
-        let db = Database::open(c).unwrap();
+        let db = scratch("Again", dir.path());
         let mut ops = Vec::new();
         for name in ["A", "B"] {
             ops.push(Op::CreateDimension { name: name.into() });
@@ -1091,9 +1030,7 @@ mod tests {
     fn reads_after_a_slow_two_phase_commit_wait_for_it() {
         for answered in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let mut c = DatabaseConfig::in_dir("Slow", dir.path());
-            c.storage.sync_mode = SyncMode::Never;
-            let db = Database::open(c).unwrap();
+            let db = scratch("Slow", dir.path());
             let mut ops = Vec::new();
             for name in ["A", "B"] {
                 ops.push(Op::CreateDimension { name: name.into() });
@@ -1108,16 +1045,9 @@ mod tests {
             db.execute(ops).unwrap();
             let shard = db.model().cube("X").unwrap().shard();
             let remote = Arc::new(AnswerLost {
-                db: Mutex::new(Arc::downgrade(&db)),
-                made: true,
-                seen: Mutex::new(Vec::new()),
                 shard_lsns: (900, Mutex::new(answered.then_some(1000))),
                 replica: true,
-                refuse: None,
-                lost: Vec::new(),
-                abort_lost: false,
-                holders: Mutex::new(Vec::new()),
-                commit_takes: Duration::ZERO,
+                ..AnswerLost::new(&db)
             });
             db.set_remote(remote.clone());
             db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
@@ -1146,9 +1076,7 @@ mod tests {
     fn unfinished_two_phase_commits_are_let_go_on_apply_or_when_sent_again() {
         let open = |name: &str| {
             let dir = tempfile::tempdir().unwrap();
-            let mut c = DatabaseConfig::in_dir(name, dir.path());
-            c.storage.sync_mode = SyncMode::Never;
-            let db = Database::open(c).unwrap();
+            let db = scratch(name, dir.path());
             let mut ops = Vec::new();
             for name in ["A", "B"] {
                 ops.push(Op::CreateDimension { name: name.into() });
@@ -1162,18 +1090,8 @@ mod tests {
             ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
             db.execute(ops).unwrap();
             let shard = db.model().cube("X").unwrap().shard();
-            let remote = Arc::new(AnswerLost {
-                db: Mutex::new(Arc::downgrade(&db)),
-                made: true,
-                seen: Mutex::new(Vec::new()),
-                shard_lsns: (1, Mutex::new(None)),
-                replica: true,
-                refuse: None,
-                lost: Vec::new(),
-                abort_lost: false,
-                holders: Mutex::new(Vec::new()),
-                commit_takes: Duration::ZERO,
-            });
+            let remote =
+                Arc::new(AnswerLost { shard_lsns: (1, Mutex::new(None)), replica: true, ..AnswerLost::new(&db) });
             db.set_remote(remote.clone());
             (dir, db, shard, remote)
         };
@@ -1209,9 +1127,7 @@ mod tests {
     #[test]
     fn a_leaders_read_after_a_commit_without_answer_finishes_it_first() {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = DatabaseConfig::in_dir("Unanswered", dir.path());
-        c.storage.sync_mode = SyncMode::Never;
-        let db = Database::open(c).unwrap();
+        let db = scratch("Unanswered", dir.path());
         let mut ops = Vec::new();
         for name in ["A", "B"] {
             ops.push(Op::CreateDimension { name: name.into() });
@@ -1225,18 +1141,7 @@ mod tests {
         ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
         db.execute(ops).unwrap();
         let shard = db.model().cube("X").unwrap().shard();
-        let remote = Arc::new(AnswerLost {
-            db: Mutex::new(Arc::downgrade(&db)),
-            made: true,
-            seen: Mutex::new(Vec::new()),
-            shard_lsns: (900, Mutex::new(None)),
-            replica: false,
-            refuse: None,
-            lost: Vec::new(),
-            abort_lost: false,
-            holders: Mutex::new(Vec::new()),
-            commit_takes: Duration::ZERO,
-        });
+        let remote = Arc::new(AnswerLost { shard_lsns: (900, Mutex::new(None)), ..AnswerLost::new(&db) });
         db.set_remote(remote.clone());
         db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
         let commits = || remote.seen.lock().iter().filter(|s| *s == "commit").count();
@@ -1268,9 +1173,7 @@ mod tests {
     #[test]
     fn reads_together_send_an_unanswered_commit_again_once() {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = DatabaseConfig::in_dir("Together", dir.path());
-        c.storage.sync_mode = SyncMode::Never;
-        let db = Database::open(c).unwrap();
+        let db = scratch("Together", dir.path());
         let mut ops = Vec::new();
         for name in ["A", "B"] {
             ops.push(Op::CreateDimension { name: name.into() });
@@ -1285,16 +1188,9 @@ mod tests {
         db.execute(ops).unwrap();
         let shard = db.model().cube("X").unwrap().shard();
         let remote = Arc::new(AnswerLost {
-            db: Mutex::new(Arc::downgrade(&db)),
-            made: true,
-            seen: Mutex::new(Vec::new()),
             shard_lsns: (900, Mutex::new(None)),
-            replica: false,
-            refuse: None,
-            lost: Vec::new(),
-            abort_lost: false,
-            holders: Mutex::new(Vec::new()),
             commit_takes: Duration::from_millis(500),
+            ..AnswerLost::new(&db)
         });
         db.set_remote(remote.clone());
         db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();

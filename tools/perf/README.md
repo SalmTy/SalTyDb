@@ -67,7 +67,7 @@ did nothing new. Looked into on 2026-11-22:
 - **The first operations after a load** (`element_deletes_on_a_large_cube`
   until 2026-11-24: 1.0 or 1.6 ms, and 1.7, 2.0 or 2.6 ms). The load's runs
   are still being merged by a background thread, or not, when the operation
-  starts; the log takes 6 µs of it. Merge first (`Cube::compact_now`), wait
+  starts; the log takes 6 µs of it. Merge first (`Cube::merge_all`), wait
   half a second (a merge under way goes on) and take the median of several.
 - **The first operation after a pause** (up to 12 ms for a millisecond of
   work). The allocator gives back what a load freed on whichever thread

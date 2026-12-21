@@ -36,13 +36,13 @@ impl Shards {
         prepared: Option<crate::store::PreparedRun>,
         now_ms: u64,
     ) -> Writes {
-        if !cube.is_control() && !self.is_local(cube.shard()) {
+        if !self.keeps_cells(cube) {
             return writes;
         }
         let cube = cube.clone();
         let _applying = crate::cube::Applying::begin();
         self.executor(cube.shard()).run(move || {
-            cube.apply_prepared_writes(&writes, prepared, now_ms);
+            cube.apply_writes(&writes, prepared, now_ms);
             writes
         })
     }
@@ -104,17 +104,14 @@ impl Effect {
 
     /// Applies the effect on the executor of the cube's shard.
     pub(super) fn apply(self, now_ms: u64, shards: &Shards) {
-        let shard = self.cube().shard();
-        // In a cluster, cells of other nodes' shards are not kept here
-        // (control cubes are kept by every node).
-        let control = self.cube().is_control();
-        if !control && !shards.is_local(shard) {
+        if !shards.keeps_cells(self.cube()) {
             return;
         }
+        let shard = self.cube().shard();
         let _applying = crate::cube::Applying::begin();
         shards.executor(shard).run(move || match self {
             Effect::Purge { cube, pos, dead } => cube.purge(pos, &dead),
-            Effect::Writes { cube, writes } => cube.apply_writes(&writes, now_ms),
+            Effect::Writes { cube, writes } => cube.apply_writes(&writes, None, now_ms),
             Effect::Increments { cube, writes } => cube.apply_increments(&writes, now_ms),
             Effect::Clear { cube } => cube.clear_cells(now_ms),
         });
@@ -244,6 +241,22 @@ impl Shards {
         }
     }
 
+    /// Marks an entry of `shard` as being applied, until the guard goes:
+    /// readers take the shard as applied up to `before` (read under the
+    /// lock) meanwhile (see `Database::visible_lsn`).
+    pub(super) fn mark_applying(&self, shard: u32, before: impl FnOnce() -> u64) -> impl Drop + '_ {
+        struct Applying<'a>(&'a Shards, u32);
+        impl Drop for Applying<'_> {
+            fn drop(&mut self) {
+                self.0.applying.lock().remove(&self.1);
+            }
+        }
+        let mut applying = self.applying.lock();
+        applying.insert(shard, before());
+        drop(applying);
+        Applying(self, shard)
+    }
+
     /// A write to `shard` committed at `lsn` through this node.
     pub(super) fn saw(&self, shard: u32, lsn: u64) {
         let mut seen = self.seen.lock();
@@ -311,14 +324,6 @@ impl Shards {
         done
     }
 
-    /// Whether every unfinished two-phase transaction of `shard` (see
-    /// `unfinished`) is finished on the local replica, which has applied
-    /// `applied` and has the transactions `prepared` says prepared (asked
-    /// after `applied` was read). Finished ones are let go.
-    fn unfinished_done(&self, shard: u32, applied: u64, prepared: impl Fn(&str) -> bool) -> bool {
-        self.let_go_finished(shard, applied, prepared)
-    }
-
     /// Whether the local replica of `shard` (at `applied`) has everything
     /// this node has seen committed to it and everything its leader had
     /// committed at last contact (`committed`), waiting a little for it.
@@ -342,7 +347,7 @@ impl Shards {
             // transactions it has prepared: a transaction not prepared at a
             // position past its prepare has been committed or aborted.)
             let at = applied();
-            if at >= lsn.max(committed) && self.unfinished_done(shard, at, &prepared) {
+            if at >= lsn.max(committed) && self.let_go_finished(shard, at, &prepared) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -354,6 +359,12 @@ impl Shards {
 
     pub(super) fn is_local(&self, shard: u32) -> bool {
         self.local.read().as_ref().is_none_or(|l| l.contains(&shard))
+    }
+
+    /// Whether this node keeps the cells of `cube`: a control cube on
+    /// every node, any other where its shard is.
+    pub(super) fn keeps_cells(&self, cube: &Cube) -> bool {
+        cube.is_control() || self.is_local(cube.shard())
     }
 
     pub(super) fn executor(&self, shard: u32) -> Arc<ShardExecutor> {

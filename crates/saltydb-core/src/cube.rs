@@ -76,7 +76,7 @@ pub struct Cube {
     /// Writes the leader of the cube's shard has taken for the cube and not
     /// applied yet (a cluster: a write is checked against the owner when it
     /// is taken, and applied once its group has it). Changed under `owner`;
-    /// a new owner waits for them (see `accept_write`).
+    /// a new owner waits for them (see `accept`).
     accepted: std::sync::atomic::AtomicU64,
     /// Consolidations of a cube with rules (valid for one model generation
     /// and one state of the cubes the rules read).
@@ -166,9 +166,7 @@ static CACHE_TICK: AtomicU64 = AtomicU64::new(1);
 
 /// Sets the budget of every cube's caches together (`Server.CacheMemoryMb`,
 /// in bytes; 0: none): a slice too large for it is not kept.
-pub fn set_cache_budget(bytes: usize) {
-    crate::slice::set_cache_budget(bytes);
-}
+pub use crate::slice::set_cache_budget;
 
 /// The tick the cache clock is at.
 pub(crate) fn cache_tick() -> u64 {
@@ -354,10 +352,9 @@ impl Snapshot {
             }
             std::hint::spin_loop();
         }
-        let _paused: Vec<_> = cubes
-            .iter()
-            .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
-            .collect();
+        let mut ordered = cubes.to_vec();
+        Cube::in_lock_order(&mut ordered);
+        let _paused = Cube::lock_writers(&ordered);
         Snapshot::capture(cubes)
     }
 
@@ -426,15 +423,37 @@ pub(crate) fn reading_at<R>(entries: ReadAt, f: impl FnOnce() -> R) -> R {
     if entries.is_empty() {
         return f();
     }
-    let depth = READ_AT.with(|r| {
+    let depth = push_read_at(entries);
+    let out = f();
+    READ_AT.with(|r| r.borrow_mut().truncate(depth));
+    out
+}
+
+/// Puts `cells` at `state` into `cache` (`limit` a stripe), a stripe's lock
+/// taken once for all its cells of a batch: other readers of the stripe
+/// wait no longer than one batch.
+fn put_batched<'a>(
+    cache: &Striped<Versioned>,
+    state: (u64, u64),
+    cells: impl Iterator<Item = (&'a [ElementId], f64)>,
+    limit: usize,
+) {
+    let mut cells = cells.peekable();
+    while cells.peek().is_some() {
+        let part = cells.by_ref().take(RULE_CACHE_BATCH);
+        cache.write_many(part, |c, k, v| c.put(state, k, v, limit));
+    }
+}
+
+/// Adds `entries` to those this thread reads at; how many there were
+/// before (to truncate to once they are let go).
+fn push_read_at(entries: impl IntoIterator<Item = (usize, u64, Option<Arc<CellStore>>)>) -> usize {
+    READ_AT.with(|r| {
         let mut r = r.borrow_mut();
         let depth = r.len();
         r.extend(entries);
         depth
-    });
-    let out = f();
-    READ_AT.with(|r| r.borrow_mut().truncate(depth));
-    out
+    })
 }
 
 /// A snapshot taken and not yet read (see `Snapshot::capture`). Dropped
@@ -448,15 +467,8 @@ impl Taken {
     /// Reads the snapshot on this thread while the returned one lives.
     pub fn install(mut self) -> Snapshot {
         self.installed = true;
-        let entries: Vec<_> =
-            self.cubes.iter().map(|(c, v, copy)| (Arc::as_ptr(c) as usize, *v, copy.clone())).collect();
+        let depth = push_read_at(self.cubes.iter().map(|(c, v, copy)| (Arc::as_ptr(c) as usize, *v, copy.clone())));
         let taken = self.cubes.iter().map(|(c, v, copy)| (c.clone(), *v, copy.is_none())).collect();
-        let depth = READ_AT.with(|r| {
-            let mut r = r.borrow_mut();
-            let depth = r.len();
-            r.extend(entries);
-            depth
-        });
         Snapshot { cubes: taken, depth }
     }
 }
@@ -631,11 +643,24 @@ impl CellPages {
 
 impl Cube {
     pub fn new(name: &str, dimensions: Vec<String>, caps: &[usize], cache_limit: usize, now_ms: u64) -> Self {
+        Cube::new_locked(name, dimensions, caps, cache_limit, now_ms, true)
+    }
+
+    /// [`Self::new`], its cells locked by stripes (`striped`, for many
+    /// writers at once) or by one lock.
+    fn new_locked(
+        name: &str,
+        dimensions: Vec<String>,
+        caps: &[usize],
+        cache_limit: usize,
+        now_ms: u64,
+        striped: bool,
+    ) -> Self {
         Cube {
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             key: crate::name::NameKey::new(name),
-            store: Arc::new(ReadMostly::new(Cells::empty(dimensions.len(), caps), true)),
+            store: Arc::new(ReadMostly::new(Cells::empty(dimensions.len(), caps), striped)),
             base: None,
             private_until: AtomicU64::new(0),
             dimensions,
@@ -673,19 +698,10 @@ impl Cube {
     /// Makes transaction `tx` this cube's owner, waiting (up to `timeout`,
     /// and while the current work is not cancelled) for another owner to
     /// finish. With a `lease` (an owner on another node) the ownership
-    /// lapses by itself after that long.
+    /// lapses by itself after that long. With `waits`, the waits of this
+    /// node's transactions are written down there: a wait that closes a
+    /// cycle gives up at once.
     pub(crate) fn acquire_owner(
-        &self,
-        tx: u64,
-        timeout: std::time::Duration,
-        lease: Option<std::time::Duration>,
-    ) -> crate::error::Result<()> {
-        self.acquire_owner_watched(tx, timeout, lease, None)
-    }
-
-    /// `acquire_owner`, with the waits of this node's transactions written
-    /// down in `waits`: a wait that closes a cycle gives up at once.
-    pub(crate) fn acquire_owner_watched(
         &self,
         tx: u64,
         timeout: std::time::Duration,
@@ -766,32 +782,28 @@ impl Cube {
         true
     }
 
-    /// Takes a write for the cube, on the leader of its shard, if the cube
-    /// has no owner other than `holder`: counted until [`Self::write_done`]
-    /// (see `accepted`).
-    pub(crate) fn accept_write(&self, holder: u64) -> bool {
+    /// Takes a write of transaction `holder` for the cube, on the leader of
+    /// its shard, counted until [`Self::write_done`] (see `accepted`): if
+    /// the cube has no owner other than `holder`, or, where `must_own`
+    /// (`holder` owns the cube), only if `holder` owns it here still (its
+    /// lease not run out).
+    pub(crate) fn accept(&self, holder: u64, must_own: bool) -> bool {
+        // (Counted under the owner's lock: an owner that comes takes the
+        // writes counted into account.)
         let owner = self.owner.lock();
         let live = Self::live_owner(&owner);
-        if live != 0 && live != holder {
-            return false;
+        let taken = match must_own {
+            true => holder != 0 && live == holder,
+            false => live == 0 || live == holder,
+        };
+        if taken {
+            self.accepted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        self.accepted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        true
+        drop(owner);
+        taken
     }
 
-    /// Takes a write of transaction `holder` that owns the cube, on the
-    /// leader of its shard, only if `holder` owns it here still (its lease
-    /// not run out): counted as [`Self::accept_write`] counts.
-    pub(crate) fn accept_owned_write(&self, holder: u64) -> bool {
-        let owner = self.owner.lock();
-        if holder == 0 || Self::live_owner(&owner) != holder {
-            return false;
-        }
-        self.accepted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        true
-    }
-
-    /// A write taken with [`Self::accept_write`] is applied, or will not be.
+    /// A write taken with [`Self::accept`] is applied, or will not be.
     pub(crate) fn write_done(&self) {
         let _owner = self.owner.lock();
         self.accepted.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -975,6 +987,29 @@ impl Cube {
         &self.key
     }
 
+    /// Puts `cubes` in the order their commit locks are taken in (by name,
+    /// each once; see [`Self::lock_writers`]).
+    pub(crate) fn in_lock_order(cubes: &mut Vec<Arc<Cube>>) {
+        cubes.sort_by(|a, b| a.key.cmp(&b.key));
+        cubes.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    }
+
+    /// Takes the commit locks of `cubes` (put in order by
+    /// [`Self::in_lock_order`]): writers of several cubes apply under them,
+    /// so a reader holding them sees all of a write or none of it.
+    pub(crate) fn lock_writers(cubes: &[Arc<Cube>]) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        cubes.iter().map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name))).collect()
+    }
+
+    /// [`Self::lock_writers`] for a writer of a few cells (see
+    /// [`crate::cancel::lock_briefly`]).
+    pub(crate) fn lock_writers_briefly(cubes: &[Arc<Cube>]) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        cubes
+            .iter()
+            .map(|c| crate::cancel::lock_briefly(&c.commit, || format!("the writers of cube '{}'", c.name)))
+            .collect()
+    }
+
     pub fn data_version(&self) -> u64 {
         self.data_version.load(Ordering::Acquire)
     }
@@ -1017,15 +1052,20 @@ impl Cube {
 
     /// The version of this thread's snapshot of the cube, if any.
     pub(crate) fn snapshot_version(&self) -> Option<u64> {
-        let me = std::ptr::from_ref(self) as usize;
-        READ_AT.with(|r| r.borrow().iter().rev().find(|(p, _, _)| *p == me).map(|(_, v, _)| *v))
+        self.snapshot_entry(|v, _| v)
     }
 
     /// This thread's snapshot copy of the cube's store, if its snapshot is
     /// one.
     fn snapshot_copy(&self) -> Option<Arc<CellStore>> {
+        self.snapshot_entry(|_, copy| copy.clone()).flatten()
+    }
+
+    /// `f` of this thread's snapshot of the cube (its version, and its copy
+    /// of the store if it has one), if any.
+    fn snapshot_entry<R>(&self, f: impl FnOnce(u64, &Option<Arc<CellStore>>) -> R) -> Option<R> {
         let me = std::ptr::from_ref(self) as usize;
-        READ_AT.with(|r| r.borrow().iter().rev().find(|(p, _, _)| *p == me).and_then(|(_, _, c)| c.clone()))
+        READ_AT.with(|r| r.borrow().iter().rev().find(|(p, _, _)| *p == me).map(|(_, v, c)| f(*v, c)))
     }
 
     /// A snapshot of the cube: its version, and for large cubes a copy of
@@ -1200,14 +1240,10 @@ impl Cube {
         self.data_version.store(version, Ordering::Release);
     }
 
-    /// Applies validated leaf writes atomically with respect to readers.
-    pub(crate) fn apply_writes(&self, writes: &[(Box<[ElementId]>, CellValue)], now_ms: u64) {
-        self.apply_cells(writes, false, now_ms, None)
-    }
-
-    /// [`Self::apply_writes`] with the numbers sorted into a run already
-    /// (see [`Self::prepare_writes`]).
-    pub(crate) fn apply_prepared_writes(
+    /// Applies validated leaf writes atomically with respect to readers,
+    /// with their numbers sorted into a run already where `prepared` (see
+    /// [`Self::prepare_writes`]).
+    pub(crate) fn apply_writes(
         &self,
         writes: &[(Box<[ElementId]>, CellValue)],
         prepared: Option<crate::store::PreparedRun>,
@@ -1290,6 +1326,17 @@ impl Cube {
         let keep = cells.needs_prior(&self.snapshots.lock());
         let mut changes = self.changes.lock();
         let Cells { store, prior, .. } = &mut *cells;
+        let write_text = |store: &mut CellStore,
+                          prior: &mut PriorValues,
+                          changes: &mut crate::slice::RecentChanges,
+                          coords: &[ElementId],
+                          s: &str| {
+            if keep {
+                prior.record(coords, version, CellValue::String(store.get_text(coords).to_string()));
+            }
+            changes.text_changed(version);
+            store.set_text(coords, s)
+        };
         store.mark_written();
         // More changes than the log keeps: nothing before this version can
         // be brought up to date from it either way (recording each one only
@@ -1318,11 +1365,7 @@ impl Cube {
                 }
                 for (coords, value) in writes {
                     if let CellValue::String(s) = value {
-                        if keep {
-                            prior.record(coords, version, CellValue::String(store.get_text(coords).to_string()));
-                        }
-                        changes.text_changed(version);
-                        store.set_text(coords, s)
+                        write_text(store, prior, &mut changes, coords, s);
                     }
                 }
                 return self.applied(cells, changes, version);
@@ -1340,13 +1383,7 @@ impl Cube {
                         changes.record(version, coords, old);
                     }
                 }
-                CellValue::String(s) => {
-                    if keep {
-                        prior.record(coords, version, CellValue::String(store.get_text(coords).to_string()));
-                    }
-                    changes.text_changed(version);
-                    store.set_text(coords, s)
-                }
+                CellValue::String(s) => write_text(store, prior, &mut changes, coords, s),
             }
         }
         self.applied(cells, changes, version);
@@ -1445,19 +1482,6 @@ impl Cube {
         };
         if due {
             self.start_merge_worker();
-        }
-    }
-
-    /// Merges the runs into one before returning (measurements).
-    #[doc(hidden)]
-    pub fn compact_now(&self) {
-        if self.base.is_some() {
-            return;
-        }
-        let mut c = self.store.write();
-        while let Some(job) = c.store.merge_all_job() {
-            let run = job.run();
-            c.store.complete_merge(job, run);
         }
     }
 
@@ -1735,8 +1759,7 @@ impl Cube {
 
     /// The cells as of the current snapshot, held without the cells' lock.
     pub(crate) fn detached_view(&self) -> crate::store::DetachedView {
-        let at = self.snapshot_version();
-        self.with_view(at, |v| v.detach())
+        self.detached_view_at().1
     }
 
     /// The cells this thread reads, held without the cells' lock, and
@@ -1858,14 +1881,7 @@ impl Cube {
         if !crate::rules::cacheable(stamp) {
             return;
         }
-        // (A stripe's lock taken once for all its cells, in batches: other
-        // readers of the stripe wait no longer than one batch.)
-        let limit = crate::striped::share(self.cache_limit);
-        let mut cells = cells.peekable();
-        while cells.peek().is_some() {
-            let part = cells.by_ref().take(RULE_CACHE_BATCH);
-            self.rule_cache.write_many(part, |c, k, v| c.put((generation, stamp), k, v, limit));
-        }
+        put_batched(&self.rule_cache, (generation, stamp), cells, crate::striped::share(self.cache_limit));
         self.used();
     }
 
@@ -1895,12 +1911,7 @@ impl Cube {
         // (An eighth of what the cube's other caches may hold each: these
         // are the small totals rule cells read, a grid's worth, and a whole
         // allowance more would let what each cube keeps grow by half.)
-        let limit = crate::striped::share(self.cache_limit / 8);
-        let mut cells = cells.peekable();
-        while cells.peek().is_some() {
-            let part = cells.by_ref().take(RULE_CACHE_BATCH);
-            self.stored_sums.write_many(part, |c, k, v| c.put(state, k, v, limit));
-        }
+        put_batched(&self.stored_sums, state, cells, crate::striped::share(self.cache_limit / 8));
         self.used();
     }
 
@@ -1999,17 +2010,10 @@ impl Cube {
     /// base's cells) and never reach the base. The transaction owns the base
     /// meanwhile, so the base does not change under it.
     pub(crate) fn private_copy(base: &Arc<Cube>) -> Cube {
-        let caps = vec![1; base.dimensions.len()];
-        let mut c = Cube::new(&base.name, base.dimensions.clone(), &caps, base.cache_limit, base.created_ms);
         // (Written cell by cell by its one transaction: a lock of one stripe,
         // not a lock per stripe for every cell.)
-        c.store = Arc::new(ReadMostly::new(Cells::empty(base.dimensions.len(), &caps), false));
-        let base_cube = base.clone();
-        let base = &*base_cube;
-        c.attribute_dimension = base.attribute_dimension.clone();
-        c.set_times(base.created_ms, base.data_updated_ms());
-        c.set_shard(base.shard());
-        c.base = Some(base_cube.clone());
+        let mut c = Cube::like(base, false);
+        c.base = Some(base.clone());
         // (A version of its own from the start, and nothing before it to be
         // brought up to date from.)
         let version = c.next_version();
@@ -2061,14 +2065,19 @@ impl Cube {
     /// transaction cleared it): an overlay over an empty cube, so nothing is
     /// held per cell cleared.
     pub(crate) fn private_cleared(original: &Arc<Cube>) -> Cube {
-        let caps = vec![1; original.dimensions.len()];
-        let mut empty =
-            Cube::new(&original.name, original.dimensions.clone(), &caps, original.cache_limit, original.created_ms);
-        empty.attribute_dimension = original.attribute_dimension.clone();
-        empty.set_times(original.created_ms, original.data_updated_ms());
-        empty.set_shard(original.shard());
-        *empty.data_version.get_mut() = original.data_version() + 1;
-        Cube::private_copy(&Arc::new(empty))
+        Cube::private_copy(&Arc::new(Cube::like(original, false)))
+    }
+
+    /// A cube with no cells of `of`'s name, dimensions, attribute
+    /// dimension, times and shard, its cells locked by stripes where
+    /// `striped`.
+    fn like(of: &Cube, striped: bool) -> Cube {
+        let caps = vec![1; of.dimensions.len()];
+        let mut c = Cube::new_locked(&of.name, of.dimensions.clone(), &caps, of.cache_limit, of.created_ms, striped);
+        c.attribute_dimension = of.attribute_dimension.clone();
+        c.set_times(of.created_ms, of.data_updated_ms());
+        c.set_shard(of.shard());
+        c
     }
 
     /// Empties the cube: every stored number and string goes. Readers of
@@ -2111,14 +2120,8 @@ impl Cube {
     /// cube move; see `Op::MoveCube`).
     pub(crate) fn adopting(&self, from: &Cube) -> Cube {
         debug_assert!(self.base.is_none() && from.base.is_none());
-        let mut c = Cube::new(
-            &self.name,
-            self.dimensions.clone(),
-            &vec![1; self.dimensions.len()],
-            self.cache_limit,
-            self.created_ms,
-        );
-        c.attribute_dimension = self.attribute_dimension.clone();
+        // (Its own store is replaced by `from`'s.)
+        let mut c = Cube::like(self, false);
         c.set_times(self.created_ms, from.data_updated_ms().max(self.data_updated_ms()));
         c.set_shard(from.shard());
         c.store = from.store.clone();

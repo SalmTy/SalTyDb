@@ -340,7 +340,7 @@ fn snapshot(db: &Database) -> Vec<String> {
         let mut at = vec![0usize; members.len()];
         'cells: loop {
             let coords: Vec<ElementId> = at.iter().zip(&members).map(|(i, m)| m[*i]).collect();
-            let v = db.read_cell_ids(&model, c, &coords).unwrap();
+            let v = model.read_cell(c, &coords).unwrap();
             if v != CellValue::Number(0.0) && v != CellValue::String(String::new()) {
                 let names: Vec<&str> = coords.iter().zip(dims.iter()).map(|(id, d)| d.element_name(*id)).collect();
                 out.push(format!("cell {} {names:?} = {v:?}", c.name()));

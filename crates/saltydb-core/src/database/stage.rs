@@ -5,11 +5,7 @@ use super::*;
 use crate::name::names_equal;
 
 pub(super) fn dim_mut<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Dimension> {
-    if is_attribute_object_name(name) {
-        return Err(Error::invalid("attribute control dimensions are maintained automatically"));
-    }
-    let arc = model.dimensions.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Dimension", name))?;
-    let d = Arc::make_mut(arc);
+    let d = dim_mut_keeping_version(model, name)?;
     d.touch();
     Ok(d)
 }
@@ -473,15 +469,14 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             }
         }
         Op::SetAttribute { dimension, hierarchy, element, attribute, value } => {
-            let d = dim_mut(model, dimension)?;
-            let h = hier_name(d, hierarchy);
-            let id = d.lookup(&h, element)?;
             let keep_zero = model.keep_attribute_zeros;
             let value = match value {
                 Some(AttrValue::Text(t)) if model.trim_text => Some(AttrValue::Text(t.trim().to_string())),
                 value => value.clone(),
             };
             let d = dim_mut(model, dimension)?;
+            let h = hier_name(d, hierarchy);
+            let id = d.lookup(&h, element)?;
             d.set_attribute(id, attribute, value, keep_zero)?;
         }
         _ => unreachable!("stage_dimensions is given only its own operations"),
@@ -1441,39 +1436,58 @@ pub(super) fn ensure_security_objects(
     }
     let dims: Vec<String> =
         model.dimensions().filter(|d| !d.name().starts_with('}')).map(|d| d.name().to_string()).collect();
-    let mut ops = vec![
-        Op::CreateDimension { name: CLIENTS.into() },
-        Op::CreateDimension { name: GROUPS.into() },
-        Op::CreateDimension { name: CUBES.into() },
-        Op::CreateDimension { name: DIMENSIONS.into() },
-    ];
-    let el = |d: &str, n: &str| Op::AddElement {
-        dimension: d.into(),
-        hierarchy: String::new(),
-        name: n.into(),
-        element_type: ElementType::Numeric,
-    };
     // Group elements are strings, so security cubes (last dimension
     // }Groups) hold rights such as READ.
-    ops.extend(DEFAULT_GROUPS.iter().map(|g| Op::AddElement {
-        dimension: GROUPS.into(),
-        hierarchy: String::new(),
-        name: (*g).into(),
-        element_type: ElementType::String,
-    }));
-    ops.extend(dims.iter().map(|d| el(DIMENSIONS, d)));
-    for op in &ops {
-        stage(model, op, effects, cache_limit, now)?;
+    let groups = DEFAULT_GROUPS.iter().map(|g| (g.to_string(), ElementType::String)).collect();
+    let dims = dims.into_iter().map(|d| (d, ElementType::Numeric)).collect();
+    for (name, elements) in [(CLIENTS, Vec::new()), (GROUPS, groups), (CUBES, Vec::new()), (DIMENSIONS, dims)] {
+        create_dimension(model, name, elements, effects, cache_limit, now)?;
     }
     ensure_processes_dimension(model, effects, cache_limit, now)?;
     ensure_property_cubes(model, effects, cache_limit, now)?;
-    let caps = model.capacities(&[CLIENTS, GROUPS])?;
-    model.cubes.insert(
-        NameKey::new(CLIENT_GROUPS),
-        Arc::new(Cube::new(CLIENT_GROUPS, vec![CLIENTS.into(), GROUPS.into()], &caps, cache_limit, now)),
-    );
+    insert_control_cube(model, CLIENT_GROUPS, &[CLIENTS, GROUPS], cache_limit, now)?;
     // Every cube in }Cubes, the control cubes too.
     list_cubes(model, effects, cache_limit, now)
+}
+
+/// Creates dimension `name` with `elements` (name and type).
+fn create_dimension(
+    model: &mut Model,
+    name: &str,
+    elements: Vec<(String, ElementType)>,
+    effects: &mut Vec<Effect>,
+    cache_limit: usize,
+    now: u64,
+) -> Result<()> {
+    stage(model, &Op::CreateDimension { name: name.into() }, effects, cache_limit, now)?;
+    for (element, element_type) in elements {
+        let op = Op::AddElement { dimension: name.into(), hierarchy: String::new(), name: element, element_type };
+        stage(model, &op, effects, cache_limit, now)?;
+    }
+    Ok(())
+}
+
+/// [`create_dimension`] where there is no dimension `name` yet.
+fn ensure_dimension(
+    model: &mut Model,
+    name: &str,
+    elements: Vec<(String, ElementType)>,
+    effects: &mut Vec<Effect>,
+    cache_limit: usize,
+    now: u64,
+) -> Result<()> {
+    match model.dimensions.contains_key(&NameKey::new(name)) {
+        true => Ok(()),
+        false => create_dimension(model, name, elements, effects, cache_limit, now),
+    }
+}
+
+/// Puts control cube `name` over `dims` into the model.
+fn insert_control_cube(model: &mut Model, name: &str, dims: &[&str], cache_limit: usize, now: u64) -> Result<()> {
+    let caps = model.capacities(dims)?;
+    let dimensions = dims.iter().map(|d| d.to_string()).collect();
+    model.cubes.insert(NameKey::new(name), Arc::new(Cube::new(name, dimensions, &caps, cache_limit, now)));
+    Ok(())
 }
 
 /// Creates `}CubeProperties` and `}DimensionProperties` once security
@@ -1487,157 +1501,51 @@ pub(super) fn ensure_property_cubes(
 ) -> Result<()> {
     use crate::security::*;
     let cubes_before = model.cubes.len();
-    if model.dimensions.contains_key(&NameKey::new(GROUPS)) && !model.cubes.contains_key(&NameKey::new(CAPABILITIES)) {
-        for (dim, names) in [(FEATURES, FEATURE_NAMES), (PERMISSIONS, PERMISSION_NAMES)] {
-            if !model.dimensions.contains_key(&NameKey::new(dim)) {
-                stage(model, &Op::CreateDimension { name: dim.into() }, effects, cache_limit, now)?;
-                for n in names {
-                    let op = Op::AddElement {
-                        dimension: dim.into(),
-                        hierarchy: String::new(),
-                        name: (*n).into(),
-                        element_type: ElementType::String,
-                    };
-                    stage(model, &op, effects, cache_limit, now)?;
-                }
-            }
-        }
-        let dims = [FEATURES, PERMISSIONS, GROUPS];
-        let caps = model.capacities(&dims)?;
-        model.cubes.insert(
-            NameKey::new(CAPABILITIES),
-            Arc::new(Cube::new(CAPABILITIES, dims.iter().map(|d| d.to_string()).collect(), &caps, cache_limit, now)),
-        );
+    // (Cube `cube` is made once dimension `over` is there.)
+    let wants = |model: &Model, cube: &str, over: &str| {
+        model.dimensions.contains_key(&NameKey::new(over)) && !model.cubes.contains_key(&NameKey::new(cube))
+    };
+    let texts = |names: &[&str]| names.iter().map(|n| (n.to_string(), ElementType::String)).collect::<Vec<_>>();
+    if wants(model, CAPABILITIES, GROUPS) {
+        ensure_dimension(model, FEATURES, texts(FEATURE_NAMES), effects, cache_limit, now)?;
+        ensure_dimension(model, PERMISSIONS, texts(PERMISSION_NAMES), effects, cache_limit, now)?;
+        insert_control_cube(model, CAPABILITIES, &[FEATURES, PERMISSIONS, GROUPS], cache_limit, now)?;
     }
-    if model.dimensions.contains_key(&NameKey::new(GROUPS))
-        && !model.cubes.contains_key(&NameKey::new(APPLICATION_SECURITY))
-    {
-        if !model.dimensions.contains_key(&NameKey::new(APPLICATION_ENTRIES)) {
-            stage(model, &Op::CreateDimension { name: APPLICATION_ENTRIES.into() }, effects, cache_limit, now)?;
-            let op = Op::AddElement {
-                dimension: APPLICATION_ENTRIES.into(),
-                hierarchy: String::new(),
-                name: "}applications".into(),
-                element_type: ElementType::Consolidated,
-            };
-            stage(model, &op, effects, cache_limit, now)?;
-        }
-        let dims = [APPLICATION_ENTRIES, GROUPS];
-        let caps = model.capacities(&dims)?;
-        model.cubes.insert(
-            NameKey::new(APPLICATION_SECURITY),
-            Arc::new(Cube::new(
-                APPLICATION_SECURITY,
-                dims.iter().map(|d| d.to_string()).collect(),
-                &caps,
-                cache_limit,
-                now,
-            )),
-        );
+    if wants(model, APPLICATION_SECURITY, GROUPS) {
+        let entries = vec![("}applications".to_string(), ElementType::Consolidated)];
+        ensure_dimension(model, APPLICATION_ENTRIES, entries, effects, cache_limit, now)?;
+        insert_control_cube(model, APPLICATION_SECURITY, &[APPLICATION_ENTRIES, GROUPS], cache_limit, now)?;
     }
-    if model.dimensions.contains_key(&NameKey::new(CLIENTS))
-        && !model.cubes.contains_key(&NameKey::new(CLIENT_PROPERTIES))
-    {
-        if !model.dimensions.contains_key(&NameKey::new(CLIENT_PROPERTIES)) {
-            stage(model, &Op::CreateDimension { name: CLIENT_PROPERTIES.into() }, effects, cache_limit, now)?;
-            for (n, numeric) in CLIENT_PROPERTY_NAMES {
-                let op = Op::AddElement {
-                    dimension: CLIENT_PROPERTIES.into(),
-                    hierarchy: String::new(),
-                    name: (*n).into(),
-                    element_type: if *numeric { ElementType::Numeric } else { ElementType::String },
-                };
-                stage(model, &op, effects, cache_limit, now)?;
-            }
-        }
-        let dims = [CLIENTS, CLIENT_PROPERTIES];
-        let caps = model.capacities(&dims)?;
-        model.cubes.insert(
-            NameKey::new(CLIENT_PROPERTIES),
-            Arc::new(Cube::new(
-                CLIENT_PROPERTIES,
-                dims.iter().map(|d| d.to_string()).collect(),
-                &caps,
-                cache_limit,
-                now,
-            )),
-        );
+    if wants(model, CLIENT_PROPERTIES, CLIENTS) {
+        let properties = CLIENT_PROPERTY_NAMES
+            .iter()
+            .map(|(n, numeric)| (n.to_string(), if *numeric { ElementType::Numeric } else { ElementType::String }))
+            .collect();
+        ensure_dimension(model, CLIENT_PROPERTIES, properties, effects, cache_limit, now)?;
+        insert_control_cube(model, CLIENT_PROPERTIES, &[CLIENTS, CLIENT_PROPERTIES], cache_limit, now)?;
     }
-    if model.dimensions.contains_key(&NameKey::new(DIMENSIONS))
-        && !model.cubes.contains_key(&NameKey::new(HIERARCHY_PROPERTIES))
-    {
-        let add = |dimension: &str, name: String, element_type| Op::AddElement {
-            dimension: dimension.into(),
-            hierarchy: String::new(),
-            name,
-            element_type,
-        };
-        if !model.dimensions.contains_key(&NameKey::new(HIERARCHIES)) {
-            stage(model, &Op::CreateDimension { name: HIERARCHIES.into() }, effects, cache_limit, now)?;
-            stage(model, &add(HIERARCHIES, "hierarchy0".into(), ElementType::Numeric), effects, cache_limit, now)?;
-        }
-        if !model.dimensions.contains_key(&NameKey::new(HIERARCHY_PROPERTIES)) {
-            stage(model, &Op::CreateDimension { name: HIERARCHY_PROPERTIES.into() }, effects, cache_limit, now)?;
-            stage(
-                model,
-                &add(HIERARCHY_PROPERTIES, "defaultMember".into(), ElementType::String),
-                effects,
-                cache_limit,
-                now,
-            )?;
-            for i in 0..HIERARCHY_LEVELS {
-                stage(
-                    model,
-                    &add(HIERARCHY_PROPERTIES, format!("level{i:03}"), ElementType::String),
-                    effects,
-                    cache_limit,
-                    now,
-                )?;
-            }
-            stage(
-                model,
-                &add(HIERARCHY_PROPERTIES, "LevelsToHierarchize".into(), ElementType::Numeric),
-                effects,
-                cache_limit,
-                now,
-            )?;
-        }
-        let dims = [DIMENSIONS, HIERARCHIES, HIERARCHY_PROPERTIES];
-        let caps = model.capacities(&dims)?;
-        model.cubes.insert(
-            NameKey::new(HIERARCHY_PROPERTIES),
-            Arc::new(Cube::new(
-                HIERARCHY_PROPERTIES,
-                dims.iter().map(|d| d.to_string()).collect(),
-                &caps,
-                cache_limit,
-                now,
-            )),
-        );
+    if wants(model, HIERARCHY_PROPERTIES, DIMENSIONS) {
+        let hierarchies = vec![("hierarchy0".to_string(), ElementType::Numeric)];
+        ensure_dimension(model, HIERARCHIES, hierarchies, effects, cache_limit, now)?;
+        let mut properties = vec![("defaultMember".to_string(), ElementType::String)];
+        properties.extend((0..HIERARCHY_LEVELS).map(|i| (format!("level{i:03}"), ElementType::String)));
+        properties.push(("LevelsToHierarchize".to_string(), ElementType::Numeric));
+        ensure_dimension(model, HIERARCHY_PROPERTIES, properties, effects, cache_limit, now)?;
+        insert_control_cube(
+            model,
+            HIERARCHY_PROPERTIES,
+            &[DIMENSIONS, HIERARCHIES, HIERARCHY_PROPERTIES],
+            cache_limit,
+            now,
+        )?;
     }
     for (cube, objects, names) in
         [(CUBE_PROPERTIES, CUBES, CUBE_PROPERTY_NAMES), (DIMENSION_PROPERTIES, DIMENSIONS, DIMENSION_PROPERTY_NAMES)]
     {
-        if !model.dimensions.contains_key(&NameKey::new(objects)) || model.cubes.contains_key(&NameKey::new(cube)) {
-            continue;
+        if wants(model, cube, objects) {
+            ensure_dimension(model, cube, texts(names), effects, cache_limit, now)?;
+            insert_control_cube(model, cube, &[objects, cube], cache_limit, now)?;
         }
-        if !model.dimensions.contains_key(&NameKey::new(cube)) {
-            stage(model, &Op::CreateDimension { name: cube.into() }, effects, cache_limit, now)?;
-            for n in names {
-                let op = Op::AddElement {
-                    dimension: cube.into(),
-                    hierarchy: String::new(),
-                    name: (*n).into(),
-                    element_type: ElementType::String,
-                };
-                stage(model, &op, effects, cache_limit, now)?;
-            }
-        }
-        let caps = model.capacities(&[objects, cube])?;
-        model.cubes.insert(
-            NameKey::new(cube),
-            Arc::new(Cube::new(cube, vec![objects.into(), cube.into()], &caps, cache_limit, now)),
-        );
     }
     // (The cubes made here listed in }Cubes.)
     if model.cubes.len() != cubes_before {
@@ -1674,13 +1582,28 @@ pub(super) fn write_client_property(
     value: CellValue,
 ) -> Result<()> {
     use crate::security::{CLIENTS, CLIENT_PROPERTIES};
-    if model.cube(CLIENT_PROPERTIES).is_err() {
+    write_property(model, effects, CLIENT_PROPERTIES, CLIENTS, user, prop, value)
+}
+
+/// Writes property `prop` of `object` (an element of `objects`) in
+/// control cube `cube`, whose property dimension has its name (when the
+/// cube, the object and the property are there).
+fn write_property(
+    model: &Model,
+    effects: &mut Vec<Effect>,
+    cube: &str,
+    objects: &str,
+    object: &str,
+    prop: &str,
+    value: CellValue,
+) -> Result<()> {
+    if model.cube(cube).is_err() {
         return Ok(());
     }
-    let (Some(u), Some(p)) = (model.control_id(CLIENTS, user), model.control_id(CLIENT_PROPERTIES, prop)) else {
+    let (Some(o), Some(p)) = (model.control_id(objects, object), model.control_id(cube, prop)) else {
         return Ok(());
     };
-    let (cube, writes) = validate_writes(model, CLIENT_PROPERTIES, &[CellWrite { coords: vec![u, p], value }], false)?;
+    let (cube, writes) = validate_writes(model, cube, &[CellWrite { coords: vec![o, p], value }], false)?;
     effects.push(Effect::Writes { cube, writes });
     Ok(())
 }
@@ -1695,12 +1618,10 @@ pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite]) {
         .filter(|c| c.coords.len() == 2 && c.coords[1] == disabled && clients.element(c.coords[0]).is_some())
         .map(|c| (clients.element_name(c.coords[0]).to_string(), c.value.as_number().unwrap_or(0.0) == 0.0))
         .collect();
-    if !changes.is_empty() {
-        for (user, enabled) in changes {
-            if model.users.get(&NameKey::new(&user)).is_some_and(|u| u.enabled != enabled) {
-                if let Some(u) = Arc::make_mut(&mut model.users).get_mut(&NameKey::new(&user)) {
-                    u.enabled = enabled;
-                }
+    for (user, enabled) in changes {
+        if model.users.get(&NameKey::new(&user)).is_some_and(|u| u.enabled != enabled) {
+            if let Some(u) = Arc::make_mut(&mut model.users).get_mut(&NameKey::new(&user)) {
+                u.enabled = enabled;
             }
         }
     }
@@ -1722,17 +1643,8 @@ pub(super) fn record_lock(
         LockTarget::Element { .. } => return Ok(()),
     };
     ensure_property_cubes(model, effects, cache_limit, now)?;
-    if model.cube(cube).is_err() {
-        return Ok(());
-    }
-    let (Some(obj), Some(prop)) = (model.control_id(objects, name), model.control_id(cube, "LOCK")) else {
-        return Ok(());
-    };
-    let cells =
-        [CellWrite { coords: vec![obj, prop], value: CellValue::String(owner.unwrap_or_default().to_string()) }];
-    let (cube, writes) = validate_writes(model, cube, &cells, false)?;
-    effects.push(Effect::Writes { cube, writes });
-    Ok(())
+    let owner = CellValue::String(owner.unwrap_or_default().to_string());
+    write_property(model, effects, cube, objects, name, "LOCK", owner)
 }
 
 /// Creates `}Processes` (listing the processes, for `}ProcessSecurity`)
@@ -1743,23 +1655,27 @@ pub(super) fn ensure_processes_dimension(
     cache_limit: usize,
     now: u64,
 ) -> Result<()> {
-    use crate::security::*;
-    if !model.dimensions.contains_key(&NameKey::new(CLIENTS)) || model.dimensions.contains_key(&NameKey::new(PROCESSES))
+    let processes = |model: &Model| model.processes().map(|p| p.name.clone()).collect();
+    ensure_listing_dimension(model, crate::security::PROCESSES, processes, effects, cache_limit, now)
+}
+
+/// Creates control dimension `dim` listing `names` of the model (its
+/// processes or chores) once security objects exist.
+fn ensure_listing_dimension(
+    model: &mut Model,
+    dim: &str,
+    names: impl FnOnce(&Model) -> Vec<String>,
+    effects: &mut Vec<Effect>,
+    cache_limit: usize,
+    now: u64,
+) -> Result<()> {
+    if !model.dimensions.contains_key(&NameKey::new(crate::security::CLIENTS))
+        || model.dimensions.contains_key(&NameKey::new(dim))
     {
         return Ok(());
     }
-    let names: Vec<String> = model.processes().map(|p| p.name.clone()).collect();
-    stage(model, &Op::CreateDimension { name: PROCESSES.into() }, effects, cache_limit, now)?;
-    for n in names {
-        let op = Op::AddElement {
-            dimension: PROCESSES.into(),
-            hierarchy: String::new(),
-            name: n,
-            element_type: ElementType::Numeric,
-        };
-        stage(model, &op, effects, cache_limit, now)?;
-    }
-    Ok(())
+    let elements = names(model).into_iter().map(|n| (n, ElementType::Numeric)).collect();
+    create_dimension(model, dim, elements, effects, cache_limit, now)
 }
 
 /// Creates `}Chores` (listing the chores, for `}ChoreSecurity`) once
@@ -1770,22 +1686,8 @@ pub(super) fn ensure_chores_dimension(
     cache_limit: usize,
     now: u64,
 ) -> Result<()> {
-    use crate::security::*;
-    if !model.dimensions.contains_key(&NameKey::new(CLIENTS)) || model.dimensions.contains_key(&NameKey::new(CHORES)) {
-        return Ok(());
-    }
-    let names: Vec<String> = model.chores().map(|c| c.name.clone()).collect();
-    stage(model, &Op::CreateDimension { name: CHORES.into() }, effects, cache_limit, now)?;
-    for n in names {
-        let op = Op::AddElement {
-            dimension: CHORES.into(),
-            hierarchy: String::new(),
-            name: n,
-            element_type: ElementType::Numeric,
-        };
-        stage(model, &op, effects, cache_limit, now)?;
-    }
-    Ok(())
+    let chores = |model: &Model| model.chores().map(|c| c.name.clone()).collect();
+    ensure_listing_dimension(model, crate::security::CHORES, chores, effects, cache_limit, now)
 }
 
 /// Keeps }Cubes / }Dimensions / }Processes / }Chores in step with the database's objects
@@ -1893,7 +1795,20 @@ pub(super) fn check_cell_locks(model: &Model, cube: &Cube, dims: &[Arc<Dimension
             message: "The cube is locked: its cells cannot be written.".into(),
         });
     }
-    let locked: Vec<(usize, ElementId)> = model
+    let locked = locked_elements(model, cube, dims);
+    if locked.iter().any(|&(i, e)| cells.iter().any(|c| c.coords.get(i) == Some(&e))) {
+        return Err(Error::AccessDenied {
+            code: "149",
+            message: "An element of the cell is locked: the cell cannot be written.".into(),
+        });
+    }
+    Ok(())
+}
+
+/// The elements of `cube` (`dims` its dimensions) that locks hold, by
+/// place.
+pub(crate) fn locked_elements(model: &Model, cube: &Cube, dims: &[Arc<Dimension>]) -> Vec<(usize, ElementId)> {
+    model
         .locks
         .values()
         .filter_map(|(t, _)| match t {
@@ -1903,14 +1818,7 @@ pub(super) fn check_cell_locks(model: &Model, cube: &Cube, dims: &[Arc<Dimension
             }
             _ => None,
         })
-        .collect();
-    if locked.iter().any(|&(i, e)| cells.iter().any(|c| c.coords.get(i) == Some(&e))) {
-        return Err(Error::AccessDenied {
-            code: "149",
-            message: "An element of the cell is locked: the cell cannot be written.".into(),
-        });
-    }
-    Ok(())
+        .collect()
 }
 
 /// Whether a cell is locked against writes (its cube or one of its elements).

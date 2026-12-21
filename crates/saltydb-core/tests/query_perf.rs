@@ -1039,7 +1039,7 @@ fn hierarchy_order() {
         while cube.merging() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        cube.compact_now();
+        cube.merge_all();
     }
     assert!(!cube.keyed_in_hierarchy_order());
     let bytes = |label: &str| {
@@ -1119,7 +1119,7 @@ fn reads_against_writes() {
         while cube.merging() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        cube.compact_now();
+        cube.merge_all();
     }
     let percentiles = |mut v: Vec<Duration>| {
         v.sort();
@@ -1261,7 +1261,7 @@ fn mdx_engine() {
         while cube.merging() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        cube.compact_now();
+        cube.merge_all();
     }
     let queries = [
         ("leaf grid 2000 x 2000 (4M cells)", concat!("SELECT {", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)} ON 0, {", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] WHERE ([Month].[Month].[e1])")),
@@ -2155,7 +2155,7 @@ fn calculated_members_grid() {
             .collect();
         db.execute(vec![Op::WriteCells { cube: "Sales".into(), cells }]).unwrap();
     }
-    db.model().cube("Sales").unwrap().compact_now();
+    db.model().cube("Sales").unwrap().merge_all();
     let customers =
         concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}");
     let with = "WITH MEMBER [Product].[Product].[Diff] AS [Product].[Product].[G0] - [Product].[Product].[G1] \
@@ -2698,7 +2698,7 @@ fn concurrent_first_reads() {
             cells: vec![CellWrite { coords: vec![ids[3], ids[3], units], value: CellValue::Number(threads as f64) }],
         }])
         .unwrap();
-        db.model().cube("Big").unwrap().compact_now();
+        db.model().cube("Big").unwrap().merge_all();
         db.execute(vec![Op::WriteCells {
             cube: "Big".into(),
             cells: vec![CellWrite {
@@ -2799,7 +2799,7 @@ fn element_deletes_on_a_large_cube() {
     for chunk in cells.chunks(200_000) {
         db.execute(vec![Op::WriteCells { cube: "Big".into(), cells: chunk.to_vec() }]).unwrap();
     }
-    cube.compact_now();
+    cube.merge_all();
     drop(model);
     let total = || db.read_cell("Big", &["All".into(), "All".into(), "Units".into()]).unwrap().as_number().unwrap();
     let stored = || db.model().cube("Big").unwrap().stored_cells().0;
@@ -2813,8 +2813,8 @@ fn element_deletes_on_a_large_cube() {
         db.execute(ops).unwrap();
         t.elapsed()
     };
-    // (A merge under way is not stopped by `compact_now`. Not asleep: the
-    // processor would clock down.)
+    // (A pause before the deletes, not asleep: the processor would clock
+    // down.)
     let loaded = std::time::Instant::now();
     while loaded.elapsed() < std::time::Duration::from_millis(500) {
         std::hint::spin_loop();
@@ -3525,7 +3525,7 @@ fn nonempty_functions() {
     while cube.merging() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    cube.compact_now();
+    cube.merge_all();
     let cust =
         concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}");
     let prod = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Product].[Product])}, 0)}");

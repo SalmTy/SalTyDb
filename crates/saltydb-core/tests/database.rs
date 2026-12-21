@@ -145,10 +145,7 @@ fn enumerate_and_scan_paths_agree() {
     assert_eq!(db.read_cell("C", &["Even".into(), "AB".into()]).unwrap().as_number().unwrap(), even_ab);
     // Small consolidation => enumerate path.
     let id7 = item.lookup("Item", "I7").unwrap();
-    assert_eq!(
-        db.read_cell_ids(&model, &cube, &[id7, acct.lookup("Acct", "AB").unwrap()]).unwrap(),
-        CellValue::Number(6.0)
-    );
+    assert_eq!(model.read_cell(&cube, &[id7, acct.lookup("Acct", "AB").unwrap()]).unwrap(), CellValue::Number(6.0));
 }
 
 #[test]

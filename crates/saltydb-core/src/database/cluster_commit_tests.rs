@@ -9,10 +9,105 @@ struct OneNode {
     db: parking_lot::Mutex<Weak<Database>>,
 }
 
+/// The methods of [`Remote`] of a lone node, whose shards are all its own:
+/// nothing to own, read or wait for elsewhere.
+macro_rules! lone_node {
+    () => {
+        fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
+            Ok(0)
+        }
+        fn unlock_cube(&self, _: &str, _: u32, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
+            Ok(true)
+        }
+        fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
+            Ok(Vec::new())
+        }
+        fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
+            Ok(0)
+        }
+        fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
+            Ok(true)
+        }
+        fn read_cells(&self, _: &str, _: u32, _: &str, _: Places) -> Result<Vec<CellValue>> {
+            Ok(Vec::new())
+        }
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            true
+        }
+        fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
+            None
+        }
+        fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<LeafCells> {
+            Ok(LeafCells::default())
+        }
+    };
+}
+
+/// Methods of [`Remote`] a double passes on, by name, to the one it wraps
+/// (field `$to`).
+macro_rules! forward {
+    ($to:ident: $($m:ident)*) => { $(forward!(@ $to $m);)* };
+    (@ $to:ident execute_as) => {
+        fn execute_as(&self, d: &str, s: Option<u32>, o: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            self.$to.execute_as(d, s, o, h)
+        }
+    };
+    (@ $to:ident lock_cube) => {
+        fn lock_cube(&self, d: &str, s: u32, c: &str, h: u64, w: Duration, l: Duration) -> Result<u64> {
+            self.$to.lock_cube(d, s, c, h, w, l)
+        }
+    };
+    (@ $to:ident unlock_cube) => {
+        fn unlock_cube(&self, d: &str, s: u32, c: &str, h: u64) -> Result<()> {
+            self.$to.unlock_cube(d, s, c, h)
+        }
+    };
+    (@ $to:ident renew_cube) => {
+        fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
+            self.$to.renew_cube(d, s, c, h, l)
+        }
+    };
+    (@ $to:ident cube_cells) => {
+        fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
+            self.$to.cube_cells(d, s, c, a, b)
+        }
+    };
+    (@ $to:ident cube_cell_count) => {
+        fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
+            self.$to.cube_cell_count(d, s, c)
+        }
+    };
+    (@ $to:ident shard_applied_everywhere) => {
+        fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
+            self.$to.shard_applied_everywhere(d, s, i)
+        }
+    };
+    (@ $to:ident read_cells) => {
+        fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
+            self.$to.read_cells(d, s, c, x)
+        }
+    };
+    (@ $to:ident serves_reads) => {
+        fn serves_reads(&self, d: &str, s: u32) -> bool {
+            self.$to.serves_reads(d, s)
+        }
+    };
+    (@ $to:ident leader_committed) => {
+        fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
+            self.$to.leader_committed(d, s)
+        }
+    };
+    (@ $to:ident leaf_cells) => {
+        fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
+            self.$to.leaf_cells(d, s, c, u)
+        }
+    };
+}
+
 impl Remote for OneNode {
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        self.execute_as(database, shard, ops, &Holder::default())
-    }
     // (The holder a commit names, as a node's client sends it: none with a
     // plain `execute`.)
     fn execute_as(&self, _: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
@@ -34,36 +129,7 @@ impl Remote for OneNode {
         let lsn = db.apply_catalog_entry(lsn, now_ms() * 1000, &ops)??;
         Ok(RemoteExecuted { lsn, catalog_lsn: lsn })
     }
-    fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
-        Ok(0)
-    }
-    fn unlock_cube(&self, _: &str, _: u32, _: &str, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
-        Ok(true)
-    }
-    fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
-        Ok(Vec::new())
-    }
-    fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
-        Ok(0)
-    }
-    fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
-        Ok(true)
-    }
-    fn read_cells(&self, _: &str, _: u32, _: &str, _: Places) -> Result<Vec<CellValue>> {
-        Ok(Vec::new())
-    }
-    fn serves_reads(&self, _: &str, _: u32) -> bool {
-        true
-    }
-    fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
-        None
-    }
-    fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<LeafCells> {
-        Ok(LeafCells::default())
-    }
+    lone_node!();
 }
 
 fn add(dimension: &str, name: &str) -> Op {
@@ -83,11 +149,30 @@ fn code(dimension: &str) -> Op {
     Op::AddAttribute { dimension: dimension.into(), name: "Code".into(), kind: AttributeKind::String }
 }
 
-/// The ids of a cell of `cube` in `t`'s model.
-fn at(t: &Transaction<'_>, cube: &str, names: &[&str]) -> Vec<ElementId> {
-    let model = t.model();
+/// The ids of a cell of `cube` in `model`.
+fn coords(model: &Model, cube: &str, names: &[&str]) -> Vec<ElementId> {
     let specs: Vec<ElementSpec> = names.iter().map(|n| (*n).into()).collect();
     model.resolve(model.cube(cube).unwrap(), &specs).unwrap()
+}
+
+/// The ids of a cell of `cube` in `t`'s model.
+fn at(t: &Transaction<'_>, cube: &str, names: &[&str]) -> Vec<ElementId> {
+    coords(&t.model(), cube, names)
+}
+
+/// A write of `v` into sandbox `name` of ann, at `coords` of `cube`.
+fn into_sandbox(name: &str, cube: &str, coords: Vec<ElementId>, v: f64) -> Op {
+    Op::SandboxWrite {
+        owner: "ann".into(),
+        name: name.into(),
+        cube: cube.into(),
+        cells: vec![CellWrite { coords, value: CellValue::Number(v) }],
+    }
+}
+
+/// A cluster role of node 1, with the catalog and `local_shards` here.
+fn role(local_shards: Vec<u32>) -> Option<crate::config::ClusterRole> {
+    Some(crate::config::ClusterRole { node: 1, local_shards, catalog: true, follower_reads: false })
 }
 
 /// A write of attribute `Code` of an element, by its id in `t`'s model.
@@ -110,8 +195,7 @@ fn region_with(dir: &Path, cluster: bool, tune: impl FnOnce(&mut DatabaseConfig)
     c.storage.sync_mode = SyncMode::Never;
     c.sharding.shards = 1;
     if cluster {
-        c.sharding.role =
-            Some(crate::config::ClusterRole { node: 1, local_shards: vec![0], catalog: true, follower_reads: false });
+        c.sharding.role = role(vec![0]);
     }
     tune(&mut c);
     let db = Database::open(c).unwrap();
@@ -340,11 +424,8 @@ fn a_write_of_an_element_a_later_operation_retyped_stays() {
 #[test]
 fn writes_into_a_sandbox_keep_their_place_among_the_operations() {
     let sandbox = |name: &str| Op::CreateSandbox { owner: "ann".into(), name: name.into() };
-    let write = |t: &Transaction<'_>, name: &str, region: &str, v: f64| Op::SandboxWrite {
-        owner: "ann".into(),
-        name: name.into(),
-        cube: "Sales".into(),
-        cells: vec![CellWrite { coords: at(t, "Sales", &[region, "Units"]), value: CellValue::Number(v) }],
+    let write = |t: &Transaction<'_>, name: &str, region: &str, v: f64| {
+        into_sandbox(name, "Sales", at(t, "Sales", &[region, "Units"]), v)
     };
     let seen = on_both(
         |db| {
@@ -591,14 +672,6 @@ struct Behind {
 }
 
 impl Remote for Behind {
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        if shard.is_some() {
-            if let Some(change) = self.change.lock().take() {
-                self.node.execute(database, None, change)?;
-            }
-        }
-        self.node.execute(database, shard, ops)
-    }
     fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
         if shard.is_some() {
             if let Some(change) = self.change.lock().take() {
@@ -610,36 +683,7 @@ impl Remote for Behind {
     fn follow_catalog(&self, _: &str) {
         self.followed.store(true, Ordering::Release);
     }
-    fn lock_cube(&self, d: &str, s: u32, c: &str, h: u64, w: Duration, l: Duration) -> Result<u64> {
-        self.node.lock_cube(d, s, c, h, w, l)
-    }
-    fn unlock_cube(&self, d: &str, s: u32, c: &str, h: u64) -> Result<()> {
-        self.node.unlock_cube(d, s, c, h)
-    }
-    fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
-        self.node.renew_cube(d, s, c, h, l)
-    }
-    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
-        self.node.cube_cells(d, s, c, a, b)
-    }
-    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
-        self.node.cube_cell_count(d, s, c)
-    }
-    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
-        self.node.shard_applied_everywhere(d, s, i)
-    }
-    fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
-        self.node.read_cells(d, s, c, x)
-    }
-    fn serves_reads(&self, d: &str, s: u32) -> bool {
-        self.node.serves_reads(d, s)
-    }
-    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
-        self.node.leader_committed(d, s)
-    }
-    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
-        self.node.leaf_cells(d, s, c, u)
-    }
+    forward!(node: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
 }
 
 /// A run without model changes of its own, on a node that has not yet
@@ -704,12 +748,6 @@ impl Elsewhere {
 }
 
 impl Remote for Elsewhere {
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        self.node.execute(database, shard, ops)
-    }
-    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
-        self.node.execute_as(database, shard, ops, holder)
-    }
     fn lock_cube(&self, _: &str, _: u32, cube: &str, holder: u64, _: Duration, _: Duration) -> Result<u64> {
         let mut owner = self.owner.lock();
         if *owner != 0 && *owner != holder {
@@ -732,30 +770,13 @@ impl Remote for Elsewhere {
             false => Err(Error::invalid(format!("cube '{cube}' is no longer held for the work that asks to keep it"))),
         }
     }
-    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
-        self.node.cube_cells(d, s, c, a, b)
-    }
-    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
-        self.node.cube_cell_count(d, s, c)
-    }
-    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
-        self.node.shard_applied_everywhere(d, s, i)
-    }
-    fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
-        self.node.read_cells(d, s, c, x)
-    }
     fn serves_reads(&self, _: &str, _: u32) -> bool {
         self.leads.load(Ordering::Acquire) && !self.lapsed.load(Ordering::Acquire)
     }
     fn leads_shard(&self, _: &str, _: u32) -> bool {
         self.leads.load(Ordering::Acquire)
     }
-    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
-        self.node.leader_committed(d, s)
-    }
-    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
-        self.node.leaf_cells(d, s, c, u)
-    }
+    forward!(node: execute_as cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
 }
 
 fn owner_of(db: &Database, cube: &str) -> Option<u64> {
@@ -823,12 +844,12 @@ fn a_renewal_after_its_transaction_ended_gives_the_cube_up_again() {
     let mut t = db.begin();
     let id = t.id();
     t.lock_cube("Sales").unwrap();
-    db.renew_at_leader(&*elsewhere, id, "Sales", 0, lease);
+    let _ = elsewhere.renew_cube(db.name(), 0, "Sales", id, lease);
     assert_eq!(*elsewhere.owner.lock(), id);
     drop(t);
     assert_eq!(*elsewhere.owner.lock(), 0);
     // The renewal that was on its way when the transaction ended.
-    db.renew_at_leader(&*elsewhere, id, "Sales", 0, lease);
+    let _ = elsewhere.renew_cube(db.name(), 0, "Sales", id, lease);
     assert_eq!(*elsewhere.owner.lock(), 0);
 }
 
@@ -945,12 +966,6 @@ impl Led {
 }
 
 impl Remote for Led {
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        self.node.execute(database, shard, ops)
-    }
-    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
-        self.node.execute_as(database, shard, ops, holder)
-    }
     fn lock_cube(&self, _: &str, _: u32, cube: &str, holder: u64, wait: Duration, lease: Duration) -> Result<u64> {
         let db = self.db();
         let c = db.model().cube(cube)?.clone();
@@ -974,27 +989,10 @@ impl Remote for Led {
         let c = db.model().cube(cube)?.clone();
         db.transfer_cube(&c, from, to, lease)
     }
-    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
-        self.node.cube_cells(d, s, c, a, b)
-    }
-    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
-        self.node.cube_cell_count(d, s, c)
-    }
-    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
-        self.node.shard_applied_everywhere(d, s, i)
-    }
-    fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
-        self.node.read_cells(d, s, c, x)
-    }
     fn serves_reads(&self, _: &str, _: u32) -> bool {
         self.leads.load(Ordering::Acquire)
     }
-    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
-        self.node.leader_committed(d, s)
-    }
-    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
-        self.node.leaf_cells(d, s, c, u)
-    }
+    forward!(node: execute_as cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
 }
 
 /// A transaction that took a cube while its node led the cube's shard
@@ -1059,7 +1057,7 @@ fn a_transaction_that_lost_its_cube_has_its_write_refused() {
     let mut other = db.begin();
     other.write_one("Sales", north.clone(), CellValue::Number(7.0), false).unwrap();
     other.commit().unwrap();
-    db.renew_at_leader(&*led, id, "Sales", 0, Duration::from_secs(15));
+    let _ = led.renew_cube(db.name(), 0, "Sales", id, Duration::from_secs(15));
     assert_eq!(owner_of(&db, "Sales"), None, "a renewal took again the cube its transaction had lost");
     t.write_one("Sales", north, CellValue::Number(1.0), false).unwrap();
     let written = t.commit();
@@ -1225,39 +1223,10 @@ impl Remote for CommitHeld {
         }
         self.node.execute(database, shard, ops)
     }
-    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
-        self.node.execute_as(database, shard, ops, holder)
-    }
-    fn lock_cube(&self, d: &str, s: u32, c: &str, h: u64, w: Duration, l: Duration) -> Result<u64> {
-        self.node.lock_cube(d, s, c, h, w, l)
-    }
-    fn unlock_cube(&self, d: &str, s: u32, c: &str, h: u64) -> Result<()> {
-        self.node.unlock_cube(d, s, c, h)
-    }
-    fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
-        self.node.renew_cube(d, s, c, h, l)
-    }
-    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
-        self.node.cube_cells(d, s, c, a, b)
-    }
-    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
-        self.node.cube_cell_count(d, s, c)
-    }
-    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
-        self.node.shard_applied_everywhere(d, s, i)
-    }
-    fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
-        self.node.read_cells(d, s, c, x)
-    }
     fn serves_reads(&self, _: &str, _: u32) -> bool {
         true
     }
-    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
-        self.node.leader_committed(d, s)
-    }
-    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
-        self.node.leaf_cells(d, s, c, u)
-    }
+    forward!(node: execute_as lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
 }
 
 /// A transaction that comes to own a cube while another transaction's
@@ -1334,12 +1303,7 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     let db = region_with(dir.path(), true, |c| {
         c.engine.lock_wait_seconds = 1;
         c.sharding.shards = 2;
-        c.sharding.role = Some(crate::config::ClusterRole {
-            node: 1,
-            local_shards: vec![0, 1],
-            catalog: true,
-            follower_reads: false,
-        });
+        c.sharding.role = role(vec![0, 1]);
     });
     let _led = Led::of(&db, true);
     db.execute(vec![Op::CreateCube { name: "Costs".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
@@ -1440,9 +1404,6 @@ impl Pair {
 }
 
 impl Remote for Pair {
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        self.execute_as(database, shard, ops, &Holder::default())
-    }
     fn execute_as(&self, _: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
         static APPLYING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let dbs = self.dbs();
@@ -1465,36 +1426,7 @@ impl Remote for Pair {
         let lsn = outcomes.into_iter().nth(self.me).unwrap()?;
         Ok(RemoteExecuted { lsn, catalog_lsn: lsn })
     }
-    fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
-        Ok(0)
-    }
-    fn unlock_cube(&self, _: &str, _: u32, _: &str, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
-        Ok(true)
-    }
-    fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
-        Ok(Vec::new())
-    }
-    fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
-        Ok(0)
-    }
-    fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
-        Ok(true)
-    }
-    fn read_cells(&self, _: &str, _: u32, _: &str, _: Places) -> Result<Vec<CellValue>> {
-        Ok(Vec::new())
-    }
-    fn serves_reads(&self, _: &str, _: u32) -> bool {
-        true
-    }
-    fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
-        None
-    }
-    fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<LeafCells> {
-        Ok(LeafCells::default())
-    }
+    lone_node!();
 }
 
 /// Two nodes whose limits on the changed cells one user's sandboxes hold
@@ -1516,12 +1448,7 @@ fn nodes_with_other_sandbox_limits_hold_the_same_sandboxes() {
             let mut c = DatabaseConfig::in_dir("D", dir.path());
             c.storage.sync_mode = SyncMode::Never;
             c.sharding.shards = 1;
-            c.sharding.role = Some(crate::config::ClusterRole {
-                node: 1,
-                local_shards: vec![0],
-                catalog: true,
-                follower_reads: false,
-            });
+            c.sharding.role = role(vec![0]);
             c.max_sandbox_cells_per_user = most;
             let db = Database::open(c).unwrap();
             all.lock().push(Arc::downgrade(&db));
@@ -1542,15 +1469,7 @@ fn nodes_with_other_sandbox_limits_hold_the_same_sandboxes() {
         .unwrap();
     free.execute(vec![Op::CreateSandbox { owner: "ann".into(), name: "S".into() }]).unwrap();
     let write = |db: &Database, region: &str| {
-        let model = db.model();
-        let c = model.cube("Sales").unwrap();
-        let coords = model.resolve(c, &[region.into(), "Units".into()]).unwrap();
-        db.execute(vec![Op::SandboxWrite {
-            owner: "ann".into(),
-            name: "S".into(),
-            cube: "Sales".into(),
-            cells: vec![CellWrite { coords, value: CellValue::Number(1.0) }],
-        }])
+        db.execute(vec![into_sandbox("S", "Sales", coords(&db.model(), "Sales", &[region, "Units"]), 1.0)])
     };
     write(limited, "North").unwrap();
     write(limited, "South").unwrap();
@@ -1586,12 +1505,8 @@ fn nodes_with_other_sandbox_limits_hold_the_same_sandboxes() {
 fn writes_into_a_sandbox_staged_one_by_one_copy_its_cells_once() {
     let dir = tempfile::tempdir().unwrap();
     let db = region(dir.path(), false);
-    let write = |t: &Transaction<'_>, region: &str, v: f64| Op::SandboxWrite {
-        owner: "ann".into(),
-        name: "S".into(),
-        cube: "Sales".into(),
-        cells: vec![CellWrite { coords: at(t, "Sales", &[region, "Units"]), value: CellValue::Number(v) }],
-    };
+    let write =
+        |t: &Transaction<'_>, region: &str, v: f64| into_sandbox("S", "Sales", at(t, "Sales", &[region, "Units"]), v);
     let mut t = db.begin();
     let w = write(&t, "North", 1.0);
     db.execute(vec![w]).unwrap();
@@ -1607,12 +1522,7 @@ fn writes_into_a_sandbox_staged_one_by_one_copy_its_cells_once() {
     }
     // A write refused stages nothing of its batch.
     let ok = write(&t, "North", 7.0);
-    let bad = Op::SandboxWrite {
-        owner: "ann".into(),
-        name: "S".into(),
-        cube: "Sales".into(),
-        cells: vec![CellWrite { coords: vec![0], value: CellValue::Number(1.0) }],
-    };
+    let bad = into_sandbox("S", "Sales", vec![0], 1.0);
     assert!(t.execute(vec![ok, bad]).is_err());
     let s = t.model().sandbox("ann", "S").unwrap().changes();
     assert_eq!(
@@ -1633,25 +1543,13 @@ fn writes_into_a_sandbox_on_a_cluster_are_written_in_place() {
     let seen = on_both(
         |db| {
             let model = db.model();
-            let c = model.cube("Sales").unwrap().clone();
-            let at = |r: &str| model.resolve(&c, &[r.into(), "Units".into()]).unwrap();
-            let write = |r: &str, v: f64| Op::SandboxWrite {
-                owner: "ann".into(),
-                name: "S".into(),
-                cube: "Sales".into(),
-                cells: vec![CellWrite { coords: at(r), value: CellValue::Number(v) }],
-            };
+            let write = |r: &str, v: f64| into_sandbox("S", "Sales", coords(&model, "Sales", &[r, "Units"]), v);
             db.execute(vec![write("North", 1.0)]).unwrap();
             let held = || db.model().sandbox("ann", "S").unwrap().cells_at("Sales").unwrap();
             let first = held();
             db.execute(vec![write("South", 2.0), write("North", 3.0)]).unwrap();
             assert_eq!(held(), first, "the cells were copied");
-            let bad = Op::SandboxWrite {
-                owner: "ann".into(),
-                name: "S".into(),
-                cube: "Sales".into(),
-                cells: vec![CellWrite { coords: vec![0], value: CellValue::Number(1.0) }],
-            };
+            let bad = into_sandbox("S", "Sales", vec![0], 1.0);
             assert!(db.execute(vec![write("North", 9.0), bad]).is_err());
         },
         |db| (inside(db), db.model().sandbox("ann", "S").unwrap().revision()),
@@ -1670,14 +1568,8 @@ fn an_entry_of_writes_into_two_sandboxes_is_seen_whole() {
     let db = region(dir.path(), true);
     db.execute(vec![Op::CreateSandbox { owner: "ann".into(), name: "T".into() }]).unwrap();
     let model = db.model();
-    let c = model.cube("Sales").unwrap().clone();
-    let coords = model.resolve(&c, &["North".into(), "Units".into()]).unwrap();
-    let write = |name: &str| Op::SandboxWrite {
-        owner: "ann".into(),
-        name: name.into(),
-        cube: "Sales".into(),
-        cells: vec![CellWrite { coords: coords.clone(), value: CellValue::Number(1.0) }],
-    };
+    let at = coords(&model, "Sales", &["North", "Units"]);
+    let write = |name: &str| into_sandbox(name, "Sales", at.clone(), 1.0);
     let ops = vec![write("S"), write("T")];
     let (s, t) = (model.sandbox("ann", "S").unwrap().clone(), model.sandbox("ann", "T").unwrap().clone());
     let lsn = db.last_lsn() + 1;
@@ -1708,16 +1600,7 @@ fn flag(db: &Database, region: &str, v: f64) {
 
 /// `region`'s Units written into sandbox S of ann.
 fn into_s(db: &Database, region: &str, v: f64) {
-    let t = db.begin();
-    let coords = at(&t, "Sales", &[region, "Units"]);
-    drop(t);
-    db.execute(vec![Op::SandboxWrite {
-        owner: "ann".into(),
-        name: "S".into(),
-        cube: "Sales".into(),
-        cells: vec![CellWrite { coords, value: CellValue::Number(v) }],
-    }])
-    .unwrap();
+    db.execute(vec![into_sandbox("S", "Sales", coords(&db.model(), "Sales", &[region, "Units"]), v)]).unwrap();
 }
 
 fn publish_s() -> Op {
@@ -1770,16 +1653,7 @@ fn a_publish_decides_the_rules_cells_as_it_commits() {
 
 /// `region`'s flag written into sandbox S of ann.
 fn flag_in_s(db: &Database, region: &str, v: f64) {
-    let t = db.begin();
-    let coords = at(&t, "Flags", &[region, "Units"]);
-    drop(t);
-    db.execute(vec![Op::SandboxWrite {
-        owner: "ann".into(),
-        name: "S".into(),
-        cube: "Flags".into(),
-        cells: vec![CellWrite { coords, value: CellValue::Number(v) }],
-    }])
-    .unwrap();
+    db.execute(vec![into_sandbox("S", "Flags", coords(&db.model(), "Flags", &[region, "Units"]), v)]).unwrap();
 }
 
 /// A publish that changes the flag (in another cube) of a cell it also
@@ -2005,30 +1879,6 @@ struct Apart {
 }
 
 impl Remote for Apart {
-    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        self.one.execute(database, shard, ops)
-    }
-    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
-        self.one.execute_as(database, shard, ops, holder)
-    }
-    fn lock_cube(&self, d: &str, s: u32, c: &str, h: u64, w: Duration, l: Duration) -> Result<u64> {
-        self.one.lock_cube(d, s, c, h, w, l)
-    }
-    fn unlock_cube(&self, d: &str, s: u32, c: &str, h: u64) -> Result<()> {
-        self.one.unlock_cube(d, s, c, h)
-    }
-    fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
-        self.one.renew_cube(d, s, c, h, l)
-    }
-    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
-        self.one.cube_cells(d, s, c, a, b)
-    }
-    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
-        self.one.cube_cell_count(d, s, c)
-    }
-    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
-        self.one.shard_applied_everywhere(d, s, i)
-    }
     fn read_cells(&self, _: &str, shard: u32, _: &str, places: Places) -> Result<Vec<CellValue>> {
         assert_eq!(shard, self.away, "a cell of a shard this node leads was read remotely");
         Ok(vec![CellValue::Number(*self.there.lock()); places.len()])
@@ -2036,12 +1886,7 @@ impl Remote for Apart {
     fn serves_reads(&self, _: &str, shard: u32) -> bool {
         shard != self.away
     }
-    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
-        self.one.leader_committed(d, s)
-    }
-    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
-        self.one.leaf_cells(d, s, c, u)
-    }
+    forward!(one: execute_as lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere leader_committed leaf_cells);
 }
 
 /// A plain write of a cell whose rule's condition reads a cube led by
@@ -2057,12 +1902,7 @@ fn a_plain_write_is_judged_on_the_cube_its_rule_reads_where_that_cube_is_led() {
         let dir = tempfile::tempdir().unwrap();
         let db = region_with(dir.path(), true, |c| {
             c.sharding.shards = 2;
-            c.sharding.role = Some(crate::config::ClusterRole {
-                node: 1,
-                local_shards: vec![0, 1],
-                catalog: true,
-                follower_reads: false,
-            });
+            c.sharding.role = role(vec![0, 1]);
         });
         let sales = db.model().cube("Sales").unwrap().shard();
         let away = 1 - sales;
@@ -2140,4 +1980,51 @@ fn a_publish_on_its_own_is_worked_out_once_a_commit_attempt() {
     assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 1);
     db.execute(vec![publish_s()]).unwrap();
     assert_eq!(units(&db, "North"), 8.0);
+}
+
+/// A shard entry of its own and a shared entry of one write are applied
+/// and logged alike (the same operations kept, user and catalog
+/// position); an entry of its own may hold no cell writes (logged empty),
+/// where a shared one refuses a write of none.
+#[test]
+fn a_shard_write_is_logged_alike_alone_and_shared() {
+    let logged = |shared: bool, ops: Vec<Op>| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region(dir.path(), true);
+        let (write, accepted) = db.prepare_shard(0, &ops, &Holder::default()).unwrap();
+        let lsn = db.applied_lsn(Some(0)) + 1;
+        let outcome = match shared {
+            false => db.apply_shard_entry(0, lsn, 7_000, &write, &ops).unwrap(),
+            true => db.apply_shard_entries(0, lsn, &[(7_000, &write, &ops, None)]).unwrap().pop().unwrap(),
+        };
+        drop(accepted);
+        let mut records = Vec::new();
+        crate::wal::replay(&db.shards.dir(0), 0, |r| {
+            records.push(format!("{r:?}"));
+            Ok(())
+        })
+        .unwrap();
+        let read = db.read_cell("Sales", &["North".into(), "Units".into()]).unwrap();
+        (outcome.map_err(|e| e.to_string()), records.pop(), read, db.last_lsn())
+    };
+    let north = |db: &Database| coords(&db.model(), "Sales", &["North", "Units"]);
+    let dir = tempfile::tempdir().unwrap();
+    let at = north(&region(dir.path(), false));
+    let write = vec![Op::WriteCells {
+        cube: "Sales".into(),
+        cells: vec![CellWrite { coords: at, value: CellValue::Number(5.0) }],
+    }];
+    let (alone, shared) = (logged(false, write.clone()), logged(true, write));
+    assert_eq!(alone, shared);
+    let (outcome, record, read, catalog) = alone;
+    assert!(outcome.is_ok());
+    let record = record.expect("a record");
+    assert!(record.contains("WriteCells") && record.contains("user: None") && record.contains("users: []"), "{record}");
+    assert!(record.contains(&format!("catalog_lsn: {catalog}")), "{record}");
+    assert_eq!(read, CellValue::Number(5.0));
+    // No cell writes: applied alone, refused shared.
+    let (alone, shared) = (logged(false, Vec::new()), logged(true, Vec::new()));
+    assert!(alone.0.is_ok(), "{alone:?}");
+    assert!(shared.0.is_err(), "{shared:?}");
+    assert_eq!(alone.1, shared.1, "both logged empty");
 }

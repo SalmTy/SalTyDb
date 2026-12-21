@@ -197,6 +197,23 @@ pub struct EngineConfig {
     pub mdx_case_sensitive: bool,
 }
 
+impl EngineConfig {
+    /// `LockWaitSeconds` (a second at least).
+    pub(crate) fn lock_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.lock_wait_seconds.max(1))
+    }
+
+    /// `LockLeaseSeconds` (a second at least).
+    pub(crate) fn lock_lease(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.lock_lease_seconds.max(1))
+    }
+
+    /// `ConsolidationCacheEntries` (one at least).
+    pub(crate) fn cache_limit(&self) -> usize {
+        self.consolidation_cache_entries.max(1)
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {

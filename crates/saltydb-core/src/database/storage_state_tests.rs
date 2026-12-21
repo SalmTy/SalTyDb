@@ -427,7 +427,7 @@ fn a_crash_at_every_step_of_a_checkpoint_after_one_with_shared_orders_opens_as_b
     write(&db, "Shared", shared_cells(&mut g, 1100, 50.0));
     db.model().cube("Shared").unwrap().freeze_now();
     write(&db, "Shared", shared_cells(&mut g, 20, 0.0));
-    db.model().cube("Plain").unwrap().compact_now();
+    db.model().cube("Plain").unwrap().merge_all();
     write(&db, "Plain", vec![(vec!["a3".into(), "b0".into()], CellValue::Number(0.0))]);
     db.execute(vec![Op::CreateCube { name: "Later".into(), dimensions: vec!["B".into(), "C".into()] }]).unwrap();
     write(&db, "Later", vec![(vec!["b1".into(), "c1".into()], CellValue::Number(9.0))]);

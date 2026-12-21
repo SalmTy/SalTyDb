@@ -1,5 +1,36 @@
 use super::*;
 
+/// The configuration of a database in `dir` that does not sync its logs.
+fn scratch(dir: &Path) -> DatabaseConfig {
+    let mut c = DatabaseConfig::in_dir("B", dir);
+    c.storage.sync_mode = SyncMode::Never;
+    c
+}
+
+/// Numeric element `name` added to `dimension`.
+fn element(dimension: &str, name: &str) -> Op {
+    Op::AddElement {
+        dimension: dimension.into(),
+        hierarchy: String::new(),
+        name: name.into(),
+        element_type: crate::dimension::ElementType::Numeric,
+    }
+}
+
+/// Dimension Item (`items`), dimension Figure (Units) and cube Stock over
+/// the two, with an empty dimension Elsewhere where `elsewhere`.
+fn stock_model(db: &Database, items: &[&str], elsewhere: bool) {
+    let mut ops = vec![Op::CreateDimension { name: "Item".into() }];
+    ops.extend(items.iter().map(|i| element("Item", i)));
+    ops.push(Op::CreateDimension { name: "Figure".into() });
+    ops.push(element("Figure", "Units"));
+    ops.push(Op::CreateCube { name: "Stock".into(), dimensions: vec!["Item".into(), "Figure".into()] });
+    if elsewhere {
+        ops.push(Op::CreateDimension { name: "Elsewhere".into() });
+    }
+    db.execute(ops).unwrap();
+}
+
 /// A shard's entry waits for this node's catalog for as long as it
 /// takes, and is applied once the catalog is there; only the database
 /// shutting down ends the wait. (A wait that gave up was a storage
@@ -8,9 +39,7 @@ use super::*;
 #[test]
 fn a_shard_entry_waits_for_the_catalog_for_as_long_as_it_takes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("W", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
-    let db = Database::open(c).unwrap();
+    let db = Database::open(scratch(dir.path())).unwrap();
     let ahead = db.wal.last_lsn() + 1;
     std::thread::scope(|s| {
         let waiting = s.spawn(|| db.wait_catalog_to_apply(ahead));
@@ -32,9 +61,7 @@ fn a_shard_entry_waits_for_the_catalog_for_as_long_as_it_takes() {
 #[test]
 fn no_abort_for_a_transaction_older_than_the_decisions_kept() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
-    let db = Database::open(c).unwrap();
+    let db = Database::open(scratch(dir.path())).unwrap();
     let hour: u128 = 3_600_000_000_000;
     let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
     let abort = |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false, shards: Vec::new() }]);
@@ -65,9 +92,7 @@ fn no_abort_for_a_transaction_older_than_the_decisions_kept() {
 #[test]
 fn a_decision_is_kept_until_its_shards_acknowledged_it() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
-    let db = Database::open(c).unwrap();
+    let db = Database::open(scratch(dir.path())).unwrap();
     let hour: u128 = 3_600_000_000_000;
     let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
     let awaited = id(hour, 0);
@@ -95,9 +120,7 @@ fn a_decision_is_kept_until_its_shards_acknowledged_it() {
     db.checkpoint().unwrap();
     let dropped = db.model().decisions_dropped;
     drop(db);
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
-    let db = Database::open(c).unwrap();
+    let db = Database::open(scratch(dir.path())).unwrap();
     assert_eq!(db.decisions_awaiting(), 1);
     assert_eq!(db.model().decisions_dropped, dropped);
     assert!(dropped > 0);
@@ -125,25 +148,8 @@ fn cell_writes_stand_through_changes_elsewhere() {
     use crate::ops::CellWrite;
     use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
-    let db = Database::open(c).unwrap();
-    let element = |dimension: &str, name: &str| Op::AddElement {
-        dimension: dimension.into(),
-        hierarchy: String::new(),
-        name: name.into(),
-        element_type: crate::dimension::ElementType::Numeric,
-    };
-    db.execute(vec![
-        Op::CreateDimension { name: "Item".into() },
-        element("Item", "Nails"),
-        element("Item", "Screws"),
-        Op::CreateDimension { name: "Figure".into() },
-        element("Figure", "Units"),
-        Op::CreateCube { name: "Stock".into(), dimensions: vec!["Item".into(), "Figure".into()] },
-        Op::CreateDimension { name: "Elsewhere".into() },
-    ])
-    .unwrap();
+    let db = Database::open(scratch(dir.path())).unwrap();
+    stock_model(&db, &["Nails", "Screws"], true);
     let write = |item: u32, units: f64| Op::WriteCells {
         cube: "Stock".into(),
         cells: vec![CellWrite { coords: vec![item, 0], value: CellValue::Number(units) }],
@@ -351,8 +357,7 @@ fn single_cells_read_here_make_no_places() {
 fn old_values_of_overlays_are_read_once_a_cell() {
     use crate::ops::CellWrite;
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
+    let mut c = scratch(dir.path());
     c.engine.log_old_values = true;
     let db = Database::open(c).unwrap();
     let mut ops = Vec::new();
@@ -419,22 +424,7 @@ fn views_made_beside_cell_writes_keep_the_cells_held_once() {
     let mut c = DatabaseConfig::in_dir("B", dir.path());
     c.storage.sync_mode = SyncMode::Always;
     let db = Database::open(c.clone()).unwrap();
-    let element = |dimension: &str, name: &str| Op::AddElement {
-        dimension: dimension.into(),
-        hierarchy: String::new(),
-        name: name.into(),
-        element_type: crate::dimension::ElementType::Numeric,
-    };
-    db.execute(vec![
-        Op::CreateDimension { name: "Item".into() },
-        element("Item", "Nails"),
-        element("Item", "Screws"),
-        Op::CreateDimension { name: "Figure".into() },
-        element("Figure", "Units"),
-        Op::CreateCube { name: "Stock".into(), dimensions: vec!["Item".into(), "Figure".into()] },
-        Op::CreateDimension { name: "Elsewhere".into() },
-    ])
-    .unwrap();
+    stock_model(&db, &["Nails", "Screws"], true);
     let view = |name: &str| crate::view::View {
         name: name.into(),
         kind: crate::view::ViewKind::Native(crate::view::NativeView {
@@ -507,23 +497,8 @@ fn views_made_beside_cell_writes_keep_the_cells_held_once() {
 fn the_addresses_of_a_commit_are_not_followed_under_the_gate() {
     use crate::ops::CellWrite;
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
-    let db = Database::open(c).unwrap();
-    let element = |dimension: &str, name: &str| Op::AddElement {
-        dimension: dimension.into(),
-        hierarchy: String::new(),
-        name: name.into(),
-        element_type: crate::dimension::ElementType::Numeric,
-    };
-    db.execute(vec![
-        Op::CreateDimension { name: "Item".into() },
-        element("Item", "Nails"),
-        Op::CreateDimension { name: "Figure".into() },
-        element("Figure", "Units"),
-        Op::CreateCube { name: "Stock".into(), dimensions: vec!["Item".into(), "Figure".into()] },
-    ])
-    .unwrap();
+    let db = Database::open(scratch(dir.path())).unwrap();
+    stock_model(&db, &["Nails"], false);
     let mut t = db.begin();
     t.execute(vec![element("Item", "Bolts")]).unwrap();
     let bolts = t.model().dimension("Item").unwrap().lookup("Item", "Bolts").unwrap();
@@ -548,9 +523,7 @@ fn the_addresses_of_a_commit_are_not_followed_under_the_gate() {
 #[test]
 fn a_broken_database_takes_no_more_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
-    let db = Database::open(c).unwrap();
+    let db = Database::open(scratch(dir.path())).unwrap();
     db.execute(vec![Op::CreateDimension { name: "D".into() }]).unwrap();
     let e = db.break_down("cells logged could not be applied");
     assert!(e.to_string().contains("needs a restart"), "{e}");
@@ -573,8 +546,7 @@ fn a_broken_database_takes_no_more_changes() {
 #[test]
 fn files_being_written_before_the_first_checkpoint_do_not_stop_the_open() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = DatabaseConfig::in_dir("B", dir.path());
-    c.storage.sync_mode = SyncMode::Never;
+    let c = scratch(dir.path());
     let cell = |db: &Database| db.read_cell("X", &["e".into(), "e".into()]).unwrap();
     {
         let db = Database::open(c.clone()).unwrap();

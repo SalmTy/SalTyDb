@@ -1,11 +1,11 @@
 //! Cube ownership across the nodes of a cluster: what a node tells a new
 //! leader of a shard of the cubes owned there, and what that leader takes
-//! up of it (see [`Remote::settle_owners`]).
+//! up of it (see [`super::Remote::settle_owners`]).
 
 use crate::name::names_equal;
 use std::time::{Duration, Instant};
 
-use super::{Database, Model, Op, Remote, WritesAccepted, MOVED};
+use super::{Database, Model, Op, WritesAccepted, MOVED};
 use crate::cube::Cube;
 use crate::error::{Error, Result};
 use crate::name::NameKey;
@@ -15,6 +15,11 @@ use std::sync::Arc;
 /// before it finishes them itself (see [`Database::own_settled`]): their
 /// coordinator sends the decision at once, and is given the time to.
 const FINISH_DECIDED_AFTER: Duration = Duration::from_millis(250);
+
+/// `d` in whole milliseconds, as a lease is told.
+fn ms(d: Duration) -> u64 {
+    d.as_millis().min(u128::from(u64::MAX)) as u64
+}
 
 /// What a node knows of the cube ownerships of a shard, as it tells a new
 /// leader of the shard (see [`Database::owners_of_shard`]).
@@ -27,7 +32,7 @@ pub struct ShardOwners {
     pub ended: Vec<u64>,
 }
 
-/// The transaction a shard write is made for (see [`Remote::execute_as`]).
+/// The transaction a shard write is made for (see [`super::Remote::execute_as`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Holder {
     /// The transaction's number (0: none).
@@ -71,7 +76,7 @@ impl Database {
             if c.shard() != shard {
                 return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
             }
-            if !c.accept_owned_write(holder.tx) {
+            if !c.accept(holder.tx, true) {
                 return Err(Error::invalid(format!(
                     "cube '{cube}' is no longer held for the work that writes it (its lease ran out, or the node \
                      that leads the cube's shard since was not told of it); nothing of the work is written: do it \
@@ -103,7 +108,7 @@ impl Database {
             }
             // (Taken with the cube still unowned: an owner may have come
             // between the wait and here.)
-            if released && Arc::ptr_eq(&now, &c) && c.accept_write(holder.tx) {
+            if released && Arc::ptr_eq(&now, &c) && c.accept(holder.tx, false) {
                 accepted.0.push(c.clone());
                 return Ok(c);
             }
@@ -115,12 +120,11 @@ impl Database {
     /// how much longer: those its transactions own at the shard's leader
     /// (renewed for a lease at a time), and those owned in its own copy (as
     /// the shard's leader, or once its leader, it granted them). Asked by a
-    /// new leader of the shard (see [`Remote::settle_owners`]). With them,
+    /// new leader of the shard (see [`super::Remote::settle_owners`]). With them,
     /// the transactions of this node that have ended (see
     /// [`Self::adopt_owners`]).
     pub fn owners_of_shard(&self, shard: u32) -> ShardOwners {
-        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
-        let ms = |d: Duration| d.as_millis().min(u128::from(u64::MAX)) as u64;
+        let lease = self.config.engine.lock_lease();
         let mut owned = self.owned_at_leader(shard);
         for c in self.model().cubes().filter(|c| c.shard() == shard) {
             if let Some((tx, left)) = c.owner_lease() {
@@ -138,8 +142,7 @@ impl Database {
     /// asked got it back for a lease (every writer of the cube then waited
     /// for a transaction that had ended).
     pub fn owned_at_leader(&self, shard: u32) -> Vec<(String, u64, u64)> {
-        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1)).as_millis();
-        let lease = lease.min(u128::from(u64::MAX)) as u64;
+        let lease = ms(self.config.engine.lock_lease());
         let owned = self.owned_elsewhere.lock();
         owned.iter().filter(|(_, _, s)| *s == shard).map(|(tx, cube, _)| (cube.clone(), *tx, lease)).collect()
     }
@@ -157,7 +160,7 @@ impl Database {
 
     /// Forgets the ended transactions told for two leases already.
     fn forget_ended(&self, ended: &mut std::collections::VecDeque<(Instant, u64)>) {
-        let keep = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1)) * 2;
+        let keep = self.config.engine.lock_lease() * 2;
         while ended.front().is_some_and(|(at, _)| at.elapsed() > keep) {
             ended.pop_front();
         }
@@ -213,7 +216,7 @@ impl Database {
     /// transactions own at the leaders of their shards, and those taken in
     /// this node's copy of a shard another node leads by now.
     pub(super) fn renew_leases(&self) {
-        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
+        let lease = self.config.engine.lock_lease();
         let mut owned = self.owned_elsewhere.lock().clone();
         let here = self.owned_here.lock().clone();
         let Some(r) = self.remote.read().clone().filter(|_| !owned.is_empty() || !here.is_empty()) else { return };
@@ -226,31 +229,28 @@ impl Database {
             std::thread::scope(|s| {
                 for (tx, cube, shard) in some {
                     let r = &r;
-                    s.spawn(move || self.renew_at_leader(&**r, *tx, cube, *shard, lease));
+                    // (Not taken again where the leader has no owner for it:
+                    // its lease ran out, or a new leader was not told of it.
+                    // Another writer may have had the cube meanwhile, and the
+                    // transaction's write on what it read before is refused;
+                    // see [`Database::prepare_shard`]. Taken again, the
+                    // write was taken, and the other writer's lost.)
+                    s.spawn(move || {
+                        let _ = r.renew_cube(self.name(), *shard, cube, *tx, lease);
+                    });
                 }
             });
         }
     }
 
-    /// Renews the lease of a cube a transaction of this node owns at the
-    /// leader of the cube's shard (see `spawn_lease_renewal`), if it owns
-    /// it there still. Not taken again where the leader has no owner for it
-    /// (its lease ran out, or a new leader was not told of it): another
-    /// writer may have had the cube meanwhile, and the transaction's write
-    /// on what it read before is refused (see [`Database::prepare_shard`]).
-    /// (Taken again, the write was taken, and the other writer's lost.)
-    pub(super) fn renew_at_leader(&self, remote: &dyn Remote, tx: u64, cube: &str, shard: u32, lease: Duration) {
-        let _ = remote.renew_cube(self.name(), shard, cube, tx, lease);
-    }
-
     /// Makes transaction `holder` (on another node) the owner of a cube here,
-    /// the leader of its shard (see [`Remote::lock_cube`]).
+    /// the leader of its shard (see [`super::Remote::lock_cube`]).
     pub fn own_cube(&self, cube: &Cube, holder: u64, wait: Duration, lease: Option<Duration>) -> Result<()> {
         self.own_settled(cube, holder, wait, lease, None)
     }
 
     /// Makes transaction `tx` the owner of `cube` here (see
-    /// [`Cube::acquire_owner_watched`]), and then waits, within the same
+    /// [`Cube::acquire_owner`]), and then waits, within the same
     /// `wait`, until no writes of a two-phase transaction to the cube stay
     /// prepared on this node: what the owner reads of the cube has them.
     /// (They counted as on their way only until the prepare was applied: an
@@ -274,7 +274,7 @@ impl Database {
     ) -> Result<()> {
         let deadline = Instant::now() + wait;
         let had = cube.owner() == tx;
-        cube.acquire_owner_watched(tx, wait, lease, waits)?;
+        cube.acquire_owner(tx, wait, lease, waits)?;
         if had {
             return Ok(());
         }
@@ -350,7 +350,7 @@ impl Database {
     }
 
     /// Keeps a cube for the transaction that owns it here (see
-    /// [`Remote::renew_cube`]).
+    /// [`super::Remote::renew_cube`]).
     pub fn renew_cube(&self, cube: &Cube, holder: u64, lease: Duration) -> Result<()> {
         match cube.renew_owner(holder, Some(lease)) {
             true => Ok(()),
@@ -362,7 +362,7 @@ impl Database {
     }
 
     /// Passes a cube transaction `from` owns here, the leader of its shard,
-    /// to transaction `to` (see [`Remote::transfer_cube`]).
+    /// to transaction `to` (see [`super::Remote::transfer_cube`]).
     pub fn transfer_cube(&self, cube: &Cube, from: u64, to: u64, lease: Duration) -> Result<()> {
         match cube.pass_owner(from, to, Some(lease)) {
             true => Ok(()),

@@ -295,7 +295,7 @@ fn state(db: &Database) -> BTreeSet<String> {
         let mut at = vec![0usize; members.len()];
         'cells: loop {
             let coords: Vec<ElementId> = at.iter().zip(&members).map(|(i, m)| m[*i]).collect();
-            let value = match db.read_cell_ids(&model, c, &coords) {
+            let value = match model.read_cell(c, &coords) {
                 Ok(CellValue::Number(0.0)) => None,
                 Ok(CellValue::String(s)) if s.is_empty() => None,
                 Ok(v) => Some(format!("{v:?}")),

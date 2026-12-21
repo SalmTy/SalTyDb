@@ -71,14 +71,8 @@ pub(super) fn replay_record(
             // at most).
             Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } if cells.len() > SPILL_FRAME_CELLS => {
                 Effect::apply_all(std::mem::take(&mut effects), ts, shards);
-                let mut cells = cells.into_iter();
-                loop {
-                    let cells: Vec<CellWrite> = cells.by_ref().take(SPILL_FRAME_CELLS).collect();
-                    if cells.is_empty() {
-                        break;
-                    }
-                    let cube = cube.clone();
-                    let part = if adds { Op::IncrementCells { cube, cells } } else { Op::WriteCells { cube, cells } };
+                for cells in transaction::chunks(cells.into_iter(), SPILL_FRAME_CELLS) {
+                    let part = Op::cells(cube.clone(), cells, adds);
                     stage_part(&mut staged, std::slice::from_ref(&part)).map_err(failed)?;
                 }
                 continue;

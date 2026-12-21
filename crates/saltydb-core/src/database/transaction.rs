@@ -155,7 +155,7 @@ impl Transaction<'_> {
         let cube = model.cube(cube.name())?;
         // Read where it is when its cells are here (a process reading cell
         // by cell comes through for every cell: no lists of one).
-        if self.db.remote.read().is_none() || self.db.serves_reads(cube) {
+        if self.db.serves_reads(cube) {
             return model.read_cell(cube, coords);
         }
         Ok(self
@@ -192,7 +192,7 @@ impl Transaction<'_> {
         if self.named.contains(&key) {
             return Ok(());
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
+        let deadline = std::time::Instant::now() + self.db.config.engine.lock_wait();
         let (locks, released) = &self.db.named_locks;
         let mut held = locks.lock();
         let mut waiting = None;
@@ -228,11 +228,11 @@ impl Transaction<'_> {
         // hold a copy); a cube new to this transaction is nobody else's.
         let committed = self.db.model().cube(c.name()).ok().cloned();
         let c = committed.as_ref().unwrap_or(c);
-        let wait = Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
+        let wait = self.db.config.engine.lock_wait();
         let remote = self.db.remote.read().clone();
         match remote {
             Some(r) if committed.is_some() && !c.is_control() && !r.serves_reads(self.db.name(), c.shard()) => {
-                let lease = Duration::from_secs(self.db.config.engine.lock_lease_seconds.max(1));
+                let lease = self.db.config.engine.lock_lease();
                 let lsn = r.lock_cube(self.db.name(), c.shard(), c.name(), self.id, wait, lease)?;
                 self.owned_remote.push(c.clone());
                 // Renewed from here on, for as long as the transaction lives.
@@ -299,12 +299,7 @@ impl Transaction<'_> {
             }
         }
         let cells = vec![CellWrite { coords, value }];
-        let op = if add {
-            Op::IncrementCells { cube: cube.to_string(), cells }
-        } else {
-            Op::WriteCells { cube: cube.to_string(), cells }
-        };
-        self.execute(vec![op])?;
+        self.execute(vec![Op::cells(cube.to_string(), cells, add)])?;
         // Held as cells (or sums) now: the next write may go straight there.
         if !self.keep_effects && !cube.starts_with('}') && !self.model.has_locks() {
             let key = NameKey::new(cube);
@@ -333,7 +328,7 @@ impl Transaction<'_> {
         }
         // (Whatever is staged here may change how the next cell is held.)
         self.last = None;
-        let cache_limit = self.db.config.engine.consolidation_cache_entries.max(1);
+        let cache_limit = self.db.config.engine.cache_limit();
         let ops = self.db.place_new_cubes(&self.model, ops);
         // On a cluster, a publish is worked out here, on the transaction's
         // model, into the writes and the discard it comes to (see
@@ -399,8 +394,7 @@ impl Transaction<'_> {
         // Cell writes leave the model unchanged: validate them in place.
         let cells_only = ops.iter().all(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object_name(cube)));
         if !cells_only {
-            self.materialize(None);
-            self.explicit_clears();
+            self.materialize_all();
         }
         // Per cube written here: whether it is incremented, and written plainly.
         // (Plain writes with no sums held need none of this: a process
@@ -511,35 +505,28 @@ impl Transaction<'_> {
             }
         }
         for op in ops {
-            // Increments alone: summed per cell.
-            if let Op::IncrementCells { cube, cells } = &op {
+            // Cell writes of a data cube of the transaction's own, not kept
+            // as operations: plain writes are held by the private overlay,
+            // increments alone summed per cell.
+            if let Some((cube, cells)) = op.cell_writes().filter(|(cube, _)| !self.keep_effects && is_data_cube(cube)) {
                 let key = NameKey::new(cube);
-                let plain = !self.keep_effects && is_data_cube(cube);
-                if plain
-                    && !self.kept.contains(&key)
-                    && !self.streamed.contains(&key)
-                    && self.private.contains_key(&key)
-                {
-                    let sums = self.adding.entry(key).or_default();
-                    for cell in cells {
-                        // (As validated when staged: a number, or one as text.)
-                        let n = match &cell.value {
-                            CellValue::Number(n) => *n,
-                            CellValue::String(s) => s.trim().parse().unwrap_or(0.0),
-                        };
-                        sums.add_number(&cell.coords, n);
+                if !self.kept.contains(&key) && self.private.contains_key(&key) {
+                    if !op.adds() {
+                        self.streamed.insert(key);
+                        continue;
                     }
-                    continue;
-                }
-            }
-            // Plain writes to a cube of the transaction's own: the private
-            // overlay holds them.
-            if let Op::WriteCells { cube, .. } = &op {
-                let key = NameKey::new(cube);
-                let plain = !self.keep_effects && is_data_cube(cube);
-                if plain && !self.kept.contains(&key) && self.private.contains_key(&key) {
-                    self.streamed.insert(key);
-                    continue;
+                    if !self.streamed.contains(&key) {
+                        let sums = self.adding.entry(key).or_default();
+                        for cell in cells {
+                            // (As validated when staged: a number, or one as text.)
+                            let n = match &cell.value {
+                                CellValue::Number(n) => *n,
+                                CellValue::String(s) => s.trim().parse().unwrap_or(0.0),
+                            };
+                            sums.add_number(&cell.coords, n);
+                        }
+                        continue;
+                    }
                 }
             }
             match (self.ops.last_mut(), op) {
@@ -619,7 +606,7 @@ impl Transaction<'_> {
     /// Turns the cell writes held only in private overlays into operations
     /// again (of one cube, or of all): before anything that needs the
     /// writes in their order among the other operations.
-    pub(super) fn materialize(&mut self, cube: Option<&NameKey>) {
+    fn materialize(&mut self, cube: Option<&NameKey>) {
         let keys: Vec<NameKey> = match cube {
             Some(k) => self.streamed.take(k).into_iter().collect(),
             None => self.streamed.drain().collect(),
@@ -648,11 +635,12 @@ impl Transaction<'_> {
         }
     }
 
-    /// Turns the clears held aside (see `cleared`) into operations, ahead
-    /// of everything staged (what the transaction had written to those
-    /// cubes before was dropped when they were cleared). After
-    /// `materialize`, which puts overlays first as well.
-    pub(super) fn explicit_clears(&mut self) {
+    /// [`Self::materialize`] of every cube, and the clears held aside (see
+    /// `cleared`) made operations, ahead of everything staged (what the
+    /// transaction had written to those cubes before was dropped when they
+    /// were cleared).
+    fn materialize_all(&mut self) {
+        self.materialize(None);
         for c in std::mem::take(&mut self.cleared).into_iter().rev() {
             self.ops.insert(0, Op::ClearCube { cube: c.name().to_string() });
         }
@@ -670,7 +658,7 @@ impl Transaction<'_> {
                 continue;
             }
             let (cube, apply): (&Arc<Cube>, &dyn Fn(&Cube)) = match e {
-                Effect::Writes { cube, writes } => (cube, &|c: &Cube| c.apply_writes(writes, self.now)),
+                Effect::Writes { cube, writes } => (cube, &|c: &Cube| c.apply_writes(writes, None, self.now)),
                 Effect::Increments { cube, writes } => (cube, &|c: &Cube| c.apply_increments(writes, self.now)),
                 Effect::Purge { cube, pos, dead } => (cube, &|c: &Cube| c.purge(*pos, dead)),
                 Effect::Clear { .. } => unreachable!("handled above"),
@@ -716,7 +704,7 @@ impl Transaction<'_> {
         next.id = id;
         next.named = named;
         (next.refuse, next.refused) = (refuse, refused);
-        let wait = Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
+        let wait = self.db.config.engine.lock_wait();
         for held in kept {
             // (A cube the commit made anew, with a dimension of its own
             // changed, is asked for again: nobody else has had it yet.)
@@ -724,7 +712,7 @@ impl Transaction<'_> {
             let cube = match now {
                 Some(now) if !Arc::ptr_eq(&now, &held) => {
                     held.release_owner(id);
-                    if now.acquire_owner_watched(id, wait, None, Some(&self.db.waits)).is_err() {
+                    if now.acquire_owner(id, wait, None, Some(&self.db.waits)).is_err() {
                         continue;
                     }
                     now
@@ -799,14 +787,13 @@ impl Transaction<'_> {
             // followed onto it from the model they were staged on (ids of
             // the transaction's model: no operation of it changed one).
             let base = self.base.clone();
-            return db.execute_sandbox_writes_staged(std::mem::take(&mut self.ops), Some(&base));
+            return db.execute_sandbox_writes(std::mem::take(&mut self.ops), Some(&base));
         }
         if db.config.sharding.role.is_some() {
             // On a cluster the staged changes commit through consensus (and
             // are applied by every node's state machine).
-            self.materialize(None);
-            self.explicit_clears();
-            let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
+            self.materialize_all();
+            let cache_limit = db.config.engine.cache_limit();
             let ops = for_cluster(&self.base, std::mem::take(&mut self.ops), cache_limit, self.now)?;
             let model = std::mem::take(&mut self.model);
             // The cubes it owns, as the database has them (not those it
@@ -877,7 +864,7 @@ impl Transaction<'_> {
                 let published = match views {
                     false => None,
                     true => {
-                        let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
+                        let cache_limit = db.config.engine.cache_limit();
                         let mut next = (*current).clone();
                         for op in self.ops.iter().filter(|o| o.leaves_cells()) {
                             stage(&mut next, op, &mut Vec::new(), cache_limit, self.now)?;
@@ -901,14 +888,10 @@ impl Transaction<'_> {
                 let cleared = std::mem::take(&mut self.cleared);
                 let clears: Vec<Op> = cleared.iter().map(|c| Op::ClearCube { cube: c.name().to_string() }).collect();
                 written.extend(cleared.iter().cloned());
-                written.sort_by_key(|c| NameKey::new(c.name()));
-                written.dedup_by(|a, b| Arc::ptr_eq(a, b));
+                Cube::in_lock_order(&mut written);
                 // Logged and applied under the written cubes' commit locks:
                 // snapshots see all of the transaction or none of it.
-                let paused: Vec<_> = written
-                    .iter()
-                    .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
-                    .collect();
+                let paused = Cube::lock_writers(&written);
                 // What the cells held, read under the locks
                 // (`Engine.LogOldValues`): of the operations, and of the
                 // overlays (in the record, or in each frame of a file of
@@ -966,12 +949,7 @@ impl Transaction<'_> {
                 // The overlays' cells first (as logged), a part at a time.
                 let both = streamed.into_iter().map(|s| (s, false)).chain(added.into_iter().map(|s| (s, true)));
                 for ((cube, cells), adds) in both {
-                    let mut cells = cells.into_cells();
-                    loop {
-                        let part: Writes = cells.by_ref().take(COMMIT_PART_CELLS).collect();
-                        if part.is_empty() {
-                            break;
-                        }
+                    for part in chunks(cells.into_cells(), COMMIT_PART_CELLS) {
                         cell_effect(cube.clone(), part, adds).apply(now, &db.shards);
                     }
                 }
@@ -1034,9 +1012,8 @@ impl Transaction<'_> {
         }
         // (From here the writes are staged again from the operations.)
         RESTAGED.fetch_add(1, Ordering::Relaxed);
-        self.materialize(None);
-        self.explicit_clears();
-        let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
+        self.materialize_all();
+        let cache_limit = db.config.engine.cache_limit();
         // The cell addresses of the operations are element ids of the model
         // they were staged on. Ids are places in a dimension's pool: an
         // element this transaction added and one another writer added
@@ -1209,12 +1186,8 @@ impl Transaction<'_> {
         // wrote a million cells held off every writer of the database while
         // they went in: architecture A10.)
         let mut written: Vec<Arc<Cube>> = effects.iter().map(|e| e.cube().clone()).collect();
-        written.sort_by_key(|c| NameKey::new(c.name()));
-        written.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let paused: Vec<_> = written
-            .iter()
-            .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
-            .collect();
+        Cube::in_lock_order(&mut written);
+        let paused = Cube::lock_writers(&written);
         // (Applying from before the model is published: a query taking the
         // new model meanwhile waits for the cells too.)
         let applying = crate::cube::Applying::begin();
@@ -1232,6 +1205,15 @@ impl Transaction<'_> {
         super::report_left_out(left_out.take());
         Ok(lsn)
     }
+}
+
+/// `items` in parts of `size` (the last may be smaller), each collected
+/// only once it is reached.
+pub(super) fn chunks<I: Iterator>(mut items: I, size: usize) -> impl Iterator<Item = Vec<I::Item>> {
+    std::iter::from_fn(move || {
+        let part: Vec<I::Item> = items.by_ref().take(size).collect();
+        (!part.is_empty()).then_some(part)
+    })
 }
 
 /// The audit log's entries of a committed model change (`Engine.AuditLog`).
@@ -1447,22 +1429,53 @@ fn each_address(op: &Op, mut f: impl FnMut(&[ElementId])) {
 fn meant(op: &Op, dims: &[Arc<Dimension>]) -> Vec<Vec<AddressedElement>> {
     let mut seen: Vec<rustc_hash::FxHashSet<ElementId>> = vec![Default::default(); dims.len()];
     let mut out: Vec<Vec<AddressedElement>> = vec![Vec::new(); dims.len()];
-    each_address(op, |coords| {
-        for (k, (&id, d)) in coords.iter().zip(dims).enumerate() {
-            if !seen[k].insert(id) {
-                continue;
-            }
-            if let Some(e) = d.element(id) {
-                out[k].push(AddressedElement {
-                    id,
-                    name: e.name.to_string(),
-                    element_type: e.etype,
-                    hierarchy: e.hierarchy.as_ref().map(|h| h.as_str().to_string()),
-                });
-            }
-        }
-    });
+    each_address(op, |coords| addressed_elements(dims, coords, &mut seen, &mut out));
     out
+}
+
+/// Adds to `out`, per dimension of `dims`, the element each id of `coords`
+/// is there (by its name, type and hierarchy), each once (`seen`).
+pub(super) fn addressed_elements(
+    dims: &[Arc<Dimension>],
+    coords: &[ElementId],
+    seen: &mut [rustc_hash::FxHashSet<ElementId>],
+    out: &mut [Vec<AddressedElement>],
+) {
+    for (k, (&id, d)) in coords.iter().zip(dims).enumerate() {
+        if !seen[k].insert(id) {
+            continue;
+        }
+        if let Some(e) = d.element(id) {
+            out[k].push(AddressedElement {
+                id,
+                name: e.name.to_string(),
+                element_type: e.etype,
+                hierarchy: e.hierarchy.as_ref().map(|h| h.as_str().to_string()),
+            });
+        }
+    }
+}
+
+/// Per dimension of `dims`, each element `meant` names (by its id where
+/// it was named) and its id in `dims` (`None`: none of that name, type
+/// and hierarchy).
+pub(super) fn meant_ids(
+    meant: &[Vec<AddressedElement>],
+    dims: &[Arc<Dimension>],
+) -> Vec<rustc_hash::FxHashMap<ElementId, Option<ElementId>>> {
+    meant
+        .iter()
+        .zip(dims)
+        .map(|(named, d)| {
+            named
+                .iter()
+                .map(|e| {
+                    let h = e.hierarchy.as_deref().map(NameKey::new);
+                    (e.id, d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1489,19 +1502,7 @@ pub(super) fn follow_meant(op: &Op, meant: &[Vec<AddressedElement>], now: &Model
     #[cfg(test)]
     ADDRESSES_NAMED.with(|n| n.set(n.get() + meant.iter().map(|m| m.len() as u64).sum::<u64>()));
     // Per dimension, each id named and its id now (`None`: gone).
-    let there: Vec<rustc_hash::FxHashMap<ElementId, Option<ElementId>>> = meant
-        .iter()
-        .zip(&dims)
-        .map(|(named, d)| {
-            named
-                .iter()
-                .map(|e| {
-                    let h = e.hierarchy.as_deref().map(NameKey::new);
-                    (e.id, d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
-                })
-                .collect()
-        })
-        .collect();
+    let there = meant_ids(meant, &dims);
     if there.iter().all(|m| m.iter().all(|(id, now)| *now == Some(*id))) {
         return Followed::Same;
     }
@@ -1765,7 +1766,7 @@ impl Drop for Transaction<'_> {
         // longer: at the leader too, which took the ownership up (renewed
         // for the heir from here on). (Passed here only, the leader kept
         // it for this transaction, and its lease ran out.)
-        let lease = Duration::from_secs(self.db.config.engine.lock_lease_seconds.max(1));
+        let lease = self.db.config.engine.lock_lease();
         if let (Some(r), Some(heir)) = (&cluster, self.heir) {
             for c in passed.iter().filter(|c| !r.leads_shard(self.db.name(), c.shard())) {
                 let _ = r.transfer_cube(self.db.name(), c.shard(), c.name(), self.id, heir, lease);
@@ -2092,12 +2093,7 @@ fn spill_cells(
     let mut out = crate::wal::FrameWriter::create(&path)?;
     let both = streamed.iter().map(|s| (s, false)).chain(added.iter().map(|s| (s, true)));
     for ((cube, written), adds) in both {
-        let mut all = CellWrite::of_overlay(written);
-        loop {
-            let part: Vec<CellWrite> = all.by_ref().take(SPILL_FRAME_CELLS).collect();
-            if part.is_empty() {
-                break;
-            }
+        for part in chunks(CellWrite::of_overlay(written), SPILL_FRAME_CELLS) {
             let old = old.then(|| {
                 let cells = part
                     .iter()
@@ -2108,9 +2104,7 @@ fn spill_cells(
                     .collect();
                 Op::OldValues { cube: cube.name().to_string(), cells }
             });
-            let cube = cube.name().to_string();
-            let write =
-                if adds { Op::IncrementCells { cube, cells: part } } else { Op::WriteCells { cube, cells: part } };
+            let write = Op::cells(cube.name().to_string(), part, adds);
             match old {
                 Some(old) => out.push(&[write, old])?,
                 None => out.push(&[write])?,
