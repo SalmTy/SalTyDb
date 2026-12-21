@@ -1863,6 +1863,21 @@ fn damaged(
     before_stop: impl FnOnce(&Node),
     damage: impl FnOnce(&Path),
 ) {
+    damaged_once(victim, snapshot_every, expect, before_stop, |_| true, damage)
+}
+
+/// As `damaged`, the node stopped only once `kept` holds of its data
+/// folder: a snapshot is made after the entries it stands for are applied,
+/// not with them. (Stopped as soon as they were, the node of a busy machine
+/// had none yet, and there was nothing to damage.)
+fn damaged_once(
+    victim: usize,
+    snapshot_every: u64,
+    expect: Expect,
+    before_stop: impl FnOnce(&Node),
+    kept: impl Fn(&Path) -> bool,
+    damage: impl FnOnce(&Path),
+) {
     let mut t = three_with(2, 3, snapshot_every);
     let (k0, k1) = (cell_q("K0", "Total", "Sales"), cell_q("K1", "Total", "Sales"));
     {
@@ -1889,8 +1904,9 @@ fn damaged(
         wait_until("every shard applied on every node", || n.iter().all(|x| applied(x) == applied(n[0])));
         before_stop(n[victim]);
     }
-    t.stop(victim);
     let folder = t.dir.path().join(IDS[victim]);
+    wait_until("what is damaged to be kept by the node", || kept(&folder));
+    t.stop(victim);
     damage(&folder);
     {
         let n = t.refs();
@@ -2247,16 +2263,23 @@ fn the_last_entry_lost_whole_from_the_consensus_log_of_the_leader() {
     );
 }
 
+/// A group of the node keeps a snapshot: its description is written last,
+/// after its image.
+fn snapshot_kept(folder: &Path) -> bool {
+    ["catalog", "shard-0"].iter().any(|g| folder.join("raft").join(g).join("snapshot.meta").exists())
+}
+
 /// Hazard: the snapshot a group keeps (it stands for the entries purged
 /// from the log) is damaged: its description cannot be read. The node
 /// must not start from nothing in its place and serve that.
 #[test]
 fn a_snapshot_whose_description_cannot_be_read() {
-    damaged(
+    damaged_once(
         2,
         5,
         Expect::Either,
         |_| {},
+        snapshot_kept,
         |folder| {
             let mut done = 0;
             for group in ["catalog", "shard-0"] {
@@ -2276,11 +2299,12 @@ fn a_snapshot_whose_description_cannot_be_read() {
 /// database's own files, which must do.
 #[test]
 fn a_snapshot_image_that_is_damaged() {
-    damaged(
+    damaged_once(
         2,
         5,
         Expect::Either,
         |_| {},
+        snapshot_kept,
         |folder| {
             let mut done = 0;
             for group in ["catalog", "shard-0"] {
