@@ -4833,6 +4833,15 @@ fn stock_carried_forward_through_a_total_of_another_cube() {
     const PLANTS: usize = 12;
     const PRODUCTS: usize = 200;
     const MONTHS: usize = 36;
+    // Every non-zero set is kept for the regions inside its own, whatever it
+    // took to list (by default one listed in less than
+    // `tuning::WIDE_SET_MICROS`, 2 ms, is not). The set of what is demanded
+    // of every product, plant and month (27,360 cells) takes about that
+    // long here: kept or not from run to run of one build, and with it the
+    // first reads of the twelfth and the last month took their months of it
+    // from that set or scanned them again (8,160 and 26,880 cells, a tenth
+    // more stored cells scanned), the counters following the clock.
+    let _sets = saltydb_core::rules::tuning::hold_time(&saltydb_core::rules::tuning::WIDE_SET_MICROS, 0);
     let dir = tempfile::tempdir().unwrap();
     let mut c = DatabaseConfig::in_dir("T", dir.path());
     c.storage.sync_mode = SyncMode::Never;
@@ -5022,7 +5031,7 @@ fn stock_carried_forward_through_a_total_of_another_cube() {
         }
         let mut times = Vec::new();
         let mut sum = 0.0;
-        for _ in 0..2 {
+        for round in 0..2 {
             // (Every read a first read, of what was needed too.)
             if variant & 4 != 0 {
                 db.execute(vec![Op::SetRules { cube: "Need".into(), rules: None }]).unwrap();
@@ -5035,7 +5044,15 @@ fn stock_carried_forward_through_a_total_of_another_cube() {
             let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll).unwrap();
             times.push(t.elapsed());
             sum = r.cells.iter().map(|c| c.value.as_number().unwrap_or(0.0)).sum();
-            println!("  {:?}", saltydb_core::rules::stats::take());
+            let stats = saltydb_core::rules::stats::take();
+            println!("  {stats:?}");
+            // (What is demanded in the months before one is taken from the
+            // set of every month the first query left, not scanned again:
+            // where that query ran, not one read alone.)
+            let all = std::env::var("SALTYDB_STOCK_ONLY").is_err();
+            if all && variant & 4 != 0 && round == 0 && (label.contains("twelfth") || label.contains("last")) {
+                assert!(stats.nonzero_within_hits > 0, "{label}: the months demanded were scanned again");
+            }
         }
         println!("stock carried forward, cold, {label}: {times:?} (sum {sum})");
     }
