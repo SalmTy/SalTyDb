@@ -404,7 +404,7 @@ Effect of the rights (checked against the reference server):
 | Cellset `PATCH` of a cell of a cube read but not written | `400`, code `188` (the cube's update action: `144`, or `285` on a control cube) |
 | Cell write to an element at `READ` | `400`, code `149` |
 | Element at `NONE` | Hidden from element lists, MDX sets and cellsets. Direct access and writes return `404`. |
-| MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). |
+| MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). Named alone on an axis it is answered as a member that is not there (one tuple of no members, the cell at the first member the user reads; TM1: no tuples), see [TM1 compatibility](tm1-compatibility.md). |
 | MDX naming what is no element | `400` "not found", as on TM1. With `Security.HideUnknownMembers`, for users who are not administrators and in dimensions with element security, it is answered exactly as a hidden element's name, so names cannot be tried to learn which elements exist. A mistyped name is then silent for those users. |
 | Model change without `ADMIN` / `DataAdmin` | `400`, code `63` |
 | User or group management without `ADMIN` / `SecurityAdmin` | `400`, code `63` |
