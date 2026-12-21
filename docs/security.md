@@ -718,7 +718,9 @@ both sides show a certificate that names their node, see
 for a network only the nodes reach, and the server then logs a warning at every start. A
 cluster whose addresses are all this machine's (`127.0.0.1`, `::1`, `localhost`) starts
 without either. Every connection between nodes proves the cluster's `Secret` first, with or
-without TLS.
+without TLS. Before that each side tells its wire version (eight bytes, inside TLS where the
+cluster has it): it is no secret, and whatever connects to the port and tells none, or another,
+is closed before any message of it is read.
 
 ## Cryptography and FIPS 140-3
 

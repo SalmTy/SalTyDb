@@ -197,6 +197,7 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
         address: "localhost:2".into(),
         pool: Mutex::new(Vec::new()),
         down_until: Mutex::new(None),
+        wire: Refused::default(),
         resolver: resolve::Resolver::new("localhost:2", stalled),
     });
     cluster.peers.write().insert("b".into(), peer.clone());
@@ -386,6 +387,10 @@ fn the_secret_is_proven_not_sent() {
         let (s, _) = listener.accept().unwrap();
         let mut s = Wire::Plain(s);
         let mut heard = Vec::new();
+        let mut told = [0u8; 8];
+        s.read_exact(&mut told).unwrap();
+        assert_eq!(version_of(&told), Some(WIRE_VERSION));
+        s.write_all(&opening(WIRE_VERSION)).unwrap();
         let greet = read_msg(&mut s).unwrap();
         heard.push(format!("{greet:?}"));
         write_msg(&mut s, &Msg::Prove { nonce: vec![7; 32], mac: vec![0; 32] }).unwrap();
@@ -876,4 +881,311 @@ fn the_peer_connection_past_the_cap_is_let_go_after_its_handshake() {
     drop(held);
     drop(client);
     drop(registry);
+}
+
+/// What a handshake costs (printed with `SALTYDB_WIRE_SIZES` set): the
+/// bytes each side sends and the time of one over the loopback.
+#[test]
+fn what_a_handshake_costs() {
+    if std::env::var_os("SALTYDB_WIRE_SIZES").is_none() {
+        return;
+    }
+    const SECRET: &str = "a-secret-nobody-guesses";
+    const ROUNDS: usize = 2_000;
+    let reached = Cluster::new(handshake_config("a", SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        for _ in 0..ROUNDS * 3 {
+            let (s, _) = listener.accept().unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut s = Wire::Plain(s);
+            assert!(admit(&mut s, &reached, Instant::now() + HANDSHAKE_DEADLINE));
+        }
+    });
+    let config = handshake_config("b", SECRET);
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut s = Wire::Plain(s);
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert!(introduce(&mut s, &config).is_ok());
+        }
+        best = best.min(started.elapsed());
+    }
+    t.join().unwrap();
+    println!(
+        "a handshake over the loopback, connection included: {:?} (best of 3 runs of {ROUNDS})",
+        best / ROUNDS as u32
+    );
+}
+
+/// What a test's subscriber writes (the event log's lines).
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+    type Writer = Logged;
+    fn make_writer(&'a self) -> Logged {
+        self.clone()
+    }
+}
+
+/// Runs `what` and returns what it logged on this thread with its answer.
+fn logged<T>(what: impl FnOnce() -> T) -> (T, String) {
+    let written = Logged::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(written.clone()).with_ansi(false).finish();
+    let answer = tracing::subscriber::with_default(subscriber, what);
+    let text = String::from_utf8(written.0.lock().clone()).unwrap();
+    (answer, text)
+}
+
+/// One handshake between a node reached that speaks `reached` and a node
+/// connecting that speaks `connecting`: whether the first admitted the
+/// second, what the first logged, and what the second got.
+fn handshake_between(reached: u32, connecting: u32) -> (bool, String, std::result::Result<(), Introduced>) {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    let cluster = Cluster::new(handshake_config("a", SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = std::thread::spawn(move || {
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        introduce_as(&mut s, &handshake_config("b", SECRET), connecting)
+    });
+    let (admitted, log) = logged(|| {
+        let (s, _) = listener.accept().unwrap();
+        admit_as(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE, reached)
+    });
+    (admitted, log, client.join().unwrap())
+}
+
+/// The first eight bytes of a connection between nodes are the same in
+/// every release: a mark and the version. The mark read as a frame's
+/// length (as a release from before the version reads it) is past any
+/// frame, and a frame's length is no mark.
+#[test]
+fn the_opening_of_a_connection_is_a_mark_and_the_version() {
+    assert_eq!(opening(1), *b"SDBW\x01\0\0\0");
+    assert_eq!(opening(0x0102_0304), *b"SDBW\x04\x03\x02\x01");
+    for v in [0, 1, 2, WIRE_VERSION, u32::MAX - 1, u32::MAX] {
+        assert_eq!(version_of(&opening(v)), Some(v));
+    }
+    assert!(u32::from_le_bytes(*b"SDBW") as usize > MAX_FRAME, "an earlier release refuses it as a frame");
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &Msg::Greet { node: "b".into(), nonce: vec![0; 32] }, usize::MAX).unwrap();
+    assert_eq!(version_of(frame[..8].try_into().unwrap()), None, "a frame is no opening");
+    assert_eq!(version_of(b"sDBW\x01\0\0\0"), None);
+    assert_eq!(version_of(&[0; 8]), None);
+}
+
+/// Nodes of one wire version connect; a node of a lower or a higher one
+/// is refused, whichever of the two connects, and both are told the two
+/// versions: the node connecting by its error, the node reached by its
+/// event log.
+#[test]
+fn nodes_of_another_wire_version_are_refused_both_ways() {
+    for version in [WIRE_VERSION, 7, 8, 0, u32::MAX] {
+        let (admitted, log, introduced) = handshake_between(version, version);
+        assert!(admitted && introduced.is_ok(), "version {version} on both nodes");
+        assert!(!log.contains("wire version"), "{log}");
+    }
+    // (Reached, connecting): the connecting node lower, then higher.
+    for (reached, connecting) in [(8, 7), (7, 8), (WIRE_VERSION + 1, WIRE_VERSION), (WIRE_VERSION, WIRE_VERSION + 1)] {
+        let (admitted, log, introduced) = handshake_between(reached, connecting);
+        assert!(!admitted, "{connecting} reached {reached}");
+        // The node connecting learns the version of the node it reached.
+        assert!(matches!(introduced, Err(Introduced::Version(v)) if v == reached), "{connecting} reached {reached}");
+        // The node reached says both, and what to do, once.
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("wire version")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let said = format!("speaks wire version {connecting} and this node speaks wire version {reached}");
+        assert!(lines[0].contains("WARN") && lines[0].contains(&said), "{log}");
+        assert!(lines[0].contains("a node connecting from 127.0.0.1:"), "{log}");
+        assert!(lines[0].contains("Run the same release on every node"), "{log}");
+    }
+}
+
+/// A node of a release from before the wire version (its first bytes are
+/// a frame) is refused by the node it reaches, which says so in its event
+/// log; and a node that reaches such a one (it reads the mark as a frame
+/// too large and closes) or something that is no node at all says which
+/// version it speaks itself.
+#[test]
+fn a_node_that_tells_no_wire_version_is_refused() {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    // Reaching this node.
+    let cluster = Cluster::new(handshake_config("a", SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let old = std::thread::spawn(move || {
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_msg(&mut s, &Msg::Greet { node: "b".into(), nonce: vec![1; 32] }).unwrap();
+        let mut answer = Vec::new();
+        let _ = s.read_to_end(&mut answer);
+        answer
+    });
+    let (admitted, log) = logged(|| {
+        let (s, _) = listener.accept().unwrap();
+        admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE)
+    });
+    assert!(!admitted);
+    assert!(old.join().unwrap().is_empty(), "nothing is sent to it");
+    let said = format!("did not begin with a wire version (this node speaks wire version {WIRE_VERSION})");
+    assert!(log.contains("WARN") && log.contains(&said), "{log}");
+
+    // Reached by this node: one that closes on the mark, as a release
+    // from before it does.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let old = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut s = Wire::Plain(s);
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len).unwrap();
+        assert!(read_frame_within(&mut s, len, MAX_HELLO).is_err());
+        // (What it was sent besides is read before it closes, so that
+        // the close is seen as one on every system.)
+        drain(&mut s, Instant::now() + Duration::from_secs(1));
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let Err(Introduced::Silent(e)) = introduce(&mut s, &handshake_config("b", SECRET)) else {
+        panic!("a node that tells no version was taken for one of this release")
+    };
+    old.join().unwrap();
+    let said = format!("did not tell its wire version (this node speaks wire version {WIRE_VERSION})");
+    assert!(e.to_string().contains(&said) && e.to_string().contains("same release"), "{e}");
+
+    // And something that answers with other bytes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let other = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+        drain(&mut Wire::Plain(s), Instant::now() + Duration::from_secs(1));
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let Err(Introduced::Refused(e)) = introduce(&mut s, &handshake_config("b", SECRET)) else {
+        panic!("an answer that is no opening was taken for one")
+    };
+    other.join().unwrap();
+    assert!(e.to_string().contains("did not begin with a wire version"), "{e}");
+}
+
+/// A node that told another wire version is not asked again at once:
+/// every request for it fails with the message of the refusal and opens
+/// no connection until `WIRE_RETRY` has passed, the event log is told
+/// once in `WIRE_WARN_EVERY`, and the node is asked again as soon as it
+/// reaches this one speaking its version.
+#[test]
+fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = move |node: &str| {
+        crate::config::Config::from_json(&format!(
+            r#"{{"Cluster":{{"NodeId":"{node}","CatalogNode":"a","Secret":"{SECRET}","Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"{addr}"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
+        ))
+        .unwrap()
+        .cluster
+        .unwrap()
+    };
+    // Node b speaks the next version; later, this node's.
+    let b = Cluster::new(config("b"));
+    let (connections, upgraded) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (seen, same) = (connections.clone(), upgraded.clone());
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(s) = s else { return };
+            seen.fetch_add(1, Ordering::AcqRel);
+            let version = if same.load(Ordering::Acquire) { WIRE_VERSION } else { WIRE_VERSION + 1 };
+            admit_as(&mut Wire::Plain(s), &b, Instant::now() + HANDSHAKE_DEADLINE, version);
+        }
+    });
+    let a = Cluster::new(config("a"));
+    let peer = a.peers.read().get("b").cloned().unwrap();
+    let said = format!(
+        "node b ({addr}) speaks wire version {} and this node speaks wire version {WIRE_VERSION}: nodes of different releases do not talk to each other. Run the same release on every node (a cluster is upgraded all at once).",
+        WIRE_VERSION + 1
+    );
+    let started = Instant::now();
+    let (errors, log) = logged(|| {
+        (0..500)
+            .map(|_| a.call("b", &Msg::Ok, true, Wait::For(Duration::from_secs(5))).unwrap_err())
+            .collect::<Vec<_>>()
+    });
+    assert!(started.elapsed() < WIRE_RETRY, "the requests took {:?}", started.elapsed());
+    for e in &errors {
+        assert!(is_unsent(e) && e.to_string().contains(&said), "{e}");
+    }
+    assert_eq!(connections.load(Ordering::Acquire), 1, "one connection for 500 requests");
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("wire version")).collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains("WARN") && lines[0].contains(&said), "{log}");
+    assert!(peer.pool.lock().is_empty());
+
+    // The refusal stands for `WIRE_RETRY`, and a later one is logged
+    // again only after `WIRE_WARN_EVERY`.
+    let refused = Refused::default();
+    let t0 = Instant::now();
+    assert!(refused.held(t0).is_none());
+    let (_, log) = logged(|| refused.refuse(t0, "b", "10.0.0.2:7101", 3, 2));
+    assert_eq!(log.matches("speaks wire version 3 and this node speaks wire version 2").count(), 1, "{log}");
+    assert!(refused.held(t0).is_some() && refused.held(t0 + WIRE_RETRY - Duration::from_millis(1)).is_some());
+    assert!(refused.held(t0 + WIRE_RETRY).is_none(), "tried again after WIRE_RETRY");
+    let (_, log) = logged(|| {
+        let mut at = t0;
+        while at + WIRE_RETRY < t0 + WIRE_WARN_EVERY {
+            at += WIRE_RETRY;
+            refused.refuse(at, "b", "10.0.0.2:7101", 3, 2);
+        }
+    });
+    assert!(log.is_empty(), "refused again within WIRE_WARN_EVERY: {log}");
+    let (_, log) = logged(|| refused.refuse(t0 + WIRE_WARN_EVERY, "b", "10.0.0.2:7101", 3, 2));
+    assert_eq!(log.matches("wire version 3").count(), 1, "{log}");
+    assert!(refused.held(t0 + WIRE_WARN_EVERY + WIRE_RETRY - Duration::from_millis(1)).is_some());
+    refused.clear();
+    assert!(refused.held(t0 + WIRE_WARN_EVERY).is_none());
+
+    // The node reached counts the same way: one line in WIRE_WARN_EVERY.
+    let turned = Turned::default();
+    assert!(turned.away(t0, "10.0.0.2:50000", Some(3), 2));
+    assert!(!turned.away(t0 + Duration::from_secs(1), "10.0.0.2:50001", Some(3), 2));
+    assert!(!turned.away(t0 + WIRE_WARN_EVERY - Duration::from_millis(1), "10.0.0.2:50002", None, 2));
+    let (told, log) = logged(|| turned.away(t0 + WIRE_WARN_EVERY, "10.0.0.2:50003", Some(3), 2));
+    assert!(told && log.contains("refused=3"), "{log}");
+
+    // Node b, upgraded, reaches this node: it is asked again at once.
+    assert!(peer.wire.held(Instant::now()).is_some(), "still refused");
+    upgraded.store(true, Ordering::Release);
+    let reaching = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = reaching.local_addr().unwrap();
+    let from_b = std::thread::spawn(move || {
+        let mut s = Wire::Plain(TcpStream::connect(at).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        introduce(&mut s, &config("b")).is_ok()
+    });
+    let (s, _) = reaching.accept().unwrap();
+    assert!(admit(&mut Wire::Plain(s), &a, Instant::now() + HANDSHAKE_DEADLINE));
+    assert!(from_b.join().unwrap());
+    assert!(peer.wire.held(Instant::now()).is_none());
+    assert!(a.connect(&peer).is_ok(), "node b is reached");
+    assert_eq!(connections.load(Ordering::Acquire), 2);
 }

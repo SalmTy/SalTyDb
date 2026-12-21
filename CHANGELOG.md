@@ -6,6 +6,12 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+**Before upgrading:** the nodes of a cluster tell each other a wire version (1) first on every connection, and a node of 0.9.0-beta.26 or earlier tells none: it and a node of this version refuse each other. Stop every node of a cluster, install this version on each, and start them (a cluster is upgraded all at once). Data folders are not affected by this.
+
+### Changed
+
+- Cluster: a wire version in the handshake between nodes. Every connection between nodes (consensus messages, snapshots sent a piece at a time, forwarded requests, cells, cube moves: they share one handshake) begins with eight bytes each way, the mark `SDBW` and the wire version (1), in a form no release changes; the version goes up with any change to what nodes send each other. Nodes of different versions refuse each other, whichever connects, and each says so with both versions: the node connecting by the request's error and a warning in its event log (`node b (10.0.0.2:7101) speaks wire version 2 and this node speaks wire version 1: nodes of different releases do not talk to each other. Run the same release on every node (a cluster is upgraded all at once).`), the node reached by a warning that names where the connection came from. Until now the handshake carried no version, and nodes of different releases failed on whichever message first did not decode, with that message's decode error. A node refused is not connected to again for 5 seconds (requests for it fail at once with the message, opening no connection), and at once when it reaches this node speaking its version; each node writes the warning once a minute (for a node it connects to; for all connections refused, with their number). A node of a release from before the wire version, or anything else that tells none, is closed before a message of it is read, with a warning. A handshake is 16 bytes longer and takes no further round trip. Tests: `cluster::tests::nodes_of_another_wire_version_are_refused_both_ways`, `a_node_that_tells_no_wire_version_is_refused`, `a_node_refused_for_its_wire_version_is_left_alone_for_a_while`, `the_opening_of_a_connection_is_a_mark_and_the_version`.
+
 ## 0.9.0-beta.26
 
 **Before upgrading:** a data folder made by 0.9.0-beta.25 or earlier does not open with this version (log format 6, consensus folder format 4). Make the data folder again with this version.
