@@ -58,6 +58,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dimension::{Dimension, DimensionBuilder, DimensionPiece, ElementId};
 use crate::fsutil::{sync_dir, write_durably};
+use crate::store::POW10;
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
@@ -185,6 +186,42 @@ pub(crate) struct CellChunk {
     pub count: Option<u64>,
 }
 
+impl CellChunk {
+    /// Loads what the chunk holds into the store being loaded (`what`: the
+    /// image, as an error names it).
+    pub(crate) fn load_into(self, store: &mut crate::store::Loader, what: &str) -> Result<()> {
+        let arity = store.arity().max(1);
+        if self.numeric_coords.len() != self.numeric_values.len() * arity
+            || self.text_coords.len() != self.text_values.len() * arity
+        {
+            return Err(Error::Stored(format!("{what}: malformed cell data")));
+        }
+        if let Some(count) = self.count {
+            store.expect_numbers(count);
+        } else if let Some(layout) = self.layout {
+            store.set_layout(layout);
+        } else if let Some(run) = self.run {
+            store.push_run_frame(run)?;
+        } else if let Some(r) = self.run_file {
+            store.push_run_file(r.run, r.live, r.file, r.data)?;
+        } else if let Some((keys, words, file)) = self.filter {
+            store.push_filter_file(keys, words, file);
+        } else {
+            for (k, v) in self.numeric_coords.chunks_exact(arity).zip(self.numeric_values) {
+                if v == 0.0 {
+                    store.push_removal(k);
+                } else {
+                    store.push_number(k, v);
+                }
+            }
+            for (k, v) in self.text_coords.chunks_exact(arity).zip(&self.text_values) {
+                store.push_text(k, v);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A run a checkpoint refers to: the store's run number, its stored cell
 /// count, the run file's id and the run mapped from it.
 #[derive(Debug)]
@@ -202,10 +239,9 @@ pub(crate) struct RunFiles<'a> {
     dir: PathBuf,
     /// The next run file id.
     next: &'a std::sync::atomic::AtomicU64,
-    /// Files the checkpoint refers to (those of them that are filter
-    /// files), and the bytes it wrote to new ones.
-    used: std::cell::RefCell<std::collections::HashSet<u64>>,
-    filters: std::cell::RefCell<std::collections::HashSet<u64>>,
+    /// Files the checkpoint refers to (by id: whether it is a filter
+    /// file), and the bytes it wrote to new ones.
+    used: std::cell::RefCell<std::collections::BTreeMap<u64, bool>>,
     written: std::cell::Cell<u64>,
     /// New files are listed as named by no checkpoint (none is there).
     note: bool,
@@ -436,7 +472,6 @@ impl<'a> RunFiles<'a> {
             dir: runs_dir(dir),
             next,
             used: Default::default(),
-            filters: Default::default(),
             written: Default::default(),
         }
     }
@@ -444,15 +479,8 @@ impl<'a> RunFiles<'a> {
     /// The files the image refers to, in the order of their ids: whether
     /// it is a filter file, its id and where it is.
     pub(crate) fn used_files(&self) -> Vec<(bool, u64, PathBuf)> {
-        let filters = self.filters.borrow();
-        let mut ids: Vec<u64> = self.used.borrow().iter().copied().collect();
-        ids.sort_unstable();
-        ids.into_iter()
-            .map(|id| {
-                let filter = filters.contains(&id);
-                (filter, id, if filter { filter_file_path(&self.dir, id) } else { run_file_path(&self.dir, id) })
-            })
-            .collect()
+        let path = |filter, id| if filter { filter_file_path(&self.dir, id) } else { run_file_path(&self.dir, id) };
+        self.used.borrow().iter().map(|(&id, &filter)| (filter, id, path(filter, id))).collect()
     }
 
     /// A file about to be written, listed where no checkpoint is there
@@ -483,7 +511,7 @@ impl<'a> RunFiles<'a> {
             self.written.set(self.written.get() + bytes);
             store.set_run_file(r, id);
         }
-        self.used.borrow_mut().insert(id);
+        self.used.borrow_mut().insert(id, false);
         Ok(id)
     }
 
@@ -507,8 +535,7 @@ impl<'a> RunFiles<'a> {
             self.written.set(self.written.get() + bytes);
             store.set_key_filter_file(id);
         }
-        self.used.borrow_mut().insert(id);
-        self.filters.borrow_mut().insert(id);
+        self.used.borrow_mut().insert(id, true);
         Ok(id)
     }
 
@@ -529,7 +556,7 @@ impl<'a> RunFiles<'a> {
         let mut left = Vec::new();
         for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let path = e.path();
-            if run_file_id(&path).is_none_or(|id| !used.contains(&id)) {
+            if run_file_id(&path).is_none_or(|id| !used.contains_key(&id)) {
                 match fs::remove_file(&path) {
                     Ok(()) => step("unused run file removed"),
                     Err(_) => left.push(path),
@@ -760,27 +787,12 @@ fn unzigzag(v: u128) -> i128 {
     ((v >> 1) as i128) ^ -((v & 1) as i128)
 }
 
-const POW10: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
+/// The scales a numbers frame's value blocks are written at (0 to 4).
+const SCALES: usize = 5;
 
 /// The scale and range of a block whose values are exact multiples of 10^-scale.
 fn scaled(block: &[f64]) -> Option<(usize, i64, i64)> {
-    'scales: for (s, pow) in POW10.iter().enumerate() {
-        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        for &v in block {
-            let x = (v * pow).round();
-            if !x.is_finite() || x.abs() >= 9.0e15 {
-                continue 'scales;
-            }
-            let i = x as i64;
-            if ((i as f64) / pow).to_bits() != v.to_bits() {
-                continue 'scales;
-            }
-            lo = lo.min(i);
-            hi = hi.max(i);
-        }
-        return Some((s, lo, hi));
-    }
-    None
+    (0..SCALES).find_map(|s| crate::store::scaled_block(block, s).map(|(lo, hi)| (s, lo, hi)))
 }
 
 /// Encodes numeric cells (`arity` ids per cell, in the store's key order).
@@ -919,7 +931,7 @@ fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
         // (A scale or a width no block is written with is a damaged file,
         // said as one: not an index past the table or a shift past the
         // word, which end the server. Security audit I1.)
-        if scale >= POW10.len() || width > 64 {
+        if scale >= SCALES || width > 64 {
             return Err(bad());
         }
         let (mut acc, mut bits) = (0u128, 0u32);
@@ -1042,20 +1054,16 @@ pub(crate) fn write_image<W: Write>(
             frames += 1;
         }
         let mut written = 0usize;
+        let mut number = |k: &[ElementId], v| {
+            written += 1;
+            if failed.is_none() {
+                failed = push_number(k, v, &mut chunk, &mut w, &mut frames).err();
+            }
+        };
         if as_runs {
-            store.for_each_layer_number(|k, v| {
-                written += 1;
-                if failed.is_none() {
-                    failed = push_number(k, v, &mut chunk, &mut w, &mut frames).err();
-                }
-            });
+            store.for_each_layer_number(&mut number);
         } else {
-            store.for_each_number(|k, v| {
-                written += 1;
-                if failed.is_none() {
-                    failed = push_number(k, v, &mut chunk, &mut w, &mut frames).err();
-                }
-            });
+            store.for_each_number(&mut number);
         }
         debug_assert_eq!(written, count, "the numbers of cube {i}");
         store.for_each_text(|k, v| {
@@ -1083,15 +1091,9 @@ pub(crate) fn write_image<W: Write>(
     Ok(w)
 }
 
-/// Reads an image a frame at a time: the header, then every cells frame
-/// (`runs`: where the run files the image refers to are, and, for an
-/// image made elsewhere, the id each of its files has here).
-pub(crate) fn read_image<R: Read>(
-    mut r: R,
-    runs: Option<(&Path, Option<&std::collections::HashMap<u64, u64>>)>,
-    on_header: impl FnOnce(CheckpointData) -> Result<()>,
-    mut on_cells: impl FnMut(CellChunk) -> Result<()>,
-) -> Result<()> {
+/// Reads the start of an image, its magic and version: one of another
+/// version is refused.
+fn read_prologue(r: &mut impl Read) -> Result<()> {
     let mut magic = [0u8; 12];
     r.read_exact(&mut magic).map_err(|_| Error::Stored("not an image".into()))?;
     if &magic[..8] != MAGIC {
@@ -1101,6 +1103,19 @@ pub(crate) fn read_image<R: Read>(
     if version != VERSION {
         return Err(Error::Stored(another_version("image", version, VERSION)));
     }
+    Ok(())
+}
+
+/// Reads an image a frame at a time: the header, then every cells frame
+/// (`runs`: where the run files the image refers to are, and, for an
+/// image made elsewhere, the id each of its files has here).
+pub(crate) fn read_image<R: Read>(
+    mut r: R,
+    runs: Option<(&Path, Option<&std::collections::HashMap<u64, u64>>)>,
+    on_header: impl FnOnce(CheckpointData) -> Result<()>,
+    mut on_cells: impl FnMut(CellChunk) -> Result<()>,
+) -> Result<()> {
+    read_prologue(&mut r)?;
     let mut on_header = Some(on_header);
     let mut catalog: Option<Assembling> = None;
     let mut tables = TablesIn::default();
@@ -1136,6 +1151,9 @@ pub(crate) fn read_image<R: Read>(
                 Err(Error::Stored(format!("image: malformed frame of kind {kind} ({} bytes)", buf.len())))
             }
         };
+        if matches!(kind, CELLS | NUMBERS | RUN | RUNREF | FILTERREF | COUNT | LAYOUT) {
+            deliver(&mut catalog, &mut on_header)?;
+        }
         match kind {
             HEADER => {
                 if catalog.is_some() || on_header.is_none() {
@@ -1148,20 +1166,10 @@ pub(crate) fn read_image<R: Read>(
                     catalog.as_mut().ok_or_else(|| Error::Stored("image: a piece of the model out of place".into()))?;
                 catalog.add(whole(&buf)?)?;
             }
-            CELLS => {
-                deliver(&mut catalog, &mut on_header)?;
-                on_cells(whole(&buf)?)?;
-            }
-            NUMBERS => {
-                deliver(&mut catalog, &mut on_header)?;
-                on_cells(decode_numbers(&buf)?)?;
-            }
-            RUN => {
-                deliver(&mut catalog, &mut on_header)?;
-                on_cells(decode_run(&buf)?)?;
-            }
+            CELLS => on_cells(whole(&buf)?)?,
+            NUMBERS => on_cells(decode_numbers(&buf)?)?,
+            RUN => on_cells(decode_run(&buf)?)?,
             RUNREF => {
-                deliver(&mut catalog, &mut on_header)?;
                 let mut c = sized(28)?;
                 let (cube, run, _count) = (c.u32()?, c.u32()?, c.u32()?);
                 let (file, live) = (c.u64()?, c.u64()?);
@@ -1172,7 +1180,6 @@ pub(crate) fn read_image<R: Read>(
                 on_cells(CellChunk { cube, run_file: Some(RunRef { run, live, file, data }), ..Default::default() })?;
             }
             FILTERREF => {
-                deliver(&mut catalog, &mut on_header)?;
                 let mut c = sized(12)?;
                 let (cube, file) = (c.u32()?, c.u64()?);
                 let (dir, ids) =
@@ -1182,13 +1189,11 @@ pub(crate) fn read_image<R: Read>(
                 on_cells(CellChunk { cube, filter: Some((keys, words, file)), ..Default::default() })?;
             }
             COUNT => {
-                deliver(&mut catalog, &mut on_header)?;
                 let mut c = sized(12)?;
                 let (cube, count) = (c.u32()?, c.u64()?);
                 on_cells(CellChunk { cube, count: Some(count), ..Default::default() })?;
             }
             LAYOUT => {
-                deliver(&mut catalog, &mut on_header)?;
                 let (cube, layout) = tables.frame(&buf)?;
                 on_cells(CellChunk { cube, layout: Some(layout), ..Default::default() })?;
             }
@@ -1273,19 +1278,26 @@ pub const SNAPSHOT_STREAM_HEAD: usize = SNAPSHOT_HEAD as usize;
 /// begins in it and where the manifest ends. `None` for a stream that is
 /// not a shard snapshot (it is one file).
 pub fn snapshot_stream_manifest(head: &[u8]) -> Option<(u64, u64)> {
-    if head.len() < SNAPSHOT_STREAM_HEAD
-        || &head[..8] != SNAPSHOT_MAGIC
-        || crc32fast::hash(&head[..20]) != u32::from_le_bytes(head[20..24].try_into().unwrap())
-    {
-        return None;
+    let (at, list) = parse_snapshot_head(head).ok()??;
+    Some((at, at.checked_add(list)?))
+}
+
+/// A snapshot's head: where the list of its parts begins and that list's
+/// length. `None` for bytes that are not a snapshot's head; an error (what
+/// is wrong) for a head that is damaged or gives what no snapshot is.
+fn parse_snapshot_head(head: &[u8]) -> std::result::Result<Option<(u64, u64)>, &'static str> {
+    if head.len() < SNAPSHOT_STREAM_HEAD || &head[..8] != SNAPSHOT_MAGIC {
+        return Ok(None);
+    }
+    if crc32fast::hash(&head[..20]) != u32::from_le_bytes(head[20..24].try_into().unwrap()) {
+        return Err("header damaged");
     }
     let image = u64::from_le_bytes(head[8..16].try_into().unwrap());
     let list = u64::from(u32::from_le_bytes(head[16..20].try_into().unwrap()));
     if list > MOST_LISTED {
-        return None;
+        return Err("its list of parts is longer than any snapshot's");
     }
-    let at = SNAPSHOT_HEAD.checked_add(image)?;
-    Some((at, at.checked_add(list)?))
+    Ok(Some((SNAPSHOT_HEAD.checked_add(image).ok_or("malformed")?, list)))
 }
 
 /// From the list of parts of a stream being received: where each part
@@ -1381,23 +1393,15 @@ pub(crate) fn snapshot_layout(path: &Path) -> Result<Option<SnapshotLayout>> {
     let bad = |what: &str| Error::Stored(format!("snapshot {}: {what}", path.display()));
     let mut f = File::open(path)?;
     let mut head = [0u8; SNAPSHOT_HEAD as usize];
-    if f.read_exact(&mut head).is_err() || &head[..8] != SNAPSHOT_MAGIC {
+    if f.read_exact(&mut head).is_err() {
         return Ok(None);
     }
-    if crc32fast::hash(&head[..20]) != u32::from_le_bytes(head[20..24].try_into().unwrap()) {
-        return Err(bad("header damaged"));
-    }
-    let image = u64::from_le_bytes(head[8..16].try_into().unwrap());
-    let len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
-    if len as u64 > MOST_LISTED {
-        return Err(bad("its list of parts is longer than any snapshot's"));
-    }
-    let at = SNAPSHOT_HEAD.checked_add(image).ok_or_else(|| bad("malformed"))?;
+    let Some((at, len)) = parse_snapshot_head(&head).map_err(bad)? else { return Ok(None) };
     f.seek(SeekFrom::Start(at))?;
-    let mut trailer = vec![0u8; len];
+    let mut trailer = vec![0u8; len as usize];
     f.read_exact(&mut trailer).map_err(|_| bad("truncated"))?;
     let parts = parts_listed(&trailer).map_err(|_| bad("list of parts damaged"))?;
-    Ok(Some(SnapshotLayout { image, prefix: at + len as u64, parts }))
+    Ok(Some(SnapshotLayout { image: at - SNAPSHOT_HEAD, prefix: at + len, parts }))
 }
 
 /// The files a snapshot's stream is made of, in order, with the bytes each
@@ -1408,6 +1412,15 @@ pub fn snapshot_files(manifest: &Path, parts: &Path) -> Result<Vec<(PathBuf, u64
         return Ok(vec![(manifest.to_path_buf(), fs::metadata(manifest)?.len())]);
     };
     let mut out = vec![(manifest.to_path_buf(), layout.prefix)];
+    out.extend(check_parts(manifest, &layout, parts)?);
+    Ok(out)
+}
+
+/// The parts of the snapshot whose manifest is at `manifest`, in `parts`,
+/// each with its length: every one there and of the length the manifest
+/// gives.
+fn check_parts(manifest: &Path, layout: &SnapshotLayout, parts: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    let mut out = Vec::with_capacity(layout.parts.len());
     for (i, (_, _, len)) in layout.parts.iter().enumerate() {
         let path = part_path(parts, i);
         if fs::metadata(&path).map_or(true, |m| m.len() != *len) {
@@ -1438,18 +1451,14 @@ pub(crate) fn adopt_snapshot(
         return Err(bad("the manifest is not of the length it gives".into()));
     }
     // Every part there and whole before any is taken.
-    for (i, (_, _, len)) in layout.parts.iter().enumerate() {
-        if fs::metadata(part_path(parts, i)).map_or(true, |m| m.len() != *len) {
-            return Err(bad(format!("part {i} is missing or cut short")));
-        }
-    }
+    let found = check_parts(manifest, &layout, parts)?;
     fs::create_dir_all(runs)?;
     let mut ids = std::collections::HashMap::new();
     let mut taken = Vec::with_capacity(layout.parts.len());
-    for (i, (filter, id, _)) in layout.parts.iter().enumerate() {
+    for ((filter, id, _), (from, _)) in layout.parts.iter().zip(found) {
         let new = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = if *filter { filter_file_path(runs, new) } else { run_file_path(runs, new) };
-        taken.push((part_path(parts, i), path));
+        taken.push((from, path));
         ids.insert(*id, new);
     }
     // (Listed before any is there: see `note_unnamed`.)
@@ -1535,16 +1544,18 @@ pub(crate) fn snapshot_catalog_lsn(manifest: &Path) -> Result<u64> {
     let layout = snapshot_layout(manifest)?
         .ok_or_else(|| Error::Stored(format!("snapshot {}: not a shard snapshot", manifest.display())))?;
     let mut r = snapshot_image(manifest, &layout)?;
-    let mut magic = [0u8; 12];
-    r.read_exact(&mut magic).map_err(|_| Error::Stored("not an image".into()))?;
-    if &magic[..8] != MAGIC {
-        return Err(Error::Stored("not an image".into()));
-    }
+    read_prologue(&mut r)?;
     let (kind, buf) = read_frame(&mut r)?;
     if kind != HEADER {
         return Err(Error::Stored("image: no header".into()));
     }
-    let head: Head = ciborium::from_reader(&buf[..]).map_err(|e| Error::Stored(format!("image decode: {e}")))?;
+    /// The header's field read here (the others are read with the image).
+    #[derive(Deserialize)]
+    struct HeadLsn {
+        #[serde(default)]
+        catalog_lsn: u64,
+    }
+    let head: HeadLsn = ciborium::from_reader(&buf[..]).map_err(|e| Error::Stored(format!("image decode: {e}")))?;
     Ok(head.catalog_lsn)
 }
 
@@ -1592,6 +1603,7 @@ pub struct PreparedTx {
 /// three times the model's dimensions, sandbox cells, annotations and
 /// processes at every checkpoint, and no image past 4 GB of them. Memory
 /// audit 18.)
+#[derive(Default)]
 pub(crate) struct CheckpointData {
     pub users: Vec<crate::security::UserInfo>,
     /// Cell annotations, in creation order.
@@ -1782,27 +1794,18 @@ impl Assembling {
     fn new(head: Head) -> Self {
         Assembling {
             data: CheckpointData {
-                users: Vec::new(),
-                annotations: Vec::new(),
-                sandboxes: Vec::new(),
-                private_views: Vec::new(),
-                private_subsets: Vec::new(),
-                holds: Vec::new(),
-                processes: Vec::new(),
-                chores: Vec::new(),
                 locks: head.locks,
                 reservations: head.reservations,
-                prepared: Vec::new(),
                 decisions: head.decisions,
                 awaiting: head.awaiting,
                 decisions_dropped: head.decisions_dropped,
                 cluster: head.cluster,
                 lsn: head.lsn,
-                dimensions: Vec::new(),
                 cubes: head.cubes,
                 attribute_cubes: head.attribute_cubes,
                 shard_lsns: head.shard_lsns,
                 catalog_lsn: head.catalog_lsn,
+                ..Default::default()
             },
             dimension: None,
             sandbox: None,
@@ -1919,6 +1922,7 @@ pub(crate) fn write(
 }
 
 /// An image read back with every cube's cells in its snapshot.
+#[cfg(test)]
 pub(crate) fn decode(r: impl Read) -> Result<CheckpointData> {
     let mut data: Option<CheckpointData> = None;
     let cubes = std::cell::RefCell::new(Vec::<CubeSnapshot>::new());

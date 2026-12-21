@@ -25,6 +25,15 @@ pub(super) fn replay_record(
             Op::WriteCells { .. } | Op::IncrementCells { .. } | Op::SandboxWrite { .. } | Op::SpilledCells { .. }
         )
     });
+    // A part of the record staged and applied by itself.
+    let stage_part = |staged: &mut Model, ops: &[Op]| -> Result<()> {
+        let mut effects: Vec<Effect> = Vec::new();
+        for op in ops {
+            stage(staged, op, &mut effects, cache_limit, ts)?;
+        }
+        Effect::apply_all(effects, ts, shards);
+        Ok(())
+    };
     for op in record.ops {
         if let Op::SpilledCells { file, cells } = &op {
             // The cells of the file, a frame at a time, where the record
@@ -33,15 +42,12 @@ pub(super) fn replay_record(
             let path = dir.join(file);
             let mut read = 0u64;
             crate::wal::read_frames(&path, |ops| {
-                let mut effects: Vec<Effect> = Vec::new();
                 for op in &ops {
                     if let Op::WriteCells { cells, .. } | Op::IncrementCells { cells, .. } = op {
                         read += cells.len() as u64;
                     }
-                    stage(&mut staged, op, &mut effects, cache_limit, ts)?;
                 }
-                Effect::apply_all(effects, ts, shards);
-                Ok(())
+                stage_part(&mut staged, &ops)
             })
             .map_err(failed)?;
             // (A file cut at the end of a frame, or empty, reads as whole:
@@ -73,9 +79,7 @@ pub(super) fn replay_record(
                     }
                     let cube = cube.clone();
                     let part = if adds { Op::IncrementCells { cube, cells } } else { Op::WriteCells { cube, cells } };
-                    let mut effects: Vec<Effect> = Vec::new();
-                    stage(&mut staged, &part, &mut effects, cache_limit, ts).map_err(failed)?;
-                    Effect::apply_all(effects, ts, shards);
+                    stage_part(&mut staged, std::slice::from_ref(&part)).map_err(failed)?;
                 }
                 continue;
             }
@@ -92,79 +96,54 @@ pub(super) fn replay_record(
     Ok(())
 }
 
-/// Loads a checkpoint file a frame at a time: the model from its header,
-/// then each cube's cells into a store that is compacted as it fills.
+/// Loads a checkpoint file a frame at a time (see `restore_streamed`).
 pub(super) fn restore_checkpoint(
     path: &Path,
+    cache_limit: usize,
+    shards: &Shards,
+) -> Result<(Model, HashMap<u32, u64>)> {
+    restore_streamed(|header, cells| checkpoint::read(path, header, cells), cache_limit, shards)
+}
+
+/// Loads an image a frame at a time, as `read` hands it over (its header,
+/// then its frames of cells): the model from its header, then each cube's
+/// cells into a store that is compacted as it fills. Gives the model and
+/// the shard log positions the image stands at.
+pub(super) fn restore_streamed(
+    read: impl FnOnce(
+        &mut dyn FnMut(CheckpointData) -> Result<()>,
+        &mut dyn FnMut(checkpoint::CellChunk) -> Result<()>,
+    ) -> Result<()>,
     cache_limit: usize,
     shards: &Shards,
 ) -> Result<(Model, HashMap<u32, u64>)> {
     let mut model: Option<Model> = None;
     let mut positions = HashMap::new();
     let mut names: Vec<String> = Vec::new();
-    let stores: std::cell::RefCell<Vec<Option<crate::store::Loader>>> = std::cell::RefCell::new(Vec::new());
-    checkpoint::read(
-        path,
-        |header| {
+    let stores: std::cell::RefCell<Vec<crate::store::Loader>> = std::cell::RefCell::new(Vec::new());
+    read(
+        &mut |header| {
             positions = header.shard_lsns.iter().copied().collect();
             names = header.cubes.iter().map(|c| c.name.clone()).collect();
             let m = restore(header, cache_limit, shards)?;
             for n in &names {
-                let c = m.cube(n)?;
-                let caps = m.capacities(c.dimensions())?;
-                stores.borrow_mut().push(Some(CellStore::loader(caps.len(), &caps)));
+                let caps = m.capacities(m.cube(n)?.dimensions())?;
+                stores.borrow_mut().push(CellStore::loader(caps.len(), &caps));
             }
             model = Some(m);
             Ok(())
         },
-        |chunk| {
+        &mut |chunk| {
             let mut stores = stores.borrow_mut();
             let store = stores
                 .get_mut(chunk.cube as usize)
-                .and_then(Option::as_mut)
                 .ok_or_else(|| Error::Stored("checkpoint: cells of an unknown cube".into()))?;
-            let arity = store.arity().max(1);
-            if chunk.numeric_coords.len() != chunk.numeric_values.len() * arity
-                || chunk.text_coords.len() != chunk.text_values.len() * arity
-            {
-                return Err(Error::Stored("checkpoint: malformed cell data".into()));
-            }
-            if let Some(count) = chunk.count {
-                store.expect_numbers(count);
-                return Ok(());
-            }
-            if let Some(layout) = chunk.layout {
-                store.set_layout(layout);
-                return Ok(());
-            }
-            if let Some(run) = chunk.run {
-                return Ok(store.push_run_frame(run)?);
-            }
-            if let Some(r) = chunk.run_file {
-                return Ok(store.push_run_file(r.run, r.live, r.file, r.data)?);
-            }
-            if let Some((keys, words, file)) = chunk.filter {
-                store.push_filter_file(keys, words, file);
-                return Ok(());
-            }
-            for (k, v) in chunk.numeric_coords.chunks_exact(arity).zip(chunk.numeric_values) {
-                if v == 0.0 {
-                    store.push_removal(k);
-                } else {
-                    store.push_number(k, v);
-                }
-            }
-            for (k, v) in chunk.text_coords.chunks_exact(arity).zip(&chunk.text_values) {
-                store.push_text(k, v);
-            }
-            Ok(())
+            chunk.load_into(store, "checkpoint")
         },
     )?;
     let model = model.ok_or_else(|| Error::Stored("checkpoint: no header".into()))?;
-    for (n, s) in names.iter().zip(stores.into_inner().iter_mut()) {
-        if let Some(s) = s.take() {
-            model.cube(n)?.load_store(s.finish());
-        }
+    for (n, s) in names.iter().zip(stores.into_inner()) {
+        model.cube(n)?.load_store(s.finish());
     }
     Ok((model, positions))
 }
@@ -277,58 +256,47 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
     for n in names {
         sync_attribute_objects(&mut model, &n, now_ms())?;
     }
-    for cs in data.cubes {
-        let caps = model.capacities(&cs.dimensions)?;
-        let arity = caps.len();
-        if cs.numeric_coords.len() != cs.numeric_values.len() * arity
-            || cs.text_coords.len() != cs.text_values.len() * arity
-        {
-            return Err(Error::Stored(format!("checkpoint: malformed cell data for cube '{}'", cs.name)));
-        }
-        let shard = cs.shard;
-        // Build the store on the shard's executor (NUMA first-touch).
-        let rules = cs.rules.clone();
-        let views = cs.views.clone();
-        let moved = cs.moved.clone();
-        let cube = shards.executor(shard).run(move || {
-            let mut store = CellStore::new(arity, &caps);
-            for (k, v) in cs.numeric_coords.chunks_exact(arity).zip(cs.numeric_values) {
-                store.set_number(k, v);
-            }
-            for (k, v) in cs.text_coords.chunks_exact(arity).zip(&cs.text_values) {
-                store.set_text(k, v);
-            }
-            let mut cube = Cube::new(&cs.name, cs.dimensions, &caps, cache_limit, cs.created_ms);
-            cube.set_times(cs.created_ms, cs.data_updated_ms);
-            cube.set_shard(shard);
-            cube.set_moved(moved);
-            cube.load_store(store);
-            cube
-        });
+    // A cube's rules and views.
+    let attach = |model: &mut Model, key: NameKey, rules: Option<String>, views: Vec<crate::view::View>| {
         if let Some(r) = rules {
-            model.rules.insert(NameKey::new(cube.name()), crate::rules::CubeRules::new(r));
+            model.rules.insert(key.clone(), crate::rules::CubeRules::new(r));
         }
         if !views.is_empty() {
-            let map = Arc::make_mut(&mut model.views).entry(NameKey::new(cube.name())).or_default();
+            let map = Arc::make_mut(&mut model.views).entry(key).or_default();
             for v in views {
                 map.insert(NameKey::new(&v.name), Arc::new(v));
             }
         }
-        model.cubes.insert(NameKey::new(cube.name()), Arc::new(cube));
+    };
+    for cs in data.cubes {
+        // (Cells come in frames of their own, after the header.)
+        if !cs.numeric_coords.is_empty()
+            || !cs.numeric_values.is_empty()
+            || !cs.text_coords.is_empty()
+            || !cs.text_values.is_empty()
+        {
+            return Err(Error::Stored(format!("checkpoint: malformed cell data for cube '{}'", cs.name)));
+        }
+        let caps = model.capacities(&cs.dimensions)?;
+        let shard = cs.shard;
+        let (name, dims, moved) = (cs.name, cs.dimensions, cs.moved);
+        let (created, updated) = (cs.created_ms, cs.data_updated_ms);
+        // Build the cube on the shard's executor (NUMA first-touch).
+        let cube = shards.executor(shard).run(move || {
+            let mut cube = Cube::new(&name, dims, &caps, cache_limit, created);
+            cube.set_times(created, updated);
+            cube.set_shard(shard);
+            cube.set_moved(moved);
+            cube
+        });
+        let key = NameKey::new(cube.name());
+        attach(&mut model, key.clone(), cs.rules, cs.views);
+        model.cubes.insert(key, Arc::new(cube));
     }
     for cs in data.attribute_cubes {
         let key = NameKey::new(&cs.name);
-        if !model.cubes.contains_key(&key) {
-            continue;
-        }
-        if let Some(r) = cs.rules {
-            model.rules.insert(key.clone(), crate::rules::CubeRules::new(r));
-        }
-        if !cs.views.is_empty() {
-            let map = Arc::make_mut(&mut model.views).entry(key.clone()).or_default();
-            for v in cs.views {
-                map.insert(NameKey::new(&v.name), Arc::new(v));
-            }
+        if model.cubes.contains_key(&key) {
+            attach(&mut model, key, cs.rules, cs.views);
         }
     }
     model.note_attribute_rules();

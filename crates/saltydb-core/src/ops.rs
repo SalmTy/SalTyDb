@@ -11,8 +11,8 @@ use crate::value::CellValue;
 /// A cell and the value written to it. By itself it is written as a pair,
 /// `[coordinates, value]`, the value a bare number or string (as a map with
 /// its field names and the value's kind spelled out each took about twice
-/// the bytes; read back in either form). The cells of a write in the logs
-/// and between nodes are one block of bytes: see [`cell_frame`].
+/// the bytes). The cells of a write in the logs and between nodes are one
+/// block of bytes: see [`cell_frame`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellWrite {
     pub coords: Vec<ElementId>,
@@ -43,10 +43,9 @@ impl Serialize for CellWrite {
 }
 
 /// The cells of a write as one block of bytes, for the logs and between
-/// nodes (formats that are not read by people; in the others, JSON, they
-/// are a list of [`CellWrite`] pairs, which is read back as well). A list took a header per cell, per coordinate
-/// list and per value, and every number was tried for a shorter form on the
-/// way out and found by its kind on the way in.
+/// nodes. A list of [`CellWrite`] pairs took a header per cell, per
+/// coordinate list and per value, and every number was tried for a shorter
+/// form on the way out and found by its kind on the way in.
 ///
 /// ```text
 /// frame  := format(1 = 0x01) cells(varint) arity(varint: n + 1, or 0 when
@@ -63,8 +62,8 @@ impl Serialize for CellWrite {
 pub(crate) mod cell_frame {
     use super::CellWrite;
     use crate::dimension::ElementId;
+    use crate::store::{scaled_value as scaled, POW10};
     use crate::value::CellValue;
-    use serde::Serialize;
 
     const FORMAT: u8 = 1;
 
@@ -90,19 +89,7 @@ pub(crate) mod cell_frame {
     }
 
     /// The largest power of ten a scaled frame divides by.
-    const MAX_SCALE: usize = 10;
-    const POW10: [f64; MAX_SCALE + 1] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
-
-    /// `n` as a whole multiple of `10^-scale` that reads back bit for bit.
-    #[inline]
-    fn scaled(n: f64, scale: usize) -> Option<i64> {
-        let x = (n * POW10[scale]).round();
-        if !x.is_finite() || x.abs() >= 9.0e15 {
-            return None;
-        }
-        let i = x as i64;
-        (((i as f64) / POW10[scale]).to_bits() == n.to_bits()).then_some(i)
-    }
+    const MAX_SCALE: usize = POW10.len() - 1;
 
     #[inline]
     fn zigzag(i: i64) -> u64 {
@@ -362,7 +349,7 @@ pub(crate) mod cell_frame {
             } else if let Values::Scaled(scale) = kind {
                 let z = get_varint(buf, &mut pos)?;
                 let i = ((z >> 1) as i64) ^ -((z & 1) as i64);
-                CellValue::Number(if scale == 0 { i as f64 } else { (i as f64) / POW10[scale as usize] })
+                CellValue::Number((i as f64) / POW10[scale as usize])
             } else if kind == Values::Narrow {
                 let bytes = buf.get(pos..pos + 4).ok_or_else(short)?;
                 pos += 4;
@@ -391,35 +378,18 @@ pub(crate) mod cell_frame {
     }
 
     pub(crate) fn serialize<S: serde::Serializer>(cells: &[CellWrite], serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            return cells.serialize(serializer);
-        }
         serializer.serialize_bytes(&encode(cells))
     }
 
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<CellWrite>, D::Error> {
-        if deserializer.is_human_readable() {
-            return serde::Deserialize::deserialize(deserializer);
-        }
         struct Visitor;
         impl<'de> serde::de::Visitor<'de> for Visitor {
             type Value = Vec<CellWrite>;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a frame of cell writes, or a list of them")
+                f.write_str("a frame of cell writes")
             }
             fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<CellWrite>, E> {
                 decode(v).map_err(E::custom)
-            }
-            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<CellWrite>, E> {
-                decode(&v).map_err(E::custom)
-            }
-            /// A list: the form of formats read by people (JSON).
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<CellWrite>, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 16));
-                while let Some(cell) = seq.next_element()? {
-                    out.push(cell);
-                }
-                Ok(out)
             }
         }
         deserializer.deserialize_byte_buf(Visitor)
@@ -450,20 +420,8 @@ pub(crate) struct TxOps<'a> {
 impl Serialize for TxOps<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use cell_frame::Val;
-        use serde::ser::{SerializeSeq, SerializeStructVariant, SerializeTuple};
+        use serde::ser::{SerializeSeq, SerializeStructVariant};
         use std::borrow::Cow;
-        struct Cell<'a>(&'a [ElementId], Val<'a>);
-        impl Serialize for Cell<'_> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let mut pair = serializer.serialize_tuple(2)?;
-                pair.serialize_element(self.0)?;
-                match &self.1 {
-                    Val::Number(n) => pair.serialize_element(n)?,
-                    Val::Text(s) => pair.serialize_element(s)?,
-                }
-                pair.end()
-            }
-        }
         /// An overlay's cells: written, or (with the cube) what they held.
         struct Cells<'a>(&'a crate::store::Overlay, Option<&'a crate::cube::Cube>);
         /// What the cube stores at an overlay's cells: its numbers, its texts.
@@ -487,12 +445,8 @@ impl Serialize for TxOps<'_> {
                 // passes over its cells, three or four (each cell was looked
                 // up in the cube, under its lock, at each pass).
                 let held = self.1.map(|cube| cube.stored_now_of(self.0));
-                let overlay = self.0;
-                if !serializer.is_human_readable() {
-                    // As `cell_frame::serialize` writes a list of cells.
-                    return serializer.serialize_bytes(&cell_frame::write(|| each(overlay, held.as_ref())));
-                }
-                serializer.collect_seq(each(overlay, held.as_ref()).map(|(k, v)| Cell(k, v)))
+                // As `cell_frame::serialize` writes a list of cells.
+                serializer.serialize_bytes(&cell_frame::write(|| each(self.0, held.as_ref())))
             }
         }
         /// An operation of an overlay's cells: `WriteCells`,
@@ -534,8 +488,7 @@ impl Serialize for TxOps<'_> {
     }
 }
 
-/// A cell value as a bare number or string, or in the form `CellValue`
-/// itself is written in.
+/// A cell value as a bare number or string.
 struct BareValue(CellValue);
 
 impl<'de> Deserialize<'de> for BareValue {
@@ -560,9 +513,6 @@ impl<'de> Deserialize<'de> for BareValue {
             }
             fn visit_string<E>(self, v: String) -> Result<BareValue, E> {
                 Ok(BareValue(CellValue::String(v)))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<BareValue, A::Error> {
-                CellValue::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(BareValue)
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -1271,7 +1221,7 @@ impl Op {
 mod cell_write_tests {
     use super::*;
 
-    /// Cell writes are read back from their pair form and from JSON.
+    /// Cell writes are read back as they were written.
     #[test]
     fn cell_writes_round_trip() {
         let cells = vec![
@@ -1285,8 +1235,12 @@ mod cell_write_tests {
         let mut bytes = Vec::new();
         ciborium::into_writer(&op, &mut bytes).unwrap();
         assert_eq!(ciborium::from_reader::<Op, _>(&bytes[..]).unwrap(), op);
-        let json = serde_json::to_string(&op).unwrap();
-        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
+        // By itself a cell is a pair.
+        for cell in &cells {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(cell, &mut bytes).unwrap();
+            assert_eq!(&ciborium::from_reader::<CellWrite, _>(&bytes[..]).unwrap(), cell);
+        }
     }
 
     /// Numbers that are whole multiples of a power of ten up to 10^-10 are
@@ -1394,10 +1348,6 @@ mod cell_write_tests {
                 let mut bytes = Vec::new();
                 ciborium::into_writer(&op, &mut bytes).unwrap();
                 assert_eq!(ciborium::from_reader::<Op, _>(&bytes[..]).unwrap(), op);
-                // (For people the cells stay a list.)
-                let json = serde_json::to_string(&op).unwrap();
-                assert!(cells.is_empty() || json.contains("[["), "{json}");
-                assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
             }
         }
         let (mut new, mut old) = (Vec::new(), Vec::new());
@@ -1497,9 +1447,8 @@ mod cell_write_tests {
             ciborium::into_writer(&before, &mut old).unwrap();
         });
         let read_new = best(&mut || drop(ciborium::from_reader::<Op, _>(&new[..]).unwrap()));
-        let read_old = best(&mut || drop(ciborium::from_reader::<Op, _>(&old[..]).unwrap()));
         println!(
-            "a million cells of six coordinates: frame {} MB, written in {write_new:?}, read in {read_new:?}; list {} MB, written in {write_old:?}, read in {read_old:?}",
+            "a million cells of six coordinates: frame {} MB, written in {write_new:?}, read in {read_new:?}; list {} MB, written in {write_old:?}",
             new.len() >> 20,
             old.len() >> 20
         );

@@ -13,44 +13,18 @@ impl Database {
         let _gate = crate::cancel::read(&self.gate, || "the database's model changes to end".into());
         let lsn = self.wal.last_lsn();
         let model = self.model();
-        let data = CheckpointData {
-            users: model.users().cloned().collect(),
-            holds: holds_snapshot(&model),
-            locks: model.locks.values().cloned().collect(),
-            reservations: (*model.reservations).clone(),
-            prepared: Vec::new(),
-            decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
-            awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            decisions_dropped: model.decisions_dropped,
-            cluster: model.cluster.clone(),
-            annotations: model.annotations.iter().cloned().collect(),
-            sandboxes: sandboxes_now(&model),
-            private_views: private_views_snapshot(&model),
-            private_subsets: private_subsets_snapshot(&model),
-            processes: model.processes().cloned().collect(),
-            chores: model.chores().cloned().collect(),
-            lsn,
-            dimensions: model.dimensions().filter(|d| !is_attribute_object_name(d.name())).cloned().collect(),
-            cubes: Vec::new(),
-            attribute_cubes: attribute_definitions(&model),
-            shard_lsns: Vec::new(),
-            catalog_lsn: 0,
-        };
-        let cubes: Vec<&Arc<Cube>> = model.cubes().filter(|c| c.attribute_dimension().is_none()).collect();
         // Control cubes travel with the catalog; user cubes' cells with their shards.
-        let stores: Vec<CellStore> = cubes
-            .iter()
+        let stores: Vec<(Arc<Cube>, CellStore)> = model
+            .cubes()
+            .filter(|c| c.attribute_dimension().is_none())
             .map(|c| {
-                if c.is_control() {
-                    c.clone_store()
-                } else {
-                    CellStore::new(c.dimensions().len(), &vec![1; c.dimensions().len()])
-                }
+                let n = c.dimensions().len();
+                (c.clone(), if c.is_control() { c.clone_store() } else { CellStore::new(n, &vec![1; n]) })
             })
             .collect();
-        let mut data = data;
-        data.cubes = cubes.iter().map(|c| cube_definition(&model, c)).collect();
-        let refs: Vec<&CellStore> = stores.iter().collect();
+        let mut data = image_header(&model, &stores, lsn, Vec::new(), sandboxes_now(&model));
+        data.prepared.clear();
+        let refs: Vec<&CellStore> = stores.iter().map(|(_, s)| s).collect();
         Ok((lsn, checkpoint::write_image(w, &data, &refs, None)?))
     }
 
@@ -74,32 +48,17 @@ impl Database {
         let stores: Vec<CellStore> = cubes.iter().map(|c| c.clone_store()).collect();
         drop(gate);
         let data = CheckpointData {
-            users: Vec::new(),
-            holds: Vec::new(),
-            locks: Vec::new(),
-            reservations: Vec::new(),
             prepared: model
                 .prepared
                 .iter()
                 .filter(|(_, p)| p.shard == shard)
                 .map(|((t, _), v)| (t.clone(), v.clone()))
                 .collect(),
-            decisions: Vec::new(),
-            awaiting: Vec::new(),
-            decisions_dropped: 0,
-            cluster: None,
-            annotations: Vec::new(),
-            sandboxes: Vec::new(),
-            private_views: Vec::new(),
-            private_subsets: Vec::new(),
-            processes: Vec::new(),
-            chores: Vec::new(),
             lsn,
-            dimensions: Vec::new(),
             cubes: cubes.iter().map(|c| cube_definition(&model, c)).collect(),
-            attribute_cubes: Vec::new(),
             shard_lsns: vec![(shard, lsn)],
             catalog_lsn,
+            ..Default::default()
         };
         let refs: Vec<&CellStore> = stores.iter().collect();
         let files = checkpoint::RunFiles::new(&self.config.storage.data_directory, &self.run_ids);
@@ -112,14 +71,19 @@ impl Database {
     /// their cells (minus cells of deleted elements); the state is made
     /// durable with a checkpoint.
     pub fn install_catalog_image(&self, lsn: u64, image: impl std::io::Read) -> Result<()> {
-        let data = checkpoint::decode(image)?;
         let cache_limit = self.config.engine.consolidation_cache_entries.max(1);
+        // (Read a frame at a time, as a checkpoint is: the cells of the
+        // control cubes were held whole, then put into their stores.)
+        let (mut model, _) = restore_streamed(
+            |header, cells| checkpoint::read_image(image, None, header, cells),
+            cache_limit,
+            &self.shards,
+        )?;
         {
             let _gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
-            // (Cells purged and loaded, and the model replaced, as one write.)
+            // (Cells purged, and the model replaced, as one write.)
             let _applying = crate::cube::Applying::begin();
             let old = self.model();
-            let mut model = restore(data, cache_limit, &self.shards)?;
             let keys: Vec<NameKey> = model.cubes.keys().cloned().collect();
             // The cells this node has for a cube, without those of elements
             // that no longer exist.
@@ -228,16 +192,16 @@ impl Database {
             let model = self.model();
             let cubes: Vec<Arc<Cube>> =
                 model.cubes().filter(|c| c.attribute_dimension().is_none() && c.shard() == shard).cloned().collect();
-            let mut loaders: Vec<Option<crate::store::Loader>> = Vec::with_capacity(cubes.len());
+            let mut loaders: Vec<crate::store::Loader> = Vec::with_capacity(cubes.len());
             for c in &cubes {
                 let caps = model.capacities(c.dimensions())?;
-                loaders.push(Some(CellStore::loader(caps.len(), &caps)));
+                loaders.push(CellStore::loader(caps.len(), &caps));
             }
             // Image cube position -> local cube position (same name and incarnation).
             let map: std::cell::RefCell<Vec<Option<usize>>> = std::cell::RefCell::new(Vec::new());
             let image_prepared: std::cell::RefCell<Vec<(String, checkpoint::PreparedTx)>> =
                 std::cell::RefCell::new(Vec::new());
-            let loaders_cell = std::cell::RefCell::new(&mut loaders);
+            let loaders = std::cell::RefCell::new(loaders);
             checkpoint::read_image(
                 image,
                 Some((&runs, Some(&ids))),
@@ -254,49 +218,11 @@ impl Database {
                 },
                 |chunk| {
                     let Some(Some(i)) = map.borrow().get(chunk.cube as usize).copied() else { return Ok(()) };
-                    let mut loaders = loaders_cell.borrow_mut();
-                    let Some(l) = loaders[i].as_mut() else { return Ok(()) };
-                    let arity = l.arity().max(1);
-                    if chunk.numeric_coords.len() != chunk.numeric_values.len() * arity
-                        || chunk.text_coords.len() != chunk.text_values.len() * arity
-                    {
-                        return Err(Error::Stored("shard image: malformed cell data".into()));
-                    }
-                    if let Some(count) = chunk.count {
-                        l.expect_numbers(count);
-                        return Ok(());
-                    }
-                    if let Some(layout) = chunk.layout {
-                        l.set_layout(layout);
-                        return Ok(());
-                    }
-                    if let Some(run) = chunk.run {
-                        return Ok(l.push_run_frame(run)?);
-                    }
-                    if let Some(r) = chunk.run_file {
-                        return Ok(l.push_run_file(r.run, r.live, r.file, r.data)?);
-                    }
-                    if let Some((keys, words, file)) = chunk.filter {
-                        l.push_filter_file(keys, words, file);
-                        return Ok(());
-                    }
-                    for (k, v) in chunk.numeric_coords.chunks_exact(arity).zip(chunk.numeric_values) {
-                        if v == 0.0 {
-                            l.push_removal(k);
-                        } else {
-                            l.push_number(k, v);
-                        }
-                    }
-                    for (k, v) in chunk.text_coords.chunks_exact(arity).zip(&chunk.text_values) {
-                        l.push_text(k, v);
-                    }
-                    Ok(())
+                    chunk.load_into(&mut loaders.borrow_mut()[i], "shard image")
                 },
             )?;
-            for (c, l) in cubes.iter().zip(loaders.iter_mut()) {
-                if let Some(l) = l.take() {
-                    c.load_store(l.finish());
-                }
+            for (c, l) in cubes.iter().zip(loaders.into_inner()) {
+                c.load_store(l.finish());
             }
             let mut m = (*self.model()).clone();
             let prepared = Arc::make_mut(&mut m.prepared);

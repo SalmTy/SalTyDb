@@ -231,24 +231,14 @@ impl Database {
     /// (it removes the files no checkpoint refers to). Gives the position,
     /// the shards' positions and the names of the files.
     fn backup_image(&self, dir: &Path, partial: &Path, staging: &Path) -> Result<(u64, Vec<(u32, u64)>, Vec<String>)> {
-        if let Some(reason) = self.damage() {
-            return Err(Error::Stored(format!("no backup is written: {reason}")));
-        }
-        let _ckpt = self.checkpoint_lock.lock();
-        if self.shutdown.load(Ordering::Acquire) {
-            return Err(Error::Stored("no backup is written: the database is shut down".into()));
-        }
+        let _ckpt = self.image_lock("backup")?;
         let (model, stores, lsn, shard_lsns, sandboxes) = {
             let _gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
             let lsn = self.wal.last_lsn();
             let shard_lsns: Vec<(u32, u64)> =
                 self.shards.all_logs().iter().map(|(id, log)| (*id, log.last_lsn())).collect();
             let model = self.model();
-            let stores: Vec<(Arc<Cube>, CellStore)> = model
-                .cubes()
-                .filter(|c| c.attribute_dimension().is_none())
-                .map(|c| (c.clone(), c.clone_store()))
-                .collect();
+            let stores = stores_now(&model);
             let sandboxes = sandboxes_now(&model);
             (model, stores, lsn, shard_lsns, sandboxes)
         };

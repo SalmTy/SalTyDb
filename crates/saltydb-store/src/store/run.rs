@@ -530,7 +530,32 @@ pub(super) mod wide {
 /// more, and a block with one such went to plain `f64`s, eight bytes a
 /// value. A scale past what a value needs is never tried: the least that
 /// reads every value back bit for bit is taken.)
-pub(super) const POW10: [f64; 11] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+pub const POW10: [f64; 11] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+
+/// `v` as a whole multiple of `10^-scale` that reads back bit for bit
+/// (runs, images and the logs' cell frames pack values so).
+#[inline]
+pub fn scaled_value(v: f64, scale: usize) -> Option<i64> {
+    let x = (v * POW10[scale]).round();
+    if !x.is_finite() || x.abs() >= 9.0e15 {
+        return None;
+    }
+    let i = x as i64;
+    (((i as f64) / POW10[scale]).to_bits() == v.to_bits()).then_some(i)
+}
+
+/// The least and the greatest of a block's values as whole multiples of
+/// `10^-scale`, if every one reads back bit for bit.
+#[inline]
+pub fn scaled_block(block: &[f64], scale: usize) -> Option<(i64, i64)> {
+    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    for &v in block {
+        let i = scaled_value(v, scale)?;
+        lo = lo.min(i);
+        hi = hi.max(i);
+    }
+    Some((lo, hi))
+}
 
 /// The power of ten a block of a run scales its values by. The scale is a
 /// byte of the file: one past the table (a damaged file, which its checksum
@@ -593,27 +618,9 @@ impl PackedValues {
         p
     }
 
-    /// The scaled integers of a block, if every value decodes back exactly.
-    pub(super) fn scaled(block: &[f64], scale: usize) -> Option<(i64, i64)> {
-        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        for &v in block {
-            let x = (v * POW10[scale]).round();
-            if !x.is_finite() || x.abs() >= 9.0e15 {
-                return None;
-            }
-            let i = x as i64;
-            if ((i as f64) / POW10[scale]).to_bits() != v.to_bits() {
-                return None;
-            }
-            lo = lo.min(i);
-            hi = hi.max(i);
-        }
-        Some((lo, hi))
-    }
-
     pub(super) fn push_block(&mut self, block: &[f64]) {
         self.len += block.len();
-        let packed = (0..POW10.len()).find_map(|s| Self::scaled(block, s).map(|r| (s, r)));
+        let packed = (0..POW10.len()).find_map(|s| scaled_block(block, s).map(|r| (s, r)));
         match packed {
             Some((scale, (lo, hi))) => {
                 let span = (hi - lo) as u64;

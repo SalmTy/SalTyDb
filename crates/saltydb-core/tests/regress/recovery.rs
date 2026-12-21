@@ -519,6 +519,52 @@ fn reopening_ten_times_changes_nothing() {
     assert_eq!(num(&db.reopen(), "C", &["Tot", "v"]), 3.0);
 }
 
+/// A model put back from a checkpoint, and from a checkpoint with log
+/// behind it, lists in `}Cubes` what it listed: every cube, control cubes
+/// (security, attributes) and one made after the checkpoint too, in the
+/// same order and nothing more.
+#[test]
+fn a_checkpointed_model_lists_the_cubes_it_listed() {
+    let db = small();
+    db.execute(vec![
+        Op::CreateGroup { name: "G1".into() },
+        Op::CreateUser { name: "u1".into(), friendly_name: None, password_hash: None, enabled: true },
+        Op::AddAttribute { dimension: "A".into(), name: "Col".into(), kind: AttributeKind::String },
+    ])
+    .unwrap();
+    let listed = |db: &Db| -> Vec<String> {
+        let m = db.model();
+        let d = m.dimension("}Cubes").unwrap();
+        d.default_hierarchy().unwrap().members().map(|e| d.element_name(e).to_string()).collect()
+    };
+    let every_cube = |db: &Db| {
+        let mut cubes: Vec<String> = db.model().cubes().map(|c| c.name().to_string()).collect();
+        cubes.sort();
+        cubes
+    };
+    let before = listed(&db);
+    for name in ["C", "}ClientGroups", "}ElementAttributes_A"] {
+        assert!(before.iter().any(|n| n == name), "{name} in {before:?}");
+    }
+    let mut sorted = before.clone();
+    sorted.sort();
+    assert_eq!(sorted, every_cube(&db));
+    db.checkpoint().unwrap();
+    let db = db.reopen();
+    assert_eq!(listed(&db), before);
+    cube(&db, "D", &["A", "M"]);
+    let with_d = listed(&db);
+    assert_eq!(with_d.len(), before.len() + 1);
+    let db = db.reopen();
+    assert_eq!(listed(&db), with_d);
+    db.checkpoint().unwrap();
+    let db = db.reopen();
+    assert_eq!(listed(&db), with_d);
+    let mut sorted = with_d;
+    sorted.sort();
+    assert_eq!(sorted, every_cube(&db));
+}
+
 /// Two checkpoints in a row, and one after every write.
 #[test]
 fn checkpoints_in_a_row() {

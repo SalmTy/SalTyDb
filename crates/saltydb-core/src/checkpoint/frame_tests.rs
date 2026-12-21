@@ -140,7 +140,7 @@ fn numbers_frames_at_every_boundary_of_their_encoding_round_trip() {
     // Just inside the scaled range.
     assert_eq!(block_kinds(1, &[0, 1], &[8_999_999_999_999_999.0, -8_999_999_999_999_999.0]), [1]);
     // Each scale at no width, one bit and its widest.
-    for s in 0..POW10.len() {
+    for s in 0..SCALES {
         let pow = POW10[s];
         let at = |i: i64| i as f64 / pow;
         // (A value that needs the scale: not a multiple of the one before.)

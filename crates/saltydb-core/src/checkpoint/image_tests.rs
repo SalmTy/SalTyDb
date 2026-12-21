@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use super::golden_model::{cells_of, Cells};
+use super::golden_model::{as_run, cells_of, grid, relaid, Cells};
 use super::*;
 use crate::store::{CellStore, Layout};
 
@@ -16,23 +16,7 @@ use crate::store::{CellStore, Layout};
 /// A header for cubes of the given arities (and nothing else).
 pub(super) fn bare_header(arities: &[usize]) -> CheckpointData {
     CheckpointData {
-        users: Vec::new(),
-        annotations: Vec::new(),
-        sandboxes: Vec::new(),
-        private_views: Vec::new(),
-        private_subsets: Vec::new(),
-        holds: Vec::new(),
-        processes: Vec::new(),
-        chores: Vec::new(),
-        locks: Vec::new(),
-        reservations: Vec::new(),
-        prepared: Vec::new(),
-        decisions: Vec::new(),
-        awaiting: Vec::new(),
-        decisions_dropped: 0,
-        cluster: None,
         lsn: 9,
-        dimensions: Vec::new(),
         cubes: arities
             .iter()
             .enumerate()
@@ -51,9 +35,7 @@ pub(super) fn bare_header(arities: &[usize]) -> CheckpointData {
                 moved: None,
             })
             .collect(),
-        attribute_cubes: Vec::new(),
-        shard_lsns: Vec::new(),
-        catalog_lsn: 0,
+        ..Default::default()
     }
 }
 
@@ -115,41 +97,7 @@ pub(super) fn load(image: &[u8], runs: Option<&Path>, caps: &[Vec<usize>]) -> Re
             let store = loaders
                 .get_mut(chunk.cube as usize)
                 .ok_or_else(|| Error::Stored("checkpoint: cells of an unknown cube".into()))?;
-            let arity = store.arity().max(1);
-            if chunk.numeric_coords.len() != chunk.numeric_values.len() * arity
-                || chunk.text_coords.len() != chunk.text_values.len() * arity
-            {
-                return Err(Error::Stored("checkpoint: malformed cell data".into()));
-            }
-            if let Some(count) = chunk.count {
-                store.expect_numbers(count);
-                return Ok(());
-            }
-            if let Some(layout) = chunk.layout {
-                store.set_layout(layout);
-                return Ok(());
-            }
-            if let Some(run) = chunk.run {
-                return Ok(store.push_run_frame(run)?);
-            }
-            if let Some(r) = chunk.run_file {
-                return Ok(store.push_run_file(r.run, r.live, r.file, r.data)?);
-            }
-            if let Some((keys, words, file)) = chunk.filter {
-                store.push_filter_file(keys, words, file);
-                return Ok(());
-            }
-            for (k, v) in chunk.numeric_coords.chunks_exact(arity).zip(chunk.numeric_values) {
-                if v == 0.0 {
-                    store.push_removal(k);
-                } else {
-                    store.push_number(k, v);
-                }
-            }
-            for (k, v) in chunk.text_coords.chunks_exact(arity).zip(&chunk.text_values) {
-                store.push_text(k, v);
-            }
-            Ok(())
+            chunk.load_into(store, "checkpoint")
         },
     )?;
     let header = header.ok_or_else(|| Error::Stored("checkpoint: no header".into()))?;
@@ -501,30 +449,8 @@ const SHAPES: [Shape; 9] = [
 const X4: [ElementId; 4] = [3, 1, 0, 2];
 const Y5: [ElementId; 5] = [4, 3, 2, 1, 0];
 
-fn relaid(s: &mut CellStore, tables: Vec<Vec<ElementId>>) {
-    let job = s.relayout_job(tables).expect("a relayout");
-    let built = job.run();
-    assert!(s.complete_relayout(job, built), "relaid");
-}
-
 fn grid_run(s: &mut CellStore, dims: &[ElementId], salt: u64) {
-    let total: usize = dims.iter().map(|&d| d as usize).product();
-    let cells: Vec<(Vec<ElementId>, f64)> = (0..total)
-        .map(|i| {
-            let mut x = i;
-            let k = dims
-                .iter()
-                .map(|&d| {
-                    let v = (x % d as usize) as ElementId;
-                    x /= d as usize;
-                    v
-                })
-                .collect();
-            (k, ((i as u64 * 7 + salt) % 23) as f64 * 0.25 + 1.0)
-        })
-        .collect();
-    let refs: Vec<(&[ElementId], f64)> = cells.iter().map(|(k, v)| (&k[..], *v)).collect();
-    s.set_numbers_as_run(&refs).expect("packed keys");
+    as_run(s, &grid(dims, |i| ((i as u64 * 7 + salt) % 23) as f64 * 0.25 + 1.0));
 }
 
 /// A store of the shape, and its positions' capacities.
@@ -573,9 +499,7 @@ fn shaped(shape: Shape) -> (CellStore, Vec<usize>) {
         Shape::RunsAndRecent => {
             grid_run(&mut s, &[5, 4], 4);
             relaid(&mut s, vec![Y5.to_vec(), Vec::new()]);
-            let more = [(vec![0, 0], 9.5), (vec![4, 3], 0.0), (vec![2, 2], -1.0)];
-            let refs: Vec<(&[ElementId], f64)> = more.iter().map(|(k, v)| (&k[..], *v)).collect();
-            s.set_numbers_as_run(&refs).unwrap();
+            as_run(&mut s, &[(vec![0, 0], 9.5), (vec![4, 3], 0.0), (vec![2, 2], -1.0)]);
             s.set_number(&[1, 1], 0.0);
             s.set_number(&[3, 2], 77.0);
             s.set_text(&[4, 0], "recent");

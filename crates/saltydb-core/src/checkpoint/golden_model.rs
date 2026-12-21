@@ -6,8 +6,8 @@
 //! stored order, several runs, a key filter, recent cells after runs
 //! (a zero among them masking a run's value), numbers without runs, text
 //! only, an empty store and runs under no order.
-//! (The same file was built into the release that wrote the fixtures, so
-//! it uses nothing that release did not have.)
+//! (The fixtures were written from this model by the release that made
+//! them: what this one writes of it must stay byte for byte theirs.)
 
 use super::*;
 use crate::store::CellStore;
@@ -26,19 +26,19 @@ pub(super) fn cells_of(s: &CellStore) -> Cells {
     (numbers, texts)
 }
 
-fn relaid(s: &mut CellStore, tables: Vec<Vec<ElementId>>) {
+pub(super) fn relaid(s: &mut CellStore, tables: Vec<Vec<ElementId>>) {
     let job = s.relayout_job(tables).expect("a relayout");
     let built = job.run();
     assert!(s.complete_relayout(job, built), "relaid");
 }
 
-fn as_run(s: &mut CellStore, cells: &[(Vec<ElementId>, f64)]) {
+pub(super) fn as_run(s: &mut CellStore, cells: &[(Vec<ElementId>, f64)]) {
     let refs: Vec<(&[ElementId], f64)> = cells.iter().map(|(k, v)| (&k[..], *v)).collect();
     s.set_numbers_as_run(&refs).expect("packed keys");
 }
 
 /// Every cell of a box `dims` wide, its value from `value`.
-fn grid(dims: &[ElementId], value: impl Fn(usize) -> f64) -> Vec<(Vec<ElementId>, f64)> {
+pub(super) fn grid(dims: &[ElementId], value: impl Fn(usize) -> f64) -> Vec<(Vec<ElementId>, f64)> {
     let total: usize = dims.iter().map(|&d| d as usize).product();
     (0..total)
         .map(|mut i| {
@@ -141,26 +141,12 @@ pub(super) fn golden_header(stores: &[CellStore]) -> CheckpointData {
         });
     }
     CheckpointData {
-        users: Vec::new(),
-        annotations: Vec::new(),
-        sandboxes: Vec::new(),
-        private_views: Vec::new(),
-        private_subsets: Vec::new(),
-        holds: Vec::new(),
-        processes: Vec::new(),
-        chores: Vec::new(),
-        locks: Vec::new(),
-        reservations: Vec::new(),
-        prepared: Vec::new(),
         decisions: vec![("tx-fixture".into(), true)],
-        awaiting: Vec::new(),
         decisions_dropped: 5,
-        cluster: None,
         lsn: 42,
         dimensions,
         cubes,
-        attribute_cubes: Vec::new(),
         shard_lsns: vec![(0, 42)],
-        catalog_lsn: 0,
+        ..Default::default()
     }
 }

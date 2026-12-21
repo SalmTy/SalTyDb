@@ -2088,13 +2088,7 @@ impl Database {
     /// a run file a reader still has mapped: the next checkpoint tries
     /// again).
     fn checkpoint_leaving(&self, force: bool) -> Result<(u64, Vec<PathBuf>)> {
-        if let Some(reason) = self.damage() {
-            return Err(Error::Stored(format!("no checkpoint is written: {reason}")));
-        }
-        let _ckpt = self.checkpoint_lock.lock();
-        if self.shutdown.load(Ordering::Acquire) {
-            return Err(Error::Stored("no checkpoint is written: the database is shut down".into()));
-        }
+        let _ckpt = self.image_lock("checkpoint")?;
         let dir = &self.config.storage.data_directory;
         let (model, stores, lsn, shard_lsns, sandboxes) = {
             let _gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
@@ -2105,11 +2099,7 @@ impl Database {
                 return Ok((lsn, Vec::new()));
             }
             let model = self.model();
-            let stores: Vec<(Arc<Cube>, CellStore)> = model
-                .cubes()
-                .filter(|c| c.attribute_dimension().is_none())
-                .map(|c| (c.clone(), c.clone_store()))
-                .collect();
+            let stores = stores_now(&model);
             // (Copied here: what is written into a sandbox goes into it in
             // place, under the gate shared. The batches are shared.)
             let sandboxes = sandboxes_now(&model);
@@ -2157,6 +2147,20 @@ impl Database {
         left.extend(files.remove_unused());
         tracing::info!(lsn, shards = shard_lsns.len(), path = %path.display(), elapsed_ms = started.elapsed().as_millis() as u64, "checkpoint written");
         Ok((lsn, left))
+    }
+
+    /// The lock that keeps checkpoints away, taken for an image of the
+    /// whole database (`what`: a checkpoint, a backup) where neither damage
+    /// nor a shutdown stands in its way.
+    fn image_lock(&self, what: &str) -> Result<parking_lot::MutexGuard<'_, ()>> {
+        if let Some(reason) = self.damage() {
+            return Err(Error::Stored(format!("no {what} is written: {reason}")));
+        }
+        let lock = self.checkpoint_lock.lock();
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(Error::Stored(format!("no {what} is written: the database is shut down")));
+        }
+        Ok(lock)
     }
 
     /// Removes deleted and overwritten cell values from the data folder's
@@ -2269,6 +2273,12 @@ fn image_header(
         shard_lsns,
         catalog_lsn: 0,
     }
+}
+
+/// The stores of the model's cubes as they are now (copies that share
+/// their runs), but the attribute cubes' (written with their dimensions).
+fn stores_now(model: &Model) -> Vec<(Arc<Cube>, CellStore)> {
+    model.cubes().filter(|c| c.attribute_dimension().is_none()).map(|c| (c.clone(), c.clone_store())).collect()
 }
 
 /// Copies of the model's sandboxes as they are now (see `Sandbox::clone`).
