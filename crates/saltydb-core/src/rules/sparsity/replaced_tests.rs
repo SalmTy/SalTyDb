@@ -2,8 +2,10 @@
 //! replaced position, nothing checked, no predicate: `KeySet::replacing`):
 //! the same keys as a plain listing sorted afterwards, and what the mapping
 //! rests on: a source that holds one element at each replaced position
-//! maps to keys in order, each once, so nothing is sorted; a source that
-//! does not is sorted like any listing.
+//! maps to keys in order, each once, so nothing is sorted (the sorts are
+//! counted, of packed listings too); a source that does not is sorted like
+//! any listing. With predicates the keys are listed one by one, as they
+//! were: the mapping tests none.
 
 use super::presorted_tests::{next, plain, set_of};
 use super::*;
@@ -129,4 +131,64 @@ fn mapping_nothing_gives_nothing() {
     // (An open position cannot be listed.)
     assert_eq!(expand(&src, &[1], &region, false, None), None);
     assert_eq!(expand(&src, &[0], &region, false, None), Some(KeySet::from_flat(3, vec![4, 2, 3, 4, 5, 6])));
+}
+
+/// With predicates on the cells listed, a source is not mapped whole: the
+/// keys where they hold are listed, as before the mapping.
+/// `['Value'] = N: IF(DIMIX('Berth', !Berth) > 10, ['Units'], 0)` over 30
+/// berths by 12 tides: the units of every berth and tide map to the values
+/// of the 20 berths past the tenth.
+#[test]
+fn a_source_under_predicates_is_listed_where_they_hold() {
+    use crate::{Database, DatabaseConfig, ElementSpec, ElementType, Op};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("Mapped", dir.path());
+    c.storage.sync_mode = crate::config::SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let add = |d: &str, n: String| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n,
+        element_type: ElementType::Numeric,
+    };
+    let mut ops = Vec::new();
+    for (d, prefix, n) in [("Berth", "b", 30), ("Tide", "t", 12)] {
+        ops.push(Op::CreateDimension { name: d.into() });
+        ops.extend((0..n).map(|i| add(d, format!("{prefix}{i}"))));
+    }
+    ops.push(Op::CreateDimension { name: "Tally".into() });
+    ops.extend(["Units", "Value"].map(|n| add("Tally", n.into())));
+    ops.push(Op::CreateCube { name: "Wharf".into(), dimensions: vec!["Berth".into(), "Tide".into(), "Tally".into()] });
+    ops.push(Op::SetRules {
+        cube: "Wharf".into(),
+        rules: Some("SKIPCHECK;\n['Value'] = N: IF(DIMIX('Berth', !Berth) > 10, ['Units'], 0);\n".into()),
+    });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Wharf").unwrap();
+    let dims = model.cube_dimensions(cube).unwrap();
+    let compiled = model.cube_rules(cube).unwrap().compiled(&model, cube);
+    let compiled = compiled.as_ref().as_ref().unwrap();
+    let Support::Inter(parts) = &compiled.statements[0].support else { panic!("not an intersection") };
+    let preds: Vec<Support> = parts.iter().filter(|p| matches!(p, Support::Pred { .. })).cloned().collect();
+    assert_eq!(preds.len(), 1, "the condition on the berth");
+    let at = |b: usize, t: usize, tally: &str| {
+        let names = [format!("b{b}"), format!("t{t}"), tally.to_string()];
+        model.resolve(cube, &names.each_ref().map(ElementSpec::new)).unwrap()
+    };
+    let every = |berths: std::ops::Range<usize>, tally: &str| {
+        let keys: Vec<ElementId> =
+            berths.flat_map(|b| (0..12).map(move |t| (b, t))).flat_map(|(b, t)| at(b, t, tally)).collect();
+        KeySet::from_flat(3, keys)
+    };
+    let src = every(0..30, "Units");
+    assert_eq!(src.len(), 360);
+    let region: Region = vec![None, None, set_of([at(0, 0, "Value")[2]])];
+    // (The eleventh berth is the first past the tenth.)
+    let want = every(10..30, "Value");
+    let mut f = KeyFilter::new(Some(PredsHold::new(&model, cube, compiled, &dims, &preds)), usize::MAX);
+    assert_eq!(expand_inner(&src, &[2], &region, false, Some(&mut f)).as_ref(), Some(&want));
+    // Without them, every source key is mapped.
+    let mut f = KeyFilter::new(None, usize::MAX);
+    assert_eq!(expand_inner(&src, &[2], &region, false, Some(&mut f)), Some(every(0..30, "Value")));
 }
