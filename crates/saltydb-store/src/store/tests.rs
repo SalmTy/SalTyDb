@@ -1,5 +1,39 @@
 use super::*;
 
+type Model = std::collections::HashMap<Vec<ElementId>, f64>;
+
+/// Runs a store's idle merges until none is due.
+fn merge_down(s: &mut CellStore) {
+    while let Some(job) = s.merge_job(true) {
+        let run = job.run();
+        s.complete_merge(job, run);
+    }
+}
+
+/// The store holds the model's numbers: count, reads and a full scan.
+fn assert_matches(s: &CellStore, model: &Model) {
+    assert_eq!(s.numeric_len(), model.len());
+    for (k, v) in model {
+        assert_eq!(s.get_number(k), *v, "{k:?}");
+    }
+    let mut seen = 0;
+    s.for_each_number(|k, v| {
+        assert_eq!(model.get(k), Some(&v), "{k:?}");
+        seen += 1;
+    });
+    assert_eq!(seen, model.len());
+}
+
+/// The cells of a run of wide keys, in order.
+fn wide_cells(r: &Run) -> Vec<(Vec<ElementId>, f64)> {
+    (0..r.len())
+        .map(|i| match r.key(i) {
+            Key::Wide(k) => (k.to_vec(), r.values.get(i)),
+            Key::Narrow(_) => unreachable!(),
+        })
+        .collect()
+}
+
 /// A loader builds one run from cells in key order, holding a chunk at a
 /// time; cells out of order start newer runs; later duplicates win.
 #[test]
@@ -231,10 +265,7 @@ fn scan_over_runs() {
                 part.set_number(&k, (rnd(100_000) + 1) as f64 / 100.0);
             }
             part.freeze_full();
-            while let Some(job) = part.merge_job(true) {
-                let run = job.run();
-                part.complete_merge(job, run);
-            }
+            merge_down(&mut part);
             assert_eq!(part.runs.len(), 1);
             s.runs.push(part.runs.remove(0));
         }
@@ -287,10 +318,7 @@ fn scan_parts() {
         let k = [rnd(4000) as ElementId, rnd(4000) as ElementId, rnd(60) as ElementId];
         s.set_number(&k, (rnd(100_000) + 1) as f64 / 100.0);
     }
-    while let Some(job) = s.merge_job(true) {
-        let run = job.run();
-        s.complete_merge(job, run);
-    }
+    merge_down(&mut s);
     println!("runs {:?}", s.run_lengths());
     let cells = s.numeric_len() as f64;
     for round in 0..3 {
@@ -381,7 +409,7 @@ fn runs_and_merges_match_a_map() {
     for caps in [vec![64usize, 64, 64], vec![1 << 30; 5]] {
         let n = caps.len();
         let mut s = CellStore::new(n, &caps);
-        let mut model: std::collections::HashMap<Vec<ElementId>, f64> = std::collections::HashMap::new();
+        let mut model = Model::new();
         let mut seed = 7u64;
         let mut rnd = |m: u64| {
             seed = crate::xorshift(seed);
@@ -405,16 +433,7 @@ fn runs_and_merges_match_a_map() {
             }
         }
         assert!(s.run_lengths().len() <= MAX_RUNS + 1, "runs {:?}", s.run_lengths());
-        assert_eq!(s.numeric_len(), model.len());
-        for (k, v) in &model {
-            assert_eq!(s.get_number(k), *v);
-        }
-        let mut seen = 0;
-        s.for_each_number(|k, v| {
-            assert_eq!(model.get(k), Some(&v), "{k:?}");
-            seen += 1;
-        });
-        assert_eq!(seen, model.len());
+        assert_matches(&s, &model);
         // Region scans see exactly the cells inside.
         let mut region: Vec<Option<Vec<ElementId>>> = vec![None; n];
         region[0] = Some(vec![1, 2, 3, 9]);
@@ -596,10 +615,7 @@ fn filters_are_sized_to_their_keys() {
         s.set_number(&[i % 4000, (i / 4000) * 37 % 4000, i % 7], f64::from(i) + 1.0);
     }
     s.freeze_full();
-    while let Some(job) = s.merge_job(true) {
-        let run = job.run();
-        s.complete_merge(job, run);
-    }
+    merge_down(&mut s);
     let cells = s.numeric_len();
     let run_bits: usize = s.runs.iter().map(|r| r.bloom.len() * 64).sum();
     assert!(run_bits <= cells * 10 + 64 * BLOOM_BLOCK_WORDS * s.runs.len(), "{run_bits} bits for {cells} cells");
@@ -614,7 +630,6 @@ fn filters_are_sized_to_their_keys() {
 /// scans and further writes and merges.
 #[test]
 fn widening_a_field_keeps_runs_and_cells() {
-    type Model = std::collections::HashMap<Vec<ElementId>, f64>;
     let mut s = CellStore::new(3, &[40, 40, 8]);
     let mut model = Model::new();
     let mut seed = 9u64;
@@ -652,16 +667,7 @@ fn widening_a_field_keeps_runs_and_cells() {
     assert!(codec.bits[0] > bits[0] && codec.bits[1..] == bits[1..]);
     assert_eq!(s.run_lengths(), runs, "the runs as they were");
     let check = |s: &CellStore, model: &Model| {
-        assert_eq!(s.numeric_len(), model.len());
-        for (k, v) in model {
-            assert_eq!(s.get_number(k), *v, "{k:?}");
-        }
-        let mut seen = 0;
-        s.for_each_number(|k, v| {
-            assert_eq!(model.get(k), Some(&v), "{k:?}");
-            seen += 1;
-        });
-        assert_eq!(seen, model.len());
+        assert_matches(s, model);
         let region = vec![Some((0..30).collect::<Vec<ElementId>>()), None, Some(vec![1, 2, 3, 11])];
         let mut got: Vec<(Vec<ElementId>, f64)> = Vec::new();
         s.for_each_number_in(&region, |k, v| got.push((k.to_vec(), v)));
@@ -689,10 +695,7 @@ fn widening_a_field_keeps_runs_and_cells() {
     }
     check(&s, &model);
     s.freeze();
-    while let Some(job) = s.merge_job(true) {
-        let run = job.run();
-        s.complete_merge(job, run);
-    }
+    merge_down(&mut s);
     check(&s, &model);
 }
 
@@ -765,7 +768,6 @@ fn numbers_written_as_a_run_are_those_written_one_by_one() {
 /// overflows it calls the job off.
 #[test]
 fn widening_ahead_of_need_keeps_cells() {
-    type Model = std::collections::HashMap<Vec<ElementId>, f64>;
     let seed = std::cell::Cell::new(21u64);
     let rnd = |m: u64| {
         let mut x = seed.get();
@@ -789,16 +791,7 @@ fn widening_ahead_of_need_keeps_cells() {
         }
     };
     let check = |s: &CellStore, model: &Model| {
-        assert_eq!(s.numeric_len(), model.len());
-        for (k, v) in model {
-            assert_eq!(s.get_number(k), *v, "{k:?}");
-        }
-        let mut seen = 0;
-        s.for_each_number(|k, v| {
-            assert_eq!(model.get(k), Some(&v), "{k:?}");
-            seen += 1;
-        });
-        assert_eq!(seen, model.len());
+        assert_matches(s, model);
         assert_eq!((s.get_text(&[1, 2, 3]), s.get_text(&[2, 2, 2])), ("one", ""));
     };
     let mut s = CellStore::new(3, &[40, 40, 8]);
@@ -840,10 +833,7 @@ fn widening_ahead_of_need_keeps_cells() {
     assert_eq!(s.codec.as_ref().unwrap().bits, wider);
     assert_eq!(s.run_lengths(), runs);
     fill(&mut s, &mut model, 1, caps[0] as u64 * 2);
-    while let Some(merge) = s.merge_job(true) {
-        let run = merge.run();
-        s.complete_merge(merge, run);
-    }
+    merge_down(&mut s);
     check(&s, &model);
     assert_eq!(s.codec.as_ref().unwrap().bits, wider);
 
@@ -884,10 +874,7 @@ fn widening_cost() {
         }
         s.freeze();
         if round == 0 {
-            while let Some(job) = s.merge_job(true) {
-                let run = job.run();
-                s.complete_merge(job, run);
-            }
+            merge_down(&mut s);
         }
     }
     let cells = s.numeric_len();
@@ -1060,18 +1047,8 @@ fn a_copy_keeps_its_cells() {
 /// everything a store does works over the new keys.
 #[test]
 fn relayout_keeps_cells() {
-    type Model = std::collections::HashMap<Vec<ElementId>, f64>;
     fn check(s: &CellStore, model: &Model) {
-        assert_eq!(s.numeric_len(), model.len());
-        for (k, v) in model {
-            assert_eq!(s.get_number(k), *v, "{k:?}");
-        }
-        let mut seen = 0;
-        s.for_each_number(|k, v| {
-            assert_eq!(model.get(k), Some(&v), "{k:?}");
-            seen += 1;
-        });
-        assert_eq!(seen, model.len());
+        assert_matches(s, model);
         let region: Vec<Option<Vec<ElementId>>> = vec![Some(vec![0, 1, 2, 3, 50, 199]), None, Some(vec![2, 5, 6, 19])];
         let inside = |k: &[ElementId]| k.iter().zip(&region).all(|(e, r)| r.as_ref().is_none_or(|ids| ids.contains(e)));
         let mut want: Vec<(Vec<ElementId>, f64)> =
@@ -1383,10 +1360,7 @@ fn the_oldest_run_needs_no_bloom_filter_of_its_own() {
     }
     s.freeze();
     assert!(!s.runs[1].bloom.is_empty(), "a newer run keeps its filter");
-    while let Some(job) = s.merge_job(true) {
-        let run = job.run();
-        s.complete_merge(job, run);
-    }
+    merge_down(&mut s);
     assert_eq!(s.runs.len(), 1);
     assert!(s.runs[0].bloom.is_empty(), "a merge of the oldest run makes the oldest run");
     assert_eq!(s.footprint().bloom, 0);
@@ -1700,34 +1674,14 @@ fn a_wide_loader_holds_ids_flat_and_keeps_the_later_cell() {
 
 /// A wide loader's run holds its cells' places in four bytes only where
 /// they fit: places of a type too small are refused, never cut short (past
-/// 2^32 cells, places in four bytes wrapped and the cells after were lost),
-/// and places of any type make the same run.
+/// 2^32 cells, places in four bytes wrapped and the cells after were lost).
+/// (Places of any type make the same run: see the wide run tests below.)
 #[test]
 fn a_wide_run_never_cuts_its_places_short() {
     let n = 300usize;
     let ids: Vec<ElementId> = (0..n as u32).flat_map(|i| [i % 150 % 7, 1 << 29, i % 150]).collect();
     let values: Vec<f64> = (0..n).map(|i| i as f64 + 1.0).collect();
-    let wide = wide_run::<usize>(ids.clone(), values.clone(), 3);
-    let four = wide_run::<u32>(ids.clone(), values.clone(), 3);
-    assert_eq!(wide.len(), 150);
-    assert_eq!(four.len(), 150);
-    let cells = |r: &Run| {
-        (0..r.len())
-            .map(|i| {
-                (
-                    match r.key(i) {
-                        Key::Wide(k) => k.to_vec(),
-                        Key::Narrow(_) => unreachable!(),
-                    },
-                    r.values.get(i),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(cells(&wide), cells(&four));
-    // The later of two cells of a key.
-    assert!(cells(&wide).iter().any(|(_, v)| *v == 300.0));
-    let cut = std::panic::catch_unwind(|| wide_run::<u8>(ids.clone(), values.clone(), 3));
+    let cut = std::panic::catch_unwind(|| wide_run::<u8>(ids, values, 3));
     assert!(cut.is_err(), "300 places in a byte");
 }
 
@@ -1768,14 +1722,6 @@ fn a_wide_loader_told_its_cells_makes_room_once() {
 fn a_wide_run_is_put_in_order_where_its_cells_lie() {
     let n = 5000u32;
     let key = |i: u32| [i % 11, 1 << 29, i.wrapping_mul(2_654_435_761) % 100_003];
-    let cells_of = |r: &Run| -> Vec<(Vec<ElementId>, f64)> {
-        (0..r.len())
-            .map(|i| match r.key(i) {
-                Key::Wide(k) => (k.to_vec(), r.values.get(i)),
-                Key::Narrow(_) => unreachable!(),
-            })
-            .collect()
-    };
     let flat_of = |r: &Run| match &r.keys {
         RunKeys::Wide(_, flat) => flat.as_ptr(),
         RunKeys::Narrow(_) => unreachable!(),
@@ -1788,13 +1734,13 @@ fn a_wide_run_is_put_in_order_where_its_cells_lie() {
     assert!(want.windows(2).all(|w| w[0].0 < w[1].0), "each key once");
     let at = ids.as_ptr();
     let run = wide_run::<u32>(ids, values, 3);
-    assert_eq!(cells_of(&run), want);
+    assert_eq!(wide_cells(&run), want);
     assert_eq!(flat_of(&run), at, "the ids where they lay");
     // In key order already.
     let ids: Vec<ElementId> = want.iter().flat_map(|(k, _)| k.clone()).collect();
     let at = ids.as_ptr();
     let run = wide_run::<usize>(ids, want.iter().map(|(_, v)| *v).collect(), 3);
-    assert_eq!(cells_of(&run), want);
+    assert_eq!(wide_cells(&run), want);
     assert_eq!(flat_of(&run), at);
     // Keys written again (every third, and one three times): the last stays.
     let again: Vec<u32> = (0..n).chain((0..n).step_by(3)).chain([6, 6]).collect();
@@ -1805,7 +1751,7 @@ fn a_wide_run_is_put_in_order_where_its_cells_lie() {
         last.insert(key(i).to_vec(), p as f64 + 0.5);
     }
     let run = wide_run::<u32>(ids, values, 3);
-    assert_eq!(cells_of(&run), last.into_iter().collect::<Vec<_>>());
+    assert_eq!(wide_cells(&run), last.into_iter().collect::<Vec<_>>());
 }
 
 /// A loader told how many cells come grows the run it builds of them to
@@ -1870,14 +1816,6 @@ fn a_wide_run_put_in_order_where_it_lies_keeps_the_last_cell_of_each_key() {
         }
         last.into_iter().collect()
     };
-    let cells_of = |r: &Run| -> Vec<(Vec<ElementId>, f64)> {
-        (0..r.len())
-            .map(|i| match r.key(i) {
-                Key::Wide(k) => (k.to_vec(), r.values.get(i)),
-                Key::Narrow(_) => unreachable!(),
-            })
-            .collect()
-    };
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut rnd = |n: u64| {
         seed ^= seed << 13;
@@ -1902,12 +1840,79 @@ fn a_wide_run_put_in_order_where_it_lies_keeps_the_last_cell_of_each_key() {
                 let values: Vec<f64> = (0..n).map(|i| i as f64 + 1.0).collect();
                 let want = reference(&ids, &values, arity);
                 let four = wide_run::<u32>(ids.clone(), values.clone(), arity);
-                assert_eq!(cells_of(&four), want, "arity {arity}, {n} cells, {keys} keys");
+                assert_eq!(wide_cells(&four), want, "arity {arity}, {n} cells, {keys} keys");
                 let wide = wide_run::<usize>(ids, values, arity);
-                assert_eq!(cells_of(&wide), want, "arity {arity}, {n} cells, {keys} keys");
+                assert_eq!(wide_cells(&wide), want, "arity {arity}, {n} cells, {keys} keys");
                 cases += 1;
             }
         }
     }
     assert!(cases > 300);
+}
+
+/// The first run a buffer is frozen into, the one run a purge collapses the
+/// store into and the first run of numbers written at once (with zeros, left
+/// out) are packed as the cells sorted and packed in one go are: the same
+/// key and value blocks and zone map, and no Bloom filter (the oldest run's
+/// is not built to be thrown away).
+#[test]
+fn oldest_runs_are_packed_as_cells_packed_in_one_go() {
+    let at_once = |cells: &[(u128, f64)], codec: &KeyCodec| -> Run {
+        let mut zones = Vec::new();
+        extend_zones(&mut zones, codec, cells.iter().map(|c| c.0));
+        let keys = PackedKeys::from_sorted(cells.iter().map(|c| c.0));
+        Run::new(RunKeys::Narrow(keys), cells.iter().map(|c| c.1).collect(), zones).without_bloom()
+    };
+    let assert_same = |a: &Run, b: &Run| {
+        let (RunKeys::Narrow(x), RunKeys::Narrow(y)) = (&a.keys, &b.keys) else { unreachable!() };
+        assert_eq!((x.len, &x.fences[..], &x.widths[..]), (y.len, &y.fences[..], &y.widths[..]));
+        assert_eq!((&x.starts[..], &x.words[..]), (&y.starts[..], &y.words[..]));
+        let blocks = |r: &Run| r.values.blocks.iter().map(|b| (b.base, b.start, b.scale, b.width)).collect::<Vec<_>>();
+        assert_eq!((a.values.len, blocks(a), &a.values.words[..]), (b.values.len, blocks(b), &b.values.words[..]));
+        let raw = |r: &Run| r.values.raw.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(raw(a), raw(b));
+        assert_eq!(a.zones, b.zones);
+        assert!(a.bloom.is_empty() && b.bloom.is_empty());
+    };
+    let sorted = |s: &CellStore| {
+        let c = s.codec.as_ref().unwrap();
+        let mut cells = Vec::new();
+        s.for_each_number(|k, v| cells.push((c.encode(k), v)));
+        cells.sort_by_key(|c| c.0);
+        cells
+    };
+    let cell = |i: u32| [i * 7 % 1000, i / 1000 * 3 % 512, i % 13];
+    let value = |i: u32| if i.is_multiple_of(97) { f64::from(i).sqrt() } else { f64::from(i % 300) * 0.25 + 1.0 };
+    let mut s = CellStore::new(3, &[1024, 512, 16]);
+    for i in 0..60_000 {
+        s.set_number(&cell(i), value(i));
+    }
+    let want = sorted(&s);
+    s.freeze();
+    assert_eq!(s.runs.len(), 1);
+    assert!(!s.runs[0].values.raw.is_empty() && s.runs[0].len() > ZONE * 4);
+    assert_same(&s.runs[0], &at_once(&want, s.codec.as_ref().unwrap()));
+    // More runs, removals among them; a purge collapses them into one.
+    for i in 50_000..80_000 {
+        s.set_number(&cell(i), if i.is_multiple_of(5) { 0.0 } else { value(i) + 2.0 });
+    }
+    s.freeze();
+    let mut want = sorted(&s);
+    let codec = s.codec.clone().unwrap();
+    want.retain(|c| ![7, 14].contains(&codec.id_at(c.0, 0)));
+    assert!(s.purge(0, &[7, 14]) > 0);
+    assert_eq!(s.runs.len(), 1);
+    assert_same(&s.runs[0], &at_once(&want, &codec));
+    // Numbers written at once into an empty store, zeros among them.
+    let cells: Vec<([ElementId; 3], f64)> =
+        (0..20_000).map(|i| (cell(i * 3), if i.is_multiple_of(4) { 0.0 } else { value(i) })).collect();
+    let pairs: Vec<(&[ElementId], f64)> = cells.iter().map(|(k, v)| (&k[..], *v)).collect();
+    let mut s = CellStore::new(3, &[1024, 512, 16]);
+    s.set_numbers_as_run(&pairs).unwrap();
+    let mut want: Vec<(u128, f64)> =
+        cells.iter().filter(|c| c.1 != 0.0).map(|(k, v)| (s.codec.as_ref().unwrap().encode(k), *v)).collect();
+    want.sort_by_key(|c| c.0);
+    want.dedup_by_key(|c| c.0);
+    assert_eq!(s.runs.len(), 1);
+    assert_same(&s.runs[0], &at_once(&want, s.codec.as_ref().unwrap()));
 }

@@ -42,13 +42,14 @@ fn shared_tables(to_id: Vec<ElementId>) -> Option<Tables> {
         h.write_u32(*id);
     }
     let key = h.finish();
-    let find = |kept: &rustc_hash::FxHashMap<u64, Vec<KeptTables>>| -> Option<Tables> {
+    // The tables kept for `to_id`, if a layout still holds them.
+    let find = |kept: &rustc_hash::FxHashMap<u64, Vec<KeptTables>>, to_id: &[ElementId]| -> Option<Tables> {
         kept.get(&key)?.iter().find_map(|(ids, ords)| {
             let (ids, ords) = (ids.upgrade()?, ords.upgrade()?);
-            (ids[..] == to_id[..]).then_some((ids, ords))
+            (ids[..] == *to_id).then_some((ids, ords))
         })
     };
-    if let Some(found) = KEPT.lock().as_ref().and_then(find) {
+    if let Some(found) = KEPT.lock().as_ref().and_then(|kept| find(kept, &to_id)) {
         return Some(found);
     }
     // (Made without the lock: a table of millions takes a moment.)
@@ -64,12 +65,7 @@ fn shared_tables(to_id: Vec<ElementId>) -> Option<Tables> {
     let mut kept = KEPT.lock();
     let kept = kept.get_or_insert_with(Default::default);
     // (Another thread made the same meanwhile: its tables are the ones.)
-    if let Some(found) = kept.get(&key).and_then(|list| {
-        list.iter().find_map(|(ids, ords)| {
-            let (ids, ords) = (ids.upgrade()?, ords.upgrade()?);
-            (ids[..] == made.0[..]).then_some((ids, ords))
-        })
-    }) {
+    if let Some(found) = find(kept, &made.0) {
         return Some(found);
     }
     // What no layout holds any more is let go of.
@@ -154,11 +150,20 @@ pub(super) fn stored_codec(bits: &[u8], id: u64, layout: Option<&std::sync::Arc<
     Ok(KeyCodec::from_bits(bits).with_layout(layout))
 }
 
+/// The bits a field takes for ids below `n` (one at least).
+pub(super) fn bits_for(n: usize) -> u32 {
+    usize::BITS - (n.max(2) - 1).leading_zeros()
+}
+
+/// Whether fields of `bits` fit in one key.
+pub(super) fn fits_128(bits: &[u8]) -> bool {
+    bits.iter().map(|&b| u32::from(b)).sum::<u32>() <= 128
+}
+
 /// The bits a field takes for `len` ids with a third more room: the most a
 /// field holds before it is widened ahead of need (three quarters used).
 pub(super) fn tight_bits(len: usize) -> u8 {
-    let target = len.saturating_mul(4).div_ceil(3).max(2);
-    (usize::BITS - (target - 1).leading_zeros()).min(32) as u8
+    bits_for(len.saturating_mul(4).div_ceil(3)).min(32) as u8
 }
 
 impl KeyCodec {
@@ -170,18 +175,11 @@ impl KeyCodec {
     /// zone maps, no key filter and no parallel scan.
     pub(super) fn for_capacities(caps: &[usize]) -> Option<KeyCodec> {
         let widths = |roomy: bool| -> Option<Vec<u8>> {
-            let mut total = 0u32;
-            let mut bits = Vec::with_capacity(caps.len());
-            for &cap in caps {
-                let target = if roomy { cap.saturating_mul(2).max(16) } else { cap.max(2) };
-                let b = usize::BITS - (target - 1).leading_zeros();
-                total += b;
-                if total > 128 {
-                    return None;
-                }
-                bits.push(b as u8);
-            }
-            Some(bits)
+            let bits: Vec<u8> = caps
+                .iter()
+                .map(|&cap| bits_for(if roomy { cap.saturating_mul(2).max(16) } else { cap }) as u8)
+                .collect();
+            fits_128(&bits).then_some(bits)
         };
         let bits = widths(true).or_else(|| widths(false))?;
         Some(KeyCodec::from_bits(&bits))
@@ -274,6 +272,14 @@ impl KeyCodec {
                 })
                 .collect(),
         )
+    }
+
+    /// The positions from the most significant bits of a key down: the
+    /// order keys sort cells in.
+    pub(super) fn significance(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.shifts.len()).collect();
+        order.sort_by_key(|&p| std::cmp::Reverse(self.shifts[p]));
+        order
     }
 
     /// The field at `position` of a packed key as stored.

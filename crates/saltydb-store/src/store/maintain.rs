@@ -26,10 +26,10 @@ impl MergeJob {
     /// Builds the merged run.
     pub fn run(&self) -> Run {
         let mut sources: Vec<Source<'_>> = self.inputs.iter().map(|r| Source(r, 0)).collect();
+        let expected = self.inputs.iter().map(|r| r.len()).sum::<usize>();
         if let Some(c) = &self.codec {
             // Streamed into packed blocks as the keys come (no copy of the
             // merged keys), the Bloom filter filled on the way.
-            let expected = self.inputs.iter().map(|r| r.len()).sum::<usize>();
             let mut b = RunBuilder::with_capacity(c.clone(), expected);
             // (A merge of the oldest run makes the store's oldest run.)
             if self.bottom {
@@ -53,7 +53,6 @@ impl MergeJob {
             });
             return b.finish();
         }
-        let expected = self.inputs.iter().map(|r| r.len()).sum::<usize>();
         let mut keys_w: Vec<ElementId> = Vec::with_capacity(expected * self.arity);
         let mut values = Vec::with_capacity(expected);
         merge(&mut sources, |k, v| {
@@ -72,57 +71,30 @@ impl MergeJob {
     }
 }
 
-/// Work to store a store's keys under a new element order (see
-/// [`CellStore::relayout_job`]).
+/// Work to pack a store's keys anew, done without the store's lock: under
+/// a new element order (see [`CellStore::relayout_job`]) or with wider
+/// fields (see [`CellStore::widen_job`]).
 #[derive(Debug)]
-pub struct RelayoutJob {
-    /// The store's runs when the job was taken, oldest first (merged
-    /// into one before they are re-keyed).
+pub struct RekeyJob {
+    /// The store's runs when the job was taken, oldest first.
     pub(super) runs: Vec<std::sync::Arc<Run>>,
     pub(super) from: KeyCodec,
     pub(super) to: KeyCodec,
-    /// Set by the store when writes outran the job (its buffer was sorted
-    /// into a new run) or the key layout changed.
+    /// A new element order: the runs are merged into one and sorted
+    /// anew. Else fields widen, and each run is written again as it stands.
+    pub(super) relayout: bool,
+    /// Set by the store when the job's work is no longer wanted (writes
+    /// outran a relayout, or the key layout changed some other way).
     pub(super) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Work to pack a store's keys with wider fields, done without the store's
-/// lock (see [`CellStore::widen_job`]).
+/// What a job wrote: the runs under the new keys, in order (a relayout:
+/// one, or none), and the key filter over their keys (the keys change,
+/// and with them their hashes).
 #[derive(Debug)]
-pub struct WidenJob {
-    /// The store's runs when the job was taken.
-    pub(super) runs: Vec<std::sync::Arc<Run>>,
-    pub(super) from: KeyCodec,
-    pub(super) to: KeyCodec,
-    /// Set by the store when the key layout changed some other way.
-    pub(super) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// What a widening job wrote: the runs under the wider fields, in order,
-/// and the key filter over their keys.
-#[derive(Debug)]
-pub struct Widened {
+pub struct Rekeyed {
     pub(super) runs: Vec<std::sync::Arc<Run>>,
     pub(super) filter: KeyFilter,
-}
-
-impl WidenJob {
-    /// The runs written again under the wider fields, in order, with the
-    /// key filter over them (the keys change, and with them their hashes);
-    /// `None` when the store called the job off.
-    pub fn run(&self) -> Option<Widened> {
-        let total = self.runs.iter().map(|r| r.len()).sum::<usize>();
-        let mut filter = KeyFilter::build(total, std::iter::empty());
-        let runs = self
-            .runs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                widen_run(r, &self.from, &self.to, Some(&self.cancelled), i == 0, &mut filter).map(std::sync::Arc::new)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Widened { runs, filter })
-    }
 }
 
 /// A key of `old` under the wider fields of `next` (the same element order).
@@ -175,24 +147,40 @@ pub const WIDEN_AHEAD_CELLS: usize = 1 << 18;
 /// is dropped: the store changed too much meanwhile).
 pub(super) const WIDEN_INLINE_CELLS: usize = 1 << 20;
 
-/// What a relayout built: the cells as one run under the new order, and
-/// the key filter over them.
-#[derive(Debug)]
-pub struct Relaid {
-    pub(super) run: Option<std::sync::Arc<Run>>,
-    pub(super) filter: KeyFilter,
-}
-
 /// Cells a relayout re-keys and sorts at a time.
 pub(super) const RELAYOUT_CHUNK: usize = 1 << 22;
 /// Sorted pieces of a relayout merged at a time.
 pub(super) const RELAYOUT_FAN: usize = 8;
 
-impl RelayoutJob {
-    /// Re-keys the run's cells a chunk at a time, sorts each chunk into a
-    /// run and merges those into one (the cells are never held unpacked all
-    /// at once). `None` when the store called the job off.
-    pub fn run(&self) -> Option<Relaid> {
+impl RekeyJob {
+    /// The runs under the new keys; `None` when the store called the job off.
+    pub fn run(&self) -> Option<Rekeyed> {
+        if self.relayout {
+            self.relaid()
+        } else {
+            self.widened()
+        }
+    }
+
+    /// The runs written again under the wider fields, in order.
+    fn widened(&self) -> Option<Rekeyed> {
+        let total = self.runs.iter().map(|r| r.len()).sum::<usize>();
+        let mut filter = KeyFilter::build(total, std::iter::empty());
+        let runs = self
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                widen_run(r, &self.from, &self.to, Some(&self.cancelled), i == 0, &mut filter).map(std::sync::Arc::new)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Rekeyed { runs, filter })
+    }
+
+    /// Re-keys the cells under the new order a chunk at a time, sorts each
+    /// chunk into a run and merges those into one (the cells are never held
+    /// unpacked all at once).
+    fn relaid(&self) -> Option<Rekeyed> {
         let called_off = || self.cancelled.load(std::sync::atomic::Ordering::Relaxed);
         // Several runs (an idle store keeps a large oldest run apart from
         // a few newer ones): merged under the old order first, so newer
@@ -277,13 +265,12 @@ impl RelayoutJob {
         if called_off() {
             return None;
         }
-        let mut pieces: Vec<std::sync::Arc<Run>> = tiers.into_iter().flatten().collect();
-        let run = match pieces.len() {
-            0 => None,
-            1 => pieces.pop(),
-            _ => Some(merge_all(pieces)),
+        let pieces: Vec<std::sync::Arc<Run>> = tiers.into_iter().flatten().collect();
+        let runs = match pieces.len() {
+            0 | 1 => pieces,
+            _ => vec![merge_all(pieces)],
         };
-        Some(Relaid { run, filter })
+        Some(Rekeyed { runs, filter })
     }
 }
 
@@ -312,10 +299,6 @@ impl Source<'_> {
         (self.1 < self.0.len()).then(|| self.0.key(self.1))
     }
 
-    pub(super) fn head(&self) -> Option<(Key<'_>, f64)> {
-        (self.1 < self.0.len()).then(|| (self.0.key(self.1), self.0.value(self.1)))
-    }
-
     pub(super) fn advance(&mut self) {
         self.1 += 1;
     }
@@ -342,10 +325,27 @@ pub(super) fn narrow_spans(
     if hi - lo < 64 || ids.len() * 8 > hi - lo {
         return f(lo, hi);
     }
+    consecutive_spans(keys, codec, p, lo, hi, ids, rest.is_empty(), |a, b| narrow_spans(keys, codec, rest, a, b, f));
+}
+
+/// Calls `f` with the non-empty key ranges of `keys[lo..hi]` (sorted,
+/// sharing the bits above position `p`) whose field at `p` is one of `ids`
+/// (sorted), id by id; `join`: consecutive ids are one range.
+#[inline]
+fn consecutive_spans(
+    keys: &PackedKeys,
+    codec: &KeyCodec,
+    p: usize,
+    lo: usize,
+    hi: usize,
+    ids: &[ElementId],
+    join: bool,
+    mut f: impl FnMut(usize, usize),
+) {
     let (mut from, mut i) = (lo, 0);
     while i < ids.len() && from < hi {
         let mut j = i;
-        if rest.is_empty() {
+        if join {
             while j + 1 < ids.len() && ids[j + 1] == ids[j] + 1 {
                 j += 1;
             }
@@ -353,7 +353,7 @@ pub(super) fn narrow_spans(
         let a = keys.partition_point(from, hi, |k| codec.ord_at(k, p) < ids[i]);
         let b = keys.partition_point(a, hi, |k| codec.ord_at(k, p) <= ids[j]);
         if b > a {
-            narrow_spans(keys, codec, rest, a, b, f);
+            f(a, b);
         }
         from = b;
         i = j + 1;
@@ -400,9 +400,7 @@ pub(super) fn box_scan(
     };
     let all = |f: &mut dyn FnMut(usize, usize)| all_from(lo, f);
     let Some((&p, rest)) = order.split_first() else { return all(f) };
-    let (s, b) = (codec.shifts[p], codec.bits[p]);
-    let mask = if b >= 128 { u128::MAX } else { (1u128 << b) - 1 };
-    let id_of = |k: u128| ((k >> s) & mask) as ElementId;
+    let id_of = |k: u128| codec.ord_at(k, p);
     let Some(ids) = region[p].as_ref() else {
         // Unconstrained here: the positions below vary freely within each
         // value of this one. With a constraint below, each value's run of
@@ -440,36 +438,9 @@ pub(super) fn box_scan(
     // Nothing to narrow below: runs of consecutive ids are one key range
     // each (elements created in hierarchy order have consecutive ids).
     if rest.iter().all(|&q| region[q].is_none()) {
-        let mut from = lo;
-        let mut i = 0;
-        while i < ids.len() && from < hi {
-            let mut j = i;
-            while j + 1 < ids.len() && ids[j + 1] == ids[j] + 1 {
-                j += 1;
-            }
-            let (first, last) = (ids[i], ids[j]);
-            let a = keys.partition_point(from, hi, |k| id_of(k) < first);
-            let b = keys.partition_point(a, hi, |k| id_of(k) <= last);
-            if b > a {
-                f(a, b);
-            }
-            from = b;
-            i = j + 1;
-        }
-        return;
+        return consecutive_spans(keys, codec, p, lo, hi, ids, true, f);
     }
-    let mut from = lo;
-    for &id in ids {
-        let a = keys.partition_point(from, hi, |k| id_of(k) < id);
-        let b = keys.partition_point(a, hi, |k| id_of(k) <= id);
-        if b > a {
-            box_scan(keys, zones, a, b, rest, region, codec, f);
-        }
-        from = b;
-        if from >= hi {
-            break;
-        }
-    }
+    consecutive_spans(keys, codec, p, lo, hi, ids, false, |a, b| box_scan(keys, zones, a, b, rest, region, codec, f));
 }
 
 /// Merges sorted sources (oldest first): each key once, with the newest
@@ -526,10 +497,8 @@ pub(super) fn merge(sources: &mut [Source<'_>], mut f: impl FnMut(Key<'_>, f64))
             }
         }
         let Some((winner, _)) = best else { return };
-        let (key_owned, value) = {
-            let (k, v) = sources[winner].head().expect("head");
-            (OwnedKey::from(k), v)
-        };
+        let key_owned = OwnedKey::from(sources[winner].head_key().expect("head"));
+        let value = sources[winner].head_value();
         f(key_owned.as_key(), value);
         for src in sources.iter_mut() {
             if src.head_key().is_some_and(|k| key_cmp(k, key_owned.as_key()) == std::cmp::Ordering::Equal) {

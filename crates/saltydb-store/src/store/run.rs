@@ -3,13 +3,14 @@
 
 use super::*;
 
+/// Recent numeric writes by key.
 #[derive(Debug, Clone)]
-pub(super) enum Keys<V> {
-    Narrow(FxHashMap<u128, V>),
-    Wide(FxHashMap<Box<[ElementId]>, V>),
+pub(super) enum Keys {
+    Narrow(FxHashMap<u128, f64>),
+    Wide(FxHashMap<Box<[ElementId]>, f64>),
 }
 
-impl<V> Keys<V> {
+impl Keys {
     pub(super) fn new(narrow: bool) -> Self {
         if narrow {
             Keys::Narrow(FxHashMap::default())
@@ -28,16 +29,7 @@ impl<V> Keys<V> {
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
-}
 
-/// A key in the store's encoding.
-#[derive(Clone, Copy)]
-pub(super) enum Key<'a> {
-    Narrow(u128),
-    Wide(&'a [ElementId]),
-}
-
-impl Keys<f64> {
     #[inline]
     pub(super) fn get(&self, key: Key<'_>) -> Option<f64> {
         match (self, key) {
@@ -46,6 +38,13 @@ impl Keys<f64> {
             _ => unreachable!("codec/keys mismatch"),
         }
     }
+}
+
+/// A key in the store's encoding.
+#[derive(Clone, Copy)]
+pub(super) enum Key<'a> {
+    Narrow(u128),
+    Wide(&'a [ElementId]),
 }
 
 /// Sorted, immutable numeric cells (unique keys, ascending). A zero value
@@ -135,15 +134,10 @@ pub(super) fn bloom_build(run: &Run) -> Vec<u64> {
 /// the cache costs one miss instead of one per bit.
 pub(super) const BLOOM_BLOCK_WORDS: usize = 8;
 
-/// The block and the bit masks per word a key sets.
+/// The block of a filter of `len` words and the bit masks per word a key
+/// sets.
 #[inline]
-pub(super) fn bloom_block(bits: &[u64], h: u64) -> (usize, [(usize, u64); BLOOM_HASHES as usize]) {
-    bloom_block_of(bits.len(), h)
-}
-
-/// [`bloom_block`] of a filter of `len` words.
-#[inline]
-pub(super) fn bloom_block_of(len: usize, h: u64) -> (usize, [(usize, u64); BLOOM_HASHES as usize]) {
+pub(super) fn bloom_block(len: usize, h: u64) -> (usize, [(usize, u64); BLOOM_HASHES as usize]) {
     let blocks = len / BLOOM_BLOCK_WORDS;
     // (The hash scaled to the count of blocks.)
     let block = (((h >> 32) * blocks as u64) >> 32) as usize;
@@ -159,7 +153,7 @@ pub(super) fn bloom_block_of(len: usize, h: u64) -> (usize, [(usize, u64); BLOOM
 
 #[inline]
 pub(super) fn bloom_insert(bits: &mut [u64], h: u64) {
-    let (base, masks) = bloom_block(bits, h);
+    let (base, masks) = bloom_block(bits.len(), h);
     for (w, m) in masks {
         bits[base + w] |= m;
     }
@@ -173,7 +167,7 @@ pub(super) fn bloom_may_contain(bits: &[u64], h: u64) -> bool {
     if bits.is_empty() {
         return true;
     }
-    let (base, masks) = bloom_block(bits, h);
+    let (base, masks) = bloom_block(bits.len(), h);
     masks.iter().all(|&(w, m)| bits[base + w] & m != 0)
 }
 
@@ -752,9 +746,7 @@ impl Run {
     /// the store's layout (see [`extend_zones`]), empty for wide keys.
     pub(super) fn new(keys: RunKeys, values: Vec<f64>, zones: Vec<(ElementId, ElementId)>) -> Run {
         let mut values = PackedValues::from_vec(values);
-        values.words.shrink_to_fit();
-        values.blocks.shrink_to_fit();
-        values.raw.shrink_to_fit();
+        values.shrink_to_fit();
         let mut run = Run { keys, values, bloom: Buf::default(), zones, file: Default::default() };
         run.bloom = bloom_build(&run).into();
         run
@@ -771,29 +763,20 @@ impl Run {
     ) -> Run {
         // One pass over the keys: Bloom filter, zone map and the store's key
         // filter together (a load of a billion cells decodes each key once).
-        let arity = codec.shifts.len();
-        let mut zones = Vec::with_capacity(keys.len().div_ceil(ZONE) * arity);
+        let mut zones = Vec::with_capacity(keys.len().div_ceil(ZONE) * codec.shifts.len());
         // (The oldest run of the store has none: see `Self::without_bloom`.)
         let words = if oldest { 0 } else { bloom_words(keys.len() * 10) };
         let mut bloom = vec![0u64; words];
-        for i in 0..keys.len() {
+        let hashed = (0..keys.len()).map(|i| {
             let k = keys.get(i);
             let h = key_hash(Key::Narrow(k));
             if !oldest {
                 bloom_insert(&mut bloom, h);
             }
             filter.insert(h);
-            if i % ZONE == 0 {
-                zones.extend(std::iter::repeat_n((ElementId::MAX, 0), arity));
-            }
-            let start = zones.len() - arity;
-            for p in 0..arity {
-                let e = codec.ord_at(k, p);
-                let m = &mut zones[start + p];
-                m.0 = m.0.min(e);
-                m.1 = m.1.max(e);
-            }
-        }
+            k
+        });
+        extend_zones(&mut zones, codec, hashed);
         Run { keys: RunKeys::Narrow(keys), values, bloom: bloom.into(), zones, file: Default::default() }
     }
 
@@ -808,21 +791,9 @@ impl Run {
         self
     }
 
-    /// A narrow run over sorted keys, with its zone map.
-    pub(super) fn narrow(keys: &[u128], values: Vec<f64>, codec: &KeyCodec) -> Run {
-        let mut zones = Vec::with_capacity(keys.len().div_ceil(ZONE) * codec.shifts.len());
-        extend_zones(&mut zones, codec, keys.iter().copied());
-        Run::new(RunKeys::Narrow(PackedKeys::from_sorted(keys.iter().copied())), values, zones)
-    }
-
     #[inline]
     pub(super) fn get(&self, key: Key<'_>) -> Option<f64> {
-        self.get_hashed(key, key_hash(key))
-    }
-
-    #[inline]
-    pub(super) fn get_hashed(&self, key: Key<'_>, hash: u64) -> Option<f64> {
-        self.get_probed(key, hash, true)
+        self.get_probed(key, key_hash(key), true)
     }
 
     /// `probe`: whether the run's own filter is asked first (not for a key
@@ -970,7 +941,7 @@ impl FilterBits {
 
     #[inline]
     pub(super) fn may_contain(&self, h: u64) -> bool {
-        let (base, masks) = bloom_block_of(self.len(), h);
+        let (base, masks) = bloom_block(self.len(), h);
         masks.iter().all(|&(w, m)| self.word(base + w) & m != 0)
     }
 
@@ -978,7 +949,7 @@ impl FilterBits {
     /// and a store, no read-modify-write).
     #[inline]
     fn insert(&self, h: u64) {
-        let (base, masks) = bloom_block_of(self.len(), h);
+        let (base, masks) = bloom_block(self.len(), h);
         for (w, m) in masks {
             let word = &self.0[base + w];
             word.store(word.load(std::sync::atomic::Ordering::Relaxed) | m, std::sync::atomic::Ordering::Relaxed);
@@ -1051,7 +1022,7 @@ impl KeyFilter {
     pub(super) fn prefetch(&self, h: u64) {
         #[cfg(target_arch = "x86_64")]
         if !self.bits.is_empty() {
-            let (base, _) = bloom_block_of(self.bits.len(), h);
+            let (base, _) = bloom_block(self.bits.len(), h);
             // SAFETY: `base` is a block of `bits`; a prefetch reads nothing.
             unsafe {
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(

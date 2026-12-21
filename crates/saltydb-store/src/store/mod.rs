@@ -39,7 +39,7 @@ pub struct CellStore {
     /// Shared with the copies of the store (a reader's snapshot) and
     /// copied by the first write after one was taken, as the string cells:
     /// a snapshot costs a few reference counts, whatever the store holds.
-    buffer: std::sync::Arc<Keys<f64>>,
+    buffer: std::sync::Arc<Keys>,
     /// Sorted runs, oldest first; newer ones take precedence.
     runs: Vec<std::sync::Arc<Run>>,
     /// Runs a merge job holds (see [`Self::merge_job`]).
@@ -237,7 +237,11 @@ impl OwnedKey {
 impl CellStore {
     pub fn new(arity: usize, initial_caps: &[usize]) -> Self {
         debug_assert_eq!(arity, initial_caps.len());
-        let codec = KeyCodec::for_capacities(initial_caps);
+        CellStore::with_codec(arity, KeyCodec::for_capacities(initial_caps))
+    }
+
+    /// An empty store with keys packed by `codec` (`None`: wide keys).
+    fn with_codec(arity: usize, codec: Option<KeyCodec>) -> Self {
         let narrow = codec.is_some();
         CellStore {
             arity,
@@ -259,21 +263,9 @@ impl CellStore {
     /// (A filter rebuild under way still collects the keys written from
     /// here on: what it installs then covers them.)
     pub fn emptied(&self) -> CellStore {
-        let narrow = self.codec.is_some();
-        CellStore {
-            arity: self.arity,
-            codec: self.codec.clone(),
-            filter: KeyFilter { rebuilding: self.filter.rebuilding, ..Default::default() },
-            buffer: std::sync::Arc::new(Keys::new(narrow)),
-            runs: Vec::new(),
-            in_flight: Vec::new(),
-            last_write: std::time::Instant::now(),
-            numeric: 0,
-            text: std::sync::Arc::new(TextKeys::new(narrow)),
-            interned: Interned::default(),
-            relayout: None,
-            widening: None,
-        }
+        let mut s = CellStore::with_codec(self.arity, self.codec.clone());
+        s.filter.rebuilding = self.filter.rebuilding;
+        s
     }
 
     /// A copy for an image (checkpoint, shard snapshot): a clone that keeps
@@ -388,12 +380,14 @@ impl CellStore {
     }
 
     /// How many runs an image can hold as frames: all of them, or none
-    /// (wide keys).
+    /// (wide keys). A store with packed keys holds only narrow runs, one
+    /// without only wide ones.
     pub fn image_runs(&self) -> usize {
-        if self.codec.is_none() || self.runs.iter().any(|r| !matches!(r.keys, RunKeys::Narrow(_))) {
-            0
-        } else {
+        debug_assert!(self.runs.iter().all(|r| matches!(r.keys, RunKeys::Narrow(_)) == self.codec.is_some()));
+        if self.codec.is_some() {
             self.runs.len()
+        } else {
+            0
         }
     }
 
@@ -501,65 +495,61 @@ impl CellStore {
 
     /// The frames of run `r` (see [`Self::image_runs`]), the first with the
     /// store's key filter if asked.
-    pub fn run_frames_at<E>(
+    fn run_frames_at<E>(
         &self,
         r: usize,
         with_filter: bool,
         mut f: impl FnMut(RunFrame) -> Result<(), E>,
     ) -> Result<(), E> {
         let codec = self.codec.as_ref().expect("narrow store");
-        let bits = codec.bits.clone();
         let arity = codec.shifts.len();
-        {
-            let run = &self.runs[r];
-            let RunKeys::Narrow(keys) = &run.keys else { unreachable!("checked") };
-            let vals = &run.values;
-            let nblocks = keys.fences.len();
-            let mut b0 = 0;
-            while b0 < nblocks {
-                let b1 = (b0 + FRAME_BLOCKS).min(nblocks);
-                let kw0 = (keys.starts[b0] / 64) as usize;
-                let kw1 = if b1 < nblocks { (keys.starts[b1] / 64) as usize } else { keys.words.len() };
-                // Packed value blocks index the words, raw ones the raw values;
-                // both advance with the blocks.
-                let first_from = |from: usize, raw: bool| -> Option<u64> {
-                    vals.blocks[from..].iter().find(|b| (b.width == RAW) == raw).map(|b| b.start)
-                };
-                let vw0 = first_from(b0, false).unwrap_or(vals.words.len() as u64 * 64) / 64;
-                let vw1 = first_from(b1, false).unwrap_or(vals.words.len() as u64 * 64) / 64;
-                let rw0 = first_from(b0, true).unwrap_or(vals.raw.len() as u64);
-                let rw1 = first_from(b1, true).unwrap_or(vals.raw.len() as u64);
-                let nkeys = (b1 * BLOCK).min(keys.len()) - b0 * BLOCK;
-                f(RunFrame {
-                    bits: bits.clone(),
-                    layout: codec.layout_id(),
-                    live: self.numeric as u64,
-                    run: r as u32,
-                    runs: self.runs.len() as u32,
-                    first_block: b0 as u32,
-                    nkeys: nkeys as u32,
-                    fences: keys.fences[b0..b1].to_vec(),
-                    widths: keys.widths[b0..b1].to_vec(),
-                    key_starts: keys.starts[b0..b1].iter().map(|s| s - kw0 as u64 * 64).collect(),
-                    key_words: keys.words[kw0..kw1].to_vec(),
-                    vblocks: vals.blocks[b0..b1]
-                        .iter()
-                        .map(|b| {
-                            (b.base, b.scale, b.width, if b.width == RAW { b.start - rw0 } else { b.start - vw0 * 64 })
-                        })
-                        .collect(),
-                    value_words: vals.words[vw0 as usize..vw1 as usize].to_vec(),
-                    raw: vals.raw[rw0 as usize..rw1 as usize].to_vec(),
-                    zones: run.zones
-                        [b0 / (ZONE / BLOCK) * arity..(b1.div_ceil(ZONE / BLOCK) * arity).min(run.zones.len())]
-                        .to_vec(),
-                    bloom: if b0 == 0 { run.bloom.to_vec() } else { Vec::new() },
-                    filter: if b0 == 0 && with_filter { self.filter.bits.to_vec() } else { Vec::new() },
-                    filter_keys: if b0 == 0 && with_filter { self.filter.inserted as u64 } else { 0 },
-                    file: 0,
-                })?;
-                b0 = b1;
-            }
+        let run = &self.runs[r];
+        let RunKeys::Narrow(keys) = &run.keys else { unreachable!("a store with a codec holds narrow runs") };
+        let vals = &run.values;
+        let nblocks = keys.fences.len();
+        let mut b0 = 0;
+        while b0 < nblocks {
+            let b1 = (b0 + FRAME_BLOCKS).min(nblocks);
+            let kw0 = (keys.starts[b0] / 64) as usize;
+            let kw1 = if b1 < nblocks { (keys.starts[b1] / 64) as usize } else { keys.words.len() };
+            // Packed value blocks index the words, raw ones the raw values;
+            // both advance with the blocks.
+            let first_from = |from: usize, raw: bool| -> Option<u64> {
+                vals.blocks[from..].iter().find(|b| (b.width == RAW) == raw).map(|b| b.start)
+            };
+            let vw0 = first_from(b0, false).unwrap_or(vals.words.len() as u64 * 64) / 64;
+            let vw1 = first_from(b1, false).unwrap_or(vals.words.len() as u64 * 64) / 64;
+            let rw0 = first_from(b0, true).unwrap_or(vals.raw.len() as u64);
+            let rw1 = first_from(b1, true).unwrap_or(vals.raw.len() as u64);
+            let nkeys = (b1 * BLOCK).min(keys.len()) - b0 * BLOCK;
+            f(RunFrame {
+                bits: codec.bits.clone(),
+                layout: codec.layout_id(),
+                live: self.numeric as u64,
+                run: r as u32,
+                runs: self.runs.len() as u32,
+                first_block: b0 as u32,
+                nkeys: nkeys as u32,
+                fences: keys.fences[b0..b1].to_vec(),
+                widths: keys.widths[b0..b1].to_vec(),
+                key_starts: keys.starts[b0..b1].iter().map(|s| s - kw0 as u64 * 64).collect(),
+                key_words: keys.words[kw0..kw1].to_vec(),
+                vblocks: vals.blocks[b0..b1]
+                    .iter()
+                    .map(|b| {
+                        (b.base, b.scale, b.width, if b.width == RAW { b.start - rw0 } else { b.start - vw0 * 64 })
+                    })
+                    .collect(),
+                value_words: vals.words[vw0 as usize..vw1 as usize].to_vec(),
+                raw: vals.raw[rw0 as usize..rw1 as usize].to_vec(),
+                zones: run.zones[b0 / (ZONE / BLOCK) * arity..(b1.div_ceil(ZONE / BLOCK) * arity).min(run.zones.len())]
+                    .to_vec(),
+                bloom: if b0 == 0 { run.bloom.to_vec() } else { Vec::new() },
+                filter: if b0 == 0 && with_filter { self.filter.bits.to_vec() } else { Vec::new() },
+                filter_keys: if b0 == 0 && with_filter { self.filter.inserted as u64 } else { 0 },
+                file: 0,
+            })?;
+            b0 = b1;
         }
         Ok(())
     }
@@ -613,10 +603,7 @@ impl CellStore {
     /// The positions from the most significant bits of the packed keys
     /// down: the order cells are sorted in (`None` without packed keys).
     pub fn significance(&self) -> Option<Vec<usize>> {
-        let codec = self.codec.as_ref()?;
-        let mut order: Vec<usize> = (0..self.arity).collect();
-        order.sort_by_key(|&p| std::cmp::Reverse(codec.shifts[p]));
-        Some(order)
+        self.codec.as_ref().map(KeyCodec::significance)
     }
 
     /// Cells of the runs a scan of `region` (sorted ids per position, or
@@ -746,12 +733,7 @@ impl CellStore {
             if !(r == 0 && !self.filter.bits.is_empty()) && !bloom_may_contain(&run.bloom, hash) {
                 continue;
             }
-            let RunKeys::Narrow(keys) = &run.keys else {
-                if let Some(v) = run.get(key) {
-                    return v;
-                }
-                continue;
-            };
+            let RunKeys::Narrow(keys) = &run.keys else { unreachable!("a store with a codec holds narrow runs") };
             let len = keys.len();
             if len == 0 {
                 continue;
@@ -824,11 +806,7 @@ impl CellStore {
             }
             self.filter.insert(key_hash(key));
         }
-        match (old != 0.0, value != 0.0) {
-            (false, true) => self.numeric += 1,
-            (true, false) => self.numeric -= 1,
-            _ => {}
-        }
+        self.count_change(old, value);
         // A removal must mask older layers; with none, the entry can go.
         let older = !self.runs.is_empty();
         match (std::sync::Arc::make_mut(&mut self.buffer), key) {
@@ -849,6 +827,16 @@ impl CellStore {
             _ => unreachable!("codec/keys mismatch"),
         }
         old
+    }
+
+    /// Counts a cell whose value goes from `old` to `new` (zero: no cell).
+    #[inline]
+    fn count_change(&mut self, old: f64, new: f64) {
+        match (old != 0.0, new != 0.0) {
+            (false, true) => self.numeric += 1,
+            (true, false) => self.numeric -= 1,
+            _ => {}
+        }
     }
 
     /// Writes many numbers at once (a load, a large transaction): the cells
@@ -912,28 +900,25 @@ impl CellStore {
             }
             let old = if empty { 0.0 } else { self.lookup(Key::Narrow(*k)).unwrap_or(0.0) };
             olds[*i as usize] = old;
-            let value = cells[*i as usize].1;
-            match (old != 0.0, value != 0.0) {
-                (false, true) => self.numeric += 1,
-                (true, false) => self.numeric -= 1,
-                _ => {}
-            }
+            self.count_change(old, cells[*i as usize].1);
             self.filter.insert(key_hash(Key::Narrow(*k)));
         }
-        // (Zeros mask older runs; with none they are left out.)
+        // (Zeros mask older runs; with none they are left out. The run is
+        // then the oldest: no Bloom filter, see `Run::without_bloom`.)
         let run = if prepared.zeros && self.runs.is_empty() {
-            let mut run = RunBuilder::with_capacity(prepared.codec, prepared.last.len());
+            let mut run = RunBuilder::with_capacity(prepared.codec, prepared.last.len()).oldest();
             for (k, i) in &prepared.last {
                 if cells[*i as usize].1 != 0.0 {
                     run.push(*k, cells[*i as usize].1);
                 }
             }
             run.finish()
+        } else if self.runs.is_empty() {
+            prepared.run.without_bloom()
         } else {
             prepared.run
         };
         if !run.is_empty() {
-            let run = if self.runs.is_empty() { run.without_bloom() } else { run };
             self.runs.push(std::sync::Arc::new(run));
         }
         Some(olds)
@@ -942,25 +927,15 @@ impl CellStore {
     /// Stores a string; `""` removes the cell.
     pub fn set_text(&mut self, coords: &[ElementId], value: &str) {
         self.ensure_fits(coords);
-        let remove = value.is_empty();
-        match (std::sync::Arc::make_mut(&mut self.text), &self.codec) {
-            (TextKeys::Narrow(m), Some(c)) => {
-                let k = c.encode(coords);
-                if remove {
-                    m.remove(&k);
-                } else {
-                    m.insert(k, self.interned.text(value));
-                }
-            }
-            (TextKeys::Wide(m), _) => {
-                if remove {
-                    m.remove(coords);
-                } else {
-                    m.insert(coords.into(), self.interned.text(value));
-                }
-            }
-            _ => unreachable!("codec/keys mismatch"),
+        if !value.is_empty() {
+            let v = self.interned.text(value);
+            return self.insert_text_unchecked(coords, v);
         }
+        match (std::sync::Arc::make_mut(&mut self.text), &self.codec) {
+            (TextKeys::Narrow(m), Some(c)) => m.remove(&c.encode(coords)),
+            (TextKeys::Wide(m), _) => m.remove(coords),
+            _ => unreachable!("codec/keys mismatch"),
+        };
     }
 
     /// Visits every numeric cell in encoded form (any order).
@@ -998,17 +973,10 @@ impl CellStore {
     /// ids allowed, or `None` for any). Runs are searched by key range,
     /// dimension by dimension from the most significant, instead of scanned.
     pub fn for_each_number_in(&self, region: &[Option<Vec<ElementId>>], mut f: impl FnMut(&[ElementId], f64)) {
-        let inside = |k: &[ElementId]| {
-            k.iter().zip(region).all(|(e, r)| r.as_ref().is_none_or(|ids| ids.binary_search(e).is_ok()))
-        };
-        let Some(codec) = self.codec.as_ref().filter(|_| region.iter().any(Option::is_some)) else {
-            return self.for_each_number(|k, v| {
-                if inside(k) {
-                    f(k, v)
-                }
-            });
-        };
-        let _ = codec;
+        if region.iter().all(Option::is_none) {
+            return self.for_each_number(f);
+        }
+        // (Wide keys: one task, every cell tested.)
         for task in self.scan_tasks(1, region) {
             self.scan_task(task, region, &mut f);
         }
@@ -1029,11 +997,9 @@ impl CellStore {
         // as the combinations of their ids stay few: each combination is a
         // key range of its own (a region pinning year, period and entity is
         // a short stretch of the runs, however large they are).
-        let mut order: Vec<usize> = (0..self.arity).collect();
-        order.sort_by_key(|&p| std::cmp::Reverse(codec.shifts[p]));
         let mut lead: Vec<(usize, &[ElementId])> = Vec::new();
         let mut combos = 1usize;
-        for &p in &order {
+        for p in codec.significance() {
             let Some(ids) = region.get(p).and_then(Option::as_ref) else { break };
             // (A position that would take the combinations past the limit
             // is not taken: it would not narrow, and the one above it then
@@ -1184,12 +1150,10 @@ impl CellStore {
                 return;
             }
         };
-        // Positions from the most significant bits down.
-        let mut order: Vec<usize> = (0..self.arity).collect();
-        order.sort_by_key(|&p| std::cmp::Reverse(codec.shifts[p]));
+        let order = codec.significance();
         {
             let run = &self.runs[r];
-            let RunKeys::Narrow(keys) = &run.keys else { return };
+            let RunKeys::Narrow(keys) = &run.keys else { unreachable!("a store with a codec holds narrow runs") };
             debug_assert!(hi <= keys.len());
             let newer = &self.runs[r + 1..];
             // Cells superseded by a newer run: keys are visited in ascending
@@ -1302,10 +1266,8 @@ impl CellStore {
     /// without the store's lock; `None` when nothing is due or a job is
     /// already out.
     pub fn merge_job(&mut self, idle: bool) -> Option<MergeJob> {
-        if idle && self.buffer.len() >= IDLE_FREEZE_CELLS {
+        if self.buffer.len() >= if idle { IDLE_FREEZE_CELLS } else { BUFFER_CELLS } {
             self.freeze();
-        } else {
-            self.freeze_full();
         }
         let take = self.merge_plan(idle);
         self.job_of(take)
@@ -1317,9 +1279,13 @@ impl CellStore {
         if !self.buffer.is_empty() {
             self.freeze();
         }
-        let avail =
-            self.runs.iter().rev().take_while(|r| !self.in_flight.iter().any(|f| std::sync::Arc::ptr_eq(f, r))).count();
+        let avail = self.available_runs();
         self.job_of(if avail < 2 { 0 } else { avail })
+    }
+
+    /// How many of the newest runs no merge job in flight holds.
+    fn available_runs(&self) -> usize {
+        self.runs.iter().rev().take_while(|r| !self.in_flight.iter().any(|f| std::sync::Arc::ptr_eq(f, r))).count()
     }
 
     /// Whether a merge job holds runs (a worker is merging them).
@@ -1380,24 +1346,26 @@ impl CellStore {
                 let mut v: Vec<(u128, f64)> = m.into_iter().collect();
                 v.sort_unstable_by_key(|(k, _)| *k);
                 let mut b = RunBuilder::with_capacity(c.clone(), v.len());
+                // (The first run is the oldest: see `Run::without_bloom`.)
+                if self.runs.is_empty() {
+                    b = b.oldest();
+                }
                 for (k, x) in v {
                     b.push(k, x);
                 }
                 b.finish()
             }
             (Keys::Wide(m), _) => {
-                let mut v: Vec<(Box<[ElementId]>, f64)> = m.into_iter().collect();
-                v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                let mut flat = Vec::with_capacity(v.len() * self.arity);
-                for (k, _) in &v {
-                    flat.extend_from_slice(k);
+                let (mut ids, mut values) = (Vec::with_capacity(m.len() * self.arity), Vec::with_capacity(m.len()));
+                for (k, x) in m {
+                    ids.extend_from_slice(&k);
+                    values.push(x);
                 }
-                Run::new(RunKeys::Wide(self.arity, flat), v.iter().map(|(_, x)| *x).collect(), Vec::new())
+                wide_run_of(ids, values, self.arity)
             }
             _ => unreachable!("codec/keys mismatch"),
         };
         if !run.is_empty() {
-            let run = if self.runs.is_empty() && self.codec.is_some() { run.without_bloom() } else { run };
             self.runs.push(std::sync::Arc::new(run));
         }
     }
@@ -1407,8 +1375,7 @@ impl CellStore {
     /// while what merges into it is at least 1/MERGE_RATIO of its size, or
     /// while there are too many runs.
     fn merge_plan(&self, idle: bool) -> usize {
-        let avail =
-            self.runs.iter().rev().take_while(|r| !self.in_flight.iter().any(|f| std::sync::Arc::ptr_eq(f, r))).count();
+        let avail = self.available_runs();
         if idle {
             // Everything, unless the oldest run dwarfs the rest.
             let runs = &self.runs[self.runs.len() - avail..];
@@ -1465,27 +1432,33 @@ impl CellStore {
     /// (decoded coordinates), optionally under a new layout.
     fn collapse(&mut self, codec: Option<KeyCodec>, mut keep: impl FnMut(&[ElementId]) -> bool) {
         self.cancel_relayout();
-        let mut cells: Vec<(Box<[ElementId]>, f64)> = Vec::with_capacity(self.numeric);
-        self.for_each_number(|k, v| {
-            if keep(k) {
-                cells.push((k.into(), v));
-            }
-        });
         let narrow = codec.is_some();
         let run = match &codec {
             Some(c) => {
-                let mut v: Vec<(u128, f64)> = cells.iter().map(|(k, x)| (c.encode(k), *x)).collect();
+                let mut v: Vec<(u128, f64)> = Vec::with_capacity(self.numeric);
+                self.for_each_number(|k, x| {
+                    if keep(k) {
+                        v.push((c.encode(k), x));
+                    }
+                });
                 v.sort_unstable_by_key(|(k, _)| *k);
-                let keys: Vec<u128> = v.iter().map(|(k, _)| *k).collect();
-                Run::narrow(&keys, v.iter().map(|(_, x)| *x).collect(), c).without_bloom()
+                // (The one run is the oldest: see `Run::without_bloom`.)
+                let mut b = RunBuilder::with_capacity(c.clone(), v.len()).oldest();
+                for (k, x) in v {
+                    b.push(k, x);
+                }
+                b.finish()
             }
             None => {
-                cells.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                let mut flat = Vec::with_capacity(cells.len() * self.arity);
-                for (k, _) in &cells {
-                    flat.extend_from_slice(k);
-                }
-                Run::new(RunKeys::Wide(self.arity, flat), cells.iter().map(|(_, x)| *x).collect(), Vec::new())
+                let (mut ids, mut values) =
+                    (Vec::with_capacity(self.numeric * self.arity), Vec::with_capacity(self.numeric));
+                self.for_each_number(|k, x| {
+                    if keep(k) {
+                        ids.extend_from_slice(k);
+                        values.push(x);
+                    }
+                });
+                wide_run_of(ids, values, self.arity)
             }
         };
         self.numeric = run.len();
@@ -1502,12 +1475,12 @@ impl CellStore {
                 (TextKeys::Narrow(m), Some(c)) => {
                     for (k, v) in m.iter() {
                         c.decode(*k, &mut coords);
-                        self.insert_text_unchecked(&coords, v);
+                        self.insert_text_unchecked(&coords, v.clone());
                     }
                 }
                 (TextKeys::Wide(m), _) => {
                     for (k, v) in m.iter() {
-                        self.insert_text_unchecked(k, v);
+                        self.insert_text_unchecked(k, v.clone());
                     }
                 }
                 _ => unreachable!("codec/keys mismatch"),
@@ -1557,25 +1530,23 @@ impl CellStore {
             for (b, &c) in bits.iter_mut().zip(coords) {
                 if *b < 32 && (c >> *b) != 0 {
                     let target = if roomy { (c as usize + 1).saturating_mul(2) } else { c as usize + 1 };
-                    *b = (usize::BITS - (target.max(2) - 1).leading_zeros()) as u8;
+                    *b = bits_for(target) as u8;
                 }
             }
             bits
         };
         // (Without the room to grow, where the keys only fit that way.)
-        let total = |bits: &[u8]| bits.iter().map(|&b| b as u32).sum::<u32>();
         let mut bits = widened(true);
-        if total(&bits) > 128 {
+        if !fits_128(&bits) {
             bits = widened(false);
         }
-        let fits = total(&bits) <= 128;
-        let next = fits.then(|| KeyCodec::from_bits(&bits).with_layout(codec.layout.clone()));
         tracing::debug!(arity = self.arity, cells = self.numeric + self.text.len(), "repacking cell store");
-        if let Some(next) = &next {
-            self.widen(next);
-            return;
+        if fits_128(&bits) {
+            let next = KeyCodec::from_bits(&bits).with_layout(codec.layout.clone());
+            self.widen(&next);
+        } else {
+            self.collapse(None, |_| true);
         }
-        self.collapse(next, |_| true);
     }
 
     /// Packs the keys with wider fields (the same element order). A wider
@@ -1586,7 +1557,7 @@ impl CellStore {
     /// 100 bytes a cell in passing, under the write lock, whenever a
     /// dimension outgrew its bits).
     fn widen(&mut self, next: &KeyCodec) {
-        let Some(old) = self.codec.clone() else { return self.collapse(Some(next.clone()), |_| true) };
+        let old = self.codec.clone().expect("a store with packed keys");
         debug_assert_eq!(old.layout_id(), next.layout_id());
         self.cancel_relayout();
         let total = self.runs.iter().map(|r| r.len()).sum::<usize>() + self.buffer.len();
@@ -1607,19 +1578,7 @@ impl CellStore {
     /// `filter`, which covers the runs' keys and is given the recent ones.
     fn widen_recent(&mut self, old: &KeyCodec, next: &KeyCodec, mut filter: KeyFilter) {
         let mut fields = vec![0 as ElementId; self.arity];
-        if let Keys::Narrow(m) = std::sync::Arc::make_mut(&mut self.buffer) {
-            let entries = std::mem::take(m);
-            m.reserve(entries.len());
-            m.extend(entries.into_iter().map(|(k, v)| {
-                let k = widen_key(k, old, next, &mut fields);
-                filter.insert(key_hash(Key::Narrow(k)));
-                (k, v)
-            }));
-        }
-        if let TextKeys::Narrow(m) = &*self.text {
-            let wider = m.iter().map(|(k, v)| (widen_key(*k, old, next, &mut fields), v.clone())).collect();
-            self.text = std::sync::Arc::new(TextKeys::Narrow(wider));
-        }
+        self.rekey_recent(&mut filter, |k| widen_key(k, old, next, &mut fields));
         // (Keys are encoded anew, and the filter with them: the oldest run
         // has no Bloom filter of its own to answer reads meanwhile.)
         self.filter = filter;
@@ -1627,6 +1586,24 @@ impl CellStore {
         // (A job that was widening them ahead of need has nothing left to do.)
         if let Some(flag) = self.widening.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Puts the recent writes and the strings under new keys (`rekey` of
+    /// each packed key), each recent write's new key going in `filter`.
+    fn rekey_recent(&mut self, filter: &mut KeyFilter, mut rekey: impl FnMut(u128) -> u128) {
+        if let Keys::Narrow(m) = std::sync::Arc::make_mut(&mut self.buffer) {
+            let entries = std::mem::take(m);
+            m.reserve(entries.len());
+            m.extend(entries.into_iter().map(|(k, v)| {
+                let k = rekey(k);
+                filter.insert(key_hash(Key::Narrow(k)));
+                (k, v)
+            }));
+        }
+        if let TextKeys::Narrow(m) = &*self.text {
+            let rekeyed = m.iter().map(|(k, v)| (rekey(*k), v.clone())).collect();
+            self.text = std::sync::Arc::new(TextKeys::Narrow(rekeyed));
         }
     }
 
@@ -1643,14 +1620,14 @@ impl CellStore {
         let mut due = false;
         for (b, &cap) in bits.iter_mut().zip(caps) {
             if *b < 32 && cap.saturating_mul(4) > (1usize << *b).saturating_mul(3) {
-                let want = (usize::BITS - (cap.saturating_mul(2).max(2) - 1).leading_zeros()).min(32) as u8;
+                let want = bits_for(cap.saturating_mul(2)).min(32) as u8;
                 if want > *b {
                     *b = want;
                     due = true;
                 }
             }
         }
-        (due && bits.iter().map(|&b| u32::from(b)).sum::<u32>() <= 128).then_some(bits)
+        (due && fits_128(&bits)).then_some(bits)
     }
 
     /// Whether [`Self::widen_job`] has work for dimensions of `caps` ids.
@@ -1658,12 +1635,11 @@ impl CellStore {
         self.widening.is_none()
             && self.relayout.is_none()
             && self.numeric >= min_cells
-            && self.image_runs() == self.runs.len()
             && self.bits_ahead(caps).is_some()
     }
 
     /// Work to pack the keys with wider fields before a dimension outgrows
-    /// them, done without the store's lock: [`WidenJob::run`], then
+    /// them, done without the store's lock: [`RekeyJob::run`], then
     /// [`Self::complete_widen`]. A field that overflows is widened where
     /// the write that overflows it stands, with every run written again
     /// under the store's write lock: 77 ns a cell, minutes for a cube of
@@ -1672,7 +1648,7 @@ impl CellStore {
     /// given a wider one here, while it is read and written as before.
     /// `None` when no field is that full, the store is small, or a job
     /// that changes the keys is already out.
-    pub fn widen_job(&mut self, caps: &[usize], min_cells: usize) -> Option<WidenJob> {
+    pub fn widen_job(&mut self, caps: &[usize], min_cells: usize) -> Option<RekeyJob> {
         if !self.widen_due(caps, min_cells) {
             return None;
         }
@@ -1680,7 +1656,7 @@ impl CellStore {
         let to = KeyCodec::from_bits(&self.bits_ahead(caps)?).with_layout(from.layout.clone());
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.widening = Some(cancelled.clone());
-        Some(WidenJob { runs: self.runs.clone(), from, to, cancelled })
+        Some(RekeyJob { runs: self.runs.clone(), from, to, relayout: false, cancelled })
     }
 
     /// Installs the runs a widening job wrote: the runs made since (the
@@ -1688,17 +1664,13 @@ impl CellStore {
     /// are the recent writes and the strings. `false`, and nothing changes,
     /// when the key layout changed since the job was taken or the runs made
     /// since are too many to write again under the lock.
-    pub fn complete_widen(&mut self, job: WidenJob, built: Option<Widened>) -> bool {
+    pub fn complete_widen(&mut self, job: RekeyJob, built: Option<Rekeyed>) -> bool {
         let ours = self.widening.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &job.cancelled));
         if ours {
             self.widening = None;
         }
-        let Some(Widened { runs: built, mut filter }) = built else { return false };
-        if !ours
-            || self.codec.as_ref() != Some(&job.from)
-            || built.len() != job.runs.len()
-            || self.image_runs() != self.runs.len()
-        {
+        let Some(Rekeyed { runs: built, mut filter }) = built else { return false };
+        if !ours || self.codec.as_ref() != Some(&job.from) || built.len() != job.runs.len() {
             return false;
         }
         let of_job = |r: &std::sync::Arc<Run>| job.runs.iter().position(|j| std::sync::Arc::ptr_eq(j, r));
@@ -1735,17 +1707,13 @@ impl CellStore {
 
     /// Work to store the keys under a new element order (per position, the
     /// element id of each ordinal; empty: element ids as they are), done
-    /// without the store's lock: [`RelayoutJob::run`], then
+    /// without the store's lock: [`RekeyJob::run`], then
     /// [`Self::complete_relayout`]. `None` when the store cannot take one
     /// now: wide keys, a job already out, merges in flight, or tables
     /// that are not permutations or do not fit the key.
-    pub fn relayout_job(&mut self, tables: Vec<Vec<ElementId>>) -> Option<RelayoutJob> {
+    pub fn relayout_job(&mut self, tables: Vec<Vec<ElementId>>) -> Option<RekeyJob> {
         let from = self.codec.clone()?;
-        if self.relayout.is_some()
-            || !self.in_flight.is_empty()
-            || self.image_runs() != self.runs.len()
-            || tables.len() != self.arity
-        {
+        if self.relayout.is_some() || !self.in_flight.is_empty() || tables.len() != self.arity {
             return None;
         }
         let layout = Layout::from_tables(tables)?;
@@ -1763,20 +1731,17 @@ impl CellStore {
         for (p, (b, t)) in bits.iter_mut().zip(layout.tables()).enumerate() {
             match &held {
                 Some(held) if !t.is_empty() => *b = tight_bits(t.len().max(held[p] as usize + 1)),
-                _ => {
-                    while *b < 32 && t.len() > 1usize << *b {
-                        *b += 1;
-                    }
-                }
+                _ if *b < 32 && t.len() > 1usize << *b => *b = bits_for(t.len()).min(32) as u8,
+                _ => {}
             }
         }
-        if bits.iter().map(|&b| b as u32).sum::<u32>() > 128 {
+        if !fits_128(&bits) {
             return None;
         }
         let to = KeyCodec::from_bits(&bits).with_layout(Some(layout));
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.relayout = Some(cancelled.clone());
-        Some(RelayoutJob { runs: self.runs.clone(), from, to, cancelled })
+        Some(RekeyJob { runs: self.runs.clone(), from, to, relayout: true, cancelled })
     }
 
     /// The largest element id each position holds in the runs, from their
@@ -1808,7 +1773,7 @@ impl CellStore {
     /// Installs the run a relayout built: the recent writes and the strings
     /// are re-keyed here (they are few). `false`, and nothing changes, when
     /// the store's runs or key layout changed since the job was taken.
-    pub fn complete_relayout(&mut self, job: RelayoutJob, built: Option<Relaid>) -> bool {
+    pub fn complete_relayout(&mut self, job: RekeyJob, built: Option<Rekeyed>) -> bool {
         let ours = self.relayout.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &job.cancelled));
         if ours {
             self.relayout = None;
@@ -1827,40 +1792,19 @@ impl CellStore {
             job.from.decode(k, coords);
             job.to.fits(coords)
         };
-        let buffered = match &*self.buffer {
-            Keys::Narrow(m) => m.keys().all(|k| fits(*k, &mut coords)),
-            Keys::Wide(_) => false,
+        let (Keys::Narrow(buffer), TextKeys::Narrow(text)) = (&*self.buffer, &*self.text) else {
+            unreachable!("a store with a codec holds narrow keys")
         };
-        let texts = match &*self.text {
-            TextKeys::Narrow(m) => m.iter().all(|(k, _)| fits(*k, &mut coords)),
-            TextKeys::Wide(_) => false,
-        };
-        if !buffered || !texts {
+        if !buffer.keys().all(|k| fits(*k, &mut coords)) || !text.iter().all(|(k, _)| fits(*k, &mut coords)) {
             return false;
         }
-        let mut filter = built.filter;
-        if let Keys::Narrow(m) = std::sync::Arc::make_mut(&mut self.buffer) {
-            let old = std::mem::take(m);
-            m.reserve(old.len());
-            for (k, v) in old {
-                job.from.decode(k, &mut coords);
-                let k = job.to.encode(&coords);
-                filter.insert(key_hash(Key::Narrow(k)));
-                m.insert(k, v);
-            }
-        }
-        if let TextKeys::Narrow(m) = &*self.text {
-            let renumbered = m
-                .iter()
-                .map(|(k, v)| {
-                    job.from.decode(*k, &mut coords);
-                    (job.to.encode(&coords), v.clone())
-                })
-                .collect();
-            self.text = std::sync::Arc::new(TextKeys::Narrow(renumbered));
-        }
+        let Rekeyed { runs, mut filter } = built;
+        self.rekey_recent(&mut filter, |k| {
+            job.from.decode(k, &mut coords);
+            job.to.encode(&coords)
+        });
         self.codec = Some(job.to);
-        self.runs = built.run.into_iter().collect();
+        self.runs = runs;
         self.filter = filter;
         true
     }
@@ -1870,16 +1814,13 @@ impl CellStore {
         self.relayout.is_some()
     }
 
-    fn insert_text_unchecked(&mut self, coords: &[ElementId], v: &std::sync::Arc<str>) {
+    /// Stores a string at coordinates the keys hold.
+    fn insert_text_unchecked(&mut self, coords: &[ElementId], v: std::sync::Arc<str>) {
         match (std::sync::Arc::make_mut(&mut self.text), &self.codec) {
-            (TextKeys::Narrow(m), Some(c)) => {
-                m.insert(c.encode(coords), v.clone());
-            }
-            (TextKeys::Wide(m), _) => {
-                m.insert(coords.into(), v.clone());
-            }
-            _ => unreachable!(),
-        }
+            (TextKeys::Narrow(m), Some(c)) => m.insert(c.encode(coords), v),
+            (TextKeys::Wide(m), _) => m.insert(coords.into(), v),
+            _ => unreachable!("codec/keys mismatch"),
+        };
     }
 }
 

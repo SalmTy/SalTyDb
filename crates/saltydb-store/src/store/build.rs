@@ -47,19 +47,17 @@ impl RunFrame {
     /// more keys than blocks, its checksum right, ended the server reading
     /// a block past the last.)
     pub fn check(&self) -> crate::Result<()> {
-        let blocks = (self.nkeys as usize).div_ceil(BLOCK);
-        let fits = self.fences.len() == blocks
-            && self.widths.len() == blocks
-            && self.key_starts.len() == blocks
-            && self.vblocks.len() == blocks
-            && self.widths.iter().all(|&w| w <= 128)
+        let fits = blocks_fit(
+            self.nkeys as usize,
+            [self.fences.len(), self.widths.len(), self.key_starts.len(), self.vblocks.len()],
+            self.bloom.len(),
+        ) && self.widths.iter().all(|&w| w <= 128)
             && self
                 .vblocks
                 .iter()
                 .all(|&(_, scale, width, _)| width == RAW || (width <= 64 && (scale as usize) < POW10.len()))
             && self.bits.iter().all(|&b| b <= 32)
-            && self.bits.iter().map(|&b| u32::from(b)).sum::<u32>() <= 128
-            && self.bloom.len().is_multiple_of(BLOOM_BLOCK_WORDS);
+            && fits_128(&self.bits);
         if fits {
             Ok(())
         } else {
@@ -72,19 +70,33 @@ impl RunFrame {
     pub fn for_each_cell(
         &self,
         layout: Option<&std::sync::Arc<Layout>>,
-        mut f: impl FnMut(&[ElementId], f64),
+        f: impl FnMut(&[ElementId], f64),
     ) -> crate::Result<()> {
         self.check()?;
         let codec = stored_codec(&self.bits, self.layout, layout)?;
         let (mut keys, mut values) = (PackedKeys::default(), PackedValues::default());
         keys.append_frame(self);
         values.append_frame(self);
-        let mut coords = vec![0; codec.shifts.len()];
-        for i in 0..keys.len() {
-            codec.decode(keys.get(i), &mut coords);
-            f(&coords, values.get(i));
-        }
+        each_cell(&keys, &values, &codec, f);
         Ok(())
+    }
+}
+
+/// Whether a run's arrays have the lengths `nkeys` keys take: a key fence,
+/// width and start and a value block for each 128 keys (the last one
+/// short), and a Bloom filter of whole blocks. (Lengths only: the pages of
+/// a mapped run file are not read.)
+fn blocks_fit(nkeys: usize, per_block: [usize; 4], bloom: usize) -> bool {
+    let blocks = nkeys.div_ceil(BLOCK);
+    per_block.iter().all(|&n| n == blocks) && bloom.is_multiple_of(BLOOM_BLOCK_WORDS)
+}
+
+/// Visits the cells of a run's keys and values in key order.
+fn each_cell(keys: &PackedKeys, values: &PackedValues, codec: &KeyCodec, mut f: impl FnMut(&[ElementId], f64)) {
+    let mut coords = vec![0; codec.shifts.len()];
+    for i in 0..keys.len() {
+        codec.decode(keys.get(i), &mut coords);
+        f(&coords, values.get(i));
     }
 }
 
@@ -187,13 +199,11 @@ pub fn open_run_file(path: &std::path::Path) -> crate::Result<RunFile> {
         };
         let zones: Buf<u32> = section(&map, table[7])?;
         let bloom: Buf<u64> = section(&map, table[8])?;
-        let blocks = nkeys.div_ceil(BLOCK);
-        let sized = keys.fences.len() == blocks
-            && keys.widths.len() == blocks
-            && keys.starts.len() == blocks
-            && values.blocks.len() == blocks
-            && zones.len() == nkeys.div_ceil(ZONE) * bits.len() * 2
-            && bloom.len().is_multiple_of(BLOOM_BLOCK_WORDS);
+        let sized = blocks_fit(
+            nkeys,
+            [keys.fences.len(), keys.widths.len(), keys.starts.len(), values.blocks.len()],
+            bloom.len(),
+        ) && zones.len() == nkeys.div_ceil(ZONE) * bits.len() * 2;
         sized.then(|| RunFile {
             bits: bits.clone(),
             layout,
@@ -497,6 +507,16 @@ where
     Run::new(RunKeys::Wide(arity, ids), values, Vec::new())
 }
 
+/// [`wide_run`] with places in four bytes where they fit (past 2^32 cells
+/// a place in four bytes wrapped and the cells after were lost).
+pub(super) fn wide_run_of(ids: Vec<ElementId>, values: Vec<f64>, arity: usize) -> Run {
+    if u32::try_from(values.len()).is_ok() {
+        wide_run::<u32>(ids, values, arity)
+    } else {
+        wide_run::<usize>(ids, values, arity)
+    }
+}
+
 /// How many times a loader of this process was told how many cells come
 /// (tests).
 static LOADERS_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -524,9 +544,9 @@ pub struct Loader {
     pub(super) wide_values: Vec<f64>,
     /// Cells outside the layout (written normally at the end).
     pub(super) misfits: Vec<(Box<[ElementId]>, f64)>,
-    /// Runs loaded from frames (oldest first), and the store's live cell
-    /// count they came with.
-    pub(super) loaded: Vec<(PackedKeys, PackedValues, Vec<(ElementId, ElementId)>, Buf<u64>, u64)>,
+    /// Runs loaded from frames or run files (oldest first), and the
+    /// store's live cell count they came with.
+    pub(super) loaded: Vec<LoadedRun>,
     /// The store's key filter as the frames carried it.
     pub(super) loaded_filter: Option<KeyFilter>,
     pub(super) loaded_live: Option<u64>,
@@ -535,6 +555,17 @@ pub struct Loader {
     /// How many numeric cells are still to be pushed, as far as the source
     /// said ([`Self::expect_numbers`]; 0: not said).
     pub(super) expected: usize,
+}
+
+/// A run as an image gave it: its packed arrays, zone map and Bloom filter,
+/// and the run file it was mapped from (0: none).
+#[derive(Default)]
+pub(super) struct LoadedRun {
+    keys: PackedKeys,
+    values: PackedValues,
+    zones: Vec<(ElementId, ElementId)>,
+    bloom: Buf<u64>,
+    file: u64,
 }
 
 impl Loader {
@@ -561,15 +592,30 @@ impl Loader {
         Ok(false)
     }
 
+    /// The loaded run numbered `run`, of a store of `live` stored cells.
     /// Runs come oldest first, each after the one before: a run numbered
     /// past the next is damage, refused (room was made for as many runs as
     /// its number said: a bit flipped in it under a right checksum asked
     /// for 40 GB and ended the process).
-    fn next_run(&self, run: u32) -> crate::Result<()> {
-        if run as usize > self.loaded.len() {
+    fn slot(&mut self, run: u32, live: u64) -> crate::Result<&mut LoadedRun> {
+        let run = run as usize;
+        if run > self.loaded.len() {
             return Err(crate::Error::Stored(format!("sorted run {run} out of order")));
         }
-        Ok(())
+        self.loaded_live = Some(live);
+        if run == self.loaded.len() {
+            self.loaded.push(LoadedRun::default());
+        }
+        Ok(&mut self.loaded[run])
+    }
+
+    /// A cell of a run decoded (a zero: a removal).
+    fn push_cell(&mut self, coords: &[ElementId], value: f64) {
+        if value == 0.0 {
+            self.push_removal(coords)
+        } else {
+            self.push_number(coords, value)
+        }
     }
 
     /// The element order the runs that follow are stored under (an image
@@ -585,22 +631,10 @@ impl Loader {
         if !self.takes_layout(&f.bits, f.layout)? {
             // Another layout: decode the cells and store them normally.
             let codec = stored_codec(&f.bits, f.layout, self.layout.as_ref())?;
-            let mut coords = vec![0; codec.shifts.len()];
-            for i in 0..f.keys.len() {
-                codec.decode(f.keys.get(i), &mut coords);
-                match f.values.get(i) {
-                    0.0 => self.push_removal(&coords),
-                    v => self.push_number(&coords, v),
-                }
-            }
+            each_cell(&f.keys, &f.values, &codec, |k, v| self.push_cell(k, v));
             return Ok(());
         }
-        self.next_run(run)?;
-        self.loaded_live = Some(live);
-        while self.loaded.len() <= run as usize {
-            self.loaded.push((PackedKeys::default(), PackedValues::default(), Vec::new(), Buf::default(), 0));
-        }
-        self.loaded[run as usize] = (f.keys, f.values, f.zones, f.bloom, file);
+        *self.slot(run, live)? = LoadedRun { keys: f.keys, values: f.values, zones: f.zones, bloom: f.bloom, file };
         Ok(())
     }
 
@@ -612,29 +646,18 @@ impl Loader {
         if !self.takes_layout(&f.bits, f.layout)? {
             // Another layout: decode the frame's cells and store them normally.
             let layout = self.layout.clone();
-            return f.for_each_cell(layout.as_ref(), |k, v| {
-                if v == 0.0 {
-                    self.push_removal(k)
-                } else {
-                    self.push_number(k, v)
-                }
-            });
+            return f.for_each_cell(layout.as_ref(), |k, v| self.push_cell(k, v));
         }
-        self.next_run(f.run)?;
-        self.loaded_live = Some(f.live);
-        while self.loaded.len() <= f.run as usize {
-            self.loaded.push((PackedKeys::default(), PackedValues::default(), Vec::new(), Buf::default(), 0));
+        let slot = self.slot(f.run, f.live)?;
+        slot.keys.append_frame(&f);
+        slot.values.append_frame(&f);
+        slot.zones.extend_from_slice(&f.zones);
+        slot.file = f.file;
+        if !f.bloom.is_empty() {
+            slot.bloom = f.bloom.into();
         }
         if !f.filter.is_empty() {
-            self.loaded_filter = Some(KeyFilter::new(f.filter.clone(), f.filter_keys as usize));
-        }
-        let (keys, values, zones, bloom, file) = &mut self.loaded[f.run as usize];
-        keys.append_frame(&f);
-        values.append_frame(&f);
-        zones.extend_from_slice(&f.zones);
-        *file = f.file;
-        if !f.bloom.is_empty() {
-            *bloom = f.bloom.into();
+            self.loaded_filter = Some(KeyFilter::new(f.filter, f.filter_keys as usize));
         }
         Ok(())
     }
@@ -747,7 +770,7 @@ impl Loader {
             }
             // Loaded runs (oldest first), then the built ones (newer).
             let codec = self.store.codec.clone().expect("narrow store");
-            let total: usize = self.loaded.iter().map(|(k, ..)| k.len()).sum::<usize>()
+            let total: usize = self.loaded.iter().map(|r| r.keys.len()).sum::<usize>()
                 + self.built.iter().map(Run::len).sum::<usize>();
             // The frames' filter covers every key they and the cells after
             // them hold; without one, build it with the runs' indexes.
@@ -756,7 +779,7 @@ impl Loader {
                 Some(f) => f,
                 None => KeyFilter::build(total, std::iter::empty()),
             };
-            for (mut keys, mut values, mut zones, bloom, file) in std::mem::take(&mut self.loaded) {
+            for LoadedRun { mut keys, mut values, mut zones, bloom, file } in std::mem::take(&mut self.loaded) {
                 if keys.is_empty() {
                     continue;
                 }
@@ -802,24 +825,13 @@ impl Loader {
             // may mask or remove run cells).
             self.store.numeric += self.loaded_live.map_or(built, |l| l as usize);
             self.store.filter = filter;
-            for (k, v) in std::mem::take(&mut self.misfits) {
-                self.store.set_number(&k, v);
-            }
-            return self.store;
-        }
-        let run = {
+        } else {
             let (ids, values) = (std::mem::take(&mut self.wide), std::mem::take(&mut self.wide_values));
-            // (Places in four bytes where they fit: past 2^32 cells a place
-            // in four bytes wrapped and the cells after were lost.)
-            if u32::try_from(values.len()).is_ok() {
-                wide_run::<u32>(ids, values, self.store.arity)
-            } else {
-                wide_run::<usize>(ids, values, self.store.arity)
+            let run = wide_run_of(ids, values, self.store.arity);
+            self.store.numeric += run.len();
+            if !run.is_empty() {
+                self.store.runs.insert(0, std::sync::Arc::new(run));
             }
-        };
-        self.store.numeric += run.len();
-        if !run.is_empty() {
-            self.store.runs.insert(0, std::sync::Arc::new(run));
         }
         for (k, v) in std::mem::take(&mut self.misfits) {
             self.store.set_number(&k, v);

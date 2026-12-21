@@ -445,35 +445,8 @@ impl<'a> StoreView<'a> {
     }
 
     /// Visits every numeric cell stored as of the view's version.
-    pub fn for_each_number(&self, mut f: impl FnMut(&[ElementId], f64)) {
-        if let Some(o) = self.overlay {
-            self.store.for_each_number(|k, x| {
-                if !o.contains_key(k) {
-                    f(k, x);
-                }
-            });
-            for (k, n) in o.numbers() {
-                {
-                    if n != 0.0 {
-                        f(k, n);
-                    }
-                }
-            }
-            return;
-        }
-        let Some((u, v)) = self.prior else { return self.store.for_each_number(f) };
-        self.store.for_each_number(|k, x| {
-            if u.at(k, v).is_none() {
-                f(k, x);
-            }
-        });
-        for (k, list) in &u.entries {
-            if let Some((_, CellValue::Number(n))) = list.iter().find(|(w, _)| *w > v) {
-                if *n != 0.0 {
-                    f(k, *n);
-                }
-            }
-        }
+    pub fn for_each_number(&self, f: impl FnMut(&[ElementId], f64)) {
+        self.for_each_number_in(&[], f);
     }
 
     /// Visits the numeric cells inside a region (see
@@ -505,8 +478,8 @@ impl<'a> StoreView<'a> {
                 f(k, x);
             }
         });
-        for (k, list) in &u.entries {
-            if let Some((_, CellValue::Number(n))) = list.iter().find(|(w, _)| *w > v) {
+        for (k, old) in u.values_at(v) {
+            if let CellValue::Number(n) = old {
                 if *n != 0.0 && inside(k) {
                     f(k, *n);
                 }
@@ -535,8 +508,8 @@ impl<'a> StoreView<'a> {
                 f(k, x);
             }
         });
-        for (k, list) in &u.entries {
-            if let Some((_, CellValue::String(s))) = list.iter().find(|(w, _)| *w > v) {
+        for (k, old) in u.values_at(v) {
+            if let CellValue::String(s) = old {
                 if !s.is_empty() {
                     f(k, s);
                 }

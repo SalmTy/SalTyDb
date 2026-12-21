@@ -29,11 +29,12 @@ pub enum Error {
     Io(std::io::Error),
 }
 
+/// The inner text alone: the engine's error that takes it in names its kind.
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Stored(s) => write!(f, "Stored data: {s}"),
-            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Stored(s) => f.write_str(s),
+            Error::Io(e) => e.fmt(f),
         }
     }
 }
