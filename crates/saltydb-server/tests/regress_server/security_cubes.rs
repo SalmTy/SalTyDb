@@ -881,6 +881,11 @@ fn the_configured_administrator_outside_admin_by_any_spelling() {
 ///   the cube's update action and in a private subset's elements; lists of
 ///   elements, components and subsets are without it; a cellset has no
 ///   cell of it to write (`400`, `90`).
+/// - A cellset made while the user read the element keeps, once the
+///   element is hidden, what it showed then (never a value written
+///   since), its cell read-only, and a write to that cell is not found
+///   (`404`, `278`). (The reference server reads such a cellset's cells
+///   again: no value at the element, read-only, the write refused `149`.)
 #[test]
 fn an_element_at_none_is_read_and_written_by_no_route() {
     let s = served(true);
@@ -1027,4 +1032,27 @@ fn an_element_at_none_is_read_and_written_by_no_route() {
     assert_eq!((r.status, r.code()), (404, "278"), "{}", r.text);
     let kept = cells(&s, "Admin", "SELECT {[M].[M].[v], [M].[M].[s]} ON 0, {[A].[A].[c]} ON 1 FROM [C]").unwrap();
     assert_eq!(kept, [("c".to_string(), json!(4), PLAIN), ("c".to_string(), json!("secret"), PLAIN)]);
+
+    // A cellset made while the element was read, and the element hidden
+    // and written since: the cells as they were read, none read again, the
+    // element's cell read-only and not found by a write.
+    right(&s, "}ElementSecurity_A", "c", "G1", "READ");
+    let id = made();
+    right(&s, "}ElementSecurity_A", "c", "G1", "NONE");
+    assert_eq!(put(&s, "Admin", "C", &["c", "v"], json!(7)).0, 204);
+    let then = [json!(-1), json!(1), json!(2), json!(4)];
+    assert_eq!(column(&id, "Value", "Value"), then);
+    assert_eq!(
+        column(&id, "Updateable", "Updateable"),
+        [json!(PLAIN), json!(PLAIN), json!(READ_ONLY), json!(READ_ONLY)]
+    );
+    let r = s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 3, "Value": 9 }]));
+    assert_eq!((r.status, r.code()), (404, "278"), "{}", r.text);
+    let r = s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 1, "Value": 1 }]));
+    assert_eq!(r.status, 204, "{}", r.text);
+    assert_eq!(column(&id, "Value", "Value"), then);
+    // (A query made now: the total over what the element holds now.)
+    assert_eq!(over("{[A].[A].Members}").1, [(json!(-4), PLAIN), a, b]);
+    let kept = cells(&s, "Admin", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[c]} ON 1 FROM [C]").unwrap();
+    assert_eq!(kept, [("c".to_string(), json!(7), PLAIN)]);
 }
