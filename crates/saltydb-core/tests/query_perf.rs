@@ -5047,8 +5047,10 @@ fn stock_carried_forward_through_a_total_of_another_cube() {
             let stats = saltydb_core::rules::stats::take();
             println!("  {stats:?}");
             // (What is demanded in the months before one is taken from the
-            // set of every month the first query left, not scanned again.)
-            if variant & 4 != 0 && round == 0 && (label.contains("twelfth") || label.contains("last")) {
+            // set of every month the first query left, not scanned again:
+            // where that query ran, not one read alone.)
+            let all = std::env::var("SALTYDB_STOCK_ONLY").is_err();
+            if all && variant & 4 != 0 && round == 0 && (label.contains("twelfth") || label.contains("last")) {
                 assert!(stats.nonzero_within_hits > 0, "{label}: the months demanded were scanned again");
             }
         }
