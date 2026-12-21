@@ -57,6 +57,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::dimension::{Dimension, DimensionBuilder, DimensionPiece, ElementId};
+use crate::fsutil::{sync_dir, write_durably};
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
@@ -477,18 +478,9 @@ impl<'a> RunFiles<'a> {
             fs::create_dir_all(&self.dir)?;
             let path = run_file_path(&self.dir, id);
             self.note(&path)?;
-            let tmp = path.with_extension("sdrun.tmp");
-            {
-                let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-                step("run file created");
-                let bytes = store.write_run_file(r, &mut w)?;
-                w.flush()?;
-                step("run file written");
-                w.get_ref().sync_all()?;
-                self.written.set(self.written.get() + bytes);
-            }
-            crate::wal::rename_over(&tmp, &path)?;
-            step("run file named");
+            let steps = ["run file created", "run file written", "run file named"];
+            let bytes = write_durably(&path, Some(steps), |w| store.write_run_file(r, w))?;
+            self.written.set(self.written.get() + bytes);
             store.set_run_file(r, id);
         }
         self.used.borrow_mut().insert(id);
@@ -508,18 +500,11 @@ impl<'a> RunFiles<'a> {
             fs::create_dir_all(&self.dir)?;
             let path = filter_file_path(&self.dir, id);
             self.note(&path)?;
-            let tmp = path.with_extension("sdflt.tmp");
-            {
-                let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-                step("filter file created");
-                let bytes = write_filter_words(&mut w, keys, words, |put| store.key_filter_words(put))?;
-                w.flush()?;
-                step("filter file written");
-                w.get_ref().sync_all()?;
-                self.written.set(self.written.get() + bytes);
-            }
-            crate::wal::rename_over(&tmp, &path)?;
-            step("filter file named");
+            let steps = ["filter file created", "filter file written", "filter file named"];
+            let bytes = write_durably(&path, Some(steps), |w| {
+                write_filter_words(w, keys, words, |put| store.key_filter_words(put))
+            })?;
+            self.written.set(self.written.get() + bytes);
             store.set_key_filter_file(id);
         }
         self.used.borrow_mut().insert(id);
@@ -531,7 +516,7 @@ impl<'a> RunFiles<'a> {
     /// refers to them is).
     fn sync(&self) {
         if self.written.get() > 0 {
-            sync_dir(&self.dir);
+            let _ = sync_dir(&self.dir);
         }
     }
 
@@ -1383,7 +1368,7 @@ pub(crate) fn write_snapshot(
     w.write_all(&head)?;
     w.flush()?;
     w.get_ref().sync_all()?;
-    sync_dir(parts);
+    let _ = sync_dir(parts);
     step("snapshot written");
     Ok(())
 }
@@ -1475,8 +1460,8 @@ pub(crate) fn adopt_snapshot(
         link_or_copy(from, to)?;
         step("snapshot part taken");
     }
-    sync_dir(runs);
-    sync_dir(parts);
+    let _ = sync_dir(runs);
+    let _ = sync_dir(parts);
     Ok((layout, ids))
 }
 
@@ -1501,7 +1486,7 @@ fn note_unnamed(runs: &Path, names: &[String]) -> Result<()> {
     f.write_all(list.as_bytes())?;
     f.sync_all()?;
     if let Some(dir) = marker.parent() {
-        sync_dir(dir);
+        let _ = sync_dir(dir);
     }
     step("unnamed files listed");
     Ok(())
@@ -1511,7 +1496,7 @@ fn note_unnamed(runs: &Path, names: &[String]) -> Result<()> {
 /// longer used (it removes those).
 pub(crate) fn named(dir: &Path) {
     if fs::remove_file(dir.join(UNNAMED)).is_ok() {
-        sync_dir(dir);
+        let _ = sync_dir(dir);
         step("unnamed list removed");
     }
 }
@@ -1536,11 +1521,11 @@ pub(crate) fn remove_unnamed(dir: &Path, has_checkpoint: bool) -> Result<Vec<Str
                 Err(e) => return Err(e.into()),
             }
         }
-        sync_dir(&runs);
+        let _ = sync_dir(&runs);
         tracing::warn!(dir = %dir.display(), files = removed.len(), "removed run files no checkpoint named (written before the first checkpoint, or by a snapshot install that did not finish)");
     }
     fs::remove_file(&marker)?;
-    sync_dir(dir);
+    let _ = sync_dir(dir);
     Ok(removed)
 }
 
@@ -1927,18 +1912,9 @@ pub(crate) fn write(
 ) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let final_path = checkpoint_path(dir, header.lsn);
-    let tmp = final_path.with_extension("sdcp.tmp");
-    {
-        let file = File::create(&tmp)?;
-        step("image created");
-        let mut w = write_image(BufWriter::with_capacity(1 << 20, file), header, stores, Some(files))?;
-        w.flush()?;
-        step("image written");
-        w.get_ref().sync_all()?;
-    }
-    crate::wal::rename_over(&tmp, &final_path)?;
-    sync_dir(dir);
-    step("image named");
+    let steps = ["image created", "image written", "image named"];
+    write_durably(&final_path, Some(steps), |w| write_image(w, header, stores, Some(files)).map(drop))?;
+    let _ = sync_dir(dir);
     Ok(final_path)
 }
 
@@ -2001,16 +1977,6 @@ pub(crate) fn read(
     read_image(BufReader::with_capacity(1 << 20, file), runs.as_deref().map(|r| (r, None)), on_header, on_cells)
         .map_err(|e| Error::Stored(format!("{}: {e}", path.display())))
 }
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) {
-    if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) {}
 
 #[cfg(test)]
 mod numbers_tests {
@@ -2210,15 +2176,7 @@ mod stored_fields_tests {
             refused_without(&crate::view::ViewExtract::default(), "skip_consolidated_strings"),
             "ViewExtract.skip_consolidated_strings"
         );
-        let record = crate::wal::LogRecord {
-            lsn: 1,
-            timestamp_us: 1,
-            ops: Vec::new(),
-            catalog_lsn: 0,
-            user: None,
-            users: Vec::new(),
-            depends: None,
-        };
+        let record = crate::wal::LogRecord::new(1, 1, Vec::new(), 0);
         assert!(refused_without(&record, "catalog_lsn"), "LogRecord.catalog_lsn");
         let named = crate::ops::NamedCells {
             cube: "C".into(),

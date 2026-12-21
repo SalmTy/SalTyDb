@@ -14,7 +14,10 @@ fn log_stats() {
     let mut kinds: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut records = 0u64;
     let started = std::time::Instant::now();
-    saltydb_core::wal::replay(std::path::Path::new(&dir), 0, |rec| {
+    let dir = std::path::Path::new(&dir);
+    // (From the first segment there: those before it went with a checkpoint.)
+    let after = saltydb_core::wal::list_segments(dir).unwrap().first().map_or(0, |(first, _)| first - 1);
+    saltydb_core::wal::replay(dir, after, |rec| {
         records += 1;
         for op in &rec.ops {
             let name = format!("{op:?}").split([' ', '{', '(']).next().unwrap_or("?").to_string();

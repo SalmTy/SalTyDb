@@ -34,6 +34,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SyncMode;
+use crate::framing::{frame_after, put_frame, read_frame, Frame, MAX_RECORD};
+use crate::fsutil::sync_dir;
 use crate::ops::Op;
 use crate::{Error, Result};
 
@@ -45,7 +47,6 @@ const MAGIC: &[u8; 8] = b"SDTXLOG\0";
 /// their place.)
 const VERSION: u32 = 6;
 const HEADER_LEN: u64 = 12;
-const MAX_RECORD: u32 = 1 << 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogRecord {
@@ -75,8 +76,12 @@ pub struct LogRecord {
     pub depends: Option<u64>,
 }
 
-/// Operations encoded for a log record (see `Wal::encode_ops`).
 impl LogRecord {
+    /// A record of no user, depending on nothing before `catalog_lsn`.
+    pub fn new(lsn: u64, timestamp_us: u64, ops: Vec<Op>, catalog_lsn: u64) -> LogRecord {
+        LogRecord { lsn, timestamp_us, ops, catalog_lsn, user: None, users: Vec::new(), depends: None }
+    }
+
     /// The user the operation at `index` of the record is of.
     pub fn user_of(&self, index: usize) -> Option<&str> {
         if self.users.is_empty() {
@@ -130,17 +135,10 @@ fn cbor_uint(out: &mut Vec<u8>, v: u64) {
     }
 }
 
-/// A record to write, borrowing its operations (the same wire form as
-/// [`LogRecord`]: a transaction of a hundred thousand cells is not copied
-/// to be logged).
-#[derive(Serialize)]
-struct LogRecordRef<'a, O: Serialize + ?Sized> {
-    lsn: u64,
-    timestamp_us: u64,
-    ops: &'a O,
+/// The fields of a record after its operations (see `Wal::take_with`).
+struct After<'a> {
     catalog_lsn: u64,
     user: Option<&'a str>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
     users: &'a [(u32, Option<String>)],
     depends: Option<u64>,
 }
@@ -167,7 +165,9 @@ pub struct Wal {
     flushed: parking_lot::Condvar,
     /// `flushing`, read without its lock (see `FLUSH_SPINS`).
     flush_busy: std::sync::atomic::AtomicBool,
-    /// Every record up to this LSN is in the file.
+    /// Every record up to this LSN is in the file (what a sync counts the
+    /// writers on their way by: a record only taken is not counted, the
+    /// sync would start without it).
     flushed_lsn: AtomicU64,
     /// Counts the writes to the file that failed: the records that waited
     /// for one, and those taken behind them, are refused, and their LSNs
@@ -188,13 +188,9 @@ pub struct Wal {
     synced: parking_lot::Condvar,
     /// Syncs of the file made for records (measurements).
     syncs: AtomicU64,
-    /// The last record in the file, as a sync counts the writers on their
-    /// way (a record only taken is not counted: the sync would start
-    /// without it).
-    written_lsn: AtomicU64,
     /// Who the next sync waits for (see `Gathering`).
     gathering: Mutex<Gathering>,
-    /// The `written_lsn` the writer about to sync waits for (0: none); the
+    /// The `flushed_lsn` the writer about to sync waits for (0: none); the
     /// write that reaches it wakes the writer on `gathered` (see
     /// `Wal::gather`).
     gather_until: AtomicU64,
@@ -364,7 +360,7 @@ fn create_segment(dir: &Path, first_lsn: u64) -> Result<(File, Arc<File>)> {
     f.sync_all()?;
     // (Its name too: records synced into a file whose directory entry a
     // power loss takes are gone with it. Robustness X10.)
-    sync_dir(dir);
+    let _ = sync_dir(dir);
     // Opened again, not duplicated: a duplicate shares the file object, and
     // on Windows the operations on one file object wait for each other (an
     // append would wait for the sync it is meant to overlap).
@@ -396,7 +392,6 @@ impl Wal {
             syncing: Mutex::new(false),
             synced: parking_lot::Condvar::new(),
             syncs: AtomicU64::new(0),
-            written_lsn: AtomicU64::new(next_lsn.saturating_sub(1)),
             gathering: Mutex::default(),
             gather_until: AtomicU64::new(0),
             gather_lock: Mutex::new(()),
@@ -420,34 +415,24 @@ impl Wal {
     }
 
     /// Appends one transaction and makes it durable according to the sync
-    /// mode. Returns the assigned LSN.
+    /// mode (tests). Returns the assigned LSN.
+    #[cfg(test)]
     pub fn append(&self, ops: &[Op]) -> Result<u64> {
-        self.append_tagged(ops, 0)
-    }
-
-    /// Appends a record tagged with the catalog LSN it depends on.
-    pub fn append_tagged(&self, ops: &[Op], catalog_lsn: u64) -> Result<u64> {
-        let lsn = self.append_deferred(ops, catalog_lsn)?;
+        let lsn = self.append_deferred(ops)?;
         self.wait_durable(lsn)?;
         Ok(lsn)
     }
 
-    /// Appends a record without waiting for it to be on disk: the caller
-    /// applies it, releases its locks and then calls [`Self::wait_durable`]
-    /// before it acknowledges the transaction. (Others may see the change
-    /// a moment before it is durable; a crash in that moment loses only
-    /// what was never acknowledged.)
-    pub fn append_deferred(&self, ops: &[Op], catalog_lsn: u64) -> Result<u64> {
-        self.append_deferred_from(ops, catalog_lsn)
-    }
-
-    /// [`Self::append_deferred`] for operations in any form that is written
-    /// as a list of operations (see `ops::TxOps`).
-    pub(crate) fn append_deferred_from<O: Serialize + ?Sized>(&self, ops: &O, catalog_lsn: u64) -> Result<u64> {
+    /// Appends a record of operations in any form that is written as a
+    /// list of operations (see `ops::TxOps`) without waiting for it to be
+    /// on disk: the caller applies it, releases its locks and then calls
+    /// [`Self::wait_durable`] before it acknowledges the transaction.
+    /// (Others may see the change a moment before it is durable; a crash
+    /// in that moment loses only what was never acknowledged.)
+    pub fn append_deferred<O: Serialize + ?Sized>(&self, ops: &O) -> Result<u64> {
         // (Encoded before the log is taken: the operations of one writer
         // were encoded while every other writer waited for the log.)
-        let encoded = Self::encode_ops(ops)?;
-        self.append_encoded(&encoded, catalog_lsn)
+        self.append_encoded(&Self::encode_ops(ops)?, 0)
     }
 
     /// Operations encoded ahead of their record (see [`Self::append_encoded`]):
@@ -464,17 +449,17 @@ impl Wal {
         Ok(EncodedOps(bytes, crc))
     }
 
-    /// [`Self::append_deferred`] for operations encoded already: the same
-    /// record, byte for byte.
+    /// [`Self::append_deferred`] for operations encoded already, tagged
+    /// with the catalog LSN they depend on: the same record, byte for byte.
     pub fn append_encoded(&self, ops: &EncodedOps, catalog_lsn: u64) -> Result<u64> {
-        let taken = self.take_with(ops, catalog_lsn, catalog_lsn, false)?;
+        let taken = self.take_acting(ops, catalog_lsn, catalog_lsn, false)?;
         self.write_taken(taken)
     }
 
     /// [`Self::append_encoded`] of a catalog record no cell write depends
     /// on (writes into sandboxes): it does not move [`Self::dependent_lsn`].
     pub(crate) fn append_encoded_aside(&self, ops: &EncodedOps) -> Result<u64> {
-        let taken = self.take_with(ops, 0, 0, true)?;
+        let taken = self.take_acting(ops, 0, 0, true)?;
         self.write_taken(taken)
     }
 
@@ -492,14 +477,33 @@ impl Wal {
     /// `depends` (at most `catalog_lsn`) is the catalog record the cells
     /// depend on (see `LogRecord::depends`).
     pub(crate) fn take_encoded(&self, ops: &EncodedOps, catalog_lsn: u64, depends: u64) -> Result<Taken> {
-        self.take_with(ops, catalog_lsn, depends, false)
+        self.take_acting(ops, catalog_lsn, depends, false)
     }
 
-    fn take_with(&self, ops: &EncodedOps, catalog_lsn: u64, depends: u64, aside: bool) -> Result<Taken> {
+    /// [`Self::take_with`] of a record of the user the thread acts for.
+    fn take_acting(&self, ops: &EncodedOps, catalog_lsn: u64, depends: u64, aside: bool) -> Result<Taken> {
         let user = crate::audit::acting();
-        let depends = (depends < catalog_lsn).then_some(depends);
-        // The record as a map of its six fields, in their order (as
-        // `LogRecordRef` is written without `users`), the operations as
+        let after = After {
+            catalog_lsn,
+            user: user.as_deref(),
+            users: &[],
+            depends: (depends < catalog_lsn).then_some(depends),
+        };
+        self.take_with(ops, after, aside, None)
+    }
+
+    /// Takes a record of the operations `ops` (see [`Self::take_encoded`]);
+    /// `replicated`: the LSN and time it was given on another node (the LSN
+    /// must be the next one of this log), else the next LSN and now.
+    fn take_with(
+        &self,
+        ops: &EncodedOps,
+        after: After<'_>,
+        aside: bool,
+        replicated: Option<(u64, u64)>,
+    ) -> Result<Taken> {
+        // The record as a map of its fields, in their order (as `LogRecord`
+        // is written: `users` only where there are some), the operations as
         // they were encoded: a user or a dependency there is none of is
         // written too, as null. What does not depend on the record's place
         // is made before the lock.
@@ -512,35 +516,43 @@ impl Wal {
             }
         };
         let mut tail = Vec::with_capacity(64);
-        field("catalog_lsn", Some(catalog_lsn), &mut tail);
+        field("catalog_lsn", Some(after.catalog_lsn), &mut tail);
         field("user", None, &mut tail);
-        match &user {
+        match after.user {
             Some(u) => cbor_text(&mut tail, u),
             None => tail.push(NULL),
         }
-        field("depends", depends, &mut tail);
-        if depends.is_none() {
+        if !after.users.is_empty() {
+            field("users", None, &mut tail);
+            ciborium::into_writer(&after.users, &mut tail).map_err(|e| Error::Log(format!("encode: {e}")))?;
+        }
+        field("depends", after.depends, &mut tail);
+        if after.depends.is_none() {
             tail.push(NULL);
         }
         let mut head = Vec::with_capacity(64);
         // (The time is the record's place in the log: read under the lock.)
         let inner = self.inner.lock();
-        let lsn = inner.next_lsn;
-        head.push(0xA6);
-        field("lsn", Some(lsn), &mut head);
-        field("timestamp_us", Some(now_us()), &mut head);
-        field("ops", None, &mut head);
-        let epoch = match &ops.1 {
-            // (The checksum of a large encoding joined, not worked out here.)
-            Some(ops_crc) => {
-                let mut crc = crc32fast::Hasher::new();
-                crc.update(&head);
-                crc.combine(ops_crc);
-                crc.update(&tail);
-                self.take_payload_summed(inner, &[&head, &ops.0, &tail], crc.finalize(), aside)?
+        let (lsn, timestamp_us) = match replicated {
+            None => (inner.next_lsn, now_us()),
+            Some((lsn, _)) if lsn != inner.next_lsn => {
+                return Err(Error::Log(format!("replicated LSN {lsn} does not follow {}", inner.next_lsn - 1)))
             }
-            None => self.take_payload(inner, &[&head, &ops.0, &tail], aside)?,
+            Some(given) => given,
         };
+        head.push(if after.users.is_empty() { 0xA6 } else { 0xA7 });
+        field("lsn", Some(lsn), &mut head);
+        field("timestamp_us", Some(timestamp_us), &mut head);
+        field("ops", None, &mut head);
+        // (The checksum of a large encoding joined, not worked out here.)
+        let crc = ops.1.as_ref().map(|ops_crc| {
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&head);
+            crc.combine(ops_crc);
+            crc.update(&tail);
+            crc.finalize()
+        });
+        let epoch = self.take_payload(inner, &[&head, &ops.0, &tail], crc, aside)?;
         Ok(Taken { lsn, epoch })
     }
 
@@ -597,7 +609,7 @@ impl Wal {
                 self.check().and_then(|()| handle.sync_data().map_err(|e| self.fail(format!("sync failed: {e}"))));
             self.gathering.lock().synced(
                 written.saturating_sub(durable),
-                self.written_lsn.load(Ordering::Relaxed).saturating_sub(written),
+                self.flushed_lsn.load(Ordering::Relaxed).saturating_sub(written),
                 began.elapsed(),
             );
             self.syncs.fetch_add(1, Ordering::Relaxed);
@@ -619,7 +631,7 @@ impl Wal {
     /// `Gathering`); records up to `durable` are on disk.
     fn gather(&self, durable: u64) {
         let Some((target, most)) = self.gathering.lock().wait() else { return };
-        let from = self.written_lsn.load(Ordering::SeqCst).saturating_sub(durable);
+        let from = self.flushed_lsn.load(Ordering::SeqCst).saturating_sub(durable);
         let to = self.wait_written(durable, target, most);
         self.gathering.lock().waited(target, from, to);
     }
@@ -627,14 +639,14 @@ impl Wal {
     /// Waits until `target` records past `durable` are in the file, for
     /// `most` at most; gives how many are.
     fn wait_written(&self, durable: u64, target: u64, most: std::time::Duration) -> u64 {
-        let pending = || self.written_lsn.load(Ordering::SeqCst).saturating_sub(durable);
+        let pending = || self.flushed_lsn.load(Ordering::SeqCst).saturating_sub(durable);
         let deadline = std::time::Instant::now() + most;
         // Asleep until the write that brings the records waited for wakes
         // it (see `flush_pending`), or until the wait is over. (It spun on
         // `yield_now`, a core busy for the whole wait, because a timer of
         // the system is coarser than the wait: the timer only ends a wait
         // that gathered nobody, after which the next syncs do not wait.)
-        // (Stored before `written_lsn` is read, which the writer stores
+        // (Stored before `flushed_lsn` is read, which the writer stores
         // before it reads this: one of the two sees the other.)
         self.gather_until.store(durable + target, Ordering::SeqCst);
         let mut held = self.gather_lock.lock();
@@ -652,48 +664,27 @@ impl Wal {
     /// Appends a record replicated from another node, keeping its LSN and
     /// timestamp. The LSN must be the next one of this log.
     pub fn append_record(&self, record: &LogRecord) -> Result<u64> {
-        let lsn = {
-            let inner = self.inner.lock();
-            if record.lsn != inner.next_lsn {
-                return Err(Error::Log(format!(
-                    "replicated LSN {} does not follow {}",
-                    record.lsn,
-                    inner.next_lsn - 1
-                )));
-            }
-            let acting = crate::audit::acting();
-            let r = LogRecordRef {
-                lsn: record.lsn,
-                timestamp_us: record.timestamp_us,
-                ops: record.ops.as_slice(),
-                catalog_lsn: record.catalog_lsn,
-                // (Several users' operations name their users themselves.)
-                user: match record.users.is_empty() {
-                    true => record.user.as_deref().or(acting.as_deref()),
-                    false => None,
-                },
-                users: &record.users,
-                depends: record.depends,
-            };
-            self.write_record(inner, &r)?
+        let ops = Self::encode_ops(&record.ops)?;
+        let acting = crate::audit::acting();
+        let after = After {
+            catalog_lsn: record.catalog_lsn,
+            // (Several users' operations name their users themselves.)
+            user: match record.users.is_empty() {
+                true => record.user.as_deref().or(acting.as_deref()),
+                false => None,
+            },
+            users: &record.users,
+            depends: record.depends,
         };
+        let taken = self.take_with(&ops, after, false, Some((record.lsn, record.timestamp_us)))?;
+        let lsn = self.write_taken(taken)?;
         self.wait_durable(lsn)?;
         Ok(lsn)
     }
 
-    fn write_record<O: Serialize + ?Sized>(
-        &self,
-        inner: parking_lot::MutexGuard<'_, Inner>,
-        record: &LogRecordRef<'_, O>,
-    ) -> Result<u64> {
-        let lsn = record.lsn;
-        let mut payload = Vec::with_capacity(256);
-        ciborium::into_writer(&record, &mut payload).map_err(|e| Error::Log(format!("encode: {e}")))?;
-        self.write_payload(inner, lsn, &[&payload])
-    }
-
-    /// Takes a record's payload, given in parts, and returns once it is in
-    /// the file.
+    /// Puts a record's payload, given in parts, among the pending ones (its
+    /// LSN is the next; `crc`: its checksum, where it was worked out); gives
+    /// the epoch it was taken in.
     ///
     /// Under the log's lock the record is only framed into the pending
     /// records; the write to the file is made without it, by one writer at a
@@ -702,41 +693,20 @@ impl Wal {
     /// microseconds a single-cell commit takes, and the step the writers of a
     /// shard took turns at. Sixteen writers of sixteen cubes committed less
     /// than half of what one did alone.)
-    fn write_payload(&self, inner: parking_lot::MutexGuard<'_, Inner>, lsn: u64, parts: &[&[u8]]) -> Result<u64> {
-        let epoch = self.take_payload(inner, parts, false)?;
-        self.flush_to(lsn, epoch)?;
-        Ok(lsn)
-    }
-
-    /// Puts a record among the pending ones (its LSN is the next); gives the
-    /// epoch it was taken in.
-    fn take_payload(&self, inner: parking_lot::MutexGuard<'_, Inner>, parts: &[&[u8]], aside: bool) -> Result<u64> {
-        let mut hasher = crc32fast::Hasher::new();
-        for p in parts {
-            hasher.update(p);
-        }
-        self.take_payload_summed(inner, parts, hasher.finalize(), aside)
-    }
-
-    /// [`Self::take_payload`] with the payload's checksum given.
-    fn take_payload_summed(
+    fn take_payload(
         &self,
         mut inner: parking_lot::MutexGuard<'_, Inner>,
         parts: &[&[u8]],
-        crc: u32,
+        crc: Option<u32>,
         aside: bool,
     ) -> Result<u64> {
         self.check()?;
-        let len = u32::try_from(parts.iter().map(|p| p.len()).sum::<usize>())
-            .ok()
-            .filter(|l| *l <= MAX_RECORD)
-            .ok_or_else(|| Error::Log("transaction too large for one log record".into()))?;
-        inner.pending.reserve(8 + len as usize);
-        inner.pending.extend(len.to_le_bytes());
-        inner.pending.extend(crc.to_le_bytes());
-        for p in parts {
-            inner.pending.extend(*p);
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        if len > MAX_RECORD as usize {
+            return Err(Error::Log("transaction too large for one log record".into()));
         }
+        inner.pending.reserve(8 + len);
+        put_frame(&mut inner.pending, parts, crc)?;
         if !aside {
             self.dependent_lsn.fetch_max(inner.next_lsn, Ordering::AcqRel);
         }
@@ -873,8 +843,7 @@ impl Wal {
             Ok(()) => {
                 segment.len += len;
                 self.bytes_since_checkpoint.fetch_add(len, Ordering::Relaxed);
-                self.flushed_lsn.store(last, Ordering::Release);
-                self.written_lsn.store(last, Ordering::SeqCst);
+                self.flushed_lsn.store(last, Ordering::SeqCst);
                 self.wake_gatherer(last);
                 Ok(())
             }
@@ -892,7 +861,7 @@ impl Wal {
     }
 
     /// Wakes the writer about to sync when it waits for records up to
-    /// `last` at most (see `gather`), `written_lsn` stored before.
+    /// `last` at most (see `gather`), `flushed_lsn` stored before.
     fn wake_gatherer(&self, last: u64) {
         let until = self.gather_until.load(Ordering::SeqCst);
         if until != 0 && last >= until {
@@ -912,18 +881,14 @@ impl Wal {
     /// The log takes no more records (see `failed`); the error to return.
     fn fail(&self, why: String) -> Error {
         tracing::error!(reason = %why, "the transaction log takes no more records until the server restarts");
-        let mut failed = self.failed.lock();
-        let why = failed.get_or_insert(why).clone();
-        Error::Log(format!("the transaction log takes no more records until the server restarts: {why}"))
+        failed_error(self.failed.lock().get_or_insert(why))
     }
 
     /// Whether the log still takes records.
     fn check(&self) -> Result<()> {
         match self.failed.lock().as_ref() {
             None => Ok(()),
-            Some(why) => {
-                Err(Error::Log(format!("the transaction log takes no more records until the server restarts: {why}")))
-            }
+            Some(why) => Err(failed_error(why)),
         }
     }
 
@@ -950,8 +915,7 @@ impl Wal {
         self.roll(&mut segment, next)?;
         let mut inner = self.inner.lock();
         inner.next_lsn = next;
-        self.flushed_lsn.store(next - 1, Ordering::Release);
-        self.written_lsn.store(next - 1, Ordering::SeqCst);
+        self.flushed_lsn.store(next - 1, Ordering::SeqCst);
         // (A writer about to sync that waits for records the restart moved
         // the log past slept out its whole wait.)
         self.wake_gatherer(next - 1);
@@ -982,6 +946,11 @@ impl Wal {
     }
 }
 
+/// The error of a log that takes no more records (see `Wal::failed`).
+fn failed_error(why: &str) -> Error {
+    Error::Log(format!("the transaction log takes no more records until the server restarts: {why}"))
+}
+
 /// Writes operations to a file of their own in frames (length, checksum,
 /// operations), as the log frames its records: the cell writes of a
 /// transaction too large for one record (see `Op::SpilledCells`).
@@ -998,13 +967,7 @@ impl FrameWriter {
     pub(crate) fn push(&mut self, ops: &[Op]) -> Result<()> {
         let mut payload = Vec::new();
         ciborium::into_writer(&ops, &mut payload).map_err(|e| Error::Log(format!("encode: {e}")))?;
-        let len = u32::try_from(payload.len())
-            .ok()
-            .filter(|l| *l <= MAX_RECORD)
-            .ok_or_else(|| Error::Log("frame too large".into()))?;
-        self.file.write_all(&len.to_le_bytes())?;
-        self.file.write_all(&crc32fast::hash(&payload).to_le_bytes())?;
-        self.file.write_all(&payload)?;
+        put_frame(&mut self.file, &[&payload], None)?;
         Ok(())
     }
 
@@ -1015,7 +978,7 @@ impl FrameWriter {
             self.file.get_ref().sync_all()?;
             // (And its name: the record that names the file is next.)
             if let Some(dir) = self.path.parent() {
-                sync_dir(dir);
+                let _ = sync_dir(dir);
             }
         }
         Ok(())
@@ -1030,25 +993,22 @@ impl FrameWriter {
 /// be whole: the file was complete before anything referred to it.
 pub(crate) fn read_frames(path: &Path, mut each: impl FnMut(Vec<Op>) -> Result<()>) -> Result<()> {
     let damaged = |why: &str| Error::Log(format!("{}: {why}", path.display()));
-    let mut reader = BufReader::with_capacity(1 << 20, File::open(path).map_err(|e| damaged(&e.to_string()))?);
+    let file = File::open(path).map_err(|e| damaged(&e.to_string()))?;
+    let mut left = file.metadata().map_err(|e| damaged(&e.to_string()))?.len();
+    let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut buf = Vec::new();
     loop {
-        let mut frame = [0u8; 8];
-        match read_full(&mut reader, &mut frame)? {
-            0 => return Ok(()),
-            8 => {}
-            _ => return Err(damaged("torn frame header")),
+        let frame = read_frame(&mut reader, &mut buf, |n| Ok(8 + n <= left)).map_err(|e| damaged(&e.to_string()))?;
+        match frame {
+            Frame::Eof => return Ok(()),
+            Frame::Whole => {}
+            Frame::Torn => return Err(damaged("torn frame header")),
+            Frame::Truncated => return Err(damaged("truncated frame")),
+            Frame::TooLarge => return Err(damaged("frame too large")),
+            Frame::Empty => return Err(damaged("empty frame")),
+            Frame::BadCrc => return Err(damaged("checksum mismatch")),
         }
-        let len = u32::from_le_bytes(frame[0..4].try_into().unwrap());
-        let crc = u32::from_le_bytes(frame[4..8].try_into().unwrap());
-        if len > MAX_RECORD {
-            return Err(damaged("frame too large"));
-        }
-        buf.resize(len as usize, 0);
-        reader.read_exact(&mut buf).map_err(|_| damaged("truncated frame"))?;
-        if crc32fast::hash(&buf) != crc {
-            return Err(damaged("checksum mismatch"));
-        }
+        left -= 8 + buf.len() as u64;
         each(ciborium::from_reader(&buf[..]).map_err(|e| damaged(&format!("decode: {e}")))?)?;
     }
 }
@@ -1070,11 +1030,12 @@ pub struct LogReader {
     segments: std::collections::VecDeque<(PathBuf, bool)>,
     current: Option<SegmentReader>,
     last: u64,
-    /// Live reading: stop after this LSN.
+    /// Live reading: stop after this LSN. Reading to recover (none): from
+    /// nothing (no checkpoint before it) the log must start at LSN 1. One
+    /// that starts later lost its beginning with a checkpoint that is no
+    /// longer there, and replaying the rest onto an empty model would open
+    /// a database that is missing its data (robustness X1).
     upto: Option<u64>,
-    /// Recovery from nothing: the log must start at LSN 1 (see
-    /// [`Self::from_the_start`]).
-    strict: bool,
     /// Live reading: a segment was passed over that a checkpoint had
     /// taken, so the next record does not follow the last one read.
     after_a_gap: bool,
@@ -1093,6 +1054,11 @@ struct SegmentReader {
 }
 
 impl LogReader {
+    fn new(segments: impl IntoIterator<Item = (PathBuf, bool)>, after: u64, upto: Option<u64>) -> LogReader {
+        LogReader { segments: segments.into_iter().collect(), current: None, last: after, upto, after_a_gap: false }
+    }
+
+    /// Reads a log to recover, after the checkpoint at `after` (0: none).
     pub fn open(dir: &Path, after: u64) -> Result<LogReader> {
         let mut segments = list_segments(dir)?;
         // The last segment is the last one that holds anything, not the
@@ -1109,8 +1075,7 @@ impl LogReader {
             }
         }
         let count = segments.len();
-        let segments = segments.into_iter().enumerate().map(|(i, (_, p))| (p, i + 1 == count)).collect();
-        Ok(LogReader { segments, current: None, last: after, upto: None, strict: false, after_a_gap: false })
+        Ok(LogReader::new(segments.into_iter().enumerate().map(|(i, (_, p))| (p, i + 1 == count)), after, None))
     }
 
     /// Reads a log that is still being written, up to record `upto`
@@ -1119,8 +1084,7 @@ impl LogReader {
         let segments = list_segments(dir)?;
         // Only segments that can hold records after `after` are needed.
         let start = segments.iter().rposition(|(first, _)| *first <= after + 1).unwrap_or(0);
-        let segments = segments.into_iter().skip(start).map(|(_, p)| (p, false)).collect();
-        Ok(LogReader { segments, current: None, last: after, upto: Some(upto), strict: false, after_a_gap: false })
+        Ok(LogReader::new(segments.into_iter().skip(start).map(|(_, p)| (p, false)), after, Some(upto)))
     }
 
     /// Reads one segment of a log that is still being written, up to record
@@ -1128,24 +1092,7 @@ impl LogReader {
     /// checkpoint took it meanwhile) or only now being made gives no
     /// record. Never modifies files.
     pub fn open_segment_live(segment: &Path, upto: u64) -> LogReader {
-        LogReader {
-            segments: std::iter::once((segment.to_path_buf(), false)).collect(),
-            current: None,
-            last: 0,
-            upto: Some(upto),
-            strict: false,
-            after_a_gap: false,
-        }
-    }
-
-    /// Reading to recover: from nothing (no checkpoint before it) the log
-    /// must start at LSN 1. One that starts later lost its beginning with a
-    /// checkpoint that is no longer there, and replaying the rest onto an
-    /// empty model would open a database that is missing its data
-    /// (robustness X1).
-    pub fn from_the_start(mut self) -> Self {
-        self.strict = true;
-        self
+        LogReader::new([(segment.to_path_buf(), false)], 0, Some(upto))
     }
 
     /// LSN of the last record returned (or the starting point).
@@ -1202,7 +1149,7 @@ impl LogReader {
                     if record.lsn <= self.last {
                         continue; // already covered by a checkpoint
                     }
-                    if record.lsn != self.last + 1 && self.last == 0 && self.strict {
+                    if record.lsn != self.last + 1 && self.last == 0 && self.upto.is_none() {
                         return Err(Error::Log(format!(
                             "{}: the log starts at LSN {} with no checkpoint before it: the checkpoint that held what came first is missing. The database is not opened; restore the data folder from a backup",
                             seg.path.display(),
@@ -1252,146 +1199,48 @@ impl SegmentReader {
     }
 
     fn next_frame(&mut self) -> Result<Option<LogRecord>> {
-        let mut frame = [0u8; 8];
-        match read_full(&mut self.reader, &mut frame)? {
-            0 => return Ok(None),
-            8 => {}
-            // (Being written: the reader ends where the writer is.)
-            _ if self.live => return Ok(None),
-            _ => {
-                truncate_tail(&self.path, self.is_last, self.offset, "torn frame header", false)?;
-                return Ok(None);
-            }
-        }
-        let len = u32::from_le_bytes(frame[0..4].try_into().unwrap());
-        let crc = u32::from_le_bytes(frame[4..8].try_into().unwrap());
-        // A frame of zeros (a length and a checksum of zero, as a file grown
-        // and not yet written leaves it: the checksum of no bytes is zero)
-        // is no record, as no writer writes an empty one: cut away at the
-        // tail and refused in the middle, as a bad checksum is. (It passed
-        // its checksum and failed to decode, and the log was refused.)
-        if len == 0 {
-            if self.live {
-                return Ok(None);
-            }
-            truncate_tail(&self.path, self.is_last, self.offset, "empty record", true)?;
-            return Ok(None);
-        }
         // A log that is being written has grown since it was opened, and its
         // last record may be on its way into the file: one that is not
         // all there yet ends the read, as the end of the file does. (A
         // record's number is given before the record is in the file, so a
         // reader up to the last number met half a record: an error of a
         // truncated record to whoever read the changes then.)
-        if self.live && len <= MAX_RECORD && self.offset + 8 + len as u64 > self.file_len {
-            self.file_len = fs::metadata(&self.path)?.len();
-            if self.offset + 8 + len as u64 > self.file_len {
-                return Ok(None);
+        let fits = |n: u64| -> std::io::Result<bool> {
+            if self.live && self.offset + 8 + n > self.file_len {
+                self.file_len = fs::metadata(&self.path)?.len();
             }
-        }
-        if len > MAX_RECORD || self.offset + 8 + len as u64 > self.file_len {
-            truncate_tail(&self.path, self.is_last, self.offset, "truncated record", len > MAX_RECORD)?;
-            return Ok(None);
-        }
-        self.buf.resize(len as usize, 0);
-        self.reader.read_exact(&mut self.buf)?;
-        if crc32fast::hash(&self.buf) != crc {
-            truncate_tail(&self.path, self.is_last, self.offset, "checksum mismatch", true)?;
-            return Ok(None);
-        }
-        let record: LogRecord = ciborium::from_reader(&self.buf[..])
-            .map_err(|e| Error::Log(format!("{}: decode at {}: {e}", self.path.display(), self.offset)))?;
-        self.offset += 8 + len as u64;
-        // (The bytes of a large record are not kept beside the record
-        // while it is used, nor for the records after it.)
-        if self.buf.capacity() > READ_KEPT {
-            self.buf = Vec::new();
-        }
-        Ok(Some(record))
-    }
-}
-/// Renames `from` over `to`. On Windows a file another program has open
-/// (a virus scanner or a backup agent, right after it was written) can be
-/// neither renamed nor replaced while it is held: tried again for a second
-/// (robustness D4).
-pub fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            // (Access denied, a sharing or a lock violation.)
-            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) && tries < 40 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(25));
+            Ok(self.offset + 8 + n <= self.file_len)
+        };
+        let (why, damaged) = match read_frame(&mut self.reader, &mut self.buf, fits)? {
+            Frame::Whole => {
+                let record: LogRecord = ciborium::from_reader(&self.buf[..])
+                    .map_err(|e| Error::Log(format!("{}: decode at {}: {e}", self.path.display(), self.offset)))?;
+                self.offset += 8 + self.buf.len() as u64;
+                // (The bytes of a large record are not kept beside the record
+                // while it is used, nor for the records after it.)
+                if self.buf.capacity() > READ_KEPT {
+                    self.buf = Vec::new();
+                }
+                return Ok(Some(record));
             }
-            done => return done,
-        }
+            Frame::Eof => return Ok(None),
+            // (Being written: the reader ends where the writer is.)
+            Frame::Torn | Frame::Truncated | Frame::Empty if self.live => return Ok(None),
+            Frame::Torn => ("torn frame header", false),
+            Frame::Truncated => ("truncated record", false),
+            Frame::TooLarge => ("truncated record", true),
+            // A frame of zeros (a length and a checksum of zero, as a file
+            // grown and not yet written leaves it: the checksum of no bytes
+            // is zero) is no record, as no writer writes an empty one: cut
+            // away at the tail and refused in the middle, as a bad checksum
+            // is. (It passed its checksum and failed to decode, and the log
+            // was refused.)
+            Frame::Empty => ("empty record", true),
+            Frame::BadCrc => ("checksum mismatch", true),
+        };
+        truncate_tail(&self.path, self.is_last, self.offset, why, damaged)?;
+        Ok(None)
     }
-}
-
-/// Makes a directory's entries durable (a file created or renamed in it).
-#[cfg(unix)]
-pub(crate) fn sync_dir(dir: &Path) {
-    if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
-    }
-}
-
-// (Windows keeps a file's name with the file; a directory cannot be synced.)
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_dir: &Path) {}
-
-fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..])? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    Ok(n)
-}
-
-/// Bytes after a damaged frame gone through for a whole one.
-const DAMAGE_SCAN_BYTES: u64 = 256 << 20;
-
-/// Where a whole frame starts after `from` in a file of frames (a length,
-/// a checksum, a payload): one whose length fits the file, whose checksum
-/// matches and whose payload `whole` takes for a record. `None` when
-/// there is none in the bytes gone through.
-///
-/// A write cut short by a crash leaves nothing whole after it. Whole
-/// records after a bad frame mean the file is damaged in its middle, and
-/// cutting it there would drop records that were acknowledged.
-pub fn frame_after(path: &Path, from: u64, whole: impl Fn(&[u8]) -> bool) -> std::io::Result<Option<u64>> {
-    let mut f = File::open(path)?;
-    let len = f.metadata()?.len();
-    if from + 1 >= len {
-        return Ok(None);
-    }
-    f.seek(SeekFrom::Start(from + 1))?;
-    let mut tail = Vec::new();
-    f.take(DAMAGE_SCAN_BYTES).read_to_end(&mut tail)?;
-    // (Bytes that happen to read as a length that fits are checked as a
-    // frame, which is its length to hash: within a bound, so that a long
-    // tail of such bytes does not hold the start up.)
-    let mut hashed = 0usize;
-    let most = tail.len().saturating_mul(8).saturating_add(64 << 20);
-    for at in 0..tail.len().saturating_sub(8) {
-        let n = u32::from_le_bytes(tail[at..at + 4].try_into().unwrap()) as usize;
-        if n == 0 || n > MAX_RECORD as usize || at + 8 + n > tail.len() {
-            continue;
-        }
-        hashed += n;
-        if hashed > most {
-            return Ok(None);
-        }
-        let crc = u32::from_le_bytes(tail[at + 4..at + 8].try_into().unwrap());
-        let payload = &tail[at + 8..at + 8 + n];
-        if crc32fast::hash(payload) == crc && whole(payload) {
-            return Ok(Some(from + 1 + at as u64));
-        }
-    }
-    Ok(None)
 }
 
 /// Cuts the last segment back to `offset`, where a frame is not whole:
@@ -1452,7 +1301,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
             for name in ["a", "b", "c"] {
-                wal.append_deferred(&[op(name)], 0).unwrap();
+                wal.append_deferred(&[op(name)]).unwrap();
             }
             drop(wal);
             let (_, segment) = list_segments(dir.path()).unwrap().pop().unwrap();
@@ -1486,10 +1335,10 @@ mod tests {
     fn a_failed_write_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
         let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
-        assert_eq!(wal.append_deferred(&[op("a")], 0).unwrap(), 1);
+        assert_eq!(wal.append_deferred(&[op("a")]).unwrap(), 1);
         wal.fail_write.store(true, Ordering::Relaxed);
-        assert!(wal.append_deferred(&[op("lost")], 0).is_err());
-        assert_eq!(wal.append_deferred(&[op("b")], 0).unwrap(), 2);
+        assert!(wal.append_deferred(&[op("lost")]).is_err());
+        assert_eq!(wal.append_deferred(&[op("b")]).unwrap(), 2);
         drop(wal);
         let mut seen = Vec::new();
         replay(dir.path(), 0, |r| {
@@ -1523,7 +1372,7 @@ mod tests {
             });
             std::thread::sleep(std::time::Duration::from_millis(50));
             for name in ["a", "b", "c"] {
-                wal.append_deferred(&[op(name)], 0).unwrap();
+                wal.append_deferred(&[op(name)]).unwrap();
             }
             let (written, took) = waiting.join().unwrap();
             assert_eq!(written, 3);
@@ -1575,7 +1424,7 @@ mod tests {
                         let (mut kept, mut refused) = (Vec::new(), 0u32);
                         for i in 0..400 {
                             let name = format!("w{w}-{i}");
-                            match wal.append_deferred(&[op(&name)], 0) {
+                            match wal.append_deferred(&[op(&name)]) {
                                 Ok(lsn) => kept.push((lsn, name)),
                                 Err(_) => refused += 1,
                             }
@@ -1629,10 +1478,10 @@ mod tests {
     fn a_failed_log_takes_no_more_records() {
         let dir = tempfile::tempdir().unwrap();
         let wal = Wal::open(dir.path(), 1, SyncMode::Always, 1 << 20).unwrap();
-        wal.append_deferred(&[op("a")], 0).unwrap();
+        wal.append_deferred(&[op("a")]).unwrap();
         let e = wal.fail("sync failed: test".into());
         assert!(e.to_string().contains("no more records"));
-        assert!(wal.append_deferred(&[op("b")], 0).is_err());
+        assert!(wal.append_deferred(&[op("b")]).is_err());
         assert!(wal.wait_durable(5).is_err());
         assert!(wal.rotate().is_err());
     }
@@ -1688,8 +1537,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wal = Wal::open(dir.path(), 1, SyncMode::Always, 1 << 20).unwrap();
         let long = "u".repeat(300);
-        wal.append_deferred(&[op("a")], 0).unwrap();
-        crate::audit::act_as("rowan", || wal.append_deferred(&[op("b")], 0)).unwrap();
+        wal.append_deferred(&[op("a")]).unwrap();
+        crate::audit::act_as("rowan", || wal.append_deferred(&[op("b")])).unwrap();
         crate::audit::act_as("rowan", || wal.append_encoded(&Wal::encode_ops(&[op("c")][..]).unwrap(), 7)).unwrap();
         crate::audit::act_as(&long, || wal.append_encoded(&Wal::encode_ops(&[op("d")][..]).unwrap(), 0)).unwrap();
         wal.append_encoded(&Wal::encode_ops(&[op("e")][..]).unwrap(), 0).unwrap();
@@ -1703,62 +1552,6 @@ mod tests {
         let users: Vec<Option<&str>> = seen.iter().map(|r| r.user.as_deref()).collect();
         assert_eq!(users, [None, Some("rowan"), Some("rowan"), Some(long.as_str()), None]);
         assert_eq!(seen[2].catalog_lsn, 7);
-    }
-
-    /// Operations encoded ahead of their record read back as those of a
-    /// record encoded whole, with positions and catalog positions of every
-    /// size the record's integers take.
-    #[test]
-    fn records_of_operations_encoded_ahead_read_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = Wal::open(dir.path(), 1, SyncMode::Always, 1 << 20).unwrap();
-        let catalogs = [0u64, 23, 24, 255, 256, 65_535, 65_536, u32::MAX as u64, u32::MAX as u64 + 1];
-        for (i, c) in catalogs.iter().enumerate() {
-            let ops = [op(&format!("d{i}")), op("e")];
-            if i % 2 == 0 {
-                wal.append_encoded(&Wal::encode_ops(&ops[..]).unwrap(), *c).unwrap();
-            } else {
-                wal.append_deferred(&ops, *c).unwrap();
-            }
-        }
-        drop(wal);
-        let mut seen = Vec::new();
-        replay(dir.path(), 0, |r| {
-            seen.push(r);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seen.len(), catalogs.len());
-        for (i, (r, c)) in seen.iter().zip(catalogs).enumerate() {
-            assert_eq!((r.lsn, r.catalog_lsn, r.ops.len()), (i as u64 + 1, c, 2));
-            assert!(matches!(&r.ops[0], Op::CreateDimension { name } if *name == format!("d{i}")));
-        }
-        let mut b = Vec::new();
-        for v in [0u64, 23, 24, 255, 256, 65_535, 65_536, u32::MAX as u64, u64::MAX] {
-            b.clear();
-            cbor_uint(&mut b, v);
-            let mut expected = Vec::new();
-            ciborium::into_writer(&v, &mut expected).unwrap();
-            assert_eq!(b, expected, "{v}");
-        }
-    }
-
-    #[test]
-    fn append_and_replay() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = Wal::open(dir.path(), 1, SyncMode::Always, 1 << 20).unwrap();
-        assert_eq!(wal.append(&[op("a")]).unwrap(), 1);
-        assert_eq!(wal.append(&[op("b"), op("c")]).unwrap(), 2);
-        drop(wal);
-        let mut seen = Vec::new();
-        let last = replay(dir.path(), 0, |r| {
-            seen.push(r);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(last, 2);
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[1].ops.len(), 2);
     }
 
     /// A record whose operations' checksum was worked out before the log's
@@ -1800,7 +1593,7 @@ mod tests {
                 s.spawn(move || {
                     for i in 0..each {
                         // Written, then made durable as a second step.
-                        let lsn = wal.append_deferred(&[op(&format!("t{t}-{i}"))], 0).unwrap();
+                        let lsn = wal.append_deferred(&[op(&format!("t{t}-{i}"))]).unwrap();
                         wal.wait_durable(lsn).unwrap();
                         assert!(wal.durable_lsn.load(Ordering::Acquire) >= lsn);
                     }
@@ -1826,46 +1619,9 @@ mod tests {
         );
         assert_eq!(seen, (1..=records).collect::<Vec<_>>());
         let lazy = Wal::open(dir.path(), records + 1, SyncMode::Never, 1 << 20).unwrap();
-        let lsn = lazy.append_deferred(&[op("z")], 0).unwrap();
+        let lsn = lazy.append_deferred(&[op("z")]).unwrap();
         lazy.wait_durable(lsn).unwrap();
         assert_eq!(lazy.syncs(), 0);
-    }
-
-    /// A file renamed over one another program holds open for a moment (a
-    /// scanner, a backup agent) is renamed once it is let go, not refused
-    /// (robustness D4); over one nobody holds, at once.
-    #[test]
-    fn a_rename_waits_out_a_file_held_for_a_moment() {
-        let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (dir.path().join("vote.tmp"), dir.path().join("vote"));
-        std::fs::write(&to, b"old").unwrap();
-        std::fs::write(&from, b"new").unwrap();
-        rename_over(&from, &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"new");
-        // (Held without leave to delete or replace it, as such programs
-        // hold files on Windows; elsewhere a held file is renamed over.)
-        std::fs::write(&from, b"newer").unwrap();
-        #[cfg(windows)]
-        let held = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().read(true).share_mode(1).open(&to).unwrap()
-        };
-        #[cfg(not(windows))]
-        let held = File::open(&to).unwrap();
-        #[cfg(windows)]
-        assert!(std::fs::rename(&from, &to).is_err(), "a held file is renamed over: the test tells nothing");
-        let began = std::time::Instant::now();
-        let holder = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            drop(held);
-        });
-        rename_over(&from, &to).unwrap();
-        #[cfg(windows)]
-        assert!(began.elapsed() >= std::time::Duration::from_millis(150), "{:?}", began.elapsed());
-        let _ = began;
-        holder.join().unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"newer");
-        assert!(!from.exists());
     }
 
     /// A writer is told its record is in the file only once it is: whether
@@ -1881,7 +1637,7 @@ mod tests {
                 let wal = &wal;
                 s.spawn(move || {
                     for i in 0..each {
-                        let lsn = wal.append_deferred(&[op(&format!("t{t}-{i}"))], 0).unwrap();
+                        let lsn = wal.append_deferred(&[op(&format!("t{t}-{i}"))]).unwrap();
                         let flushed = wal.flushed_lsn.load(Ordering::Acquire);
                         assert!(flushed >= lsn, "record {lsn} reported written, the file holds up to {flushed}");
                     }
@@ -1898,30 +1654,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, (1..=records).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn torn_tail_is_truncated() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
-        wal.append(&[op("a")]).unwrap();
-        wal.append(&[op("b")]).unwrap();
-        drop(wal);
-        let (_, path) = list_segments(dir.path()).unwrap().pop().unwrap();
-        let len = fs::metadata(&path).unwrap().len();
-        OpenOptions::new().write(true).open(&path).unwrap().set_len(len - 3).unwrap();
-        let mut n = 0;
-        assert_eq!(
-            replay(dir.path(), 0, |_| {
-                n += 1;
-                Ok(())
-            })
-            .unwrap(),
-            1
-        );
-        assert_eq!(n, 1);
-        // File was repaired: a second replay sees the same single record.
-        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 1);
     }
 
     /// A sync waits for the writers the last one showed, within half of
@@ -1976,61 +1708,6 @@ mod tests {
         assert!(few.wait().is_none());
     }
 
-    /// Where the frames of a segment start.
-    fn frames(path: &Path) -> Vec<u64> {
-        let bytes = fs::read(path).unwrap();
-        let (mut at, mut out) = (HEADER_LEN as usize, Vec::new());
-        while at + 8 <= bytes.len() {
-            out.push(at as u64);
-            at += 8 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        }
-        out
-    }
-
-    fn flip(path: &Path, at: u64) {
-        let mut bytes = fs::read(path).unwrap();
-        bytes[at as usize] ^= 0x55;
-        fs::write(path, bytes).unwrap();
-    }
-
-    /// A record damaged in the middle of the log is not a torn tail: the
-    /// log is refused and left as it is. Damaged at its end, the tail is
-    /// cut and kept aside.
-    #[test]
-    fn damage_in_the_middle_is_not_cut_away() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
-        for name in ["a", "b", "c"] {
-            wal.append(&[op(name)]).unwrap();
-        }
-        drop(wal);
-        let (_, path) = list_segments(dir.path()).unwrap().pop().unwrap();
-        let starts = frames(&path);
-        assert_eq!(starts.len(), 3);
-        let len = fs::metadata(&path).unwrap().len();
-        // The second record's payload.
-        flip(&path, starts[1] + 10);
-        let e = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
-        assert!(e.contains("damaged in its middle"), "{e}");
-        assert_eq!(fs::metadata(&path).unwrap().len(), len);
-        // Its length made too large to fit: the same.
-        flip(&path, starts[1] + 10);
-        flip(&path, starts[1] + 3);
-        let e = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
-        assert!(e.contains("damaged in its middle"), "{e}");
-        assert_eq!(fs::metadata(&path).unwrap().len(), len);
-        flip(&path, starts[1] + 3);
-        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 3);
-        // The last record: cut, and kept aside.
-        flip(&path, starts[2] + 10);
-        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 2);
-        assert_eq!(fs::metadata(&path).unwrap().len(), starts[2]);
-        let aside = PathBuf::from(format!("{}.damaged", path.display()));
-        assert_eq!(fs::metadata(&aside).unwrap().len(), len - starts[2]);
-        // (What is kept aside is no segment.)
-        assert_eq!(list_segments(dir.path()).unwrap().len(), 1);
-    }
-
     /// An empty segment named after an LSN the log has not reached does
     /// not make the segment being written an earlier one: its torn tail is
     /// cut as a tail.
@@ -2049,25 +1726,6 @@ mod tests {
         assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 1);
         assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 1);
     }
-
-    #[test]
-    fn segments_roll_and_skip_checkpointed() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 4096).unwrap();
-        let big = "x".repeat(1500);
-        for _ in 0..10 {
-            wal.append(&[op(&big)]).unwrap();
-        }
-        assert!(list_segments(dir.path()).unwrap().len() > 2);
-        drop(wal);
-        let mut lsns = Vec::new();
-        replay(dir.path(), 4, |r| {
-            lsns.push(r.lsn);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(lsns, (5..=10).collect::<Vec<_>>());
-    }
     /// A record says its user and what it depends on also where there is
     /// neither (as null), written from operations encoded ahead or whole;
     /// a log with a record that lacks either is refused, not read as if
@@ -2078,15 +1736,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let wal = Wal::open(dir.path(), 1, SyncMode::Always, 1 << 20).unwrap();
             wal.append(&[op("a")]).unwrap();
-            let whole = LogRecord {
-                lsn: 2,
-                timestamp_us: 5,
-                ops: vec![op("b")],
-                catalog_lsn: 0,
-                user: None,
-                users: Vec::new(),
-                depends: None,
-            };
+            let whole = LogRecord::new(2, 5, vec![op("b")], 0);
             wal.append_record(&whole).unwrap();
             drop(wal);
             assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 2);
@@ -2120,57 +1770,6 @@ mod tests {
                 "record {lacking} without {field}: {refused}"
             );
         }
-    }
-
-    /// Zeros at the end of the last segment (a file grown and not yet
-    /// written: a frame of zeros passes its checksum, that of no bytes
-    /// being zero) are cut away, and kept aside; before a whole record
-    /// they are damage in the middle, refused. (The log was refused at
-    /// zeros at its end.)
-    #[test]
-    fn zeros_at_the_end_of_a_log_are_cut_away() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
-        wal.append(&[op("a")]).unwrap();
-        wal.append(&[op("b")]).unwrap();
-        drop(wal);
-        let (_, path) = list_segments(dir.path()).unwrap().pop().unwrap();
-        let whole = fs::read(&path).unwrap();
-        let mut zeros = whole.clone();
-        zeros.resize(whole.len() + 4096, 0);
-        fs::write(&path, &zeros).unwrap();
-        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 2);
-        assert_eq!(fs::read(&path).unwrap(), whole);
-        assert_eq!(fs::metadata(PathBuf::from(format!("{}.damaged", path.display()))).unwrap().len(), 4096);
-        let starts = frames(&path);
-        let mut middle = whole[..starts[1] as usize].to_vec();
-        middle.extend([0; 8]);
-        middle.extend(&whole[starts[1] as usize..]);
-        fs::write(&path, &middle).unwrap();
-        let e = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
-        assert!(e.contains("damaged in its middle"), "{e}");
-    }
-
-    /// The last segment whose header is whole and not the log's, with
-    /// records after it, is refused (a header is on disk before the first
-    /// record is written: it is damage). It was passed over as a header
-    /// not yet whole, and the database opened without its records.
-    #[test]
-    fn a_last_segment_of_another_magic_with_records_after_it_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
-        wal.append(&[op("a")]).unwrap();
-        drop(wal);
-        let (_, path) = list_segments(dir.path()).unwrap().pop().unwrap();
-        let whole = fs::read(&path).unwrap();
-        flip(&path, 2);
-        let e = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
-        assert!(e.contains("bad segment header"), "{e}");
-        // A header alone of another magic holds nothing: passed over.
-        fs::write(&path, &fs::read(&path).unwrap()[..HEADER_LEN as usize]).unwrap();
-        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 0);
-        fs::write(&path, whole).unwrap();
-        assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 1);
     }
 }
 

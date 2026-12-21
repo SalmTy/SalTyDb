@@ -797,7 +797,7 @@ fn forget_name_in_files(
             continue;
         }
         // (A file a scanner or a backup agent holds a moment is waited out.)
-        saltydb_core::wal::rename_over(&made, &file)?;
+        saltydb_core::fsutil::rename_over(&made, &file)?;
     }
     Ok(changed)
 }

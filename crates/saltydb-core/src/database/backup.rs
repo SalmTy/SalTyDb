@@ -164,7 +164,7 @@ impl Database {
             let _ = fs::remove_dir_all(&staging);
             checkpoint::step("backup staging removed");
             let image = checkpoint::checkpoint_path(&partial, lsn);
-            let (bytes, crc32) = hash_file(&image)?;
+            let (bytes, crc32) = hash_stream(&image, None)?;
             files.push(BackupFile { path: file_name(&image), bytes, crc32 });
             // The audit log, with no entry being written meanwhile.
             for copy in self.audit.copy_into(&partial)? {
@@ -200,8 +200,8 @@ impl Database {
             f.write_all(&text)?;
             f.sync_all()?;
             checkpoint::step("backup manifest written");
-            crate::wal::sync_dir(&checkpoint::runs_dir(&partial));
-            crate::wal::sync_dir(&partial);
+            let _ = crate::fsutil::sync_dir(&checkpoint::runs_dir(&partial));
+            let _ = crate::fsutil::sync_dir(&partial);
             // Read back and checked before it is a backup.
             verify_backup(&partial)
         })();
@@ -216,9 +216,9 @@ impl Database {
         if to.exists() {
             fs::remove_dir(to)?;
         }
-        crate::wal::rename_over(&partial, to)?;
+        crate::fsutil::rename_over(&partial, to)?;
         if let Some(parent) = to.parent() {
-            crate::wal::sync_dir(parent);
+            let _ = crate::fsutil::sync_dir(parent);
         }
         checkpoint::step("backup named");
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -320,7 +320,8 @@ fn read_manifest(dir: &Path) -> Result<BackupManifest> {
     let m: BackupManifest = serde_json::from_slice(&text)
         .map_err(|e| Error::Stored(format!("{}: not a backup manifest ({e})", path.display())))?;
     if m.format != FORMAT {
-        return Err(Error::Stored(format!("{}: format {} is not known", path.display(), m.format)));
+        let why = checkpoint::another_version("backup manifest", m.format, FORMAT);
+        return Err(Error::Stored(format!("{}: {why}", path.display())));
     }
     Ok(m)
 }
@@ -338,7 +339,7 @@ pub fn verify_backup(dir: &Path) -> Result<BackupReport> {
             return Err(Error::Stored(format!("{}: a file outside the backup ({})", dir.display(), f.path)));
         }
         let path = dir.join(&f.path);
-        let (len, crc) = hash_file(&path).map_err(|e| Error::Stored(format!("{}: {e}", path.display())))?;
+        let (len, crc) = hash_stream(&path, None).map_err(|e| Error::Stored(format!("{}: {e}", path.display())))?;
         if len != f.bytes || crc != f.crc32 {
             return Err(Error::Stored(format!(
                 "{} is not as the backup wrote it ({len} bytes, CRC-32 {crc:08x}; written: {} bytes, {:08x})",
@@ -387,7 +388,7 @@ fn file_name(path: &Path) -> String {
 /// otherwise a copy. Gives its length and CRC-32.
 fn place(from: &Path, to: &Path) -> std::io::Result<(u64, u32)> {
     if fs::hard_link(from, to).is_ok() {
-        return hash_file(to);
+        return hash_stream(to, None);
     }
     copy_hashed(from, to)
 }
@@ -395,33 +396,23 @@ fn place(from: &Path, to: &Path) -> std::io::Result<(u64, u32)> {
 /// Copies a file, on disk before it returns, giving the length and CRC-32
 /// of what was read.
 fn copy_hashed(from: &Path, to: &Path) -> std::io::Result<(u64, u32)> {
-    let mut r = File::open(from)?;
     let mut w = File::create(to)?;
-    let mut h = crc32fast::Hasher::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut len = 0u64;
-    loop {
-        let n = r.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-        w.write_all(&buf[..n])?;
-        len += n as u64;
-    }
+    let hashed = hash_stream(from, Some(&mut w))?;
     w.sync_all()?;
-    Ok((len, h.finalize()))
+    Ok(hashed)
 }
 
 /// The length and CRC-32 of a file copied by another means, made durable.
 fn hash_synced(path: &Path) -> std::io::Result<(u64, u32)> {
     // (Windows flushes a file only through a handle that may write.)
     fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
-    hash_file(path)
+    hash_stream(path, None)
 }
 
-fn hash_file(path: &Path) -> std::io::Result<(u64, u32)> {
-    let mut r = File::open(path)?;
+/// The length and CRC-32 of the file at `from`, written on into `to` as
+/// it is read.
+fn hash_stream(from: &Path, mut to: Option<&mut File>) -> std::io::Result<(u64, u32)> {
+    let mut r = File::open(from)?;
     let mut h = crc32fast::Hasher::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut len = 0u64;
@@ -431,6 +422,9 @@ fn hash_file(path: &Path) -> std::io::Result<(u64, u32)> {
             return Ok((len, h.finalize()));
         }
         h.update(&buf[..n]);
+        if let Some(to) = to.as_mut() {
+            to.write_all(&buf[..n])?;
+        }
         len += n as u64;
     }
 }

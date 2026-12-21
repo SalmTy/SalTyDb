@@ -244,7 +244,7 @@ impl Drop for WritesAccepted {
 }
 
 /// A shard write prepared by the leader of the shard group.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ShardWrite {
     /// Catalog position the write was validated against.
     pub catalog_lsn: u64,
@@ -688,9 +688,9 @@ impl Database {
         let mut readers: Vec<(u32, LogReader, Option<LogRecord>)> = Vec::new();
         for id in shards.existing() {
             let after = shard_start.get(&id).copied().unwrap_or(0);
-            readers.push((id, LogReader::open(&shards.dir(id), after)?.from_the_start(), None));
+            readers.push((id, LogReader::open(&shards.dir(id), after)?, None));
         }
-        let mut catalog = LogReader::open(&dir, checkpoint_lsn)?.from_the_start();
+        let mut catalog = LogReader::open(&dir, checkpoint_lsn)?;
         let mut replayed = 0u64;
         // Records of cells whose catalog record is not there: logged before
         // it was on disk and never acknowledged (nothing that was
@@ -781,7 +781,7 @@ impl Database {
         let waits = crate::deadlock::Waits::new(&config.name);
         let db = Arc::new(Database {
             this: std::sync::OnceLock::new(),
-            audit: crate::audit::AuditLog::open_keeping(
+            audit: crate::audit::AuditLog::open(
                 dir.join(crate::audit::FILE),
                 crate::audit::Keeping {
                     max_bytes: config.engine.audit_log_max_mb.max(1) << 20,
@@ -859,7 +859,7 @@ impl Database {
     }
 
     /// Changes the audit log's entries where they lie and makes its chain
-    /// again (see [`crate::audit::Log::rewrite`]): how many were changed,
+    /// again (see [`crate::audit::AuditLog::rewrite`]): how many were changed,
     /// and the id of the first.
     pub fn rewrite_audit_log(
         &self,

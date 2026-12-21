@@ -141,15 +141,7 @@ mod tests {
         check("ViewTitle", &ViewTitle { axis, selected: None }, &["selected"], &mut read);
 
         // What log records and consensus entries hold.
-        let record = crate::wal::LogRecord {
-            lsn: 1,
-            timestamp_us: 1,
-            ops: Vec::new(),
-            catalog_lsn: 0,
-            user: None,
-            users: Vec::new(),
-            depends: None,
-        };
+        let record = crate::wal::LogRecord::new(1, 1, Vec::new(), 0);
         check("LogRecord", &record, &["user", "depends"], &mut read);
         let addressed = AddressedElement { id: 1, name: s(), element_type: ElementType::Numeric, hierarchy: None };
         check("AddressedElement", &addressed, &["hierarchy"], &mut read);

@@ -62,15 +62,7 @@ impl Database {
         });
         let outcome = match staged {
             Ok(()) => {
-                self.wal.append_record(&LogRecord {
-                    lsn,
-                    timestamp_us,
-                    ops: logged,
-                    catalog_lsn: 0,
-                    user: None,
-                    users: Vec::new(),
-                    depends: None,
-                })?;
+                self.wal.append_record(&LogRecord::new(lsn, timestamp_us, logged, 0))?;
                 model.generation = self.model().generation + 1;
                 Effect::apply_all(effects, ts, &self.shards);
                 let membership = ops.iter().rev().find_map(|o| match o {
@@ -86,15 +78,7 @@ impl Database {
                 Ok(lsn)
             }
             Err(e) => {
-                self.wal.append_record(&LogRecord {
-                    lsn,
-                    timestamp_us,
-                    ops: Vec::new(),
-                    catalog_lsn: 0,
-                    user: None,
-                    users: Vec::new(),
-                    depends: None,
-                })?;
+                self.wal.append_record(&LogRecord::new(lsn, timestamp_us, Vec::new(), 0))?;
                 Err(e)
             }
         };
@@ -121,15 +105,12 @@ impl Database {
                 }
             }
         }
-        self.wal.append_record(&LogRecord {
+        self.wal.append_record(&LogRecord::new(
             lsn,
             timestamp_us,
-            ops: if refused.is_some() { Vec::new() } else { ops.to_vec() },
-            catalog_lsn: 0,
-            user: None,
-            users: Vec::new(),
-            depends: None,
-        })?;
+            if refused.is_some() { Vec::new() } else { ops.to_vec() },
+            0,
+        ))?;
         if let Some(e) = refused {
             return Ok(Err(e));
         }
@@ -229,26 +210,10 @@ impl Database {
         let old = self.old_values(&model, &kept);
         kept.extend(old);
         if let Some(e) = failure {
-            log.append_record(&LogRecord {
-                lsn,
-                timestamp_us,
-                ops: Vec::new(),
-                catalog_lsn,
-                user: None,
-                users: Vec::new(),
-                depends: None,
-            })?;
+            log.append_record(&LogRecord::new(lsn, timestamp_us, Vec::new(), catalog_lsn))?;
             return Ok(Err(e));
         }
-        log.append_record(&LogRecord {
-            lsn,
-            timestamp_us,
-            ops: kept,
-            catalog_lsn,
-            user: None,
-            users: Vec::new(),
-            depends: None,
-        })?;
+        log.append_record(&LogRecord::new(lsn, timestamp_us, kept, catalog_lsn))?;
         let ts = timestamp_us / 1000;
         let _applying = crate::cube::Applying::begin();
         for ((cube, writes), add) in batches {

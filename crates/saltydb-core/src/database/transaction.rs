@@ -925,7 +925,7 @@ impl Transaction<'_> {
                     for op in clears.iter().rev() {
                         self.ops.insert(0, op.clone());
                     }
-                    let lsn = db.wal.append_deferred(&self.ops, 0)?;
+                    let lsn = db.wal.append_deferred(&self.ops)?;
                     db.spills.lock().push((lsn, file.keep()));
                     lsn
                 } else {
@@ -939,16 +939,13 @@ impl Transaction<'_> {
                         true => streamed.iter().chain(&added).map(|(cube, cells)| (&**cube, cells)).collect(),
                         false => Vec::new(),
                     };
-                    db.wal.append_deferred_from(
-                        &crate::ops::TxOps {
-                            clears: &clears,
-                            overlays: &overlays,
-                            adds: &adds,
-                            ops: &self.ops,
-                            old: &old,
-                        },
-                        0,
-                    )?
+                    db.wal.append_deferred(&crate::ops::TxOps {
+                        clears: &clears,
+                        overlays: &overlays,
+                        adds: &adds,
+                        ops: &self.ops,
+                        old: &old,
+                    })?
                 };
                 let now = self.now;
                 // (One across every cube the commit writes.)
@@ -1199,7 +1196,7 @@ impl Transaction<'_> {
         // cube is written.
         let old = db.old_values(&current, &self.ops);
         self.ops.extend(old);
-        let lsn = db.wal.append_deferred(&self.ops, 0)?;
+        let lsn = db.wal.append_deferred(&self.ops)?;
         model.generation = current.generation + 1;
         let now = self.now;
         // Applied under the written cubes' commit locks (in name order), so a
@@ -1243,9 +1240,8 @@ fn audit_model_changes(db: &Database, ops: &[Op], now: u64) {
         return;
     }
     let user = crate::audit::actor();
-    let entries: Vec<crate::audit::AuditEntry> = grouped_ops(ops)
-        .into_iter()
-        .map(|(object_type, object_name, description)| crate::audit::AuditEntry {
+    db.audit.append(grouped_ops(ops).into_iter().map(|(object_type, object_name, description)| {
+        crate::audit::AuditEntry {
             id: 0,
             time: now,
             user: user.clone(),
@@ -1253,9 +1249,8 @@ fn audit_model_changes(db: &Database, ops: &[Op], now: u64) {
             object_type: object_type.to_string(),
             object_name,
             hash: String::new(),
-        })
-        .collect();
-    db.audit.append(entries);
+        }
+    }));
 }
 
 /// Commits that staged their operations again as a model change does

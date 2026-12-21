@@ -19,17 +19,8 @@ use crate::value::CellValue;
 /// A record as the reader's own type is written: the bytes every writer
 /// of the log has to give for it.
 fn payload_of(r: &LogRecord) -> Vec<u8> {
-    let wire = LogRecordRef {
-        lsn: r.lsn,
-        timestamp_us: r.timestamp_us,
-        ops: r.ops.as_slice(),
-        catalog_lsn: r.catalog_lsn,
-        user: r.user.as_deref(),
-        users: &r.users,
-        depends: r.depends,
-    };
     let mut out = Vec::new();
-    ciborium::into_writer(&wire, &mut out).unwrap();
+    ciborium::into_writer(r, &mut out).unwrap();
     out
 }
 
@@ -72,16 +63,6 @@ fn read(dir: &Path, after: u64) -> Result<Vec<LogRecord>> {
         out.push(r);
         Ok(())
     })?;
-    Ok(out)
-}
-
-/// As [`read`], from nothing (no checkpoint before the log).
-fn read_from_the_start(dir: &Path) -> Result<Vec<LogRecord>> {
-    let mut reader = LogReader::open(dir, 0)?.from_the_start();
-    let mut out = Vec::new();
-    while let Some(r) = reader.next_record()? {
-        out.push(r);
-    }
     Ok(out)
 }
 
@@ -136,15 +117,7 @@ fn op(n: &str) -> Op {
 
 /// A record of a fixed shape (no clock in it), for logs made by hand.
 fn shaped(lsn: u64, shape: usize) -> LogRecord {
-    let base = LogRecord {
-        lsn,
-        timestamp_us: 1_700_000_000_000_000 + lsn,
-        ops: vec![op(&format!("d{lsn}"))],
-        catalog_lsn: 0,
-        user: None,
-        users: Vec::new(),
-        depends: None,
-    };
+    let base = LogRecord::new(lsn, 1_700_000_000_000_000 + lsn, vec![op(&format!("d{lsn}"))], 0);
     match shape {
         0 => base,
         1 => LogRecord { user: Some("Zoë 東".into()), catalog_lsn: 300, ..base },
@@ -583,7 +556,7 @@ fn every_kind_of_operation_is_logged_and_read_back_as_written() {
     let dir = tempfile::tempdir().unwrap();
     let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 20).unwrap();
     for op in &ops {
-        wal.append_deferred(std::slice::from_ref(op), 0).unwrap();
+        wal.append_deferred(std::slice::from_ref(op)).unwrap();
     }
     let mut all = ops.clone();
     while cbor(&all).len() < CRC_AHEAD {
@@ -605,7 +578,7 @@ fn every_kind_of_operation_is_logged_and_read_back_as_written() {
     wal.append_record(&replicated).unwrap();
     let publish = Op::PublishSandbox { owner: "ana".into(), name: "What if".into(), at_revision: None };
     assert!(Wal::encode_ops(&[publish.clone()][..]).is_err());
-    assert!(wal.append_deferred(&[publish], 0).is_err());
+    assert!(wal.append_deferred(&[publish]).is_err());
     assert_eq!(wal.append(&[op("after")]).unwrap(), n + 3, "the refused one took no place");
     drop(wal);
 
@@ -681,7 +654,6 @@ fn a_records_fields_at_every_size_their_encoding_takes_read_back() {
             [(first, None), (first + 1, Some(first - 1))]
         );
         assert_eq!(payloads_in(dir.path()), bytes_of(&records));
-        assert_eq!(bytes_of(&read(dir.path(), 0).unwrap()), bytes_of(&records));
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -705,7 +677,7 @@ fn a_records_fields_at_every_size_their_encoding_takes_read_back() {
     }
     names.push("Zoë Ångström-東京 🙂".into());
     for name in &names {
-        crate::audit::act_as(name, || wal.append_deferred(&[op("u")], 0)).unwrap();
+        crate::audit::act_as(name, || wal.append_deferred(&[op("u")])).unwrap();
         crate::audit::act_as(name, || wal.append_encoded_aside(&Wal::encode_ops(&[op("v")][..]).unwrap())).unwrap();
         expect.push((0, Some(name.clone()), None));
         expect.push((0, Some(name.clone()), None));
@@ -760,11 +732,11 @@ fn write_shape(wal: &Wal, shape: usize, i: usize) -> Expected {
     let ops = vec![op(&format!("r{i}"))];
     match shape {
         0 => {
-            wal.append_deferred(&ops, 0).unwrap();
+            wal.append_deferred(&ops).unwrap();
             (0, None, Vec::new(), None, ops)
         }
         1 => {
-            crate::audit::act_as("Zoë 東", || wal.append_deferred(&ops, 300)).unwrap();
+            crate::audit::act_as("Zoë 東", || wal.append_encoded(&Wal::encode_ops(&ops).unwrap(), 300)).unwrap();
             (300, Some("Zoë 東".into()), Vec::new(), None, ops)
         }
         2 => {
@@ -832,7 +804,6 @@ fn every_sequence_of_a_few_record_shapes_reads_back_as_written() {
                 check_segment_names(dir.path());
                 let segments = list_segments(dir.path()).unwrap().len();
                 assert_eq!(segments, if segment_bytes == 1 { len.max(1) } else { 1 }, "{seq:?}");
-                assert_eq!(bytes_of(&read_from_the_start(dir.path()).unwrap()), bytes_of(&records));
             }
         }
     }
@@ -933,12 +904,9 @@ fn a_log_cut_at_any_byte_reads_as_its_whole_records_and_is_cut_back_to_them() {
         clear(dir.path());
         let a = put_segment(dir.path(), 1, &first[..cut]);
         let b = put_segment(dir.path(), 3, &second);
-        assert!(read_from_the_start(dir.path()).is_err(), "the first of two segments cut at {cut}");
         // (Cut to its header, the log reads as one starting at 3, which
         // only a checkpoint before it explains.)
-        if cut != HEADER_LEN as usize {
-            assert!(read(dir.path(), 0).is_err(), "the first of two segments cut at {cut}");
-        }
+        assert!(read(dir.path(), 0).is_err(), "the first of two segments cut at {cut}");
         assert_eq!(fs::metadata(&a).unwrap().len() as usize, cut);
         assert_eq!(fs::read(&b).unwrap(), second);
     }
@@ -990,6 +958,9 @@ fn check_changed(dir: &Path, segments: &[(u64, Vec<LogRecord>)], which: usize, a
                 assert_eq!(bytes_of(&got), bytes_of(&all[..before + k]), "{what}");
                 assert_eq!(fs::metadata(&paths[which]).unwrap().len() as usize, start, "{what}");
                 let aside = damaged_beside(&paths[which]);
+                // (A change past its length leaves the frame all there and
+                // wrong: kept aside.)
+                assert!(at < start + 4 || aside.exists(), "{what}: not kept aside");
                 if aside.exists() {
                     assert_eq!(fs::metadata(&aside).unwrap().len() as usize, changed_len - start, "{what}");
                 }
@@ -1202,7 +1173,7 @@ fn a_segment_header_in_every_state_is_passed_over_or_refused() {
     put_segment(dir.path(), 1, &header());
     put_segment(dir.path(), 3, &second_bytes);
     assert_eq!(read(dir.path(), 2).unwrap().len(), 2);
-    let e = read_from_the_start(dir.path()).unwrap_err().to_string();
+    let e = read(dir.path(), 0).unwrap_err().to_string();
     assert!(e.contains("starts at LSN 3 with no checkpoint"), "{e}");
 }
 
@@ -1239,7 +1210,7 @@ fn records_after_every_checkpoint_position_are_read_with_every_set_of_segments()
             let sub = tempfile::tempdir().unwrap();
             let path = sub.path().join(segment_name(*first));
             fs::copy(&segments.iter().find(|(f, _)| f == first).unwrap().1, &path).unwrap();
-            read(sub.path(), 0).unwrap().iter().map(|r| r.lsn).collect()
+            read(sub.path(), first - 1).unwrap().iter().map(|r| r.lsn).collect()
         })
         .collect();
     assert!(held.iter().all(|h| !h.is_empty() && h.len() <= 3), "{held:?}");
@@ -1253,37 +1224,28 @@ fn records_after_every_checkpoint_position_are_read_with_every_set_of_segments()
             }
         }
         for after in 0..=11u64 {
-            for strict in [false, true] {
-                if strict && after > 0 {
-                    continue;
-                }
-                // What the reader is to give.
-                let later: Vec<u64> = there.iter().copied().filter(|l| *l > after).collect();
-                let expect: std::result::Result<Vec<u64>, String> = match later.first() {
-                    None => Ok(Vec::new()),
-                    Some(&l) if after == 0 && strict && l != 1 => Err(format!("starts at LSN {l}")),
-                    Some(&l) if after > 0 && l != after + 1 => Err(format!("expected {} got {l}", after + 1)),
-                    _ => match later.windows(2).find(|w| w[1] != w[0] + 1) {
-                        Some(w) => Err(format!("expected {} got {}", w[0] + 1, w[1])),
-                        None => Ok(later.clone()),
-                    },
-                };
-                let got = match strict {
-                    true => read_from_the_start(sub.path()),
-                    false => read(sub.path(), after),
-                };
-                let what = format!("segments {kept:#b}, after {after}, from the start {strict}");
-                match (got, expect) {
-                    (Ok(got), Ok(expect)) => {
-                        assert_eq!(got.iter().map(|r| r.lsn).collect::<Vec<_>>(), expect, "{what}");
-                        let full = bytes_of(&all);
-                        for r in &got {
-                            assert_eq!(payload_of(r), full[r.lsn as usize - 1], "{what}");
-                        }
+            // What the reader is to give.
+            let later: Vec<u64> = there.iter().copied().filter(|l| *l > after).collect();
+            let expect: std::result::Result<Vec<u64>, String> = match later.first() {
+                None => Ok(Vec::new()),
+                Some(&l) if after == 0 && l != 1 => Err(format!("starts at LSN {l}")),
+                Some(&l) if after > 0 && l != after + 1 => Err(format!("expected {} got {l}", after + 1)),
+                _ => match later.windows(2).find(|w| w[1] != w[0] + 1) {
+                    Some(w) => Err(format!("expected {} got {}", w[0] + 1, w[1])),
+                    None => Ok(later.clone()),
+                },
+            };
+            let what = format!("segments {kept:#b}, after {after}");
+            match (read(sub.path(), after), expect) {
+                (Ok(got), Ok(expect)) => {
+                    assert_eq!(got.iter().map(|r| r.lsn).collect::<Vec<_>>(), expect, "{what}");
+                    let full = bytes_of(&all);
+                    for r in &got {
+                        assert_eq!(payload_of(r), full[r.lsn as usize - 1], "{what}");
                     }
-                    (Err(e), Err(why)) => assert!(e.to_string().contains(&why), "{what}: {e} (not {why})"),
-                    (got, expect) => panic!("{what}: {:?} where {expect:?}", got.map(|g| g.len())),
                 }
+                (Err(e), Err(why)) => assert!(e.to_string().contains(&why), "{what}: {e} (not {why})"),
+                (got, expect) => panic!("{what}: {:?} where {expect:?}", got.map(|g| g.len())),
             }
         }
     }
@@ -1314,7 +1276,7 @@ fn records_out_of_order_in_a_segment_are_refused_at_a_gap() {
         let dir = tempfile::tempdir().unwrap();
         let records: Vec<LogRecord> = lsns.iter().map(|l| shaped(*l, 0)).collect();
         put_segment(dir.path(), lsns[0], &segment_of(&records).0);
-        match (read(dir.path(), 0), expect) {
+        match (read(dir.path(), lsns[0] - 1), expect) {
             (Ok(got), Ok(expect)) => assert_eq!(got.iter().map(|r| r.lsn).collect::<Vec<_>>(), expect),
             (Err(e), Err(why)) => assert!(e.to_string().contains(why), "{lsns:?}: {e}"),
             (got, expect) => panic!("{lsns:?}: {:?} where {expect:?}", got.map(|g| g.len())),
@@ -1388,7 +1350,7 @@ fn a_record_past_the_largest_is_refused_and_a_frame_claiming_one_is_cut_away() {
     let mib = vec![0u8; 1 << 20];
     let mut parts: Vec<&[u8]> = vec![&mib[..]; (MAX_RECORD as usize) >> 20];
     parts.push(&[0]);
-    let e = wal.take_payload_summed(wal.inner.lock(), &parts, 0, false).err().unwrap().to_string();
+    let e = wal.take_payload(wal.inner.lock(), &parts, Some(0), false).err().unwrap().to_string();
     assert!(e.contains("too large"), "{e}");
     assert!(wal.inner.lock().pending.is_empty());
     assert_eq!(wal.append(&[op("a")]).unwrap(), 1);
@@ -1642,7 +1604,7 @@ fn a_log_read_from_nothing_that_does_not_start_at_its_first_record_is_refused() 
             let dir = tempfile::tempdir().unwrap();
             put_segment(dir.path(), first, &segment_of(&records).0);
             let what = format!("records {first} to {}", first + count - 1);
-            match read_from_the_start(dir.path()) {
+            match read(dir.path(), 0) {
                 Ok(got) => {
                     assert_eq!(first, 1, "{what}: read from nothing");
                     assert_eq!(bytes_of(&got), bytes_of(&records), "{what}");
@@ -1655,7 +1617,7 @@ fn a_log_read_from_nothing_that_does_not_start_at_its_first_record_is_refused() 
                     );
                 }
             }
-            let mut after = LogReader::open(dir.path(), first - 1).unwrap().from_the_start();
+            let mut after = LogReader::open(dir.path(), first - 1).unwrap();
             let got: Vec<LogRecord> = std::iter::from_fn(|| after.next_record().unwrap()).collect();
             assert_eq!(bytes_of(&got), bytes_of(&records), "{what}, after {}", first - 1);
         }

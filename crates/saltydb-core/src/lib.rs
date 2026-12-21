@@ -17,6 +17,8 @@ pub mod dimension;
 pub mod drill;
 pub mod error;
 pub mod executor;
+pub mod framing;
+pub mod fsutil;
 mod heap;
 pub(crate) mod keymap;
 pub(crate) use saltydb_store::mapped;

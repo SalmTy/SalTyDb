@@ -290,10 +290,10 @@ fn beside(path: &Path) -> PathBuf {
 fn put_in_place(new: &Path, old: &Path) -> std::io::Result<()> {
     std::fs::rename(new, old)?;
     // (The folder too: the rename is on the disk when the server goes on.)
-    if let Some(folder) = old.parent() {
-        std::fs::File::open(folder)?.sync_all()?;
+    match old.parent() {
+        Some(folder) => saltydb_core::fsutil::sync_dir(folder),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// (The replaced file's access control list, attributes and owner are the

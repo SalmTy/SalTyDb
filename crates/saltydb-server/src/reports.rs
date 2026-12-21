@@ -206,10 +206,10 @@ impl Reporter {
         let name = format!("{time}-{}-{}.json", text("Kind"), text("Id"));
         let dir = if outbox { self.dir.join("outbox") } else { self.dir.clone() };
         let path = dir.join(&name);
-        // (Whole or not at all: a report half written is none.)
-        let tmp = dir.join(format!("{name}.tmp"));
-        write_private(&tmp, &serde_json::to_vec_pretty(report).unwrap_or_default())?;
-        std::fs::rename(&tmp, &path)?;
+        // (Whole or not at all, its owner's alone where the system has file
+        // modes: a report half written is none, and it names users and what
+        // they asked for.)
+        saltydb_core::fsutil::write_private(&path, &serde_json::to_vec_pretty(report).unwrap_or_default())?;
         *self.wake.0.lock() = true;
         self.wake.1.notify_all();
         Ok(path)
@@ -778,21 +778,6 @@ pub fn test(cfg: &Config) -> Result<String, String> {
     match reporter.send(&path) {
         Ok(()) => Ok(format!("sent; kept as {}", path.display())),
         Err(e) => Err(format!("not sent ({e}); it is {}", path.display())),
-    }
-}
-
-/// Writes a report's file: its owner's alone where the system has file
-/// modes (it names users and what they asked for).
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
     }
 }
 

@@ -73,15 +73,22 @@ pub fn waiting_for(what: impl FnOnce() -> String) -> Waiting {
     Waiting(Some((token, before)))
 }
 
+/// Takes a guard: at once when `now` gives one, else by `wait`, saying
+/// meanwhile what the thread waits for (see [`waiting_for`]).
+#[inline]
+fn acquire<G>(now: impl FnOnce() -> Option<G>, wait: impl FnOnce() -> G, what: impl FnOnce() -> String) -> G {
+    if let Some(g) = now() {
+        return g;
+    }
+    let _waiting = waiting_for(what);
+    wait()
+}
+
 /// Takes a lock, saying what the thread waits for when it is not free at
 /// once (a wait for one of the engine's locks shows among the server's
 /// threads, as a wait for a lock of a process does).
 pub fn lock<'a, T>(m: &'a parking_lot::Mutex<T>, what: impl FnOnce() -> String) -> parking_lot::MutexGuard<'a, T> {
-    if let Some(g) = m.try_lock() {
-        return g;
-    }
-    let _waiting = waiting_for(what);
-    m.lock()
+    acquire(|| m.try_lock(), || m.lock(), what)
 }
 
 /// [`lock`] of a lock held for a few microseconds at a time by many
@@ -93,23 +100,24 @@ pub fn lock_briefly<'a, T>(
     m: &'a parking_lot::Mutex<T>,
     what: impl FnOnce() -> String,
 ) -> parking_lot::MutexGuard<'a, T> {
-    if let Some(g) = m.try_lock() {
-        return g;
-    }
-    let until = Instant::now() + BRIEFLY;
-    loop {
-        for _ in 0..32 {
-            std::hint::spin_loop();
-        }
+    let spun = || {
         if let Some(g) = m.try_lock() {
-            return g;
+            return Some(g);
         }
-        if Instant::now() >= until {
-            break;
+        let until = Instant::now() + BRIEFLY;
+        loop {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            if let Some(g) = m.try_lock() {
+                return Some(g);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
         }
-    }
-    let _waiting = waiting_for(what);
-    m.lock()
+    };
+    acquire(spun, || m.lock(), what)
 }
 
 /// How long [`lock_briefly`] tries before the thread sleeps.
@@ -120,11 +128,7 @@ pub fn read<'a, T>(
     l: &'a parking_lot::RwLock<T>,
     what: impl FnOnce() -> String,
 ) -> parking_lot::RwLockReadGuard<'a, T> {
-    if let Some(g) = l.try_read() {
-        return g;
-    }
-    let _waiting = waiting_for(what);
-    l.read()
+    acquire(|| l.try_read(), || l.read(), what)
 }
 
 /// [`lock`] of a lock others may share, taken alone.
@@ -132,11 +136,7 @@ pub fn write<'a, T>(
     l: &'a parking_lot::RwLock<T>,
     what: impl FnOnce() -> String,
 ) -> parking_lot::RwLockWriteGuard<'a, T> {
-    if let Some(g) = l.try_write() {
-        return g;
-    }
-    let _waiting = waiting_for(what);
-    l.write()
+    acquire(|| l.try_write(), || l.write(), what)
 }
 
 /// See [`waiting_for`].

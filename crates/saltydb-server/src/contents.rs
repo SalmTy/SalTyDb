@@ -101,7 +101,7 @@ fn blob_root(db: &Database) -> PathBuf {
 /// An upload received into `received` becomes the document's file (one
 /// a reader holds a moment is waited out).
 fn put_in_place(received: &Path, path: &Path) -> R<()> {
-    saltydb_core::wal::rename_over(received, path).map_err(|e| Reply::error(500, "500", e.to_string()))
+    saltydb_core::fsutil::rename_over(received, path).map_err(|e| Reply::error(500, "500", e.to_string()))
 }
 
 fn document_json(id: &str, meta: &std::fs::Metadata) -> Value {

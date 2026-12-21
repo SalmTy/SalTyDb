@@ -313,16 +313,12 @@ thread_local! {
     static SYNCED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Makes a folder's entries durable (a file renamed into it). Windows
-/// keeps a file's name with the file; a folder cannot be synced there.
+/// Makes a folder's entries durable (a file renamed into it), noted for
+/// the tests.
 fn sync_folder(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(test)]
     SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(any(unix, test)))]
-    let _ = dir;
-    Ok(())
+    saltydb_core::fsutil::sync_dir(dir)
 }
 
 #[cfg(test)]

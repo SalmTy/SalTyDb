@@ -627,26 +627,10 @@ impl Database {
         let catalog_lsn = self.wal.last_lsn();
         let staged: Result<()> = ops.iter().try_for_each(|op| stage(&mut model, op, &mut effects, cache_limit, ts));
         if let Err(e) = staged {
-            log.append_record(&LogRecord {
-                lsn,
-                timestamp_us,
-                ops: Vec::new(),
-                catalog_lsn,
-                user: None,
-                users: Vec::new(),
-                depends: None,
-            })?;
+            log.append_record(&LogRecord::new(lsn, timestamp_us, Vec::new(), catalog_lsn))?;
             return Ok(Err(e));
         }
-        log.append_record(&LogRecord {
-            lsn,
-            timestamp_us,
-            ops: ops.to_vec(),
-            catalog_lsn,
-            user: None,
-            users: Vec::new(),
-            depends: None,
-        })?;
+        log.append_record(&LogRecord::new(lsn, timestamp_us, ops.to_vec(), catalog_lsn))?;
         model.generation = current.generation + 1;
         Effect::apply_all(effects, ts, &self.shards);
         // Unfinished transactions this entry finished are let go here: a
