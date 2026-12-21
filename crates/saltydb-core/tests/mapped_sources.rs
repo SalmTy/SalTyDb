@@ -176,12 +176,17 @@ impl Tills {
 
     /// The total of the sales over every shop and month, through `model`.
     fn total(&self, model: &Model) -> f64 {
+        self.total_of(model, "All", "Year", "sales")
+    }
+
+    /// The figure at a shop, a month and a line (totals too), through `model`.
+    fn total_of(&self, model: &Model, shop: &str, month: &str, line: &str) -> f64 {
         let model_at = |names: [&str; 3]| -> Vec<u32> {
             let specs: Vec<ElementSpec> =
                 names.into_iter().chain(self.tail.iter().map(|_| "only")).map(ElementSpec::new).collect();
             model.resolve(model.cube("Tills").unwrap(), &specs).unwrap()
         };
-        let at = model_at(["All", "Year", "sales"]);
+        let at = model_at([shop, month, line]);
         model.read_many(model.cube("Tills").unwrap(), &[at.as_slice()]).unwrap()[0].as_number().unwrap()
     }
 
@@ -203,6 +208,11 @@ impl Tills {
     fn check(&self, model: &Model, what: &str, by_hand: fn(f64, f64, f64) -> f64) {
         let want: Vec<f64> =
             (0..self.shops * MONTHS).map(|i| by_hand(self.units[i], self.rate[i], self.own[i])).collect();
+        self.check_against(model, what, &want);
+    }
+
+    /// The same against the sales given for every shop and month.
+    fn check_against(&self, model: &Model, what: &str, want: &[f64]) {
         // (Whole numbers: their sum is exact in any order.)
         let sum: f64 = want.iter().sum();
         let drop = || model.cubes().for_each(|c| c.drop_kept());
@@ -393,5 +403,34 @@ fn totals_over_packed_listings_are_the_hand_sums() {
             t.write(7, 8, "units", 0.0);
             t.check(&t.db.model(), &format!("{what}, after writes"), by_hand);
         }
+    }
+}
+
+/// One month worked out from the year's total of another line: the units
+/// of a shop's twelve months all map onto its one cell of that month, so
+/// the mapped cells come twelve times each and out of order, and are
+/// listed once each, in order. Over three dimensions (listed flat) and six
+/// (packed, with fields moved and in the store's bits), first and after
+/// writes; the other months give what is stored.
+#[test]
+fn a_month_read_from_the_years_total_is_worked_out_once_a_shop() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (shops, wide, own) in [(40, 0, true), (4_000, 3, false), (4_000, 3, true), (12_000, 3, true)] {
+        let mut t = Tills::with(shops, wide, false, own, "['sales', 'm1'] = N: ['units', 'Year'];");
+        let check = |t: &Tills, step: &str| {
+            let want: Vec<f64> = (0..shops * MONTHS)
+                .map(|i| if i % MONTHS == 0 { t.units[i..i + MONTHS].iter().sum() } else { t.own[i] })
+                .collect();
+            t.check_against(&t.db.model(), &format!("{shops} shops, {wide} wide, {step}"), &want);
+        };
+        check(&t, "first");
+        t.write(3, 3, "units", sold(3, 4) + 100.0);
+        t.write(7, 8, "units", 0.0);
+        check(&t, "after writes");
+        // (A shop with nothing left in any month but one.)
+        for m in 1..MONTHS {
+            t.write(5, m, "units", 0.0);
+        }
+        check(&t, "a shop of one month");
     }
 }
