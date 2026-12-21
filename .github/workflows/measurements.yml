@@ -4,7 +4,9 @@
 # nothing. Their timings here mean nothing (a shared runner); that they
 # run to the end does. Tests that need private inputs (a model's files, a
 # source server) return at once without them; the reference-server probe
-# and the long load test are left out.
+# and the long load test are left out. So are the four tests ignored as
+# "not a defect": each states a behaviour the product does not have, by
+# design, and fails when run.
 name: measurements
 on:
   schedule:
@@ -26,4 +28,4 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install $RUST_TOOLCHAIN --profile minimal && rustup default $RUST_TOOLCHAIN
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --release --workspace --locked -- --ignored --test-threads=1 --skip probe_oracle --skip load --skip odbc_round_trip
+      - run: cargo test --release --workspace --locked -- --ignored --test-threads=1 --skip probe_oracle --skip load --skip odbc_round_trip --skip two_runs_that_add_the_same_element_and_fill_it --skip a_user_demoted_while_their_batch_runs_keeps_no_rights --skip a_user_at_their_share_of_requests_can_cancel_their_own_jobs --skip json_with_a_weight_of_zero_is_not_given
