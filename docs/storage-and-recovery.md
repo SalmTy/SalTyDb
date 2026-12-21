@@ -264,7 +264,17 @@ shard log it covers: a sequence of frames, each with a CRC32 of its own. The mod
 written a piece at a time from where it lies (a dimension goes as pieces of at most 65,536
 elements, members, edges or attribute values; a sandbox's cells likewise) and is made from
 those pieces as they are read, so neither a checkpoint nor the opening of a database holds
-the model a second time, and no part of it is limited to one 4 GB frame. It is written to a temporary file,
+the model a second time, and no part of it is limited to one 4 GB frame. The image format is
+14. Most of the model is CBOR; what there is one of for every element or cell is packed by
+hand, as the cells are: a dimension's elements (a byte for the type, whether it is alive and
+whether a hierarchy owns it, then the names' lengths and the names), a hierarchy's edges
+(parents and children as differences from the one before, a weight only where one is not 1),
+an attribute's values (the ids as differences, then the texts, or the numbers as the log's
+cell frame packs them) and a sandbox's cells (cell frames: its numbers a single holds, its
+other numbers, its texts). An element of a 13-byte name takes 15 bytes where it took 52 as a
+CBOR map of its fields, and 65,536 of them are read in under a quarter of the time. Every part
+of a piece is there in every piece: one that is cut, counts more than it holds or has bytes
+left over is refused. It is written to a temporary file,
 fsynced and atomically renamed, so a crash mid-checkpoint never damages the previous one.
 Once a checkpoint is written, older checkpoints and the log segments it covers are deleted.
 
