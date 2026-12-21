@@ -2,6 +2,7 @@
 //! and warnings, the areas it calculates, and each statement described.
 
 use super::*;
+use crate::name::names_equal;
 
 /// Errors of a rule text (the rule check action); empty when it compiles.
 pub fn check(text: &str, model: &Model, cube: &Cube) -> Vec<RuleError> {
@@ -293,7 +294,7 @@ pub fn describe(cube: &Cube, compiled: &Compiled) -> Vec<StatementInfo> {
             }
             CExpr::Db(c, args) => {
                 let CExpr::Str(n) = &**c else { return false };
-                *own |= NameKey::new(n) == NameKey::new(cube.name());
+                *own |= names_equal(n, cube.name());
                 fn arg(a: &CExpr, cube: &Cube, own: &mut bool) -> bool {
                     match a {
                         CExpr::DimElem(_) | CExpr::Str(_) | CExpr::PerElement(..) => true,

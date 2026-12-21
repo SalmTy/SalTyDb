@@ -300,7 +300,7 @@ impl<'db> Run<'db, '_> {
         let v = model.private_view(&user, &c, view).map_err(|_| missing())?;
         let mut ops = Vec::new();
         if let ViewKind::Native(nv) = &v.kind {
-            for a in nv.columns.iter().chain(&nv.rows).chain(nv.titles.iter().map(|t| &t.axis)) {
+            for a in nv.axes() {
                 let SubsetRef::Named(name) = &a.subset else { continue };
                 let Some(own) = model.private_subset(&user, &a.dimension, &a.hierarchy, name) else { continue };
                 if !subsets {
@@ -396,7 +396,7 @@ impl<'db> Run<'db, '_> {
         if matches!(value, Val::Num(_)) && def.kind != AttributeKind::Numeric {
             return minor("Attribute type mismatch");
         }
-        if d.lookup_in(h, elem).is_err() {
+        if d.try_lookup_in(h, elem).is_none() {
             return minor(format!("Element \"{elem}\" not found in dimension \"{}\"", place(d, h)));
         }
         if model.rules_of_attribute(d, Some(attr)).is_some() {
@@ -481,14 +481,14 @@ impl<'db> Run<'db, '_> {
                 if elem.trim().is_empty() {
                     return void;
                 }
-                if d.lookup_in(h, &elem).is_ok() {
+                if d.try_lookup_in(h, &elem).is_some() {
                     return void;
                 }
                 let dimension = d.name().to_string();
                 // Before another element, where one that is there is named.
                 let before = match s(0) {
                     none if none.is_empty() => None,
-                    named => d.lookup_in(h, &named).ok().map(|b| d.element_name(b).to_string()),
+                    named => d.try_lookup_in(h, &named).map(|b| d.element_name(b).to_string()),
                 };
                 let mut place = None;
                 if let Some(before) = before {
@@ -510,7 +510,7 @@ impl<'db> Run<'db, '_> {
             | DimensionElementDeleteDirect
             | HierarchyElementDelete
             | HierarchyElementDeleteDirect => {
-                let Ok(id) = d.lookup_in(h, &s(0)) else {
+                let Some(id) = d.try_lookup_in(h, &s(0)) else {
                     return minor(format!(
                         "Invalid key: Dimension Name: \"{}\", Element Name (Key): \"{}\"",
                         d.name(),
@@ -653,7 +653,7 @@ impl<'db> Run<'db, '_> {
                 continue;
             }
             let d = self.dim(&model, dname)?;
-            let id = d.default_hierarchy().and_then(|h| d.lookup_in(h, &e).ok()).ok_or_else(|| self.bad_key(&d, &e))?;
+            let id = d.lookup_default(&e).ok_or_else(|| self.bad_key(&d, &e))?;
             out.push(d.element_name(id).to_string());
         }
         Ok(out)
@@ -1062,7 +1062,7 @@ impl<'db> Run<'db, '_> {
                             hierarchy: d.clone(),
                             subset: SubsetRef::Expression(format!(
                                 "{{{1}SUBSETALL([{0}].[{0}])}}",
-                                d.replace(']', "]]"),
+                                saltydb_core::mdx::eval::esc(d),
                                 saltydb_core::compat::NAME_PREFIX
                             )),
                         },
@@ -1163,7 +1163,7 @@ impl<'db> Run<'db, '_> {
                 if op == Builtin::ViewSubsetAssign {
                     let missing = || Signal::Minor(format!("Dimension \"{dim}\" not found"));
                     let d = model.dimension(&dim).map_err(|_| missing())?;
-                    if !cube.dimensions().iter().any(|c| saltydb_core::name::names_equal(c, d.name())) {
+                    if cube.dimension_position(d.name()).is_none() {
                         return Err(missing());
                     }
                 }
@@ -1267,7 +1267,7 @@ fn refused(e: &saltydb_core::error::Error, op: &Op) -> Refused {
         return Refused::Here(Signal::Minor(e.to_string()));
     };
     let into = if hierarchy.is_empty() { dimension } else { hierarchy };
-    if hierarchy.eq_ignore_ascii_case(saltydb_core::dimension::LEAVES_HIERARCHY)
+    if saltydb_core::dimension::is_leaves_name(hierarchy)
         && matches!(e, Error::LeafConsolidation(_) | Error::LeavesConsolidation)
     {
         return Refused::Here(Signal::Fatal(format!(

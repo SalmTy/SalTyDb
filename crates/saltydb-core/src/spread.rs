@@ -996,7 +996,7 @@ impl Ctx<'_> {
         }
         let ref_dims = r.cube.dimensions();
         if ref_dims.len() != self.dims.len()
-            || ref_dims.iter().zip(self.dims.iter()).any(|(a, b)| !a.eq_ignore_ascii_case(b.name()))
+            || ref_dims.iter().zip(self.dims.iter()).any(|(a, b)| !crate::name::names_equal(a, b.name()))
             || r.coords.len() != coords.len()
         {
             return Err(spread_failed());

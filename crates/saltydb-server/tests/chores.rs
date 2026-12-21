@@ -403,3 +403,25 @@ fn sessions_by_number() {
     assert_eq!(r.status(), 204);
     assert_eq!(get("ActiveSession").0, 401, "a closed session's cookie no longer works");
 }
+
+/// A process or chore patched with its own name spaced otherwise (`Ti ck`
+/// for `Tick`, the same object as names compare) is not refused as a
+/// rename; another name is.
+#[test]
+fn a_patch_under_the_name_spaced_otherwise_is_no_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    let ok = |r: (u16, Value)| assert!(r.0 < 300, "{r:?}");
+    ok(call(&base, "POST", "Processes", json!({ "Name": "Tick", "PrologProcedure": "" })));
+    ok(call(
+        &base,
+        "POST",
+        "Chores",
+        json!({ "Name": "Every", "StartTime": "2026-01-01T00:00:00Z", "Frequency": "P1D", "Active": false,
+                "Tasks": [{ "Step": 0, "Process@odata.bind": "Processes('Tick')", "Parameters": [] }] }),
+    ));
+    ok(call(&base, "PATCH", "Processes('Tick')", json!({ "Name": "Ti ck" })));
+    ok(call(&base, "PATCH", "Chores('Every')", json!({ "Name": "Ev ery" })));
+    assert_eq!(call(&base, "PATCH", "Processes('Tick')", json!({ "Name": "Tock" })).0, 400);
+    assert_eq!(call(&base, "PATCH", "Chores('Every')", json!({ "Name": "Other" })).0, 400);
+}

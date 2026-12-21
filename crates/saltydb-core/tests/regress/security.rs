@@ -201,6 +201,21 @@ fn users_and_groups_are_unique_and_must_exist() {
     refused(db.execute(vec![Op::DeleteUser { name: "Nope".into() }]));
 }
 
+/// A built-in group named with other spacing or case (`Data Admin` for
+/// `DataAdmin`, the same element) is not deleted.
+#[test]
+fn built_in_groups_are_not_deleted_under_any_spelling() {
+    let db = guarded();
+    for name in ["Data Admin", "ADMIN", "security admin"] {
+        refused(db.execute(vec![Op::DeleteGroup { name: name.into() }]));
+    }
+    let model = db.model();
+    let groups = model.dimension(saltydb_core::security::GROUPS).unwrap();
+    for g in saltydb_core::security::DEFAULT_GROUPS {
+        assert!(groups.lookup_default(g).is_some(), "{g} was deleted");
+    }
+}
+
 /// Elements a user may not read are no members for them; totals of them
 /// are still the whole totals.
 #[test]

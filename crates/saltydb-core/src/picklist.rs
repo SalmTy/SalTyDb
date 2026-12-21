@@ -102,7 +102,7 @@ impl<'a> Sources<'a> {
                 return None;
             }
             let last = &pdims[dims.len()];
-            let value = last.lookup_in(last.default_hierarchy()?, "Value").ok()?;
+            let value = last.lookup_default("Value")?;
             Some((&**pc, value))
         });
         let with_attribute: Vec<usize> =
@@ -222,7 +222,7 @@ fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<Stri
             None => s
                 .elements
                 .iter()
-                .filter(|name| d.lookup_in(h, name).is_ok_and(|e| filter.visible(d.name(), h.name(), e)))
+                .filter(|name| d.try_lookup_in(h, name).is_some_and(|e| filter.visible(d.name(), h.name(), e)))
                 .cloned()
                 .collect(),
             Some(expr) => {

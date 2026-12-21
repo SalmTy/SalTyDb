@@ -1,6 +1,7 @@
 //! The built-in functions of the process language: what each call does.
 
 use super::*;
+use saltydb_core::name::names_equal;
 
 /// (Attribute values per language are not kept: a deliberate deviation.)
 const NO_LANGUAGES: &str = "Attribute values per language are not supported: nothing was written";
@@ -516,7 +517,7 @@ impl<'db> Run<'db, '_> {
                 let ok = model
                     .dimension(&s(0))
                     .ok()
-                    .is_some_and(|d| d.hierarchy(&s(1)).is_some_and(|h| d.lookup_in(h, &s(2)).is_ok()));
+                    .is_some_and(|d| d.hierarchy(&s(1)).is_some_and(|h| d.try_lookup_in(h, &s(2)).is_some()));
                 Ok(Val::Num(f64::from(u8::from(ok))))
             }
             Builtin::ElementIndex
@@ -697,9 +698,7 @@ impl<'db> Run<'db, '_> {
             Builtin::CubeDataReservationGet => {
                 let (cube, user) = (s(1), s(2));
                 let model = self.model();
-                let mine = model
-                    .reservations(&cube)
-                    .filter(|r| user.is_empty() || NameKey::new(&r.user) == NameKey::new(&user));
+                let mine = model.reservations(&cube).filter(|r| user.is_empty() || names_equal(&r.user, &user));
                 let i = (n(0) as usize).max(1) - 1;
                 let out = mine.into_iter().nth(i).map(|r| r.describe(&s(3))).unwrap_or_default();
                 Ok(Val::Str(out))
@@ -714,9 +713,8 @@ impl<'db> Run<'db, '_> {
                     .cube(&cube)
                     .and_then(|c| model.cube_dimensions(c))
                     .map_err(|e| Signal::Fatal(e.to_string()))?;
-                let theirs = model
-                    .reservations(&cube)
-                    .filter(|r| NameKey::new(&r.user) != NameKey::new(&user) && r.overlaps(&dims, &address));
+                let theirs =
+                    model.reservations(&cube).filter(|r| !names_equal(&r.user, &user) && r.overlaps(&dims, &address));
                 let i = (n(0) as usize).max(1) - 1;
                 let out = theirs.into_iter().nth(i).map(|r| r.describe(&delim)).unwrap_or_default();
                 Ok(Val::Str(out))
@@ -804,12 +802,7 @@ impl<'db> Run<'db, '_> {
                 else {
                     return void;
                 };
-                let group_exists = model
-                    .dimension(saltydb_core::security::GROUPS)
-                    .ok()
-                    .and_then(|d| d.default_hierarchy().map(|h| d.lookup_in(h, &s(1)).is_ok()))
-                    .unwrap_or(false);
-                if !group_exists {
+                if model.control_id(saltydb_core::security::GROUPS, &s(1)).is_none() {
                     return void;
                 }
                 groups.retain(|g| !g.eq_ignore_ascii_case(&s(1)));
@@ -938,7 +931,7 @@ impl<'db> Run<'db, '_> {
                 let mut coords = Vec::with_capacity(dims.len());
                 for (i, d) in dims.iter().enumerate() {
                     let name = s(base + 1 + i);
-                    let id = d.default_hierarchy().and_then(|h| d.lookup_in(h, &name).ok());
+                    let id = d.lookup_default(&name);
                     let Some(id) = id else {
                         return minor(format!("Element \"{name}\" not found in dimension \"{}\"", d.name()));
                     };
@@ -964,18 +957,17 @@ impl<'db> Run<'db, '_> {
                 let (level, dim, element, group) = (s(0), s(1), s(2), s(3));
                 let model = self.model();
                 let d = model.dimension(&dim).map_err(|_| Signal::Minor(format!("Dimension \"{dim}\" not found")))?;
-                let e = d.default_hierarchy().and_then(|h| d.lookup_in(h, &element).ok());
+                let e = d.lookup_default(&element);
                 let Some(e) = e else {
                     return minor(format!("Element \"{element}\" not found in dimension \"{dim}\""));
                 };
                 let groups = model.dimension(saltydb_core::security::GROUPS).ok();
-                let g =
-                    groups.as_ref().and_then(|gd| gd.default_hierarchy().and_then(|h| gd.lookup_in(h, &group).ok()));
+                let g = groups.as_ref().and_then(|gd| gd.lookup_default(&group));
                 let Some(g) = g else { return minor(format!("Group \"{group}\" not found")) };
                 // The built-in groups' element rights are fixed (element
                 // security does not reach them): a right put for one is not
                 // written, as on the reference server (no error either).
-                if saltydb_core::security::DEFAULT_GROUPS.iter().any(|b| group.trim().eq_ignore_ascii_case(b)) {
+                if saltydb_core::security::is_builtin_group(&group) {
                     return Ok(Val::Num(0.0));
                 }
                 let cube = format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name());
@@ -1058,7 +1050,7 @@ impl<'db> Run<'db, '_> {
                 for (i, d) in dims.iter().enumerate() {
                     let name =
                         if i < picked.len() { s(2 + i) } else { saltydb_core::security::OVERLAY_ELEMENT.to_string() };
-                    let id = d.default_hierarchy().and_then(|h| d.lookup_in(h, &name).ok());
+                    let id = d.lookup_default(&name);
                     let Some(id) = id else {
                         return minor(format!("Element \"{name}\" not found in dimension \"{}\"", d.name()));
                     };
@@ -1080,9 +1072,9 @@ impl<'db> Run<'db, '_> {
                 // server reports for unassigned elements.
                 let stored = (|| {
                     let d = model.dimension(&dim).ok()?;
-                    let e = d.default_hierarchy().and_then(|h| d.lookup_in(h, &element).ok())?;
+                    let e = d.lookup_default(&element)?;
                     let gd = model.dimension(saltydb_core::security::GROUPS).ok()?;
-                    let g = gd.default_hierarchy().and_then(|h| gd.lookup_in(h, &group).ok())?;
+                    let g = gd.lookup_default(&group)?;
                     let c =
                         model.cube(&format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name())).ok()?;
                     match model.read_cell(c, &[e, g]).ok()? {
@@ -1182,7 +1174,7 @@ impl<'db> Run<'db, '_> {
                 };
                 let wanted = hierarchy_of(&model, &s(0), &hier)
                     .ok()
-                    .and_then(|(d, h)| d.lookup_in(h, &s(2 + at)).ok().map(|id| NameKey::new(d.element_name(id))));
+                    .and_then(|(d, h)| d.try_lookup_in(h, &s(2 + at)).map(|id| NameKey::new(d.element_name(id))));
                 let start = match index {
                     true => {
                         let from = n(3 + at);
@@ -1365,7 +1357,7 @@ impl<'db> Run<'db, '_> {
                     if spec.op == Builtin::HierarchyTopElementInsert { (s(1), s(3)) } else { (String::new(), s(2)) };
                 let model = self.meta(f);
                 let exists = hierarchy_of(&model, &s(0), &hier)
-                    .map(|(d, h)| d.lookup_in(h, &name).is_ok())
+                    .map(|(d, h)| d.try_lookup_in(h, &name).is_some())
                     .map_err(|e| Signal::Minor(format!("{e}.")))?;
                 drop(model);
                 if exists {

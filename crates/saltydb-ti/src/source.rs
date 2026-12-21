@@ -11,6 +11,7 @@ use saltydb_core::cube::Cube;
 use saltydb_core::dimension::{ElementId, ElementType};
 use saltydb_core::mdx::eval::MAX_SET_TUPLES;
 use saltydb_core::model::Model;
+use saltydb_core::name::names_equal;
 use saltydb_core::value::CellValue;
 use saltydb_core::view::ViewExtract;
 
@@ -630,8 +631,7 @@ pub(crate) fn mdx_view_leaves(
         places.resize(r.axes.len(), 0);
         for (a, i) in query_axes.iter().chain(slicer).zip(places) {
             for m in a.tuples.get(i).into_iter().flat_map(|t| t.iter().collect::<Vec<_>>()) {
-                let Some(at) = dims.iter().position(|d| saltydb_core::name::names_equal(d.name(), m.dimension.name()))
-                else {
+                let Some(at) = dims.iter().position(|d| names_equal(d.name(), m.dimension.name())) else {
                     continue;
                 };
                 // (A calculated member is no element.)
@@ -736,14 +736,13 @@ const EXTRACT_BLOCK: usize = 1 << 16;
 /// view of the default one shows). Control and attribute cubes never.
 pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str) -> bool {
     use saltydb_core::view::ViewKind;
-    if cube.attribute_dimension().is_some() || cube.name().starts_with('}') || model.calculates(cube) {
+    if cube.is_control() || model.calculates(cube) {
         return false;
     }
     let Ok(v) = model.view(cube, view) else { return false };
     let ViewKind::Native(nv) = &v.kind else { return false };
     let Ok(dims) = model.cube_dimensions(cube) else { return false };
-    let entries: Vec<&saltydb_core::view::ViewAxis> =
-        nv.columns.iter().chain(&nv.rows).chain(nv.titles.iter().map(|t| &t.axis)).collect();
+    let entries: Vec<&saltydb_core::view::ViewAxis> = nv.axes().collect();
     for d in &dims {
         let Some(h) = d.default_hierarchy() else { return false };
         let outside = (0..d.id_capacity()).any(|id| {
@@ -753,15 +752,15 @@ pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube,
         if outside {
             return false;
         }
-        let Some(e) = entries.iter().find(|e| e.dimension.eq_ignore_ascii_case(d.name())) else {
+        let Some(e) = entries.iter().find(|e| names_equal(&e.dimension, d.name())) else {
             // Unmentioned dimensions include all members of the default hierarchy.
             continue;
         };
-        if !e.hierarchy.is_empty() && !e.hierarchy.eq_ignore_ascii_case(h.name()) {
+        if !e.hierarchy.is_empty() && !names_equal(&e.hierarchy, h.name()) {
             return false;
         }
         let listed: rustc_hash::FxHashSet<ElementId> =
-            axis_members(model, e).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect();
+            axis_members(model, e).iter().filter_map(|n| d.try_lookup_in(h, n)).collect();
         if !h.members().all(|m| listed.contains(&m)) {
             return false;
         }
@@ -799,15 +798,14 @@ pub(crate) fn view_cells(
     };
     let ex = ex.unwrap_or(nv.extract);
     let dims = model.cube_dimensions(cube).map_err(|e| e.to_string())?;
-    let entries: Vec<&saltydb_core::view::ViewAxis> =
-        nv.columns.iter().chain(&nv.rows).chain(nv.titles.iter().map(|t| &t.axis)).collect();
+    let entries: Vec<&saltydb_core::view::ViewAxis> = nv.axes().collect();
     let mut members: Vec<Vec<ElementId>> = Vec::with_capacity(dims.len());
     for d in &dims {
         let h = d.default_hierarchy().ok_or("dimension has no hierarchy")?;
         // (In the order of the elements, each once, whatever the order of
         // the subset: as on the reference server.)
-        let mut list: Vec<ElementId> = match entries.iter().find(|e| e.dimension.eq_ignore_ascii_case(d.name())) {
-            Some(e) => axis_members(model, e).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect(),
+        let mut list: Vec<ElementId> = match entries.iter().find(|e| names_equal(&e.dimension, d.name())) {
+            Some(e) => axis_members(model, e).iter().filter_map(|n| d.try_lookup_in(h, n)).collect(),
             None => h.members().collect(),
         };
         list.sort_by_cached_key(|e| h.index_of(*e));

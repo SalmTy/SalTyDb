@@ -1,10 +1,11 @@
 //! MDX REST actions: `ExecuteMDX`, `ExecuteMDXSetExpression` and
 //! the update-cells action on `Cellsets('id')`.
 
+use saltydb_core::name::names_equal;
 use std::sync::Arc;
 
 use saltydb_core::mdx;
-use saltydb_core::{Error, NameKey, Op};
+use saltydb_core::{Error, Op};
 use serde_json::Value;
 
 use crate::cellset::Cellset;
@@ -108,7 +109,7 @@ fn root_action_inner(
         "executemdx" => {
             let query = mdx::parser::parse_query_of(text).map_err(mdx_error)?;
             // `FROM [database].[cube]`: runs as the caller's user in that database.
-            if let Some(d) = query.cube.database.as_ref().filter(|d| NameKey::new(d) != NameKey::new(&svc.database)) {
+            if let Some(d) = query.cube.database.as_ref().filter(|d| !names_equal(d, &svc.database)) {
                 let target = (svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?;
                 let identity = crate::rest::identity_in(&*db, svc, &target)?;
                 return crate::rest::in_database(&target, &identity, || {
@@ -198,7 +199,7 @@ pub(crate) fn other_databases(
 
 impl mdx::Databases for OtherDatabases {
     fn open(&self, database: &str, cube: &str) -> saltydb_core::Result<Option<mdx::ForeignCube>> {
-        if NameKey::new(database) == NameKey::new(&self.own) {
+        if names_equal(database, &self.own) {
             return Ok(None);
         }
         let denied = || Error::AccessDenied { code: "65", message: "ObjectSecurityNoReadRights".into() };
@@ -233,15 +234,13 @@ fn execute_query(
 ) -> R<Reply> {
     // `FROM [database].[cube]` queries another hosted database.
     let target: Option<Arc<saltydb_core::Database>> = match &query.cube.database {
-        Some(d) if NameKey::new(d) != NameKey::new(&svc.database) => {
+        Some(d) if !names_equal(d, &svc.database) => {
             Some((svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?)
         }
         _ => db.database().cloned(),
     };
     let database = query.cube.database.as_ref().and_then(|d| {
-        (NameKey::new(d) != NameKey::new(&svc.database))
-            .then(|| target.as_ref().map(|t| t.name().to_string()))
-            .flatten()
+        (!names_equal(d, &svc.database)).then(|| target.as_ref().map(|t| t.name().to_string())).flatten()
     });
     let model = match &target {
         Some(t) if database.is_some() => t.model(),
@@ -456,9 +455,7 @@ fn update_cellset_as(
         // refused 149 in a `PATCH`, as a data cube's is (the update action
         // answers 285), as on the reference server.
         let control_dims = set
-            .filter(|(other, _, c)| {
-                coded && !masked_cube && !read_only_cube && other.is_none() && c.name().starts_with('}')
-            })
+            .filter(|(other, _, c)| coded && !masked_cube && !read_only_cube && other.is_none() && c.is_control())
             .and_then(|(_, m, c)| m.cube_dimensions(c).ok());
         let mut pages = GridPages::default();
         let mut each = |event: crate::rest::ListEvent| -> R<()> {

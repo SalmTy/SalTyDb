@@ -3,6 +3,7 @@
 //! and the sums over leaves.
 
 use super::*;
+use crate::name::names_equal;
 
 mod rounds;
 pub(super) use rounds::*;
@@ -1507,7 +1508,7 @@ pub(super) fn incremental_positions(cube: &Cube, compiled: &Compiled) -> Option<
 
 pub(super) fn incremental_positions_of(cube: &Cube, compiled: &Compiled) -> Option<Vec<usize>> {
     let deps = compiled.deps.as_ref()?;
-    if deps.iter().any(|d| NameKey::new(d) == NameKey::new(cube.name())) {
+    if deps.iter().any(|d| names_equal(d, cube.name())) {
         return None;
     }
     fn walk(e: &CExpr, out: &mut Vec<usize>) -> bool {
@@ -1879,8 +1880,7 @@ pub(super) fn leaf_differences(
     // Each source's versions then (its own and those of the cubes its
     // rules read, from those this cube's rules lead to): the totals of a
     // source read as they were are taken from what it keeps by them.
-    let then_of =
-        |name: &str| reach.cubes.iter().position(|n| NameKey::new(n) == NameKey::new(name)).map(|i| then_deps[i]);
+    let then_of = |name: &str| reach.cubes.iter().position(|n| names_equal(n, name)).map(|i| then_deps[i]);
     for src in sources.iter_mut() {
         let Some(compiled) = src.compiled.as_deref().and_then(|c| c.as_ref().ok()) else { continue };
         let Some(own) = then_of(src.cube.name()) else { continue };
@@ -1892,7 +1892,7 @@ pub(super) fn leaf_differences(
         if was == is {
             continue;
         }
-        let Some(src) = sources.iter_mut().find(|s| NameKey::new(s.cube.name()) == NameKey::new(name)) else {
+        let Some(src) = sources.iter_mut().find(|s| names_equal(s.cube.name(), name)) else {
             return Ok(None);
         };
         let Some((set, cells)) = changes_between(&src.cube, *was, *is, src.dims.len()) else { return Ok(None) };

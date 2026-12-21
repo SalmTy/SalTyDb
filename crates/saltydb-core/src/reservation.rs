@@ -3,6 +3,7 @@
 //! `DATARESERVATIONMODE` property, other users cannot write into it, or
 //! writes need a reservation, as on the reference server.
 
+use crate::name::names_equal;
 use serde::{Deserialize, Serialize};
 
 use std::sync::Arc;
@@ -47,14 +48,10 @@ impl Mode {
     }
 }
 
-fn same(a: &str, b: &str) -> bool {
-    NameKey::new(a) == NameKey::new(b)
-}
-
 /// Whether `outer` (empty: any element) is `inner` or one of its ancestors
 /// (a consolidation covers the elements beneath it).
 fn element_covers(d: &Dimension, outer: &str, inner: &str) -> bool {
-    if outer.is_empty() || same(outer, inner) {
+    if outer.is_empty() || names_equal(outer, inner) {
         return true;
     }
     let Some(h) = d.default_hierarchy() else { return false };
@@ -76,7 +73,7 @@ impl Reservation {
 
     /// Whether this reservation lies within `address`.
     pub fn within(&self, address: &[String]) -> bool {
-        self.address.iter().zip(address).all(|(a, b)| b.is_empty() || (!a.is_empty() && same(a, b)))
+        self.address.iter().zip(address).all(|(a, b)| b.is_empty() || (!a.is_empty() && names_equal(a, b)))
     }
 
     /// Whether the reservation covers a cell (element names per dimension).
@@ -85,7 +82,7 @@ impl Reservation {
     }
 
     pub fn same_address(&self, address: &[String]) -> bool {
-        self.address.len() == address.len() && self.address.iter().zip(address).all(|(a, b)| same(a, b))
+        self.address.len() == address.len() && self.address.iter().zip(address).all(|(a, b)| names_equal(a, b))
     }
 
     /// `time|user|e1|...|en` (the reference server's `CubeDataReservationGet` form).
@@ -104,18 +101,16 @@ pub fn timestamp(secs: u64) -> String {
 impl Model {
     /// The cube's reservations, newest first.
     pub fn reservations<'a>(&'a self, cube: &'a str) -> impl Iterator<Item = &'a Reservation> + 'a {
-        self.reservations.iter().filter(move |r| same(&r.cube, cube))
+        self.reservations.iter().filter(move |r| names_equal(&r.cube, cube))
     }
 
     /// The cube's `DATARESERVATIONMODE`.
     pub fn reservation_mode(&self, cube: &str) -> Mode {
         use crate::security::{CUBES, CUBE_PROPERTIES};
-        let id = |d: &str, e: &str| -> Option<ElementId> {
-            let d = self.dimension(d).ok()?;
-            d.default_hierarchy().and_then(|h| d.lookup_in(h, e).ok())
-        };
         let Ok(props) = self.cube(CUBE_PROPERTIES) else { return Mode::Off };
-        let (Some(c), Some(p)) = (id(CUBES, cube), id(CUBE_PROPERTIES, "DATARESERVATIONMODE")) else {
+        let (Some(c), Some(p)) =
+            (self.control_id(CUBES, cube), self.control_id(CUBE_PROPERTIES, "DATARESERVATIONMODE"))
+        else {
             return Mode::Off;
         };
         match self.read_cell(props, &[c, p]) {
@@ -136,7 +131,7 @@ impl Model {
         let mut own = false;
         let mut other = false;
         for r in self.reservations(cube).filter(|r| r.covers(&dims, cell)) {
-            if same(&r.user, user) {
+            if names_equal(&r.user, user) {
                 own = true;
             } else {
                 other = true;

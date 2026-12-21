@@ -230,7 +230,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 ("PATCH", 1) => {
                     let v = parse_body(body)?;
                     let updated = parse(&v, Some(&p))?;
-                    if !updated.name.eq_ignore_ascii_case(&p.name) {
+                    if !saltydb_core::name::names_equal(&updated.name, &p.name) {
                         return Err(bad_request("A process cannot be renamed."));
                     }
                     db.execute(vec![Op::PatchProcess { name: p.name.clone(), patch: patch_of(&v, &updated) }])?;
@@ -239,7 +239,10 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     Ok(Reply::json(200, Value::Object(out)))
                 }
                 ("DELETE", 1) => {
-                    if model.chores().any(|c| c.tasks.iter().any(|t| t.process.eq_ignore_ascii_case(&p.name))) {
+                    if model
+                        .chores()
+                        .any(|c| c.tasks.iter().any(|t| saltydb_core::name::names_equal(&t.process, &p.name)))
+                    {
                         return Err(Reply::error(400, "70", "ProcessIsBeingUsedByChore"));
                     }
                     db.execute(vec![Op::DeleteProcess { name: p.name.clone() }])?;

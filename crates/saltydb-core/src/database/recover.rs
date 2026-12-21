@@ -111,8 +111,7 @@ pub(super) fn restore_checkpoint(
             let m = restore(header, cache_limit, shards)?;
             for n in &names {
                 let c = m.cube(n)?;
-                let caps: Vec<usize> =
-                    c.dimensions().iter().map(|d| m.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+                let caps = m.capacities(c.dimensions())?;
                 stores.borrow_mut().push(Some(CellStore::loader(caps.len(), &caps)));
             }
             model = Some(m);
@@ -279,8 +278,7 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
         sync_attribute_objects(&mut model, &n, now_ms())?;
     }
     for cs in data.cubes {
-        let caps: Vec<usize> =
-            cs.dimensions.iter().map(|d| model.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+        let caps = model.capacities(&cs.dimensions)?;
         let arity = caps.len();
         if cs.numeric_coords.len() != cs.numeric_values.len() * arity
             || cs.text_coords.len() != cs.text_values.len() * arity

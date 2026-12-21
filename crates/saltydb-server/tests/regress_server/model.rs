@@ -104,6 +104,23 @@ fn a_copied_dimension_is_its_own() {
     assert!(s.post(concat!("Dimensions('A')/", schema_alias!(), ".SaveAs"), json!({ "Name": "B" })).status >= 400);
 }
 
+/// A copy onto its own name written with other spacing (`NetSales` for
+/// `Net Sales`) is refused, as onto its own name: overwriting it would
+/// delete the source first.
+#[test]
+fn a_copy_onto_its_own_name_spaced_otherwise_is_refused() {
+    let s = serve();
+    assert_eq!(s.post("Dimensions", dimension("Net Sales", "a", "")).status, 201);
+    for (path, target) in [
+        ("Dimensions('Net%20Sales')", "NetSales"),
+        ("Dimensions('Net%20Sales')/Hierarchies('Net%20Sales')", "netsales"),
+    ] {
+        let r = s.post(&format!("{path}/{SCHEMA_ALIAS}.SaveAs"), json!({ "Name": target, "Overwrite": true }));
+        assert!(r.status >= 400, "{path} as {target}: {} {}", r.status, r.text);
+    }
+    assert_eq!(s.get("Dimensions('Net%20Sales')/Hierarchies('Net%20Sales')/Elements('a')").status, 200);
+}
+
 /// `SetComponent` moves a weight, adds a component, and refuses a circle.
 #[test]
 fn set_component_adds_and_reweights() {

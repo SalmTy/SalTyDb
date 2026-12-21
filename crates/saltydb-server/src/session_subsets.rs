@@ -6,12 +6,12 @@
 //! Only its session sees it. It is not part of the database: it is gone
 //! when the session ends or the server stops.
 
+use saltydb_core::name::names_equal;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use saltydb_core::dimension::Subset;
-use saltydb_core::NameKey;
 
 /// A session's subset with its dimension and hierarchy.
 pub type Entry = (String, String, Subset);
@@ -25,9 +25,7 @@ pub struct SessionSubsets {
 }
 
 fn same(e: &Entry, dimension: &str, hierarchy: &str, name: &str) -> bool {
-    NameKey::new(&e.0) == NameKey::new(dimension)
-        && NameKey::new(&e.1) == NameKey::new(hierarchy)
-        && NameKey::new(&e.2.name) == NameKey::new(name)
+    names_equal(&e.0, dimension) && names_equal(&e.1, hierarchy) && names_equal(&e.2.name, name)
 }
 
 impl SessionSubsets {

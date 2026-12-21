@@ -68,11 +68,7 @@ pub fn names(model: &Model, cube: &Cube, coords: &[ElementId]) -> Vec<String> {
     if model.cube_rules(ctrl).is_none() {
         return Vec::new();
     }
-    let Some(element) = model
-        .dimension(STRING_DIMENSION)
-        .ok()
-        .and_then(|d| d.default_hierarchy().and_then(|h| d.lookup_in(h, STRING_ELEMENT).ok()))
-    else {
+    let Some(element) = model.control_id(STRING_DIMENSION, STRING_ELEMENT) else {
         return Vec::new();
     };
     let mut at = coords.to_vec();

@@ -255,7 +255,7 @@ impl Sandbox {
         state
             .cubes
             .values()
-            .map(|c| (c.cube.clone(), cell_writes(&c.cells).collect::<Vec<_>>()))
+            .map(|c| (c.cube.clone(), CellWrite::of_overlay(&c.cells).collect::<Vec<_>>()))
             .filter(|(_, cells)| !cells.is_empty())
             .collect()
     }
@@ -271,7 +271,7 @@ impl Sandbox {
         let chunk = chunk.max(1);
         for c in self.contents().cubes.values() {
             let mut out: Vec<CellWrite> = Vec::with_capacity(chunk.min(c.cells.len()));
-            for w in cell_writes(&c.cells) {
+            for w in CellWrite::of_overlay(&c.cells) {
                 out.push(w);
                 if out.len() == chunk {
                     each(&c.cube, &out)?;
@@ -598,13 +598,6 @@ pub(crate) fn check_shares(model: &Model, ops: &[crate::ops::Op]) -> crate::Resu
     Ok(())
 }
 
-/// The cells of an overlay as cell writes.
-fn cell_writes(cells: &Overlay) -> impl Iterator<Item = CellWrite> + '_ {
-    let numbers = cells.numbers().map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
-    let texts = cells.texts().map(|(k, s)| CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
-    numbers.chain(texts)
-}
-
 /// What a kept cell is in the cube as `model` has it: `None` where it no
 /// longer fits (an element gone or a total, a rule calculates it); the
 /// value it is written as otherwise (as a write of it would be: an element
@@ -664,8 +657,8 @@ fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Ov
         }
         for (t, _) in model.locks.values() {
             if let crate::ops::LockTarget::Element { dimension, element } = t {
-                if let Some(i) = dims.iter().position(|d| NameKey::new(d.name()) == NameKey::new(dimension)) {
-                    if let Some(e) = dims[i].default_hierarchy().and_then(|h| dims[i].lookup_in(h, element).ok()) {
+                if let Some(i) = cube.dimension_position(dimension) {
+                    if let Some(e) = dims[i].lookup_default(element) {
                         locked.push((i, e));
                     }
                 }

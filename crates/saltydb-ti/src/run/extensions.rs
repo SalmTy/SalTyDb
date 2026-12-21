@@ -3,6 +3,7 @@
 //! copy of a slice of a cube.
 
 use super::*;
+use saltydb_core::name::names_equal;
 
 /// An array of a run: numbers or texts, by a handle (its place among the
 /// run's arrays, from 1). It lives as long as the run and is the same in
@@ -393,7 +394,7 @@ impl<'db> Run<'db, '_> {
             |name: String| model.cube(&name).cloned().map_err(|_| Signal::Fatal(format!("Cube \"{name}\" Not Found")));
         let (source, target) = (cube(s(0))?, cube(s(1))?);
         if source.dimensions().len() != target.dimensions().len()
-            || source.dimensions().iter().zip(target.dimensions()).any(|(x, y)| NameKey::new(x) != NameKey::new(y))
+            || source.dimensions().iter().zip(target.dimensions()).any(|(x, y)| !names_equal(x, y))
         {
             return Err(Signal::Fatal(format!(
                 "CubeSliceCopy: cubes \"{}\" and \"{}\" do not have the same dimensions",

@@ -396,3 +396,13 @@ fn snapshot_roundtrip() {
     assert_eq!(d2.attribute_value("Days", q1), Some(&AttrValue::Number(90.0)));
     assert_eq!(d2.all_leaves_hierarchy_name(), "Leaves");
 }
+
+/// A hierarchy is the all-leaves one by its name as names compare (`Lea
+/// ves` is `Leaves`, as the dimension's map of hierarchies has it), not by
+/// its case alone.
+#[test]
+fn a_hierarchy_named_leaves_spaced_otherwise_is_leaves() {
+    assert!(Hierarchy::new("Lea ves").is_leaves() && Hierarchy::new("LEAVES").is_leaves());
+    assert!(!Hierarchy::new("Leave").is_leaves());
+    assert!(is_leaves_name("lea\tves"));
+}

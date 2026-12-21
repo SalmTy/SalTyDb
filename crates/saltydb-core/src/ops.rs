@@ -19,6 +19,16 @@ pub struct CellWrite {
     pub value: CellValue,
 }
 
+impl CellWrite {
+    /// The cells of an overlay as writes: its numbers, then its texts.
+    pub(crate) fn of_overlay(cells: &crate::store::Overlay) -> impl Iterator<Item = CellWrite> + '_ {
+        let numbers = cells.numbers().map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
+        let texts =
+            cells.texts().map(|(k, s)| CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
+        numbers.chain(texts)
+    }
+}
+
 impl Serialize for CellWrite {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;

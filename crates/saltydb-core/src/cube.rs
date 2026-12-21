@@ -18,6 +18,19 @@ const ENUMERATE_LIMIT: u128 = 4096;
 /// Name prefix of the attribute control cube/dimension of a dimension.
 pub const ATTRIBUTES_PREFIX: &str = "}ElementAttributes_";
 
+/// Whether a name is that of an attribute control cube or dimension
+/// (`}ElementAttributes_<dim>`, the prefix in any case).
+pub fn is_attribute_object_name(name: &str) -> bool {
+    name.len() > ATTRIBUTES_PREFIX.len()
+        && name.get(..ATTRIBUTES_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(ATTRIBUTES_PREFIX))
+}
+
+/// Whether a cube of this name holds data: not a control cube (`}`...,
+/// the attribute cubes among them).
+pub fn is_data_cube(name: &str) -> bool {
+    !name.starts_with('}')
+}
+
 pub struct Cube {
     /// A number no other cube of the process has (see `instance`).
     instance: u64,
@@ -881,6 +894,9 @@ impl Cube {
     /// The `}ElementAttributes_<dim>` control cube of a dimension.
     pub(crate) fn attribute_cube(dim: &str, now_ms: u64) -> Self {
         let ctrl = format!("{ATTRIBUTES_PREFIX}{dim}");
+        // (Every cube with an attribute dimension is a control cube by its
+        // name: `is_control` asks the name alone.)
+        debug_assert!(!is_data_cube(&ctrl));
         let mut c = Cube::new(&ctrl, vec![dim.to_string(), ctrl.clone()], &[1, 1], 1, now_ms);
         c.attribute_dimension = Some(dim.to_string());
         c
@@ -893,6 +909,16 @@ impl Cube {
     /// Dimension names in cube order.
     pub fn dimensions(&self) -> &[String] {
         &self.dimensions
+    }
+
+    /// Whether this is a control cube (`}`...), an attribute cube or another.
+    pub fn is_control(&self) -> bool {
+        !is_data_cube(&self.name)
+    }
+
+    /// The place of a dimension among the cube's, by name.
+    pub fn dimension_position(&self, name: &str) -> Option<usize> {
+        self.dimensions.iter().position(|d| crate::name::names_equal(d, name))
     }
 
     /// For attribute control cubes: the dimension whose attributes it holds.
@@ -2072,16 +2098,7 @@ impl Cube {
 
     /// A private copy's writes so far, as cell writes.
     pub(crate) fn overlay_writes(&self) -> Vec<crate::ops::CellWrite> {
-        let cells = self.store.read();
-        let numbers = cells
-            .overlay
-            .numbers()
-            .map(|(k, n)| crate::ops::CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
-        let texts = cells
-            .overlay
-            .texts()
-            .map(|(k, s)| crate::ops::CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
-        numbers.chain(texts).collect()
+        crate::ops::CellWrite::of_overlay(&self.store.read().overlay).collect()
     }
 
     /// Takes a private copy's writes out of it (the transaction commits).

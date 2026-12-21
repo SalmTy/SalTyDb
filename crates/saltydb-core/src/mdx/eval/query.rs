@@ -31,7 +31,7 @@ impl<'a> Evaluator<'a> {
                     if self.calcs.iter().any(|c| c.h == h && NameKey::new(&c.name) == key) {
                         return Err(err(format!("calculated member '{name}' is defined twice")));
                     }
-                    if path.len() - used == 1 && self.hiers[h as usize].dim.lookup_in(self.h(h), name).is_ok() {
+                    if path.len() - used == 1 && self.hiers[h as usize].dim.try_lookup_in(self.h(h), name).is_some() {
                         return Err(err(format!("calculated member '{name}' has the name of a member")));
                     }
                     // (One named under a member is its child.)

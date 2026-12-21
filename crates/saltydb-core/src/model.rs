@@ -153,6 +153,34 @@ impl Model {
         crate::name::with_key(name, |k| self.dimensions.get(k)).ok_or_else(|| Error::not_found("Dimension", name))
     }
 
+    /// A dimension as the element functions of rules and processes name
+    /// it: `Dim`, or `Dim:Hierarchy` with the hierarchy's name (trimmed,
+    /// not looked up). `Dim:` names nothing, as on the reference server.
+    pub fn dimension_and_hierarchy<'n>(&self, name: &'n str) -> Option<(&Arc<Dimension>, Option<&'n str>)> {
+        let dimension = |n: &str| crate::name::with_key(n, |k| self.dimensions.get(k));
+        if let Some(d) = dimension(name) {
+            return Some((d, None));
+        }
+        let (dn, hn) = name.split_once(':')?;
+        let hn = hn.trim();
+        if hn.is_empty() {
+            return None;
+        }
+        Some((dimension(dn.trim())?, Some(hn)))
+    }
+
+    /// The element of a dimension's default hierarchy by name or alias, if
+    /// both exist (how the control cubes' cells are found).
+    pub fn control_id(&self, dimension: &str, name: &str) -> Option<ElementId> {
+        crate::name::with_key(dimension, |k| self.dimensions.get(k))?.lookup_default(name)
+    }
+
+    /// The id capacity of each named dimension (what a cube of them is
+    /// sized by).
+    pub fn capacities<S: AsRef<str>>(&self, dims: &[S]) -> Result<Vec<usize>> {
+        dims.iter().map(|d| self.dimension(d.as_ref()).map(|d| d.id_capacity())).collect()
+    }
+
     /// Finds again which dimensions' attribute cubes have rules.
     pub(crate) fn note_attribute_rules(&mut self) {
         let of = |k: &NameKey| Some(NameKey::new(self.cubes.get(k)?.attribute_dimension()?));
@@ -501,11 +529,7 @@ impl Model {
 
     /// Cubes that use a dimension, with the dimension's position.
     pub fn cubes_using(&self, dimension: &str) -> Vec<(Arc<Cube>, usize)> {
-        let key = NameKey::new(dimension);
-        self.cubes
-            .values()
-            .filter_map(|c| c.dimensions().iter().position(|d| NameKey::new(d) == key).map(|p| (c.clone(), p)))
-            .collect()
+        self.cubes.values().filter_map(|c| c.dimension_position(dimension).map(|p| (c.clone(), p))).collect()
     }
 
     /// Reads a cell addressed by element ids.

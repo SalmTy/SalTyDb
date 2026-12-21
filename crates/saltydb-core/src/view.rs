@@ -2,6 +2,7 @@
 //! subsets with empty-row/column suppression). Native views are executed by
 //! compiling them to MDX.
 
+use crate::name::names_equal;
 use serde::{Deserialize, Serialize};
 
 use crate::cube::Cube;
@@ -271,9 +272,7 @@ impl AxisMove {
     }
 }
 
-fn esc(s: &str) -> String {
-    s.replace(']', "]]")
-}
+use crate::mdx::eval::esc;
 
 fn quote(s: &str) -> String {
     s.replace('"', "\"\"")
@@ -366,9 +365,9 @@ impl ViewAxis {
             _ => None,
         };
         let Some(crate::mdx::ast::Expr::Id(parts)) = of else { return false };
-        let is = |i: usize, name: &str| NameKey::new(&parts[i].name) == NameKey::new(name);
+        let is = |i: usize, name: &str| names_equal(&parts[i].name, name);
         match parts.len() {
-            1 => is(0, &self.dimension) && NameKey::new(&self.hierarchy) == NameKey::new(&self.dimension),
+            1 => is(0, &self.dimension) && names_equal(&self.hierarchy, &self.dimension),
             2 => is(0, &self.dimension) && is(1, &self.hierarchy),
             _ => false,
         }
@@ -377,7 +376,7 @@ impl ViewAxis {
 
 /// An element of a hierarchy by its name, alias or path of parents.
 fn element(d: &Dimension, h: &Hierarchy, name: &str) -> Option<ElementId> {
-    d.lookup_in(h, name).or_else(|_| d.lookup_in(h, name.rsplit('^').next().unwrap_or(name))).ok()
+    d.try_lookup_in(h, name).or_else(|| d.try_lookup_in(h, name.rsplit('^').next().unwrap_or(name)))
 }
 
 /// Whether a view gives each dimension of its cube one place.
@@ -392,12 +391,17 @@ pub enum Placed {
 }
 
 impl NativeView {
+    /// Every axis of the view: columns, rows, then titles.
+    pub fn axes(&self) -> impl Iterator<Item = &ViewAxis> {
+        self.columns.iter().chain(&self.rows).chain(self.titles.iter().map(|t| &t.axis))
+    }
+
     /// Whether the view places the dimensions of its cube. (Two hierarchies
     /// of one dimension may both be placed.)
     pub fn placed(&self, cube: &Cube) -> Placed {
         let mut seen = std::collections::HashSet::new();
         let mut twice = false;
-        for a in self.columns.iter().chain(&self.rows).chain(self.titles.iter().map(|t| &t.axis)) {
+        for a in self.axes() {
             twice |= !seen.insert((NameKey::new(&a.dimension), NameKey::new(&a.hierarchy)));
         }
         let missing = cube.dimensions().iter().any(|d| !seen.iter().any(|(s, _)| *s == NameKey::new(d)));
@@ -410,8 +414,8 @@ impl NativeView {
 
     /// Checks that the view's hierarchies, subsets and elements exist.
     pub fn check(&self, model: &Model, cube: &Cube) -> Result<()> {
-        for a in self.columns.iter().chain(&self.rows).chain(self.titles.iter().map(|t| &t.axis)) {
-            if !cube.dimensions().iter().any(|d| NameKey::new(d) == NameKey::new(&a.dimension)) {
+        for a in self.axes() {
+            if cube.dimension_position(&a.dimension).is_none() {
                 return Err(Error::invalid(format!("dimension '{}' is not in cube '{}'", a.dimension, cube.name())));
             }
             let d = model.dimension(&a.dimension)?;
@@ -443,7 +447,7 @@ impl NativeView {
             let Ok(d) = model.dimension(&a.dimension) else { continue };
             let Some(h) = d.hierarchy(&a.hierarchy) else { continue };
             if let SubsetRef::Elements(es) = &mut a.subset {
-                es.retain(|e| d.lookup_in(h, e).is_ok());
+                es.retain(|e| d.try_lookup_in(h, e).is_some());
             }
         }
         for t in &mut self.titles {

@@ -1,6 +1,7 @@
 //! Writes: the operations of a POST, PATCH or DELETE.
 
 use super::*;
+use saltydb_core::name::names_equal;
 
 fn element_type(v: &Value) -> R<ElementType> {
     match v.get("Type") {
@@ -116,8 +117,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
             // hierarchy at all until one is created.
             let hierarchies = body.get("Hierarchies").and_then(Value::as_array);
             let has_default = hierarchies.is_some_and(|hs| {
-                hs.iter()
-                    .any(|h| NameKey::new(h.get("Name").and_then(Value::as_str).unwrap_or(name)) == NameKey::new(name))
+                hs.iter().any(|h| names_equal(h.get("Name").and_then(Value::as_str).unwrap_or(name), name))
             });
             if has_default {
                 ops.push(Op::CreateDimension { name: name.to_string() });
@@ -127,7 +127,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
             if let Some(hs) = hierarchies {
                 for h in hs {
                     let hname = h.get("Name").and_then(Value::as_str).unwrap_or(name);
-                    let is_default = NameKey::new(hname) == NameKey::new(name);
+                    let is_default = names_equal(hname, name);
                     hierarchy_ops(name, h, !is_default, &mut ops)?;
                 }
             }
@@ -155,7 +155,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
             if dims.len() < 2 {
                 return Err(Reply::error(400, "14", "A cube needs at least two dimensions."));
             }
-            if dims.iter().enumerate().any(|(i, d)| dims[..i].iter().any(|e| NameKey::new(e) == NameKey::new(d))) {
+            if dims.iter().enumerate().any(|(i, d)| dims[..i].iter().any(|e| names_equal(e, d))) {
                 return Err(Reply::error(400, "11", format!("A dimension is named twice in cube '{name}'.")));
             }
             ops.push(Op::CreateCube { name: name.clone(), dimensions: dims });
@@ -530,7 +530,7 @@ pub(super) fn axis_entries(
                     let Node::Subset(d, h, ..) = &subset else { unreachable!() };
                     // (The one selected while the subset has it, else the
                     // first: where the view is run.)
-                    let selected = selected.and_then(|name| d.lookup_in(hier(d, h), name).ok());
+                    let selected = selected.and_then(|name| d.try_lookup_in(hier(d, h), name));
                     let listed = match entry.is_all() && selected.is_some() {
                         true => None,
                         false => subset.nav(model, "Elements"),
@@ -730,7 +730,7 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
     for (k, v) in obj {
         match k.as_str() {
             "Elements" | "Edges" | "@odata.etag" | "@odata.context" => {}
-            "Name" if v.as_str().is_some_and(|n| NameKey::new(n) == NameKey::new(h)) => {}
+            "Name" if v.as_str().is_some_and(|n| names_equal(n, h)) => {}
             other => return Err(bad_request(format!("Hierarchy PATCH does not support '{other}'"))),
         }
     }
@@ -1127,7 +1127,7 @@ pub(super) fn delete_listed_element(
     let elements: Vec<String> = match out {
         None => Vec::new(),
         Some(id) => {
-            let kept: Vec<String> = listed.iter().filter(|e| d.lookup_in(hh, e).ok() != Some(id)).cloned().collect();
+            let kept: Vec<String> = listed.iter().filter(|e| d.try_lookup_in(hh, e) != Some(id)).cloned().collect();
             if kept.len() == listed.len() {
                 return Err(Error::not_found("Element", d.element_name(id).to_string()).into());
             }
@@ -1212,7 +1212,7 @@ pub(super) fn check_control_cube_write(
         }
     }
     if !level.can_write()
-        && !c.name().starts_with(ATTRIBUTES_PREFIX)
+        && !c.name().starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX)
         && cells.iter().any(|cell| !saltydb_core::Cube::is_text(&dims, &cell.coords))
     {
         return Err(denied("144", "No write access to the cube."));

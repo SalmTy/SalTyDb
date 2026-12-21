@@ -11,6 +11,7 @@
 //! (`DimensionElementInsert`, ...) are applied when the procedure ends; until
 //! then element functions see them but cell functions do not.
 
+use saltydb_core::name::names_equal;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -610,14 +611,12 @@ impl Temporary {
     }
 
     fn is_subset(&self, dim: &str, hier: &str, subset: &str) -> bool {
-        let same = |a: &str, b: &str| NameKey::new(a) == NameKey::new(b);
         matches!(&self.object, TemporaryObject::Subset { dimension, hierarchy, name }
-            if same(dimension, dim) && same(hierarchy, hier) && same(name, subset))
+            if names_equal(dimension, dim) && names_equal(hierarchy, hier) && names_equal(name, subset))
     }
 
     fn is_view(&self, of: &str, view: &str) -> bool {
-        let same = |a: &str, b: &str| NameKey::new(a) == NameKey::new(b);
-        matches!(&self.object, TemporaryObject::View { cube, name } if same(cube, of) && same(name, view))
+        matches!(&self.object, TemporaryObject::View { cube, name } if names_equal(cube, of) && names_equal(name, view))
     }
 }
 
@@ -1401,10 +1400,7 @@ fn stmt_line(s: &Stmt) -> u32 {
 fn cube_property_cell(model: &Model, cube: &str, prop: &str) -> Option<Vec<ElementId>> {
     use saltydb_core::security::{CUBES, CUBE_PROPERTIES};
     model.cube(CUBE_PROPERTIES).ok()?;
-    let id = |d: &str, n: &str| {
-        model.dimension(d).ok().and_then(|d| d.default_hierarchy().and_then(|h| d.lookup_in(h, n).ok()))
-    };
-    Some(vec![id(CUBES, cube)?, id(CUBE_PROPERTIES, prop)?])
+    Some(vec![model.control_id(CUBES, cube)?, model.control_id(CUBE_PROPERTIES, prop)?])
 }
 
 /// Most rows a relational drill returns.
@@ -1480,7 +1476,7 @@ fn hierarchy_has_all_leaves(d: &Dimension, hier: &str) -> bool {
         (0..other.len())
             .filter_map(|i| other.member_at(i))
             .filter(|id| d.element_type(*id) != ElementType::Consolidated)
-            .all(|id| d.lookup_in(h, d.element_name(id)).is_ok())
+            .all(|id| d.try_lookup_in(h, d.element_name(id)).is_some())
     })
 }
 
@@ -1511,24 +1507,19 @@ fn sandbox_matches(conditions: &[String], owner: &str, name: &str) -> Option<boo
 /// `Dim:Hierarchy` (with the hierarchy's name). `Dim:` and an unknown
 /// hierarchy name no dimension, as on the reference server.
 fn dimension_named(model: &Model, name: &str) -> Option<(Arc<Dimension>, Option<String>)> {
-    if let Ok(d) = model.dimension(name) {
-        return Some((d.clone(), None));
-    }
-    let (dn, hn) = name.split_once(':')?;
-    let d = model.dimension(dn.trim()).ok()?;
-    let hn = hn.trim();
-    (!hn.is_empty() && d.hierarchy(hn).is_some()).then(|| (d.clone(), Some(hn.to_string())))
+    let (d, hn) = model.dimension_and_hierarchy(name)?;
+    hn.is_none_or(|h| d.hierarchy(h).is_some()).then(|| (d.clone(), hn.map(str::to_string)))
 }
 
 /// An element of a hierarchy by name, or by `Hierarchy:Element`
 /// (`:Element` is the default hierarchy's).
 fn element_named(d: &Dimension, h: &saltydb_core::dimension::Hierarchy, name: &str) -> Option<ElementId> {
-    if let Ok(id) = d.lookup_in(h, name) {
+    if let Some(id) = d.try_lookup_in(h, name) {
         return Some(id);
     }
     let (hn, en) = name.split_once(':')?;
     let in_h = if hn.trim().is_empty() { d.default_hierarchy()? } else { d.hierarchy(hn.trim())? };
-    d.lookup_in(in_h, en.trim()).ok()
+    d.try_lookup_in(in_h, en.trim())
 }
 
 fn element_function(model: &Model, op: Builtin, a: &[Val], hier: Option<&str>) -> Val {
@@ -1661,7 +1652,7 @@ fn attribute_check(
     if h.is_some_and(|h| element_named(&d, h, elem).is_some()) {
         return mismatch.then(|| ("Attribute type mismatch".to_string(), false));
     }
-    let place = match hn.filter(|h| NameKey::new(h) != NameKey::new(d.name())) {
+    let place = match hn.filter(|h| !names_equal(h, d.name())) {
         Some(h) => format!("{}:{h}", d.name()),
         None => d.name().to_string(),
     };
@@ -1731,16 +1722,13 @@ fn hierarchy_of<'m>(
     hier: &str,
 ) -> std::result::Result<(&'m Arc<Dimension>, &'m saltydb_core::dimension::Hierarchy), String> {
     let missing = |name: String| format!("Dimension \"{name}\" not found");
-    let (d, named) = match model.dimension(dim) {
-        Ok(d) => (d, hier.to_string()),
-        Err(_) if hier.is_empty() => {
-            let split = dim.split_once(':').filter(|(_, h)| !h.trim().is_empty());
-            let found = split.and_then(|(d, h)| Some((model.dimension(d.trim()).ok()?, h.trim().to_string())));
-            found.ok_or_else(|| missing(dim.to_string()))?
-        }
-        Err(_) => return Err(missing(format!("{dim}:{hier}"))),
+    let (d, named) = match model.dimension_and_hierarchy(dim) {
+        Some((d, None)) => (d, hier),
+        Some((d, Some(named))) if hier.is_empty() => (d, named),
+        _ if hier.is_empty() => return Err(missing(dim.to_string())),
+        _ => return Err(missing(format!("{dim}:{hier}"))),
     };
-    let h = match named.as_str() {
+    let h = match named {
         "" => d.default_hierarchy(),
         name => d.hierarchy(name),
     };
@@ -1750,7 +1738,7 @@ fn hierarchy_of<'m>(
 /// How messages name a hierarchy: its dimension, with its own name after a
 /// colon where that is another.
 fn place(d: &Dimension, h: &saltydb_core::dimension::Hierarchy) -> String {
-    match NameKey::new(h.name()) == NameKey::new(d.name()) {
+    match names_equal(h.name(), d.name()) {
         true => d.name().to_string(),
         false => format!("{}:{}", d.name(), h.name()),
     }

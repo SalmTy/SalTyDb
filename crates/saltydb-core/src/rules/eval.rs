@@ -1397,30 +1397,18 @@ impl DimH {
 
     pub(super) fn lookup(&self, name: &str) -> Option<ElementId> {
         match &self.hier {
-            Some(_) => self.d.lookup_in(self.hierarchy()?, name).ok(),
+            Some(_) => self.d.try_lookup_in(self.hierarchy()?, name),
             None => lookup_own(&self.d, name),
         }
     }
 }
 
-pub(super) fn dim_by_name(ctx: &Ctx<'_>, name: &str) -> Result<DimH> {
-    match ctx.model.dimension(name) {
-        Ok(d) => Ok(DimH { d: d.clone(), hier: None }),
-        Err(e) => {
-            let Some((dn, hn)) = name.split_once(':') else { return Err(e) };
-            let d = ctx.model.dimension(dn.trim())?.clone();
-            // 'Dim:' (an empty hierarchy name, e.g. from an empty attribute)
-            // names no dimension, as on the reference server: the element
-            // functions read nothing.
-            if hn.trim().is_empty() {
-                return Err(Error::not_found("Dimension", name));
-            }
-            if d.hierarchy(hn.trim()).is_none() {
-                return Err(Error::not_found("Hierarchy", hn.trim()));
-            }
-            Ok(DimH { d, hier: Some(hn.trim().to_string()) })
-        }
-    }
+/// A dimension as the element functions name it (`Dim` or
+/// `Dim:Hierarchy`); `None` where that names nothing: the functions read
+/// nothing then.
+pub(super) fn dim_by_name(ctx: &Ctx<'_>, name: &str) -> Option<DimH> {
+    let (d, hn) = ctx.model.dimension_and_hierarchy(name)?;
+    hn.is_none_or(|h| d.hierarchy(h).is_some()).then(|| DimH { d: d.clone(), hier: hn.map(str::to_string) })
 }
 
 pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
@@ -1460,12 +1448,12 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
     // does not exist reads as nothing (empty text, 0), as on the reference
     // server, not as an error.
     let elem = |di: usize, ei: usize| -> Result<Option<(DimH, ElementId)>> {
-        let Ok(mut d) = dim_by_name(ctx, &text(di)?) else { return Ok(None) };
+        let Some(mut d) = dim_by_name(ctx, &text(di)?) else { return Ok(None) };
         let name = text(ei)?;
         // `Hierarchy:Element` names an element of an alternate hierarchy: what
         // is asked about it (its children, parents, level) is asked in that
         // hierarchy, not in the default one.
-        if d.hier.is_none() && d.hierarchy().is_none_or(|h| d.d.lookup_in(h, &name).is_err()) {
+        if d.hier.is_none() && d.hierarchy().is_none_or(|h| d.d.try_lookup_in(h, &name).is_none()) {
             if let Some((hn, en)) = name.split_once(':') {
                 if !hn.trim().is_empty() && d.d.hierarchy(hn.trim()).is_some() {
                     d.hier = Some(hn.trim().to_string());
@@ -1544,17 +1532,17 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             ),
             // (After a name that is no element's, the first.)
             None => match dim_by_name(ctx, &text(0)?) {
-                Ok(d) => RV::Str(
+                Some(d) => RV::Str(
                     d.hierarchy()
                         .and_then(|h| h.member_at(0))
                         .map(|x| d.element_name(x).to_string())
                         .unwrap_or_default(),
                 ),
-                Err(_) => RV::Str(String::new()),
+                None => RV::Str(String::new()),
             },
         },
         FuncKind::DnLev => {
-            let Ok(d) = dim_by_name(ctx, &text(0)?) else { return Ok(RV::Num(0.0)) };
+            let Some(d) = dim_by_name(ctx, &text(0)?) else { return Ok(RV::Num(0.0)) };
             RV::Num(d.hierarchy().map_or(0.0, |h| {
                 // (The highest level, kept with the hierarchy: not a walk of
                 // every member at every cell.)
@@ -1577,7 +1565,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             };
             given(match op {
                 ElementFn::Size | ElementFn::Name => {
-                    let Ok(d) = dim_by_name(ctx, &text(0)?) else { return Ok(given(op.nothing())) };
+                    let Some(d) = dim_by_name(ctx, &text(0)?) else { return Ok(given(op.nothing())) };
                     let place = if op == ElementFn::Name { num(1)? as usize } else { 0 };
                     match d.hierarchy() {
                         Some(h) => op.answer(&d, h, None, None, place),
@@ -1585,7 +1573,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
                     }
                 }
                 ElementFn::IsAncestor | ElementFn::IsParent | ElementFn::IsComponent | ElementFn::Weight => {
-                    let Ok(d) = dim_by_name(ctx, &text(0)?) else { return Ok(given(op.nothing())) };
+                    let Some(d) = dim_by_name(ctx, &text(0)?) else { return Ok(given(op.nothing())) };
                     let (a, b) = (d.lookup(&text(1)?), d.lookup(&text(2)?));
                     match d.hierarchy() {
                         Some(h) if a.is_some() && b.is_some() => op.answer(&d, h, a, b, 0),

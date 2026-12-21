@@ -16,7 +16,7 @@
 
 use super::stage::{sync_attribute_objects, track_control_element};
 use super::*;
-use crate::security::{CUBES, CUBE_SECURITY, DEFAULT_GROUPS, GROUPS};
+use crate::security::{is_builtin_group, CUBES, CUBE_SECURITY, GROUPS};
 
 /// Lists in `}Cubes` every cube of the model it does not list yet, in the
 /// model's order (where `}Cubes` is made, and where a stored model is
@@ -28,7 +28,7 @@ pub(super) fn list_cubes(model: &mut Model, effects: &mut Vec<Effect>, cache_lim
     let Ok(listing) = model.dimension(CUBES) else { return Ok(()) };
     let Some(h) = listing.default_hierarchy() else { return Ok(()) };
     let missing: Vec<String> =
-        model.cubes().filter(|c| listing.lookup_in(h, c.name()).is_err()).map(|c| c.name().to_string()).collect();
+        model.cubes().filter(|c| listing.try_lookup_in(h, c.name()).is_none()).map(|c| c.name().to_string()).collect();
     for name in missing {
         track_control_element(model, CUBES, &name, true, effects, cache_limit, now)?;
     }
@@ -64,7 +64,7 @@ pub(super) fn stage_attribute_objects(
 pub(super) fn grant_on_making(model: &mut Model, name: &str, effects: &mut Vec<Effect>) -> Result<()> {
     let Some(cube) = crate::picklist::cube_of_control(name) else { return Ok(()) };
     let (Ok(sec), Ok(listing)) = (model.cube(CUBE_SECURITY), model.dimension(CUBES)) else { return Ok(()) };
-    let Some(id) = listing.default_hierarchy().and_then(|h| listing.lookup_in(h, cube).ok()) else { return Ok(()) };
+    let Some(id) = listing.lookup_default(cube) else { return Ok(()) };
     if !is_rights_cube(model, sec) {
         return Ok(());
     }
@@ -84,12 +84,7 @@ pub(super) fn grant_on_making(model: &mut Model, name: &str, effects: &mut Vec<E
 fn granted_groups(model: &Model) -> Vec<ElementId> {
     let Ok(groups) = model.dimension(GROUPS) else { return Vec::new() };
     let Some(h) = groups.default_hierarchy() else { return Vec::new() };
-    h.members()
-        .filter(|&g| {
-            let name = groups.element_name(g);
-            !DEFAULT_GROUPS.iter().any(|b| b.eq_ignore_ascii_case(name))
-        })
-        .collect()
+    h.members().filter(|&g| !is_builtin_group(groups.element_name(g))).collect()
 }
 
 /// Whether `}CubeSecurity` is the cube of rights by cube and group.
@@ -109,7 +104,7 @@ fn grant(model: &mut Model, cube: &str, groups: &[ElementId], level: &str, effec
     if !is_rights_cube(model, sec) {
         return Ok(());
     }
-    let Some(id) = listing.default_hierarchy().and_then(|h| listing.lookup_in(h, cube).ok()) else { return Ok(()) };
+    let Some(id) = listing.lookup_default(cube) else { return Ok(()) };
     let cells: Vec<CellWrite> =
         groups.iter().map(|&g| CellWrite { coords: vec![id, g], value: CellValue::String(level.into()) }).collect();
     let (cube, writes) = validate_writes(model, CUBE_SECURITY, &cells, false)?;

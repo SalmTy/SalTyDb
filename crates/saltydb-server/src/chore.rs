@@ -242,7 +242,7 @@ pub fn spawn_scheduler(
         // now. Kept
         // by name alone, the old schedule went on: a daily chore changed to
         // run every second waited for the next day.)
-        let mut due: HashMap<String, (Schedule, i64)> = HashMap::new();
+        let mut due: HashMap<saltydb_core::NameKey, (Schedule, i64)> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_millis(500));
             if stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -255,9 +255,9 @@ pub fn spawn_scheduler(
             let now = crate::rest::now_ms() as i64;
             let model = db.model();
             let active: Vec<Arc<Chore>> = model.chores().filter(|c| c.active).cloned().collect();
-            due.retain(|name, _| active.iter().any(|c| c.name.eq_ignore_ascii_case(name)));
+            due.retain(|name, _| active.iter().any(|c| saltydb_core::name::names_equal(&c.name, name.as_str())));
             for chore in active {
-                let key = chore.name.to_lowercase();
+                let key = saltydb_core::NameKey::new(&chore.name);
                 let schedule = (chore.start_ms, chore.frequency_secs, chore.dst_sensitive);
                 let next = match due.get(&key) {
                     Some(&(was, next)) if was == schedule => next,
@@ -402,7 +402,7 @@ fn parse(model: &saltydb_core::Model, v: &Value, base: Option<&Chore>) -> R<Chor
         (None, None) => return Err(bad_request("'Name' is required")),
     };
     let mut c = base.cloned().unwrap_or_else(|| Chore::new(&name, crate::rest::now_ms() as i64));
-    if base.is_some_and(|b| !b.name.eq_ignore_ascii_case(&name)) {
+    if base.is_some_and(|b| !saltydb_core::name::names_equal(&b.name, &name)) {
         return Err(bad_request("A chore cannot be renamed."));
     }
     if let Some(t) = v.get("StartTime").and_then(Value::as_str) {

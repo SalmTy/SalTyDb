@@ -2,6 +2,7 @@
 //! rollback, and what it logs of its changes.
 
 use super::*;
+use crate::name::names_equal;
 use crate::ops::AddressedElement;
 
 /// Generations handed to transaction-private model snapshots. They live in
@@ -21,7 +22,7 @@ pub struct Transaction<'a> {
     /// Cubes owned at the leader of their shard on another node.
     pub(super) owned_remote: Vec<Arc<Cube>>,
     /// Named locks held (see [`Self::lock_name`]).
-    pub(super) named: Vec<String>,
+    pub(super) named: Vec<NameKey>,
     pub(super) base_generation: u64,
     /// `Database::sandbox_writes` when the transaction began.
     pub(super) sandbox_writes: u64,
@@ -187,7 +188,7 @@ impl Transaction<'_> {
     /// Takes a named lock of this node until the transaction ends (the
     /// `Synchronized` of processes with a name that is not a cube's).
     pub fn lock_name(&mut self, name: &str) -> Result<()> {
-        let key = name.to_lowercase();
+        let key = NameKey::new(name);
         if self.named.contains(&key) {
             return Ok(());
         }
@@ -219,7 +220,7 @@ impl Transaction<'_> {
     /// with what the leader had applied), here otherwise.
     pub(super) fn own(&mut self, c: &Arc<Cube>) -> Result<()> {
         if c.attribute_dimension().is_some()
-            || self.owned.iter().chain(&self.owned_remote).any(|o| NameKey::new(o.name()) == NameKey::new(c.name()))
+            || self.owned.iter().chain(&self.owned_remote).any(|o| names_equal(o.name(), c.name()))
         {
             return Ok(());
         }
@@ -230,9 +231,7 @@ impl Transaction<'_> {
         let wait = Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
         let remote = self.db.remote.read().clone();
         match remote {
-            Some(r)
-                if committed.is_some() && !c.name().starts_with('}') && !r.serves_reads(self.db.name(), c.shard()) =>
-            {
+            Some(r) if committed.is_some() && !c.is_control() && !r.serves_reads(self.db.name(), c.shard()) => {
                 let lease = Duration::from_secs(self.db.config.engine.lock_lease_seconds.max(1));
                 let lsn = r.lock_cube(self.db.name(), c.shard(), c.name(), self.id, wait, lease)?;
                 self.owned_remote.push(c.clone());
@@ -261,7 +260,7 @@ impl Transaction<'_> {
                 // A cube of a cluster's shard this node leads: renewed at
                 // the shard's leader once another node leads it (see
                 // `spawn_lease_renewal`).
-                if remote.is_some() && committed.is_some() && !c.name().starts_with('}') {
+                if remote.is_some() && committed.is_some() && !c.is_control() {
                     self.db.owned_here.lock().push((self.id, c.name().to_string(), c.shard()));
                 }
             }
@@ -350,9 +349,7 @@ impl Transaction<'_> {
         let plain_clears = !self.keep_effects
             && !self.staged_model
             && !ops.is_empty()
-            && ops
-                .iter()
-                .all(|o| matches!(o, Op::ClearCube { cube } if !is_attribute_object(cube) && !cube.starts_with('}')));
+            && ops.iter().all(|o| matches!(o, Op::ClearCube { cube } if is_data_cube(cube)));
         if plain_clears {
             // Checked first (none is staged if one fails), then taken.
             let mut cubes = Vec::with_capacity(ops.len());
@@ -400,7 +397,7 @@ impl Transaction<'_> {
         self.own_written(&ops)?;
         let mut effects = Vec::new();
         // Cell writes leave the model unchanged: validate them in place.
-        let cells_only = ops.iter().all(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube)));
+        let cells_only = ops.iter().all(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object_name(cube)));
         if !cells_only {
             self.materialize(None);
             self.explicit_clears();
@@ -517,7 +514,7 @@ impl Transaction<'_> {
             // Increments alone: summed per cell.
             if let Op::IncrementCells { cube, cells } = &op {
                 let key = NameKey::new(cube);
-                let plain = !self.keep_effects && !is_attribute_object(cube) && !cube.starts_with('}');
+                let plain = !self.keep_effects && is_data_cube(cube);
                 if plain
                     && !self.kept.contains(&key)
                     && !self.streamed.contains(&key)
@@ -539,7 +536,7 @@ impl Transaction<'_> {
             // overlay holds them.
             if let Op::WriteCells { cube, .. } = &op {
                 let key = NameKey::new(cube);
-                let plain = !self.keep_effects && !is_attribute_object(cube) && !cube.starts_with('}');
+                let plain = !self.keep_effects && is_data_cube(cube);
                 if plain && !self.kept.contains(&key) && self.private.contains_key(&key) {
                     self.streamed.insert(key);
                     continue;
@@ -834,7 +831,7 @@ impl Transaction<'_> {
         let cells_only = self.ops.iter().all(|o| {
             o.leaves_cells()
                 || o.cell_writes().is_some_and(|(cube, _)| {
-                    !is_attribute_object(cube) && NameKey::new(cube) != NameKey::new(crate::security::CLIENT_PROPERTIES)
+                    !is_attribute_object_name(cube) && !names_equal(cube, crate::security::CLIENT_PROPERTIES)
                 })
         });
         if cells_only {
@@ -1026,10 +1023,16 @@ impl Transaction<'_> {
             // them (a file they were spilled to is removed).
             drop(spilled);
             for (cube, cells) in streamed {
-                self.ops.insert(0, Op::WriteCells { cube: cube.name().to_string(), cells: overlay_writes(&cells) });
+                self.ops.insert(
+                    0,
+                    Op::WriteCells { cube: cube.name().to_string(), cells: CellWrite::of_overlay(&cells).collect() },
+                );
             }
             for (cube, cells) in added {
-                self.ops.push(Op::IncrementCells { cube: cube.name().to_string(), cells: overlay_writes(&cells) });
+                self.ops.push(Op::IncrementCells {
+                    cube: cube.name().to_string(),
+                    cells: CellWrite::of_overlay(&cells).collect(),
+                });
             }
         }
         // (From here the writes are staged again from the operations.)
@@ -1688,7 +1691,7 @@ impl Transaction<'_> {
             // staged: an operation after it may need it, such as the delete
             // of the annotation.)
             let passed_by =
-                op.cell_writes().is_some_and(|(cube, _)| !cube.starts_with('}') || is_attribute_object(cube));
+                op.cell_writes().is_some_and(|(cube, _)| !cube.starts_with('}') || is_attribute_object_name(cube));
             if !passed_by && !lost {
                 lost = stage(&mut then, op, &mut Vec::new(), cache_limit, self.now).is_err();
             }
@@ -1783,7 +1786,7 @@ impl Drop for Transaction<'_> {
         if let Some(r) = remote {
             let model = self.db.model();
             for c in released {
-                let data = c.attribute_dimension().is_none() && !c.name().starts_with('}');
+                let data = !c.is_control();
                 if data && model.cube(c.name()).is_ok() && !r.leads_shard(self.db.name(), c.shard()) {
                     told = true;
                     let _ = r.unlock_cube(self.db.name(), c.shard(), c.name(), self.id);
@@ -2039,13 +2042,6 @@ pub struct LoggedChange {
 /// Cells per frame of a file of spilled cells.
 pub(super) const SPILL_FRAME_CELLS: usize = 1 << 18;
 
-/// The cells of an overlay as writes.
-fn overlay_writes(cells: &crate::store::Overlay) -> Vec<CellWrite> {
-    let numbers = cells.numbers().map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
-    let texts = cells.texts().map(|(k, s)| CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
-    numbers.chain(texts).collect()
-}
-
 /// A file of spilled cells (see `spill_cells`): removed when dropped,
 /// unless a record names it (`SpillFile::keep`).
 pub(super) struct SpillFile {
@@ -2101,10 +2097,7 @@ fn spill_cells(
     let mut out = crate::wal::FrameWriter::create(&path)?;
     let both = streamed.iter().map(|s| (s, false)).chain(added.iter().map(|s| (s, true)));
     for ((cube, written), adds) in both {
-        let numbers = written.numbers().map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
-        let texts =
-            written.texts().map(|(k, s)| CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
-        let mut all = numbers.chain(texts);
+        let mut all = CellWrite::of_overlay(written);
         loop {
             let part: Vec<CellWrite> = all.by_ref().take(SPILL_FRAME_CELLS).collect();
             if part.is_empty() {

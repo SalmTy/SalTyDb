@@ -141,7 +141,7 @@ impl<'a> Evaluator<'a> {
                 out
             }
             MId::Calc(c) => {
-                format!("[{}].[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier), esc(&self.calcs[c as usize].name))
+                format!("{}.[{}]", self.hier_path(m.h), esc(&self.calcs[c as usize].name))
             }
         }
     }
@@ -206,7 +206,7 @@ impl<'a> Evaluator<'a> {
         // before it is read as a path. (`[x^y]` answered with the element
         // `y` under `x`, or with none.)
         if name.contains('^') {
-            if let Ok(e) = self.hiers[h as usize].dim.lookup_in(self.h(h), name) {
+            if let Some(e) = self.hiers[h as usize].dim.try_lookup_in(self.h(h), name) {
                 return Some(Mem::el(h, e));
             }
         }
@@ -216,11 +216,11 @@ impl<'a> Evaluator<'a> {
             return Some(Mem::calc(h, i as u32));
         }
         let hi = &self.hiers[h as usize];
-        let e = hi.dim.lookup_in(self.h(h), leaf).ok()?;
+        let e = hi.dim.try_lookup_in(self.h(h), leaf)?;
         // A caret path selects the member under specific parents: each
         // step a child of the one before (any other path is the element's
         // first occurrence).
-        let mut steps = name.split('^').map(|s| hi.dim.lookup_in(self.h(h), s).ok());
+        let mut steps = name.split('^').map(|s| hi.dim.try_lookup_in(self.h(h), s));
         let mut at = steps.next().flatten().map(|top| Mem::el(h, top));
         for step in steps {
             at = match (at, step) {
@@ -297,8 +297,7 @@ impl<'a> Evaluator<'a> {
             )));
         }
         let hn = dim
-            .default_hierarchy()
-            .or_else(|| dim.hierarchies().next())
+            .main_hierarchy()
             .map(|h| h.name().to_string())
             .ok_or_else(|| err(format!("dimension '{}' has no hierarchy", dim.name())))?;
         Ok(Some((self.hier_index(&dim, &hn), 1)))

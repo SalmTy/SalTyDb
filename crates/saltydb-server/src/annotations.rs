@@ -7,6 +7,7 @@
 //! member per dimension of the cube. Properties beyond the declared ones
 //! are kept as the client sent them (the entity is open).
 
+use saltydb_core::name::names_equal;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
@@ -105,8 +106,7 @@ fn members(model: &Model, a: &Annotation, opts: &QueryOptions) -> R<Vec<Value>> 
     let mut out = Vec::with_capacity(dims.len());
     for (d, e) in dims.iter().zip(&a.coords) {
         let h = d
-            .default_hierarchy()
-            .or_else(|| d.hierarchies().next())
+            .main_hierarchy()
             .map(|h| h.name().to_string())
             .ok_or_else(|| bad_request(format!("dimension '{}' has no hierarchy", d.name())))?;
         out.push(render_entity(model, &Node::Member(Box::new(plain_member(d, &h, *e)), None), opts)?);
@@ -256,7 +256,7 @@ fn cube_of(body: &Map<String, Value>) -> Option<String> {
         let segs = crate::rest::bind_path(facet.trim_start_matches('/')).ok()?;
         match segs.as_slice() {
             [Segment { name, key: Some(Key::Single(f)) }]
-                if name.eq_ignore_ascii_case("ApplicationContextFacets") && NameKey::new(f) == NameKey::new(FACET) =>
+                if name.eq_ignore_ascii_case("ApplicationContextFacets") && names_equal(f, FACET) =>
             {
                 entry.get("Value")?.as_str().map(String::from)
             }
@@ -293,10 +293,7 @@ fn create(db: &mut dyn Backend, body: &[u8]) -> R<Annotation> {
             _ => return Err(bad_request(format!("invalid member binding '{path}'"))),
         };
         let missing = || Reply::error(404, "278", format!("Member '{member}' does not exist."));
-        let at = dims
-            .iter()
-            .position(|d| NameKey::new(d.name()) == NameKey::new(dim))
-            .ok_or_else(|| failed(one_per_dimension))?;
+        let at = cube.dimension_position(dim).ok_or_else(|| failed(one_per_dimension))?;
         let d = &dims[at];
         let h = d.hierarchy(hier).ok_or_else(missing)?;
         let e = d.lookup_in(h, member).map_err(|_| missing())?;
@@ -354,7 +351,7 @@ fn update(db: &mut dyn Backend, id: &str, body: &[u8]) -> R<Annotation> {
 fn facet_values(model: &Model) -> Vec<Value> {
     let mut cubes: Vec<String> = Vec::new();
     for a in visible(model, None) {
-        if !cubes.iter().any(|c| NameKey::new(c) == NameKey::new(&a.cube)) {
+        if !cubes.iter().any(|c| names_equal(c, &a.cube)) {
             cubes.push(a.cube.clone());
         }
     }
@@ -445,7 +442,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         (Some("applicationcontextfacets"), n) if method == "GET" => {
             let facet = match key(0) {
                 None => None,
-                Some(f) if NameKey::new(f) == NameKey::new(FACET) => Some(FACET),
+                Some(f) if names_equal(f, FACET) => Some(FACET),
                 Some(f) => return Err(saltydb_core::Error::not_found("ApplicationContextFacet", f.to_string()).into()),
             };
             match (facet, n, name(1).as_deref()) {

@@ -15,7 +15,7 @@ impl Database {
     pub fn move_cube(&self, cube: &str, to: u32) -> Result<()> {
         let model = self.model();
         let c = model.cube(cube)?.clone();
-        if c.attribute_dimension().is_some() || c.name().starts_with('}') {
+        if c.is_control() {
             return Err(Error::invalid("control cubes are kept by every node and cannot move"));
         }
         if to >= self.shards.count {
@@ -288,12 +288,8 @@ impl Database {
         if shards < 2 {
             return Vec::new();
         }
-        let cubes: Vec<&Arc<Cube>> = model
-            .cubes()
-            .filter(|c| {
-                c.attribute_dimension().is_none() && !c.name().starts_with('}') && !c.name().starts_with(MOVING_PREFIX)
-            })
-            .collect();
+        let cubes: Vec<&Arc<Cube>> =
+            model.cubes().filter(|c| !c.is_control() && !c.name().starts_with(MOVING_PREFIX)).collect();
         let n = cubes.len();
         let index: HashMap<NameKey, usize> =
             cubes.iter().enumerate().map(|(i, c)| (NameKey::new(c.name()), i)).collect();

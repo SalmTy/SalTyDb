@@ -38,7 +38,7 @@ impl NameKey {
     /// The key of a name held as shared text: that text itself where the
     /// name is written as its key is (nothing is copied).
     pub(crate) fn of(name: &std::sync::Arc<str>) -> Self {
-        if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase() && !(b as char).is_whitespace()) {
+        if is_key_form(name) {
             return NameKey(name.clone());
         }
         NameKey::new(name)
@@ -71,14 +71,13 @@ impl std::borrow::Borrow<str> for NameKey {
 /// `NameKey` can be searched with it.
 #[inline]
 pub fn with_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
-    let bytes = name.as_bytes();
-    if bytes.iter().all(|b| b.is_ascii() && !b.is_ascii_uppercase() && !(*b as char).is_whitespace()) {
+    if is_key_form(name) {
         return f(name);
     }
-    if name.is_ascii() && bytes.len() <= 128 {
+    if name.is_ascii() && name.len() <= 128 {
         let mut buf = [0u8; 128];
         let mut n = 0;
-        for &b in bytes {
+        for b in name.bytes() {
             if !(b as char).is_whitespace() {
                 buf[n] = b.to_ascii_lowercase();
                 n += 1;
@@ -87,6 +86,11 @@ pub fn with_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
         return f(std::str::from_utf8(&buf[..n]).expect("ASCII"));
     }
     f(NameKey::new(name).as_str())
+}
+
+/// Whether a name is written as its key is: ASCII, no upper case, no spaces.
+fn is_key_form(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase() && !(b as char).is_whitespace())
 }
 
 impl From<&str> for NameKey {
@@ -183,11 +187,25 @@ impl<'de> Deserialize<'de> for Owner {
     }
 }
 
-/// Returns true when two names refer to the same the reference server object.
+/// Returns true when two names refer to the same object (as their
+/// [`NameKey`]s compare, without making the keys).
 pub fn names_equal(a: &str, b: &str) -> bool {
-    // (As `NameKey` has them, without making the keys.)
-    let folded = |s| str::chars(s).filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase);
-    a == b || folded(a).eq(folded(b))
+    a == b || names_cmp(a, b).is_eq()
+}
+
+/// Two names in the order of their [`NameKey`]s (case and spaces ignored),
+/// without making the keys.
+pub fn names_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn ascii(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes().filter(|c| !(*c as char).is_whitespace()).map(|c| c.to_ascii_lowercase())
+    }
+    fn chars(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase)
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return ascii(a).cmp(ascii(b));
+    }
+    chars(a).cmp(chars(b))
 }
 
 /// Characters the reference server rejects in cube, dimension and hierarchy names.
@@ -224,6 +242,18 @@ mod tests {
         assert_eq!(NameKey::new("NET  SALES"), NameKey::new("Net Sales"));
         assert_ne!(NameKey::new("Net Sales"), NameKey::new("Net Sale"));
         assert!(names_equal("Ä b", "äB"));
+    }
+
+    /// A vertical tab is a space to every comparison of names: the text
+    /// order (`@=`) and object names once told it apart on ASCII text.
+    #[test]
+    fn vertical_tab_is_space_everywhere() {
+        assert!(names_equal("a\x0Bb", "ab"));
+        assert_eq!(names_cmp("a\x0Bb", "ab"), std::cmp::Ordering::Equal);
+        assert_eq!(crate::scalar::text_order("a\x0Bb", "ab"), std::cmp::Ordering::Equal);
+        assert_eq!(NameKey::new("a\x0Bb"), NameKey::new("ab"));
+        assert_eq!(names_cmp("Ab", "aC"), std::cmp::Ordering::Less);
+        assert_eq!(names_cmp("é b", "ÉB"), std::cmp::Ordering::Equal);
     }
 
     #[test]

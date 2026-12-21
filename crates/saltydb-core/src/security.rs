@@ -28,6 +28,7 @@
 //! * Model changes need `ADMIN` (or `DataAdmin`); user and group management
 //!   needs `ADMIN` or `SecurityAdmin`.
 
+use crate::name::names_equal;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -155,6 +156,11 @@ pub const OPERATIONS_ADMIN: &str = "OperationsAdmin";
 /// Groups every security model starts with.
 pub const DEFAULT_GROUPS: &[&str] = &[ADMIN, DATA_ADMIN, SECURITY_ADMIN, OPERATIONS_ADMIN];
 
+/// Whether a group is one of the built-in ones (compared as names are).
+pub fn is_builtin_group(name: &str) -> bool {
+    DEFAULT_GROUPS.iter().any(|g| crate::name::names_equal(g, name))
+}
+
 /// Whether a control cube holds the security model: memberships, users'
 /// properties, and the rights of groups on objects, elements and cells.
 pub fn is_security_cube(cube: &str) -> bool {
@@ -186,7 +192,7 @@ pub fn fixed_group_right(model: &Model, cube: &str, coords: &[ElementId]) -> boo
         return false;
     }
     let (Ok(groups), Some(&g)) = (model.dimension(GROUPS), coords.last()) else { return false };
-    groups.element(g).is_some() && DEFAULT_GROUPS.iter().any(|b| b.eq_ignore_ascii_case(groups.element_name(g)))
+    groups.element(g).is_some() && is_builtin_group(groups.element_name(g))
 }
 
 /// Whether a cube holds groups' rights on objects or elements, a right a
@@ -217,6 +223,18 @@ impl Level {
             "LOCK" => Level::Lock,
             "ADMIN" => Level::Admin,
             _ => Level::None,
+        }
+    }
+
+    /// The level's name as `parse` reads it; `None` for no right.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Level::None => None,
+            Level::Read => Some("READ"),
+            Level::Write => Some("WRITE"),
+            Level::Reserve => Some("RESERVE"),
+            Level::Lock => Some("LOCK"),
+            Level::Admin => Some("ADMIN"),
         }
     }
 
@@ -364,8 +382,7 @@ impl Principal {
     /// The groups of a user, from `}ClientGroups`.
     pub fn for_user(model: &Model, user: &str) -> Option<Principal> {
         let clients = model.dimension(CLIENTS).ok()?;
-        let ch = clients.default_hierarchy()?;
-        let uid = clients.lookup_in(ch, user).ok()?;
+        let uid = clients.lookup_default(user)?;
         let name = clients.element_name(uid).to_string();
         let mut groups = Vec::new();
         if let (Ok(cube), Ok(gdim)) = (model.cube(CLIENT_GROUPS), model.dimension(GROUPS)) {
@@ -431,10 +448,9 @@ impl Principal {
             return true;
         }
         let Ok(cube) = model.cube(CAPABILITIES) else { return true };
-        let id = |d: &str, n: &str| {
-            model.dimension(d).ok().and_then(|d| d.default_hierarchy().and_then(|h| d.lookup_in(h, n).ok()))
+        let (Some(f), Some(p)) = (model.control_id(FEATURES, feature), model.control_id(PERMISSIONS, "EXECUTE")) else {
+            return true;
         };
-        let (Some(f), Some(p)) = (id(FEATURES, feature), id(PERMISSIONS, "EXECUTE")) else { return true };
         let mut denied = false;
         for &gid in self.group_ids(model).iter() {
             if let Ok(CellValue::String(v)) = model.read_cell(cube, &[f, p, gid]) {
@@ -458,7 +474,7 @@ impl Principal {
             }
         }
         let ids: std::sync::Arc<[ElementId]> = match gdim.default_hierarchy() {
-            Some(gh) => self.groups.iter().filter_map(|g| gdim.lookup_in(gh, g).ok()).collect(),
+            Some(gh) => self.groups.iter().filter_map(|g| gdim.try_lookup_in(gh, g)).collect(),
             None => std::sync::Arc::from([]),
         };
         *self.group_ids.borrow_mut() = Some((at, ids.clone()));
@@ -519,7 +535,7 @@ impl Principal {
     fn rights_on(&self, model: &Model, cube: &str) -> (Level, bool) {
         // The user's entry in `}CubeSecurity` (`None`: there is no such cube).
         let entry = match (model.cube(CUBE_SECURITY), model.dimension(CUBES)) {
-            (Ok(sec), Ok(cubes)) => Some(match cubes.default_hierarchy().and_then(|h| cubes.lookup_in(h, cube).ok()) {
+            (Ok(sec), Ok(cubes)) => Some(match cubes.lookup_default(cube) {
                 Some(id) => self.level_in(model, sec, id, Level::Admin),
                 None => Level::None,
             }),
@@ -590,19 +606,16 @@ impl Principal {
     pub fn cell_security<'m>(&'m self, model: &'m Model, cube: &Cube) -> Option<CellSecurity<'m>> {
         // (Cell security does not reach `DataAdmin` on the reference
         // server, its own entries included.)
-        if self.admin || self.data_admin || cube.name().starts_with('}') {
+        if self.admin || self.data_admin || cube.is_control() {
             return None;
         }
         let sec = model.cube(&format!("{CELL_SECURITY_PREFIX}{}", cube.name())).ok()?.clone();
         let sdims = sec.dimensions();
         let (last, picked) = sdims.split_last()?;
-        if NameKey::new(last) != NameKey::new(GROUPS) {
+        if !names_equal(last, GROUPS) {
             return None;
         }
-        let positions = picked
-            .iter()
-            .map(|d| cube.dimensions().iter().position(|cd| NameKey::new(cd) == NameKey::new(d)))
-            .collect::<Option<Vec<usize>>>()?;
+        let positions = picked.iter().map(|d| cube.dimension_position(d)).collect::<Option<Vec<usize>>>()?;
         // (The user's groups as elements: looked up once a request.)
         let groups = self.group_ids(model);
         let version = sec.read_version();
@@ -640,11 +653,8 @@ impl Principal {
         let ov = model.cube(&format!("{OVERLAY_PREFIX}{}", cube.name())).ok()?;
         let (last, picked) = ov.dimensions().split_last()?;
         let odim = model.dimension(last).ok()?;
-        let data = odim.default_hierarchy().and_then(|h| odim.lookup_in(h, OVERLAY_ELEMENT).ok())?;
-        let positions = picked
-            .iter()
-            .map(|d| cube.dimensions().iter().position(|cd| NameKey::new(cd) == NameKey::new(d)))
-            .collect::<Option<Vec<usize>>>()?;
+        let data = odim.lookup_default(OVERLAY_ELEMENT)?;
+        let positions = picked.iter().map(|d| cube.dimension_position(d)).collect::<Option<Vec<usize>>>()?;
         Some(Overlay { model, cube: ov, positions, data })
     }
 
@@ -660,7 +670,7 @@ impl Principal {
             return Level::Admin;
         }
         match (model.cube(security), model.dimension(list)) {
-            (Ok(sec), Ok(dim)) => match dim.default_hierarchy().and_then(|h| dim.lookup_in(h, object).ok()) {
+            (Ok(sec), Ok(dim)) => match dim.lookup_default(object) {
                 Some(id) => self.level_in(model, sec, id, Level::Admin),
                 None => Level::None,
             },
@@ -677,7 +687,7 @@ impl Principal {
             return l;
         }
         let level = match (model.cube(DIMENSION_SECURITY), model.dimension(DIMENSIONS)) {
-            (Ok(sec), Ok(dims)) => match dims.default_hierarchy().and_then(|h| dims.lookup_in(h, dim).ok()) {
+            (Ok(sec), Ok(dims)) => match dims.lookup_default(dim) {
                 Some(id) => self.level_in(model, sec, id, Level::Admin),
                 None if dim.starts_with('}') => Level::Read,
                 None => Level::None,

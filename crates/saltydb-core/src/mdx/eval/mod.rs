@@ -25,7 +25,7 @@ use super::func::{FnName, Func};
 use crate::cube::Cube;
 use crate::dimension::{AttrValue, Dimension, ElementId, ElementType, Hierarchy};
 use crate::model::Model;
-use crate::name::NameKey;
+use crate::name::{names_equal, NameKey};
 use crate::value::CellValue;
 use crate::{Error, Result};
 
@@ -958,7 +958,6 @@ impl<'a> Evaluator<'a> {
     // ----- hierarchy table -----
 
     fn hier_index(&mut self, dim: &Arc<Dimension>, hier: &str) -> u16 {
-        use crate::name::names_equal;
         if let Some(i) =
             self.hiers.iter().position(|h| names_equal(h.dim.name(), dim.name()) && names_equal(&h.hier, hier))
         {
@@ -1050,7 +1049,7 @@ impl<'a> Evaluator<'a> {
             named_in(e, &mut named);
         }
         for parts in named.iter().filter(|p| p.len() >= 2) {
-            let Some(dim) = of_several.iter().find(|d| crate::name::names_equal(d.name(), &parts[0].name)) else {
+            let Some(dim) = of_several.iter().find(|d| names_equal(d.name(), &parts[0].name)) else {
                 continue;
             };
             if dim.hierarchy(&parts[1].name).is_some() && dim.hierarchy_position(&parts[1].name).is_some() {
@@ -1929,11 +1928,12 @@ mod grid;
 mod navigate;
 mod query;
 
-fn esc(s: &str) -> String {
+/// A name as it is written between brackets: its closing brackets doubled.
+pub fn esc(s: &str) -> String {
     s.replace(']', "]]")
 }
 
-/// Appends a name with its closing brackets doubled (as `esc` gives it).
+/// Appends a name with its closing brackets doubled (as [`esc`] gives it).
 fn push_esc(out: &mut String, s: &str) {
     if !s.contains(']') {
         return out.push_str(s);
@@ -2105,8 +2105,7 @@ fn member_condition(e: &Expr) -> Option<Option<&[IdPart]>> {
     fn both<'e>(a: Option<&'e [IdPart]>, b: Option<&'e [IdPart]>) -> Option<Option<&'e [IdPart]>> {
         match (a, b) {
             (Some(x), Some(y)) => {
-                let same =
-                    x.len() == y.len() && x.iter().zip(y).all(|(p, q)| NameKey::new(&p.name) == NameKey::new(&q.name));
+                let same = x.len() == y.len() && x.iter().zip(y).all(|(p, q)| names_equal(&p.name, &q.name));
                 same.then_some(Some(x))
             }
             (x, None) | (None, x) => Some(x),

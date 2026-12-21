@@ -1,6 +1,7 @@
 //! Actions: cell updates, spreading, process and cube actions.
 
 use super::*;
+use saltydb_core::name::names_equal;
 
 /// Resolves a cell address given as the reference server `Tuple@odata.bind` element paths
 /// (any order) or a `Tuple` array of element names in cube order.
@@ -42,9 +43,8 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
                 }
                 _ => return Err(bad_request(format!("invalid tuple binding '{s}'"))),
             };
-            let pos = dims
-                .iter()
-                .position(|d| NameKey::new(d.name()) == NameKey::new(dname))
+            let pos = cube
+                .dimension_position(dname)
                 .ok_or_else(|| Reply::error(400, "500", format!("'{dname}' is no dimension of the cube.")))?;
             if coords[pos].is_some() {
                 return Err(Reply::error(400, "143", "The values could not be spread over the cells."));
@@ -304,7 +304,7 @@ pub(super) fn action(
         let binding = body.get("Element@odata.bind").ok_or_else(|| bad_request("'Element@odata.bind' is required"))?;
         let element = bound_element(binding)?;
         let hh = hier(d, h);
-        if d.lookup_in(hh, &element).is_err() {
+        if d.try_lookup_in(hh, &element).is_none() {
             let segs = bind_path(binding.as_str().unwrap_or_default())?;
             let source = segs
                 .iter()
@@ -334,7 +334,7 @@ pub(super) fn action(
             Node::Hierarchy(d, h) => {
                 let source = hier(d, h);
                 if d.hierarchy(&target).is_some() {
-                    if !overwrite || source.name().eq_ignore_ascii_case(&target) {
+                    if !overwrite || names_equal(source.name(), &target) {
                         return Err(Error::exists("Hierarchy", target).into());
                     }
                     ops.push(Op::DeleteHierarchy { dimension: d.name().into(), name: target.clone() });
@@ -350,7 +350,7 @@ pub(super) fn action(
             }
             Node::Dimension(d) => {
                 if model.dimension(&target).is_ok() {
-                    if !overwrite || d.name().eq_ignore_ascii_case(&target) {
+                    if !overwrite || names_equal(d.name(), &target) {
                         return Err(Error::exists("Dimension", target).into());
                     }
                     ops.push(Op::DeleteDimension { name: target.clone() });
@@ -360,9 +360,8 @@ pub(super) fn action(
                 let mut values = Vec::new();
                 for h in d.hierarchies().filter(|h| !h.is_leaves()) {
                     // The hierarchy named after the dimension is the copy's own.
-                    let copy =
-                        if h.name().eq_ignore_ascii_case(d.name()) { target.clone() } else { h.name().to_string() };
-                    if !copy.eq_ignore_ascii_case(&target) {
+                    let copy = if names_equal(h.name(), d.name()) { target.clone() } else { h.name().to_string() };
+                    if !names_equal(&copy, &target) {
                         ops.push(Op::CreateHierarchy { dimension: target.clone(), name: copy.clone() });
                     }
                     copy_hierarchy_ops(d, h, &target, &copy, &mut ops);

@@ -2,6 +2,7 @@
 //! `.Properties`), cells of other cubes, and the set and value functions.
 
 use super::*;
+use crate::name::names_equal;
 
 /// Whether a function's value is one of its arguments' values alone (see
 /// `of_values`), called with this many arguments.
@@ -185,14 +186,10 @@ impl<'a> Evaluator<'a> {
             ("children" | "siblings", V::Member(None)) => V::Set(Vec::new()),
             ("name", V::Hier(h)) => V::Str(self.hiers[h as usize].hier.clone()),
             ("uniquename", V::Hier(h)) if !self.opts.strict_names => V::Str(self.hierarchy_unique_name(h)),
-            ("uniquename", V::Hier(h)) => {
-                let hi = &self.hiers[h as usize];
-                V::Str(format!("[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier)))
-            }
+            ("uniquename", V::Hier(h)) => V::Str(self.hier_path(h)),
             ("uniquename", V::Level(h, d)) => {
-                let hi = &self.hiers[h as usize];
                 let hierarchy = match self.opts.strict_names {
-                    true => format!("[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier)),
+                    true => self.hier_path(h),
                     false => self.hierarchy_unique_name(h),
                 };
                 V::Str(format!("{hierarchy}.[{}]", esc(&self.h(h).level_name(d))))
@@ -280,7 +277,17 @@ impl<'a> Evaluator<'a> {
         if self.opts.strict_names {
             return self.unique_name(m);
         }
+        self.short_unique_name(m)
+    }
+
+    /// A member's unique name with the hierarchy left out where it is
+    /// named like its dimension (`[Dim].[Member]`), as the reference server
+    /// gives `MEMBER_UNIQUE_NAME`; else its unique name.
+    pub(super) fn short_unique_name(&self, m: Mem) -> String {
         let hi = &self.hiers[m.h as usize];
+        if !names_equal(hi.dim.name(), &hi.hier) {
+            return self.unique_name(m);
+        }
         let name = match m.id {
             MId::Element(e) => {
                 let mut path = Vec::new();
@@ -289,11 +296,7 @@ impl<'a> Evaluator<'a> {
             }
             MId::Calc(_) => self.member_name(m),
         };
-        if NameKey::new(hi.dim.name()) == NameKey::new(&hi.hier) {
-            format!("[{}].[{}]", esc(hi.dim.name()), esc(&name))
-        } else {
-            format!("[{}].[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier), esc(&name))
-        }
+        format!("[{}].[{}]", esc(hi.dim.name()), esc(&name))
     }
 
     /// Whether an expression is the name of an element of a hierarchy
@@ -301,7 +304,8 @@ impl<'a> Evaluator<'a> {
     fn names_an_element(&mut self, e: &Expr) -> Result<bool> {
         let Expr::Id(parts) = e else { return Ok(false) };
         let Some((h, used)) = self.resolve_hierarchy(parts, false)? else { return Ok(false) };
-        Ok(used < parts.len() && self.hiers[h as usize].dim.lookup_in(self.h(h), &parts[parts.len() - 1].name).is_ok())
+        Ok(used < parts.len()
+            && self.hiers[h as usize].dim.try_lookup_in(self.h(h), &parts[parts.len() - 1].name).is_some())
     }
 
     /// A count given to a function (`Head`, `Tail`): a set there is an
@@ -328,17 +332,8 @@ impl<'a> Evaluator<'a> {
         Ok(match p.to_ascii_uppercase().as_str() {
             "MEMBER_NAME" | "NAME" => V::Str(self.member_name(m)),
             // The reference server leaves out the hierarchy when it is named like the dimension.
-            "MEMBER_UNIQUE_NAME" | "UNIQUE_NAME" if !self.opts.strict_names => V::Str(self.unique_name_text(m)),
-            "MEMBER_UNIQUE_NAME" | "UNIQUE_NAME" => {
-                let hi = &self.hiers[m.h as usize];
-                let u = self.unique_name(m);
-                if NameKey::new(hi.dim.name()) == NameKey::new(&hi.hier) {
-                    let prefix = format!("[{}].", esc(hi.dim.name()));
-                    V::Str(u.replacen(&format!("{prefix}[{}].", esc(&hi.hier)), &prefix, 1))
-                } else {
-                    V::Str(u)
-                }
-            }
+            // (With or without strict names.)
+            "MEMBER_UNIQUE_NAME" | "UNIQUE_NAME" => V::Str(self.short_unique_name(m)),
             "MEMBER_CAPTION" => V::Str(self.caption(m)?),
             // Like every property read without TYPED, the numbers come as text.
             "LEVEL_NUMBER" => V::Str(self.mdepth(m).to_string()),
@@ -413,11 +408,17 @@ impl<'a> Evaluator<'a> {
     /// `[Dim]` for the hierarchy named like its dimension, else `[Dim].[Hier]`.
     pub(super) fn hierarchy_unique_name(&self, h: u16) -> String {
         let hi = &self.hiers[h as usize];
-        if NameKey::new(hi.dim.name()) == NameKey::new(&hi.hier) {
+        if names_equal(hi.dim.name(), &hi.hier) {
             format!("[{}]", esc(hi.dim.name()))
         } else {
-            format!("[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier))
+            self.hier_path(h)
         }
+    }
+
+    /// `[Dim].[Hier]`, both written out.
+    pub(super) fn hier_path(&self, h: u16) -> String {
+        let hi = &self.hiers[h as usize];
+        format!("[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier))
     }
 
     /// `Properties(name, TYPED)`: numeric attributes as numbers.
@@ -460,7 +461,7 @@ impl<'a> Evaluator<'a> {
             if !value && dim.hierarchy(&parts[1].name).is_some() {
                 return Ok(None);
             }
-            match dim.default_hierarchy().or_else(|| dim.hierarchies().next()) {
+            match dim.main_hierarchy() {
                 Some(h) => h.name().to_string(),
                 None => return Ok(None),
             }
@@ -722,10 +723,8 @@ impl<'a> Evaluator<'a> {
                     0
                 }
                 None => {
-                    let h = d
-                        .default_hierarchy()
-                        .or_else(|| d.hierarchies().next())
-                        .ok_or_else(|| err(format!("dimension '{}' has no hierarchy", d.name())))?;
+                    let h =
+                        d.main_hierarchy().ok_or_else(|| err(format!("dimension '{}' has no hierarchy", d.name())))?;
                     h.roots()
                         .next()
                         .or_else(|| h.members().next())
@@ -2052,7 +2051,7 @@ impl<'a> Evaluator<'a> {
                 need(2)?;
                 let cube = Self::text(&self.eval_scalar(&args[0], ctx)?);
                 let text = Self::text(&self.eval_scalar(&args[1], ctx)?);
-                let cube = format!("[{}]", cube.replace(']', "]]"));
+                let cube = format!("[{}]", esc(&cube));
                 let src = if text.trim_start().starts_with('(') {
                     format!("{cube}.{text}")
                 } else {
@@ -2338,7 +2337,7 @@ impl<'a> Evaluator<'a> {
             }
             Func::Escapemdxliteral => {
                 need(1)?;
-                V::Str(Self::text(&self.eval_scalar(&args[0], ctx)?).replace(']', "]]"))
+                V::Str(esc(&Self::text(&self.eval_scalar(&args[0], ctx)?)))
             }
             Func::Abs | Func::Int | Func::Fix | Func::Sqr | Func::Sgn => {
                 need(1)?;

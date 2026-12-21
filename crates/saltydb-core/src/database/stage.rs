@@ -2,9 +2,10 @@
 //! (security, properties, locks) kept in step and the writes validated.
 
 use super::*;
+use crate::name::names_equal;
 
 pub(super) fn dim_mut<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Dimension> {
-    if is_attribute_object(name) {
+    if is_attribute_object_name(name) {
         return Err(Error::invalid("attribute control dimensions are maintained automatically"));
     }
     let arc = model.dimensions.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Dimension", name))?;
@@ -20,7 +21,7 @@ pub(super) fn dim_mut<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Di
 /// the dimension to be worked out again: a trial balance read by a process
 /// took 24 s on every run against 16 ms for the same cells read by a query.)
 fn dim_mut_keeping_version<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Dimension> {
-    if is_attribute_object(name) {
+    if is_attribute_object_name(name) {
         return Err(Error::invalid("attribute control dimensions are maintained automatically"));
     }
     let arc = model.dimensions.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Dimension", name))?;
@@ -273,7 +274,7 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             track_control_element(model, crate::security::DIMENSIONS, name, true, effects, cache_limit, now)?;
         }
         Op::DeleteDimension { name } => {
-            if is_attribute_object(name) {
+            if is_attribute_object_name(name) {
                 return Err(Error::invalid("attribute control dimensions are deleted with their dimension"));
             }
             if !model.user_cubes_using(name).is_empty() {
@@ -527,7 +528,7 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             effects.push(Effect::Clear { cube: c });
         }
         Op::DeleteCube { name } => {
-            if is_attribute_object(name) {
+            if is_attribute_object_name(name) {
                 return Err(Error::invalid("attribute control cubes are deleted with their dimension"));
             }
             let key = NameKey::new(name);
@@ -791,7 +792,7 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             })?;
         }
         Op::DeleteGroup { name } => {
-            if crate::security::DEFAULT_GROUPS.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+            if crate::security::is_builtin_group(name) {
                 return Err(Error::invalid(format!("the built-in group '{name}' cannot be deleted")));
             }
             stage(
@@ -825,7 +826,7 @@ pub(super) fn check_sandbox_write(
     cells: &[CellWrite],
 ) -> Result<(Arc<Cube>, Writes)> {
     let c = model.cube(cube)?;
-    if c.attribute_dimension().is_some() || c.name().starts_with('}') {
+    if c.is_control() {
         return Err(Error::invalid("a sandbox holds changes to data cubes only"));
     }
     // What the base data would refuse, the sandbox refuses.
@@ -1115,9 +1116,7 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                 LockTarget::Dimension(d) => LockTarget::Dimension(model.dimension(d)?.name().to_string()),
                 LockTarget::Element { dimension, element } => {
                     let d = model.dimension(dimension)?;
-                    let id = d
-                        .default_hierarchy()
-                        .and_then(|h| d.lookup_in(h, element).ok())
+                    let id = d.lookup_default(element)
                         .ok_or_else(|| Error::not_found("Element", element.clone()))?;
                     LockTarget::Element { dimension: d.name().to_string(), element: d.element_name(id).to_string() }
                 }
@@ -1176,8 +1175,8 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             let shared = model.reservation_mode(&c) == crate::reservation::Mode::RequiredShared;
             let dims = model.cube_dimensions(model.cube(&c)?)?;
             let theirs = |r: &crate::reservation::Reservation| {
-                NameKey::new(&r.cube) == NameKey::new(&c)
-                    && NameKey::new(&r.user) != NameKey::new(&user)
+                names_equal(&r.cube, &c)
+                    && !names_equal(&r.user, &user)
                     && r.overlaps(&dims, &address)
             };
             if !shared && model.reservations.iter().any(theirs) {
@@ -1187,8 +1186,8 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                 Arc::make_mut(&mut model.reservations).retain(|r| !theirs(r));
             }
             let mine = |r: &crate::reservation::Reservation| {
-                NameKey::new(&r.cube) == NameKey::new(&c)
-                    && NameKey::new(&r.user) == NameKey::new(&user)
+                names_equal(&r.cube, &c)
+                    && names_equal(&r.user, &user)
                     && r.same_address(&address)
             };
             if !model.reservations.iter().any(mine) {
@@ -1401,11 +1400,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 // The cube is empty: replace it with a fresh one on the new
                 // shard in this private model copy (never mutate the shared
                 // cube before commit).
-                let caps: Vec<usize> = c
-                    .dimensions()
-                    .iter()
-                    .map(|d| model.dimension(d).map(|d| d.id_capacity()))
-                    .collect::<Result<_>>()?;
+                let caps = model.capacities(c.dimensions())?;
                 let mut fresh = Cube::new(c.name(), c.dimensions().to_vec(), &caps, cache_limit, c.created_ms());
                 fresh.set_times(c.created_ms(), c.data_updated_ms());
                 fresh.set_shard(*shard);
@@ -1422,7 +1417,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             } else {
                 let (written, writes) = validate_writes(model, cube, cells, op.adds())?;
                 effects.push(cell_effect(written, writes, op.adds()));
-                if NameKey::new(cube) == NameKey::new(crate::security::CLIENT_PROPERTIES) {
+                if names_equal(cube, crate::security::CLIENT_PROPERTIES) {
                     sync_disabled_users(model, cells);
                 }
             }
@@ -1472,8 +1467,7 @@ pub(super) fn ensure_security_objects(
     }
     ensure_processes_dimension(model, effects, cache_limit, now)?;
     ensure_property_cubes(model, effects, cache_limit, now)?;
-    let caps: Vec<usize> =
-        [CLIENTS, GROUPS].iter().map(|d| model.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+    let caps = model.capacities(&[CLIENTS, GROUPS])?;
     model.cubes.insert(
         NameKey::new(CLIENT_GROUPS),
         Arc::new(Cube::new(CLIENT_GROUPS, vec![CLIENTS.into(), GROUPS.into()], &caps, cache_limit, now)),
@@ -1509,8 +1503,7 @@ pub(super) fn ensure_property_cubes(
             }
         }
         let dims = [FEATURES, PERMISSIONS, GROUPS];
-        let caps: Vec<usize> =
-            dims.iter().map(|d| model.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+        let caps = model.capacities(&dims)?;
         model.cubes.insert(
             NameKey::new(CAPABILITIES),
             Arc::new(Cube::new(CAPABILITIES, dims.iter().map(|d| d.to_string()).collect(), &caps, cache_limit, now)),
@@ -1530,8 +1523,7 @@ pub(super) fn ensure_property_cubes(
             stage(model, &op, effects, cache_limit, now)?;
         }
         let dims = [APPLICATION_ENTRIES, GROUPS];
-        let caps: Vec<usize> =
-            dims.iter().map(|d| model.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+        let caps = model.capacities(&dims)?;
         model.cubes.insert(
             NameKey::new(APPLICATION_SECURITY),
             Arc::new(Cube::new(
@@ -1559,8 +1551,7 @@ pub(super) fn ensure_property_cubes(
             }
         }
         let dims = [CLIENTS, CLIENT_PROPERTIES];
-        let caps: Vec<usize> =
-            dims.iter().map(|d| model.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+        let caps = model.capacities(&dims)?;
         model.cubes.insert(
             NameKey::new(CLIENT_PROPERTIES),
             Arc::new(Cube::new(
@@ -1612,8 +1603,7 @@ pub(super) fn ensure_property_cubes(
             )?;
         }
         let dims = [DIMENSIONS, HIERARCHIES, HIERARCHY_PROPERTIES];
-        let caps: Vec<usize> =
-            dims.iter().map(|d| model.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+        let caps = model.capacities(&dims)?;
         model.cubes.insert(
             NameKey::new(HIERARCHY_PROPERTIES),
             Arc::new(Cube::new(
@@ -1643,8 +1633,7 @@ pub(super) fn ensure_property_cubes(
                 stage(model, &op, effects, cache_limit, now)?;
             }
         }
-        let caps: Vec<usize> =
-            [objects, cube].iter().map(|d| model.dimension(d).map(|d| d.id_capacity())).collect::<Result<_>>()?;
+        let caps = model.capacities(&[objects, cube])?;
         model.cubes.insert(
             NameKey::new(cube),
             Arc::new(Cube::new(cube, vec![objects.into(), cube.into()], &caps, cache_limit, now)),
@@ -1670,10 +1659,7 @@ pub(super) fn reservation_address(model: &Model, cube: &str, address: &[String])
             if e.is_empty() {
                 return Ok(String::new());
             }
-            let id = d
-                .default_hierarchy()
-                .and_then(|h| d.lookup_in(h, e).ok())
-                .ok_or_else(|| Error::not_found("Element", e.clone()))?;
+            let id = d.lookup_default(e).ok_or_else(|| Error::not_found("Element", e.clone()))?;
             Ok(d.element_name(id).to_string())
         })
         .collect()
@@ -1691,11 +1677,9 @@ pub(super) fn write_client_property(
     if model.cube(CLIENT_PROPERTIES).is_err() {
         return Ok(());
     }
-    let id = |d: &str, e: &str| -> Option<ElementId> {
-        let d = model.dimension(d).ok()?;
-        d.default_hierarchy().and_then(|h| d.lookup_in(h, e).ok())
+    let (Some(u), Some(p)) = (model.control_id(CLIENTS, user), model.control_id(CLIENT_PROPERTIES, prop)) else {
+        return Ok(());
     };
-    let (Some(u), Some(p)) = (id(CLIENTS, user), id(CLIENT_PROPERTIES, prop)) else { return Ok(()) };
     let (cube, writes) = validate_writes(model, CLIENT_PROPERTIES, &[CellWrite { coords: vec![u, p], value }], false)?;
     effects.push(Effect::Writes { cube, writes });
     Ok(())
@@ -1705,7 +1689,7 @@ pub(super) fn write_client_property(
 pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite]) {
     use crate::security::{CLIENTS, CLIENT_PROPERTIES};
     let (Ok(clients), Ok(props)) = (model.dimension(CLIENTS), model.dimension(CLIENT_PROPERTIES)) else { return };
-    let Some(disabled) = props.default_hierarchy().and_then(|h| props.lookup_in(h, "IsDisabled").ok()) else { return };
+    let Some(disabled) = props.lookup_default("IsDisabled") else { return };
     let changes: Vec<(String, bool)> = cells
         .iter()
         .filter(|c| c.coords.len() == 2 && c.coords[1] == disabled && clients.element(c.coords[0]).is_some())
@@ -1741,11 +1725,9 @@ pub(super) fn record_lock(
     if model.cube(cube).is_err() {
         return Ok(());
     }
-    let id = |d: &str, e: &str| -> Option<ElementId> {
-        let d = model.dimension(d).ok()?;
-        d.default_hierarchy().and_then(|h| d.lookup_in(h, e).ok())
+    let (Some(obj), Some(prop)) = (model.control_id(objects, name), model.control_id(cube, "LOCK")) else {
+        return Ok(());
     };
-    let (Some(obj), Some(prop)) = (id(objects, name), id(cube, "LOCK")) else { return Ok(()) };
     let cells =
         [CellWrite { coords: vec![obj, prop], value: CellValue::String(owner.unwrap_or_default().to_string()) }];
     let (cube, writes) = validate_writes(model, cube, &cells, false)?;
@@ -1916,8 +1898,8 @@ pub(super) fn check_cell_locks(model: &Model, cube: &Cube, dims: &[Arc<Dimension
         .values()
         .filter_map(|(t, _)| match t {
             LockTarget::Element { dimension, element } => {
-                let i = dims.iter().position(|d| NameKey::new(d.name()) == NameKey::new(dimension))?;
-                Some((i, dims[i].default_hierarchy().and_then(|h| dims[i].lookup_in(h, element).ok())?))
+                let i = cube.dimension_position(dimension)?;
+                Some((i, dims[i].lookup_default(element)?))
             }
             _ => None,
         })

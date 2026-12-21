@@ -36,6 +36,7 @@
 //! how the reference server clients edit attributes. Both objects are derived from the
 //! dimension and never stored separately.
 
+use crate::name::names_equal;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,7 +48,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::checkpoint::{self, CheckpointData, CubeSnapshot};
 use crate::config::{DatabaseConfig, ExecutorMode, SyncMode};
-use crate::cube::{CellKind, Cube, ATTRIBUTES_PREFIX};
+use crate::cube::{is_attribute_object_name, is_data_cube, CellKind, Cube, ATTRIBUTES_PREFIX};
 use crate::dimension::{format_number, AttrValue, AttributeKind, Dimension, ElementId, ElementType};
 use crate::executor::ShardExecutor;
 use crate::model::{ElementSpec, Model};
@@ -64,10 +65,6 @@ use crate::{Error, Result};
 type Writes = Vec<(Box<[ElementId]>, CellValue)>;
 
 pub(crate) use crate::time::now_ms;
-
-fn is_attribute_object(name: &str) -> bool {
-    name.len() > ATTRIBUTES_PREFIX.len() && name[..ATTRIBUTES_PREFIX.len()].eq_ignore_ascii_case(ATTRIBUTES_PREFIX)
-}
 
 /// The other nodes of a cluster, as seen by one database (implemented by the
 /// server's peer protocol).
@@ -421,7 +418,7 @@ pub struct Database {
     /// The catalog record the published model is of, at least.
     visible: AtomicU64,
     /// Named locks (`Synchronized`) and the transactions holding them.
-    named_locks: (Mutex<HashMap<String, u64>>, Condvar),
+    named_locks: (Mutex<HashMap<NameKey, u64>>, Condvar),
     /// Which of this node's transactions wait for which (see `deadlock`).
     waits: crate::deadlock::Waits,
     /// Why the database takes no more changes, once it broke down (see
@@ -503,13 +500,9 @@ mod twophase;
 pub fn hierarchy_properties_op(model: &Model, dimension: &str) -> Option<Op> {
     use crate::security::{DIMENSIONS, HIERARCHIES, HIERARCHY_LEVELS, HIERARCHY_PROPERTIES};
     let cube = model.cube(HIERARCHY_PROPERTIES).ok()?;
-    let id = |d: &str, e: &str| -> Option<ElementId> {
-        let d = model.dimension(d).ok()?;
-        d.default_hierarchy().and_then(|h| d.lookup_in(h, e).ok())
-    };
-    let (obj, h0) = (id(DIMENSIONS, dimension)?, id(HIERARCHIES, "hierarchy0")?);
+    let (obj, h0) = (model.control_id(DIMENSIONS, dimension)?, model.control_id(HIERARCHIES, "hierarchy0")?);
     let prop = |p: &str| -> String {
-        match id(HIERARCHY_PROPERTIES, p).map(|pid| model.read_cell(cube, &[obj, h0, pid])) {
+        match model.control_id(HIERARCHY_PROPERTIES, p).map(|pid| model.read_cell(cube, &[obj, h0, pid])) {
             Some(Ok(CellValue::String(s))) => s.trim().to_string(),
             _ => String::new(),
         }
@@ -563,19 +556,15 @@ fn sort_ops(model: &Model, ops: &[Op]) -> Vec<Op> {
             | Op::ReplaceHierarchy { dimension, .. }
             | Op::ReorderElements { dimension, .. } => dimension.as_str(),
             Op::SortDimension { dimension, .. } | Op::SetHierarchyProperties { dimension, .. } => {
-                touched.retain(|t| NameKey::new(t) != NameKey::new(dimension));
+                touched.retain(|t| !names_equal(t, dimension));
                 continue;
             }
             _ => continue,
         };
-        if !d.starts_with('}') && !touched.iter().any(|t| NameKey::new(t) == NameKey::new(d)) {
+        if !d.starts_with('}') && !touched.iter().any(|t| names_equal(t, d)) {
             touched.push(d);
         }
     }
-    let id = |d: &str, e: &str| -> Option<ElementId> {
-        let d = model.dimension(d).ok()?;
-        d.default_hierarchy().and_then(|h| d.lookup_in(h, e).ok())
-    };
     let mut out = Vec::new();
     for d in &touched {
         if let Some(op) = hierarchy_properties_op(model, d) {
@@ -583,10 +572,10 @@ fn sort_ops(model: &Model, ops: &[Op]) -> Vec<Op> {
         }
     }
     for d in touched {
-        let Some(obj) = id(DIMENSIONS, d) else { continue };
+        let Some(obj) = model.control_id(DIMENSIONS, d) else { continue };
         let Ok(props) = model.cube(DIMENSION_PROPERTIES) else { continue };
         let prop = |p: &str| -> String {
-            match id(DIMENSION_PROPERTIES, p).map(|pid| model.read_cell(props, &[obj, pid])) {
+            match model.control_id(DIMENSION_PROPERTIES, p).map(|pid| model.read_cell(props, &[obj, pid])) {
                 Some(Ok(CellValue::String(s))) => s.trim().to_string(),
                 _ => String::new(),
             }
@@ -1012,14 +1001,9 @@ impl Database {
             return Ok(self.wal.last_lsn());
         }
         self.refuse_if_broken()?;
-        let cells_only = ops.iter().all(|op| match op {
-            // Attribute and control cube writes go through the catalog (control
-            // cubes such as security are kept by every node).
-            Op::WriteCells { cube, .. } | Op::IncrementCells { cube, .. } => {
-                !is_attribute_object(cube) && !cube.starts_with('}')
-            }
-            _ => false,
-        });
+        // (Attribute and control cube writes go through the catalog: control
+        // cubes such as security are kept by every node.)
+        let cells_only = ops.iter().all(twophase::is_data);
         if self.config.sharding.role.is_some() {
             return self.execute_on_cluster(ops, cells_only);
         }
@@ -1040,10 +1024,7 @@ impl Database {
     fn execute_clustered(&self, ops: Vec<Op>, cells_only: bool) -> Result<u64> {
         let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
         if !cells_only {
-            if ops
-                .iter()
-                .any(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}')))
-            {
+            if ops.iter().any(twophase::is_data) {
                 let model = self.model();
                 return self.commit_two_phase(&model, ops);
             }
@@ -1100,10 +1081,7 @@ impl Database {
     /// Leader side of a catalog transaction: places new cubes. The result is
     /// what gets proposed to the catalog group.
     pub fn prepare_catalog(&self, ops: Vec<Op>) -> Result<Vec<Op>> {
-        if ops
-            .iter()
-            .any(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}')))
-        {
+        if ops.iter().any(twophase::is_data) {
             return Err(Error::invalid("a transaction cannot mix model changes and cell writes on a cluster yet"));
         }
         let model = self.model();
@@ -1212,7 +1190,7 @@ impl Database {
 
     /// Whether the cells of a cube are stored on this node.
     pub fn is_local_cube(&self, cube: &Cube) -> bool {
-        cube.attribute_dimension().is_some() || cube.name().starts_with('}') || self.shards.is_local(cube.shard())
+        cube.is_control() || self.shards.is_local(cube.shard())
     }
 
     /// Reads cells of a cube, from another node when this node does not
@@ -1277,7 +1255,7 @@ impl Database {
     /// Whether reads of a cube are served by this node (single node, or the
     /// leader of the cube's shard group).
     pub fn serves_reads(&self, cube: &Cube) -> bool {
-        if cube.attribute_dimension().is_some() || cube.name().starts_with('}') {
+        if cube.is_control() {
             return true;
         }
         let Some(r) = self.remote.read().clone() else { return true };
@@ -1387,7 +1365,7 @@ impl Database {
     /// here asks for. (A copy that is not the leader's may be behind what
     /// the node asking has seen.)
     pub fn leads(&self, cube: &Cube) -> bool {
-        if cube.attribute_dimension().is_some() || cube.name().starts_with('}') {
+        if cube.is_control() {
             return true;
         }
         let remote = self.remote.read().clone();
@@ -1948,9 +1926,7 @@ impl Database {
         if let Some(lsn) = self.commit_staged_two_phase(staged, &ops)? {
             return Ok(lsn);
         }
-        let is_data =
-            |o: &Op| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}'));
-        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(is_data);
+        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(twophase::is_data);
         let mut lsn = self.last_lsn();
         if !catalog.is_empty() {
             lsn = self.execute(catalog)?;
@@ -2287,7 +2263,7 @@ fn image_header(
         processes: model.processes().cloned().collect(),
         chores: model.chores().cloned().collect(),
         lsn,
-        dimensions: model.dimensions().filter(|d| !is_attribute_object(d.name())).cloned().collect(),
+        dimensions: model.dimensions().filter(|d| !is_attribute_object_name(d.name())).cloned().collect(),
         cubes: stores.iter().map(|(c, _)| cube_definition(model, c)).collect(),
         attribute_cubes: attribute_definitions(model),
         shard_lsns,

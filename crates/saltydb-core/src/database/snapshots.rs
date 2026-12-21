@@ -2,6 +2,7 @@
 //! node that is behind, and installed by it.
 
 use super::*;
+use crate::name::names_equal;
 
 impl Database {
     // ----- consensus snapshots -----
@@ -29,7 +30,7 @@ impl Database {
             processes: model.processes().cloned().collect(),
             chores: model.chores().cloned().collect(),
             lsn,
-            dimensions: model.dimensions().filter(|d| !is_attribute_object(d.name())).cloned().collect(),
+            dimensions: model.dimensions().filter(|d| !is_attribute_object_name(d.name())).cloned().collect(),
             cubes: Vec::new(),
             attribute_cubes: attribute_definitions(&model),
             shard_lsns: Vec::new(),
@@ -40,7 +41,7 @@ impl Database {
         let stores: Vec<CellStore> = cubes
             .iter()
             .map(|c| {
-                if c.name().starts_with('}') {
+                if c.is_control() {
                     c.clone_store()
                 } else {
                     CellStore::new(c.dimensions().len(), &vec![1; c.dimensions().len()])
@@ -229,11 +230,7 @@ impl Database {
                 model.cubes().filter(|c| c.attribute_dimension().is_none() && c.shard() == shard).cloned().collect();
             let mut loaders: Vec<Option<crate::store::Loader>> = Vec::with_capacity(cubes.len());
             for c in &cubes {
-                let caps: Vec<usize> = c
-                    .dimensions()
-                    .iter()
-                    .map(|d| model.dimension(d).map(|d| d.id_capacity()))
-                    .collect::<Result<_>>()?;
+                let caps = model.capacities(c.dimensions())?;
                 loaders.push(Some(CellStore::loader(caps.len(), &caps)));
             }
             // Image cube position -> local cube position (same name and incarnation).
@@ -250,9 +247,7 @@ impl Database {
                         .cubes
                         .iter()
                         .map(|s| {
-                            cubes.iter().position(|c| {
-                                NameKey::new(&s.name) == NameKey::new(c.name()) && s.created_ms == c.created_ms()
-                            })
+                            cubes.iter().position(|c| names_equal(&s.name, c.name()) && s.created_ms == c.created_ms())
                         })
                         .collect();
                     Ok(())

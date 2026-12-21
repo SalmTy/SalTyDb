@@ -66,17 +66,9 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
     if !(p.admin || p.can_manage_security()) {
         return Err(denied("63", "ObjectSecurityNoAdminRights").into());
     }
-    let level = |l: Level| match l {
-        Level::None => None,
-        Level::Read => Some("READ"),
-        Level::Write => Some("WRITE"),
-        Level::Reserve => Some("RESERVE"),
-        Level::Lock => Some("LOCK"),
-        Level::Admin => Some("ADMIN"),
-    };
     let rights = |names: Vec<&str>, of: &dyn Fn(&str) -> Level| -> Value {
         let held: Map<String, Value> =
-            names.into_iter().filter_map(|n| level(of(n)).map(|l| (n.to_string(), l.into()))).collect();
+            names.into_iter().filter_map(|n| of(n).name().map(|l| (n.to_string(), l.into()))).collect();
         Value::Object(held)
     };
     let model_objects = |n: &&str| !n.starts_with('}');

@@ -36,7 +36,7 @@ impl Shards {
         prepared: Option<crate::store::PreparedRun>,
         now_ms: u64,
     ) -> Writes {
-        if !cube.name().starts_with('}') && !self.is_local(cube.shard()) {
+        if !cube.is_control() && !self.is_local(cube.shard()) {
             return writes;
         }
         let cube = cube.clone();
@@ -107,7 +107,7 @@ impl Effect {
         let shard = self.cube().shard();
         // In a cluster, cells of other nodes' shards are not kept here
         // (control cubes are kept by every node).
-        let control = self.cube().name().starts_with('}');
+        let control = self.cube().is_control();
         if !control && !shards.is_local(shard) {
             return;
         }

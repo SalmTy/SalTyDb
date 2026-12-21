@@ -10,6 +10,7 @@
 //! `dispatch` is a pure function of the request so it can be reused by
 //! `$batch` and asynchronous (`Prefer: respond-async`) execution.
 
+use saltydb_core::name::names_equal;
 use std::sync::Arc;
 
 use saltydb_core::dimension::Edge;
@@ -461,7 +462,7 @@ pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
         | Op::SetRules { cube, .. }
         // (Deleted, a control cube's rights and memberships go as a clear
         // takes them.)
-        | Op::DeleteCube { name: cube } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
+        | Op::DeleteCube { name: cube } => cube.starts_with('}') && !cube.starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX),
         // (The elements of `}Clients` and `}Groups` are the users and the
         // groups: one deleted takes the user's or the group's memberships
         // with it, as `DeleteGroup` does.)
@@ -488,11 +489,10 @@ fn denied(code: &'static str, message: &str) -> Error {
 pub(crate) fn read_only_user(model: &Model, user: &str) -> bool {
     use saltydb_core::security::{CLIENTS, CLIENT_PROPERTIES};
     let Ok(cube) = model.cube(CLIENT_PROPERTIES) else { return false };
-    let id = |d: &str, e: &str| -> Option<saltydb_core::ElementId> {
-        let d = model.dimension(d).ok()?;
-        d.default_hierarchy().and_then(|h| d.lookup_in(h, e).ok())
+    let (Some(u), Some(p)) = (model.control_id(CLIENTS, user), model.control_id(CLIENT_PROPERTIES, "ReadOnlyUser"))
+    else {
+        return false;
     };
-    let (Some(u), Some(p)) = (id(CLIENTS, user), id(CLIENT_PROPERTIES, "ReadOnlyUser")) else { return false };
     matches!(model.read_cell(cube, &[u, p]), Ok(saltydb_core::CellValue::Number(n)) if n != 0.0)
 }
 
@@ -653,10 +653,8 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     LockTarget::Dimension(d) => p.dimension_level(model, d),
                     LockTarget::Element { dimension, element } => {
                         let d = model.dimension(dimension)?;
-                        let id = d
-                            .default_hierarchy()
-                            .and_then(|h| d.lookup_in(h, element).ok())
-                            .ok_or_else(|| Error::not_found("Element", element.clone()))?;
+                        let id =
+                            d.lookup_default(element).ok_or_else(|| Error::not_found("Element", element.clone()))?;
                         p.element_level(model, d.name(), id)
                     }
                 };
@@ -749,8 +747,6 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     }
     Ok(())
 }
-
-const ATTRIBUTES_PREFIX: &str = "}ElementAttributes_";
 
 impl Backend for Secured<'_> {
     fn model(&self) -> Arc<Model> {
@@ -1182,7 +1178,7 @@ fn object_attributes(model: &Model, node: &Node, props: &mut Map<String, Value>)
         return;
     };
     let (Some(oh), Some(ah)) = (od.default_hierarchy(), ad.default_hierarchy()) else { return };
-    let Ok(obj) = od.lookup_in(oh, name) else { return };
+    let Some(obj) = od.try_lookup_in(oh, name) else { return };
     for i in 0..ah.len() {
         let Some(a) = ah.member_at(i) else { continue };
         let value = match model.read_cell(cube, &[obj, a]) {
@@ -2030,20 +2026,13 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         ("DELETE", Target2::Entity(node)) => {
             // A public subset a view uses stays (the reference server's code 75).
             if let Node::Subset(d, h, s, SubsetOwner::Public) = &node {
-                let used = |v: &saltydb_core::view::View| {
-                    match &v.kind {
-                    saltydb_core::view::ViewKind::Native(n) => n
-                        .columns
-                        .iter()
-                        .chain(&n.rows)
-                        .chain(n.titles.iter().map(|t| &t.axis))
-                        .any(|a| {
-                            NameKey::new(&a.dimension) == NameKey::new(d.name())
-                                && NameKey::new(&a.hierarchy) == NameKey::new(hier(d, h).name())
-                                && matches!(&a.subset, saltydb_core::view::SubsetRef::Named(x) if NameKey::new(x) == NameKey::new(&s.name))
-                        }),
+                let used = |v: &saltydb_core::view::View| match &v.kind {
+                    saltydb_core::view::ViewKind::Native(n) => n.axes().any(|a| {
+                        names_equal(&a.dimension, d.name())
+                            && names_equal(&a.hierarchy, hier(d, h).name())
+                            && matches!(&a.subset, saltydb_core::view::SubsetRef::Named(x) if names_equal(x, &s.name))
+                    }),
                     _ => false,
-                }
                 };
                 if model.cubes().any(|c| model.views(c).iter().any(|v| used(v))) {
                     return Err(Reply::error(400, "75", format!("Subset \"{}\" is used by a view.", s.name)));

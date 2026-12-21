@@ -335,7 +335,8 @@ fn read_modify_write_under_the_cubes_lock() {
     assert_eq!(num(&db, "C", &["a", "v"]), 100.0);
 }
 
-/// A named lock keeps transactions of one name apart, not others.
+/// A named lock keeps transactions of one name apart (as names compare:
+/// `NIGH TLY` is `nightly`), not others.
 #[test]
 fn a_named_lock_is_its_names_alone() {
     let db = small();
@@ -347,7 +348,7 @@ fn a_named_lock_is_its_names_alone() {
     let other = db.db.clone();
     let waiting = std::thread::spawn(move || {
         let mut tx = other.begin();
-        tx.lock_name("NIGHTLY").unwrap();
+        tx.lock_name("NIGH TLY").unwrap();
         tx.commit().unwrap();
     });
     std::thread::sleep(Duration::from_millis(50));

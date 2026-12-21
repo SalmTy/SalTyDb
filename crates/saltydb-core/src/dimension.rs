@@ -16,6 +16,7 @@
 //! Committed dimensions are immutable (`Arc<Dimension>`); edits operate on a
 //! clone inside a transaction, so readers never observe a half-applied change.
 
+use crate::name::names_equal;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -34,6 +35,12 @@ pub const LEAVES_HIERARCHY: &str = "Leaves";
 
 fn is_leaves_key(k: &NameKey) -> bool {
     k.as_str() == "leaves"
+}
+
+/// Whether a hierarchy's name is that of the all-leaves hierarchy (compared
+/// as names are: `Lea ves` is it too).
+pub fn is_leaves_name(name: &str) -> bool {
+    crate::name::names_equal(name, LEAVES_HIERARCHY)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -679,9 +686,9 @@ pub fn kept_without_one_listing(
             sub.name
         )));
     }
-    let id = d.lookup_in(h, element).ok();
+    let id = d.try_lookup_in(h, element);
     let names = |listed: &String| {
-        crate::name::names_equal(listed, element) || id.is_some_and(|id| d.lookup_in(h, listed).ok() == Some(id))
+        crate::name::names_equal(listed, element) || id.is_some_and(|id| d.try_lookup_in(h, listed) == Some(id))
     };
     let nearest = sub
         .elements
@@ -714,7 +721,7 @@ pub fn kept_in_static_subset(
         )));
     }
     let Some(elements) = elements else { return Ok(Vec::new()) };
-    let listed: Vec<Option<ElementId>> = sub.elements.iter().map(|e| d.lookup_in(h, e).ok()).collect();
+    let listed: Vec<Option<ElementId>> = sub.elements.iter().map(|e| d.try_lookup_in(h, e)).collect();
     let mut out = Vec::with_capacity(elements.len());
     for e in elements {
         let id = d.lookup_in(h, e)?;
@@ -934,7 +941,7 @@ impl Hierarchy {
 
     /// The depth of the level with this name (custom or `levelNNN`).
     pub fn level_by_name(&self, name: &str) -> Option<u32> {
-        if let Some(i) = self.level_names.iter().position(|n| !n.is_empty() && NameKey::new(n) == NameKey::new(name)) {
+        if let Some(i) = self.level_names.iter().position(|n| !n.is_empty() && names_equal(n, name)) {
             return Some(i as u32);
         }
         name.to_ascii_lowercase().strip_prefix("level").and_then(|d| d.parse().ok())
@@ -963,7 +970,7 @@ impl Hierarchy {
     }
 
     pub fn is_leaves(&self) -> bool {
-        self.name.eq_ignore_ascii_case(LEAVES_HIERARCHY)
+        is_leaves_name(&self.name)
     }
 
     pub fn len(&self) -> usize {
@@ -1360,6 +1367,11 @@ impl Dimension {
         crate::name::with_key(&self.name, |k| self.hierarchies.get(k))
     }
 
+    /// The default hierarchy, else the first there is.
+    pub fn main_hierarchy(&self) -> Option<&Hierarchy> {
+        self.default_hierarchy().or_else(|| self.hierarchies().next())
+    }
+
     pub fn hierarchies(&self) -> impl Iterator<Item = &Hierarchy> {
         self.hierarchies.values()
     }
@@ -1470,14 +1482,24 @@ impl Dimension {
     }
 
     pub fn lookup_in(&self, h: &Hierarchy, name: &str) -> Result<ElementId> {
+        self.try_lookup_in(h, name).ok_or_else(|| Error::not_found("Element", name))
+    }
+
+    /// The element of `h` with this name or alias, if any (`lookup_in`
+    /// without the error).
+    pub fn try_lookup_in(&self, h: &Hierarchy, name: &str) -> Option<ElementId> {
         // (Folded without allocating: every cell a process addresses by
         // names comes through here once per dimension.)
         let found = crate::name::with_key(name, |key| {
             self.named_in(h, key).or_else(|| self.aliases.get(key).copied().filter(|id| h.contains(*id)))
         });
         // (An alias a rule gives: after the names and the aliases written.)
-        let found = found.or_else(|| self.ruled.as_ref()?.alias(name).filter(|id| h.contains(*id)));
-        found.ok_or_else(|| Error::not_found("Element", name))
+        found.or_else(|| self.ruled.as_ref()?.alias(name).filter(|id| h.contains(*id)))
+    }
+
+    /// The element of the default hierarchy with this name or alias, if any.
+    pub fn lookup_default(&self, name: &str) -> Option<ElementId> {
+        self.try_lookup_in(self.default_hierarchy()?, name)
     }
 
     /// The leaf of `Leaves` with this name: what a cell's address means by a
@@ -1486,7 +1508,7 @@ impl Dimension {
         if self.hierarchies.len() == 1 {
             return None;
         }
-        self.lookup_in(self.hierarchy(LEAVES_HIERARCHY)?, name).ok()
+        self.try_lookup_in(self.hierarchy(LEAVES_HIERARCHY)?, name)
     }
 
     /// The consolidation with this name, where the default hierarchy has
@@ -1497,7 +1519,7 @@ impl Dimension {
         }
         let mut found = None;
         for h in self.hierarchies.values().filter(|h| !h.is_leaves()) {
-            if let Ok(id) = self.lookup_in(h, name) {
+            if let Some(id) = self.try_lookup_in(h, name) {
                 if found.replace(id).is_some_and(|before| before != id) {
                     return None;
                 }

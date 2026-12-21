@@ -2,6 +2,7 @@
 //! tables made once per block, with the cells they keep.
 
 use super::*;
+use crate::name::names_equal;
 
 mod kept;
 pub(crate) use kept::kept_cells_bytes;
@@ -731,7 +732,7 @@ impl<'a> KernelTables<'a> {
                                 // is the element at the place.)
                                 CExpr::Call(f, xs)
                                     if f == "DIMNM"
-                                        && matches!(xs.as_slice(), [CExpr::Str(d), _] if NameKey::new(d) == NameKey::new(tdim.name())) =>
+                                        && matches!(xs.as_slice(), [CExpr::Str(d), _] if names_equal(d, tdim.name())) =>
                                 {
                                     Some(DbArgPlan::Place(&xs[1]))
                                 }

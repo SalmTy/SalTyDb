@@ -1958,9 +1958,7 @@ struct Asker<'a> {
 /// among the users, whose id is never given to another (`None`: the
 /// database has no users, or none of that name).
 pub(crate) fn principal_of(db: &saltydb_core::Database, user: &str) -> Option<saltydb_core::dimension::ElementId> {
-    let model = db.model();
-    let clients = model.dimension(saltydb_core::security::CLIENTS).ok()?;
-    clients.lookup_in(clients.default_hierarchy()?, user).ok()
+    db.model().control_id(saltydb_core::security::CLIENTS, user)
 }
 
 struct AsyncJobs {

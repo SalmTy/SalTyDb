@@ -2,6 +2,7 @@
 //! shard's one by one and in batches.
 
 use super::*;
+use crate::name::names_equal;
 
 impl Database {
     /// Applies committed catalog-group entry `lsn` (catalog LSN = log index).
@@ -302,8 +303,7 @@ impl Database {
         let mut left: Option<String> = None;
         for op in ops {
             let Some((cube, cells)) = op.cell_writes() else { continue };
-            let expected =
-                write.incarnations.iter().find(|(n, _)| NameKey::new(n) == NameKey::new(cube)).map(|(_, t)| *t);
+            let expected = write.incarnations.iter().find(|(n, _)| names_equal(n, cube)).map(|(_, t)| *t);
             // The cube whose cells a write to staging cube `cube` (made at
             // `created`) is a part of the copy of, for this node: one moved
             // here by a move this entry is of.
@@ -313,7 +313,7 @@ impl Database {
                         && c.moved().is_some_and(|m| {
                             m.shard == shard
                                 && lsn <= m.pages
-                                && NameKey::new(&m.staged) == NameKey::new(cube)
+                                && names_equal(&m.staged, cube)
                                 && created.is_none_or(|t| t == m.staged_created_ms)
                         })
                 })

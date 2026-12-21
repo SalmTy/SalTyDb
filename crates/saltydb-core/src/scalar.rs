@@ -451,17 +451,7 @@ pub fn timvl(serial: f64, part: &str) -> f64 {
 /// without regard to case and with spaces left out (`'a b' @= 'AB'`), the
 /// way it matches names. Builds no strings.
 pub fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        return a
-            .bytes()
-            .filter(|c| !c.is_ascii_whitespace())
-            .map(|c| c.to_ascii_lowercase())
-            .cmp(b.bytes().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_lowercase()));
-    }
-    a.chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase))
+    crate::name::names_cmp(a, b)
 }
 
 /// Days from 1960-01-01, where serial dates begin, to 1970-01-01.

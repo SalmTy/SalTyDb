@@ -3,6 +3,7 @@
 //! rule text (errors, warnings, a description of its statements).
 
 use super::*;
+use crate::name::names_equal;
 
 /// Rules of one cube: the source text and its compiled form (per model
 /// generation).
@@ -927,8 +928,8 @@ pub(super) fn lookup_leaf(dim: &Dimension, name: &str) -> Option<ElementId> {
 
 /// An element of the default hierarchy, or `Hierarchy:Element`.
 pub(super) fn lookup_own(dim: &Dimension, name: &str) -> Option<ElementId> {
-    let h = dim.default_hierarchy().or_else(|| dim.hierarchies().next())?;
-    if let Ok(id) = dim.lookup_in(h, name) {
+    let h = dim.main_hierarchy()?;
+    if let Some(id) = dim.try_lookup_in(h, name) {
         return Some(id);
     }
     // The reference server `Hierarchy:Element` names address alternate
@@ -936,14 +937,14 @@ pub(super) fn lookup_own(dim: &Dimension, name: &str) -> Option<ElementId> {
     // attribute) is the default hierarchy's.
     let (hier, elem) = name.split_once(':')?;
     let in_h = if hier.trim().is_empty() { h } else { dim.hierarchy(hier.trim())? };
-    dim.lookup_in(in_h, elem.trim()).ok()
+    dim.try_lookup_in(in_h, elem.trim())
 }
 
 impl Compiler<'_> {
     pub(super) fn dim_pos(&self, name: &str, line: usize) -> std::result::Result<usize, RuleError> {
         self.dims
             .iter()
-            .position(|d| NameKey::new(d.name()) == NameKey::new(name))
+            .position(|d| names_equal(d.name(), name))
             .ok_or_else(|| RuleError { line, message: format!("Dimension not found \"{name}\"") })
     }
 
@@ -974,7 +975,7 @@ impl Compiler<'_> {
         };
         let dim = &self.dims[pos];
         let found = |e: &str| match &r.hierarchy {
-            Some(h) => dim.lookup_in(dim.hierarchy(h.trim())?, e).ok(),
+            Some(h) => dim.try_lookup_in(dim.hierarchy(h.trim())?, e),
             None => lookup(dim, e),
         };
         let mut ids = Vec::with_capacity(r.elems.len());
@@ -1156,7 +1157,7 @@ impl Compiler<'_> {
                             rest = &rest[..target.dimensions().len()];
                             // The rules' own cube with every other position
                             // kept: the same as a `[...]` reference.
-                            if NameKey::new(target.name()) == NameKey::new(self.cube) {
+                            if names_equal(target.name(), self.cube) {
                                 if let Some(subst) = self.own_reference(rest) {
                                     return Ok(CExpr::Cell(subst, CellRef { plain: false, whole: true }));
                                 }
@@ -1372,7 +1373,7 @@ pub(super) fn support_in(e: &CExpr, own: Option<&NameKey>) -> Support {
             let CExpr::Str(c) = &**cube else { return All };
             // (The values of an attribute cube are its dimension's: it has
             // no stored cells to be non-zero where they are.)
-            if is_attribute_cube(c) {
+            if crate::cube::is_attribute_object_name(c) {
                 return All;
             }
             let mut out = Vec::with_capacity(args.len());
@@ -1966,12 +1967,6 @@ pub(super) fn dim_only(e: &CExpr, positions: &mut Vec<usize>) -> bool {
     }
 }
 
-/// Whether a cube's name is that of an attribute cube.
-fn is_attribute_cube(name: &str) -> bool {
-    let prefix = crate::cube::ATTRIBUTES_PREFIX;
-    name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-}
-
 /// `dim_only`, reading attributes through their cube too
 /// (`DB('}ElementAttributes_Period', !Period, 'Last')` is `ATTRS('Period',
 /// !Period, 'Last')` written another way): an element of one position mapped
@@ -1979,7 +1974,7 @@ fn is_attribute_cube(name: &str) -> bool {
 pub(super) fn attribute_only(e: &CExpr, positions: &mut Vec<usize>) -> bool {
     match e {
         CExpr::Db(cube, args) => {
-            matches!(&**cube, CExpr::Str(n) if is_attribute_cube(n))
+            matches!(&**cube, CExpr::Str(n) if crate::cube::is_attribute_object_name(n))
                 && args.iter().all(|a| attribute_only(a, positions))
         }
         CExpr::Neg(x) | CExpr::Not(x) => attribute_only(x, positions),
@@ -2255,7 +2250,7 @@ pub(super) fn linear(e: &CExpr, dims: &[Arc<Dimension>]) -> Option<Vec<Term>> {
         CExpr::Db(c, args) => {
             // (Attributes are not stored as cells of their cube.)
             let CExpr::Str(name) = &**c else { return None };
-            if is_attribute_cube(name) {
+            if crate::cube::is_attribute_object_name(name) {
                 return None;
             }
             let mut seen = Vec::new();

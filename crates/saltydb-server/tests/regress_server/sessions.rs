@@ -57,6 +57,21 @@ fn names_are_signed_in_whatever_their_case() {
     assert_eq!((a.status, &a.body["Name"]), (200, &json!("u1")));
 }
 
+/// Wrong passwords for a name spaced otherwise (`Ad min` for `Admin`, the
+/// same user) count toward the same hold-off: the sixth attempt is held
+/// off, the right password too.
+#[test]
+fn guesses_under_a_name_spaced_otherwise_share_the_hold_off() {
+    let s = serve_secured();
+    let status = |user: &str, pw: &str| {
+        s.send("GET", "Dimensions?$top=1&$select=Name", &[("Authorization", &basic(user, pw))], &Value::Null).status
+    };
+    for user in ["Ad min", "A dmin", "ADMI N", "ad  min", "Admin "] {
+        assert_eq!(status(user, "wrong"), 401, "{user}");
+    }
+    assert_eq!(status("Admin", ADMIN_PASSWORD), 401, "held off after five wrong passwords in a row");
+}
+
 /// A cookie that was changed by one character is no session.
 #[test]
 fn a_changed_cookie_is_refused() {

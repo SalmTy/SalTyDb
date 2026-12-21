@@ -22,6 +22,7 @@
 
 use super::*;
 use crate::checkpoint::PreparedTx;
+use crate::name::names_equal;
 use crate::ops::{AddressedElement, NamedCells};
 
 /// Decisions kept in the catalog (they are looked up by shards finishing a
@@ -146,7 +147,7 @@ pub(super) fn is_tx_op(op: &Op) -> bool {
 }
 
 pub(super) fn is_data(op: &Op) -> bool {
-    op.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}'))
+    op.cell_writes().is_some_and(|(cube, _)| is_data_cube(cube))
 }
 
 /// Applies a prepared transaction's writes. A name is taken for the element
@@ -315,12 +316,11 @@ impl Database {
         // Cubes the transaction creates are placed now, so their writes can
         // be prepared on their shard before the catalog creates them.
         let catalog = self.place_new_cubes(&committed, catalog);
-        let created = |cube: &str| {
-            catalog.iter().any(|o| matches!(o, Op::CreateCube { name, .. } if NameKey::new(name) == NameKey::new(cube)))
-        };
+        let created =
+            |cube: &str| catalog.iter().any(|o| matches!(o, Op::CreateCube { name, .. } if names_equal(name, cube)));
         let placed = |cube: &str| {
             catalog.iter().rev().find_map(|o| match o {
-                Op::AssignShard { cube: c, shard } if NameKey::new(c) == NameKey::new(cube) => Some(*shard),
+                Op::AssignShard { cube: c, shard } if names_equal(c, cube) => Some(*shard),
                 _ => None,
             })
         };

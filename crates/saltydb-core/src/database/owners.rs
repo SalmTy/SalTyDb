@@ -2,6 +2,7 @@
 //! leader of a shard of the cubes owned there, and what that leader takes
 //! up of it (see [`Remote::settle_owners`]).
 
+use crate::name::names_equal;
 use std::time::{Duration, Instant};
 
 use super::{Database, Model, Op, Remote, WritesAccepted, MOVED};
@@ -43,7 +44,7 @@ impl Holder {
     /// Whether the transaction owns `cube` (and a write of it must find
     /// it owned by the transaction at the leader).
     pub(super) fn owns(&self, cube: &str) -> bool {
-        self.tx != 0 && self.owns.iter().any(|c| NameKey::new(c) == NameKey::new(cube))
+        self.tx != 0 && self.owns.iter().any(|c| names_equal(c, cube))
     }
 }
 

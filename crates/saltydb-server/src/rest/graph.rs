@@ -671,7 +671,7 @@ impl Node {
                     if now.element(id).is_some_and(|_| now.element_name(id) == name) {
                         id
                     } else {
-                        match now.hierarchies().find_map(|h| now.lookup_in(h, name).ok()) {
+                        match now.hierarchies().find_map(|h| now.try_lookup_in(h, name)) {
                             Some(id) if now.element_name(id) == name => id,
                             _ => return false,
                         }
@@ -838,7 +838,7 @@ impl Node {
                 Nav::Many(
                     elements
                         .iter()
-                        .filter_map(|e| d.lookup_in(hh, e).ok())
+                        .filter_map(|e| d.try_lookup_in(hh, e))
                         .filter(|id| readable(d, *id))
                         .map(|id| Node::Element(d.clone(), shared.clone(), id))
                         .collect(),
@@ -995,7 +995,7 @@ impl Node {
                     .unique_name
                     .rsplit_once('^')
                     .and_then(|(head, _)| head.rsplit_once('[').map(|(_, p)| p.to_string()))
-                    .and_then(|p| m.dimension.lookup_in(hh, &p).ok());
+                    .and_then(|p| m.dimension.try_lookup_in(hh, &p));
                 let parent = m
                     .element
                     .and_then(|e| named.or_else(|| hh.parents(e).first().copied()))
@@ -1061,8 +1061,8 @@ impl Node {
                     principal().element_allows(model, d.name(), id, saltydb_core::security::Level::Read)
                 };
                 let edge = (|| {
-                    let p = d.lookup_in(hh, pn).ok().filter(|p| readable(*p))?;
-                    let c = d.lookup_in(hh, cn).ok().filter(|c| readable(*c))?;
+                    let p = d.try_lookup_in(hh, pn).filter(|p| readable(*p))?;
+                    let c = d.try_lookup_in(hh, cn).filter(|c| readable(*c))?;
                     hh.children(p).iter().find(|(k, _)| *k == c).map(|&(_, w)| Edge { parent: p, child: c, weight: w })
                 })();
                 edge.map(|e| Node::Edge(d.clone(), h.clone(), e)).ok_or_else(|| Error::not_found("Edge", "").into())
