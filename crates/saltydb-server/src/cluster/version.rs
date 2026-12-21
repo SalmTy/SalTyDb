@@ -62,10 +62,55 @@ pub(super) fn mismatch(who: &str, theirs: u32, ours: u32) -> String {
     )
 }
 
-/// A node this one reached that speaks another version: when it is tried
-/// again, when the event log was last told, and what was said.
+/// What a node that did not tell its version in a handshake this one
+/// began is said to be. One that sends nothing in time is busy or frozen,
+/// whatever it runs (a release from before the version reads the mark as
+/// a frame too large and closes at once); one that closes may be
+/// restarting or full as well as of such a release.
+pub(super) fn untold(ours: u32, e: &std::io::Error) -> String {
+    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+        return format!("the node accepted the connection and did not answer in time (it is busy or frozen): {e}");
+    }
+    format!(
+        "the node closed the connection before it told its wire version (this node speaks wire version {ours}): it is restarting or has no room for another connection, or it runs a release from before nodes told theirs (in that case run the same release on every node): {e}"
+    )
+}
+
+/// What this node knows of the wire version of a node it connects to:
+/// whether it may be connected to now, and by how many requests at once.
+///
+/// While the version is not known (at the start, after the node could
+/// not be reached, and each time a refusal lapses) one request connects
+/// and the others made meanwhile wait for what it finds: a node of
+/// another version is reached once, not once for every request under
+/// way. A node known to speak this version is connected to freely.
 #[derive(Default)]
-pub(super) struct Refused(Mutex<Option<Refusal>>);
+pub(super) struct Refused {
+    known: Mutex<Known>,
+    /// Held by the request that finds out.
+    first: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Known {
+    told: Told,
+    /// The attempts to find out that failed without a version told, and
+    /// what the last of them failed with.
+    tries: u64,
+    failed: String,
+}
+
+#[derive(Default)]
+enum Told {
+    /// Not known (yet, or any more).
+    #[default]
+    Nothing,
+    /// This node's version.
+    Same,
+    /// Another: when it is tried again, when the event log was last
+    /// told, and what was said.
+    Other(Refusal),
+}
 
 struct Refusal {
     until: Instant,
@@ -73,43 +118,137 @@ struct Refusal {
     message: String,
 }
 
+/// What a request for the node meets.
+enum Standing {
+    /// A refusal that still stands.
+    Held(Error),
+    /// A node of this version.
+    Open,
+    /// A version not known, after this many failed attempts.
+    Unknown(u64),
+}
+
+/// The one request that connects to a node whose version is not known,
+/// for as long as it takes: the others wait for it.
+pub(super) struct Turn<'a> {
+    wire: &'a Refused,
+    _first: parking_lot::MutexGuard<'a, ()>,
+}
+
+impl Turn<'_> {
+    /// The attempt failed with `e`: when it left the version unknown
+    /// (the node is down, or it refused this one for another reason),
+    /// the requests that waited fail with the same and do not each try.
+    pub(super) fn failed(&self, e: &Error) {
+        let Error::Cluster { message, .. } = e else { return };
+        let mut known = self.wire.known.lock();
+        known.tries += 1;
+        known.failed.clone_from(message);
+    }
+}
+
 impl Refused {
+    fn standing(&self, now: Instant) -> Standing {
+        let known = self.known.lock();
+        match &known.told {
+            Told::Other(r) if now < r.until => Standing::Held(io_err(&r.message)),
+            Told::Same => Standing::Open,
+            Told::Nothing | Told::Other(_) => Standing::Unknown(known.tries),
+        }
+    }
+
     /// The refusal that still stands at `now`: no connection is opened.
+    #[cfg(test)]
     pub(super) fn held(&self, now: Instant) -> Option<Error> {
-        let held = self.0.lock();
-        held.as_ref().filter(|r| now < r.until).map(|r| io_err(&r.message))
+        match self.standing(now) {
+            Standing::Held(e) => Some(e),
+            Standing::Open | Standing::Unknown(_) => None,
+        }
+    }
+
+    /// Asks to connect to the node. An error while a refusal stands, and
+    /// for a request that waited for another's attempt which failed (its
+    /// error); otherwise the caller connects, holding the turn it is
+    /// given when it is the one to find the version out.
+    pub(super) fn turn(&self, now: impl Fn() -> Instant) -> Result<Option<Turn<'_>>> {
+        let tries = match self.standing(now()) {
+            Standing::Held(e) => return Err(e),
+            Standing::Open => return Ok(None),
+            Standing::Unknown(tries) => tries,
+        };
+        let first = self.first.lock();
+        match self.standing(now()) {
+            Standing::Held(e) => Err(e),
+            Standing::Open => Ok(None),
+            Standing::Unknown(since) if since != tries => Err(io_err(&self.known.lock().failed)),
+            Standing::Unknown(_) => Ok(Some(Turn { wire: self, _first: first })),
+        }
     }
 
     /// Notes that the node told another version, and tells the event log
     /// (once in `WIRE_WARN_EVERY` for a node).
     pub(super) fn refuse(&self, now: Instant, node: &str, address: &str, theirs: u32, ours: u32) -> Error {
         let message = mismatch(&format!("node {node} ({address})"), theirs, ours);
-        let mut held = self.0.lock();
-        let warned = held.as_ref().map(|r| r.warned).filter(|at| now.saturating_duration_since(*at) < WIRE_WARN_EVERY);
+        let mut known = self.known.lock();
+        let warned = match &known.told {
+            Told::Other(r) if now.saturating_duration_since(r.warned) < WIRE_WARN_EVERY => Some(r.warned),
+            _ => None,
+        };
         if warned.is_none() {
             tracing::warn!(node = %node, address = %address, theirs, ours, "{message}");
         }
-        *held = Some(Refusal { until: now + WIRE_RETRY, warned: warned.unwrap_or(now), message: message.clone() });
+        known.told =
+            Told::Other(Refusal { until: now + WIRE_RETRY, warned: warned.unwrap_or(now), message: message.clone() });
         io_err(message)
     }
 
     /// The node speaks this one's version (again).
     pub(super) fn clear(&self) {
-        *self.0.lock() = None;
+        self.known.lock().told = Told::Same;
+    }
+
+    /// The node could not be reached: what comes back at its address may
+    /// be another release, so its version is found out again by one
+    /// request. (A refusal noted stays.)
+    pub(super) fn forget(&self) {
+        let mut known = self.known.lock();
+        if matches!(known.told, Told::Same) {
+            known.told = Told::Nothing;
+        }
+    }
+
+    /// Whether the node is known to speak this node's version.
+    #[cfg(test)]
+    pub(super) fn open(&self) -> bool {
+        matches!(self.known.lock().told, Told::Same)
+    }
+
+    /// Ends the time a refusal stands (a test does not wait for it).
+    #[cfg(test)]
+    pub(super) fn lapse(&self) {
+        if let Told::Other(r) = &mut self.known.lock().told {
+            r.until = Instant::now();
+        }
     }
 }
 
-/// Connections that reached this node and were refused for their version
-/// since the event log was last told, and when that was.
+/// Connections that reached this node and were refused since the event
+/// log was last told, and when that was: those that told no version, and
+/// apart from them those that told another. (One count for both let
+/// whatever knocks on the port once a minute, a scanner or a node of a
+/// release from before the version, keep a node of another version out
+/// of the event log for good.)
 #[derive(Default)]
-pub(super) struct Turned(Mutex<(u64, Option<Instant>)>);
+pub(super) struct Turned(Mutex<[(u64, Option<Instant>); 2]>);
 
 impl Turned {
-    /// Counts one and tells the event log, once in `WIRE_WARN_EVERY` with
-    /// the number since the last line (anything may connect to the port:
-    /// a line for each would fill the log). Whether it told.
+    /// Counts one and tells the event log, once in `WIRE_WARN_EVERY` for
+    /// each of the two kinds with the number of that kind since its last
+    /// line (anything may connect to the port: a line for each would
+    /// fill the log). Whether it told.
     pub(super) fn away(&self, now: Instant, from: &str, theirs: Option<u32>, ours: u32) -> bool {
         let mut turned = self.0.lock();
+        let turned = &mut turned[usize::from(theirs.is_some())];
         turned.0 += 1;
         if turned.1.is_some_and(|at| now.saturating_duration_since(at) < WIRE_WARN_EVERY) {
             return false;

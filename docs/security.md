@@ -720,7 +720,10 @@ cluster whose addresses are all this machine's (`127.0.0.1`, `::1`, `localhost`)
 without either. Every connection between nodes proves the cluster's `Secret` first, with or
 without TLS. Before that each side tells its wire version (eight bytes, inside TLS where the
 cluster has it): it is no secret, and whatever connects to the port and tells none, or another,
-is closed before any message of it is read.
+is closed before any message of it is read. The version a node is told comes before the proof
+too: in a cluster without TLS, whatever answers at a node's address with another version is
+named as that node in the warning and not connected to again for 5 seconds (it could as well
+not answer).
 
 ## Cryptography and FIPS 140-3
 

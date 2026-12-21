@@ -302,7 +302,8 @@ struct Peer {
     /// meanwhile go on to another node quickly instead of each waiting for
     /// a connection of its own to time out.
     down_until: Mutex<Option<Instant>>,
-    /// It told another wire version: left alone for a while (see `version`).
+    /// What is known of its wire version: one that told another is left
+    /// alone for a while (see `version`).
     wire: Refused,
     /// Where its address leads (looked up within the time a connection is
     /// given: see `resolve`).
@@ -1005,10 +1006,19 @@ impl Cluster {
                 peer.id, peer.address
             )));
         }
-        // (A node of another wire version is not asked again at once.)
-        if let Some(refused) = peer.wire.held(Instant::now()) {
-            return Err(refused);
+        // (A node of another wire version is not asked again at once, and
+        // one whose version is not known is asked by one request at a
+        // time: the others made meanwhile get what that one found.)
+        let turn = peer.wire.turn(Instant::now)?;
+        let reached = self.reach(peer);
+        if let (Some(turn), Err(e)) = (&turn, &reached) {
+            turn.failed(e);
         }
+        reached
+    }
+
+    /// A connection to a node opened and the handshake made.
+    fn reach(&self, peer: &Peer) -> Result<Wire> {
         let down = peer.down_until.lock().is_some_and(|until| Instant::now() < until);
         let timeout = if down { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         // (The name looked up within the same time: a lookup has no limit
@@ -1021,6 +1031,7 @@ impl Cluster {
             Ok(s) => s,
             Err(e) => {
                 *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.wire.forget();
                 return Err(e);
             }
         };
@@ -1057,6 +1068,7 @@ impl Cluster {
             // A node that accepts connections and does not answer (frozen).
             Err(Introduced::Silent(e)) => {
                 *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.wire.forget();
                 Err(e)
             }
             Err(Introduced::Refused(e)) => Err(e),

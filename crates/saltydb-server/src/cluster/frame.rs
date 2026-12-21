@@ -280,11 +280,7 @@ pub(super) fn introduce_as(s: &mut Wire, config: &ClusterConfig, version: u32) -
     s.write_all(&opening(version)).map_err(|e| Silent(io_err(e)))?;
     write_msg(s, &Msg::Greet { node: config.node_id.clone(), nonce: ours.clone() }).map_err(Silent)?;
     let mut told = [0u8; 8];
-    s.read_exact(&mut told).map_err(|e| {
-        Silent(io_err(format!(
-            "the node did not tell its wire version (this node speaks wire version {version}): it is down, or it runs a release from before nodes told theirs (run the same release on every node): {e}"
-        )))
-    })?;
+    s.read_exact(&mut told).map_err(|e| Silent(io_err(untold(version, &e))))?;
     match version_of(&told) {
         Some(theirs) if theirs == version => {}
         Some(theirs) => return Err(Introduced::Version(theirs)),
