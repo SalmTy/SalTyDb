@@ -191,6 +191,18 @@ pub(in crate::rules) fn expand_inner(
             }
         }
     }
+    // The same of a source kept flat, or packed without room for the
+    // elements put in, which the listing below wrote flat key by key
+    // (`KeySet::replacing`: in order and distinct as the source was where
+    // it held one element at each replaced position, sorted where not).
+    // 480,000 stored cells of three positions read through one reference
+    // took 50 ms of a 117 ms first total to list, 14 of 92 so; 96,000 of
+    // six positions, packed in the bits of their own ids, 31 of 70 ms, 11
+    // of 47 so.
+    if combos == 1 && checked.is_empty() && filter.as_ref().is_none_or(|f| f.holds.is_none()) {
+        let replaced: Vec<(usize, ElementId)> = options.iter().map(|(p, o)| (*p, o[0])).collect();
+        return Some(src.replacing(&replaced));
+    }
     let made = if narrowing { src.len() } else { src.len().saturating_mul(combos) };
     // Seeds that differ only below the lowest free position (every seed
     // holds the first seed's element at each position from it up, the free

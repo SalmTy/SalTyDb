@@ -5,19 +5,19 @@
 
 use super::*;
 
-fn next(h: &mut u64) -> u64 {
+pub(super) fn next(h: &mut u64) -> u64 {
     *h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
     *h >> 33
 }
 
-fn set_of(ids: impl IntoIterator<Item = ElementId>) -> Option<Arc<FxHashSet<ElementId>>> {
+pub(super) fn set_of(ids: impl IntoIterator<Item = ElementId>) -> Option<Arc<FxHashSet<ElementId>>> {
     Some(Arc::new(ids.into_iter().collect()))
 }
 
 /// Every source key that passes the checks, with every combination of the
 /// region's elements at the positions given (repeats taken once), sorted
 /// afterwards: what the listing must give.
-fn plain(src: &KeySet, positions: &[usize], region: &Region, check: bool) -> KeySet {
+pub(super) fn plain(src: &KeySet, positions: &[usize], region: &Region, check: bool) -> KeySet {
     let mut free: Vec<usize> = positions.to_vec();
     free.sort_unstable();
     free.dedup();

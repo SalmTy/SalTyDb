@@ -456,6 +456,9 @@ pub(super) fn nonzero_keys_uncached(
 mod presorted_tests;
 
 #[cfg(test)]
+mod replaced_tests;
+
+#[cfg(test)]
 pub(super) mod expand_tests {
     use super::*;
 
