@@ -96,6 +96,10 @@ pub struct Model {
     /// publishes a model). A model of no database lets `}CubeSecurity`
     /// say, as the setting's default does.
     pub(crate) security_cubes_hidden: bool,
+    /// The configured administrator, an administrator whatever its groups
+    /// (the database's `Security.AdminUser`, set when it publishes a
+    /// model). A model of no database has none.
+    pub(crate) admin_user: String,
 }
 
 impl Model {
@@ -106,6 +110,16 @@ impl Model {
         self.trim_text = engine.trim_text;
         self.mdx_ignores_case = !engine.mdx_case_sensitive;
         self.security_cubes_hidden = !config.security.security_cubes_by_rights;
+        if self.admin_user != config.security.admin_user {
+            self.admin_user.clone_from(&config.security.admin_user);
+        }
+    }
+
+    /// Whether `user` is the configured administrator (`Security.AdminUser`),
+    /// an administrator whatever its groups: by any spelling of the name
+    /// that names the same user (case and spaces aside).
+    pub fn is_admin_user(&self, user: &str) -> bool {
+        !self.admin_user.is_empty() && crate::name::names_equal(&self.admin_user, user)
     }
 }
 

@@ -84,8 +84,12 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
         .users()
         .map(|u| {
             let who = Principal::for_user(model, &u.name).unwrap_or_else(|| Principal::new(u.name.clone(), Vec::new(), false));
-            let roles: Vec<&str> =
-                security::DEFAULT_GROUPS.iter().copied().filter(|g| who.groups.iter().any(|x| x.eq_ignore_ascii_case(g))).collect();
+            // (The configured administrator is one outside `ADMIN` too.)
+            let roles: Vec<&str> = security::DEFAULT_GROUPS
+                .iter()
+                .copied()
+                .filter(|g| who.in_group(g) || (who.admin && g.eq_ignore_ascii_case(security::ADMIN)))
+                .collect();
             json!({
                 "Name": u.name,
                 "Enabled": u.enabled,

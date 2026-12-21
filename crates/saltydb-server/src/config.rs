@@ -63,6 +63,7 @@ impl DatabaseConfig {
                 password_deny_common: self.security.password_deny_common,
                 password_history: self.security.password_history,
                 security_cubes_by_rights: self.security.security_cubes_by_rights,
+                admin_user: self.security.admin_user.clone(),
             },
             processes: self.processes.clone(),
             host: HostSettings::new(self.security.clone()),
@@ -83,6 +84,7 @@ impl DatabaseConfig {
                 password_deny_common: engine.security.password_deny_common,
                 password_history: engine.security.password_history,
                 security_cubes_by_rights: engine.security.security_cubes_by_rights,
+                admin_user: engine.security.admin_user.clone(),
                 ..engine.host.get::<SecurityConfig>().cloned().unwrap_or_default()
             },
             processes: engine.processes.clone(),
@@ -147,7 +149,9 @@ pub enum SecurityMode {
 pub struct SecurityConfig {
     pub mode: SecurityMode,
     /// Administrator created on first login when the database has no such
-    /// user yet (member of ADMIN).
+    /// user yet (member of ADMIN), and an administrator whatever its groups
+    /// (as the reference server's built-in `Admin`): it may not be deleted,
+    /// disabled, or taken out of `ADMIN` by a user's `PATCH`.
     pub admin_user: String,
     /// Its initial password (change it after the first login): sealed
     /// (`saltydb --seal`), from `SALTYDB_ADMIN_PASSWORD`, or in clear text

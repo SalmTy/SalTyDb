@@ -786,6 +786,11 @@ impl<'db> Run<'db, '_> {
                 void
             }
             Builtin::DeleteClient => {
+                // The configured administrator stays, as the reference
+                // server's built-in `Admin`.
+                if self.model().is_admin_user(&s(0)) {
+                    return minor(format!("You may not delete the Clients administrator \"{}\"", s(0)));
+                }
                 f.pending.push(Op::DeleteUser { name: s(0) });
                 void
             }
