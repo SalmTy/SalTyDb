@@ -73,6 +73,15 @@ pub(in crate::rules) fn expand_inner(
     let arity = region.len();
     let mut options: Vec<(usize, Arc<Vec<ElementId>>)> = Vec::new();
     for p in positions {
+        // (A position named twice is listed once: a reference may name a
+        // dimension twice. Taken twice, its elements were combined with
+        // each other: the merged runs listed an element that is the bits
+        // of two of them, outside the region, and took the element held
+        // there off every key twice; the combinations counted against a
+        // limit were the square of what was listed.)
+        if options.iter().any(|(q, _)| q == p) {
+            continue;
+        }
         let mut v: Vec<ElementId> = region[*p].as_ref()?.iter().copied().collect();
         v.sort_unstable();
         options.push((*p, Arc::new(v)));

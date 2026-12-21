@@ -752,6 +752,46 @@ pub(super) mod expand_tests {
         assert_eq!(twice, one);
     }
 
+    /// A position named twice is widened as the position named once is:
+    /// over its elements, each once, with several elements at it (as
+    /// merged runs, and key by key under a limit that what is listed just
+    /// fits) and with one.
+    #[test]
+    fn widening_over_a_position_named_twice_lists_its_elements_once() {
+        // (The element the source holds at the position: below, and
+        // between, those it is widened over.)
+        for (held, elements) in [(0u32, [1u32, 2]), (5, [4, 7]), (9, [3, 6])] {
+            let mut flat = Vec::new();
+            for a in 0..5000u32 {
+                flat.extend_from_slice(&[a % 70, held, a / 70]);
+            }
+            let src = KeySet::from_flat(3, flat);
+            assert_eq!(src.len(), 5000);
+            let region: Region = vec![None, Some(Arc::new(elements.into_iter().collect())), None];
+            let mut want = Vec::new();
+            for k in src.iter() {
+                for e in elements {
+                    want.extend([k[0], e, k[2]]);
+                }
+            }
+            let want = KeySet::from_flat(3, want);
+            assert_eq!(want.len(), 10_000);
+            let once = expand(&src, &[1], &region, false, None).expect("listed");
+            assert_eq!(once, want, "held {held}: named once");
+            let twice = expand(&src, &[1, 1], &region, false, None).expect("listed");
+            let found: std::collections::BTreeSet<ElementId> = twice.iter().map(|k| k[1]).collect();
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), elements, "held {held}: the elements listed");
+            assert_eq!(twice, want, "held {held}: named twice");
+            // Under a limit of what is listed, to the key: two keys a
+            // source key, not four.
+            let mut exact = KeyFilter::new(None, 10_000);
+            let listed = expand(&src, &[1, 1], &region, false, Some(&mut exact));
+            assert_eq!(listed.as_ref(), Some(&want), "held {held}: at the limit");
+            let mut under = KeyFilter::new(None, 9_999);
+            assert!(expand(&src, &[1, 1], &region, false, Some(&mut under)).is_none(), "held {held}: past the limit");
+        }
+    }
+
     /// Seeds widened as merged runs give the cells the plain listing does,
     /// in key order, with the positions it checks checked, over four
     /// positions (32 bits each) and over more (packed by their ids).
