@@ -6,11 +6,16 @@
 //! stored order, several runs, a key filter, recent cells after runs
 //! (a zero among them masking a run's value), numbers without runs, text
 //! only, an empty store and runs under no order.
-//! (The same file was built into the release that wrote the fixtures, so
-//! it uses nothing that release did not have.)
+//! The model beside the stores holds what an image packs: elements of
+//! every type, a consolidation a second hierarchy owns, weights of every
+//! form, attribute values that are text, numbers and both, and a
+//! sandbox's numbers and text.
 
 use super::*;
+use crate::dimension::{AttrValue, AttributeKind};
+use crate::ops::CellWrite;
 use crate::store::CellStore;
+use crate::value::CellValue;
 
 /// The cells of cube `c`'s stores as they read: numbers and texts by
 /// coordinates, in key order.
@@ -118,9 +123,35 @@ pub(super) fn golden_header(stores: &[CellStore]) -> CheckpointData {
             }
             if p == 0 {
                 d.add_element(&name, "All", crate::dimension::ElementType::Consolidated).unwrap();
+                // (Weights of every form an image writes: cube 1's.)
+                let weights = [1.0, -1.0, 0.5, 0.35, -0.0, 16_777_217.0];
                 for e in 0..cap {
-                    d.add_edge(&name, "All", &format!("e{e}"), 1.0).unwrap();
+                    d.add_edge(&name, "All", &format!("e{e}"), if i == 1 { weights[e % 6] } else { 1.0 }).unwrap();
                 }
+                // Values that are text (an alias), numbers, and both.
+                d.add_attribute("Caption", AttributeKind::Alias).unwrap();
+                d.add_attribute("Rate", AttributeKind::Numeric).unwrap();
+                d.add_attribute("Note", AttributeKind::String).unwrap();
+                for e in 0..cap {
+                    let id = d.lookup(&name, &format!("e{e}")).unwrap();
+                    let caption = format!("Caption {i} {e} \u{e9}");
+                    d.set_attribute(id, "Caption", Some(AttrValue::Text(caption)), false).unwrap();
+                    if e % 2 == 0 {
+                        let rate = if e == 0 { -0.0 } else { e as f64 * 0.25 - 1.0 };
+                        d.set_attribute(id, "Rate", Some(AttrValue::Number(rate)), false).unwrap();
+                    }
+                    if e == 1 {
+                        d.set_attribute(id, "Note", Some(AttrValue::Text(String::new())), false).unwrap();
+                    }
+                }
+            } else if p == 1 {
+                // An element of text, and a hierarchy with a consolidation
+                // of its own.
+                d.add_element(&name, "Remark", crate::dimension::ElementType::String).unwrap();
+                d.add_hierarchy("Other").unwrap();
+                d.add_element("Other", "Some", crate::dimension::ElementType::Consolidated).unwrap();
+                d.add_element("Other", "e0", crate::dimension::ElementType::Numeric).unwrap();
+                d.add_edge("Other", "Some", "e0", 2.0).unwrap();
             }
             dimensions.push(Arc::new(d));
             names.push(name);
@@ -140,10 +171,21 @@ pub(super) fn golden_header(stores: &[CellStore]) -> CheckpointData {
             moved: None,
         });
     }
+    // A sandbox's cells: numbers (a negative zero among them) and text.
+    let number = |coords: &[ElementId], n: f64| CellWrite { coords: coords.to_vec(), value: CellValue::Number(n) };
+    let mut sandbox = crate::sandbox::Sandbox::new("fixture user", "Fixture box");
+    sandbox.shared_with = vec!["another user".into()];
+    sandbox.write_kept("Fixture cube 0", vec![number(&[0, 0, 0], -0.0), number(&[1, 2, 1], 12.5)]);
+    sandbox.write_kept(
+        "Fixture cube 0",
+        vec![CellWrite { coords: vec![2, 4, 2], value: CellValue::String("kept text".into()) }],
+    );
+    sandbox.write_kept("Fixture cube 3", vec![number(&[3], 0.1)]);
+    sandbox.set_revision(7);
     CheckpointData {
         users: Vec::new(),
         annotations: Vec::new(),
-        sandboxes: Vec::new(),
+        sandboxes: vec![Arc::new(sandbox)],
         private_views: Vec::new(),
         private_subsets: Vec::new(),
         holds: Vec::new(),
@@ -163,4 +205,46 @@ pub(super) fn golden_header(stores: &[CellStore]) -> CheckpointData {
         shard_lsns: vec![(0, 42)],
         catalog_lsn: 0,
     }
+}
+
+/// What the golden model's packed pieces say, bit for bit: every element
+/// (name, type, owner, alive), edge (the weight's bits), attribute value
+/// and sandbox cell.
+pub(super) fn golden_said(d: &CheckpointData) -> Vec<String> {
+    let mut out = Vec::new();
+    for dim in &d.dimensions {
+        dim.pieces(&mut |p| {
+            out.push(match p {
+                crate::dimension::DimensionPiece::Edges(edges) => {
+                    format!("{:?}", edges.iter().map(|e| (e.0, e.1, e.2.to_bits())).collect::<Vec<_>>())
+                }
+                crate::dimension::DimensionPiece::AttrValues(a, values) => {
+                    let bits = |v: &AttrValue| match v {
+                        AttrValue::Number(n) => format!("{:x}", n.to_bits()),
+                        AttrValue::Text(t) => format!("{t:?}"),
+                    };
+                    format!("{a} {:?}", values.iter().map(|(id, v)| (*id, bits(v))).collect::<Vec<_>>())
+                }
+                p => format!("{p:?}"),
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+    for s in &d.sandboxes {
+        s.each_cube_changes(usize::MAX, |cube, cells| {
+            let mut cells: Vec<String> = cells
+                .iter()
+                .map(|c| match &c.value {
+                    CellValue::Number(n) => format!("{:?} {:x}", c.coords, n.to_bits()),
+                    CellValue::String(t) => format!("{:?} {t:?}", c.coords),
+                })
+                .collect();
+            cells.sort();
+            out.push(format!("{} {} {:?} {} {cube} {cells:?}", s.owner, s.name, s.shared_with, s.revision()));
+            Ok(())
+        })
+        .unwrap();
+    }
+    out
 }

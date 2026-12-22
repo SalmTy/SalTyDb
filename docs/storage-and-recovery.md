@@ -111,7 +111,10 @@ Each database has one **catalog log** in `DataDirectory` and one log per **shard
 
 On a cluster (see [configuration.md](configuration.md#cluster)) the catalog and every shard are
 consensus groups. Each group's Raft log lives in `DataDirectory/raft/<group>/` (CRC-framed
-CBOR entries plus the current vote). Entry `i` of the catalog group becomes catalog record `i`
+entries plus the current vote; a frame holds its entry's index, term and leading node, 8 bytes
+each, before the entry's payload as CBOR, so that a node opening the log reads the ids and
+decodes no entry: a log of 64 MB of single-cell writes opens in about 50 ms where decoding
+its 321,000 entries took 0.6 s). Entry `i` of the catalog group becomes catalog record `i`
 and entry `i` of a shard group becomes record `i` of that shard's log (blank and membership
 entries become empty records, as do the entries that hold the pieces of a large command, see
 below; an entry holding several cell writes, which a shard's leader
@@ -160,6 +163,15 @@ one file. It takes the parts as run files of its own (other names of them, under
 maps them as the runs of its stores, and keeps the manifest and the parts as its own
 snapshot; nothing holds a whole snapshot in memory. It then continues its database log after the snapshot position and writes a
 database checkpoint (which refers to the same run files), so the installed state is durable.
+
+A snapshot whose image is of another format than this version reads is refused before anything
+of it is read or taken: the format is looked at first, and no part of the snapshot is put into
+the data folder. A snapshot that is refused, for its format or because it is damaged, is not
+installed, and the node's member of that group then stops until the server is restarted.
+Meanwhile the node answers from what it holds (for the catalog, the catalog it had), and its
+status shows the group's applied index behind its last log index. Nodes of one version send each
+other no image of another format: the consensus folder's format and the wire version change with
+the image's.
 
 A shard's snapshot records the catalog position of the node it was taken on, and a replica
 installs it once its own catalog has reached that position, as a shard's log entry waits for
@@ -216,9 +228,11 @@ against 19 MB, 46 ms and 366 ms as a list of `[coordinates, value]` pairs (the f
 of another version is refused when a database opens, not read: a data directory is made again by
 the version that uses it (port the model in again), and the nodes of a cluster are upgraded
 together. The same holds for a consensus group's folder (`raft/<group>/`): the file `format` in
-it names the version of what the folder keeps (4), and a folder of another version, or one with
+it names the version of what the folder keeps (5), and a folder of another version, or one with
 consensus state and no such file, stops the node's start with an error that names the folder and
-both versions.
+both versions. What the nodes send each other has a version too (wire version 2), told first on
+every connection between them: nodes of different wire versions refuse each other with a message
+that names both, in the event log of each ([sharding](design/sharding.md#inter-node-protocol)).
 
 * Records are streamed sequentially and carry a monotonically increasing LSN.
 * Length and CRC framing let recovery detect a torn final write after a crash or power
@@ -264,7 +278,17 @@ shard log it covers: a sequence of frames, each with a CRC32 of its own. The mod
 written a piece at a time from where it lies (a dimension goes as pieces of at most 65,536
 elements, members, edges or attribute values; a sandbox's cells likewise) and is made from
 those pieces as they are read, so neither a checkpoint nor the opening of a database holds
-the model a second time, and no part of it is limited to one 4 GB frame. It is written to a temporary file,
+the model a second time, and no part of it is limited to one 4 GB frame. The image format is
+14. Most of the model is CBOR; what there is one of for every element or cell is packed by
+hand, as the cells are: a dimension's elements (a byte for the type, whether it is alive and
+whether a hierarchy owns it, then the names' lengths and the names), a hierarchy's edges
+(parents and children as differences from the one before, a weight only where one is not 1),
+an attribute's values (the ids as differences, then the texts, or the numbers as the log's
+cell frame packs them) and a sandbox's cells (cell frames: its numbers a single holds, its
+other numbers, its texts). An element of a 13-byte name takes 15 bytes where it took 52 as a
+CBOR map of its fields, and 65,536 of them are read in under a quarter of the time. Every part
+of a piece is there in every piece: one that is cut, counts more than it holds or has bytes
+left over is refused. It is written to a temporary file,
 fsynced and atomically renamed, so a crash mid-checkpoint never damages the previous one.
 Once a checkpoint is written, older checkpoints and the log segments it covers are deleted.
 
@@ -332,10 +356,35 @@ read again and can be removed once looked at.
 
 In a consensus group's log a frame of zeros (a length and a checksum of zero, as a file grown and
 not yet written leaves it) is no entry: zeros at the end are cut away as a write cut short is,
-zeros before whole entries stop the start. An entry that passes its checksum and cannot be read,
-or a vote or purged-position file that cannot be read, stops the start too; every such refusal
-names the file (and, in a log, the offset) and what to do: remove the node's data folder to have
-it join again from a snapshot.
+zeros before whole entries stop the start. A frame whose index is not after the one before it,
+or whose term is before the term of the one before it, or a vote or purged-position file that
+cannot be read, stops the start too. A start reads the ids of a log's entries and decodes only
+the last, so a frame that passes its checksum and is no entry (its payload cannot be decoded, or
+bytes follow the payload in the frame) is refused where it is read: at the start when it is the
+log's last entry or the node has not applied it yet, and otherwise when the node leads its group
+and has to send the entry to a node that is behind. The group then stops on that node until the
+server restarts; the node passes requests on to the others, which go on once a majority of them
+is up.
+
+A last entry that is no entry stops the start, and is not cut away as a write cut short is. The
+two differ in what the node may have promised. A tail that fails its checksum was never written
+whole, and an entry is acknowledged only once it is whole on disk, so nothing another node counts
+on is lost by cutting it. An entry that passes its checksum was written whole: the node may have
+acknowledged it, the leader may have counted that toward a majority, and the node's vote is given
+or refused by the id of its last entry. Cut away, an entry the node promised to hold would be
+gone, and with one more such node an entry the cluster committed could be lost. Started with it,
+the node would vote and could be elected by the id of an entry it cannot send to a node that is
+behind, and its group would stop where the entry is read. A node that
+does not start is, to the others, a node that is down: they go on while a majority of them is up,
+and nothing that was promised is lost. Only the last entry is decoded at a start (no vote rests
+on an earlier one, and decoding every entry is what made a start slow); an earlier one is found
+where it is read, as above. No writer of this log writes such an entry: it takes a damaged file
+whose checksum still matches, or a file written by something else.
+An entry is checked against its checksum again whenever it, or its id alone, is read from the
+file. Every such refusal names the file (and, in a log, the offset) and what to do: remove the
+node's data folder to have it join again from a snapshot. The log takes no entry whose index is
+not after its last entry's, and none of an earlier term than its last entry's: such an append is
+refused and nothing of it is written.
 
 A data folder is opened by one server at a time: the file `database.lock` in it is locked while
 the database is open (the system lets it go when the process ends, however it ends), and a second

@@ -5,7 +5,10 @@
 //! length, then one CBOR-encoded [`Msg`]. Every connection starts with a
 //! handshake in which both nodes prove that they know the cluster secret
 //! (`Greet`, `Prove`, `Proof`); afterwards it carries request/response
-//! pairs. Clients keep a small pool of connections per peer.
+//! pairs. Clients keep a small pool of connections per peer. The cells a
+//! message carries (values, places, leaves, the columns of a result, a
+//! page of a cube) go as bytes inside it, not as lists: see
+//! `saltydb_core::columns`.
 //!
 //! * `Append` / `Vote`: Raft messages of a consensus group (see `raft.rs`).
 //! * `Execute`: a transaction for a group's leader (catalog: model changes;
@@ -169,7 +172,7 @@ enum Msg {
         start: u64,
         limit: u64,
     },
-    CellPage(Vec<saltydb_core::CellWrite>),
+    CellPage(#[serde(with = "saltydb_core::columns::cells")] Vec<saltydb_core::CellWrite>),
     CubeCount {
         db: String,
         cube: String,
@@ -205,6 +208,7 @@ enum Msg {
         catalog: u64,
     },
     CellsAt {
+        #[serde(with = "saltydb_core::columns::values")]
         cells: Vec<CellValue>,
         positions: Vec<(u32, u64)>,
     },
@@ -277,11 +281,15 @@ mod frame;
 mod net;
 mod resolve;
 mod serve;
+mod version;
 mod wire;
 use frame::*;
 pub use net::{Net, NetFactory};
 pub use serve::start;
 use serve::*;
+#[cfg(feature = "test-support")]
+pub use version::wire_opening;
+use version::*;
 pub use wire::WireError;
 use wire::*;
 
@@ -298,6 +306,9 @@ struct Peer {
     /// meanwhile go on to another node quickly instead of each waiting for
     /// a connection of its own to time out.
     down_until: Mutex<Option<Instant>>,
+    /// What is known of its wire version: one that told another is left
+    /// alone for a while (see `version`).
+    wire: Refused,
     /// Where its address leads (looked up within the time a connection is
     /// given: see `resolve`).
     resolver: Arc<resolve::Resolver>,
@@ -512,6 +523,8 @@ pub struct Cluster {
     /// (seeded from the configuration).
     membership: RwLock<ClusterMembership>,
     peers: RwLock<HashMap<String, Arc<Peer>>>,
+    /// Connections refused here for their wire version (see `version`).
+    turned: Turned,
     /// How far each other node's clock was from this one's when last
     /// asked (milliseconds, positive: ahead), and whether that was out of
     /// step (see `watch_clocks`).
@@ -604,7 +617,7 @@ impl Cluster {
                 Ok(Routed::Done(cells))
             }
             Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-            other => Err(io_err(format!("unexpected reply {other:?}"))),
+            other => Err(io_err(format!("unexpected reply {}", other.kind()))),
         };
         self.route(database, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)
     }
@@ -644,6 +657,7 @@ impl Cluster {
                         address: n.address.clone(),
                         pool: Mutex::new(Vec::new()),
                         down_until: Mutex::new(None),
+                        wire: Refused::default(),
                         resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
                     }),
                 )
@@ -681,6 +695,7 @@ impl Cluster {
             retiring: Mutex::new(std::collections::HashSet::new()),
             settled: Mutex::new(HashMap::new()),
             settling: Mutex::new(HashMap::new()),
+            turned: Turned::default(),
         });
         *cluster.this.lock() = Arc::downgrade(&cluster);
         cluster
@@ -713,6 +728,7 @@ impl Cluster {
                             address: n.address.clone(),
                             pool: Mutex::new(Vec::new()),
                             down_until: Mutex::new(None),
+                            wire: Refused::default(),
                             resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
                         }),
                     );
@@ -851,7 +867,7 @@ impl Cluster {
             |m| match m {
                 Msg::Ok => Ok(Routed::Done(())),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -994,6 +1010,19 @@ impl Cluster {
                 peer.id, peer.address
             )));
         }
+        // (A node of another wire version is not asked again at once, and
+        // one whose version is not known is asked by one request at a
+        // time: the others made meanwhile get what that one found.)
+        let turn = peer.wire.turn(Instant::now)?;
+        let reached = self.reach(peer);
+        if let (Some(turn), Err(e)) = (&turn, &reached) {
+            turn.failed(e);
+        }
+        reached
+    }
+
+    /// A connection to a node opened and the handshake made.
+    fn reach(&self, peer: &Peer) -> Result<Wire> {
         let down = peer.down_until.lock().is_some_and(|until| Instant::now() < until);
         let timeout = if down { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         // (The name looked up within the same time: a lookup has no limit
@@ -1006,6 +1035,7 @@ impl Cluster {
             Ok(s) => s,
             Err(e) => {
                 *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.wire.forget();
                 return Err(e);
             }
         };
@@ -1032,10 +1062,17 @@ impl Cluster {
             },
         };
         match introduce(&mut s, &self.config) {
-            Ok(()) => Ok(s),
+            Ok(()) => {
+                peer.wire.clear();
+                Ok(s)
+            }
+            Err(Introduced::Version(theirs)) => {
+                Err(peer.wire.refuse(Instant::now(), &peer.id, &peer.address, theirs, WIRE_VERSION))
+            }
             // A node that accepts connections and does not answer (frozen).
             Err(Introduced::Silent(e)) => {
                 *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.wire.forget();
                 Err(e)
             }
             Err(Introduced::Refused(e)) => Err(e),
@@ -1079,29 +1116,32 @@ impl Cluster {
             let started = Instant::now();
             // Whether the wait was given up here (the node may be well).
             let mut gave_up = false;
-            let reply = read_reply(&mut s, || {
-                let waited = started.elapsed();
-                let stop = match wait {
-                    _ if waited >= READ_TIMEOUT => {
-                        Some(io_err(format!("node {node} did not answer in {}s", READ_TIMEOUT.as_secs())))
-                    }
-                    Wait::For(limit) if waited >= limit => {
-                        Some(io_err(format!("node {node} did not answer in {limit:?}")))
-                    }
-                    Wait::Leading(db, group, target) => {
-                        // (Where it may be taken for one: a member here
-                        // that led and stepped down still names itself, and
-                        // a request sent on to the new leader was cut off
-                        // and a write answered as not confirmed.)
-                        let leader = self.raft(db, group).and_then(|r| self.raft_leader(&r));
-                        leader
-                            .filter(|l| *l != target)
-                            .map(|_| io_err(format!("node {node} no longer leads {}", group_name(db, group))))
-                    }
-                    _ => None,
-                };
-                gave_up |= stop.is_some();
-                stop
+            // (No more cells are read in answer than were asked for.)
+            let reply = saltydb_core::columns::at_most(msg.most_cells(), || {
+                read_reply(&mut s, || {
+                    let waited = started.elapsed();
+                    let stop = match wait {
+                        _ if waited >= READ_TIMEOUT => {
+                            Some(io_err(format!("node {node} did not answer in {}s", READ_TIMEOUT.as_secs())))
+                        }
+                        Wait::For(limit) if waited >= limit => {
+                            Some(io_err(format!("node {node} did not answer in {limit:?}")))
+                        }
+                        Wait::Leading(db, group, target) => {
+                            // (Where it may be taken for one: a member here
+                            // that led and stepped down still names itself, and
+                            // a request sent on to the new leader was cut off
+                            // and a write answered as not confirmed.)
+                            let leader = self.raft(db, group).and_then(|r| self.raft_leader(&r));
+                            leader
+                                .filter(|l| *l != target)
+                                .map(|_| io_err(format!("node {node} no longer leads {}", group_name(db, group))))
+                        }
+                        _ => None,
+                    };
+                    gave_up |= stop.is_some();
+                    stop
+                })
             });
             match reply {
                 Ok(Msg::Error(e)) => {
@@ -1960,7 +2000,7 @@ impl Cluster {
         let decode = |m| match m {
             Msg::Cellset(w) => Ok(Routed::Done(*w)),
             Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-            other => Err(io_err(format!("unexpected reply {other:?}"))),
+            other => Err(io_err(format!("unexpected reply {}", other.kind()))),
         };
         let wire = self.route(db, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)?;
         self.saw_positions(db, &wire.positions);
@@ -2043,7 +2083,7 @@ impl Remote for Cluster {
             |m| match m {
                 Msg::Executed(r) => Ok(Routed::Done(r)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2093,7 +2133,7 @@ impl Remote for Cluster {
             |m| match m {
                 Msg::Locked { lsn } => Ok(Routed::Done(lsn)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2113,7 +2153,7 @@ impl Remote for Cluster {
             |m| match m {
                 Msg::Ok => Ok(Routed::Done(())),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2139,7 +2179,7 @@ impl Remote for Cluster {
             |m| match m {
                 Msg::Applied(kept) => Ok(Routed::Done(kept)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2166,7 +2206,7 @@ impl Remote for Cluster {
             |m| match m {
                 Msg::Ok => Ok(Routed::Done(())),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2196,9 +2236,9 @@ impl Remote for Cluster {
             },
             &msg,
             |m| match m {
-                Msg::CellPage(cells) => Ok(Routed::Done(cells)),
+                Msg::CellPage(page) => Ok(Routed::Done(page)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2224,7 +2264,7 @@ impl Remote for Cluster {
             |m| match m {
                 Msg::Count(n) => Ok(Routed::Done(n)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2240,7 +2280,7 @@ impl Remote for Cluster {
             |m| match m {
                 Msg::Applied(b) => Ok(Routed::Done(b)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                other => Err(io_err(format!("unexpected reply {}", other.kind()))),
             },
         )
     }
@@ -2360,7 +2400,7 @@ impl Remote for Cluster {
                 Ok(Routed::Done(leaves))
             }
             Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-            other => Err(io_err(format!("unexpected reply {other:?}"))),
+            other => Err(io_err(format!("unexpected reply {}", other.kind()))),
         };
         self.route(database, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)
     }
@@ -2402,5 +2442,9 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
     }
 }
 
+#[cfg(test)]
+mod measure;
+#[cfg(test)]
+mod measure_nodes;
 #[cfg(test)]
 mod tests;

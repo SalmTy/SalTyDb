@@ -44,6 +44,12 @@ impl NameKey {
         NameKey::new(name)
     }
 
+    /// A key as a stored piece holds it: the text itself, as a key read
+    /// from CBOR is.
+    pub(crate) fn stored(key: &str) -> Self {
+        NameKey(key.into())
+    }
+
     /// The name as shared text: the key's own where the name is written
     /// as the key is.
     pub(crate) fn text_of(&self, name: &str) -> std::sync::Arc<str> {
@@ -162,6 +168,12 @@ impl Owner {
     pub fn as_str(&self) -> &'static str {
         self.key().as_str()
     }
+}
+
+/// Whether a name is among the owners' names kept (tests).
+#[cfg(test)]
+pub(crate) fn owner_is_kept(key: &str) -> bool {
+    OWNER_PLACES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.contains_key(key))
 }
 
 impl fmt::Debug for Owner {
