@@ -356,17 +356,35 @@ read again and can be removed once looked at.
 
 In a consensus group's log a frame of zeros (a length and a checksum of zero, as a file grown and
 not yet written leaves it) is no entry: zeros at the end are cut away as a write cut short is,
-zeros before whole entries stop the start. A frame whose index is not after the one before it, or
-a vote or purged-position file that cannot be read, stops the start too. A start reads the ids of
-a log's entries and decodes none, so a frame that passes its checksum and is no entry (its
-payload cannot be decoded, or bytes follow the payload in the frame) is refused where it is read:
-at the start when the node has not applied it yet, and otherwise when the node leads its group and
-has to send the entry to a node that is behind. The group then stops on that node until the server
-restarts; the node passes requests on to the others, which go on once a majority of them is up.
+zeros before whole entries stop the start. A frame whose index is not after the one before it,
+or whose term is before the term of the one before it, or a vote or purged-position file that
+cannot be read, stops the start too. A start reads the ids of a log's entries and decodes only
+the last, so a frame that passes its checksum and is no entry (its payload cannot be decoded, or
+bytes follow the payload in the frame) is refused where it is read: at the start when it is the
+log's last entry or the node has not applied it yet, and otherwise when the node leads its group
+and has to send the entry to a node that is behind. The group then stops on that node until the
+server restarts; the node passes requests on to the others, which go on once a majority of them
+is up.
+
+A last entry that is no entry stops the start, and is not cut away as a write cut short is. The
+two differ in what the node may have promised. A tail that fails its checksum was never written
+whole, and an entry is acknowledged only once it is whole on disk, so nothing another node counts
+on is lost by cutting it. An entry that passes its checksum was written whole: the node may have
+acknowledged it, the leader may have counted that toward a majority, and the node's vote is given
+or refused by the id of its last entry. Cut away, an entry the node promised to hold would be
+gone, and with one more such node an entry the cluster committed could be lost. Started with it,
+the node would vote and could be elected by the id of an entry it cannot send to a node that is
+behind, and its group would stop where the entry is read. A node that
+does not start is, to the others, a node that is down: they go on while a majority of them is up,
+and nothing that was promised is lost. Only the last entry is decoded at a start (no vote rests
+on an earlier one, and decoding every entry is what made a start slow); an earlier one is found
+where it is read, as above. No writer of this log writes such an entry: it takes a damaged file
+whose checksum still matches, or a file written by something else.
 An entry is checked against its checksum again whenever it, or its id alone, is read from the
 file. Every such refusal names the file (and, in a log, the offset) and what to do: remove the
 node's data folder to have it join again from a snapshot. The log takes no entry whose index is
-not after its last entry's: such an append is refused and nothing of it is written.
+not after its last entry's, and none of an earlier term than its last entry's: such an append is
+refused and nothing of it is written.
 
 A data folder is opened by one server at a time: the file `database.lock` in it is locked while
 the database is open (the system lets it go when the process ends, however it ends), and a second

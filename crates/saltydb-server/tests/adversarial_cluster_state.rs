@@ -3404,3 +3404,47 @@ fn an_applied_entry_that_is_no_entry_stops_its_group_on_the_node_that_has_to_sen
     wait_until("as many cells stored on every node", || n.iter().all(|x| stored(x) == stored(&a)));
     stop(vec![a, b, c]);
 }
+
+/// Hazard: the last entry of a node's consensus log is whole by its
+/// checksum and no entry, the node has applied it and no node is behind.
+/// Started on it, the node would vote, and could be elected, by the id of
+/// an entry it cannot send. Node b does not start, and says which log and
+/// that it is the last entry; the file is left as it is; the other two
+/// go on, and take writes, without it.
+#[test]
+fn a_last_entry_that_is_no_entry_stops_the_start_of_its_node_and_the_others_go_on() {
+    let t = three_with(1, 3, 0);
+    let total = cell_q("K0", "Total", "Sales");
+    {
+        let n = t.refs();
+        for i in 0..6 {
+            put_soon(n[i % 3], "K0", &format!("R{}", i % 4), "Sales", i as u64 + 1);
+        }
+        assert_eq!(agreed(&n, &total), vec![json!(3 + 4 + 5 + 6)]);
+        wait_until("the entries on every node", || {
+            n.iter().all(|x| shard_0(x) == shard_0(n[0])) && shard_0(n[0]).0 == shard_0(n[0]).1
+        });
+    }
+    let Three { nodes, cl, dir, _turn } = t;
+    let held = shard_0(&nodes[0]).0.unwrap();
+    stop(nodes);
+    let log = raft_log(&dir.path().join("b"), "shard-0");
+    let (at, bad) = no_entry(&log, 0);
+    assert_eq!(bad, held, "the last entry");
+    let as_it_was = std::fs::read(&log).unwrap();
+    let why = match cl.try_start(1, dir.path()) {
+        Ok(b) => {
+            stop(vec![b]);
+            panic!("b started on a log whose last entry it cannot read")
+        }
+        Err(why) => why,
+    };
+    assert!(!why.starts_with("PANIC"), "{why}");
+    assert!(why.contains("raft.log") && why.contains(&format!("offset {at} ")), "{why}");
+    assert!(why.contains("the log's last entry"), "{why}");
+    assert!(std::fs::read(&log).unwrap() == as_it_was, "the log is left as it is");
+    let (a, c) = (cl.start(0, dir.path()), cl.start(2, dir.path()));
+    put_soon(&a, "K0", "R5", "Sales", 100);
+    fresh(&[&a, &c], 0, &total, &[json!(118)]);
+    stop(vec![a, c]);
+}

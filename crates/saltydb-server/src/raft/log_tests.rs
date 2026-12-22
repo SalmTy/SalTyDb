@@ -217,10 +217,11 @@ fn many_entries_are_found_again_by_their_ids() {
     assert_eq!(log.log_id_at(N + 1).unwrap(), None);
 }
 
-/// Opening a log decodes no entry: frames that are whole by their
-/// checksum and hold an id and no entry after it (bytes that are no CBOR,
-/// or none at all) are indexed by their ids. Reading one is refused with
-/// the file and the place; its id, and the entries around it, are read.
+/// Opening a log decodes no entry but its last: frames before it that
+/// are whole by their checksum and hold an id and no entry after it
+/// (bytes that are no CBOR, or none at all) are indexed by their ids.
+/// Reading one is refused with the file and the place; its id, and the
+/// entries around it, are read.
 #[test]
 fn an_entry_that_cannot_be_decoded_is_refused_where_it_is_read() {
     for junk in [&b"\xff\x13\x37 no entry"[..], &[]] {
@@ -233,10 +234,8 @@ fn an_entry_that_cannot_be_decoded_is_refused_where_it_is_read() {
         let bad_at = bytes.len();
         let id = LogId::new(leader(2, 3), 2);
         bytes.extend_from_slice(&frame(&[&id_bytes(&id)[..], junk].concat()));
+        bytes.extend_from_slice(&frame(&content(2, 3)));
         std::fs::write(&path, &bytes).unwrap();
-        let log = open(dir.path());
-        log.append_entries([mixed(2, 3)]).unwrap();
-        drop(log);
         let whole = std::fs::read(&path).unwrap();
         let log = open(dir.path());
         assert_eq!(state(&log).0, vec![1, 2, 3]);
@@ -797,13 +796,12 @@ fn a_folder_of_the_format_before_is_refused() {
     let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("entries of format 4 were taken as format 5");
     assert!(why.to_string().contains("follows entry"), "{why}");
     assert!(std::fs::read(dir.path().join(LOG_FILE)).unwrap() == old, "the log is left as it is");
-    // One such frame alone has an index, and is no entry where it is read.
+    // One such frame alone has an index, and is no entry: the log's
+    // last entry is read where the log is opened.
     for i in 1..=3 {
         std::fs::write(dir.path().join(LOG_FILE), frame(&written(&mixed(1, i)))).unwrap();
-        let log = open(dir.path());
-        let found = state(&log).0;
-        assert_eq!(found.len(), 1);
-        assert!(log.read_range(0, u64::MAX).is_err(), "an entry of format 4 was read as one of format 5");
+        let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("an entry of format 4 as one of format 5");
+        assert!(why.to_string().contains("the log's last entry"), "{why}");
         assert!(entry_of(&written(&mixed(1, i))).is_err());
     }
 }
@@ -919,4 +917,115 @@ fn what_opening_a_log_costs() {
             bytes / entries as u64
         );
     }
+}
+
+/// The content of the frame of entry `index` of term `term`.
+fn content(term: u64, index: u64) -> Vec<u8> {
+    let mut c = id_bytes(&LogId::new(leader(term, 1), index)).to_vec();
+    ciborium::into_writer(&mixed(term, index).payload, &mut c).unwrap();
+    c
+}
+
+/// A term that goes back between two entries is refused where a log is
+/// opened, with the place, and the file left as it is; an entry of an
+/// earlier term than the log's last is not appended, and nothing of its
+/// call is written. (Both were taken: a log of entries of terms 1, 9, 1
+/// opened, and cut back to its second entry said its last was of term 9,
+/// an id a vote is given to before any log of a lower term.) Terms that
+/// stay or rise are taken, whoever led them.
+#[test]
+fn a_term_that_goes_back_is_refused_where_a_log_is_opened_and_where_it_is_appended_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE);
+    drop(open(dir.path()));
+    let first = [frame(&content(1, 1)), frame(&content(9, 2))].concat();
+    let bytes = [&first[..], &frame(&content(1, 3))].concat();
+    std::fs::write(&path, &bytes).unwrap();
+    let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("opened");
+    let text = why.to_string();
+    assert_eq!(why.kind(), std::io::ErrorKind::InvalidData);
+    assert!(text.contains(&format!("offset {} ", first.len())), "{text}");
+    assert!(text.contains("entry 3 of term 1 follows entry 2 of term 9"), "{text}");
+    assert!(std::fs::read(&path).unwrap() == bytes, "left as it is");
+    // (Without the entry of the earlier term, and with one of the same
+    // term in its place, the file opens.)
+    std::fs::write(&path, &first).unwrap();
+    assert_eq!(state(&open(dir.path())).0, vec![1, 2]);
+    std::fs::write(&path, [&first[..], &frame(&content(9, 3))].concat()).unwrap();
+    assert_eq!(state(&open(dir.path())).2, Some(LogId::new(leader(9, 1), 3)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = open(dir.path());
+    log.append_entries([mixed(5, 1), mixed(5, 2)]).unwrap();
+    let before = std::fs::read(dir.path().join(LOG_FILE)).unwrap();
+    let why = log.append_entries([mixed(5, 3), mixed(2, 4)]).expect_err("appended");
+    assert_eq!(why.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(why.to_string().contains("entry 4 of term 2 follows entry 3 of term 5"), "{why}");
+    assert!(std::fs::read(dir.path().join(LOG_FILE)).unwrap() == before, "nothing of the call is written");
+    assert_eq!(state(&log).0, vec![1, 2]);
+    // (After the log's last entry too, not only within a call.)
+    let why = log.append_entries([mixed(4, 3)]).expect_err("appended");
+    assert!(why.to_string().contains("entry 3 of term 4 follows entry 2 of term 5"), "{why}");
+    assert!(std::fs::read(dir.path().join(LOG_FILE)).unwrap() == before);
+    log.append_entries([mixed(5, 3), mixed(6, 4), mixed(6, 5)]).unwrap();
+    drop(log);
+    let mut log = open(dir.path());
+    assert_eq!(state(&log).0, vec![1, 2, 3, 4, 5]);
+    // A log cut back takes entries of a later term after what is left,
+    // and none of an earlier one.
+    truncate_after(&mut log, Some(LogId::new(leader(5, 1), 3)));
+    assert!(log.append_entries([mixed(4, 4)]).is_err());
+    log.append_entries([mixed(7, 4)]).unwrap();
+    drop(log);
+    assert_eq!(state(&open(dir.path())).2.map(|l| (l.leader_id.term, l.index)), Some((7, 4)));
+}
+
+/// A log whose last entry is whole by its checksum and no entry is
+/// refused where it is opened, with the place, and left as it is: it is
+/// not cut away as a torn tail is (the node may have acknowledged it),
+/// and the node is not started to vote by the id of an entry it cannot
+/// send. (It opened, and said that entry was its last.) An entry further
+/// back that is none is found where it is read, as before.
+#[test]
+fn a_log_whose_last_entry_is_no_entry_is_refused_where_it_is_opened() {
+    let id = |index: u64| LogId::new(leader(1, 1), index);
+    let junk = |index: u64| frame(&[&id_bytes(&id(index))[..], b"\xff\x13\x37 no entry"].concat());
+    let dir = tempfile::tempdir().unwrap();
+    open(dir.path()).append_entries([mixed(1, 1), mixed(1, 2)]).unwrap();
+    let path = dir.path().join(LOG_FILE);
+    let good = std::fs::read(&path).unwrap();
+    let refused = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("opened");
+        assert_eq!(why.kind(), std::io::ErrorKind::InvalidData);
+        assert!(std::fs::read(&path).unwrap() == bytes, "left as it is");
+        why.to_string()
+    };
+    // The last entry is none.
+    let bad = [&good[..], &junk(3)].concat();
+    let why = refused(&bad);
+    assert!(why.contains(&format!("offset {} ", good.len())) && why.contains("the log's last entry"), "{why}");
+    // The same with a write cut short after it: the tail is not cut away
+    // first, the file is as it was.
+    let torn = [&bad[..], &frame(&content(1, 4))[..20]].concat();
+    let why = refused(&torn);
+    assert!(why.contains(&format!("offset {} ", good.len())), "{why}");
+    // The only entry is none.
+    let why = refused(&junk(1));
+    assert!(why.contains("offset 0 "), "{why}");
+    // Bytes after the payload of the last entry: no entry either.
+    let longer = [&good[..], &frame(&[&content(1, 3)[..], &[0]].concat())].concat();
+    assert!(refused(&longer).contains("follow the entry in its frame"));
+    // An entry that is one opens, with a torn tail cut away as before.
+    let whole = [&good[..], &frame(&content(1, 3))].concat();
+    std::fs::write(&path, [&whole[..], &frame(&content(1, 4))[..20]].concat()).unwrap();
+    assert_eq!(state(&open(dir.path())).2, Some(id(3)));
+    assert!(std::fs::read(&path).unwrap() == whole);
+    // The entry before the last is none: the log opens, says the id of
+    // its last entry, and the entry is found where it is read.
+    std::fs::write(&path, [&good[..], &junk(3), &frame(&content(1, 4))].concat()).unwrap();
+    let log = open(dir.path());
+    assert_eq!(state(&log).2, Some(id(4)));
+    assert!(log.read_range(3, 4).is_err() && log.read_range(1, 5).is_err());
+    assert_eq!(log.read_range(4, 5).unwrap().len(), 1);
 }

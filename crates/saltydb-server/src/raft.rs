@@ -648,7 +648,7 @@ const FORMAT_FILE: &str = "format";
 const FORMAT: u32 = 5;
 
 mod frame;
-use frame::{checked_id, entry_of, follows, id_bytes, id_of, unreadable, ID_BYTES};
+use frame::{checked_id, content_at, entry_of, follows, id_bytes, id_of, unreadable, ID_BYTES};
 
 /// Refuses a group's folder written in another format, and marks a new
 /// one with this version's. A folder with consensus state and no mark is
@@ -921,10 +921,28 @@ impl LogStore {
                 return Err(unreadable(&path, pos, &format!("a frame of {n} bytes holds no entry")));
             }
             let id = id_of(&buf);
-            follows(offsets.last().map(|l| l.0), id.index).map_err(|why| unreadable(&path, pos, &why))?;
+            let last = last_log_id.filter(|_| !offsets.is_empty()).map(|l: LogId| (l.index, l.leader_id.term));
+            follows(last, (id.index, id.leader_id.term)).map_err(|why| unreadable(&path, pos, &why))?;
             offsets.push((id.index, pos, 8 + n));
             last_log_id = Some(id);
             pos += 8 + n;
+        }
+        // The last entry is decoded: one that is whole by its checksum and
+        // no entry is refused, and the file left as it is. It is not cut
+        // away as a torn tail is: a tail that fails its checksum was never
+        // written whole, so this node acknowledged nothing of it; an entry
+        // that passes was, and the node may have acknowledged it and voted
+        // with it since, so that cutting it could lose an entry a majority
+        // was counted for. Nor is the node started on it, as it was: it
+        // votes, and may be elected, by the id of an entry it cannot send
+        // to a node that is behind, and its group stopped where that entry
+        // was read. A node that does not start is a node that is down,
+        // which costs the consensus nothing it has promised. (An entry
+        // further back is found where it is read, as before: no vote rests
+        // on it.)
+        if let Some(&(_, at, n)) = offsets.last() {
+            let content = content_at(&path, at, n)?;
+            entry_of(&content).map_err(|e| unreadable(&path, at, &format!("the log's last entry: {e}")))?;
         }
         if pos < len {
             // Whole entries after the bad one: damage in the middle, not a
@@ -1189,14 +1207,14 @@ impl LogStore {
         let mut buf = Vec::new();
         let mut frames = Vec::new();
         let mut appended = Vec::new();
-        let mut last = inner.offsets.last().map(|l| l.0);
+        let mut last = inner.offsets.last().map(|l| l.0).zip(inner.last_log_id.map(|l| l.leader_id.term));
         for e in entries {
             // (Nothing of the entries is written: the file is as it was.)
-            follows(last, e.log_id.index).map_err(|why| {
+            follows(last, (e.log_id.index, e.log_id.leader_id.term)).map_err(|why| {
                 let why = format!("{}: {why}: the entries are not appended", inner.path.display());
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, why)
             })?;
-            last = Some(e.log_id.index);
+            last = Some((e.log_id.index, e.log_id.leader_id.term));
             // (Written where it goes: the length and the checksum after.)
             let at = buf.len();
             buf.extend_from_slice(&[0; 8]);

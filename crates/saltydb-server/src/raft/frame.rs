@@ -56,15 +56,31 @@ pub(super) fn unreadable(path: &Path, offset: u64, why: &str) -> std::io::Error 
     )
 }
 
-/// Whether an entry of index `next` may follow one of index `last` in the
-/// file: the indexes rise (a log is opened and searched by that). Checked
-/// where frames are written as where they are read: a log is not written
-/// that the next start would refuse.
-pub(super) fn follows(last: Option<u64>, next: u64) -> Result<(), String> {
-    match last.filter(|l| *l >= next) {
-        Some(before) => Err(format!("entry {next} follows entry {before}")),
-        None => Ok(()),
+/// Whether an entry of index and term `next` may follow one of index and
+/// term `last` in the file: the indexes rise (a log is opened and
+/// searched by that) and the terms do not go back (a node's vote is given
+/// or refused by the term of its log's last entry, and no log of the
+/// consensus holds an entry of an earlier term after one of a later; the
+/// term alone is compared, not who led it). Checked where frames are
+/// written as where they are read: a log is not written that the next
+/// start would refuse.
+pub(super) fn follows(last: Option<(u64, u64)>, next: (u64, u64)) -> Result<(), String> {
+    match last {
+        Some((index, _)) if index >= next.0 => Err(format!("entry {} follows entry {index}", next.0)),
+        Some((index, term)) if term > next.1 => {
+            Err(format!("entry {} of term {} follows entry {index} of term {term}", next.0, next.1))
+        }
+        _ => Ok(()),
     }
+}
+
+/// The content of the frame of `len` bytes at `at`, as it is in the file.
+pub(super) fn content_at(path: &Path, at: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(at + 8))?;
+    let mut content = vec![0u8; len.saturating_sub(8) as usize];
+    f.read_exact(&mut content)?;
+    Ok(content)
 }
 
 /// The log id of the frame of `len` bytes at `at`, the frame checked
