@@ -9,6 +9,7 @@ pub mod compat;
 pub mod config;
 pub mod context;
 pub(crate) use saltydb_store::cow;
+pub mod columns;
 pub mod cube;
 pub mod database;
 pub mod deadlock;
@@ -145,5 +146,5 @@ pub use dimension::{AttrValue, AttributeKind, Dimension, ElementId, ElementType,
 pub use error::{Error, Result};
 pub use model::{ElementSpec, Model};
 pub use name::NameKey;
-pub use ops::{CellWrite, Op};
+pub use ops::{CellBlock, CellWrite, Op};
 pub use value::CellValue;

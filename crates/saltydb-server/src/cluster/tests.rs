@@ -52,7 +52,8 @@ fn frames_are_written_and_read_as_they_go() {
     // Larger than a whole frame: written out twice, the same bytes.
     let mut streamed = Vec::new();
     write_frame(&mut streamed, &msg, 1_000).unwrap();
-    assert!(whole.len() > 100_000 && streamed == whole);
+    // (Three bytes a value: as a list that named the kind of each, 17.)
+    assert!(whole.len() > 40_000 && whole.len() < 80_000 && streamed == whole, "{} bytes", whole.len());
     let len = u32::from_le_bytes(whole[..4].try_into().unwrap()) as usize;
     assert_eq!(len, whole.len() - 4);
     // Read as it arrives, a few bytes at a time.
@@ -145,11 +146,202 @@ fn places_of_cells_go_as_one_block() {
     #[derive(Serialize)]
     struct Raw {
         width: u32,
+        #[serde(with = "saltydb_core::columns::whole")]
         ids: Vec<u32>,
     }
     let mut buf = Vec::new();
     ciborium::into_writer(&Raw { width: 3, ids: vec![1, 2, 3, 4, 5] }, &mut buf).unwrap();
     assert!(ciborium::from_reader::<Places, _>(&buf[..]).is_err());
+    // (Six ids of places three wide, by the same hand, are read.)
+    let mut buf = Vec::new();
+    ciborium::into_writer(&Raw { width: 3, ids: vec![1, 2, 3, 4, 5, 6] }, &mut buf).unwrap();
+    assert_eq!(ciborium::from_reader::<Places, _>(&buf[..]).unwrap().len(), 2);
+}
+
+/// What a message's cells are written as before nodes spoke wire version
+/// 2: lists (a mirror of the messages by their names, for the tests).
+#[derive(Serialize)]
+enum Listed {
+    CellsAt { cells: Vec<CellValue>, positions: Vec<(u32, u64)> },
+    LeavesAt { leaves: ListedLeaves, positions: Vec<(u32, u64)> },
+    ReadCells { db: String, cube: String, coords: ListedPlaces, sandbox: Option<(String, String, u64)>, catalog: u64 },
+    CellPage(Vec<saltydb_core::CellWrite>),
+}
+
+#[derive(Serialize)]
+struct ListedPlaces {
+    width: u32,
+    ids: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct ListedLeaves {
+    places: ListedPlaces,
+    values: Vec<f64>,
+}
+
+fn framed<T: Serialize>(msg: &T) -> Vec<u8> {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, msg, usize::MAX).unwrap();
+    frame
+}
+
+fn unframed(frame: &[u8]) -> Result<Msg> {
+    decode_frame::<_, Msg>(&mut &frame[4..], frame.len() - 4, || None)
+}
+
+/// The cells of the messages between nodes go as columns of bytes and a
+/// page of a cube as one block: each comes back as it went, bit for bit
+/// (none, one, and more than a piece of a column; numbers of every kind,
+/// texts among them), written whole or as it goes; and the same messages
+/// with their cells as lists, as nodes of wire version 1 wrote them, are
+/// refused.
+#[test]
+fn the_cells_of_messages_go_as_columns_and_lists_are_refused() {
+    use saltydb_core::{CellBlock, CellWrite};
+    assert_eq!(WIRE_VERSION, 2, "the wire version of cells as columns");
+    let number = |i: usize| match i % 7 {
+        0 => 0.0,
+        1 => -0.0,
+        2 => ((i * 7919) % 10_000_000) as f64 / 100.0,
+        3 => (i % 5000) as f64,
+        4 => 1.0 / (i as f64 + 3.0),
+        5 => f64::from_bits(0x7ff8_0000_0000_0000 | i as u64),
+        _ => f64::NEG_INFINITY,
+    };
+    let place =
+        |i: usize| vec![(i % 50) as ElementId, ((i * 7) % 2000) as ElementId, ((i * 13) % 100_000) as ElementId];
+    let bits = |v: &CellValue| match v {
+        CellValue::Number(n) => (n.to_bits(), String::new()),
+        CellValue::String(s) => (u64::MAX, s.clone()),
+    };
+    let both_ways = |msg: &Msg| {
+        let whole = framed(msg);
+        let mut streamed = Vec::new();
+        write_frame(&mut streamed, msg, 100).unwrap();
+        assert!(streamed == whole, "{}: written as it goes, other bytes", msg.kind());
+        for cut in [4, 5, whole.len() / 2, whole.len() - 1] {
+            assert!(unframed(&whole[..cut.min(whole.len() - 1)]).is_err(), "{} cut at {cut}", msg.kind());
+        }
+        (unframed(&whole).unwrap(), whole.len() - 4)
+    };
+    for count in [0usize, 1, 2, 499, 500, 501, 20_000] {
+        // The values of cells read, a text every tenth.
+        let cells: Vec<CellValue> = (0..count)
+            .map(|i| if i % 10 == 3 { CellValue::String(format!("note {i}")) } else { CellValue::Number(number(i)) })
+            .collect();
+        let (back, _) = both_ways(&Msg::CellsAt { cells: cells.clone(), positions: vec![(1, 2)] });
+        match back {
+            Msg::CellsAt { cells: back, positions } => {
+                assert!(positions == [(1, 2)] && back.len() == count);
+                assert!(back.iter().map(bits).eq(cells.iter().map(bits)), "{count} values");
+            }
+            other => panic!("{}", other.kind()),
+        }
+        assert!(unframed(&framed(&Listed::CellsAt { cells, positions: vec![(1, 2)] })).is_err(), "{count} listed");
+        // Leaves: places and numbers.
+        let leaves: Vec<(Vec<ElementId>, f64)> = (0..count).map(|i| (place(i), number(i))).collect();
+        let (back, _) = both_ways(&Msg::LeavesAt { leaves: LeafCells::of(&leaves, 3).unwrap(), positions: vec![] });
+        match back {
+            Msg::LeavesAt { leaves: back, .. } => {
+                let back = back.into_pairs();
+                assert_eq!(back.len(), count);
+                for ((k, v), (bk, bv)) in leaves.iter().zip(&back) {
+                    assert!(k == bk && v.to_bits() == bv.to_bits());
+                }
+            }
+            other => panic!("{}", other.kind()),
+        }
+        let ids: Vec<u32> = leaves.iter().flat_map(|(k, _)| k.clone()).collect();
+        let listed = Listed::LeavesAt {
+            leaves: ListedLeaves {
+                places: ListedPlaces { width: 3, ids: ids.clone() },
+                values: leaves.iter().map(|l| l.1).collect(),
+            },
+            positions: vec![],
+        };
+        assert!(unframed(&framed(&listed)).is_err(), "{count} leaves listed");
+        // The places of cells asked for.
+        let rows: Vec<Vec<ElementId>> = (0..count).map(place).collect();
+        let coords = Places::of(&rows).unwrap();
+        let ask =
+            Msg::ReadCells { db: "D".into(), cube: "C".into(), coords: coords.clone(), sandbox: None, catalog: 7 };
+        match both_ways(&ask).0 {
+            Msg::ReadCells { coords: back, catalog: 7, .. } => assert_eq!(back, coords),
+            other => panic!("{}", other.kind()),
+        }
+        let listed = Listed::ReadCells {
+            db: "D".into(),
+            cube: "C".into(),
+            coords: ListedPlaces { width: if count == 0 { 0 } else { 3 }, ids },
+            sandbox: None,
+            catalog: 7,
+        };
+        assert!(unframed(&framed(&listed)).is_err(), "{count} places listed");
+        // A page of a cube.
+        let page: Vec<CellWrite> = (0..count)
+            .map(|i| CellWrite {
+                coords: place(i),
+                value: if i % 10 == 3 { CellValue::String(format!("note {i}")) } else { CellValue::Number(number(i)) },
+            })
+            .collect();
+        match both_ways(&Msg::CellPage(CellBlock::of(&page))).0 {
+            Msg::CellPage(back) => {
+                let back = back.cells().unwrap();
+                assert_eq!(back.len(), count);
+                for (b, c) in back.iter().zip(&page) {
+                    assert!(b.coords == c.coords && bits(&b.value) == bits(&c.value));
+                }
+            }
+            other => panic!("{}", other.kind()),
+        }
+        assert!(unframed(&framed(&Listed::CellPage(page))).is_err(), "a page of {count} listed");
+    }
+    // What they take: amounts in cents, 20,000 of them.
+    let cents = |i: usize| ((i * 7919) % 10_000_000) as f64 / 100.0;
+    let cells: Vec<CellValue> = (0..20_000).map(|i| CellValue::Number(cents(i))).collect();
+    let (_, bytes) = both_ways(&Msg::CellsAt { cells, positions: vec![] });
+    // (16.8 bytes a value as a list that named each value's kind.)
+    assert!(bytes < 20_000 * 5, "{bytes} bytes for 20,000 amounts");
+    let leaves: Vec<(Vec<ElementId>, f64)> = (0..20_000).map(|i| (place(i), cents(i))).collect();
+    let (_, bytes) = both_ways(&Msg::LeavesAt { leaves: LeafCells::of(&leaves, 3).unwrap(), positions: vec![] });
+    // (20.2 bytes a leaf as two lists.)
+    assert!(bytes < 20_000 * 11, "{bytes} bytes for 20,000 leaves");
+    let page: Vec<CellWrite> =
+        (0..20_000).map(|i| CellWrite { coords: place(i), value: CellValue::Number(cents(i)) }).collect();
+    let (_, bytes) = both_ways(&Msg::CellPage(CellBlock::of(&page)));
+    // (22.2 bytes a cell as a list of pairs.)
+    assert!(bytes < 20_000 * 11, "{bytes} bytes for a page of 20,000 cells");
+}
+
+/// A page of a cube whose block is damaged on the way is an error of the
+/// request, not cells: the block is read where the page is used.
+#[test]
+fn a_damaged_page_of_a_cube_is_an_error() {
+    use saltydb_core::{CellBlock, CellWrite};
+    let page: Vec<CellWrite> =
+        (0..100).map(|i| CellWrite { coords: vec![i, i + 1], value: CellValue::Number(f64::from(i)) }).collect();
+    let frame = framed(&Msg::CellPage(CellBlock::of(&page)));
+    let Msg::CellPage(block) = unframed(&frame).unwrap() else { panic!("a page") };
+    assert_eq!(block.cells().unwrap(), page);
+    // The block one byte shorter, in a frame that says so: the message
+    // decodes, the page does not.
+    #[derive(Serialize)]
+    enum ByHand {
+        CellPage(ciborium::Value),
+    }
+    let bytes = CellBlock::of(&page);
+    let mut raw = Vec::new();
+    ciborium::into_writer(&bytes, &mut raw).unwrap();
+    let ciborium::Value::Bytes(mut raw) = ciborium::from_reader::<ciborium::Value, _>(&raw[..]).unwrap() else {
+        panic!("a block is bytes")
+    };
+    raw.pop();
+    let Msg::CellPage(short) = unframed(&framed(&ByHand::CellPage(ciborium::Value::Bytes(raw)))).unwrap() else {
+        panic!("a page")
+    };
+    let e = short.cells().unwrap_err();
+    assert!(e.to_string().contains("a page of cells: cell frame truncated"), "{e}");
 }
 
 fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
@@ -948,6 +1140,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
 fn logged<T>(what: impl FnOnce() -> T) -> (T, String) {
     let written = Logged::default();
     let subscriber = tracing_subscriber::fmt().with_writer(written.clone()).with_ansi(false).finish();
+    // (A second subscriber beside this one while it listens. With one
+    // alone, a line whose place in the code is first reached on the thread
+    // of another test, which has none, is noted as of interest to nobody,
+    // and this thread never gets it: tests run beside each other lost
+    // lines that way, three runs of four once two more tests ran here.)
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let answer = tracing::subscriber::with_default(subscriber, what);
     let text = String::from_utf8(written.0.lock().clone()).unwrap();
     (answer, text)

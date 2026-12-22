@@ -5,7 +5,10 @@
 //! length, then one CBOR-encoded [`Msg`]. Every connection starts with a
 //! handshake in which both nodes prove that they know the cluster secret
 //! (`Greet`, `Prove`, `Proof`); afterwards it carries request/response
-//! pairs. Clients keep a small pool of connections per peer.
+//! pairs. Clients keep a small pool of connections per peer. The cells a
+//! message carries (values, places, leaves, the columns of a result, a
+//! page of a cube) go as bytes inside it, not as lists: see
+//! `saltydb_core::columns` and `saltydb_core::CellBlock`.
 //!
 //! * `Append` / `Vote`: Raft messages of a consensus group (see `raft.rs`).
 //! * `Execute`: a transaction for a group's leader (catalog: model changes;
@@ -169,7 +172,7 @@ enum Msg {
         start: u64,
         limit: u64,
     },
-    CellPage(Vec<saltydb_core::CellWrite>),
+    CellPage(saltydb_core::CellBlock),
     CubeCount {
         db: String,
         cube: String,
@@ -205,6 +208,7 @@ enum Msg {
         catalog: u64,
     },
     CellsAt {
+        #[serde(with = "saltydb_core::columns::values")]
         cells: Vec<CellValue>,
         positions: Vec<(u32, u64)>,
     },
@@ -2229,7 +2233,7 @@ impl Remote for Cluster {
             },
             &msg,
             |m| match m {
-                Msg::CellPage(cells) => Ok(Routed::Done(cells)),
+                Msg::CellPage(page) => Ok(Routed::Done(page.cells()?)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
                 other => Err(io_err(format!("unexpected reply {other:?}"))),
             },
@@ -2435,5 +2439,9 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
     }
 }
 
+#[cfg(test)]
+mod measure;
+#[cfg(test)]
+mod measure_nodes;
 #[cfg(test)]
 mod tests;

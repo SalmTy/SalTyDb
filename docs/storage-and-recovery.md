@@ -221,7 +221,7 @@ the version that uses it (port the model in again), and the nodes of a cluster a
 together. The same holds for a consensus group's folder (`raft/<group>/`): the file `format` in
 it names the version of what the folder keeps (5), and a folder of another version, or one with
 consensus state and no such file, stops the node's start with an error that names the folder and
-both versions. What the nodes send each other has a version too (wire version 1), told first on
+both versions. What the nodes send each other has a version too (wire version 2), told first on
 every connection between them: nodes of different wire versions refuse each other with a message
 that names both, in the event log of each ([sharding](design/sharding.md#inter-node-protocol)).
 

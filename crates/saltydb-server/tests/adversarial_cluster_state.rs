@@ -532,6 +532,44 @@ fn hmac(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8]) -> V
 const REACHED: &[u8] = b"saltydb peer: the node reached";
 const CONNECTING: &[u8] = b"saltydb peer: the node connecting";
 
+/// A message as a node reads it: `{"$bytes": [..]}` stands for a string
+/// of bytes (JSON has none; the cells of messages go as bytes).
+fn cbor_of(v: &Value) -> ciborium::Value {
+    match v {
+        Value::Object(o) if o.len() == 1 && o.contains_key("$bytes") => ciborium::Value::Bytes(bytes_of(&o["$bytes"])),
+        Value::Object(o) => ciborium::Value::Map(o.iter().map(|(k, v)| (k.as_str().into(), cbor_of(v))).collect()),
+        Value::Array(a) => ciborium::Value::Array(a.iter().map(cbor_of).collect()),
+        plain => ciborium::Value::serialized(plain).unwrap(),
+    }
+}
+
+/// A message a node sent, its strings of bytes as lists of them.
+fn json_of(v: ciborium::Value) -> Value {
+    match v {
+        ciborium::Value::Bytes(b) => json!(b),
+        ciborium::Value::Array(a) => Value::Array(a.into_iter().map(json_of).collect()),
+        ciborium::Value::Map(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| (k.as_text().map_or_else(|| format!("{k:?}"), String::from), json_of(v)))
+                .collect(),
+        ),
+        plain => plain.deserialized().unwrap_or(Value::Null),
+    }
+}
+
+/// Ids as a column of a message, by hand: their count, then pieces of up
+/// to 500, each a string of bytes: the form (4: four bytes an id, the low
+/// byte first) and the ids.
+fn ids(ids: &[u32]) -> Value {
+    let mut column = vec![json!(ids.len())];
+    for piece in ids.chunks(500) {
+        let mut bytes = vec![4u8];
+        bytes.extend(piece.iter().flat_map(|id| id.to_le_bytes()));
+        column.push(json!({ "$bytes": bytes }));
+    }
+    Value::Array(column)
+}
+
 fn bytes_of(v: &Value) -> Vec<u8> {
     v.as_array().map(|a| a.iter().map(|b| b.as_u64().unwrap_or(0) as u8).collect()).unwrap_or_default()
 }
@@ -559,7 +597,7 @@ impl Raw {
 
     fn frame(msg: &Value) -> Vec<u8> {
         let mut buf = vec![0u8; 4];
-        ciborium::into_writer(msg, &mut buf).unwrap();
+        ciborium::into_writer(&cbor_of(msg), &mut buf).unwrap();
         let len = (buf.len() - 4) as u32;
         buf[..4].copy_from_slice(&len.to_le_bytes());
         buf
@@ -584,7 +622,7 @@ impl Raw {
         if self.0.read_exact(&mut buf).is_err() {
             return Ok(None);
         }
-        ciborium::from_reader::<Value, _>(&buf[..]).map(Some).map_err(|e| e.to_string())
+        ciborium::from_reader::<ciborium::Value, _>(&buf[..]).map(|v| Some(json_of(v))).map_err(|e| e.to_string())
     }
 
     /// How long the node takes to close the connection (`None`: it had not
@@ -2757,11 +2795,11 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         json!({ "CubeCount": { "db": DB, "cube": "Nowhere" } }),
         json!({ "CubeCells": { "db": DB, "cube": "Nowhere", "start": 0, "limit": 10 } }),
         json!({ "LockCube": { "db": DB, "cube": "Nowhere", "holder": 7, "wait_ms": 0, "lease_ms": 1000, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "Nowhere", "coords": { "width": 0, "ids": [] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": [999999, 0] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 1, "ids": [0] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 4, "ids": [0, 0, 0, 0] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": [4294967295u32, 4294967295u32] }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "Nowhere", "coords": { "width": 0, "ids": ids(&[]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": ids(&[999999, 0]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 1, "ids": ids(&[0]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 4, "ids": ids(&[0, 0, 0, 0]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": ids(&[u32::MAX, u32::MAX]) }, "sandbox": null, "catalog": 0 } }),
         json!({ "LeafCells": { "db": DB, "cube": "Nowhere", "under": [], "catalog": 0 } }),
         json!({ "ExecuteMdx": { "db": DB, "mdx": "SELECT FROM WHERE", "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
         json!({ "ExecuteMdx": { "db": DB, "mdx": cell_q("Nowhere", "R0", "Sales"), "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
@@ -2773,7 +2811,7 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         json!({ "Applied": true }),
         json!({ "CatalogAt": 3 }),
         json!({ "NotLeader": { "leader": null } }),
-        json!({ "CellsAt": { "cells": [], "positions": [] } }),
+        json!({ "CellsAt": { "cells": [[0], []], "positions": [] } }),
     ];
     for ask in &errors {
         let answer = raw.ask(ask);
@@ -2811,6 +2849,70 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
     t.end();
 }
 
+/// Hazard: the cells of a message sent by a peer as lists (as nodes wrote
+/// them before wire version 2), or as a column whose bytes are not what
+/// its count takes: read as other cells than were sent, or the thread
+/// serving the peer dying of it. The node reads none of it: the
+/// connection is closed (it is out of step with its frames), the next
+/// connection is answered, and a column written rightly by hand is read
+/// and answered with the cell, as a column.
+#[test]
+fn cells_sent_as_lists_or_as_columns_that_do_not_fit_are_not_read() {
+    let t = three(1);
+    let n = t.refs();
+    put_soon(n[0], "K0", "R0", "Sales", 5);
+    let leader = leader_of(&n, "shard 0");
+    let other = IDS[(leader + 1) % 3];
+    let ask = |ids: Value| json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": ids }, "sandbox": null, "catalog": 0 } });
+    let model = n[leader].db().model();
+    let place = [
+        model.dimension("Region").unwrap().cell_element("R0").unwrap(),
+        model.dimension("Measure").unwrap().cell_element("Sales").unwrap(),
+    ];
+    // (The value 5 as a column of one number: its count, then one piece,
+    // the form of whole numbers and the number; and no texts.)
+    let five = json!([[1, [16, 10]], []]);
+    let right = |raw: &mut Raw| raw.ask(&ask(ids(&place)))["CellsAt"]["cells"].clone();
+    assert_eq!(right(&mut Raw::admitted(t.cl.peer_ports[leader], other)), five);
+    let (a, b) = (place[0].to_le_bytes(), place[1].to_le_bytes());
+    let whole: Vec<u8> = [&[4u8][..], &a, &b].concat();
+    let (longer, unknown): (Vec<u8>, Vec<u8>) = ([&whole[..], &a].concat(), [&[3u8][..], &a, &b].concat());
+    let refused = [
+        // A list of the ids.
+        json!(place),
+        json!([]),
+        // A count and no piece; a piece of seven bytes for two ids of four;
+        // of twelve; two pieces for one; a piece in a form there is none of;
+        // a piece that is no string of bytes.
+        json!([2]),
+        json!([2, { "$bytes": whole[..8] }]),
+        json!([2, { "$bytes": longer }]),
+        json!([2, { "$bytes": whole }, { "$bytes": whole }]),
+        json!([2, { "$bytes": unknown }]),
+        json!([2, "ab"]),
+    ];
+    for bad in &refused {
+        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        assert!(raw.send(&ask(bad.clone())));
+        assert!(raw.closed_within(5).is_some(), "the connection that sent the ids as {bad} was not closed");
+        assert_eq!(right(&mut Raw::admitted(t.cl.peer_ports[leader], other)), five, "after {bad}");
+    }
+    // The values of cells and a page of a cube as lists, which no node
+    // asks to be sent: closed as well.
+    for bad in [
+        json!({ "CellsAt": { "cells": [{ "Number": 5.0 }], "positions": [] } }),
+        json!({ "CellPage": [[[0, 0], 5.0]] }),
+        json!({ "LeavesAt": { "leaves": { "places": { "width": 2, "ids": [0, 0] }, "values": [5.0] }, "positions": [] } }),
+    ] {
+        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        assert!(raw.send(&bad));
+        assert!(raw.closed_within(5).is_some(), "the connection that sent {bad} was not closed");
+    }
+    works(&n, "K0", 1.0);
+    drop(n);
+    t.end();
+}
+
 /// Hazard: a page of a cube's cells asked for with numbers no page has (a
 /// start past every cell, a limit of every cell there could be): memory
 /// taken for the limit, or the thread serving the peer dying of it. Each
@@ -2831,7 +2933,11 @@ fn pages_of_cells_asked_for_with_absurd_numbers() {
         raw.recv()
     };
     let cells = |v: &Result<Option<Value>, String>| {
-        v.as_ref().ok().and_then(|v| v.as_ref()).and_then(|v| v["CellPage"].as_array().map(Vec::len))
+        // (A page is one block of bytes: its format, then the count of
+        // its cells, under 128 here, in one byte.)
+        let block = v.as_ref().ok().and_then(|v| v.as_ref()).and_then(|v| v["CellPage"].as_array())?;
+        assert_eq!(block[0], 1, "the format of a block of cells");
+        block[1].as_u64().map(|n| n as usize)
     };
     assert_eq!(cells(&page(0, 100)), Some(5));
     for (start, limit) in [(u64::MAX, 10), (1 << 40, 1), (0, u64::MAX), (u64::MAX, u64::MAX), (3, u64::MAX)] {

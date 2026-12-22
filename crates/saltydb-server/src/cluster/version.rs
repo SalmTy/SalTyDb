@@ -13,7 +13,11 @@ use super::*;
 /// handshake's messages, the frames and every message in them. It goes up
 /// by one with every change to any of them, and nodes of different
 /// versions do not talk to each other (a cluster is upgraded all at once).
-pub(super) const WIRE_VERSION: u32 = 1;
+///
+/// * 1: the version itself.
+/// * 2: the cells of messages as columns of bytes, a page of a cube as one
+///   block (lists before).
+pub(super) const WIRE_VERSION: u32 = 2;
 
 /// What a connection between nodes begins with, before the version. (Read
 /// as the length of a frame, as a release from before the version read

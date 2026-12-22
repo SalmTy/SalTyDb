@@ -283,9 +283,28 @@ the connection as it is encoded, its length counted by encoding it once before. 
 result goes as its columns (`mdx::Cells`), and cells' places as one block of ids with a width.
 Nodes of different versions do not talk to each other: a cluster is upgraded all at once.
 
+**Cells as columns of bytes (wire version 2).** The numbers a message carries by the thousand
+are not CBOR lists (read back a number at a time, each found by its kind: 15 to 25 ms for
+100,000) but columns inside the CBOR message: the values of cells read (`CellsAt`), the places
+asked for (`ReadCells`), leaves (`LeavesAt`), and the columns of a result (its numbers, ids,
+places, formats and offsets; its flags are one byte string). A column is a CBOR array of its
+count and then pieces of up to 500 numbers, each piece one byte string of at most 4,001 bytes:
+a form byte, then the numbers in the form of the fewest bytes for that piece, little-endian.
+Whole numbers (ids, offsets): 1, 2, 4 or 8 bytes each, or variable-length integers. Numbers:
+eight bytes each; or each by itself in 0, 2, 4 or 8 bytes with two bits to say which; or, for
+whole multiples of a power of ten down to 10^-10 (whole numbers, cents), the multiple as a
+variable-length integer. A form is taken only if it holds every number of the piece bit for bit
+(`-0.0`, infinities and every NaN come back as they went). The texts among the values of cells
+go beside the numbers, each with its place. A piece whose length is not what its form and its
+count take, a column of fewer or more pieces than its count, and a list where a column belongs
+are refused: the message does not decode and the connection is closed. Pieces are written and
+read one at a time, so a large message still goes onto the connection as it is encoded and is
+decoded as it arrives. A page of a cube's cells (cube moves) is one byte string: the block of
+cells the logs use for a write (`cell_frame`), made once where the page is read.
+
 **Wire version.** Every connection between nodes begins with eight bytes each way, in a form no
 release changes: the mark `SDBW` and the wire version as a 32-bit number, low byte first. The
-wire version (1) names everything that follows (the handshake's messages, the frames and every
+wire version (2) names everything that follows (the handshake's messages, the frames and every
 message in them) and goes up by one with any change to them. It is told first on the one
 handshake that every link between nodes shares: consensus messages, snapshots sent a piece at a
 time, forwarded requests, cells and cube moves. Two nodes of different wire versions exchange
@@ -296,7 +315,7 @@ nothing else:
   with the number refused since the last). It reads what the other node still sends for up to
   a second before it closes, so that the version it told arrives.
 * The node connecting fails the request with the same message (`node b (10.0.0.2:7101) speaks
-  wire version 2 and this node speaks wire version 1: nodes of different releases do not talk
+  wire version 3 and this node speaks wire version 2: nodes of different releases do not talk
   to each other. Run the same release on every node (a cluster is upgraded all at once).`) and
   writes it to its event log once a minute for that node. It does not connect to that node again
   for 5 seconds; requests for it fail at once meanwhile, with the message and no connection.
@@ -312,7 +331,7 @@ nothing else:
   about nodes of another version, so that neither keeps the other out of the log), and a node
   that reaches it has the connection closed before a version is told. That error names the
   ordinary causes first (`the node closed the connection before it told its wire version (this
-  node speaks wire version 1): it is restarting or has no room for another connection, or it
+  node speaks wire version 2): it is restarting or has no room for another connection, or it
   runs a release from before nodes told theirs`): a node of this release that is restarting or
   full closes the same way. A node that accepts the connection and sends nothing in time is
   said to be busy or frozen, with no word of releases (one from before the version closes at

@@ -715,7 +715,7 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             if !cluster.serves_reads(db.name(), c.shard()) {
                 return Ok(Msg::NotLeader { leader: cluster.leader_hint(db.name(), Some(c.shard())) });
             }
-            Msg::CellPage(c.stored_cells_page(start as usize, limit as usize)?)
+            Msg::CellPage(saltydb_core::CellBlock::of(&c.stored_cells_page(start as usize, limit as usize)?))
         }
         Msg::CubeCount { db, cube } => {
             let db = cluster.database(registry, &db)?;
