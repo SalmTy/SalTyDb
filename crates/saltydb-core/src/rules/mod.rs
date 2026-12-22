@@ -100,8 +100,8 @@ pub mod stats {
         pub kernel_rounds: u64,
         /// Blocks whose leaves were split between threads by series (see
         /// `consolidate::KernelSplit`), and those whose series were too
-        /// few to share out evenly: the ends of short chains worked out in
-        /// even chunks first, and only what is left split by series.
+        /// few to share out evenly: worked out in even chunks first (once
+        /// for each time), and only what is left split by series.
         pub kernel_series_splits: u64,
         pub kernel_series_uneven: u64,
         /// Leaves of those blocks a chain can hold (the others are split

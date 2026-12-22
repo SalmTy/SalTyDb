@@ -519,10 +519,10 @@ fn totals_of_few_long_series_are_read_on_any_number_of_threads() {
             stats::take();
             assert_eq!(m.read(&[m.cell("Closing", &[])])[0], want, "{what}");
             let s = stats::take();
-            // An opening and a closing a leaf, and half as many more at most
-            // (what a chunk goes down before it leaves its leaves).
+            // An opening and a closing a leaf, and as many more at most
+            // (what the chunks go down before they leave their leaves).
             let cells = 2 * 9_000 * items as u64;
-            assert!(s.kernel_series_reads * 2 <= cells * 3, "{what}: {} of {cells}", s.kernel_series_reads);
+            assert!(s.kernel_series_reads <= cells * 2, "{what}: {} of {cells}", s.kernel_series_reads);
             if threads > 1 {
                 assert!(s.kernel_series_reads >= cells * 9 / 10, "{what}: {} of {cells}", s.kernel_series_reads);
             }
@@ -530,55 +530,136 @@ fn totals_of_few_long_series_are_read_on_any_number_of_threads() {
     }
 }
 
-/// Two series whose chains stored balances cut every twelve periods: on
-/// eight threads or twelve the even chunks work every leaf out, each a few
-/// cells down its chain, and nothing is left to be split by series (two
-/// threads' work whatever the machine has). Cut every 700, further down
-/// than a chunk goes, the rest is, and the totals are the leaves' sums
-/// either way.
+/// Writes a stored balance (`Alt`, where `Flag` is set) every `every`
+/// periods of each item, which the rules given back start the chain again
+/// from, with what the closing balances then come to.
+fn cut_chains(m: &mut Model, every: usize) -> (String, f64) {
+    let mut want = 0.0;
+    for i in 0..m.shape.items {
+        let mut balance = 0.0;
+        for p in 0..m.shape.periods {
+            let l = L { i, p, ..L::default() };
+            if p % every == 0 {
+                m.write_stored(l, "Flag", 1.0);
+                m.write_stored(l, "Alt", (p + i) as f64);
+                balance = (p + i) as f64;
+            }
+            balance += m.expected(l, "Flow");
+            want += balance;
+        }
+    }
+    let text = m.rule_text().replacen("IF(DIMIX('Period', !Period) = 1, 0,", "IF(['Flag'] > 0, ['Alt'],", 1);
+    assert_ne!(text, m.rule_text());
+    (text, want)
+}
+
+/// Few series whose chains stored balances cut: the even chunks work every
+/// leaf out, each going back once a series to the cut before it, and
+/// nothing is left to be split by series, which would be one thread's work
+/// a series: cut every 12 periods, every 100 (a chunk of 1,500 leaves on
+/// twelve threads is 125: the limit was a quarter of that), and every 700
+/// of 9,000 (the limit was 1,024 cells, 512 periods). Cut every 188, some
+/// chunks start further from the cut than they go, but the chunk before
+/// them does not: they are done the next time. Cut every 700 of 1,500, the
+/// chains are too long for that and the rest goes by series. The totals
+/// are the leaves' sums every time.
 #[test]
 fn chains_cut_short_by_stored_balances_are_shared_by_every_thread() {
     let _one = serial();
     let _held = small_blocks_on_threads();
-    for every in [12, 700] {
-        let mut m = Model::build(&Shape { density: 100, ..Shape::new(&IPM, 2, 1_500) }, Rules::Classic);
-        let mut want = 0.0;
-        for i in 0..2 {
-            let mut balance = 0.0;
-            for p in 0..1_500 {
-                let l = L { i, p, ..L::default() };
-                if p % every == 0 {
-                    m.write_stored(l, "Flag", 1.0);
-                    m.write_stored(l, "Alt", (p + i) as f64);
-                    balance = (p + i) as f64;
-                }
-                balance += m.expected(l, "Flow");
-                want += balance;
-            }
-        }
-        let text = m.rule_text().replacen("IF(DIMIX('Period', !Period) = 1, 0,", "IF(['Flag'] > 0, ['Alt'],", 1);
-        assert_ne!(text, m.rule_text());
+    // Items, periods, cut every, the times in even chunks (0: any), and
+    // whether any is left for the split by series, on twelve threads.
+    let cases = [
+        (2, 1_500, 12, 1, false),
+        (1, 1_500, 100, 1, false),
+        (1, 9_000, 700, 1, false),
+        (1, 1_500, 188, 2, false),
+        (2, 1_500, 700, 0, true),
+    ];
+    for (items, periods, every, times, left) in cases {
+        let mut m = Model::build(&Shape { density: 100, ..Shape::new(&IPM, items, periods) }, Rules::Classic);
+        let (text, want) = cut_chains(&mut m, every);
         for threads in [1, 2, 4, 8, 12] {
             let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
-            let what = format!("{threads} threads, cut every {every}");
+            let what = format!("{threads} threads, {items}x{periods} cut every {every}");
             m.drop_rules();
             m.set_rules(&text);
             stats::take();
             assert_eq!(m.read(&[m.cell("Closing", &[])])[0], want, "{what}");
             let s = stats::take();
-            let got = (s.kernel_series_uneven > 0, s.kernel_series_splits > 0, s.kernel_series_cells);
-            let wanted = match threads {
-                1 => (false, false, 0),
-                2 | 4 => (false, true, 3_000),
-                _ => (true, every == 700, 3_000),
-            };
-            assert_eq!(got, wanted, "{what}: {s:?}");
+            if threads == 12 {
+                assert!(times == 0 && s.kernel_series_uneven > 0 || s.kernel_series_uneven == times, "{what}: {s:?}");
+                assert_eq!(s.kernel_series_splits > 0, left, "{what}: {s:?}");
+            }
             // (An opening and a closing a leaf, and what a chunk goes back
-            // for: to the cut before, once a thread and series, or its limit.)
-            let most = if every == 12 { 6_000 + 24 * 2 * threads as u64 } else { 9_000 };
+            // for: to the cut before, once a series.)
+            let most = 2 * (items * periods) as u64 + 2 * (threads * items * every.min(periods / 4)) as u64;
             assert!(s.kernel_series_reads <= most, "{what}: {} of {most}", s.kernel_series_reads);
         }
     }
+}
+
+/// One series so long that a thread's even share of it is more than a
+/// kernel follows a chain down (8,192 steps of two cells): the threads that
+/// take what the even chunks left go on from what those worked out. (Each
+/// started from nothing at the first leaf left, a share down the chain:
+/// "recursive" on three and four threads, right on one, two and eight.)
+/// The same where a stretch of the periods lies after the others in the
+/// store's order.
+#[test]
+fn a_series_whose_shares_are_longer_than_a_kernel_goes_down_is_read() {
+    let _one = serial();
+    let _held = small_blocks_on_threads();
+    let m = Model::build(&Shape { density: 100, ..Shape::new(&IPM, 1, 33_000) }, Rules::Classic);
+    let step = "DIMIX('Period', !Period) - 1";
+    // Periods 11,001 to 11,599 come after the 8,001st, then the 8,002nd.
+    let moved = "IF(DIMIX('Period', !Period) = 8002, 11599, IF(DIMIX('Period', !Period) = 11001, 8001, \
+                 IF(DIMIX('Period', !Period) = 11600, 11000, DIMIX('Period', !Period) - 1)))";
+    let in_order: Vec<usize> = (0..33_000).collect();
+    let out_of_order: Vec<usize> =
+        (0..8_001).chain(11_000..11_599).chain(8_001..11_000).chain(11_599..33_000).collect();
+    for (step_by, order) in [(step, in_order), (moved, out_of_order)] {
+        let text = m.rule_text().replacen(step, step_by, 1);
+        let (mut want, mut balance) = (0.0, 0.0);
+        for p in order {
+            balance += m.expected(L { p, ..L::default() }, "Flow");
+            want += balance;
+        }
+        for threads in [1, 3, 4, 12] {
+            let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
+            m.drop_rules();
+            m.set_rules(&text);
+            assert_eq!(m.read(&[m.cell("Closing", &[])])[0], want, "{threads} threads, step {step_by}");
+        }
+    }
+}
+
+/// A chunk that stops part of the way leaves what it worked out as well:
+/// the 2,001st period comes 2,400 after the 2,000th here, further than a
+/// chunk of 9,000 periods on four threads goes down.
+#[test]
+fn what_a_chunk_worked_out_before_it_stopped_is_not_worked_out_again() {
+    let _one = serial();
+    let _held = small_blocks_on_threads();
+    let _threads = tuning::hold(&tuning::KERNEL_THREADS, 4);
+    let m = Model::build(&Shape { density: 100, ..Shape::new(&IPM, 1, 9_000) }, Rules::Classic);
+    let moved = "IF(DIMIX('Period', !Period) = 2001, 8400, IF(DIMIX('Period', !Period) = 6001, 2000, \
+                 IF(DIMIX('Period', !Period) = 8401, 6000, DIMIX('Period', !Period) - 1)))";
+    let text = m.rule_text().replacen("DIMIX('Period', !Period) - 1", moved, 1);
+    assert_ne!(text, m.rule_text());
+    let (mut want, mut balance) = (0.0, 0.0);
+    for p in (0..2_000).chain(6_000..8_400).chain(2_000..6_000).chain(8_400..9_000) {
+        balance += m.expected(L { p, ..L::default() }, "Flow");
+        want += balance;
+    }
+    m.drop_rules();
+    m.set_rules(&text);
+    stats::take();
+    assert_eq!(m.read(&[m.cell("Closing", &[])])[0], want);
+    let s = stats::take();
+    // (18,000 cells, and what the four chunks go down for nothing, 4,500
+    // each: not the first 2,000 periods a second time, 4,000 more.)
+    assert!(s.kernel_series_reads <= 38_000, "{} cells of 18000: {s:?}", s.kernel_series_reads);
 }
 
 /// Items the statements list are each a series of their own (they were one

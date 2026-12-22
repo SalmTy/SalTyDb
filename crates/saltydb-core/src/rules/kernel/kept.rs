@@ -65,7 +65,9 @@ impl Shards {
         self.0[Self::shard(k)].read().get(k)
     }
 
-    pub(in crate::rules) fn extend(&self, items: impl IntoIterator<Item = (CellKey, f64)>) {
+    /// Adds cells; how many were not there.
+    pub(in crate::rules) fn extend(&self, items: impl IntoIterator<Item = (CellKey, f64)>) -> usize {
+        let mut new = 0;
         let mut parts: [Vec<(CellKey, f64)>; KEPT_SHARDS] = std::array::from_fn(|_| Vec::new());
         for (k, v) in items {
             parts[Self::shard(&k)].push((k, v));
@@ -73,11 +75,14 @@ impl Shards {
         for (shard, part) in self.0.iter().zip(parts) {
             if !part.is_empty() {
                 let mut shard = shard.write();
+                let before = shard.len();
                 for (k, v) in part {
                     shard.insert(k, v);
                 }
+                new += shard.len() - before;
             }
         }
+        new
     }
 }
 

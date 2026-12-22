@@ -308,8 +308,7 @@ pub(super) struct KernelTables<'a> {
     /// snapshot), and only values final when worked out (`Kernel::leaf`
     /// keeps none that waited for a total or gave up).
     pub(super) run_chain: kept::Shards,
-    /// Room taken in `run_chain` (at most `run_chain_room`), and so
-    /// whether it holds any.
+    /// Room taken in `run_chain`, and so whether it holds any.
     pub(super) run_chain_len: std::sync::atomic::AtomicUsize,
     /// Cells `run_chain` may hold, 0 where kernels keep their chained
     /// cells to themselves (see `consolidate::share_chains`): the
@@ -1014,7 +1013,7 @@ pub(super) struct Kernels<'a> {
     pub(super) slice_totals: bool,
     /// Rule cells followed through other rule cells before a kernel gives
     /// up: `KERNEL_DEPTH`, fewer where long chains are left to others (see
-    /// `consolidate::short_chains`).
+    /// `consolidate::chunks_of_chains`).
     pub(super) most_depth: u32,
     /// Kernels of the same cubes as they are, for kernels of the cubes as
     /// they were: a total nothing was written under is taken from them
@@ -1051,6 +1050,18 @@ impl<'a> Kernels<'a> {
     /// Whether one of them gave up (a chain deeper than `most_depth`).
     pub(super) fn gave_up(&self) -> bool {
         self.kernels.iter().any(|k| k.gave_up.get())
+    }
+
+    /// The chained cells of the cube being consolidated these worked out,
+    /// for `KernelTables::take_over`: values final when they were, those of
+    /// kernels that gave up later included. None where they are left with
+    /// the cube, which the next kernels find them in (see `Drop`).
+    pub(super) fn hand_over(&self) -> CellMap<f64> {
+        let k = &self.kernels[0];
+        if k.kept.is_some() && !k.gave_up.get() && k.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
+            return CellMap::default();
+        }
+        k.chain.take()
     }
 
     /// Rule cells of the cube being consolidated worked out so far.
@@ -1226,6 +1237,15 @@ impl Drop for Kernel<'_> {
         {
             shared.chain.extend(chain.into_entries());
         }
+    }
+}
+
+impl KernelTables<'_> {
+    /// Chained cells that kernels handed over (`Kernels::hand_over`), for
+    /// the later ones of the consolidation to find (see `run_chain`).
+    pub(super) fn take_over(&self, chain: CellMap<f64>) {
+        let new = self.run_chain.extend(chain.into_entries());
+        self.run_chain_len.fetch_add(new, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
