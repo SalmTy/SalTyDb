@@ -489,11 +489,6 @@ fn leaves_no_chain_holds_are_not_split_by_series() {
     }
 }
 
-/// The settings that split small blocks between threads, and no other.
-fn small_blocks_on_threads() -> Vec<tuning::Held> {
-    Mode { min_cells: 1, parallel: 2, thread_cells: 8, ..Mode::DEFAULT }.hold()
-}
-
 /// Few series of more periods than a kernel follows a chain down
 /// (8,192 steps of two cells): their totals are the leaves' sums on any
 /// number of threads, and the threads do not work each other's cells out

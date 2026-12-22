@@ -104,6 +104,10 @@ pub mod stats {
         /// for each time), and only what is left split by series.
         pub kernel_series_splits: u64,
         pub kernel_series_uneven: u64,
+        /// Blocks of few long series whose even chunks' first slots were
+        /// tried, to see whether their chains are cut short (see
+        /// `consolidate::rounds`: `first_slots_depth`).
+        pub kernel_series_firsts: u64,
         /// Leaves of those blocks a chain can hold (the others are split
         /// in even chunks: see `consolidate::ChainPins`).
         pub kernel_series_cells: u64,

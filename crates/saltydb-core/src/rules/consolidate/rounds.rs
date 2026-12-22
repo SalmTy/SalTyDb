@@ -90,7 +90,9 @@ pub(in crate::rules) enum KernelSplit<'f> {
     /// values). Where one bucket would hold more than twice a thread's share
     /// (every chained slot of the block in few series), those slots in even
     /// chunks first, each a limited way down a chain (see
-    /// `chunks_of_chains`), and only the rest by series.
+    /// `chunks_of_chains`), and only the rest by series. The same where the
+    /// series are few and long and the first slot of every chunk shows
+    /// their chains cut short (see `first_slots_depth`).
     Series(&'f (dyn Fn(usize) -> Option<usize> + Sync)),
 }
 
@@ -165,6 +167,43 @@ fn chunk_depth(longest: usize, slots: usize, threads: usize) -> u32 {
     let per = slots.div_ceil(threads.max(1));
     let shared = longest as u64 * longest as u64 / slots.max(1) as u64;
     (2 * per as u64).min(shared).clamp(64, u64::from(KERNEL_DEPTH)) as u32
+}
+
+/// The slots of the longest series among `chained`, counted (a bucket of
+/// `series_buckets` may hold two).
+fn longest_series(chained: &[Chained]) -> usize {
+    let mut sizes: rustc_hash::FxHashMap<u32, usize> = rustc_hash::FxHashMap::default();
+    for &(hash, _) in chained {
+        *sizes.entry(hash).or_default() += 1;
+    }
+    sizes.into_values().max().unwrap_or(0)
+}
+
+/// The shortest chain worth trying the first slots of the chunks for (see
+/// `first_slots_depth`), in cells: a year of months.
+const FIRST_SLOTS_LEAST: u64 = 24;
+
+/// Whether series that are not too few (`too_few_series`) may still be
+/// few and long: the largest bucket, as if it were one series, at least
+/// `FIRST_SLOTS_LEAST` times as many slots as there are series of its
+/// length. (Many short series, 3,000 of 12 periods or 130 of 400, are not:
+/// nothing is counted or tried for them.)
+fn few_long_series(buckets: &[Vec<u32>], slots: usize) -> bool {
+    buckets.first().is_some_and(|b| b.len() as u64 * b.len() as u64 / slots.max(1) as u64 >= FIRST_SLOTS_LEAST)
+}
+
+/// How many cells down a chain the first slot of each even chunk of
+/// `slots` chained slots is tried, the longest series `longest` of them,
+/// to see whether stored values cut the chains short: a sixteenth of a
+/// chunk's slots (what a first slot out of reach costs its thread: 3% of
+/// its share. A quarter of a series down, one series of 3,000 periods on
+/// two threads cost half as much again), and no more than `chunk_depth`
+/// goes for several series. `None` under `FIRST_SLOTS_LEAST`: by series.
+fn first_slots_depth(longest: usize, slots: usize, threads: usize) -> Option<u32> {
+    let per = slots.div_ceil(threads.max(1)) as u64;
+    let shared = longest as u64 * longest as u64 / slots.max(1) as u64;
+    let depth = (per / 16).min(shared).min(u64::from(KERNEL_DEPTH));
+    (depth >= FIRST_SLOTS_LEAST).then_some(depth as u32)
 }
 
 /// Chained slots of too few series, in even chunks, one a thread, each as
@@ -351,8 +390,33 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                 // because the one before it was not done yet is a step from
                 // it now. Else the chains are long, and a thread takes one.)
                 let mut half = true;
-                while half && too_few_series(&buckets, chained.len(), threads) {
-                    let depth = chunk_depth(buckets[0].len(), chained.len(), threads);
+                // Series enough for the threads, but few and long: by series
+                // every thread walks every period from the first at once (and
+                // each works out what the rules need of a period, where the
+                // even chunks meet each period once), and two series fall to
+                // one thread. Where stored balances cut the chains short the
+                // even chunks do better (12 listed items of 4,000 periods cut
+                // every 12, twelve threads: 386 ms against 660): the first
+                // slot of each chunk says so, a short way down. All within
+                // reach: the chunks, that far down; else by series as before.
+                let mut short = None;
+                if !too_few_series(&buckets, chained.len(), threads) && few_long_series(&buckets, chained.len()) {
+                    if let Some(depth) = first_slots_depth(longest_series(&chained), chained.len(), threads) {
+                        let per = chained.len().div_ceil(threads);
+                        let firsts: Vec<Chained> = chained.iter().step_by(per).copied().collect();
+                        let (left, reads) = chunks_of_chains(tables, defer, &firsts, firsts.len(), depth, &one, slots);
+                        short = left.is_empty().then_some(depth);
+                        stats::bump(|s| {
+                            s.kernel_series_firsts += 1;
+                            s.kernel_series_reads += reads;
+                        });
+                    }
+                }
+                while half
+                    && !chained.is_empty()
+                    && (short.is_some() || too_few_series(&buckets, chained.len(), threads))
+                {
+                    let depth = short.unwrap_or_else(|| chunk_depth(buckets[0].len(), chained.len(), threads));
                     drop(std::mem::take(&mut buckets));
                     let (left, reads) = chunks_of_chains(tables, defer, &chained, threads, depth, &one, slots);
                     half = left.len() * 2 <= chained.len();
@@ -600,6 +664,67 @@ mod tests {
         assert_eq!(chunk_depth(70, 70, 12), 64);
         assert_eq!(chunk_depth(200_000, 200_000, 4), KERNEL_DEPTH);
         assert_eq!(chunk_depth(0, 0, 0), 64);
+    }
+
+    /// How far down the first slot of each chunk is tried: a sixteenth of a
+    /// chunk's slots, no further than going down every series pays (the
+    /// longest squared over the slots), not at all under a year of months
+    /// in cells, and what a kernel follows at most.
+    #[test]
+    fn the_first_slots_are_tried_a_sixteenth_of_a_chunk_down_at_most() {
+        // 12 series of 4,000 on 11 threads: 4,364 slots a chunk.
+        assert_eq!(first_slots_depth(4_000, 48_000, 11), Some(272));
+        // On 4 threads the series bound it: 4,000 squared over 48,000.
+        assert_eq!(first_slots_depth(4_000, 48_000, 4), Some(333));
+        assert_eq!(first_slots_depth(1_000, 12_000, 8), Some(83));
+        assert_eq!(first_slots_depth(1_000, 12_000, 12), Some(62));
+        // One series of 3,000 on two threads: 93 cells, not a quarter of it.
+        assert_eq!(first_slots_depth(3_000, 3_000, 2), Some(93));
+        // 40 series of 4,000: 100 cells, so chains cut every 100 periods
+        // (200 cells) stay by series.
+        assert_eq!(first_slots_depth(4_000, 160_000, 12), Some(100));
+        // The floor, from either bound.
+        assert_eq!(first_slots_depth(760, 24_000, 12), Some(24));
+        assert_eq!(first_slots_depth(750, 24_000, 12), None);
+        assert_eq!(first_slots_depth(4_000, 4_608, 12), Some(24));
+        assert_eq!(first_slots_depth(4_000, 4_596, 12), None);
+        // Many short series, and none.
+        assert_eq!(first_slots_depth(12, 36_000, 12), None);
+        assert_eq!(first_slots_depth(400, 52_000, 12), None);
+        assert_eq!(first_slots_depth(0, 0, 0), None);
+        assert_eq!(first_slots_depth(600_000, 600_000, 2), Some(KERNEL_DEPTH));
+    }
+
+    /// The longest series is counted by its hash, whatever bucket it shares
+    /// (two of twelve series in one bucket say twice its length), and few
+    /// long series are told from many short ones by the largest bucket.
+    #[test]
+    fn the_longest_series_is_counted_and_few_long_series_are_told() {
+        // Hashes 0..12 and 96 on 12 threads: 0 and 96 share a bucket.
+        let series = |n: u32, len: u32, hash: fn(u32) -> u32| -> Vec<Chained> {
+            (0..n * len).map(|i| (hash(i % n), i)).collect()
+        };
+        let chained = series(13, 1_000, |s| if s == 12 { 96 } else { s });
+        let buckets = series_buckets(&chained, 12);
+        assert_eq!((buckets.len(), buckets[0].len()), (12, 2_000));
+        assert_eq!(longest_series(&chained), 1_000);
+        assert!(!too_few_series(&buckets, chained.len(), 12));
+        assert!(few_long_series(&buckets, chained.len()));
+        // Series of unequal length: the longest.
+        let uneven: Vec<Chained> = (0..900).map(|i| (u32::from(i % 3 == 0), i)).collect();
+        assert_eq!(longest_series(&uneven), 600);
+        assert_eq!(longest_series(&[]), 0);
+        // 3,000 series of a year, 130 of 400 periods, 200 of 300: short.
+        for (n, len) in [(3_000, 12), (130, 400), (200, 300)] {
+            let chained = series(n, len, |s| s.wrapping_mul(0x9e37_79b9));
+            let buckets = series_buckets(&chained, 12);
+            assert!(!few_long_series(&buckets, chained.len()), "{n} series of {len}: {}", buckets[0].len());
+        }
+        // 24 slots of the largest bucket's square a slot: the least.
+        let buckets = vec![vec![0u32; 240]];
+        assert!(few_long_series(&buckets, 2_400));
+        assert!(!few_long_series(&buckets, 2_401));
+        assert!(!few_long_series(&[], 0));
     }
 
     /// A few series of one size (130 units of a balance carried forward,

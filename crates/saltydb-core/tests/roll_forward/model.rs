@@ -452,6 +452,11 @@ impl Model {
     }
 
     /// Writes a stored cell of any measure (the reference does not follow).
+    /// A stored cell to write (see `write_stored`; several in one go).
+    pub fn stored(&self, l: L, measure: &str, v: f64) -> CellWrite {
+        self.write_of(l, measure, v)
+    }
+
     pub fn write_stored(&mut self, l: L, measure: &str, v: f64) {
         let cell = self.write_of(l, measure, v);
         self.db.execute(vec![Op::WriteCells { cube: "Bal".into(), cells: vec![cell] }]).unwrap();
@@ -763,6 +768,11 @@ impl Mode {
             tuning::hold(&tuning::KEEP_GIVEN_CELLS, self.give_below),
         ]
     }
+}
+
+/// The settings that split small blocks between threads, and no other.
+pub fn small_blocks_on_threads() -> Vec<tuning::Held> {
+    Mode { min_cells: 1, parallel: 2, thread_cells: 8, ..Mode::DEFAULT }.hold()
 }
 
 /// The modes most checks run under: as the server runs, without kernels,
