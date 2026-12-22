@@ -2834,7 +2834,7 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         json!({ "Applied": true }),
         json!({ "CatalogAt": 3 }),
         json!({ "NotLeader": { "leader": null } }),
-        json!({ "CellsAt": { "cells": [[0], []], "positions": [] } }),
+        json!({ "CellsAt": { "cells": [[{ "$bytes": [0] }], []], "positions": [] } }),
     ];
     for ask in &errors {
         let answer = raw.ask(ask);
