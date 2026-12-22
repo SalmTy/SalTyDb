@@ -1565,6 +1565,16 @@ pub(crate) fn snapshot_catalog_lsn(manifest: &Path) -> Result<u64> {
     if &magic[..8] != MAGIC {
         return Err(Error::Stored("not an image".into()));
     }
+    // (Before anything of it is read: the header of an image of another
+    // format was decoded here, and the snapshot's parts were taken into
+    // the data folder as run files before the image was refused.)
+    let version = u32::from_le_bytes(magic[8..12].try_into().unwrap());
+    if version != VERSION {
+        return Err(Error::Stored(format!(
+            "snapshot {}: its image is of format {version} and this version reads format {VERSION}: the node that sent it runs another version, and nothing of the snapshot is taken",
+            manifest.display()
+        )));
+    }
     let (kind, buf) = read_frame(&mut r)?;
     if kind != HEADER {
         return Err(Error::Stored("image: no header".into()));

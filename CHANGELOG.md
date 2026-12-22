@@ -26,6 +26,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Fixed
 
+- Clusters: a shard's snapshot whose image is of another format than this version reads is refused before anything of it is read or taken. The format was looked at last: the header of the image was decoded, and every part of the snapshot was taken into the node's data folder as a run file, before the image was refused, and the files of the refused snapshot stayed in the folder until a checkpoint. The format is looked at first, and the data folder holds the files it held. The refusal says that the node that sent the snapshot runs another version; it told the operator to make the data folder again. Nodes of one version send each other no image of another format (the consensus folder's format and the wire version change with the image's): found by giving this version a snapshot whose image says format 13. A snapshot that is refused, for this or because it is damaged, still stops the node's member of that group until the server is restarted, as before; [storage and recovery](docs/storage-and-recovery.md) says so now.
 - Rules: a reference that names a dimension twice (`['base', 'units']`, the last is read) over a large cube gave a wrong total: the element's place was put into the listing once for each naming, so another element was listed, or the next dimension's. The place is put in once.
 - Rules: the same reference, where the listing is made from merged runs, takes the dimension's elements once, not once for each naming.
 

@@ -164,6 +164,15 @@ maps them as the runs of its stores, and keeps the manifest and the parts as its
 snapshot; nothing holds a whole snapshot in memory. It then continues its database log after the snapshot position and writes a
 database checkpoint (which refers to the same run files), so the installed state is durable.
 
+A snapshot whose image is of another format than this version reads is refused before anything
+of it is read or taken: the format is looked at first, and no part of the snapshot is put into
+the data folder. A snapshot that is refused, for its format or because it is damaged, is not
+installed, and the node's member of that group then stops until the server is restarted.
+Meanwhile the node answers from what it holds (for the catalog, the catalog it had), and its
+status shows the group's applied index behind its last log index. Nodes of one version send each
+other no image of another format: the consensus folder's format and the wire version change with
+the image's.
+
 A shard's snapshot records the catalog position of the node it was taken on, and a replica
 installs it once its own catalog has reached that position, as a shard's log entry waits for
 the catalog position it was validated against: the snapshot's cubes are taken by name and
