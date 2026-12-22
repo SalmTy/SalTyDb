@@ -571,7 +571,7 @@ struct Work {
     query: Option<String>,
     content_type: Option<String>,
     body: axum::body::Bytes,
-    /// A document's content, received into a file (see `contents::upload_file`).
+    /// A document's content, received into a file (see `contents::prepare_upload`).
     upload: Option<Upload>,
     /// The body's share of what its user's bodies may hold together, kept
     /// for as long as the request is (see `bodies`).
@@ -619,7 +619,7 @@ impl Work {
         let function = format!("{} /api/v1/{}", self.method, self.resource.trim_start_matches('/'));
         let registration =
             self.registry.threads.register(self.hosted.db.name(), "User", &self.identity.user, function, session);
-        let previous = saltydb_core::cancel::install(Some(registration.info.token.clone()));
+        let token = saltydb_core::cancel::installed(Some(registration.info.token.clone()));
         // (One user's requests beyond their share wait here, before they
         // take a core or memory.)
         let users = self.registry.users.clone();
@@ -635,7 +635,7 @@ impl Work {
         let (threads, user) = (self.registry.threads.clone(), self.identity.user.clone());
         let database = self.hosted.db.name().to_string();
         let mut reply = self.run_registered();
-        saltydb_core::cancel::install(previous);
+        drop(token);
         // A streamed body is written after this, on a thread of its own:
         // listed in `Threads` while it is, and ended by a cancellation
         // (architecture A4).
@@ -645,10 +645,8 @@ impl Work {
             reply.body = crate::rest::Body::Stream(Arc::new(move |w| {
                 let registration = threads.register(&database, "User", &user, writing.clone(), session);
                 let token = registration.info.token.clone();
-                let previous = saltydb_core::cancel::install(Some(token.clone()));
-                let result = f(&mut Cancellable { inner: w, token });
-                saltydb_core::cancel::install(previous);
-                result
+                let _token = saltydb_core::cancel::installed(Some(token.clone()));
+                f(&mut Cancellable { inner: w, token })
             }));
         }
         reply

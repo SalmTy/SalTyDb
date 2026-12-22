@@ -205,8 +205,8 @@ same transaction, which edits the transaction's copy in place.
 The rule for this section: hardware-specific code goes in only where it is an obvious win,
 meaning a measured difference of at least five standard errors that is also large for whole
 queries, weighed against what it costs to keep. Everything here was measured on this code
-(release, 12 cores; `scan_parts` and `decode_kernels` in `store.rs` repeat the measurements
-and print means, standard deviations and standard errors), after a survey of what other
+(release, 12 cores; `scan_parts` in `saltydb-store`'s `store/tests.rs` repeats the measurements of scanning
+and prints means, standard deviations and standard errors), after a survey of what other
 engines publish.
 
 **What the compiler does on its own.** The release build targets baseline x86-64 (SSE2). The

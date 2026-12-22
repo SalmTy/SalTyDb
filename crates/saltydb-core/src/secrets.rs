@@ -172,9 +172,11 @@ pub fn read_first_line(path: &Path) -> Result<String> {
     Ok(text.lines().next().unwrap_or_default().trim_end_matches(['\r', '\n']).to_string())
 }
 
-/// Writes a new file only its owner reads (on Unix, mode 600; on Windows
-/// the folder's permissions apply): a key, a sealed file.
-pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+/// Makes a new file only its owner reads (on Unix, mode 600; on Windows
+/// the folder's permissions apply): a key, a sealed file. A file already
+/// there is not written over (see `fsutil::write_private` for a file
+/// replaced whole).
+pub fn create_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

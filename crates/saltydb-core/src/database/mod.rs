@@ -352,10 +352,7 @@ impl ReadPin {
 
     /// Runs `f` with this pin in force on the current thread.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        let previous = READ_PIN.with(|p| p.borrow_mut().replace(self.clone()));
-        let r = f();
-        READ_PIN.with(|p| *p.borrow_mut() = previous);
-        r
+        crate::scoped_ref(&READ_PIN, Some(self.clone()), f)
     }
 }
 

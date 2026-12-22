@@ -94,6 +94,52 @@ struct WrittenBatch<'a> {
     requests: Option<&'a serde_json::value::RawValue>,
 }
 
+/// A request of a well-formed batch: [`Written`] with its id, method and
+/// address the text they are (borrowed where they need no unescaping).
+#[derive(serde::Deserialize)]
+struct Plain<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow)]
+    url: Cow<'a, str>,
+    #[serde(borrow, default)]
+    body: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, rename = "dependsOn", deserialize_with = "present")]
+    depends_on: Option<Value>,
+    #[serde(default, rename = "atomicityGroup")]
+    group: Option<Value>,
+    #[serde(default)]
+    headers: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct PlainBatch<'a> {
+    #[serde(borrow)]
+    requests: Vec<Object<Plain<'a>>>,
+}
+
+/// What is read only from a JSON object (serde reads a struct from a list
+/// too, which a batch is not written as).
+struct Object<T>(T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Of<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Of<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Of(std::marker::PhantomData))
+    }
+}
+
 /// (A `null` is something written: told apart from nothing.)
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     <Value as serde::Deserialize>::deserialize(d).map(Some)
@@ -105,6 +151,22 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 /// refuses the batch before any request is run. A refused batch that is no
 /// JSON is answered with where it goes wrong.
 fn requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'_>>, Reply> {
+    // A well-formed batch is read in one pass; anything else (or a request
+    // refused) is read again the way that says what is wrong with it.
+    if let Ok(Object(batch)) = serde_json::from_slice::<Object<PlainBatch<'_>>>(body) {
+        if batch.requests.len() <= max_requests {
+            let subs: Result<Vec<Sub<'_>>, Reply> = batch
+                .requests
+                .into_iter()
+                .map(|Object(r)| {
+                    sub(r.id.into_owned(), &r.method, r.url.into_owned(), r.body, [r.depends_on, r.group, r.headers])
+                })
+                .collect();
+            if let Ok(subs) = subs {
+                return Ok(subs);
+            }
+        }
+    }
     read_requests(body, max_requests).map_err(|refused| match serde_json::from_slice::<Value>(body) {
         Err(e) => crate::rest::invalid_json(e),
         Ok(_) => refused,
@@ -116,6 +178,8 @@ fn requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'_>>, Reply> {
 /// number past what one holds, a nesting too deep) refuses the batch; and
 /// a part a request or the batch writes twice refuses it (strict JSON).
 fn read_requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'_>>, Reply> {
+    #[cfg(test)]
+    SLOW_READS.with(|n| n.set(n.get() + 1));
     let no_list = || bad("A $batch request needs a 'requests' list.");
     let twice = || bad("A part of a $batch request is written twice.");
     let needs = || bad("Each request of a $batch needs an id, a method and a url.");
@@ -147,29 +211,48 @@ fn read_requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'_>>, Reply
             else {
                 return Err(needs());
             };
-            let method = method.to_ascii_uppercase();
-            if !METHODS.contains(&method.as_str()) {
-                return Err(bad("The method of a request in a $batch is DELETE, GET, PATCH, POST or PUT."));
-            }
-            let body: Cow<'_, [u8]> = match written.body {
-                None => Cow::Borrowed(&[][..]),
-                Some(raw) if raw.get() == "null" => Cow::Borrowed(&[][..]),
-                Some(raw) if raw.get().starts_with('"') => Cow::Owned(
-                    serde_json::from_str::<String>(raw.get()).map_err(crate::rest::invalid_json)?.into_bytes(),
-                ),
-                Some(raw) => {
-                    serde_json::from_str::<Value>(raw.get()).map_err(crate::rest::invalid_json)?;
-                    Cow::Borrowed(raw.get().as_bytes())
-                }
-            };
-            let Some((depends_on, group, conditions)) =
-                written_beside(written.depends_on.as_ref(), written.group.as_ref(), written.headers.as_ref())
-            else {
-                return Err(bad("'dependsOn' is a list of request ids."));
-            };
-            Ok(Sub { id, method, url, body, depends_on, group, conditions })
+            sub(id, &method, url, written.body, [written.depends_on, written.group, written.headers])
         })
         .collect()
+}
+
+/// A request of a batch from what it has written: its method checked, its
+/// body read once (and let go of: a body its request could not read
+/// refuses the batch before anything is run), and what it says beside
+/// (`dependsOn`, `atomicityGroup`, `headers`).
+fn sub<'a>(
+    id: String,
+    method: &str,
+    url: String,
+    body: Option<&'a serde_json::value::RawValue>,
+    [depends_on, group, headers]: [Option<Value>; 3],
+) -> Result<Sub<'a>, Reply> {
+    let method = method.to_ascii_uppercase();
+    if !METHODS.contains(&method.as_str()) {
+        return Err(bad("The method of a request in a $batch is DELETE, GET, PATCH, POST or PUT."));
+    }
+    let body: Cow<'_, [u8]> = match body {
+        None => Cow::Borrowed(&[][..]),
+        Some(raw) if raw.get() == "null" => Cow::Borrowed(&[][..]),
+        Some(raw) if raw.get().starts_with('"') => {
+            Cow::Owned(serde_json::from_str::<String>(raw.get()).map_err(crate::rest::invalid_json)?.into_bytes())
+        }
+        Some(raw) => {
+            serde_json::from_str::<Value>(raw.get()).map_err(crate::rest::invalid_json)?;
+            Cow::Borrowed(raw.get().as_bytes())
+        }
+    };
+    let Some((depends_on, group, conditions)) = written_beside(depends_on.as_ref(), group.as_ref(), headers.as_ref())
+    else {
+        return Err(bad("'dependsOn' is a list of request ids."));
+    };
+    Ok(Sub { id, method, url, body, depends_on, group, conditions })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many batches were read the way that says what is wrong.
+    static SLOW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn bad(msg: impl Into<String>) -> Reply {
@@ -760,6 +843,9 @@ mod intake_tests {
         ], "other": true}"#
         );
         let got = requests(text.as_bytes(), 10).ok().expect("well formed");
+        // (In one pass: the payload read three times over, the batch of a
+        // well-formed ten thousand cell updates took half as long again.)
+        assert_eq!(SLOW_READS.with(std::cell::Cell::get), 0, "a well-formed batch is read in one pass");
         let ids: Vec<_> = got.iter().map(|s| (s.id.as_str(), s.method.as_str(), s.group.as_deref())).collect();
         assert_eq!(
             ids,
@@ -784,6 +870,15 @@ mod intake_tests {
         let within = |b: &[u8]| text.as_bytes().as_ptr_range().contains(&b.as_ptr());
         assert!(within(&got[0].body) && within(&got[4].body));
         assert!(matches!(got[0].body, Cow::Borrowed(_)));
+        // The one pass a well-formed batch is read in reads it as the
+        // reading that says what is wrong does.
+        let slow = read_requests(text.as_bytes(), 10).ok().expect("well formed");
+        let parts = |subs: &[Sub<'_>]| -> Vec<String> {
+            subs.iter()
+                .map(|s| format!("{} {} {} {:?} {:?} {:?}", s.id, s.method, s.url, s.body, s.depends_on, s.group))
+                .collect()
+        };
+        assert_eq!(parts(&got), parts(&slow));
     }
 
     /// What is wrong with a refused batch is said before a request is run:
@@ -812,6 +907,10 @@ mod intake_tests {
             (r#"{"requests": [{"method": "GET", "url": "u"}]}"#, needs),
             (r#"{"requests": [{"id": 1, "method": "GET", "url": "u"}]}"#, needs),
             (r#"{"requests": [1]}"#, needs),
+            // (A request or a batch written as a list, as serde would read
+            // a struct, is none.)
+            (r#"{"requests": [["1", "GET", "u"]]}"#, needs),
+            (r#"[[["1", "GET", "u"]]]"#, list),
             (
                 r#"{"requests": [{"id": "1", "method": "TRACE", "url": "u"}]}"#,
                 "The method of a request in a $batch is DELETE, GET, PATCH, POST or PUT.",
@@ -839,6 +938,34 @@ mod intake_tests {
             let reply = requests(text.as_bytes(), 2).err().unwrap_or_else(|| panic!("{text}"));
             let Body::Json(v) = &reply.body else { panic!("{text}") };
             assert_eq!((reply.status, v["error"]["message"].as_str()), (400, Some(said)), "{text}");
+        }
+    }
+
+    /// How long ten thousand cell updates take to read as a batch, in the
+    /// one pass and in the reading that says what is wrong
+    /// (`--ignored --nocapture`, a release build).
+    #[test]
+    #[ignore]
+    fn batch_intake_times() {
+        let one = r#"{"id": "~", "method": "POST", "url": "Cubes('Sales')/Update", "body": {"Cells": [{"Tuple@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('North')", "Dimensions('Month')/Hierarchies('Month')/Elements('Jan')"]}], "Value": 12.5}}"#;
+        let text = format!(
+            r#"{{"requests": [{}]}}"#,
+            (0..10_000).map(|i| one.replace('~', &i.to_string())).collect::<Vec<_>>().join(",")
+        );
+        let best = |f: &dyn Fn() -> usize| {
+            (0..9)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    assert_eq!(f(), 10_000);
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        for _ in 0..3 {
+            let one_pass = best(&|| requests(text.as_bytes(), 100_000).ok().unwrap().len());
+            let told = best(&|| read_requests(text.as_bytes(), 100_000).ok().unwrap().len());
+            println!("{} MB: one pass {one_pass:?}, the reading that says what is wrong {told:?}", text.len() >> 20);
         }
     }
 }

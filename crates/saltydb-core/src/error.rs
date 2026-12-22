@@ -236,17 +236,61 @@ impl Denial {
 /// from what it reads).
 type Kind = &'static str;
 
-/// A kind of object read from another node: the same `&'static str` for
-/// the same text, each text kept once (the kinds are few, and the
-/// connections they come over are of the cluster's own nodes).
+/// A kind of object read from another node: the engine's own kinds as
+/// they are, any other kept once (the same `&'static str` for the same
+/// text) while few and short, and `Object` past that. What is read before
+/// a peer has proven itself comes here too, so what is kept is bounded:
+/// at most `KEPT` texts of `LONGEST` bytes.
 fn kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<&'static str, D::Error> {
+    const KNOWN: &[&str] = &[
+        "Alias",
+        "Annotation",
+        "ApplicationContextFacet",
+        "Cellset",
+        "Chore",
+        "ChoreTask",
+        "Cube",
+        "Database",
+        "Dimension",
+        "Drillthrough",
+        "Edge",
+        "Element",
+        "ElementAttribute",
+        "ErrorLogFile",
+        "Group",
+        "Hierarchy",
+        "Level",
+        "Member",
+        "Node",
+        "Process",
+        "ProcessDebugContext",
+        "ProcessDebugContextBreakpoint",
+        "Property",
+        "Reservation",
+        "Sandbox",
+        "Session",
+        "Subset",
+        "Thread",
+        "Token",
+        "Tuple",
+        "User",
+        "View",
+    ];
+    const KEPT: usize = 64;
+    const LONGEST: usize = 64;
     static KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let text = String::deserialize(d)?;
+    let text = std::borrow::Cow::<str>::deserialize(d)?;
+    if let Some(k) = KNOWN.iter().find(|k| **k == text) {
+        return Ok(k);
+    }
     let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(k) = kinds.iter().find(|k| **k == text) {
         return Ok(k);
     }
-    let k: &'static str = Box::leak(text.into_boxed_str());
+    if kinds.len() >= KEPT || text.len() > LONGEST {
+        return Ok("Object");
+    }
+    let k: &'static str = Box::leak(text.into_owned().into_boxed_str());
     kinds.push(k);
     Ok(k)
 }
@@ -410,6 +454,32 @@ mod tests {
         let back: Error =
             serde_json::from_str(&serde_json::to_string(&Error::not_found("Token", "t1")).unwrap()).unwrap();
         assert!(matches!(back, Error::NotFound { kind: "Token", .. }), "{back:?}");
+    }
+
+    /// Kinds of object read from another node are kept within bounds: a
+    /// long or a thousandth unknown kind is read as `Object` (a peer that
+    /// sent a new kind in every error kept every text for good, and each
+    /// lookup searched them all).
+    #[test]
+    fn unknown_kinds_from_another_node_are_bounded() {
+        let read = |kind: &str| -> &'static str {
+            let json = format!(r#"{{"NotFound":{{"kind":{kind:?},"name":"x"}}}}"#);
+            match serde_json::from_str::<Error>(&json).unwrap() {
+                Error::NotFound { kind, .. } => kind,
+                e => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(read("Cube"), "Cube");
+        assert_eq!(read(&"k".repeat(65)), "Object");
+        let first = read("Gadget");
+        assert_eq!(first, "Gadget");
+        assert!(std::ptr::eq(first, read("Gadget")));
+        let mut last = "";
+        for i in 0..1000 {
+            last = read(&format!("Kind{i}"));
+        }
+        assert_eq!(last, "Object");
+        assert_eq!(read("Element"), "Element");
     }
 
     #[test]

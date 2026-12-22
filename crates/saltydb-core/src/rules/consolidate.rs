@@ -345,12 +345,7 @@ pub(super) fn consolidate_many_inner(
                 });
             }
         }
-        let values = {
-            SPLITTING.with(|s| s.set(true));
-            let values = consolidate_many(model, cube, compiled, dims, &parts);
-            SPLITTING.with(|s| s.set(false));
-            values?
-        };
+        let values = crate::scoped(&SPLITTING, true, || consolidate_many(model, cube, compiled, dims, &parts))?;
         for (i, ps) in &splits {
             let mut sum = crate::value::Sum::default();
             for (c, w) in ps {

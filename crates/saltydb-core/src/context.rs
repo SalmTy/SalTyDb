@@ -54,15 +54,13 @@ impl Carried {
             }),
             None => crate::rules::hopped(hop, f),
         };
-        let previous = crate::cancel::install(token);
-        let out = crate::audit::acting_as(user, || {
+        let _token = crate::cancel::installed(token);
+        crate::audit::acting_as(user, || {
             crate::cube::reading_at(read_at, || match pin {
                 Some(pin) => pin.run(f),
                 None => f(),
             })
-        });
-        crate::cancel::install(previous);
-        out
+        })
     }
 }
 
@@ -87,6 +85,38 @@ mod tests {
             assert!(cancelled);
             assert_eq!(user.as_deref(), Some("rowan"));
             assert!(crate::cancel::current().is_none() && crate::audit::acting().is_none());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Work that panics on a thread that goes on (a pool's worker catches
+    /// it) leaves the thread as it was: no token, user, pin or snapshot of
+    /// that work stays on it for the next (its writes logged for the user
+    /// before, its reads at a snapshot it held for good).
+    #[test]
+    fn work_that_panics_gives_the_thread_back() {
+        let carried = Carried {
+            token: Some(crate::cancel::Token::default()),
+            read_at: vec![(0, 7, None)],
+            pin: Some(crate::ReadPin::default()),
+            user: Some("rowan".into()),
+            hop: crate::rules::hop_from_here(),
+            router: None,
+        };
+        std::thread::spawn(move || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                carried.run(|| {
+                    assert!(crate::audit::acting().is_some() && crate::ReadPin::current().is_some());
+                    assert_eq!(crate::cube::snapshot_entries().len(), 1);
+                    panic!("the work fails")
+                })
+            }));
+            assert!(panicked.is_err());
+            assert!(crate::cancel::current().is_none(), "the token stayed");
+            assert!(crate::audit::acting().is_none(), "the user stayed");
+            assert!(crate::ReadPin::current().is_none(), "the pin stayed");
+            assert!(crate::cube::snapshot_entries().is_empty(), "the snapshot stayed");
         })
         .join()
         .unwrap();

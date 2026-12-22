@@ -163,6 +163,41 @@ pub fn scoped<T: Copy + 'static, R>(
     f()
 }
 
+/// A thread-local value held in a `RefCell` set for a scope, as [`Scoped`]
+/// is for a `Cell`: the value it had before is put back when this is
+/// dropped, also when the scope unwinds from a panic (a worker thread that
+/// caught one goes on with what it held before the job, not the job's).
+pub struct ScopedRef<T: 'static> {
+    key: &'static std::thread::LocalKey<std::cell::RefCell<T>>,
+    before: Option<T>,
+}
+
+impl<T: 'static> ScopedRef<T> {
+    /// Sets `key` to `value` until the guard is dropped.
+    pub fn set(key: &'static std::thread::LocalKey<std::cell::RefCell<T>>, value: T) -> Self {
+        ScopedRef { key, before: Some(key.with(|c| c.replace(value))) }
+    }
+}
+
+impl<T: 'static> Drop for ScopedRef<T> {
+    fn drop(&mut self) {
+        if let Some(before) = self.before.take() {
+            // (Not at all while the thread's locals are being torn down.)
+            let _ = self.key.try_with(|c| *c.borrow_mut() = before);
+        }
+    }
+}
+
+/// Runs `f` with `key` set to `value` (put back after, also on a panic).
+pub fn scoped_ref<T: 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::RefCell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _scope = ScopedRef::set(key, value);
+    f()
+}
+
 pub use checkpoint::{snapshot_files, snapshot_stream_manifest, snapshot_stream_parts, SNAPSHOT_STREAM_HEAD};
 pub use config::{
     ClusterMembership, ClusterRole, DatabaseConfig, HostSettings, MemberNode, SecurityRules, ShardingConfig,

@@ -72,8 +72,11 @@ fn write_file<T, E: From<io::Error>>(
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     if private {
+        // (Made anew: a file left beside it by a stop keeps the mode it
+        // was made with, which a mode given here would not change.)
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        let _ = std::fs::remove_file(&tmp);
+        options.create_new(true).mode(0o600);
     }
     #[cfg(not(unix))]
     let _ = private;
@@ -146,6 +149,15 @@ mod tests {
         });
         assert!(failed.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        // (Beside it, a file of another's mode a stop left.)
+        let mut beside = path.as_os_str().to_os_string();
+        beside.push(".tmp");
+        std::fs::write(&beside, b"left").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         write_private(&path, b"private").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"private");
         #[cfg(unix)]

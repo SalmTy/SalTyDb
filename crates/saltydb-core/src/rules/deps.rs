@@ -464,12 +464,17 @@ fn any_clock(model: &Model, cube: &Cube) -> bool {
     memo(&ANY_CLOCK, rules_key(model, cube), || model.rules.values().any(|r| names_the_clock(&r.text)))
 }
 
-/// Whether a text calls `NOW`, `TODAY` or `TIME` (in any case, a word
+/// The functions of the clock: what a rule calling one of them reads
+/// changes as time passes (its totals are not kept). One list for the
+/// compiled rules and for the scan of their texts.
+pub(super) const CLOCK_FUNCTIONS: [&str; 3] = ["NOW", "TODAY", "TIME"];
+
+/// Whether a text calls one of [`CLOCK_FUNCTIONS`] (in any case, a word
 /// of its own followed by `(`) anywhere.
 fn names_the_clock(text: &str) -> bool {
     let b = text.as_bytes();
     let part = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    for word in [&b"NOW"[..], b"TODAY", b"TIME"] {
+    for word in CLOCK_FUNCTIONS.map(str::as_bytes) {
         let mut at = 0;
         while at + word.len() <= b.len() {
             let found = b[at..at + word.len()].eq_ignore_ascii_case(word)

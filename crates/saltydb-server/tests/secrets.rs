@@ -54,7 +54,7 @@ fn secrets_are_sealed_with_the_servers_key() {
     let keys = dir.path().join("keys");
     std::fs::create_dir_all(&keys).unwrap();
     let key = keys.join("secret.key");
-    secrets::write_private(&key, &secrets::new_key_text(cfg!(windows)).unwrap()).unwrap();
+    secrets::create_private(&key, &secrets::new_key_text(cfg!(windows)).unwrap()).unwrap();
 
     // A key in the data folder: refused.
     std::fs::create_dir_all(&data).unwrap();

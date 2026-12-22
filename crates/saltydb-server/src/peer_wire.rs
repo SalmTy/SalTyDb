@@ -288,31 +288,12 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
 /// come back without a file the run had reported written (a node's
 /// certificate kept and its authority's key gone).
 fn write_whole(path: &std::path::Path, text: &str, private: bool) -> std::io::Result<()> {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
-    let beside = path.with_file_name(name);
-    let _ = std::fs::remove_file(&beside);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if private { 0o600 } else { 0o644 });
+    if private {
+        saltydb_core::fsutil::write_private(path, text.as_bytes())?;
+    } else {
+        saltydb_core::fsutil::write_durably(path, None, |w| w.write_all(text.as_bytes()))?;
     }
-    #[cfg(not(unix))]
-    let _ = private;
-    let written = (|| {
-        let mut f = options.open(&beside)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&beside, path)?;
-        sync_folder(path.parent().unwrap_or(std::path::Path::new(".")))
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&beside);
-    }
-    written
+    sync_folder(path.parent().unwrap_or(std::path::Path::new(".")))
 }
 
 #[cfg(test)]

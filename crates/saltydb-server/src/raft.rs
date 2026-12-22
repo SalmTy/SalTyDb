@@ -695,8 +695,10 @@ const FORMAT_FILE: &str = "format";
 const FORMAT: u32 = 5;
 
 /// Refuses a group's folder written in another format, and marks a new
-/// (empty) one with this version's. A folder that holds anything and no
-/// mark is of the version before the mark.
+/// one with this version's. A folder that holds state (a file of the log's
+/// that is not empty) and no mark is of the version before the mark;
+/// anything else in it (a mark's write cut short by a crash, a file the
+/// system put there) is no state.
 fn check_format(dir: &Path) -> std::io::Result<()> {
     let mark = dir.join(FORMAT_FILE);
     let found = match std::fs::read_to_string(&mark) {
@@ -707,7 +709,10 @@ fn check_format(dir: &Path) -> std::io::Result<()> {
     if found == Some(FORMAT) {
         return Ok(());
     }
-    if found.is_some() || std::fs::read_dir(dir)?.next().is_some() {
+    let holds_state = [LOG_FILE, VOTE_FILE, PURGED_FILE, MEMBERSHIP_FILE, SNAPSHOT_META]
+        .iter()
+        .any(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() > 0));
+    if found.is_some() || holds_state {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1804,12 +1809,15 @@ mod tests {
             std::fs::write(dir.path().join(FORMAT_FILE), format!("{was}\n")).unwrap();
             refused(dir.path(), &was.to_string());
         }
-        // An unmarked folder that holds anything, an empty log file even, is
-        // refused; an empty one is taken and marked.
+        // An unmarked folder that holds state is refused; one that holds
+        // none (an empty log file, the mark's own write cut short by a
+        // crash, a file the system put there) is taken and marked.
         let fresh = tempfile::tempdir().unwrap();
-        std::fs::write(fresh.path().join(LOG_FILE), b"").unwrap();
+        std::fs::write(fresh.path().join(LOG_FILE), b"x").unwrap();
         refused(fresh.path(), "1");
-        std::fs::remove_file(fresh.path().join(LOG_FILE)).unwrap();
+        std::fs::write(fresh.path().join(LOG_FILE), b"").unwrap();
+        std::fs::write(fresh.path().join(format!("{FORMAT_FILE}.tmp")), b"").unwrap();
+        std::fs::write(fresh.path().join("desktop.ini"), b"[x]").unwrap();
         drop(LogStore::open(fresh.path(), SyncMode::Never).unwrap());
         assert!(fresh.path().join(FORMAT_FILE).exists());
     }

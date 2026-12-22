@@ -550,10 +550,7 @@ thread_local! {
 
 /// Runs `f` with this thread's changes recorded for `user`.
 pub fn act_as<T>(user: &str, f: impl FnOnce() -> T) -> T {
-    let prev = ACTOR.with(|a| a.replace(Some(user.to_string())));
-    let out = f();
-    ACTOR.with(|a| *a.borrow_mut() = prev);
-    out
+    crate::scoped_ref(&ACTOR, Some(user.to_string()), f)
 }
 
 /// The user this thread acts for, if it was told (`act_as`).

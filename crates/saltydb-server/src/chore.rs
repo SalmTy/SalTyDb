@@ -272,9 +272,10 @@ pub fn spawn_scheduler(
                 if stopping.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                let previous = saltydb_core::cancel::install(Some(registration.info.token.clone()));
-                let result = run(&db, &logs, &chore, "Admin", true, None);
-                saltydb_core::cancel::install(previous);
+                let result = {
+                    let _token = saltydb_core::cancel::installed(Some(registration.info.token.clone()));
+                    run(&db, &logs, &chore, "Admin", true, None)
+                };
                 drop(registration);
                 if let Err(e) = result {
                     tracing::error!(chore = %chore.name, status = e.status, "scheduled chore failed");

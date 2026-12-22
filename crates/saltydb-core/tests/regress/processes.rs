@@ -127,6 +127,45 @@ fn no_function_changes_security_without_the_right() {
     }
 }
 
+/// The refusal holds after a commit in the run's middle (the transaction
+/// that goes on is as closed as the one that ended), whatever spelling
+/// the name is given in (names resolve with case and spaces ignored), and
+/// for the hierarchies and attributes of the users (an alias is a name a
+/// user signs in by).
+#[test]
+fn security_stays_closed_after_a_commit_and_under_any_spelling() {
+    let db = small();
+    let mut p = prolog("AddClient('eve'); AddGroup('Gang');");
+    p.epilog = "AssignClientToGroup('eve', 'Gang');".into();
+    p.has_security_access = true;
+    let o = execute_definition(&db.db, &p, &[], &env(db.dir.path())).unwrap();
+    assert_eq!(o.status, Status::CompletedSuccessfully, "{:?}", lines(&o));
+    let groups = || saltydb_core::security::Principal::for_user(&db.model(), "eve").map(|p| p.groups);
+    let e = ti::Env { security_access: false, ..env(db.dir.path()) };
+    for code in [
+        "ProcessCommit; CellPutS('ADMIN', '}ClientGroups', 'eve', 'ADMIN');",
+        "ProcessCommit; CubeDestroy('}ClientGroups');",
+        "ProcessCommit; CubeClearData('}ClientGroups');",
+        "CubeDestroy('}Client Groups');",
+        "CubeClearData('} client groups');",
+        "CellPutS('ADMIN', '}Client Groups', 'eve', 'ADMIN');",
+        "DimensionElementDeleteDirect('} Groups', 'Gang');",
+        "CubeRuleDestroy('}Client Groups');",
+        "CubeCreate('} CellSecurity_C', 'A', 'M');",
+        "AttrInsert('}Clients', '', 'Nick', 'A');",
+        "DimensionElementInsert('}Clients', '', 'mallory', 'N');",
+    ] {
+        let o = execute_definition(&db.db, &prolog(code), &[], &e).unwrap();
+        assert_ne!(o.status, Status::CompletedSuccessfully, "{code}: {:?}", lines(&o));
+        assert!(lines(&o).iter().any(|l| l.contains("HasSecurityAccess")), "{code}: {:?}", lines(&o));
+        assert_eq!(groups(), Some(vec!["Gang".to_string()]), "{code}");
+    }
+    let m = db.model();
+    assert!(m.cube("}ClientGroups").is_ok());
+    assert!(m.cube("}CellSecurity_C").is_err());
+    assert!(m.dimension("}Clients").unwrap().lookup_default("mallory").is_none());
+}
+
 /// A process that calls itself stops at the depth allowed, without taking
 /// the server's stack.
 #[test]

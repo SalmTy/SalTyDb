@@ -162,31 +162,47 @@ pub fn is_builtin_group(name: &str) -> bool {
 }
 
 /// Whether a control cube holds the security model: memberships, users'
-/// properties, and the rights of groups on objects, elements and cells.
+/// properties, and the rights of groups on objects, elements and cells
+/// (compared as names are: case and spaces ignored).
 pub fn is_security_cube(cube: &str) -> bool {
-    let k = cube.to_ascii_lowercase();
-    [
-        CLIENT_GROUPS,
-        CLIENT_PROPERTIES,
-        CUBE_SECURITY,
-        DIMENSION_SECURITY,
-        PROCESS_SECURITY,
-        CHORE_SECURITY,
-        APPLICATION_SECURITY,
-        CAPABILITIES,
-    ]
-    .iter()
-    .any(|c| k == c.to_ascii_lowercase())
-        || [ELEMENT_SECURITY_PREFIX, CELL_SECURITY_PREFIX, OVERLAY_PREFIX]
-            .iter()
-            .any(|p| k.starts_with(&p.to_ascii_lowercase()))
+    crate::name::with_key(cube, |k| {
+        [
+            CLIENT_GROUPS,
+            CLIENT_PROPERTIES,
+            CUBE_SECURITY,
+            DIMENSION_SECURITY,
+            PROCESS_SECURITY,
+            CHORE_SECURITY,
+            APPLICATION_SECURITY,
+            CAPABILITIES,
+        ]
+        .iter()
+        .any(|c| crate::name::names_equal(k, c))
+            || [ELEMENT_SECURITY_PREFIX, CELL_SECURITY_PREFIX, OVERLAY_PREFIX]
+                .iter()
+                .any(|p| crate::name::with_key(p, |p| k.starts_with(p)))
+    })
+}
+
+/// Whether a dimension is that of the users or of the groups (`}Clients`,
+/// `}Groups`), or a cube is one of their attribute cubes (an alias of a
+/// user is a name it signs in by).
+fn is_security_dimension(dimension: &str) -> bool {
+    [CLIENTS, GROUPS].iter().any(|d| crate::name::names_equal(d, dimension))
+}
+
+fn is_security_attribute_cube(cube: &str) -> bool {
+    crate::name::with_key(cube, |k| {
+        crate::name::with_key(crate::cube::ATTRIBUTES_PREFIX, |p| k.strip_prefix(p)).is_some_and(is_security_dimension)
+    })
 }
 
 /// Whether an operation changes who may do what: users, groups and their
-/// memberships (the elements of `}Clients` and `}Groups` included),
-/// application tokens, and the security cubes (their cells, rules, the
-/// cubes themselves). What a process without security access
-/// (`HasSecurityAccess`) may not do, by whichever function.
+/// memberships (the elements, hierarchies and attributes of `}Clients` and
+/// `}Groups` included), application tokens, and the security cubes (their
+/// cells, rules, the cubes themselves). What a process without security
+/// access (`HasSecurityAccess`) may not do, by whichever function. Names
+/// are compared as the model resolves them (case and spaces ignored).
 pub fn touches_security(op: &crate::Op) -> bool {
     use crate::Op;
     match op {
@@ -204,16 +220,26 @@ pub fn touches_security(op: &crate::Op) -> bool {
         | Op::ClearCube { cube }
         | Op::SetRules { cube, .. }
         | Op::CreateCube { name: cube, .. }
-        | Op::DeleteCube { name: cube } => is_security_cube(cube),
+        | Op::DeleteCube { name: cube } => is_security_cube(cube) || is_security_attribute_cube(cube),
         Op::DeleteDimension { name: dimension }
+        | Op::CreateHierarchy { dimension, .. }
         | Op::DeleteHierarchy { dimension, .. }
         | Op::AddElement { dimension, .. }
         | Op::DeleteElement { dimension, .. }
         | Op::DetachElement { dimension, .. }
         | Op::ReleaseElements { dimension }
+        | Op::SetHierarchyProperties { dimension, .. }
+        | Op::SortDimension { dimension, .. }
+        | Op::ReorderElements { dimension, .. }
+        | Op::PlaceElements { dimension, .. }
         | Op::ReplaceHierarchy { dimension, .. }
         | Op::AddEdge { dimension, .. }
-        | Op::DeleteEdge { dimension, .. } => [CLIENTS, GROUPS].iter().any(|d| d.eq_ignore_ascii_case(dimension)),
+        | Op::DeleteEdge { dimension, .. }
+        | Op::UpdateEdge { dimension, .. }
+        | Op::AddAttribute { dimension, .. }
+        | Op::PlaceAttribute { dimension, .. }
+        | Op::DeleteAttribute { dimension, .. }
+        | Op::SetAttribute { dimension, .. } => is_security_dimension(dimension),
         Op::Addressed { op, .. } => touches_security(op),
         _ => false,
     }
@@ -235,9 +261,10 @@ pub fn fixed_group_right(model: &Model, cube: &str, coords: &[ElementId]) -> boo
 /// Whether a cube holds groups' rights on objects or elements, a right a
 /// cell (see `fixed_group_right`).
 pub fn is_group_rights_cube(cube: &str) -> bool {
-    let k = cube.to_ascii_lowercase();
-    [CUBE_SECURITY, PROCESS_SECURITY].iter().any(|c| k == c.to_ascii_lowercase())
-        || k.starts_with(&ELEMENT_SECURITY_PREFIX.to_ascii_lowercase())
+    crate::name::with_key(cube, |k| {
+        [CUBE_SECURITY, PROCESS_SECURITY].iter().any(|c| crate::name::names_equal(k, c))
+            || crate::name::with_key(ELEMENT_SECURITY_PREFIX, |p| k.starts_with(p))
+    })
 }
 
 /// Access rights, weakest first.
@@ -1487,5 +1514,44 @@ mod common_password_tests {
         for other in ["", "correct horse battery staple", "password-of-my-own", "12345678901"] {
             assert!(!common_password(other), "{other}");
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::Op;
+
+    /// The cubes and dimensions of security are known by any spelling the
+    /// model resolves to them (case and spaces ignored): a spaced name
+    /// passed the gate and named the cube all the same.
+    #[test]
+    fn security_objects_are_known_by_any_spelling() {
+        for cube in ["}CubeSecurity", "}Cube Security", "} cubesecurity", "}Client Groups", "} CellSecurity_Sales"] {
+            assert!(is_security_cube(cube), "{cube}");
+            assert!(touches_security(&Op::DeleteCube { name: cube.into() }), "{cube}");
+            assert!(touches_security(&Op::ClearCube { cube: cube.into() }), "{cube}");
+        }
+        for cube in ["}Cube Security", "}Element Security_Region"] {
+            assert!(is_group_rights_cube(cube), "{cube}");
+        }
+        for dimension in ["}Clients", "} clients", "}Gro ups"] {
+            assert!(touches_security(&Op::DeleteDimension { name: dimension.into() }), "{dimension}");
+            assert!(
+                touches_security(&Op::AddAttribute {
+                    dimension: dimension.into(),
+                    name: "Nick".into(),
+                    kind: crate::AttributeKind::Alias,
+                }),
+                "{dimension}"
+            );
+        }
+        for cube in ["}ElementAttributes_}Clients", "}Element Attributes_} Groups"] {
+            assert!(touches_security(&Op::ClearCube { cube: cube.into() }), "{cube}");
+        }
+        for other in ["Sales", "}Cubes", "}ElementAttributes_Region", "}CubesSecurity"] {
+            assert!(!is_security_cube(other) && !touches_security(&Op::DeleteCube { name: other.into() }), "{other}");
+        }
+        assert!(!touches_security(&Op::DeleteDimension { name: "Clients".into() }));
     }
 }

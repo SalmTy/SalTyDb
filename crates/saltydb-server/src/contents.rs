@@ -5,7 +5,7 @@
 //!
 //! A document's content goes to and comes from its file as it is sent: an
 //! upload is written to a file next to the document while it arrives (see
-//! `upload_file`) and put in its place once the request is allowed; a read
+//! `prepare_upload`) and put in its place once the request is allowed; a read
 //! is sent from the file a piece at a time. Neither is held in memory.
 
 use std::path::{Path, PathBuf};

@@ -630,12 +630,12 @@ impl MemberTables {
         self.parent.get(id as usize).copied().filter(|p| *p != ElementId::MAX)
     }
 
-    /// The depth (root = 0) of an element's first occurrence (see `parent`).
     /// No member has two parents.
     pub fn is_single(&self) -> bool {
         self.single
     }
 
+    /// The depth (root = 0) of an element's first occurrence (see `parent`).
     pub fn depth(&self, id: ElementId) -> Option<u32> {
         self.depth.get(id as usize).copied().filter(|d| *d != u32::MAX)
     }

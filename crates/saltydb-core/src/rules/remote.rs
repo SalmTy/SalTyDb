@@ -201,16 +201,7 @@ pub(super) fn reads_here(model: &Model, cube: &Cube, compiled: Option<&Compiled>
 /// Runs `f` remembering the cells rules read from other nodes, so each is
 /// fetched once (one query reads one snapshot).
 pub fn with_remote_memo<R>(f: impl FnOnce() -> R) -> R {
-    let prev = REMOTE_MEMO.with(|m| m.replace(Some(FxHashMap::default())));
-    struct Restore(Option<FxHashMap<(usize, Vec<ElementId>), CellValue>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let prev = self.0.take();
-            REMOTE_MEMO.with(|m| *m.borrow_mut() = prev);
-        }
-    }
-    let _restore = Restore(prev);
-    f()
+    crate::scoped_ref(&REMOTE_MEMO, Some(FxHashMap::default()), f)
 }
 
 /// Reads a cell through the router, remembering cells of other nodes.

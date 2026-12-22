@@ -1749,12 +1749,6 @@ mod tests {
             r.axes[axis].tuples.iter().map(|t| t.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(".")).collect()
         }
 
-        fn with<T>(setting: &'static std::thread::LocalKey<Cell<T>>, value: T, f: impl FnOnce()) {
-            let was = setting.with(|c| c.replace(value));
-            f();
-            setting.with(|c| c.set(was));
-        }
-
         fn grids_made() -> usize {
             CALC_GRIDS.with(Cell::get)
         }
@@ -1844,7 +1838,7 @@ mod tests {
                 assert_eq!(grids_made(), before + 1, "{query}");
                 assert_eq!(CALC_CACHE_TAKEN.with(Cell::get), taken, "{query}");
                 let mut plain = None;
-                with(&CALC_CACHE_OFF, true, || plain = Some(run(&db, &query)));
+                crate::scoped(&CALC_CACHE_OFF, true, || plain = Some(run(&db, &query)));
                 let plain = plain.unwrap();
                 assert_eq!(cells(&kept), cells(&plain), "{query}");
                 assert_eq!((names(&kept, 0), names(&kept, 1)), (names(&plain, 0), names(&plain, 1)));
@@ -1856,7 +1850,7 @@ mod tests {
             let kept = run(&db, &first_decides);
             assert_eq!(CALC_CACHE_TAKEN.with(Cell::get), Some(2 * 41), "the first column is calculated");
             let mut plain = None;
-            with(&CALC_CACHE_OFF, true, || plain = Some(run(&db, &first_decides)));
+            crate::scoped(&CALC_CACHE_OFF, true, || plain = Some(run(&db, &first_decides)));
             assert_eq!(cells(&kept), cells(&plain.unwrap()));
             // An element column first that has a value on every row: no
             // calculated cell is worked out to find what is kept, and no
@@ -1887,12 +1881,12 @@ mod tests {
                      {non_empty}{{[Rg].[Rg].Members}} ON 1 FROM [K]"
                 );
                 let mut one = None;
-                with(&CALC_GRID_THREADS, Some(1), || one = Some(run(&db, &q)));
+                crate::scoped(&CALC_GRID_THREADS, Some(1), || one = Some(run(&db, &q)));
                 let one = one.unwrap();
                 for threads in [2, 3, 7] {
                     let before = grids_made();
                     let mut many = None;
-                    with(&CALC_GRID_THREADS, Some(threads), || many = Some(run(&db, &q)));
+                    crate::scoped(&CALC_GRID_THREADS, Some(threads), || many = Some(run(&db, &q)));
                     assert_eq!(grids_made(), before + 1);
                     let many = many.unwrap();
                     assert_eq!(cells(&many), cells(&one), "{threads} threads, {non_empty}");

@@ -282,7 +282,7 @@ fn main() {
                 ));
             }
             let text = saltydb_core::secrets::new_key_text(args.protect).map_err(|e| e.to_string())?;
-            saltydb_core::secrets::write_private(&file, &text)
+            saltydb_core::secrets::create_private(&file, &text)
                 .map_err(|e| format!("cannot write {}: {e}", file.display()))
         })();
         return finish(made.map(|()| match args.protect {
@@ -323,7 +323,7 @@ fn main() {
             }
             let key = saltydb_core::secrets::read_key_file(&from).map_err(|e| e.to_string())?;
             let text = saltydb_core::secrets::key_text(&key, true).map_err(|e| e.to_string())?;
-            saltydb_core::secrets::write_private(&to, &text).map_err(|e| format!("cannot write {}: {e}", to.display()))
+            saltydb_core::secrets::create_private(&to, &text).map_err(|e| format!("cannot write {}: {e}", to.display()))
         })();
         return finish(made.map(|()| {
             format!(
@@ -343,7 +343,7 @@ fn main() {
                 Some((from, to)) => {
                     let plain = std::fs::read(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
                     let text = saltydb_core::secrets::seal_file_contents(&plain).map_err(|e| e.to_string())?;
-                    saltydb_core::secrets::write_private(to, &text)
+                    saltydb_core::secrets::create_private(to, &text)
                         .map_err(|e| format!("cannot write {}: {e}", to.display()))?;
                     Ok(format!("saltydb: {} sealed into {}", from.display(), to.display()))
                 }

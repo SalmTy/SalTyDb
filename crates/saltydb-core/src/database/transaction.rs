@@ -722,7 +722,7 @@ impl Transaction<'_> {
         let id = stand_in.id;
         self.heir = Some(id);
         let (named, locked) = (self.named.clone(), self.locked.clone());
-        let (refuse, refused) = (self.refuse, self.refused);
+        let (refuse, refused, security_closed) = (self.refuse, self.refused, self.security_closed);
         let kept: Vec<Arc<Cube>> =
             self.owned.iter().filter(|c| locked.contains(&NameKey::new(c.name()))).cloned().collect();
         let done = std::mem::replace(self, stand_in).commit();
@@ -730,6 +730,9 @@ impl Transaction<'_> {
         next.id = id;
         next.named = named;
         (next.refuse, next.refused) = (refuse, refused);
+        // (A process without security access stays without it after a
+        // commit in its middle.)
+        next.security_closed = security_closed;
         let wait = self.db.config.engine.lock_wait();
         for held in kept {
             // (A cube the commit made anew, with a dimension of its own

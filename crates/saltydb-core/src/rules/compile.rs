@@ -2119,9 +2119,9 @@ pub(super) fn compile_statements(
     let cell_conditions = out.iter().any(|s| reads_cells(&s.support));
     // (A function of the clock called.)
     let dims_read = dimensions_read(&out, &dims);
-    let clock = out
-        .iter()
-        .any(|s| s.expr.any(&mut |e| matches!(e, CExpr::Call(f, _) if matches!(f.as_str(), "NOW" | "TODAY" | "TIME"))));
+    let clock = out.iter().any(|s| {
+        s.expr.any(&mut |e| matches!(e, CExpr::Call(f, _) if super::deps::CLOCK_FUNCTIONS.contains(&f.as_str())))
+    });
     Ok(Compiled {
         cell_conditions,
         clock,

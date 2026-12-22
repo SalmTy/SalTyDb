@@ -339,11 +339,9 @@ pub(crate) fn with_principal<T>(p: saltydb_core::security::Principal, f: impl Fn
 /// without it, security would not apply there). Put back when dropped, a
 /// panic included (the thread serves other requests after).
 struct RequestScope {
-    prev: (
-        Option<std::rc::Rc<saltydb_core::security::Principal>>,
-        Option<Arc<crate::auth::Sessions>>,
-        Option<Attributes>,
-    ),
+    _principal: saltydb_core::ScopedRef<Option<std::rc::Rc<saltydb_core::security::Principal>>>,
+    _sessions: saltydb_core::ScopedRef<Option<Arc<crate::auth::Sessions>>>,
+    _attributes: saltydb_core::ScopedRef<Option<Attributes>>,
 }
 
 impl RequestScope {
@@ -353,21 +351,10 @@ impl RequestScope {
         attributes: Option<Attributes>,
     ) -> RequestScope {
         RequestScope {
-            prev: (
-                PRINCIPAL.with(|p| p.replace(Some(principal))),
-                SESSIONS.with(|s| s.replace(sessions)),
-                ATTRIBUTES.with(|l| l.replace(attributes)),
-            ),
+            _principal: saltydb_core::ScopedRef::set(&PRINCIPAL, Some(principal)),
+            _sessions: saltydb_core::ScopedRef::set(&SESSIONS, sessions),
+            _attributes: saltydb_core::ScopedRef::set(&ATTRIBUTES, attributes),
         }
-    }
-}
-
-impl Drop for RequestScope {
-    fn drop(&mut self) {
-        let (principal, sessions, attributes) = std::mem::take(&mut self.prev);
-        PRINCIPAL.with(|p| *p.borrow_mut() = principal);
-        SESSIONS.with(|s| *s.borrow_mut() = sessions);
-        ATTRIBUTES.with(|l| *l.borrow_mut() = attributes);
     }
 }
 
@@ -913,7 +900,7 @@ pub struct Request<'a> {
     pub query: Option<&'a str>,
     pub body: &'a [u8],
     /// A document's content, received into this file instead of `body`
-    /// (see `contents::upload_file`).
+    /// (see `contents::prepare_upload`).
     pub upload: Option<&'a std::path::Path>,
     pub conditions: Conditions,
 }

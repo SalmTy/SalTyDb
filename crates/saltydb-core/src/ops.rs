@@ -1415,23 +1415,18 @@ mod cell_write_tests {
         }
     }
 
-    /// How long a million cells take to write and read, as a frame and as
-    /// the list before it (`--ignored --nocapture`).
+    /// How long a million cells take to write and read as a frame
+    /// (`--ignored --nocapture`).
     #[test]
     #[ignore]
     fn cell_frame_times() {
-        #[derive(Serialize)]
-        enum Before {
-            WriteCells { cube: String, cells: Vec<CellWrite> },
-        }
         let cells: Vec<CellWrite> = (0..1_000_000u32)
             .map(|i| CellWrite {
                 coords: vec![i % 5000, i / 5000, i * 7 % 300, 3, 1, i % 12],
                 value: CellValue::Number(f64::from(i) * 1.37 + 0.25),
             })
             .collect();
-        let op = Op::WriteCells { cube: "C".into(), cells: cells.clone() };
-        let before = Before::WriteCells { cube: "C".into(), cells };
+        let op = Op::WriteCells { cube: "C".into(), cells };
         let best = |f: &mut dyn FnMut()| {
             (0..5)
                 .map(|_| {
@@ -1442,20 +1437,15 @@ mod cell_write_tests {
                 .min()
                 .unwrap()
         };
-        let (mut new, mut old) = (Vec::new(), Vec::new());
-        let write_new = best(&mut || {
+        let mut new = Vec::new();
+        let write = best(&mut || {
             new.clear();
             ciborium::into_writer(&op, &mut new).unwrap();
         });
-        let write_old = best(&mut || {
-            old.clear();
-            ciborium::into_writer(&before, &mut old).unwrap();
-        });
-        let read_new = best(&mut || drop(ciborium::from_reader::<Op, _>(&new[..]).unwrap()));
+        let read = best(&mut || drop(ciborium::from_reader::<Op, _>(&new[..]).unwrap()));
         println!(
-            "a million cells of six coordinates: frame {} MB, written in {write_new:?}, read in {read_new:?}; list {} MB, written in {write_old:?}",
-            new.len() >> 20,
-            old.len() >> 20
+            "a million cells of six coordinates: frame {} MB, written in {write:?}, read in {read:?}",
+            new.len() >> 20
         );
     }
 }

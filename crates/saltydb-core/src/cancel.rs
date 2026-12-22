@@ -173,6 +173,12 @@ pub fn install(token: Option<Token>) -> Option<Token> {
     CURRENT.with(|c| c.replace(token))
 }
 
+/// Makes `token` the current thread's token until the guard is dropped
+/// (the one before is put back, also on a panic).
+pub fn installed(token: Option<Token>) -> crate::ScopedRef<Option<Token>> {
+    crate::ScopedRef::set(&CURRENT, token)
+}
+
 /// The current thread's token.
 pub fn current() -> Option<Token> {
     CURRENT.with(|c| c.borrow().clone())

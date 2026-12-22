@@ -423,10 +423,16 @@ pub(crate) fn reading_at<R>(entries: ReadAt, f: impl FnOnce() -> R) -> R {
     if entries.is_empty() {
         return f();
     }
-    let depth = push_read_at(entries);
-    let out = f();
-    READ_AT.with(|r| r.borrow_mut().truncate(depth));
-    out
+    // (Let go of also when `f` panics: a worker that caught it reads at
+    // no stale snapshot after.)
+    struct Truncate(usize);
+    impl Drop for Truncate {
+        fn drop(&mut self) {
+            let _ = READ_AT.try_with(|r| r.borrow_mut().truncate(self.0));
+        }
+    }
+    let _depth = Truncate(push_read_at(entries));
+    f()
 }
 
 /// Puts `cells` at `state` into `cache` (`limit` a stripe), a stripe's lock

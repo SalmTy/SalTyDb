@@ -542,7 +542,7 @@ pub struct Cluster {
     peers: RwLock<HashMap<String, Arc<Peer>>>,
     /// How far each other node's clock was from this one's when last
     /// asked (milliseconds, positive: ahead), and whether that was out of
-    /// step (see `watch_clocks`).
+    /// step (see `measure_clocks`).
     clocks: Mutex<HashMap<String, (i64, bool)>>,
     stop: AtomicBool,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
