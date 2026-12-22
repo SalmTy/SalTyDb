@@ -227,13 +227,15 @@ fn debugging_steps_breakpoints_and_timeouts() {
         prolog("main", "x = 5;\ns = 'a';\nr = ExecuteProcess('child');\nx = x + 1;\nCellPutN(x, 'C', 'a1', 'v');");
     main.epilog = "y = x * 2;\nz = y;".into();
     let start = |p: &Process, timeout: u64| {
-        debug::start(
+        debug::start_with(
             db.clone(),
             p.clone(),
             Vec::new(),
             env(dir.path()),
             "d".into(),
             std::time::Duration::from_millis(timeout),
+            saltydb_core::cancel::Token::new(),
+            Box::new(|_: &ti::Outcome| {}),
         )
     };
     let s = start(&main, 10_000);
@@ -1447,4 +1449,163 @@ fn a_view_process_reading_a_file_has_the_last_field_as_its_value() {
     assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log);
     assert_eq!(cell(&db, "a1", "s"), CellValue::String("plain:1:0:plain".into()));
     assert_eq!(cell(&db, "a2", "s"), CellValue::String("quoted:1:0:quoted".into()));
+}
+
+/// The date functions of processes, with their optional arguments: day
+/// clamping, the century window and the hundred-year window of serials.
+#[test]
+fn date_functions_and_their_optional_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    let lines = [
+        "DATE(13964)",
+        "DATE(13964, 1)",
+        "DATE(-1, 1)",
+        "DATE(40000)",
+        "DATE(40000, 1)",
+        "TIMST(13964.5, '\\Y-\\m-\\d \\h:\\i:\\s \\M \\p')",
+        "TIMST(40000.25, '\\Y-\\m-\\d \\H')",
+        "TIMST(40000.25, '\\Y-\\m-\\d \\H', 1)",
+        "NumberToString(TIMVL(13964.75, 'H'))",
+        "NumberToString(TIMVL(40000, 'Y'))",
+        "NumberToString(TIMVL(40000, 'Y', 1))",
+        "NumberToString(DAYNO('2024-02-30'))",
+        "NumberToString(DAYNO('59-01-01'))",
+        "NumberToString(DAYNO('60-01-01'))",
+        "NumberToString(DAYNO('1959-12-31'))",
+        "NumberToString(YEAR('2024-02-29'))",
+        "NumberToString(MONTH('24/02/29'))",
+        "NumberToString(DAY('2024-02-29'))",
+        "NumberToString(ParseDate('0024-02-30', 'yyyy-MM-dd'))",
+        "NumberToString(ParseDate('59-01-01', 'yy-MM-dd'))",
+        "NumberToString(ParseDate('60-01-01 PM 12', 'yy-MM-dd a hh'))",
+        "NumberToString(ParseDate('2024-13-01', 'yyyy-MM-dd'))",
+        "NumberToString(ParseDate('5 March 2023', 'd MMMM yyyy'))",
+        "IF(TODAY @= DATE(INT(NOW)), 'same', 'differs')",
+        "IF(TODAY(1) @= DATE(INT(NOW), 1), 'same', 'differs')",
+    ];
+    let code: String = lines.iter().map(|l| format!("ASCIIOutput('dates.txt', {l});\n")).collect();
+    let out = run(&db, dir.path(), &prolog("p", &code));
+    // (NaN days have no text: those two lines are errors.)
+    let errors: Vec<String> = out.log.map(|l| l.lines).unwrap_or_default();
+    assert_eq!(
+        errors,
+        [
+            "Error: Prolog procedure line (15): Invalid real number \"nullptr\" ",
+            "Error: Prolog procedure line (22): Invalid real number \"nullptr\" "
+        ]
+    );
+    let written = std::fs::read_to_string(dir.path().join("dates.txt")).unwrap();
+    let expected = [
+        "\"98-03-26\"",
+        "\"1998-03-26\"",
+        "\"1959-12-31\"",
+        "\"69-07-07\"",
+        "\"2069-07-07\"",
+        "\"1998-03-26 12:00:00 MAR p.m.\"",
+        "\"1969-07-07 6\"",
+        "\"2069-07-07 6\"",
+        "\"18\"",
+        "\"1969\"",
+        "\"2069\"",
+        "\"23435\"",
+        "\"36160\"",
+        "\"0\"",
+        "\"2024\"",
+        "\"2\"",
+        "\"29\"",
+        "\"23435\"",
+        "\"36160\"",
+        "\"0.5\"",
+        "\"23074\"",
+        "\"same\"",
+        "\"same\"",
+    ];
+    assert_eq!(written.lines().collect::<Vec<_>>(), expected);
+    // Too few or too many arguments are refused when the process is read.
+    for bad in ["DATE()", "DATE(1, 1, 1)", "TIMST(1)", "TIMST(1, 'x', 1, 1)", "TODAY(1, 1)", "NOW(1)", "DAYNO()"] {
+        let p = prolog("p", &format!("v = {bad};"));
+        let done = ti::execute_definition(&db, &p, &[], &env(dir.path()));
+        assert!(done.is_err() || done.unwrap().status != Status::CompletedSuccessfully, "{bad}");
+    }
+}
+
+/// The subset functions in their dimension and hierarchy forms (one
+/// implementation for both since the arguments after the hierarchy moved
+/// up), array sorts both ways with ties, and cell security by a mask.
+#[test]
+fn subset_pairs_array_sorts_and_cell_security_by_mask() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    let mut p = prolog(
+        "p",
+        "SubsetCreate('A', 's1');
+SubsetElementInsert('A', 's1', 'a1', 0);
+HierarchySubsetElementInsert('A', 'A', 's1', 'a2', 0);
+ASCIIOutput('o.txt', NumberToString(SubsetExists('A', 's1')), NumberToString(HierarchySubsetExists('A', 'A', 's1')), NumberToString(SubsetGetSize('A', 's1')), NumberToString(HierarchySubsetGetSize('A', 'A', 's1')), SubsetGetElementName('A', 's1', 2), HierarchySubsetGetElementName('A', 'A', 's1', 1));
+ASCIIOutput('o.txt', NumberToString(SubsetElementGetIndex('A', 's1', 'a2', 1)), NumberToString(HierarchySubsetElementGetIndex('A', 'A', 's1', 'a2', 1)), NumberToString(HierarchySubsetElementExists('A', 'A', 's1', 'Tot')));
+HierarchySubsetCreate('A', 'A', 's2');
+ASCIIOutput('o.txt', NumberToString(SubsetExists('A', 's2')));
+HierarchySubsetDestroy('A', 'A', 's2');
+SubsetDestroy('A', 's1x');
+ASCIIOutput('o.txt', NumberToString(SubsetExists('A', 's2')), NumberToString(HierarchySubsetExists('A', 'A', 's2')));
+HierarchySubsetElementDelete('A', 'A', 's1', 1);
+ASCIIOutput('o.txt', NumberToString(SubsetGetSize('A', 's1')), SubsetGetElementName('A', 's1', 1));
+HierarchySubsetMDXSet('A', 'A', 's1', '{[A].Members}');
+ASCIIOutput('o.txt', SubsetMDXGet('A', 's1'), HierarchySubsetMDXGet('A', 'A', 's1'), HierarchySubsetGetElementName('A', 'A', 's1', 1));
+HierarchySubsetDeleteAllElements('A', 'A', 's1');
+ASCIIOutput('o.txt', NumberToString(HierarchySubsetGetSize('A', 'A', 's1')));
+h = ArrayCreateS(0);
+ArrayPushS(h, 'b'); ArrayPushS(h, 'A'); ArrayPushS(h, 'a'); ArrayPushS(h, 'B');
+ArraySort(h);
+ASCIIOutput('o.txt', ArrayJoin(h, ''));
+ArraySort(h, 1);
+ASCIIOutput('o.txt', ArrayJoin(h, ''));
+AddGroup('G1');",
+    );
+    p.epilog = "CellSecurityCubeCreate('C', '1:0');
+CellSecurityPut('READ', 'C', 'a1', 'G1');
+ASCIIOutput('e.txt', CellSecurityGet('C', 'a1', 'G1'), CellSecurityGet('C', 'a2', 'G1'));"
+        .into();
+    let out = run(&db, dir.path(), &p);
+    assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log);
+    let written = std::fs::read_to_string(dir.path().join("o.txt")).unwrap();
+    let expected = [
+        "\"1\",\"1\",\"2\",\"2\",\"a2\",\"a1\"",
+        "\"2\",\"2\",\"0\"",
+        "\"1\"",
+        "\"0\",\"0\"",
+        "\"1\",\"a2\"",
+        "\"{[A].Members}\",\"{[A].Members}\",\"Tot\"",
+        "\"0\"",
+        "\"AabB\"",
+        "\"BbaA\"",
+    ];
+    assert_eq!(written.lines().collect::<Vec<_>>(), expected, "{written}");
+    let security = std::fs::read_to_string(dir.path().join("e.txt")).unwrap();
+    assert_eq!(security, "\"READ\",\"\"\r\n");
+    // A place outside a subset names it as each form was given it; a mask
+    // of the wrong length is refused.
+    for (code, line) in [
+        (
+            "SubsetCreate('A', 's3');\nSubsetGetElementName('A', 's3', 5);",
+            "Error: Prolog procedure line (2): Numeric index \"5\" out of range for dimension:subset \"A:s3\" ",
+        ),
+        (
+            "HierarchySubsetCreate('A', 'A', 's4');\nHierarchySubsetGetElementName('A', 'A', 's4', 5);",
+            "Error: Prolog procedure line (2): Numeric index \"5\" out of range for dimension:subset \"A:A:s4\" ",
+        ),
+        (
+            "CellSecurityCubeCreate('C', '1:0:1');",
+            "Error: Prolog procedure line (1): Invalid dimension mask \"1:0:1\" for cube \"C\"",
+        ),
+        (
+            "CellSecurityCubeCreate('C', '0:0');",
+            "Error: Prolog procedure line (1): Invalid dimension mask \"0:0\" for cube \"C\"",
+        ),
+    ] {
+        let out = run(&db, dir.path(), &prolog("q", code));
+        let lines = out.log.map(|l| l.lines).unwrap_or_default();
+        assert_eq!(lines.last().map(String::as_str), Some(line), "{code}");
+    }
 }

@@ -1170,12 +1170,9 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                 model.user(user).map(|u| u.name.clone()).ok_or_else(|| Error::not_found("User", user.clone()))?;
             let shared = model.reservation_mode(&c) == crate::reservation::Mode::RequiredShared;
             let dims = model.cube_dimensions(model.cube(&c)?)?;
-            let theirs = |r: &crate::reservation::Reservation| {
-                names_equal(&r.cube, &c)
-                    && !names_equal(&r.user, &user)
-                    && r.overlaps(&dims, &address)
-            };
-            if !shared && model.reservations.iter().any(theirs) {
+            let theirs =
+                |r: &crate::reservation::Reservation| names_equal(&r.cube, &c) && r.conflicts(&user, &dims, &address);
+            if !shared && model.reservations(&c).any(|r| r.conflicts(&user, &dims, &address)) {
                 if !*force {
                     return Err(Error::invalid("the slice is reserved by another user"));
                 }

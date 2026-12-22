@@ -46,7 +46,7 @@ impl<'db> Run<'db, '_> {
         // A change of security by a process without security access, by
         // whichever function: the reference server aborts the run.
         if self.tx.take_security_refused() {
-            return Err(Signal::Fatal(format!("{}: {NO_SECURITY_ACCESS}", spec.name)));
+            return Err(no_security_access(spec));
         }
         match done {
             Err(Signal::Minor(msg)) if functions::aborts(spec.op) => Err(Signal::Fatal(msg)),
@@ -58,6 +58,9 @@ impl<'db> Run<'db, '_> {
         let s = |i: usize| a.get(i).map(Val::text).unwrap_or_default();
         let n = |i: usize| a.get(i).map_or(0.0, Val::num);
         let void = Ok(Val::Num(0.0));
+        // The hierarchy argument of a Hierarchy... form (the default one
+        // otherwise) and how far the arguments after it move.
+        let by_hier = |named: bool| if named { (s(1), 1) } else { (String::new(), 0) };
         // Batched changes stay in their procedure: dimension changes in Prolog
         // and Metadata (applied when it ends), cell changes outside Metadata.
         // The reference server silently ignores both in the wrong procedure;
@@ -88,7 +91,7 @@ impl<'db> Run<'db, '_> {
             Builtin::ExecuteProcess | Builtin::RunProcess => unreachable!("handled above"),
             // (Ends the run as ProcessQuit does.)
             Builtin::ChoreQuit => Err(Signal::Quit),
-            Builtin::ProcessExists => Ok(Val::Num(f64::from(u8::from(self.model().process(&s(0)).is_ok())))),
+            Builtin::ProcessExists => Ok(flag(self.model().process(&s(0)).is_ok())),
             // (As on the reference server, which aborts the process.)
             Builtin::DisableBulkLoadMode if f.procedure != Procedure::Epilog => {
                 Err(Signal::Fatal(" DisableBulkLoadMode can only be called on the Epilog tab".into()))
@@ -103,8 +106,8 @@ impl<'db> Run<'db, '_> {
             | Builtin::SubsetFormatStyleSet => void,
             // (How a subset is shown is kept by none: it must be there.)
             Builtin::SubsetAliasSet | Builtin::SubsetExpandAboveSet | Builtin::HierarchySubsetAliasSet => {
-                let by_hier = spec.op == Builtin::HierarchySubsetAliasSet;
-                let (hier, name) = if by_hier { (s(1), s(2)) } else { (String::new(), s(1)) };
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchySubsetAliasSet);
+                let name = s(1 + at);
                 let model = self.model();
                 let (d, h) = hierarchy_of(&model, &s(0), &hier).map_err(Signal::Minor)?;
                 h.subset(&name).ok_or_else(|| Signal::Minor(no_subset(&name, d, h)))?;
@@ -163,7 +166,7 @@ impl<'db> Run<'db, '_> {
             // }CubeProperties LOGGING: YES or NO (the transaction log).
             Builtin::CubeSetLogChanges => {
                 let model = self.model();
-                model.cube(&s(0)).map_err(|_| Signal::Minor(format!("Cube \"{}\" Not Found", s(0))))?;
+                cube_or_minor(&model, &s(0))?;
                 let Some(coords) = cube_property_cell(&model, &s(0), "LOGGING") else { return void };
                 let value = CellValue::String(if n(1) != 0.0 { "YES" } else { "NO" }.into());
                 self.tx
@@ -175,19 +178,10 @@ impl<'db> Run<'db, '_> {
                 void
             }
             Builtin::FileExists if s(0).trim().is_empty() => void,
-            Builtin::FileExists => Ok(Val::Num(f64::from(u8::from(self.path(&s(0))?.exists())))),
-            Builtin::NumberToString => {
-                let x = n(0);
-                if !x.is_finite() {
-                    return minor("Invalid real number \"nullptr\" ");
-                }
-                Ok(Val::Str(number_to_string(x)))
-            }
+            Builtin::FileExists => Ok(flag(self.path(&s(0))?.exists())),
+            Builtin::NumberToString => Ok(Val::Str(number_to_string(finite(n(0))?))),
             Builtin::NumberToStringEx => {
-                let x = n(0);
-                if !x.is_finite() {
-                    return minor("Invalid real number \"nullptr\" ");
-                }
+                let x = finite(n(0))?;
                 match s(1) {
                     // (No format writes nothing.)
                     none if none.is_empty() => Ok(Val::Str(none)),
@@ -219,39 +213,21 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::Expand => expand(&s(0), f).map(Val::Str),
             Builtin::Rand => Ok(Val::Num(rand_unit())),
-            Builtin::Now => Ok(Val::Num(serial_now())),
-            Builtin::Today => Ok(Val::Str(date_string(serial_now().floor(), n(0) != 0.0))),
-            Builtin::Date => Ok(Val::Str(date_string(n(0).floor(), n(1) != 0.0))),
-            Builtin::Dayno => Ok(Val::Num(saltydb_core::scalar::day_number(&s(0)))),
-            Builtin::Timst => Ok(Val::Str(timst(saltydb_core::scalar::windowed(n(0), n(2)), &s(1)))),
-            Builtin::Timvl => {
-                Ok(Val::Num(saltydb_core::scalar::timvl(saltydb_core::scalar::windowed(n(0), n(2)), &s(1))))
-            }
             Builtin::SetOdbcUnicode => void,
             Builtin::UndefinedCellValue => void,
-            Builtin::IsUndefinedCellValue => Ok(Val::Num(f64::from(u8::from(n(0) == 0.0 || !n(0).is_finite())))),
+            Builtin::IsUndefinedCellValue => Ok(flag(n(0) == 0.0 || !n(0).is_finite())),
             Builtin::CubeSetIsVirtual => {
-                self.model().cube(&s(0)).map_err(|_| Signal::Minor(format!("Cube \"{}\" Not Found", s(0))))?;
+                cube_or_minor(&self.model(), &s(0))?;
                 void
             }
             Builtin::HierarchyHasOrphanedLeaves => {
                 let model = self.meta(f);
                 let orphans = hierarchy_of(&model, &s(0), &s(1))
                     .is_ok_and(|(d, h)| h.members().any(|e| d.element_type(e).is_leaf() && h.parents(e).is_empty()));
-                Ok(Val::Num(f64::from(u8::from(orphans))))
+                Ok(flag(orphans))
             }
             Builtin::PublishView => self.publish_view(f, &s(0), &s(1), n(2) != 0.0, n(3) != 0.0),
             Builtin::PublishSubset => self.publish_subset(f, &s(0), &s(1), n(2) != 0.0),
-            // The components of a 'yy-mm-dd' / 'yyyy-mm-dd' date, as written.
-            Builtin::Day | Builtin::Month | Builtin::Year => {
-                let parts: Vec<f64> = s(0).split(['-', '/']).map(|p| p.trim().parse().unwrap_or(0.0)).collect();
-                let i = match spec.op {
-                    Builtin::Year => 0,
-                    Builtin::Month => 1,
-                    _ => 2,
-                };
-                Ok(Val::Num(parts.get(i).copied().unwrap_or(0.0)))
-            }
             Builtin::FormatDate if a.len() > 2 => {
                 let fmt = self.formatters.get(n(2).max(0.0) as usize).cloned().unwrap_or_default();
                 Ok(Val::Str(fmt.format(n(0), &s(1))))
@@ -308,35 +284,13 @@ impl<'db> Run<'db, '_> {
                         return minor("Cell type is string")
                     }
                     (Builtin::CellPutS, _) => CellValue::String(s(0)),
-                    (Builtin::CellIncrementN, _) => {
-                        let x = n(0);
-                        if !x.is_finite() {
-                            return minor("Invalid real number \"nullptr\" ");
-                        }
-                        CellValue::Number(x)
-                    }
-                    _ => {
-                        let x = n(0);
-                        if !x.is_finite() {
-                            return minor("Invalid real number \"nullptr\" ");
-                        }
-                        CellValue::Number(x)
-                    }
+                    _ => CellValue::Number(finite(n(0))?),
                 };
                 if model.rule_applies(&cube, &coords).unwrap_or(false) {
                     return minor("Rule applies to cell");
                 }
-                let increment = spec.op == Builtin::CellIncrementN;
                 drop(model);
-                if self.working().is_none() {
-                    self.tx
-                        .write_one(cube.name(), coords, value, increment)
-                        .map_err(|e| Signal::Minor(e.to_string()))?;
-                } else {
-                    let cells = vec![CellWrite { coords, value }];
-                    self.write_cells(cube.name().to_string(), cells, increment)
-                        .map_err(|e| Signal::Minor(e.to_string()))?;
-                }
+                self.write_cell(cube.name(), coords, value, spec.op == Builtin::CellIncrementN)?;
                 void
             }
             // The value spread over the cell's non-empty leaves in proportion
@@ -344,10 +298,7 @@ impl<'db> Run<'db, '_> {
             Builtin::CellPutProportionalSpread => {
                 let model = self.model();
                 let (cube, dims, coords) = self.cell_with_dims(&model, &a, 1)?;
-                let x = n(0);
-                if !x.is_finite() {
-                    return minor("Invalid real number \"nullptr\" ");
-                }
+                let x = finite(n(0))?;
                 let writes: Vec<(Vec<ElementId>, f64)> = match Cube::classify(&dims, &coords) {
                     CellKind::String => return minor("Cell type is string"),
                     CellKind::Numeric => vec![(coords, x)],
@@ -396,16 +347,9 @@ impl<'db> Run<'db, '_> {
                         out
                     }
                 };
+                drop(model);
                 for (leaf, v) in writes {
-                    if self.working().is_none() {
-                        self.tx
-                            .write_one(cube.name(), leaf, CellValue::Number(v), false)
-                            .map_err(|e| Signal::Minor(e.to_string()))?;
-                    } else {
-                        let cells = vec![CellWrite { coords: leaf, value: CellValue::Number(v) }];
-                        self.write_cells(cube.name().to_string(), cells, false)
-                            .map_err(|e| Signal::Minor(e.to_string()))?;
-                    }
+                    self.write_cell(cube.name(), leaf, CellValue::Number(v), false)?;
                 }
                 void
             }
@@ -417,7 +361,7 @@ impl<'db> Run<'db, '_> {
                 let total = cube.attribute_dimension().is_none()
                     && matches!(Cube::classify(&dims, &coords), CellKind::ConsolidatedNumeric);
                 let ok = !total && !model.rule_applies(&cube, &coords).unwrap_or(false);
-                Ok(Val::Num(f64::from(u8::from(ok))))
+                Ok(flag(ok))
             }
             Builtin::CubeClearData if self.working().is_some() => {
                 minor("CubeClearData clears the base data: not inside a sandbox")
@@ -457,10 +401,10 @@ impl<'db> Run<'db, '_> {
             // server: processes destroy before they create.)
             Builtin::CubeDestroy if self.model().cube(&s(0)).is_err() => void,
             Builtin::CubeDestroy => self.direct(f, vec![Op::DeleteCube { name: s(0) }]),
-            Builtin::CubeExists => Ok(Val::Num(f64::from(u8::from(self.model().cube(&s(0)).is_ok())))),
+            Builtin::CubeExists => Ok(flag(self.model().cube(&s(0)).is_ok())),
             Builtin::CubeGetLogChanges => {
                 let model = self.model();
-                model.cube(&s(0)).map_err(|_| Signal::Minor(format!("Cube \"{}\" Not Found", s(0))))?;
+                cube_or_minor(&model, &s(0))?;
                 let off = cube_property_cell(&model, &s(0), "LOGGING")
                     .and_then(|coords| {
                         model
@@ -476,7 +420,7 @@ impl<'db> Run<'db, '_> {
             Builtin::DimensionCreate => self.direct(f, vec![Op::CreateDimension { name: s(0) }]),
             Builtin::DimensionDestroy if self.model().dimension(&s(0)).is_err() => void,
             Builtin::DimensionDestroy => self.direct(f, vec![Op::DeleteDimension { name: s(0) }]),
-            Builtin::DimensionExists => Ok(Val::Num(f64::from(u8::from(self.meta(f).dimension(&s(0)).is_ok())))),
+            Builtin::DimensionExists => Ok(flag(self.meta(f).dimension(&s(0)).is_ok())),
             Builtin::DimensionElementInsert
             | Builtin::DimensionElementInsertDirect
             | Builtin::DimensionElementDelete
@@ -500,9 +444,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::HierarchyExists => {
                 let model = self.meta(f);
-                Ok(Val::Num(f64::from(u8::from(
-                    model.dimension(&s(0)).ok().is_some_and(|d| d.hierarchy(&s(1)).is_some()),
-                ))))
+                Ok(flag(model.dimension(&s(0)).ok().is_some_and(|d| d.hierarchy(&s(1)).is_some())))
             }
             Builtin::HierarchyCreate => self.direct(f, vec![Op::CreateHierarchy { dimension: s(0), name: s(1) }]),
             Builtin::HierarchyDestroy if !self.model().dimension(&s(0)).is_ok_and(|d| d.hierarchy(&s(1)).is_some()) => {
@@ -515,7 +457,7 @@ impl<'db> Run<'db, '_> {
                     .dimension(&s(0))
                     .ok()
                     .is_some_and(|d| d.hierarchy(&s(1)).is_some_and(|h| d.try_lookup_in(h, &s(2)).is_some()));
-                Ok(Val::Num(f64::from(u8::from(ok))))
+                Ok(flag(ok))
             }
             Builtin::ElementIndex
             | Builtin::ElementName
@@ -616,35 +558,57 @@ impl<'db> Run<'db, '_> {
                 };
                 self.create_subset(f, &dim, "", name, Some(mdx), temporary)
             }
-            Builtin::HierarchySubsetCreate => self.create_subset(f, &s(0), &s(1), s(2), None, n(3) != 0.0),
-            Builtin::HierarchySubsetDestroy => self.destroy_subset(f, &s(0), &s(1), &s(2)),
-            Builtin::HierarchySubsetExists => {
-                let model = self.model();
-                let ok = hierarchy_of(&model, &s(0), &s(1)).is_ok_and(|(_, h)| h.subset(&s(2)).is_some());
-                Ok(Val::Num(f64::from(u8::from(ok))))
+            // (dimension, [hierarchy,] subset, ...)
+            Builtin::SubsetCreate | Builtin::HierarchySubsetCreate => {
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchySubsetCreate);
+                self.create_subset(f, &s(0), &hier, s(1 + at), None, n(2 + at) != 0.0)
             }
-            Builtin::HierarchySubsetElementInsert | Builtin::HierarchySubsetMdxSet => {
-                let op = if spec.op == Builtin::HierarchySubsetMdxSet {
-                    Builtin::SubsetMdxSet
-                } else {
-                    Builtin::SubsetElementInsert
+            Builtin::SubsetDestroy | Builtin::HierarchySubsetDestroy => {
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchySubsetDestroy);
+                self.destroy_subset(f, &s(0), &hier, &s(1 + at))
+            }
+            Builtin::SubsetExists | Builtin::HierarchySubsetExists => {
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchySubsetExists);
+                let model = self.model();
+                Ok(flag(hierarchy_of(&model, &s(0), &hier).is_ok_and(|(_, h)| h.subset(&s(1 + at)).is_some())))
+            }
+            Builtin::SubsetElementInsert
+            | Builtin::SubsetElementDelete
+            | Builtin::SubsetDeleteAllElements
+            | Builtin::SubsetMdxSet => self.subset_change(f, spec.op, &a, ""),
+            Builtin::HierarchySubsetElementInsert
+            | Builtin::HierarchySubsetMdxSet
+            | Builtin::HierarchySubsetElementDelete
+            | Builtin::HierarchySubsetDeleteAllElements => {
+                let op = match spec.op {
+                    Builtin::HierarchySubsetElementInsert => Builtin::SubsetElementInsert,
+                    Builtin::HierarchySubsetMdxSet => Builtin::SubsetMdxSet,
+                    Builtin::HierarchySubsetElementDelete => Builtin::SubsetElementDelete,
+                    _ => Builtin::SubsetDeleteAllElements,
                 };
                 let args: Vec<Val> = a.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, v)| v.clone()).collect();
                 self.subset_change(f, op, &args, &s(1))
             }
-            Builtin::HierarchySubsetGetSize | Builtin::HierarchySubsetGetElementName => {
+            Builtin::SubsetGetSize
+            | Builtin::SubsetGetElementName
+            | Builtin::HierarchySubsetGetSize
+            | Builtin::HierarchySubsetGetElementName => {
+                let (hier, at) = by_hier(matches!(
+                    spec.op,
+                    Builtin::HierarchySubsetGetSize | Builtin::HierarchySubsetGetElementName
+                ));
                 let model = self.model();
-                let elements = subset_members_in(&model, &s(0), &s(1), &s(2)).map_err(Signal::Minor)?;
-                if spec.op == Builtin::HierarchySubsetGetSize {
+                let elements = subset_members_in(&model, &s(0), &hier, &s(1 + at)).map_err(Signal::Minor)?;
+                if matches!(spec.op, Builtin::SubsetGetSize | Builtin::HierarchySubsetGetSize) {
                     Ok(Val::Num(elements.len() as f64))
                 } else {
-                    subset_place(&elements, n(3), &format!("{}:{}:{}", s(0), s(1), s(2))).map(Val::Str)
+                    let subset: Vec<String> = a[..2 + at].iter().map(Val::text).collect();
+                    subset_place(&elements, n(2 + at), &subset.join(":")).map(Val::Str)
                 }
             }
             Builtin::CubeDimensionCountGet => {
                 let model = self.model();
-                let cube = model.cube(&s(0)).map_err(|_| Signal::Minor(format!("Cube \"{}\" Not Found", s(0))))?;
-                Ok(Val::Num(cube.dimensions().len() as f64))
+                Ok(Val::Num(cube_or_minor(&model, &s(0))?.dimensions().len() as f64))
             }
             // Data reservations (addresses: element names joined by a delimiter, '|' by default).
             Builtin::CubeDataReservationAcquire => {
@@ -663,9 +627,7 @@ impl<'db> Run<'db, '_> {
                     .cube(&cube)
                     .and_then(|c| model.cube_dimensions(c))
                     .map_err(|e| Signal::Fatal(e.to_string()))?;
-                let taken = model
-                    .reservations(&cube)
-                    .any(|r| !NameKey::new(&r.user).eq(&NameKey::new(&user)) && r.overlaps(&dims, &address));
+                let taken = model.reservations(&cube).any(|r| r.conflicts(&user, &dims, &address));
                 if taken && !force && !shared {
                     return Ok(Val::Num(0.0));
                 }
@@ -696,9 +658,7 @@ impl<'db> Run<'db, '_> {
                 let (cube, user) = (s(1), s(2));
                 let model = self.model();
                 let mine = model.reservations(&cube).filter(|r| user.is_empty() || names_equal(&r.user, &user));
-                let i = (n(0) as usize).max(1) - 1;
-                let out = mine.into_iter().nth(i).map(|r| r.describe(&s(3))).unwrap_or_default();
-                Ok(Val::Str(out))
+                Ok(nth_described(mine, n(0), &s(3)))
             }
             Builtin::CubeDataReservationGetConflicts => {
                 let (cube, user) = (s(1), s(2));
@@ -710,11 +670,8 @@ impl<'db> Run<'db, '_> {
                     .cube(&cube)
                     .and_then(|c| model.cube_dimensions(c))
                     .map_err(|e| Signal::Fatal(e.to_string()))?;
-                let theirs =
-                    model.reservations(&cube).filter(|r| !names_equal(&r.user, &user) && r.overlaps(&dims, &address));
-                let i = (n(0) as usize).max(1) - 1;
-                let out = theirs.into_iter().nth(i).map(|r| r.describe(&delim)).unwrap_or_default();
-                Ok(Val::Str(out))
+                let theirs = model.reservations(&cube).filter(|r| r.conflicts(&user, &dims, &address));
+                Ok(nth_described(theirs, n(0), &delim))
             }
             Builtin::RuleLoadFromFile => {
                 let path = self.path(&s(1))?;
@@ -745,7 +702,7 @@ impl<'db> Run<'db, '_> {
             {
                 // The reference server aborts the run (before a change
                 // is queued for the end of the procedure).
-                Err(Signal::Fatal(format!("{}: {NO_SECURITY_ACCESS}", spec.name)))
+                Err(no_security_access(spec))
             }
             // Like the reference server, clients and groups are added and
             // removed when the procedure ends.
@@ -885,16 +842,11 @@ impl<'db> Run<'db, '_> {
                 let (cube, mask) = (s(0), s(1));
                 let model = self.model();
                 let c = model.cube(&cube).map_err(|_| Signal::Minor(format!("Cube \"{cube}\" not found")))?;
-                let flags: Vec<bool> = mask.split(':').map(|x| x.trim() == "1").collect();
-                if flags.len() != c.dimensions().len() || !flags.iter().any(|f| *f) {
-                    return minor(format!("Invalid dimension mask \"{mask}\" for cube \"{cube}\""));
-                }
+                let mut dims = masked_dims(c, &cube, &mask)?;
                 let name = format!("{}{}", saltydb_core::security::CELL_SECURITY_PREFIX, c.name());
                 if model.cube(&name).is_ok() {
                     return Ok(Val::Num(0.0));
                 }
-                let mut dims: Vec<String> =
-                    c.dimensions().iter().zip(&flags).filter(|(_, f)| **f).map(|(d, _)| d.clone()).collect();
                 dims.push(saltydb_core::security::GROUPS.into());
                 self.direct(f, vec![Op::CreateCube { name, dimensions: dims }])?;
                 Ok(Val::Num(1.0))
@@ -902,7 +854,7 @@ impl<'db> Run<'db, '_> {
             Builtin::CellSecurityCubeDestroy => {
                 let name = format!("{}{}", saltydb_core::security::CELL_SECURITY_PREFIX, s(0));
                 let model = self.model();
-                model.cube(&s(0)).map_err(|_| Signal::Minor(format!("Cube \"{}\" Not Found", s(0))))?;
+                cube_or_minor(&model, &s(0))?;
                 if model.cube(&name).is_ok() {
                     self.direct(f, vec![Op::DeleteCube { name }])?;
                 }
@@ -926,15 +878,7 @@ impl<'db> Run<'db, '_> {
                 if a.len() != base + 1 + dims.len() {
                     return minor(format!("{} needs {} element arguments and a group", spec.name, dims.len() - 1));
                 }
-                let mut coords = Vec::with_capacity(dims.len());
-                for (i, d) in dims.iter().enumerate() {
-                    let name = s(base + 1 + i);
-                    let id = d.lookup_default(&name);
-                    let Some(id) = id else {
-                        return minor(format!("Element \"{name}\" not found in dimension \"{}\"", d.name()));
-                    };
-                    coords.push(id);
-                }
+                let coords = coords_by_names(&dims, (0..dims.len()).map(|i| s(base + 1 + i)))?;
                 if put {
                     let level = s(0).trim().to_ascii_uppercase();
                     self.direct(
@@ -992,12 +936,7 @@ impl<'db> Run<'db, '_> {
                 let (cube, mask) = (s(0), s(1));
                 let model = self.model();
                 let c = model.cube(&cube).map_err(|_| Signal::Minor(format!("Cube \"{cube}\" not found")))?;
-                let flags: Vec<bool> = mask.split(':').map(|x| x.trim() == "1").collect();
-                if flags.len() != c.dimensions().len() || !flags.iter().any(|f| *f) {
-                    return minor(format!("Invalid dimension mask \"{mask}\" for cube \"{cube}\""));
-                }
-                let mut dims: Vec<String> =
-                    c.dimensions().iter().zip(&flags).filter(|(_, f)| **f).map(|(d, _)| d.clone()).collect();
+                let mut dims = masked_dims(c, &cube, &mask)?;
                 dims.push(OVERLAY_DIMENSION.into());
                 let mut ops = Vec::new();
                 if model.dimension(OVERLAY_DIMENSION).is_err() {
@@ -1021,7 +960,7 @@ impl<'db> Run<'db, '_> {
             Builtin::SecurityOverlayDestroyGlobalDefault => {
                 let name = format!("{}{}", saltydb_core::security::OVERLAY_PREFIX, s(0));
                 let model = self.model();
-                model.cube(&s(0)).map_err(|_| Signal::Minor(format!("Cube \"{}\" Not Found", s(0))))?;
+                cube_or_minor(&model, &s(0))?;
                 if model.cube(&name).is_err() {
                     return void;
                 }
@@ -1044,16 +983,14 @@ impl<'db> Run<'db, '_> {
                     return minor(format!("{} needs {} element arguments", spec.name, picked.len()));
                 }
                 let dims = model.cube_dimensions(ov).map_err(|e| Signal::Minor(e.to_string()))?;
-                let mut coords = Vec::with_capacity(dims.len());
-                for (i, d) in dims.iter().enumerate() {
-                    let name =
-                        if i < picked.len() { s(2 + i) } else { saltydb_core::security::OVERLAY_ELEMENT.to_string() };
-                    let id = d.lookup_default(&name);
-                    let Some(id) = id else {
-                        return minor(format!("Element \"{name}\" not found in dimension \"{}\"", d.name()));
-                    };
-                    coords.push(id);
-                }
+                let names = (0..dims.len()).map(|i| {
+                    if i < picked.len() {
+                        s(2 + i)
+                    } else {
+                        saltydb_core::security::OVERLAY_ELEMENT.to_string()
+                    }
+                });
+                let coords = coords_by_names(&dims, names)?;
                 let value = if value != 0.0 { "1".to_string() } else { String::new() };
                 self.direct(
                     f,
@@ -1090,11 +1027,10 @@ impl<'db> Run<'db, '_> {
             }
             // (The sort itself is set with the dimension's properties.)
             Builtin::DimensionSortOrder | Builtin::HierarchySortOrder => {
-                let by_hier = spec.op == Builtin::HierarchySortOrder;
-                let at = 1 + usize::from(by_hier);
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchySortOrder);
+                let at = at + 1;
                 let model = self.meta(f);
-                hierarchy_of(&model, &s(0), &if by_hier { s(1) } else { String::new() })
-                    .map_err(|e| Signal::Minor(format!("{e}.")))?;
+                hierarchy_of(&model, &s(0), &hier).map_err(|e| Signal::Minor(format!("{e}.")))?;
                 let check = |i: usize, what: &str, names: &[&str]| match s(i) {
                     given if given.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(&given)) => Ok(()),
                     given => Err(Signal::Minor(format!("Invalid {what} \"{given}\"."))),
@@ -1158,10 +1094,10 @@ impl<'db> Run<'db, '_> {
             | Builtin::HierarchySubsetElementExists
             | Builtin::HierarchySubsetElementGetIndex => {
                 // (dimension, [hierarchy,] subset, element[, start])
-                let by_hier =
-                    matches!(spec.op, Builtin::HierarchySubsetElementExists | Builtin::HierarchySubsetElementGetIndex);
-                let at = usize::from(by_hier);
-                let hier = if by_hier { s(1) } else { String::new() };
+                let (hier, at) = by_hier(matches!(
+                    spec.op,
+                    Builtin::HierarchySubsetElementExists | Builtin::HierarchySubsetElementGetIndex
+                ));
                 let model = self.model();
                 let index = matches!(spec.op, Builtin::SubsetElementGetIndex | Builtin::HierarchySubsetElementGetIndex);
                 let members = match subset_members_in(&model, &s(0), &hier, &s(1 + at)) {
@@ -1184,12 +1120,12 @@ impl<'db> Run<'db, '_> {
                 let found = wanted
                     .and_then(|w| members.iter().skip(start).position(|m| NameKey::new(m) == w))
                     .map(|i| i + start + 1);
-                Ok(Val::Num(if index { found.map_or(0.0, |i| i as f64) } else { f64::from(u8::from(found.is_some())) }))
+                Ok(if index { Val::Num(found.map_or(0.0, |i| i as f64)) } else { flag(found.is_some()) })
             }
             Builtin::SubsetMdxGet | Builtin::HierarchySubsetMdxGet => {
-                let by_hier = spec.op == Builtin::HierarchySubsetMdxGet;
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchySubsetMdxGet);
+                let name = s(1 + at);
                 let model = self.model();
-                let (hier, name) = if by_hier { (s(1), s(2)) } else { (String::new(), s(1)) };
                 let (d, h) = hierarchy_of(&model, &s(0), &hier).map_err(Signal::Minor)?;
                 let sub = h.subset(&name).ok_or_else(|| Signal::Minor(no_subset(&name, d, h)))?;
                 Ok(Val::Str(sub.expression.clone().unwrap_or_default()))
@@ -1201,16 +1137,16 @@ impl<'db> Run<'db, '_> {
                 // added meanwhile are in it); cleared: it keeps them (a list
                 // is left as it is, so what others put into it or took out
                 // meanwhile stays).
-                let by_hier = spec.op == Builtin::HierarchySubsetIsAllSet;
-                let (hier, sub, flag) = if by_hier { (s(1), s(2), n(3)) } else { (String::new(), s(1), n(2)) };
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchySubsetIsAllSet);
+                let (sub, set) = (s(1 + at), n(2 + at));
                 let model = self.model();
                 let (d, h) = hierarchy_of(&model, &s(0), &hier).map_err(Signal::Minor)?;
                 let existing = h.subset(&sub).ok_or_else(|| Signal::Minor(no_subset(&sub, d, h)))?.clone();
-                if flag == 0.0 && existing.expression.is_none() {
+                if set == 0.0 && existing.expression.is_none() {
                     return Ok(Val::Num(0.0));
                 }
                 let (dimension, hierarchy) = (d.name().to_string(), h.name().to_string());
-                if flag != 0.0 {
+                if set != 0.0 {
                     drop(model);
                     return self.direct(f, vec![Op::SetSubsetAll { dimension, hierarchy, name: existing.name }]);
                 }
@@ -1227,35 +1163,6 @@ impl<'db> Run<'db, '_> {
                         Op::CreateSubset { dimension, hierarchy, name: existing.name, expression, elements },
                     ],
                 )
-            }
-            Builtin::HierarchySubsetElementDelete | Builtin::HierarchySubsetDeleteAllElements => {
-                let op = if spec.op == Builtin::HierarchySubsetElementDelete {
-                    Builtin::SubsetElementDelete
-                } else {
-                    Builtin::SubsetDeleteAllElements
-                };
-                let args: Vec<Val> = a.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, v)| v.clone()).collect();
-                self.subset_change(f, op, &args, &s(1))
-            }
-            Builtin::SubsetCreate => self.create_subset(f, &s(0), "", s(1), None, n(2) != 0.0),
-            Builtin::SubsetDestroy => self.destroy_subset(f, &s(0), "", &s(1)),
-            Builtin::SubsetExists => {
-                let model = self.model();
-                let ok = hierarchy_of(&model, &s(0), "").is_ok_and(|(_, h)| h.subset(&s(1)).is_some());
-                Ok(Val::Num(f64::from(u8::from(ok))))
-            }
-            Builtin::SubsetElementInsert
-            | Builtin::SubsetElementDelete
-            | Builtin::SubsetDeleteAllElements
-            | Builtin::SubsetMdxSet => self.subset_change(f, spec.op, &a, ""),
-            Builtin::SubsetGetSize | Builtin::SubsetGetElementName => {
-                let model = self.model();
-                let elements = subset_members(&model, &s(0), &s(1)).map_err(Signal::Minor)?;
-                if spec.op == Builtin::SubsetGetSize {
-                    Ok(Val::Num(elements.len() as f64))
-                } else {
-                    subset_place(&elements, n(2), &format!("{}:{}", s(0), s(1))).map(Val::Str)
-                }
             }
             Builtin::ViewCreate
             | Builtin::ViewDestroy
@@ -1276,14 +1183,12 @@ impl<'db> Run<'db, '_> {
             | Builtin::ViewMdxSet
             | Builtin::ViewExtractSkipConsolidatedStringsSet => self.view_function(f, spec.op, &a),
             Builtin::GetProcessName => Ok(Val::Str(f.process.name.clone())),
-            Builtin::GetUseActiveSandboxProperty => Ok(Val::Num(f64::from(u8::from(self.use_active)))),
+            Builtin::GetUseActiveSandboxProperty => Ok(flag(self.use_active)),
             Builtin::SetUseActiveSandboxProperty => {
                 self.use_active = n(0) != 0.0;
                 void
             }
-            Builtin::ServerSandboxExists => {
-                Ok(Val::Num(f64::from(u8::from(self.model().sandbox(&self.env.user, &s(0)).is_some()))))
-            }
+            Builtin::ServerSandboxExists => Ok(flag(self.model().sandbox(&self.env.user, &s(0)).is_some())),
             Builtin::ServerSandboxListCountGet => Ok(Val::Num(self.user_sandboxes().len() as f64)),
             Builtin::ServerSandboxGet => {
                 let i = n(0) as usize;
@@ -1309,11 +1214,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::CubeAttrDelete | Builtin::DimensionAttrDelete => {
                 let cubes = spec.op == Builtin::CubeAttrDelete;
-                let attrs = if cubes {
-                    saltydb_core::security::CUBE_ATTRIBUTES
-                } else {
-                    saltydb_core::security::DIMENSION_ATTRIBUTES
-                };
+                let attrs = object_attribute_cube(cubes);
                 let model = self.model();
                 let there = model.dimension(attrs).is_ok_and(|d| d.lookup(attrs, &s(0)).is_ok());
                 match there {
@@ -1351,8 +1252,8 @@ impl<'db> Run<'db, '_> {
                 })
             }
             Builtin::DimensionTopElementInsert | Builtin::HierarchyTopElementInsert => {
-                let (hier, name) =
-                    if spec.op == Builtin::HierarchyTopElementInsert { (s(1), s(3)) } else { (String::new(), s(2)) };
+                let (hier, at) = by_hier(spec.op == Builtin::HierarchyTopElementInsert);
+                let name = s(2 + at);
                 let model = self.meta(f);
                 let exists = hierarchy_of(&model, &s(0), &hier)
                     .map(|(d, h)| d.try_lookup_in(h, &name).is_some())
@@ -1374,7 +1275,7 @@ impl<'db> Run<'db, '_> {
             Builtin::HierarchyContainsAllLeaves => {
                 let model = self.meta(f);
                 let all = model.dimension(&s(0)).ok().is_some_and(|d| hierarchy_has_all_leaves(d, &s(1)));
-                Ok(Val::Num(f64::from(u8::from(all))))
+                Ok(flag(all))
             }
             Builtin::CubeTimeLastUpdated => {
                 let model = self.model();
@@ -1383,8 +1284,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::CubeRuleAppend => {
                 let model = self.model();
-                let cube =
-                    model.cube(&s(0)).map_err(|_| Signal::Minor(format!("Cube \"{}\" Not Found", s(0))))?.clone();
+                let cube = cube_or_minor(&model, &s(0))?.clone();
                 let mut text = model.cube_rules(&cube).map(|r| r.text.clone()).unwrap_or_default();
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
@@ -1445,4 +1345,35 @@ impl<'db> Run<'db, '_> {
             Builtin::ClientUser => Ok(Val::Str(self.env.user.clone())),
         }
     }
+}
+
+/// The dimensions of a cube a mask (`1:0:1`) picks: one flag per
+/// dimension, one at least set.
+fn masked_dims(c: &Cube, cube: &str, mask: &str) -> Flow<Vec<String>> {
+    let flags: Vec<bool> = mask.split(':').map(|x| x.trim() == "1").collect();
+    if flags.len() != c.dimensions().len() || !flags.iter().any(|f| *f) {
+        return minor(format!("Invalid dimension mask \"{mask}\" for cube \"{cube}\""));
+    }
+    Ok(c.dimensions().iter().zip(&flags).filter(|(_, f)| **f).map(|(d, _)| d.clone()).collect())
+}
+
+/// The coordinates of elements named one per dimension.
+fn coords_by_names(dims: &[Arc<Dimension>], names: impl Iterator<Item = String>) -> Flow<Vec<ElementId>> {
+    dims.iter()
+        .zip(names)
+        .map(|(d, name)| {
+            d.lookup_default(&name)
+                .ok_or_else(|| Signal::Minor(format!("Element \"{name}\" not found in dimension \"{}\"", d.name())))
+        })
+        .collect()
+}
+
+/// The reservation at a place (from 1) of those found, as
+/// `CubeDataReservationGet` writes it (none: empty).
+fn nth_described<'r>(
+    mut found: impl Iterator<Item = &'r saltydb_core::reservation::Reservation>,
+    place: f64,
+    delimiter: &str,
+) -> Val {
+    Val::Str(found.nth((place as usize).max(1) - 1).map(|r| r.describe(delimiter)).unwrap_or_default())
 }

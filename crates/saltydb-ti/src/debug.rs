@@ -14,7 +14,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::parse::Procedure;
+use super::parse::{CmpOp, Procedure};
 use super::process::{ParamValue, Process};
 use super::run::{self, Env, Outcome};
 use saltydb_core::cancel::{self, Token};
@@ -109,7 +109,7 @@ impl Breakpoint {
 /// works out can change anything, nor take long).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Condition {
-    Compare(Operand, Comparison, Operand),
+    Compare(Operand, CmpOp, Operand),
     And(Box<Condition>, Box<Condition>),
     Or(Box<Condition>, Box<Condition>),
     Not(Box<Condition>),
@@ -120,16 +120,6 @@ pub enum Operand {
     Number(f64),
     Text(String),
     Variable(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Comparison {
-    Eq,
-    Ne,
-    Lt,
-    Gt,
-    Le,
-    Ge,
 }
 
 /// How deep parentheses and `~` may nest in a condition (a condition of a
@@ -186,14 +176,7 @@ impl Condition {
                     (ParamValue::Text(a), ParamValue::Text(b)) => saltydb_core::scalar::text_order(&a, &b),
                     _ => return None,
                 };
-                match op {
-                    Comparison::Eq => order.is_eq(),
-                    Comparison::Ne => order.is_ne(),
-                    Comparison::Lt => order.is_lt(),
-                    Comparison::Gt => order.is_gt(),
-                    Comparison::Le => order.is_le(),
-                    Comparison::Ge => order.is_ge(),
-                }
+                op.holds(order)
             }
         })
     }
@@ -258,7 +241,7 @@ impl CondParser<'_> {
         Ok(Condition::Compare(a, op, b))
     }
 
-    fn comparison(&mut self) -> Result<Comparison, String> {
+    fn comparison(&mut self) -> Result<CmpOp, String> {
         self.blanks();
         // (`@` marks the text comparisons; both kinds compare what they
         // are given, numbers as numbers and text as text.)
@@ -267,13 +250,13 @@ impl CondParser<'_> {
         }
         let two: String = self.chars.iter().skip(self.at).take(2).collect();
         let (op, len) = match two.as_str() {
-            "<>" => (Comparison::Ne, 2),
-            "<=" => (Comparison::Le, 2),
-            ">=" => (Comparison::Ge, 2),
+            "<>" => (CmpOp::Ne, 2),
+            "<=" => (CmpOp::Le, 2),
+            ">=" => (CmpOp::Ge, 2),
             _ => match self.chars.get(self.at) {
-                Some('=') => (Comparison::Eq, 1),
-                Some('<') => (Comparison::Lt, 1),
-                Some('>') => (Comparison::Gt, 1),
+                Some('=') => (CmpOp::Eq, 1),
+                Some('<') => (CmpOp::Lt, 1),
+                Some('>') => (CmpOp::Gt, 1),
                 _ => return Err(self.error()),
             },
         };
@@ -402,7 +385,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl DebugSession {
     pub fn snapshot(&self) -> DebugState {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.lock().clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DebugState> {
@@ -435,11 +418,26 @@ impl DebugSession {
     /// run), and the wait goes on until the run has ended.
     fn wait_in<'a>(
         &'a self,
-        mut s: std::sync::MutexGuard<'a, DebugState>,
+        s: std::sync::MutexGuard<'a, DebugState>,
         generation: u64,
     ) -> std::sync::MutexGuard<'a, DebugState> {
-        let _waiting = cancel::waiting_for(|| format!("the debugged process '{}'", self.process));
-        while s.generation <= generation && s.status != DebugStatus::Complete {
+        self.wait_while(
+            s,
+            || format!("the debugged process '{}'", self.process),
+            |s| s.generation <= generation && s.status != DebugStatus::Complete,
+        )
+    }
+
+    /// Waits, with the state locked, while `pending` holds, shown waiting
+    /// for `what`; a cancel of the waiting work cancels the run.
+    fn wait_while<'a>(
+        &'a self,
+        mut s: std::sync::MutexGuard<'a, DebugState>,
+        what: impl FnOnce() -> String,
+        pending: impl Fn(&DebugState) -> bool,
+    ) -> std::sync::MutexGuard<'a, DebugState> {
+        let _waiting = cancel::waiting_for(what);
+        while pending(&s) {
             if cancel::cancelled() && !self.token.is_cancelled() {
                 self.token.cancel();
                 self.cv.notify_all();
@@ -456,15 +454,8 @@ impl DebugSession {
     pub fn resume(&self, command: Command) -> Option<DebugState> {
         let mut s = self.lock();
         if s.driving {
-            let _waiting =
-                cancel::waiting_for(|| format!("another command to the debugged process '{}'", self.process));
-            while s.driving {
-                if cancel::cancelled() && !self.token.is_cancelled() {
-                    self.token.cancel();
-                    self.cv.notify_all();
-                }
-                s = self.cv.wait_timeout(s, CANCEL_POLL).unwrap_or_else(|e| e.into_inner()).0;
-            }
+            let what = || format!("another command to the debugged process '{}'", self.process);
+            s = self.wait_while(s, what, |s| s.driving);
         }
         if s.status != DebugStatus::Paused {
             return None;
@@ -582,10 +573,7 @@ impl DebugSession {
         if !stepping && hit.is_none() {
             return true;
         }
-        s.current = hit;
-        drop(s);
-        let stack = frames.unwrap_or_else(|| frame.map(|f| f()).unwrap_or_default());
-        self.pause(stack)
+        self.pause_at(s, hit, frames, frame)
     }
 
     /// Called after an assignment: pauses on a matching data breakpoint.
@@ -601,6 +589,18 @@ impl DebugSession {
         if hit.is_none() {
             return true;
         }
+        self.pause_at(s, hit, frames, frame)
+    }
+
+    /// Pauses at the breakpoint hit (if one was), with the frames made for
+    /// its condition or made now.
+    fn pause_at(
+        &self,
+        mut s: std::sync::MutexGuard<'_, DebugState>,
+        hit: Option<i32>,
+        frames: Option<Vec<StackFrame>>,
+        frame: Option<impl FnOnce() -> Vec<StackFrame>>,
+    ) -> bool {
         s.current = hit;
         drop(s);
         let stack = frames.unwrap_or_else(|| frame.map(|f| f()).unwrap_or_default());
@@ -667,21 +667,9 @@ impl DebugSession {
 }
 
 /// Starts debugging a process on its own thread; it pauses before its
-/// first statement. Returns once it has paused (or completed).
-pub fn start(
-    db: Arc<Database>,
-    process: Process,
-    args: Vec<(String, ParamValue)>,
-    env: Env,
-    id: String,
-    timeout: Duration,
-) -> Arc<DebugSession> {
-    start_with(db, process, args, env, id, timeout, Token::new(), Box::new(|_: &Outcome| {}))
-}
-
-/// [`start`], the run working under `token` (which cancels it), and
-/// `keep` held until the run has ended: dropped just before the session
-/// says it is complete (a listing of the running work the run is in).
+/// first statement. Returns once it has paused (or completed). The run
+/// works under `token` (which cancels it); `on_end` is called with its
+/// outcome just before the session says it is complete.
 #[allow(clippy::too_many_arguments)]
 pub fn start_with(
     db: Arc<Database>,

@@ -89,6 +89,16 @@ struct CopyJob {
     failed: Option<Error>,
 }
 
+/// The place of a handle (an array's or a started process's, from 1)
+/// among the run's (none: past them all).
+fn handle_index(handle: f64) -> usize {
+    if handle >= 1.0 && handle.fract() == 0.0 {
+        handle as usize - 1
+    } else {
+        usize::MAX
+    }
+}
+
 fn no_array(handle: f64) -> Signal {
     Signal::Minor(format!("Array {} does not exist", format_number(handle)))
 }
@@ -103,8 +113,7 @@ fn place_in(index: f64, len: usize) -> Flow<usize> {
 
 impl<'db> Run<'db, '_> {
     fn array(&mut self, handle: f64) -> Flow<&mut Array> {
-        let at = if handle >= 1.0 && handle.fract() == 0.0 { handle as usize - 1 } else { usize::MAX };
-        self.arrays.get_mut(at).and_then(Option::as_mut).ok_or_else(|| no_array(handle))
+        self.arrays.get_mut(handle_index(handle)).and_then(Option::as_mut).ok_or_else(|| no_array(handle))
     }
 
     fn new_array(&mut self, array: Array) -> Val {
@@ -113,9 +122,8 @@ impl<'db> Run<'db, '_> {
     }
 
     fn task(&self, token: f64) -> Flow<Arc<Task>> {
-        let at = if token >= 1.0 && token.fract() == 0.0 { token as usize - 1 } else { usize::MAX };
         self.tasks
-            .get(at)
+            .get(handle_index(token))
             .cloned()
             .ok_or_else(|| Signal::Minor(format!("No process was started as {}", format_number(token))))
     }
@@ -194,24 +202,21 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::ArrayDestroy => {
                 self.array(n(0))?;
-                self.arrays[n(0) as usize - 1] = None;
+                self.arrays[handle_index(n(0))] = None;
                 void
             }
             Builtin::ArraySort => {
-                let descending = n(1) != 0.0;
-                match self.array(n(0))? {
-                    Array::Numbers(v) => {
-                        v.sort_by(f64::total_cmp);
-                        if descending {
-                            v.reverse();
-                        }
-                    }
+                let array = self.array(n(0))?;
+                match array {
+                    Array::Numbers(v) => v.sort_by(f64::total_cmp),
                     // (As the text comparisons of the language: whatever the case.)
-                    Array::Text(v) => {
-                        v.sort_by_cached_key(|t| t.to_lowercase());
-                        if descending {
-                            v.reverse();
-                        }
+                    Array::Text(v) => v.sort_by_cached_key(|t| t.to_lowercase()),
+                }
+                // (Descending: the ascending order backwards, ties too.)
+                if n(1) != 0.0 {
+                    match array {
+                        Array::Numbers(v) => v.reverse(),
+                        Array::Text(v) => v.reverse(),
                     }
                 }
                 void
@@ -324,32 +329,11 @@ impl<'db> Run<'db, '_> {
         let Ok(child) = model.process(&name).cloned() else {
             return Err(Signal::Abort);
         };
-        let mut passed = Vec::new();
-        for pair in a[1..].chunks(2) {
-            let pname = pair[0].text();
-            let Some(prm) = child.parameters.iter().find(|p| p.name.eq_ignore_ascii_case(&pname)) else {
-                return Err(Signal::Abort);
-            };
-            let value = match pair.get(1) {
-                Some(Val::Num(x)) => ParamValue::Number(*x),
-                Some(Val::Str(x)) => ParamValue::Text(x.clone()),
-                None => prm.value.clone(),
-            };
-            if matches!(value, ParamValue::Number(_)) != matches!(prm.value, ParamValue::Number(_)) {
-                return Err(Signal::Abort);
-            }
-            passed.push((prm.name.clone(), value));
-        }
+        let passed = passed_args(&child, &a[1..], |_| Signal::Abort, true)?;
         let task = Task::new(&child.name);
         match self.tx.database().shared() {
             Some(db) => self.start_apart(db, "AsyncExecuteProcess", child.name.clone(), passed, Some(task.clone()))?,
-            None => {
-                let outcome = self.process_compiled(&child, None, &passed).map_err(|e| Signal::Fatal(e.to_string()))?;
-                task.finish(outcome.exit_code);
-                if let Some(log) = outcome.log {
-                    self.child_logs.push(log);
-                }
-            }
+            None => task.finish(self.run_inline(&child, &passed)?),
         }
         self.tasks.push(task);
         Ok(Val::Num(self.tasks.len() as f64))

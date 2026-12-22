@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::parse::Program;
 use super::process::{DataSource, Process, VarKind};
-use super::run::{axis_members, Env, Val};
+use super::run::{axis_members, subset_elements, Env, Val};
 use saltydb_core::cube::Cube;
 use saltydb_core::dimension::{ElementId, ElementType};
 use saltydb_core::mdx::eval::MAX_SET_TUPLES;
@@ -105,20 +105,20 @@ pub(crate) fn init_variables(vars: &mut [Val], program: &Program, ds: &DataSourc
 }
 
 fn var_text(vars: &[Val], program: &Program, name: &str) -> String {
-    program
-        .slot(name)
-        .map(|i| match &vars[i] {
-            Val::Str(s) => s.clone(),
-            Val::Num(n) => super::run::format_number(*n),
-        })
-        .unwrap_or_default()
+    program.slot(name).map(|i| vars[i].text()).unwrap_or_default()
 }
 
 fn var_num(vars: &[Val], program: &Program, name: &str) -> f64 {
-    program.slot(name).map_or(0.0, |i| match &vars[i] {
-        Val::Num(n) => *n,
-        Val::Str(s) => s.trim().parse().unwrap_or(0.0),
-    })
+    program.slot(name).map_or(0.0, |i| vars[i].num())
+}
+
+/// The type the Prolog left in DatasourceType (the definition's when the
+/// process never names the variable).
+pub(crate) fn kind(process: &Process, vars: &[Val], program: &Program) -> String {
+    match program.slot("DatasourceType") {
+        Some(_) => var_text(vars, program, "DatasourceType"),
+        None => process.data_source.kind.clone(),
+    }
 }
 
 type Records = Box<dyn Iterator<Item = Result<Record, String>>>;
@@ -132,13 +132,7 @@ pub(crate) fn open(
     program: &Program,
     env: &Env,
 ) -> Result<Records, String> {
-    // The type the Prolog left in DatasourceType (the definition's when
-    // the process never names the variable).
-    let kind = match program.slot("DatasourceType") {
-        Some(_) => var_text(vars, program, "DatasourceType"),
-        None => process.data_source.kind.clone(),
-    }
-    .to_ascii_uppercase();
+    let kind = kind(process, vars, program).to_ascii_uppercase();
     let name = var_text(vars, program, "DatasourceNameForServer");
     match kind.as_str() {
         "ASCII" | "CHARACTERDELIMITED" => {
@@ -195,20 +189,16 @@ pub(crate) fn open(
                         owned.drain(..'\u{feff}'.len_utf8());
                     }
                     if fixed && owned.len() < u32::MAX as usize {
-                        let b = owned.as_bytes();
-                        if widths.iter().all(|&(start, end)| {
-                            let from = start.saturating_sub(1).min(b.len());
-                            let to = end.min(b.len()).max(from);
-                            owned.is_char_boundary(from) && owned.is_char_boundary(to)
-                        }) {
-                            let spans = widths
-                                .iter()
-                                .map(|&(start, end)| {
-                                    let from = start.saturating_sub(1).min(b.len());
-                                    let to = end.min(b.len()).max(from);
-                                    (from as u32, to as u32)
-                                })
-                                .collect();
+                        let len = owned.len();
+                        let spans: Vec<(u32, u32)> = widths
+                            .iter()
+                            .map(|&(start, end)| {
+                                let from = start.saturating_sub(1).min(len);
+                                (from as u32, end.min(len).max(from) as u32)
+                            })
+                            .collect();
+                        let whole = |at: u32| owned.is_char_boundary(at as usize);
+                        if spans.iter().all(|&(from, to)| whole(from) && whole(to)) {
                             return Some(Ok(Record { line, data: RecordData::Sliced { raw: owned, spans } }));
                         }
                     }
@@ -224,8 +214,11 @@ pub(crate) fn open(
                         spans.push((start as u32, owned.len() as u32));
                         return Some(Ok(Record { line, data: RecordData::Sliced { raw: owned, spans } }));
                     }
-                    let fields =
-                        if fixed { split_fixed(&owned, &widths) } else { split_delimited(&owned, &delimiter, &quote) };
+                    let fields = if fixed {
+                        split_fixed(&owned, &widths)
+                    } else {
+                        split_delimited(&owned, delim_char, quote_char)
+                    };
                     return Some(Ok(Record {
                         line,
                         data: RecordData::Fields(fields.into_iter().map(Field::Text).collect()),
@@ -272,13 +265,8 @@ pub(crate) fn open(
             let listed = match h.subset(&subset) {
                 _ if all => h.members().len(),
                 Some(sub) if sub.expression.is_none() => sub.elements.len(),
-                Some(_) => {
-                    let axis = saltydb_core::view::ViewAxis {
-                        dimension: d.name().to_string(),
-                        hierarchy: h.name().to_string(),
-                        subset: saltydb_core::view::SubsetRef::Named(subset.clone()),
-                    };
-                    let members = axis_members(model, &axis);
+                Some(sub) => {
+                    let members = subset_elements(model, d, sub);
                     return Ok(Box::new(members.into_iter().enumerate().map(move |(i, m)| record(i, m))));
                 }
                 None => return Err(format!("Subset \"{subset}\" not found")),
@@ -324,13 +312,9 @@ pub(crate) fn open(
 }
 
 /// Splits a delimited line; quoted fields may contain the delimiter, and a
-/// doubled quote stands for one.
-fn split_delimited(line: &str, delimiter: &str, quote: &str) -> Vec<String> {
-    let delim = delimiter.chars().next().unwrap_or(',');
-    let q = quote.chars().next();
-    if q.is_none_or(|q| !line.contains(q)) {
-        return line.split(delim).map(str::to_string).collect();
-    }
+/// doubled quote stands for one. (A line without quotes is sliced instead,
+/// see `RecordData::Sliced`.)
+fn split_delimited(line: &str, delim: char, q: Option<char>) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -561,16 +545,8 @@ pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, data: &Re
 /// made before the first was used: a string a member a cell, hundreds of
 /// bytes a cell beside the result's own twenty.)
 fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Record>, String> {
-    let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
-    let r = saltydb_core::mdx::execute(
-        model,
-        &q,
-        saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() },
-        &saltydb_core::mdx::AllowAll,
-    )
-    .map_err(|e| e.to_string())?;
     // The query's axes, then the slicer axis when there is one.
-    let axes = q.axes.len().min(r.axes.len());
+    let (axes, r) = run_view_mdx(model, mdx)?;
     let slicer: Vec<String> = r.axes[axes..]
         .iter()
         .filter_map(|a| a.tuples.first())
@@ -578,11 +554,8 @@ fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Rec
         .collect();
     Ok((0..r.cells.len()).map(move |n| {
         let mut values: Vec<Field> = Vec::new();
-        let mut rest = n;
-        for a in &r.axes[..axes] {
-            let size = a.tuples.len().max(1);
-            let i = rest % size;
-            rest /= size;
+        let query_axes = &r.axes[..axes];
+        for (a, i) in query_axes.iter().zip(tuple_places(query_axes.iter().map(|a| a.tuples.len().max(1)), n)) {
             if let Some(t) = a.tuples.get(i) {
                 values.extend(t.iter().map(|m| Field::Text(m.name.to_string())));
             }
@@ -605,11 +578,9 @@ pub(crate) fn mdx_view_leaves(
     cube: &Cube,
     mdx: &str,
 ) -> Result<Vec<(Vec<ElementId>, CellValue)>, String> {
-    let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
-    let opts = saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() };
-    let r = saltydb_core::mdx::execute(model, &q, opts, &saltydb_core::mdx::AllowAll).map_err(|e| e.to_string())?;
+    let (axes, r) = run_view_mdx(model, mdx)?;
     let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
-    let (query_axes, slicer) = r.axes.split_at(q.axes.len().min(r.axes.len()));
+    let (query_axes, slicer) = r.axes.split_at(axes);
     let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len().max(1)).collect();
     let mut out = Vec::new();
     'cells: for n in 0..r.cells.len() {
@@ -622,13 +593,8 @@ pub(crate) fn mdx_view_leaves(
             continue;
         }
         let mut coords: Vec<Option<ElementId>> = vec![None; dims.len()];
-        let mut rest = n;
-        let mut places = Vec::with_capacity(r.axes.len());
-        for size in &sizes {
-            places.push(rest % size);
-            rest /= size;
-        }
-        places.resize(r.axes.len(), 0);
+        // (The slicer's one tuple is its first.)
+        let places = tuple_places(sizes.iter().copied(), n).chain(std::iter::repeat(0));
         for (a, i) in query_axes.iter().chain(slicer).zip(places) {
             for m in a.tuples.get(i).into_iter().flat_map(|t| t.iter().collect::<Vec<_>>()) {
                 let Some(at) = dims.iter().position(|d| names_equal(d.name(), m.dimension.name())) else {
@@ -648,6 +614,25 @@ pub(crate) fn mdx_view_leaves(
         out.extend(r.cells.value(n).map(|v| (coords, v)));
     }
     Ok(out)
+}
+
+/// Runs an MDX view's query (names it does not know are passed over): the
+/// number of its own axes (the slicer's after them) and its result.
+fn run_view_mdx(model: &Model, mdx: &str) -> Result<(usize, saltydb_core::mdx::CellsetResult), String> {
+    let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
+    let opts = saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() };
+    let r = saltydb_core::mdx::execute(model, &q, opts, &saltydb_core::mdx::AllowAll).map_err(|e| e.to_string())?;
+    Ok((q.axes.len().min(r.axes.len()), r))
+}
+
+/// The place of cell `n`'s tuple on each axis of these sizes (the first
+/// axis varying fastest).
+fn tuple_places(sizes: impl Iterator<Item = usize>, mut n: usize) -> impl Iterator<Item = usize> {
+    sizes.map(move |size| {
+        let i = n % size;
+        n /= size;
+        i
+    })
 }
 
 /// The cells a view extracts, in the view's order.
@@ -1297,9 +1282,10 @@ mod tests {
 
     #[test]
     fn delimited_fields() {
-        assert_eq!(split_delimited("a2,\"7\",y y", ",", "\""), ["a2", "7", "y y"]);
-        assert_eq!(split_delimited("a2;\"x;y\"", ";", "\""), ["a2", "x;y"]);
-        assert_eq!(split_delimited("\"say \"\"hi\"\"\",b", ",", "\""), ["say \"hi\"", "b"]);
+        assert_eq!(split_delimited("a2,\"7\",y y", ',', Some('"')), ["a2", "7", "y y"]);
+        assert_eq!(split_delimited("a2;\"x;y\"", ';', Some('"')), ["a2", "x;y"]);
+        assert_eq!(split_delimited("\"say \"\"hi\"\"\",b", ',', Some('"')), ["say \"hi\"", "b"]);
+        assert_eq!(split_delimited("a,,b", ',', None), ["a", "", "b"]);
         assert_eq!(split_fixed("abc  12", &[(1, 3), (6, 7)]), ["abc", "12"]);
         // Spaces are the field's; past the line's end, nothing.
         assert_eq!(split_fixed(" b  e", &[(1, 3), (4, 5), (5, 9)]), [" b ", " e", "e"]);

@@ -71,6 +71,12 @@ impl Reservation {
             .all(|((a, b), d)| b.is_empty() || element_covers(d, a, b) || element_covers(d, b, a))
     }
 
+    /// Whether this is another user's reservation sharing a cell with
+    /// `address`: one that keeps `user` from reserving it.
+    pub fn conflicts(&self, user: &str, dims: &[Arc<Dimension>], address: &[String]) -> bool {
+        !names_equal(&self.user, user) && self.overlaps(dims, address)
+    }
+
     /// Whether this reservation lies within `address`.
     pub fn within(&self, address: &[String]) -> bool {
         self.address.iter().zip(address).all(|(a, b)| b.is_empty() || (!a.is_empty() && names_equal(a, b)))

@@ -91,15 +91,6 @@ builtins! {
     StringToNumberEx "StringToNumberEx" Fixed(&[S, S, S]) => NUM;
     Expand "Expand" Fixed(&[S]) => STR;
     Rand "RAND" Fixed(&[]) => NUM;
-    Now "NOW" Fixed(&[]) => NUM;
-    Today "TODAY" Optional(&[N], 0) => STR;
-    Date "DATE" Optional(&[N, N], 1) => STR;
-    Dayno "DAYNO" Fixed(&[S]) => NUM;
-    Timst "TIMST" Optional(&[N, S, N], 2) => STR;
-    Timvl "TIMVL" Optional(&[N, S, N], 2) => NUM;
-    Day "DAY" Fixed(&[S]) => NUM;
-    Month "MONTH" Fixed(&[S]) => NUM;
-    Year "YEAR" Fixed(&[S]) => NUM;
     ParseDate "ParseDate" Optional(&[S, S, N], 2) => NUM;
     FormatDate "FormatDate" Optional(&[N, S, N], 2) => STR;
     // Cells
@@ -392,8 +383,21 @@ static ALIASES: &[(&str, &str)] = &[
 static PURE: &[&str] = &[
     "ABS", "ROUND", "INT", "SQRT", "LN", "EXP", "LOG", "SIGN", "ISUND", "ROUNDP", "MOD", "MIN", "MAX", "UNDEF", "STR",
     "NUMBR", "LONG", "SUBST", "DELET", "SCAN", "TRIM", "UPPER", "LOWER", "CAPIT", "CHAR", "CODE", "FILL", "INSRT",
-    "DATES", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "FV", "PV", "PAYMT", "CODEW", "CHARW", "TIME",
+    "DATES", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "FV", "PV", "PAYMT", "CODEW", "CHARW", "TIME", "NOW",
+    "TODAY", "DATE", "DAYNO", "TIMST", "TIMVL", "DAY", "MONTH", "YEAR",
 ];
+
+/// Pure functions whose trailing arguments are optional in a process (a
+/// rule writes them all).
+fn pure_args(name: &str) -> Option<ArgSpec> {
+    Some(match name {
+        "TODAY" => Optional(&[N], 0),
+        "DATE" => Optional(&[N, N], 1),
+        "TIMST" => Optional(&[N, S, N], 2),
+        "TIMVL" => Optional(&[N, S, N], 2),
+        _ => return None,
+    })
+}
 
 fn table() -> &'static (Vec<Spec>, HashMap<String, Func>) {
     static TABLE: OnceLock<(Vec<Spec>, HashMap<String, Func>)> = OnceLock::new();
@@ -401,23 +405,14 @@ fn table() -> &'static (Vec<Spec>, HashMap<String, Func>) {
         let mut specs: Vec<Spec> = NAMED.to_vec();
         for name in PURE {
             let (args, ret) = saltydb_core::scalar::signature(name).expect("pure function signature");
-            let tys: Vec<Ty> = args
-                .iter()
-                .map(|a| match a {
-                    saltydb_core::scalar::Returns::Num => Ty::Num,
-                    saltydb_core::scalar::Returns::Str => Ty::Str,
-                })
-                .collect();
-            let ret = match ret {
+            let ty = |r: &saltydb_core::scalar::Returns| match r {
                 saltydb_core::scalar::Returns::Num => Ty::Num,
                 saltydb_core::scalar::Returns::Str => Ty::Str,
             };
-            specs.push(Spec {
-                name,
-                args: Fixed(Box::leak(tys.into_boxed_slice())),
-                ret: Some(ret),
-                op: Builtin::Pure,
-            });
+            let args = pure_args(name)
+                .unwrap_or_else(|| Fixed(Box::leak(args.iter().map(ty).collect::<Vec<_>>().into_boxed_slice())));
+            let ret = ty(&ret);
+            specs.push(Spec { name, args, ret: Some(ret), op: Builtin::Pure });
         }
         // Alternative spellings.
         let mut index: HashMap<String, Func> =

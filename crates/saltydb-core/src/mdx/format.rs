@@ -177,22 +177,8 @@ impl DateFormat {
         let two = |n: i64, w: usize| if w >= 2 { format!("{n:02}") } else { n.to_string() };
         // (Day 1, 31 December 1899, was a Sunday.)
         let weekday = (day + 6).rem_euclid(7) as usize;
-        const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-        const MONTHS: [&str; 12] = [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ];
-        let month = MONTHS[(m - 1) as usize];
+        let day_name = crate::time::DAY_NAMES[weekday];
+        let month = crate::time::MONTH_NAMES[(m - 1) as usize];
         self.0
             .iter()
             .map(|p| match p {
@@ -205,8 +191,8 @@ impl DateFormat {
                 DatePart::Code('m', 3) => month[..3].to_string(),
                 DatePart::Code('m', w) if *w > 3 => month.to_string(),
                 DatePart::Code('m', w) => two(i64::from(m), *w),
-                DatePart::Code('d', 3) => DAYS[weekday][..3].to_string(),
-                DatePart::Code('d', w) if *w > 3 => DAYS[weekday].to_string(),
+                DatePart::Code('d', 3) => day_name[..3].to_string(),
+                DatePart::Code('d', w) if *w > 3 => day_name.to_string(),
                 DatePart::Code('d', w) => two(i64::from(d), *w),
                 DatePart::Code('h', w) if half => two(if hour % 12 == 0 { 12 } else { hour % 12 }, *w),
                 DatePart::Code('h', w) => two(hour, *w),

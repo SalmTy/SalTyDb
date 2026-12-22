@@ -86,7 +86,7 @@ impl DateFormatter {
     /// The serial date (days since 1960, UTC) a value stands for.
     fn serial(&self, value: f64) -> f64 {
         if self.unix {
-            value / 86_400_000.0 + 3653.0
+            value / 86_400_000.0 + saltydb_core::scalar::SERIAL_EPOCH as f64
         } else {
             value
         }
@@ -94,7 +94,7 @@ impl DateFormatter {
 
     fn value(&self, serial: f64) -> f64 {
         if self.unix {
-            (serial - 3653.0) * 86_400_000.0
+            (serial - saltydb_core::scalar::SERIAL_EPOCH as f64) * 86_400_000.0
         } else {
             serial
         }
@@ -229,23 +229,8 @@ fn time_pattern(l: Locale, s: Style) -> &'static str {
 
 fn month_names(l: Locale, long: bool) -> [&'static str; 12] {
     match (l, long) {
-        (Locale::EnUs | Locale::EnGb, true) => [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ],
-        (Locale::EnUs | Locale::EnGb, false) => {
-            ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        }
+        (Locale::EnUs | Locale::EnGb, true) => saltydb_core::time::MONTH_NAMES,
+        (Locale::EnUs | Locale::EnGb, false) => saltydb_core::time::MONTHS,
         (Locale::De, true) => [
             "Januar",
             "Februar",
@@ -285,10 +270,8 @@ fn month_names(l: Locale, long: bool) -> [&'static str; 12] {
 
 fn day_names(l: Locale, long: bool) -> [&'static str; 7] {
     match (l, long) {
-        (Locale::EnUs | Locale::EnGb, true) => {
-            ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-        }
-        (Locale::EnUs | Locale::EnGb, false) => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+        (Locale::EnUs | Locale::EnGb, true) => saltydb_core::time::DAY_NAMES,
+        (Locale::EnUs | Locale::EnGb, false) => saltydb_core::time::DAYS,
         (Locale::De, true) => ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"],
         (Locale::De, false) => ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."],
         (Locale::Fr, true) => ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"],

@@ -143,7 +143,7 @@ fn wide_checked(s: &str) -> Result<(Vec<u16>, usize), String> {
     Ok((w, units))
 }
 
-pub(crate) fn wide_i16(s: &str) -> Result<(Vec<u16>, i16), String> {
+fn wide_i16(s: &str) -> Result<(Vec<u16>, i16), String> {
     let (w, units) = wide_checked(s)?;
     let len = i16::try_from(units).map_err(|_| "ODBC connection parameter is too long".to_string())?;
     Ok((w, len))
@@ -155,27 +155,17 @@ fn wide_i32(s: &str) -> Result<(Vec<u16>, i32), String> {
     Ok((w, len))
 }
 
-/// Escapes an ODBC connection-string attribute value inside `{...}` by doubling
-/// `}` -> `}}` and rejecting embedded NULs.
-fn escape_conn_value(v: &str) -> Result<String, String> {
-    if v.contains('\0') {
-        return Err("ODBC connection parameter cannot contain NUL bytes".into());
-    }
-    Ok(format!("{{{}}}", v.replace('}', "}}")))
-}
-
-pub(crate) fn build_connection_string(source: &str, user: &str, password: &str) -> Result<String, String> {
-    if source.contains('\0') {
-        return Err("ODBC connection string cannot contain NUL bytes".into());
-    }
+/// A connection string with the user and password added, each inside
+/// `{...}` with `}` doubled (NUL characters are refused when the string is
+/// made wide).
+fn build_connection_string(source: &str, user: &str, password: &str) -> String {
     let mut s = source.to_string();
-    if !user.is_empty() {
-        s.push_str(&format!(";UID={}", escape_conn_value(user)?));
+    for (key, value) in [("UID", user), ("PWD", password)] {
+        if !value.is_empty() {
+            s.push_str(&format!(";{key}={{{}}}", value.replace('}', "}}")));
+        }
     }
-    if !password.is_empty() {
-        s.push_str(&format!(";PWD={}", escape_conn_value(password)?));
-    }
-    Ok(s)
+    s
 }
 
 /// `SQLState: 42S02 SQLMsg: ...` for the handle's first diagnostic.
@@ -220,6 +210,11 @@ impl Connection {
     /// connection string when `source` contains `=`.
     pub(crate) fn open(source: &str, user: &str, password: &str) -> Result<Connection, String> {
         let api = api()?;
+        // (The strings are made before any handle, so a bad one leaves none.)
+        let target = match source.contains('=') {
+            true => Target::Driver(wide_i16(&build_connection_string(source, user, password))?),
+            false => Target::Dsn([wide_i16(source)?, wide_i16(user)?, wide_i16(password)?]),
+        };
         unsafe {
             let mut env: Handle = std::ptr::null_mut();
             if !ok((api.alloc)(SQL_HANDLE_ENV, std::ptr::null_mut(), &mut env)) {
@@ -231,45 +226,23 @@ impl Connection {
                 (api.free)(SQL_HANDLE_ENV, env);
                 return Err("cannot allocate an ODBC connection".into());
             }
-            let r = if source.contains('=') {
-                let s = match build_connection_string(source, user, password) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        (api.free)(SQL_HANDLE_DBC, dbc);
-                        (api.free)(SQL_HANDLE_ENV, env);
-                        return Err(e);
-                    }
-                };
-                let (w, w_len) = match wide_i16(&s) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        (api.free)(SQL_HANDLE_DBC, dbc);
-                        (api.free)(SQL_HANDLE_ENV, env);
-                        return Err(e);
-                    }
-                };
-                let mut out_len = 0i16;
-                (api.driver_connect)(
-                    dbc,
-                    std::ptr::null_mut(),
-                    w.as_ptr(),
-                    w_len,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut out_len,
-                    SQL_DRIVER_NOPROMPT,
-                )
-            } else {
-                let ((d, d_len), (u, u_len), (p, p_len)) = match (wide_i16(source), wide_i16(user), wide_i16(password))
-                {
-                    (Ok(d), Ok(u), Ok(p)) => (d, u, p),
-                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                        (api.free)(SQL_HANDLE_DBC, dbc);
-                        (api.free)(SQL_HANDLE_ENV, env);
-                        return Err(e);
-                    }
-                };
-                (api.connect)(dbc, d.as_ptr(), d_len, u.as_ptr(), u_len, p.as_ptr(), p_len)
+            let r = match &target {
+                Target::Driver((w, w_len)) => {
+                    let mut out_len = 0i16;
+                    (api.driver_connect)(
+                        dbc,
+                        std::ptr::null_mut(),
+                        w.as_ptr(),
+                        *w_len,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut out_len,
+                        SQL_DRIVER_NOPROMPT,
+                    )
+                }
+                Target::Dsn([(d, d_len), (u, u_len), (p, p_len)]) => {
+                    (api.connect)(dbc, d.as_ptr(), *d_len, u.as_ptr(), *u_len, p.as_ptr(), *p_len)
+                }
             };
             if !ok(r) {
                 let why = diag(api, SQL_HANDLE_DBC, dbc);
@@ -281,7 +254,7 @@ impl Connection {
         }
     }
 
-    fn statement(&self, sql: &str) -> Result<Statement<'_>, String> {
+    fn statement(&self, sql: &str) -> Result<StmtHandle, String> {
         let api = self.api;
         let (w, w_len) = wide_i32(sql)?;
         unsafe {
@@ -289,14 +262,13 @@ impl Connection {
             if !ok((api.alloc)(SQL_HANDLE_STMT, self.dbc, &mut stmt)) {
                 return Err(diag(api, SQL_HANDLE_DBC, self.dbc));
             }
-            let r = (api.exec_direct)(stmt, w.as_ptr(), w_len);
+            let stmt = StmtHandle { api, h: stmt };
+            let r = (api.exec_direct)(stmt.h, w.as_ptr(), w_len);
             // A statement without result rows (DDL, DELETE with nothing to delete) may answer NO_DATA.
             if !ok(r) && r != SQL_NO_DATA {
-                let why = diag(api, SQL_HANDLE_STMT, stmt);
-                (api.free)(SQL_HANDLE_STMT, stmt);
-                return Err(why);
+                return Err(stmt.diag());
             }
-            Ok(Statement { conn: self, stmt })
+            Ok(stmt)
         }
     }
 
@@ -307,38 +279,45 @@ impl Connection {
 
     /// Runs a query; its rows are read one by one.
     pub(crate) fn query(self, sql: &str) -> Result<Rows, String> {
-        let columns = {
-            let st = self.statement(sql)?;
-            let cols = st.columns()?;
-            let stmt = st.stmt;
-            std::mem::forget(st);
-            (stmt, cols)
-        };
-        Ok(Rows { stmt: columns.0, numeric: columns.1, conn: self, done: false })
+        let stmt = self.statement(sql)?;
+        let numeric = stmt.columns()?;
+        Ok(Rows { stmt, numeric, conn: self, done: false })
     }
 }
 
-struct Statement<'c> {
-    conn: &'c Connection,
-    stmt: Handle,
+/// What a connection is made to: a connection string, or a data source
+/// name with a user and password (each wide, with its length).
+enum Target {
+    Driver((Vec<u16>, i16)),
+    Dsn([(Vec<u16>, i16); 3]),
 }
 
-impl Drop for Statement<'_> {
+/// A statement handle, freed when dropped.
+struct StmtHandle {
+    api: &'static Api,
+    h: Handle,
+}
+
+impl Drop for StmtHandle {
     fn drop(&mut self) {
         unsafe {
-            (self.conn.api.free)(SQL_HANDLE_STMT, self.stmt);
+            (self.api.free)(SQL_HANDLE_STMT, self.h);
         }
     }
 }
 
-impl Statement<'_> {
+impl StmtHandle {
+    fn diag(&self) -> String {
+        diag(self.api, SQL_HANDLE_STMT, self.h)
+    }
+
     /// Whether each result column is numeric.
     fn columns(&self) -> Result<Vec<bool>, String> {
-        let api = self.conn.api;
+        let api = self.api;
         let mut n = 0i16;
         unsafe {
-            if !ok((api.num_result_cols)(self.stmt, &mut n)) {
-                return Err(diag(api, SQL_HANDLE_STMT, self.stmt));
+            if !ok((api.num_result_cols)(self.h, &mut n)) {
+                return Err(self.diag());
             }
             (1..=n.max(0) as u16)
                 .map(|c| {
@@ -346,7 +325,7 @@ impl Statement<'_> {
                     let (mut name_len, mut ty, mut digits, mut nullable) = (0i16, 0i16, 0i16, 0i16);
                     let mut size = 0usize;
                     let r = (api.describe_col)(
-                        self.stmt,
+                        self.h,
                         c,
                         name.as_mut_ptr(),
                         name.len() as i16,
@@ -373,21 +352,14 @@ pub(crate) enum Value {
 
 /// The rows of a query (the connection closes when they are dropped).
 pub(crate) struct Rows {
+    /// (Declared before the connection: freed before it closes.)
+    stmt: StmtHandle,
     conn: Connection,
-    stmt: Handle,
     numeric: Vec<bool>,
     done: bool,
 }
 
 unsafe impl Send for Rows {}
-
-impl Drop for Rows {
-    fn drop(&mut self) {
-        unsafe {
-            (self.conn.api.free)(SQL_HANDLE_STMT, self.stmt);
-        }
-    }
-}
 
 impl Iterator for Rows {
     type Item = Result<Vec<Value>, String>;
@@ -397,15 +369,16 @@ impl Iterator for Rows {
             return None;
         }
         let api = self.conn.api;
+        let stmt = self.stmt.h;
         unsafe {
-            let r = (api.fetch)(self.stmt);
+            let r = (api.fetch)(stmt);
             if r == SQL_NO_DATA {
                 self.done = true;
                 return None;
             }
             if !ok(r) {
                 self.done = true;
-                return Some(Err(diag(api, SQL_HANDLE_STMT, self.stmt)));
+                return Some(Err(self.stmt.diag()));
             }
             let mut row = Vec::with_capacity(self.numeric.len());
             for (i, &numeric) in self.numeric.iter().enumerate() {
@@ -413,9 +386,9 @@ impl Iterator for Rows {
                 let mut ind = 0isize;
                 if numeric {
                     let mut v = 0f64;
-                    let r = (api.get_data)(self.stmt, col, SQL_C_DOUBLE, (&mut v as *mut f64).cast(), 8, &mut ind);
+                    let r = (api.get_data)(stmt, col, SQL_C_DOUBLE, (&mut v as *mut f64).cast(), 8, &mut ind);
                     if !ok(r) {
-                        return Some(Err(diag(api, SQL_HANDLE_STMT, self.stmt)));
+                        return Some(Err(self.stmt.diag()));
                     }
                     row.push(if ind == SQL_NULL_DATA { Value::Null } else { Value::Number(v) });
                     continue;
@@ -426,7 +399,7 @@ impl Iterator for Rows {
                 let mut null = false;
                 loop {
                     let r = (api.get_data)(
-                        self.stmt,
+                        stmt,
                         col,
                         SQL_C_WCHAR,
                         buf.as_mut_ptr().cast(),
@@ -437,7 +410,7 @@ impl Iterator for Rows {
                         break;
                     }
                     if !ok(r) {
-                        return Some(Err(diag(api, SQL_HANDLE_STMT, self.stmt)));
+                        return Some(Err(self.stmt.diag()));
                     }
                     if ind == SQL_NULL_DATA {
                         null = true;
@@ -466,11 +439,11 @@ mod tests {
     /// would overflow `SQLSMALLINT` (`i16`).
     #[test]
     fn odbc_connection_string_escapes_credentials_and_guards_lengths() {
-        let built = build_connection_string("DRIVER={SQLite3};Database=test.db", "alice;DRIVER=evil", "p}w;DBQ=x")
-            .expect("escaped connection string");
+        let built = build_connection_string("DRIVER={SQLite3};Database=test.db", "alice;DRIVER=evil", "p}w;DBQ=x");
         assert_eq!(built, "DRIVER={SQLite3};Database=test.db;UID={alice;DRIVER=evil};PWD={p}}w;DBQ=x}");
-        assert!(build_connection_string("DRIVER={SQLite3}", "bad\0user", "pw").is_err());
-        assert!(build_connection_string("DRIVER={SQLite3}", "user", "bad\0pw").is_err());
+        assert_eq!(build_connection_string("DSN=x", "", ""), "DSN=x");
+        assert!(wide_i16(&build_connection_string("DRIVER={SQLite3}", "bad\0user", "pw")).is_err());
+        assert!(wide_i16(&build_connection_string("DRIVER={SQLite3}", "user", "bad\0pw")).is_err());
         assert!(wide_i16("ok").is_ok());
         assert!(wide_i16("a\0b").is_err());
         let huge = "x".repeat(i16::MAX as usize + 1);

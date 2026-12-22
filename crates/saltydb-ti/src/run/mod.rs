@@ -68,25 +68,19 @@ pub struct ErrorLog {
 /// What a run asks of the server it runs in.
 pub trait Hooks: Send + Sync + std::fmt::Debug {
     /// The file name a run's error log will get (`GetProcessErrorFilename`).
-    fn error_log_name(&self, _process: &str) -> Option<String> {
-        None
-    }
+    fn error_log_name(&self, process: &str) -> Option<String>;
     /// Where error logs go (`GetProcessErrorFileDirectory`).
-    fn error_log_directory(&self) -> String {
-        String::new()
-    }
+    fn error_log_directory(&self) -> String;
     /// `ServerShutDown`: stops the server once the run has ended.
-    fn shutdown(&self) {}
+    fn shutdown(&self);
     /// A run started on a thread of its own (`RunProcess`) begins: the
     /// token it is cancelled by, and what is kept until it ends (its entry
     /// among the server's running work).
     fn background(
         &self,
-        _process: &str,
-        _user: &str,
-    ) -> Option<(saltydb_core::cancel::Token, Box<dyn std::any::Any + Send>)> {
-        None
-    }
+        process: &str,
+        user: &str,
+    ) -> Option<(saltydb_core::cancel::Token, Box<dyn std::any::Any + Send>)>;
 }
 
 /// The result of an execution.
@@ -396,7 +390,7 @@ fn execute_top(
     }
     run.tx.close_security(!run.security);
     extensions::in_transaction(run.tx.id());
-    let outcome = as_user(env, || run.process(process, args));
+    let outcome = as_user(env, || run.process_compiled(process, None, args));
     let Run { mut tx, child_logs, temporaries, drill, commits, .. } = run;
     // (However the run took the refusal: a minor error, or none at all for
     // the clients and groups added at a procedure's end.)
@@ -408,11 +402,7 @@ fn execute_top(
         drop(tx);
         if commits > 0 && !temporaries.is_empty() {
             let mut tx = db.begin();
-            for t in temporaries.into_iter().rev() {
-                for op in t.end() {
-                    let _ = tx.execute(vec![op]);
-                }
-            }
+            end_temporaries(&mut tx, temporaries);
             if let Err(e) = as_user(env, || tx.commit()) {
                 tracing::warn!(process = %process.name, error = %e, "temporary objects of a run rolled back were not removed");
             }
@@ -439,15 +429,21 @@ fn execute_top(
         true => let_go(tx, temporaries),
         false => {
             // Temporary objects exist for the run only.
-            for t in temporaries.into_iter().rev() {
-                for op in t.end() {
-                    let _ = tx.execute(vec![op]);
-                }
-            }
+            end_temporaries(&mut tx, temporaries);
             as_user(env, || tx.commit())?;
         }
     }
     Ok(Outcome { child_logs, drill, ..outcome })
+}
+
+/// Ends a run's temporary objects, the last made first (each change by
+/// itself: one that fails leaves the others to go).
+fn end_temporaries(tx: &mut Transaction<'_>, temporaries: Vec<Temporary>) {
+    for t in temporaries.into_iter().rev() {
+        for op in t.end() {
+            let _ = tx.execute(vec![op]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -461,14 +457,14 @@ pub(crate) enum Val {
 }
 
 impl Val {
-    fn num(&self) -> f64 {
+    pub(crate) fn num(&self) -> f64 {
         match self {
             Val::Num(n) => *n,
             Val::Str(s) => s.trim().parse().unwrap_or(0.0),
         }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             Val::Num(n) => format_number(*n),
             Val::Str(s) => s.clone(),
@@ -482,6 +478,40 @@ impl Val {
             Val::Str(s) => s,
         }
     }
+}
+
+impl From<Val> for ParamValue {
+    fn from(v: Val) -> ParamValue {
+        match v {
+            Val::Num(n) => ParamValue::Number(n),
+            Val::Str(s) => ParamValue::Text(s),
+        }
+    }
+}
+
+/// The parameters passed to a called process: (name, value) pairs of its
+/// own, a value left out its parameter's default. A name that is none of
+/// its parameters is `missing`'s error; with `typed`, a value of the other
+/// type aborts.
+fn passed_args(
+    child: &Process,
+    pairs: &[Val],
+    missing: impl Fn(&str) -> Signal,
+    typed: bool,
+) -> Flow<Vec<(String, ParamValue)>> {
+    let mut passed = Vec::new();
+    for pair in pairs.chunks(2) {
+        let pname = pair[0].text();
+        let Some(prm) = child.parameters.iter().find(|p| p.name.eq_ignore_ascii_case(&pname)) else {
+            return Err(missing(&pname));
+        };
+        let value = pair.get(1).cloned().map_or_else(|| prm.value.clone(), ParamValue::from);
+        if typed && matches!(value, ParamValue::Number(_)) != matches!(prm.value, ParamValue::Number(_)) {
+            return Err(Signal::Abort);
+        }
+        passed.push((prm.name.clone(), value));
+    }
+    Ok(passed)
 }
 
 /// What interrupts a statement.
@@ -531,6 +561,29 @@ fn text_within_limit(s: String) -> Flow<Val> {
 
 fn minor<T>(msg: impl Into<String>) -> Flow<T> {
     Err(Signal::Minor(msg.into()))
+}
+
+/// A function's abort for a process without security access.
+fn no_security_access(spec: &functions::Spec) -> Signal {
+    Signal::Fatal(format!("{}: {NO_SECURITY_ACCESS}", spec.name))
+}
+
+/// A truth as a process number: 1 or 0.
+fn flag(b: bool) -> Val {
+    Val::Num(f64::from(u8::from(b)))
+}
+
+/// A number a function writes or formats: not NaN or infinite.
+fn finite(x: f64) -> Flow<f64> {
+    match x.is_finite() {
+        true => Ok(x),
+        false => minor("Invalid real number \"nullptr\" "),
+    }
+}
+
+/// A cube a function names, or the minor error of one not there.
+fn cube_or_minor<'m>(model: &'m Model, name: &str) -> Flow<&'m Arc<Cube>> {
+    model.cube(name).map_err(|_| Signal::Minor(format!("Cube \"{name}\" Not Found")))
 }
 
 pub use saltydb_core::scalar::number_text as format_number;
@@ -785,6 +838,16 @@ impl<'db> Run<'db, '_> {
         model.read_cell(model.cube(cube.name())?, coords)
     }
 
+    /// Writes one cell: as [`Self::write_cells`] does, without the batch
+    /// outside a sandbox.
+    fn write_cell(&mut self, cube: &str, coords: Vec<ElementId>, value: CellValue, increment: bool) -> Flow<()> {
+        match self.working() {
+            None => self.tx.write_one(cube, coords, value, increment),
+            Some(_) => self.write_cells(cube.to_string(), vec![CellWrite { coords, value }], increment),
+        }
+        .map_err(|e| Signal::Minor(e.to_string()))
+    }
+
     /// Writes cells: into the run's sandbox, if it works in one (an
     /// increment is then added to what the sandbox shows).
     fn write_cells(&mut self, cube: String, mut cells: Vec<CellWrite>, increment: bool) -> Result<()> {
@@ -808,12 +871,8 @@ impl<'db> Run<'db, '_> {
         self.tx.execute(vec![Op::SandboxWrite { owner, name, cube, cells }])
     }
 
-    /// Runs one process (top-level or called) to completion.
-    fn process(&mut self, process: &Process, args: &[(String, ParamValue)]) -> Result<Outcome> {
-        self.process_compiled(process, None, args)
-    }
-
-    /// Runs a process; `compiled` is its program when it is known already.
+    /// Runs a process (top-level or called) to completion; `compiled` is its
+    /// program when it is known already.
     /// It changes security by its own `HasSecurityAccess` (or the caller's
     /// being an administrator), whatever the process that called it had.
     fn process_compiled(
@@ -930,10 +989,7 @@ impl<'db> Run<'db, '_> {
             Step::End(e) => return e,
         }
         // Data source: read once for Metadata, once for Data.
-        let kind = match f.program.slot("DatasourceType") {
-            Some(_) => f.var_text("DatasourceType"),
-            None => f.process.data_source.kind.clone(),
-        };
+        let kind = source::kind(f.process, &f.vars, &f.program);
         if !(kind.is_empty() || kind.eq_ignore_ascii_case("none") || kind.eq_ignore_ascii_case("null")) {
             let has_meta = !f.program.procedure(Procedure::Metadata).is_empty();
             let has_data = !f.program.procedure(Procedure::Data).is_empty();
@@ -1288,15 +1344,7 @@ impl<'db> Run<'db, '_> {
             Cond::Str(op, a, b) => {
                 // Without regard to case or spaces, as the reference server compares.
                 let (a, b) = (self.eval(f, a)?.into_text(), self.eval(f, b)?.into_text());
-                let order = saltydb_core::scalar::text_order(&a, &b);
-                match op {
-                    CmpOp::Eq => order.is_eq(),
-                    CmpOp::Ne => order.is_ne(),
-                    CmpOp::Lt => order.is_lt(),
-                    CmpOp::Gt => order.is_gt(),
-                    CmpOp::Le => order.is_le(),
-                    CmpOp::Ge => order.is_ge(),
-                }
+                op.holds(saltydb_core::scalar::text_order(&a, &b))
             }
             // (Both sides are worked out, whatever the first one is, as on
             // the reference server: what they call is called.)
@@ -1676,11 +1724,6 @@ fn attribute_check(
     Some((format!("Element \"{elem}\" not found in dimension \"{place}\""), false))
 }
 
-/// Element names of a public subset (dynamic subsets evaluated).
-fn subset_members(model: &Model, dim: &str, subset: &str) -> std::result::Result<Vec<String>, String> {
-    subset_members_in(model, dim, "", subset)
-}
-
 /// The next file matching a wildcard pattern after `previous` (by name).
 fn wildcard_file_search(pattern: &Path, previous: &str) -> String {
     let dir = pattern.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -1700,6 +1743,7 @@ fn wildcard_file_search(pattern: &Path, previous: &str) -> String {
     names.into_iter().find(|n| prev.is_empty() || n.to_lowercase() > prev).unwrap_or_default()
 }
 
+/// Element names of a public subset (dynamic subsets evaluated).
 fn subset_members_in(model: &Model, dim: &str, hier: &str, subset: &str) -> std::result::Result<Vec<String>, String> {
     let (d, h) = hierarchy_of(model, dim, hier)?;
     let sub = h.subset(subset).ok_or_else(|| no_subset(subset, d, h))?;
@@ -1709,19 +1753,21 @@ fn subset_members_in(model: &Model, dim: &str, hier: &str, subset: &str) -> std:
 /// The elements of a subset. (One whose set cannot be worked out has none,
 /// nor has one whose set is of another dimension, as on the reference
 /// server.)
-fn subset_elements(model: &Model, d: &Dimension, sub: &saltydb_core::dimension::Subset) -> Vec<String> {
+pub(crate) fn subset_elements(model: &Model, d: &Dimension, sub: &saltydb_core::dimension::Subset) -> Vec<String> {
     let Some(expr) = &sub.expression else { return sub.elements.clone() };
-    match saltydb_core::mdx::execute_set(
-        model,
-        expr,
-        saltydb_core::mdx::MdxOptions::default(),
-        &saltydb_core::mdx::AllowAll,
-    ) {
+    set_member_names(model, expr, |dim| names_equal(dim, d.name()))
+}
+
+/// The names of the first members of a set's tuples, of the dimensions
+/// `keep` keeps (a set that cannot be worked out has none).
+fn set_member_names(model: &Model, expr: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    let opts = saltydb_core::mdx::MdxOptions::default();
+    match saltydb_core::mdx::execute_set(model, expr, opts, &saltydb_core::mdx::AllowAll) {
         Ok(r) => r
             .tuples
             .iter()
             .filter_map(|t| t.first())
-            .filter(|m| saltydb_core::name::names_equal(m.dimension.name(), d.name()))
+            .filter(|m| keep(m.dimension.name()))
             .map(|m| m.name.to_string())
             .collect(),
         Err(_) => Vec::new(),
@@ -1767,15 +1813,8 @@ pub(crate) fn axis_members(model: &Model, axis: &saltydb_core::view::ViewAxis) -
     use saltydb_core::view::SubsetRef;
     match &axis.subset {
         SubsetRef::Elements(e) => e.clone(),
-        SubsetRef::Named(n) => subset_members(model, &axis.dimension, n).unwrap_or_default(),
-        SubsetRef::Expression(x) => saltydb_core::mdx::execute_set(
-            model,
-            x,
-            saltydb_core::mdx::MdxOptions::default(),
-            &saltydb_core::mdx::AllowAll,
-        )
-        .map(|r| r.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())
-        .unwrap_or_default(),
+        SubsetRef::Named(n) => subset_members_in(model, &axis.dimension, "", n).unwrap_or_default(),
+        SubsetRef::Expression(x) => set_member_names(model, x, |_| true),
     }
 }
 
@@ -1847,27 +1886,10 @@ fn rand_unit() -> f64 {
     (x >> 11) as f64 / (1u64 << 53) as f64
 }
 
-use saltydb_core::scalar::{date_string, dayno, serial_now, timst};
-
 /// `ParseDate`: a date (and time) in a Java-style pattern (`yyyy-MM-dd`,
 /// `dd/MM/yy HH:mm:ss`, ...) as a serial date.
 fn parse_date(text: &str, pattern: &str) -> Option<f64> {
-    const LONG: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    const SHORT: [&str; 12] = saltydb_core::time::MONTHS;
-    parse_date_in(text, pattern, &LONG, &SHORT)
+    parse_date_in(text, pattern, &saltydb_core::time::MONTH_NAMES, &saltydb_core::time::MONTHS)
 }
 
 /// `ParseDate` with a locale's month names (`MMM`, `MMMM`); week day
@@ -1964,7 +1986,7 @@ pub(crate) fn parse_date_in(text: &str, pattern: &str, long: &[&str; 12], short:
         Some(false) if hh == 12 => hh = 0,
         _ => {}
     }
-    let days = dayno(&format!("{y:04}-{mo:02}-{d:02}"));
+    let days = saltydb_core::scalar::serial_of(y, mo, d);
     Some(days + (hh * 3600 + mi * 60 + ss) as f64 / 86_400.0)
 }
 
@@ -1980,6 +2002,7 @@ fn delimiter(v: Option<&Val>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use saltydb_core::scalar::{date_string, dayno, timst};
 
     #[test]
     fn number_formatting() {

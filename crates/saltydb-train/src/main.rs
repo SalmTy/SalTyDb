@@ -188,20 +188,7 @@ fn processes(dir: &std::path::Path) {
     dim(&mut ops, "C", "AllC", &cols, 100, "CG");
     ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
     db.execute(ops).expect("model");
-    let env = ti::Env {
-        file_root: dir.to_path_buf(),
-        user: "admin".into(),
-        max_depth: 16,
-        security_access: true,
-        hash_password: None,
-        verify_password: None,
-        sandbox: None,
-        hooks: None,
-        allow_commands: true,
-        commands_inherit_environment: true,
-        files_anywhere: true,
-        refuse: None,
-    };
+    let env = ti::Env { max_depth: 16, ..ti::Env::new(dir.to_path_buf(), "admin") };
     let n = sized(300_000, 3_000);
     for (label, body) in [
         ("arithmetic", "x = x + i * 2 - MOD(i, 7);"),

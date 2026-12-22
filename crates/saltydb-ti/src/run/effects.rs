@@ -86,17 +86,11 @@ impl<'db> Run<'db, '_> {
                 }
             }
         }
-        if !wait {
-            cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-            return match cmd.spawn() {
-                Ok(_) => Ok(Val::Num(0.0)),
-                Err(e) => minor(format!("Unable to execute command \"{command}\": {e}")),
-            };
-        }
-        // (The exit code is not checked, as on the reference server.)
         cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match cmd.status() {
-            Ok(_) => Ok(Val::Num(0.0)),
+        // (Waited for, its exit code is not checked, as on the reference server.)
+        let ran = if wait { cmd.status().map(drop) } else { cmd.spawn().map(drop) };
+        match ran {
+            Ok(()) => Ok(Val::Num(0.0)),
             Err(e) => minor(format!("Unable to execute command \"{command}\": {e}")),
         }
     }
@@ -306,24 +300,11 @@ impl<'db> Run<'db, '_> {
                 if !subsets {
                     return minor(format!("View \"{view}\" in cube \"{}\" contains private subsets", c.name()));
                 }
-                let (dimension, hierarchy) = (a.dimension.clone(), a.hierarchy.clone());
-                let public =
-                    model.dimension(&a.dimension).ok().and_then(|d| d.hierarchy(&a.hierarchy)?.subset(name).cloned());
-                if let Some(s) = public {
-                    ops.push(Op::DeleteSubset {
-                        dimension: dimension.clone(),
-                        hierarchy: hierarchy.clone(),
-                        name: s.name,
-                    });
-                }
-                ops.push(Op::CreateSubset {
-                    dimension: dimension.clone(),
-                    hierarchy: hierarchy.clone(),
-                    name: own.name.clone(),
-                    expression: own.expression.clone(),
-                    elements: own.elements.clone(),
-                });
-                ops.push(Op::DeletePrivateSubset { user: user.clone(), dimension, hierarchy, name: own.name.clone() });
+                let public = model
+                    .dimension(&a.dimension)
+                    .ok()
+                    .and_then(|d| Some(d.hierarchy(&a.hierarchy)?.subset(name)?.name.clone()));
+                ops.extend(publish_subset_ops(&user, &a.dimension, &a.hierarchy, own, public));
             }
         }
         if let Ok(public) = model.view(&c, view) {
@@ -344,25 +325,11 @@ impl<'db> Run<'db, '_> {
             .private_subset(&user, &dimension, &hierarchy, name)
             .cloned()
             .ok_or_else(|| Signal::Minor(no_subset(name, d, h)))?;
-        let mut ops = Vec::new();
-        if let Some(public) = h.subset(name) {
-            if !over {
-                return minor(format!("Subset \"{name}\" already exists in dimension \"{}\" ", place(d, h)));
-            }
-            ops.push(Op::DeleteSubset {
-                dimension: dimension.clone(),
-                hierarchy: hierarchy.clone(),
-                name: public.name.clone(),
-            });
+        let public = h.subset(name).map(|public| public.name.clone());
+        if public.is_some() && !over {
+            return minor(format!("Subset \"{name}\" already exists in dimension \"{}\" ", place(d, h)));
         }
-        ops.push(Op::CreateSubset {
-            dimension: dimension.clone(),
-            hierarchy: hierarchy.clone(),
-            name: own.name.clone(),
-            expression: own.expression.clone(),
-            elements: own.elements.clone(),
-        });
-        ops.push(Op::DeletePrivateSubset { user, dimension, hierarchy, name: own.name.clone() });
+        let ops = publish_subset_ops(&user, &dimension, &hierarchy, &own, public);
         drop(model);
         self.direct(f, ops)
     }
@@ -619,13 +586,7 @@ impl<'db> Run<'db, '_> {
             .iter()
             .enumerate()
             .filter(|(_, sym)| !matches!(sym.binding, Binding::Const(_)))
-            .map(|(i, sym)| {
-                let value = match f.get(i, &self.globals) {
-                    Val::Num(n) => ParamValue::Number(n),
-                    Val::Str(s) => ParamValue::Text(s),
-                };
-                (sym.name.to_uppercase(), value)
-            })
+            .map(|(i, sym)| (sym.name.to_uppercase(), f.get(i, &self.globals).into()))
             .collect();
         crate::debug::StackFrame {
             process: f.process.name.clone(),
@@ -768,9 +729,6 @@ impl<'db> Run<'db, '_> {
         if self.working().is_some() || !held.as_ref().is_some_and(|c| c.model == of && c.name == *name) {
             *held = None;
             let cube = model.cube(&name).map_err(|_| Signal::Fatal(format!("Cube \"{name}\" Not Found")))?.clone();
-            if elems.len() != cube.dimensions().len() {
-                return Err(Signal::Fatal("Wrong Number of Dimension Elements.".into()));
-            }
             let dims = model.cube_dims(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
             *held = Some(CellCube { name: name.into_owned(), model: of, cube, dims });
         }
@@ -841,23 +799,8 @@ impl<'db> Run<'db, '_> {
                 program
             }),
         };
-        let mut passed = Vec::new();
-        for pair in a[1..].chunks(2) {
-            let pname = pair[0].text();
-            let Some(prm) = child.parameters.iter().find(|p| p.name.eq_ignore_ascii_case(&pname)) else {
-                return Err(Signal::Abort);
-            };
-            let value = match pair.get(1) {
-                Some(Val::Num(x)) => ParamValue::Number(*x),
-                Some(Val::Str(x)) => ParamValue::Text(x.clone()),
-                None => prm.value.clone(),
-            };
-            // (A value of the other type aborts too.)
-            if matches!(value, ParamValue::Number(_)) != matches!(prm.value, ParamValue::Number(_)) {
-                return Err(Signal::Abort);
-            }
-            passed.push((prm.name.clone(), value));
-        }
+        // (A parameter that is not there, or a value of the other type, aborts too.)
+        let passed = passed_args(&child, &a[1..], |_| Signal::Abort, true)?;
         if self.depth >= self.env.max_depth {
             return Err(Signal::Fatal(format!("Process \"{}\" is nested too deeply", child.name)));
         }
@@ -898,28 +841,24 @@ impl<'db> Run<'db, '_> {
         let Ok(child) = model.process(&name).cloned() else {
             return minor(format!("Process \"{name}\" not found"));
         };
-        let mut passed = Vec::new();
-        for pair in a[1..].chunks(2) {
-            let pname = pair[0].text();
-            let Some(prm) = child.parameters.iter().find(|p| p.name.eq_ignore_ascii_case(&pname)) else {
-                return minor(format!("Parameter \"{pname}\" not found in process \"{name}\""));
-            };
-            let value = match pair.get(1) {
-                Some(Val::Num(x)) => ParamValue::Number(*x),
-                Some(Val::Str(x)) => ParamValue::Text(x.clone()),
-                None => prm.value.clone(),
-            };
-            passed.push((prm.name.clone(), value));
-        }
+        let missing = |pname: &str| Signal::Minor(format!("Parameter \"{pname}\" not found in process \"{name}\""));
+        let passed = passed_args(&child, &a[1..], missing, false)?;
         if let Some(db) = self.tx.database().shared() {
             self.start_apart(db, "RunProcess", child.name.clone(), passed, None)?;
             return Ok(Val::Num(0.0));
         }
-        let outcome = self.process_compiled(&child, None, &passed).map_err(|e| Signal::Fatal(e.to_string()))?;
+        self.run_inline(&child, &passed)?;
+        Ok(Val::Num(0.0))
+    }
+
+    /// Runs a process started apart here, as `ExecuteProcess` would (the
+    /// database has nothing to hand it to): its exit code.
+    pub(super) fn run_inline(&mut self, child: &Process, passed: &[(String, ParamValue)]) -> Flow<i32> {
+        let outcome = self.process_compiled(child, None, passed).map_err(|e| Signal::Fatal(e.to_string()))?;
         if let Some(log) = outcome.log {
             self.child_logs.push(log);
         }
-        Ok(Val::Num(0.0))
+        Ok(outcome.exit_code)
     }
 
     /// Starts a process on a thread and in a transaction of its own (for
@@ -1036,7 +975,7 @@ impl<'db> Run<'db, '_> {
             run.direct(f, vec![Op::PatchView { cube: cube.name().to_string(), name, patch }])
         };
         match op {
-            Builtin::ViewExists => Ok(Val::Num(f64::from(u8::from(existing.is_some())))),
+            Builtin::ViewExists => Ok(flag(existing.is_some())),
             Builtin::ViewDestroy => {
                 // (A view that is not there is no error, as on the
                 // reference server: processes destroy before they create.)
@@ -1283,4 +1222,32 @@ fn refused(e: &saltydb_core::error::Error, op: &Op) -> Refused {
         )),
         _ => Refused::Here(Signal::Minor(e.to_string())),
     }
+}
+
+/// What makes a user's private subset public: the public one of its name
+/// (`public`, if there is one) deleted, the private one made public and
+/// deleted.
+fn publish_subset_ops(
+    user: &str,
+    dimension: &str,
+    hierarchy: &str,
+    own: &saltydb_core::dimension::Subset,
+    public: Option<String>,
+) -> Vec<Op> {
+    let (dimension, hierarchy) = (dimension.to_string(), hierarchy.to_string());
+    let delete =
+        public.map(|name| Op::DeleteSubset { dimension: dimension.clone(), hierarchy: hierarchy.clone(), name });
+    delete
+        .into_iter()
+        .chain([
+            Op::CreateSubset {
+                dimension: dimension.clone(),
+                hierarchy: hierarchy.clone(),
+                name: own.name.clone(),
+                expression: own.expression.clone(),
+                elements: own.elements.clone(),
+            },
+            Op::DeletePrivateSubset { user: user.to_string(), dimension, hierarchy, name: own.name.clone() },
+        ])
+        .collect()
 }

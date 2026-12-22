@@ -7,8 +7,6 @@
 //! expressions (comparisons, `&`, `%`, `~`) only appear as `IF` / `WHILE`
 //! conditions. String comparisons use the `@` operators.
 
-use std::collections::HashMap;
-
 use super::functions::{self, ArgSpec, Func};
 use super::process::{Process, VarKind};
 
@@ -79,6 +77,20 @@ pub enum CmpOp {
     Ge,
 }
 
+impl CmpOp {
+    /// Whether the comparison holds of two values in this order.
+    pub fn holds(self, order: std::cmp::Ordering) -> bool {
+        match self {
+            CmpOp::Eq => order.is_eq(),
+            CmpOp::Ne => order.is_ne(),
+            CmpOp::Lt => order.is_lt(),
+            CmpOp::Gt => order.is_gt(),
+            CmpOp::Le => order.is_le(),
+            CmpOp::Ge => order.is_ge(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Expr {
     Num(f64),
@@ -135,6 +147,17 @@ pub struct Symbol {
     pub binding: Binding,
 }
 
+impl Symbol {
+    fn new(name: &str, ty: Ty, binding: Binding) -> Symbol {
+        Symbol { name: name.to_string(), lower: name.to_lowercase(), ty, binding }
+    }
+}
+
+/// The symbol a name stands for (case ignored).
+fn slot(symbols: &[Symbol], name: &str) -> Option<usize> {
+    symbols.iter().position(|s| s.name.eq_ignore_ascii_case(name))
+}
+
 /// A compile error: the first one of a process is reported.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompileError {
@@ -156,7 +179,7 @@ impl Program {
     }
 
     pub fn slot(&self, name: &str) -> Option<usize> {
-        self.symbols.iter().position(|s| s.name.eq_ignore_ascii_case(name))
+        slot(&self.symbols, name)
     }
 }
 
@@ -323,12 +346,10 @@ fn lex(src: &str) -> Result<Vec<Token>, (u32, usize, String)> {
 /// Compiles every procedure of a process.
 pub fn compile(p: &Process) -> Result<Program, CompileError> {
     let mut symbols: Vec<Symbol> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    let mut define = |symbols: &mut Vec<Symbol>, name: &str, ty: Ty, binding: Binding| {
-        let key = name.to_lowercase();
-        if let std::collections::hash_map::Entry::Vacant(e) = index.entry(key.clone()) {
-            e.insert(symbols.len());
-            symbols.push(Symbol { name: name.to_string(), lower: key, ty, binding });
+    // (The first of a name holds it.)
+    let define = |symbols: &mut Vec<Symbol>, name: &str, ty: Ty, binding: Binding| {
+        if slot(symbols, name).is_none() {
+            symbols.push(Symbol::new(name, ty, binding));
         }
     };
     for (name, value) in EXIT_CODES {
@@ -420,11 +441,7 @@ impl Parser<'_> {
     /// Error "on or before" the current token: the text from the end of the
     /// previous token.
     fn error<T>(&self, reason: &str) -> PResult<T> {
-        let at = match self.pos {
-            0 => self.tokens.first().map_or(0, |t| t.start),
-            p => self.tokens.get(p - 1).map_or(self.src.len(), |t| t.end),
-        };
-        Err((self.line(), syntax_message(self.src, at, reason)))
+        self.error_at(self.pos, reason)
     }
 
     fn error_at<T>(&self, token: usize, reason: &str) -> PResult<T> {
@@ -458,10 +475,6 @@ impl Parser<'_> {
             Some(Tok::Ident(s)) => Some(s.to_ascii_uppercase()),
             _ => None,
         }
-    }
-
-    fn lookup(&self, name: &str) -> Option<usize> {
-        self.symbols.iter().position(|s| s.name.eq_ignore_ascii_case(name))
     }
 
     /// The text of the line a statement starts on (for "undefined" errors).
@@ -533,7 +546,7 @@ impl Parser<'_> {
                     let outer = std::mem::take(&mut current);
                     stack.push((Open::While { cond, line }, outer));
                 }
-                Some("END") if matches!(self.tokens.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Sym(";")) | None) => {
+                Some("END") if self.ends_statement_after() => {
                     self.pos += 1;
                     self.end_statement()?;
                     match stack.pop() {
@@ -546,9 +559,7 @@ impl Parser<'_> {
                     }
                 }
                 // Out of the innermost loop.
-                Some("BREAK")
-                    if matches!(self.tokens.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Sym(";")) | None) =>
-                {
+                Some("BREAK") if self.ends_statement_after() => {
                     if !stack.iter().any(|(open, _)| matches!(open, Open::While { .. })) {
                         return Err((line, format!("Statement out of place.\n{}", self.line_text(line).trim())));
                     }
@@ -577,6 +588,11 @@ impl Parser<'_> {
         Ok(current)
     }
 
+    /// Whether the statement ends after the current token (a keyword alone).
+    fn ends_statement_after(&self) -> bool {
+        matches!(self.tokens.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Sym(";")) | None)
+    }
+
     fn next_is_paren(&self) -> bool {
         matches!(self.tokens.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Sym("(")))
     }
@@ -592,13 +608,20 @@ impl Parser<'_> {
     fn condition(&mut self) -> PResult<Cond> {
         self.expect("(", "missing parenthesis")?;
         let start = self.pos;
-        let c = match self.bp(0)? {
-            Typed::Logic(c) => c,
-            Typed::Num(e) => Cond::Value(e),
-            Typed::Str(_) => return self.error_at(start, "logical expression"),
-        };
+        let c = self.bp(0)?;
+        let c = self.as_condition(c, start)?;
         self.expect(")", "missing parenthesis")?;
         Ok(c)
+    }
+
+    /// A value read as a condition (a number holds when it is not 0); text
+    /// is an error at token `start`.
+    fn as_condition(&self, value: Typed, start: usize) -> PResult<Cond> {
+        match value {
+            Typed::Logic(c) => Ok(c),
+            Typed::Num(e) => Ok(Cond::Value(e)),
+            Typed::Str(_) => self.error_at(start, "logical expression"),
+        }
     }
 
     /// An assignment or a function call.
@@ -617,7 +640,7 @@ impl Parser<'_> {
                 Typed::Logic(_) => return self.error_at(start, "invalid numeric expression"),
             };
             self.end_statement()?;
-            let var = match self.lookup(&name) {
+            let var = match slot(self.symbols, &name) {
                 Some(i) => {
                     let sym = &self.symbols[i];
                     if matches!(sym.binding, Binding::Const(_)) {
@@ -632,8 +655,7 @@ impl Parser<'_> {
                     i
                 }
                 None => {
-                    let lower = name.to_lowercase();
-                    self.symbols.push(Symbol { name: name.clone(), lower, ty, binding: Binding::Local });
+                    self.symbols.push(Symbol::new(&name, ty, Binding::Local));
                     self.symbols.len() - 1
                 }
             };
@@ -647,12 +669,9 @@ impl Parser<'_> {
         self.end_statement()?;
         // Global variable declarations take effect at compile time.
         if let (Some(ty), [Expr::Str(var)]) = (functions::declares_global(func), args.as_slice()) {
-            match self.lookup(var) {
+            match slot(self.symbols, var) {
                 Some(i) => self.symbols[i].binding = Binding::Global,
-                None => {
-                    let lower = var.to_lowercase();
-                    self.symbols.push(Symbol { name: var.clone(), lower, ty, binding: Binding::Global });
-                }
+                None => self.symbols.push(Symbol::new(var, ty, Binding::Global)),
             }
         }
         Ok(Some(Stmt::Call { func, args, line }))
@@ -697,24 +716,26 @@ impl Parser<'_> {
     /// Pratt parser over values and conditions. Binding powers: `%` 1,
     /// `&` 2, `~` 3, comparisons 4, `|` 5, `+ -` 6, `* / \` 7, `^` 8.
     fn bp(&mut self, min: u8) -> PResult<Typed> {
-        if self.depth >= MAX_NESTING {
-            return self.error("the expression is nested too deeply");
-        }
-        self.depth += 1;
-        let outer = std::mem::take(&mut self.height);
-        let e = self.bp_inner(min);
-        self.height = self.height.max(outer);
-        self.depth -= 1;
-        e
+        self.nested(|p| {
+            let outer = std::mem::take(&mut p.height);
+            let e = p.bp_inner(min);
+            p.height = p.height.max(outer);
+            e
+        })
     }
 
-    /// The operand of a sign: one level deeper (refused past `MAX_NESTING`).
+    /// The operand of a sign: one level deeper.
     fn signed(&mut self) -> PResult<Typed> {
+        self.nested(Self::prefix)
+    }
+
+    /// Reads one level deeper (refused past `MAX_NESTING`).
+    fn nested(&mut self, read: impl FnOnce(&mut Self) -> PResult<Typed>) -> PResult<Typed> {
         if self.depth >= MAX_NESTING {
             return self.error("the expression is nested too deeply");
         }
         self.depth += 1;
-        let e = self.prefix();
+        let e = read(self);
         self.depth -= 1;
         e
     }
@@ -805,11 +826,10 @@ impl Parser<'_> {
                 _ => return self.error_at(start + 1, "invalid numeric expression"),
             },
             Tok::Sym("+") => self.signed()?,
-            Tok::Sym("~") => match self.bp(3)? {
-                Typed::Logic(c) => Typed::Logic(Cond::Not(Box::new(c))),
-                Typed::Num(e) => Typed::Logic(Cond::Not(Box::new(Cond::Value(e)))),
-                Typed::Str(_) => return self.error_at(start + 1, "logical expression"),
-            },
+            Tok::Sym("~") => {
+                let c = self.bp(3)?;
+                Typed::Logic(Cond::Not(Box::new(self.as_condition(c, start + 1)?)))
+            }
             Tok::Sym("(") => {
                 let inner = self.bp(0)?;
                 self.expect(")", "missing parenthesis")?;
@@ -817,11 +837,8 @@ impl Parser<'_> {
             }
             Tok::Ident(name) if name.eq_ignore_ascii_case("IF") && matches!(self.peek(), Some(Tok::Sym("("))) => {
                 self.pos += 1;
-                let cond = match self.bp(0)? {
-                    Typed::Logic(c) => c,
-                    Typed::Num(e) => Cond::Value(e),
-                    Typed::Str(_) => return self.error_at(start + 2, "logical expression"),
-                };
+                let cond = self.bp(0)?;
+                let cond = self.as_condition(cond, start + 2)?;
                 self.expect(",", "missing comma")?;
                 let then = self.bp(BP_VALUE)?;
                 self.expect(",", "missing comma")?;
@@ -839,7 +856,7 @@ impl Parser<'_> {
                     // `ProcessExitNormal()`.
                     let exit_code = EXIT_CODES.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name));
                     if exit_code && matches!(self.tokens.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Sym(")"))) {
-                        if let Some(i) = self.lookup(&name) {
+                        if let Some(i) = slot(self.symbols, &name) {
                             self.pos += 2;
                             return Ok(Typed::Num(Expr::Var(i)));
                         }
@@ -852,7 +869,7 @@ impl Parser<'_> {
                     let args = self.arguments(func)?;
                     self.check_arity(func, args.len())?;
                     self.call_value(func, args, start)?
-                } else if let Some(i) = self.lookup(&name) {
+                } else if let Some(i) = slot(self.symbols, &name) {
                     let ty = self.symbols[i].ty;
                     match ty {
                         Ty::Num => Typed::Num(Expr::Var(i)),

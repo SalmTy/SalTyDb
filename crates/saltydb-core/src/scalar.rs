@@ -455,7 +455,7 @@ pub fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Days from 1960-01-01, where serial dates begin, to 1970-01-01.
-const SERIAL_EPOCH: i64 = 3653;
+pub const SERIAL_EPOCH: i64 = 3653;
 
 /// The (year, month, day) of a serial date (days since 1960-01-01).
 pub fn civil(days_since_1960: i64) -> (i64, u32, u32) {
@@ -497,23 +497,26 @@ pub fn day_number(s: &str) -> f64 {
     }
 }
 
+/// Text that is not three numbers is an error cell (NaN), as on the
+/// reference server; the numbers read as [`serial_of`] reads them
+/// (2024-02-30 is 2024-02-29).
 pub fn dayno(s: &str) -> f64 {
-    // Text that is not three numbers, or a month past 12, is an error cell
-    // (NaN), as on the reference server; a day past the end of its month is
-    // the month's last (2024-02-30 is 2024-02-29).
     let parts: Option<Vec<i64>> = s.split(['-', '/']).map(|p| p.trim().parse().ok()).collect();
     let Some([y, m, d]) = parts.as_deref().and_then(|p| <[i64; 3]>::try_from(p).ok()) else { return f64::NAN };
+    serial_of(y, m, d)
+}
+
+/// The serial date of a year, month and day as `DAYNO` reads them: a year
+/// below 100 of the hundred from 1960, a month past 12 an error (NaN), a day
+/// past the end of its month the month's last.
+pub fn serial_of(y: i64, m: i64, d: i64) -> f64 {
     if !(1..=12).contains(&m) {
         return f64::NAN;
     }
-    let y = if y < 100 {
-        if y < 60 {
-            2000 + y
-        } else {
-            1900 + y
-        }
-    } else {
-        y
+    let y = match y {
+        ..60 => 2000 + y,
+        60..100 => 1900 + y,
+        _ => y,
     };
     let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
     let last = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][(m - 1) as usize];
