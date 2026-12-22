@@ -111,7 +111,10 @@ Each database has one **catalog log** in `DataDirectory` and one log per **shard
 
 On a cluster (see [configuration.md](configuration.md#cluster)) the catalog and every shard are
 consensus groups. Each group's Raft log lives in `DataDirectory/raft/<group>/` (CRC-framed
-CBOR entries plus the current vote). Entry `i` of the catalog group becomes catalog record `i`
+entries plus the current vote; a frame holds its entry's index, term and leading node, 8 bytes
+each, before the entry's payload as CBOR, so that a node opening the log reads the ids and
+decodes no entry: a log of 64 MB of single-cell writes opens in about 50 ms where decoding
+its 321,000 entries took 0.6 s). Entry `i` of the catalog group becomes catalog record `i`
 and entry `i` of a shard group becomes record `i` of that shard's log (blank and membership
 entries become empty records, as do the entries that hold the pieces of a large command, see
 below; an entry holding several cell writes, which a shard's leader
@@ -216,9 +219,11 @@ against 19 MB, 46 ms and 366 ms as a list of `[coordinates, value]` pairs (the f
 of another version is refused when a database opens, not read: a data directory is made again by
 the version that uses it (port the model in again), and the nodes of a cluster are upgraded
 together. The same holds for a consensus group's folder (`raft/<group>/`): the file `format` in
-it names the version of what the folder keeps (4), and a folder of another version, or one with
+it names the version of what the folder keeps (5), and a folder of another version, or one with
 consensus state and no such file, stops the node's start with an error that names the folder and
-both versions.
+both versions. What the nodes send each other has a version too (wire version 1), told first on
+every connection between them: nodes of different wire versions refuse each other with a message
+that names both, in the event log of each ([sharding](design/sharding.md#inter-node-protocol)).
 
 * Records are streamed sequentially and carry a monotonically increasing LSN.
 * Length and CRC framing let recovery detect a torn final write after a crash or power
@@ -342,10 +347,17 @@ read again and can be removed once looked at.
 
 In a consensus group's log a frame of zeros (a length and a checksum of zero, as a file grown and
 not yet written leaves it) is no entry: zeros at the end are cut away as a write cut short is,
-zeros before whole entries stop the start. An entry that passes its checksum and cannot be read,
-or a vote or purged-position file that cannot be read, stops the start too; every such refusal
-names the file (and, in a log, the offset) and what to do: remove the node's data folder to have
-it join again from a snapshot.
+zeros before whole entries stop the start. A frame whose index is not after the one before it, or
+a vote or purged-position file that cannot be read, stops the start too. A start reads the ids of
+a log's entries and decodes none, so a frame that passes its checksum and is no entry (its
+payload cannot be decoded, or bytes follow the payload in the frame) is refused where it is read:
+at the start when the node has not applied it yet, and otherwise when the node leads its group and
+has to send the entry to a node that is behind. The group then stops on that node until the server
+restarts; the node passes requests on to the others, which go on once a majority of them is up.
+An entry is checked against its checksum again whenever it, or its id alone, is read from the
+file. Every such refusal names the file (and, in a log, the offset) and what to do: remove the
+node's data folder to have it join again from a snapshot. The log takes no entry whose index is
+not after its last entry's: such an append is refused and nothing of it is written.
 
 A data folder is opened by one server at a time: the file `database.lock` in it is locked while
 the database is open (the system lets it go when the process ends, however it ends), and a second

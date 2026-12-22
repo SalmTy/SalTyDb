@@ -283,9 +283,51 @@ the connection as it is encoded, its length counted by encoding it once before. 
 result goes as its columns (`mdx::Cells`), and cells' places as one block of ids with a width.
 Nodes of different versions do not talk to each other: a cluster is upgraded all at once.
 
+**Wire version.** Every connection between nodes begins with eight bytes each way, in a form no
+release changes: the mark `SDBW` and the wire version as a 32-bit number, low byte first. The
+wire version (1) names everything that follows (the handshake's messages, the frames and every
+message in them) and goes up by one with any change to them. It is told first on the one
+handshake that every link between nodes shares: consensus messages, snapshots sent a piece at a
+time, forwarded requests, cells and cube moves. Two nodes of different wire versions exchange
+nothing else:
+
+* The node reached tells its own version, closes the connection and writes a warning to its
+  event log that names both versions and where the connection came from (one line a minute,
+  with the number refused since the last). It reads what the other node still sends for up to
+  a second before it closes, so that the version it told arrives.
+* The node connecting fails the request with the same message (`node b (10.0.0.2:7101) speaks
+  wire version 2 and this node speaks wire version 1: nodes of different releases do not talk
+  to each other. Run the same release on every node (a cluster is upgraded all at once).`) and
+  writes it to its event log once a minute for that node. It does not connect to that node again
+  for 5 seconds; requests for it fail at once meanwhile, with the message and no connection.
+  It connects again at once when that node reaches it speaking its version.
+* While a node's wire version is not known (at the start, after it could not be reached, and
+  each time the 5 seconds end) one request connects to it and the others made meanwhile wait
+  for what that one finds: a node of another version is reached by one connection, not by one
+  for every request under way, and when the attempt fails without a version told the requests
+  that waited fail with its error. A node known to speak this version is connected to by as
+  many requests at once as there are.
+* A node of a release from before the wire version sends no mark: the node it reaches closes
+  the connection and says so in its event log (one line a minute, counted apart from the line
+  about nodes of another version, so that neither keeps the other out of the log), and a node
+  that reaches it has the connection closed before a version is told. That error names the
+  ordinary causes first (`the node closed the connection before it told its wire version (this
+  node speaks wire version 1): it is restarting or has no room for another connection, or it
+  runs a release from before nodes told theirs`): a node of this release that is restarting or
+  full closes the same way. A node that accepts the connection and sends nothing in time is
+  said to be busy or frozen, with no word of releases (one from before the version closes at
+  once).
+* The versions are told before the secret is proven (what follows cannot be read between two
+  versions). In a cluster without TLS, whatever answers at a node's address with another
+  version is therefore named as that node in the message and left alone for the 5 seconds; it
+  could as well not answer at all.
+
+To upgrade a cluster, stop every node, install the release on every node, and start them: a
+node left on another release stays out of the cluster until it runs the same one.
+
 ## S2 implementation notes
 
-* Peer protocol: length-prefixed CBOR frames over TCP, shared-secret handshake, pooled
+* Peer protocol: length-prefixed CBOR frames over TCP, wire-version and shared-secret handshake, pooled
   connections. Messages: `Execute` (transaction on the catalog or a shard owner), `ReadCells`,
   `ExecuteMdx` (pushdown), lock and two-phase-commit messages, and the Raft messages of each
   consensus group (the catalog is a Raft group of its own; transactions over several shards

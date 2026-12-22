@@ -78,6 +78,11 @@ keep it to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Copy each
 its `config\` folder and start the servers. Sharding is fixed when a database is created;
 `saltydb.Rebalance` evens the shards out by cells afterwards.
 
+A cluster is upgraded all at once: stop every node, install the release on each, start them.
+Nodes tell each other a wire version first on every connection, and two of different versions
+refuse each other: the event log of each names both versions
+([sharding](design/sharding.md#inter-node-protocol)).
+
 ## The service
 
 **Windows.** Register the server with the service manager from an administrator console:

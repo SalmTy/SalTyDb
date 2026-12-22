@@ -277,11 +277,15 @@ mod frame;
 mod net;
 mod resolve;
 mod serve;
+mod version;
 mod wire;
 use frame::*;
 pub use net::{Net, NetFactory};
 pub use serve::start;
 use serve::*;
+#[cfg(feature = "test-support")]
+pub use version::wire_opening;
+use version::*;
 pub use wire::WireError;
 use wire::*;
 
@@ -298,6 +302,9 @@ struct Peer {
     /// meanwhile go on to another node quickly instead of each waiting for
     /// a connection of its own to time out.
     down_until: Mutex<Option<Instant>>,
+    /// What is known of its wire version: one that told another is left
+    /// alone for a while (see `version`).
+    wire: Refused,
     /// Where its address leads (looked up within the time a connection is
     /// given: see `resolve`).
     resolver: Arc<resolve::Resolver>,
@@ -512,6 +519,8 @@ pub struct Cluster {
     /// (seeded from the configuration).
     membership: RwLock<ClusterMembership>,
     peers: RwLock<HashMap<String, Arc<Peer>>>,
+    /// Connections refused here for their wire version (see `version`).
+    turned: Turned,
     /// How far each other node's clock was from this one's when last
     /// asked (milliseconds, positive: ahead), and whether that was out of
     /// step (see `watch_clocks`).
@@ -644,6 +653,7 @@ impl Cluster {
                         address: n.address.clone(),
                         pool: Mutex::new(Vec::new()),
                         down_until: Mutex::new(None),
+                        wire: Refused::default(),
                         resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
                     }),
                 )
@@ -681,6 +691,7 @@ impl Cluster {
             retiring: Mutex::new(std::collections::HashSet::new()),
             settled: Mutex::new(HashMap::new()),
             settling: Mutex::new(HashMap::new()),
+            turned: Turned::default(),
         });
         *cluster.this.lock() = Arc::downgrade(&cluster);
         cluster
@@ -713,6 +724,7 @@ impl Cluster {
                             address: n.address.clone(),
                             pool: Mutex::new(Vec::new()),
                             down_until: Mutex::new(None),
+                            wire: Refused::default(),
                             resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
                         }),
                     );
@@ -994,6 +1006,19 @@ impl Cluster {
                 peer.id, peer.address
             )));
         }
+        // (A node of another wire version is not asked again at once, and
+        // one whose version is not known is asked by one request at a
+        // time: the others made meanwhile get what that one found.)
+        let turn = peer.wire.turn(Instant::now)?;
+        let reached = self.reach(peer);
+        if let (Some(turn), Err(e)) = (&turn, &reached) {
+            turn.failed(e);
+        }
+        reached
+    }
+
+    /// A connection to a node opened and the handshake made.
+    fn reach(&self, peer: &Peer) -> Result<Wire> {
         let down = peer.down_until.lock().is_some_and(|until| Instant::now() < until);
         let timeout = if down { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         // (The name looked up within the same time: a lookup has no limit
@@ -1006,6 +1031,7 @@ impl Cluster {
             Ok(s) => s,
             Err(e) => {
                 *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.wire.forget();
                 return Err(e);
             }
         };
@@ -1032,10 +1058,17 @@ impl Cluster {
             },
         };
         match introduce(&mut s, &self.config) {
-            Ok(()) => Ok(s),
+            Ok(()) => {
+                peer.wire.clear();
+                Ok(s)
+            }
+            Err(Introduced::Version(theirs)) => {
+                Err(peer.wire.refuse(Instant::now(), &peer.id, &peer.address, theirs, WIRE_VERSION))
+            }
             // A node that accepts connections and does not answer (frozen).
             Err(Introduced::Silent(e)) => {
                 *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.wire.forget();
                 Err(e)
             }
             Err(Introduced::Refused(e)) => Err(e),
