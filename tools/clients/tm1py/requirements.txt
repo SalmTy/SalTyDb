@@ -7,8 +7,7 @@
 #   <tools>/venv/Scripts/python -m pip install --require-hashes -r tools/clients/tm1py/requirements.txt
 #
 # mdxpy is published as a source archive only: pip builds it, and fetches setuptools for
-# that build on its own (not pinned here). pandas is deliberately absent: the data-frame
-# calls of TM1py are not tested yet.
+# that build on its own (not pinned here).
 
 TM1py==2.7.0 \
     --hash=sha256:e5bc371f870888974d12b787d0c80cd8160466660d25dd288abf674fb6b7cddc
@@ -49,3 +48,15 @@ pygments==2.21.0 \
     --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9
 colorama==0.4.6 ; sys_platform == "win32" \
     --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+
+# The data-frame calls of TM1py.
+pandas==3.1.2 \
+    --hash=sha256:32a1b598e148b8c1ea028f3dc1324dd0d8f4d2850e968151638edf6efd31c276 \
+    --hash=sha256:fd9db4e343bdea7949c1daa8c532839ebf3ab00176b435b51cd8528af1e3d045
+numpy==2.5.5 \
+    --hash=sha256:919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30 \
+    --hash=sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507
+python-dateutil==4.0.0 \
+    --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c
+tzdata==2026.6 \
+    --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec

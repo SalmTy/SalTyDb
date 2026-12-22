@@ -64,3 +64,10 @@ them at a server whose data matters.
 | Scenario file | What it runs |
 | --- | --- |
 | `test_connect.py` | sign in, the version, who am I, the server's name, the session cookie, a list of cubes and dimensions, sign out, a wrong password |
+| `test_model_*.py` (7 files) | dimensions, hierarchies, elements, edges, attributes, subsets and element security: created, read back, changed and deleted through TM1py |
+| `test_cells_*.py` (7 files) | cubes, cell reads (MDX, views, cellsets, data frames), cell writes and spreading, views, rules, sandboxes |
+| `test_run_*.py` (8 files) | processes, chores, users and groups, sessions, files, logs, applications; `test_run_mdxpy.py` executes every set function mdxpy builds |
+
+A scenario marked `xfail(strict=True)` is a call SalTyDB does not answer as TM1py needs; its reason
+names the request and the answer. It fails the run on the day it starts passing, so the mark is
+removed with the fix.
