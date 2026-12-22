@@ -172,6 +172,7 @@ fn check_expr(
         }
         Expr::Call(_, args) => args.iter().try_for_each(|a| check_expr(a, t, vars, in_lambda)),
         Expr::IsOf(value, _) => value.iter().try_for_each(|v| check_expr(v, t, vars, in_lambda)),
+        Expr::Cast(_, read) => check_expr(read, t, vars, in_lambda),
         Expr::Path(path) => match root(path, vars) {
             Some((ty, at)) => check_path(ty, &path[at..]),
             None => Ok(()),

@@ -164,6 +164,7 @@ pub(crate) fn open(
             let quote_char = quote.chars().next();
             let quote_bytes: Vec<u8> =
                 quote_char.filter(|_| !fixed).map(|q| q.to_string().into_bytes()).unwrap_or_default();
+            let delim_bytes = delim_char.to_string().into_bytes();
             let (mut buf, mut read, mut done) = (Vec::new(), 0usize, false);
             Ok(Box::new(std::iter::from_fn(move || {
                 use std::io::BufRead;
@@ -186,8 +187,16 @@ pub(crate) fn open(
                     // record is all of those lines. (Each line was a record
                     // of its own: a text with a line break written to a
                     // file came back as two records, one short of fields.)
-                    let mut open = line > headers && open_quote(&buf, &quote_bytes);
-                    while open {
+                    // Only a field that begins with the quote goes on so:
+                    // a quote inside a field written without them (an inch
+                    // mark, 5" pipe) keeps its line a record of its own.
+                    let bom = if line == 1 && buf.starts_with("\u{feff}".as_bytes()) { 3 } else { 0 };
+                    let mut open = if line > headers {
+                        quotes_of(&buf[bom..], &quote_bytes, &delim_bytes, Quotes::default())
+                    } else {
+                        Quotes::default()
+                    };
+                    while open.goes_on() {
                         if buf.len() > QUOTED_RECORD_BYTES {
                             done = true;
                             return Some(Err(format!(
@@ -201,7 +210,7 @@ pub(crate) fn open(
                             Ok(0) => break,
                             Ok(_) => {
                                 read += 1;
-                                open ^= open_quote(&buf[from..], &quote_bytes);
+                                open = quotes_of(&buf[from..], &quote_bytes, &delim_bytes, open);
                             }
                             Err(e) => {
                                 done = true;
@@ -362,28 +371,56 @@ pub(crate) fn open(
 /// and not read whole into one record.
 const QUOTED_RECORD_BYTES: usize = 1 << 20;
 
-/// Whether the lines read so far end inside a quoted field: a quote opens
-/// or closes one and two in a row inside one are the character itself, so
-/// an odd count of them leaves a field open (as [`split_delimited`] reads
-/// them). No quote character: never.
-fn open_quote(read: &[u8], quote: &[u8]) -> bool {
-    if quote.is_empty() || read.len() < quote.len() {
-        return false;
+/// Where the lines read so far leave the quotes of a record.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Quotes {
+    /// Inside quotes at the end of what was read.
+    open: bool,
+    /// The quote that is open began its field.
+    field: bool,
+}
+
+impl Quotes {
+    /// Whether the record goes on with the next line: inside a quoted
+    /// field as one is written, the quote its first character. A quote
+    /// inside a field that began without one opens no such field (as
+    /// [`split_delimited`] reads it, it takes the rest of its line, and
+    /// the line stays a record of its own).
+    fn goes_on(self) -> bool {
+        self.open && self.field
     }
-    if let [q] = quote {
-        return read.iter().filter(|b| *b == q).count() % 2 == 1;
+}
+
+/// Reads the quotes of one more line of a record: a quote opens or closes,
+/// two in a row inside quotes are the character itself, and a delimiter
+/// outside quotes begins a field (as [`split_delimited`] reads them). A
+/// line begins a field unless it goes on inside one. No quote character:
+/// nothing is ever open.
+fn quotes_of(read: &[u8], quote: &[u8], delimiter: &[u8], mut state: Quotes) -> Quotes {
+    if quote.is_empty() {
+        return Quotes::default();
     }
-    let mut count = 0usize;
+    let mut begins = !state.open;
     let mut at = 0;
-    while at + quote.len() <= read.len() {
-        if &read[at..at + quote.len()] == quote {
-            count += 1;
+    while at < read.len() {
+        let rest = &read[at..];
+        if rest.starts_with(quote) {
+            if state.open && rest[quote.len()..].starts_with(quote) {
+                at += 2 * quote.len();
+                continue;
+            }
+            state = if state.open { Quotes::default() } else { Quotes { open: true, field: begins } };
+            begins = false;
             at += quote.len();
+        } else if !state.open && !delimiter.is_empty() && rest.starts_with(delimiter) {
+            begins = true;
+            at += delimiter.len();
         } else {
+            begins = false;
             at += 1;
         }
     }
-    count % 2 == 1
+    state
 }
 
 fn split_delimited(line: &str, delimiter: &str, quote: &str) -> Vec<String> {
@@ -1231,31 +1268,48 @@ fn walk(
 
 #[cfg(test)]
 mod tests {
-    /// A line ends inside a quoted field where its quotes are odd in
-    /// number, as the fields are split: two in a row inside a field are
-    /// the character and leave it open; with no quote character no field
-    /// is ever open; a character of several bytes is counted whole.
+    /// A record goes on with the next line where a field that began with
+    /// the quote is still open: two in a row inside a field are the
+    /// character and leave it open; with no quote character no field is
+    /// ever open; a character of several bytes is counted whole. A quote
+    /// inside a field that began without one opens no such field, however
+    /// the splitting reads the rest of its line.
     #[test]
-    fn a_line_ends_inside_a_field_where_its_quotes_are_odd() {
-        let open = |line: &str, quote: &str| super::open_quote(line.as_bytes(), quote.as_bytes());
-        for (line, quote, left_open) in [
+    fn a_record_goes_on_where_a_field_that_began_with_the_quote_is_open() {
+        let on = |line: &str, quote: &str| {
+            super::quotes_of(line.as_bytes(), quote.as_bytes(), b",", super::Quotes::default()).goes_on()
+        };
+        for (line, quote, goes_on) in [
             ("a,\"b\"", "\"", false),
             ("a,\"b", "\"", true),
+            ("\"b", "\"", true),
             ("a,\"he said \"\"so\"\"", "\"", true),
             ("a,\"he said \"\"so\"\"\"", "\"", false),
+            ("a,\"b,c", "\"", true),
             ("", "\"", false),
             ("a,\"b", "", false),
             ("a,'b", "\"", false),
             ("a,\u{ab}b", "\u{ab}", true),
             ("a,\u{ab}b\u{ab}", "\u{ab}", false),
+            // A quote inside a field written without them.
+            ("a,5\" pipe", "\"", false),
+            ("5\" pipe,b", "\"", false),
+            ("a, \"b", "\"", false),
+            ("a,\"b\" and 5\" more", "\"", false),
+            ("a,\"b\",5\" pipe", "\"", false),
+            ("a,\"b\",\"c", "\"", true),
         ] {
-            assert_eq!(open(line, quote), left_open, "{line:?} with {quote:?}");
-            // As the splitting reads it: an open field takes the delimiter that follows.
-            if !quote.is_empty() {
-                let fields = super::split_delimited(&format!("{line},z"), ",", quote);
-                assert_eq!(fields.last().is_some_and(|f| f == "z"), !left_open, "{line:?}: {fields:?}");
-            }
+            assert_eq!(on(line, quote), goes_on, "{line:?} with {quote:?}");
         }
+        // A line that goes on inside a field begins none: its first quote
+        // closes, and a delimiter inside the field begins no field.
+        let open = super::Quotes { open: true, field: true };
+        let next = |line: &str| super::quotes_of(line.as_bytes(), b"\"", b",", open).goes_on();
+        assert!(next("still, inside"));
+        assert!(!next("closed\",z"));
+        assert!(next("closed\",\"open again"));
+        assert!(!next("closed\",5\" pipe"));
+        assert!(next("a \"\"word\"\" inside"));
     }
 
     use super::*;

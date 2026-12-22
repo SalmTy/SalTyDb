@@ -146,6 +146,21 @@ fn a_filter_asks_what_kind_of_value_a_parameter_is() {
     assert_eq!(found(&passes("ghost")), Vec::<String>::new());
     assert_eq!(found("Tasks/any(t: t/Parameters/any(p: isof(p/Value, Edm.Double) and p/Value eq 12))"), ["Counts"]);
     assert_eq!(found("Tasks/any(t: t/Parameters/any(p: isof(p/Value, Edm.Boolean)))"), Vec::<String>::new());
+    // Each kind alone, by the parameter it is asked of: a text is no
+    // number and a number no text. (The cases above find the same chores
+    // whatever is answered for a text: the lower case of a number is null.)
+    let kind = |name: &str, kind: &str| {
+        let mut found =
+            found(&format!("Tasks/any(t: t/Parameters/any(p: p/Name eq '{name}' and isof(p/Value, {kind})))"));
+        found.sort();
+        found
+    };
+    assert_eq!(kind("pText", "Edm.String"), ["Counts", "Texts"]);
+    assert_eq!(kind("pCount", "Edm.String"), Vec::<String>::new());
+    assert_eq!(kind("pCount", "Edm.Double"), ["Counts", "Texts"]);
+    assert_eq!(kind("pText", "Edm.Double"), Vec::<String>::new());
+    assert_eq!(kind("pCount", "Edm.Int32"), ["Counts", "Texts"]);
+    assert_eq!(kind("pText", "Edm.Int32"), Vec::<String>::new());
     // Its arguments are counted, and a type it does not know is refused.
     for bad in ["isof()", "isof(Name, Edm.String, 1)", "isof(Name, 'Edm.String')", "isof(Name, Edm.Ghost)"] {
         assert_eq!(s.get(&format!("Chores?$filter={bad}&$expand=Tasks")).status, 400, "{bad}");
@@ -208,6 +223,23 @@ fn the_native_views_that_use_a_subset_are_found() {
     assert_eq!(views(&format!("isof({t}.NativeView) and {}", on("Rows", "lowpair", "a"))), ["By Subset"]);
     assert_eq!(views(&uses("lowpair", "m")), Vec::<String>::new());
     assert_eq!(views(&uses("ghost", "a")), Vec::<String>::new());
+    // A path read through a type has no value on what is not of the type:
+    // a view of the other kind with the name is not found by it, nor a
+    // cube by a view's type. (The type was left out of the path: the MDX
+    // view was found as a native one, and the cube as a view.)
+    assert_eq!(views(&format!("{t}.NativeView/Name eq 'Across'")), ["Across"]);
+    assert_eq!(views(&format!("{t}.MDXView/Name eq 'Across'")), Vec::<String>::new());
+    assert_eq!(views(&format!("{t}.MDXView/Name eq 'Asked'")), ["Asked"]);
+    assert_eq!(views(&format!("{t}.NativeView/Name eq 'Asked'")), Vec::<String>::new());
+    assert_eq!(views(&format!("{t}.View/Name eq 'Asked'")), ["Asked"]);
+    assert_eq!(views(&format!("{t}.NativeView/Name eq null")), ["Asked"]);
+    // (Nothing to range over: no one of them, and all of none.)
+    assert_eq!(views(&format!("{t}.MDXView/Rows/any()")), Vec::<String>::new());
+    assert_eq!(views(&format!("not {t}.MDXView/Rows/any()")), ["Across", "Asked", "By List", "By Subset"]);
+    let a = s.get(&format!("Cubes?$select=Name&$filter={t}.NativeView/Name eq 'C'"));
+    assert_eq!((a.status, names(&a.body)), (200, Vec::<String>::new()), "{}", a.text);
+    let a = s.get(&format!("Cubes?$select=Name&$filter={t}.Cube/Name eq 'C'"));
+    assert_eq!((a.status, names(&a.body)), (200, vec!["C".to_string()]), "{}", a.text);
     // With the subsets of the axes expanded through the type, as the client reads them.
     let a = s.get(&format!(
         "Cubes?$select=Name&$expand=Views($filter={};$expand={t}.NativeView/Rows/Subset($select=Name;$expand=Hierarchy($select=Name)))",

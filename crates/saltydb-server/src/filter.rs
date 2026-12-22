@@ -35,6 +35,11 @@ pub enum Expr {
         var: String,
         body: Box<Expr>,
     },
+    /// A path or a lambda read through a type (`<alias>.NativeView/Rows`):
+    /// each type with the number of the path's segments before it, and the
+    /// path or lambda without them. What is not of the type has no value
+    /// there (null), and nothing to range over.
+    Cast(Vec<(usize, String)>, Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -428,8 +433,16 @@ impl Parser {
                     return Ok(Expr::Call(name, args));
                 }
                 // A type the path is read as (`<alias>.NativeView/Rows`) is
-                // left out: what is not of the type has no such property.
+                // kept beside the path, with its place in it.
                 let cast = is_cast(&w) && self.peek() == Some(&Tok::Slash);
+                let mut casts = if cast { vec![(0, type_named(&w))] } else { Vec::new() };
+                let through = |casts: Vec<(usize, String)>, read: Expr| {
+                    if casts.is_empty() {
+                        read
+                    } else {
+                        Expr::Cast(casts, Box::new(read))
+                    }
+                };
                 let mut path = if cast { Vec::new() } else { vec![w] };
                 while self.peek() == Some(&Tok::Slash) {
                     self.pos += 1;
@@ -443,7 +456,7 @@ impl Parser {
                         if lower == "any" && self.peek() == Some(&Tok::RParen) {
                             self.pos += 1;
                             let body = Box::new(Expr::Lit(Val::Bool(true)));
-                            return Ok(Expr::Lambda { any: true, nav: path, var: String::new(), body });
+                            return Ok(through(casts, Expr::Lambda { any: true, nav: path, var: String::new(), body }));
                         }
                         let Some(Tok::Ident(var)) = self.next() else {
                             return Err(self.err("expecting a lambda variable"));
@@ -451,16 +464,19 @@ impl Parser {
                         self.expect(Tok::Colon, "expecting ':'")?;
                         let body = self.or()?;
                         self.expect(Tok::RParen, "expecting ')'")?;
-                        return Ok(Expr::Lambda { any: lower == "any", nav: path, var, body: Box::new(body) });
+                        let ranged = Expr::Lambda { any: lower == "any", nav: path, var, body: Box::new(body) };
+                        return Ok(through(casts, ranged));
                     }
-                    if !(is_cast(&seg) && self.peek() == Some(&Tok::Slash)) {
+                    if is_cast(&seg) && self.peek() == Some(&Tok::Slash) {
+                        casts.push((path.len(), type_named(&seg)));
+                    } else {
                         path.push(seg);
                     }
                 }
                 if path.is_empty() {
                     return Err(self.err("expecting a property name"));
                 }
-                Ok(Expr::Path(path))
+                Ok(through(casts, Expr::Path(path)))
             }
             _ => Err(self.err("expecting an expression")),
         }
@@ -641,6 +657,7 @@ pub fn paths(e: &Expr, f: &mut impl FnMut(&[String])) {
         }
         Expr::Call(_, args) => args.iter().for_each(|a| paths(a, f)),
         Expr::IsOf(value, _) => value.iter().for_each(|v| paths(v, f)),
+        Expr::Cast(_, read) => paths(read, f),
         Expr::Lambda { nav, body, .. } => {
             f(nav);
             paths(body, f);
@@ -698,6 +715,22 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
                 return Err(InvalidRequest);
             }
             path_val(target, rest)?
+        }
+        Expr::Cast(casts, read) => {
+            let path = match &**read {
+                Expr::Path(path) | Expr::Lambda { nav: path, .. } => path,
+                _ => return Err(InvalidRequest),
+            };
+            for (at, named) in casts {
+                if !cast_holds(path, *at, named, env)? {
+                    // (Not of the type: no value, and nothing to range over.)
+                    return Ok(match &**read {
+                        Expr::Lambda { any, .. } => Val::Bool(!*any),
+                        _ => Val::Null,
+                    });
+                }
+            }
+            eval(read, env)?
         }
         // (Of the item itself, or of the item a lambda variable stands for.)
         Expr::IsOf(None, named) => Val::Bool(env.it.is_of(named).ok_or(InvalidRequest)?),
@@ -779,6 +812,27 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
     })
 }
 
+/// Whether what the first `at` segments of a path lead to is of the type
+/// named: the item itself (no segment), the item a lambda variable stands
+/// for, or what single-valued navigation properties lead to from there.
+/// Where types are not told apart, it is.
+fn cast_holds<T: Target>(path: &[String], at: usize, named: &str, env: &Env<'_, T>) -> Result<bool, InvalidRequest> {
+    let (start, mut walked) = match env.vars.iter().rev().find(|(n, _)| at > 0 && path.first() == Some(n)) {
+        Some((_, t)) => (*t, 1),
+        None => (env.it, 0),
+    };
+    let mut held: Option<T> = None;
+    while walked < at {
+        let from = held.as_ref().unwrap_or(start);
+        match from.follow(&path[walked]).ok_or(InvalidRequest)? {
+            Some(next) => held = Some(next),
+            None => return Ok(false),
+        }
+        walked += 1;
+    }
+    Ok(held.as_ref().unwrap_or(start).is_of(named).unwrap_or(true))
+}
+
 /// Whether an expression gives an integer: an integer literal, a property
 /// of an integer type, `length`, `indexof`, a count, and arithmetic of
 /// integers.
@@ -793,6 +847,7 @@ fn integral<T: Target>(e: &Expr, env: &Env<'_, T>) -> bool {
             path_integral(target, rest)
         }
         Expr::Arith(_, a, b) => integral(a, env) && integral(b, env),
+        Expr::Cast(_, read) => integral(read, env),
         Expr::Call(name, _) => matches!(name.as_str(), "length" | "indexof"),
         _ => false,
     }

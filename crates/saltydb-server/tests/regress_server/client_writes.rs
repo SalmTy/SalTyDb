@@ -151,6 +151,42 @@ fn a_process_reads_a_text_with_a_line_break_from_a_file() {
     assert_eq!(cell(&s, "a", "s"), "first\nsecond");
 }
 
+/// A quote inside a field that was written without quotes (an inch mark)
+/// opens no field that goes on over lines: each line stays a record of its
+/// own, as before fields went on over line breaks. (Three such lines were
+/// read as one record, the cells of the other two left empty, and the run
+/// said it had completed.) A field that begins with the quote still goes
+/// on, in the same file.
+#[test]
+fn a_quote_inside_an_unquoted_field_keeps_its_line_a_record() {
+    let s = serve();
+    small(&s);
+    s.ok(
+        "POST",
+        "Contents('Blobs')/Contents",
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "in.csv", "Name": "in.csv" }),
+    );
+    let a = s.send_text(
+        "PUT",
+        "Contents('Blobs')/Contents('in.csv')/Content",
+        &[("Content-Type", "application/octet-stream")],
+        Some("a,5\" pipe\r\nb,plain\r\nc,\"two\r\nlines\"\r\n"),
+    );
+    assert!(a.status < 300, "{}", a.text);
+    let (status, log) = run_unbound(
+        &s,
+        json!({ "Name": "", "DataProcedure": "CellPutS(vT, 'C', vA, 's');",
+            "DataSource": { "Type": "ASCII", "asciiDelimiterType": "Character", "asciiDelimiterChar": ",",
+                "asciiQuoteCharacter": "\"", "dataSourceNameForServer": "in.csv.blb", "dataSourceNameForClient": "in.csv.blb" },
+            "Variables": [{ "Name": "vA", "Type": "String", "Position": 1, "StartByte": 0, "EndByte": 0 },
+                { "Name": "vT", "Type": "String", "Position": 2, "StartByte": 0, "EndByte": 0 }] }),
+    );
+    assert_eq!(status, "CompletedSuccessfully", "{log}");
+    assert_eq!(cell(&s, "a", "s"), "5 pipe");
+    assert_eq!(cell(&s, "b", "s"), "plain");
+    assert_eq!(cell(&s, "c", "s"), "two\r\nlines");
+}
+
 /// A process sets the order of a dimension: its elements and the
 /// components of its consolidations are put in it when the procedure's
 /// changes land, an element the procedure adds among them. The order is
