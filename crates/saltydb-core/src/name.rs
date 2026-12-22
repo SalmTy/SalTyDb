@@ -44,6 +44,12 @@ impl NameKey {
         NameKey::new(name)
     }
 
+    /// A key as a stored piece holds it: the text itself, as a key read
+    /// from CBOR is.
+    pub(crate) fn stored(key: &str) -> Self {
+        NameKey(key.into())
+    }
+
     /// The name as shared text: the key's own where the name is written
     /// as the key is.
     pub(crate) fn text_of(&self, name: &str) -> std::sync::Arc<str> {
