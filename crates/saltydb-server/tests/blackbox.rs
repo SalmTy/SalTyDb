@@ -15,8 +15,9 @@
 //! ```
 //!
 //! Steps may also carry request `headers`, `expect.headers` (checked by name,
-//! values may use placeholders), `capture` (`{"loc": "header:Location"}`;
-//! later paths and bodies may use `{{loc}}`) and `poll: true` (repeat while
+//! values may use placeholders), `capture` (`{"loc": "header:Location"}`,
+//! or `"cookie"` for the value of the cookie the response sets; later paths,
+//! header values and bodies may use `{{loc}}`) and `poll: true` (repeat while
 //! the response is `202`, for `_async` results). Embedded HTTP messages
 //! (`application/http`) are compared as `{"status", "headers", "body"}`.
 //!
@@ -313,7 +314,7 @@ async fn run_case(
                     if cookie.is_some() && k.eq_ignore_ascii_case("Authorization") {
                         continue;
                     }
-                    builder = builder.header(k.as_str(), v.as_str().unwrap_or_default());
+                    builder = builder.header(k.as_str(), substitute(v.as_str().unwrap_or_default(), &vars));
                 }
             }
             if step.get("body").is_some() && !step.get("headers").is_some_and(|h| h.get("Content-Type").is_some()) {

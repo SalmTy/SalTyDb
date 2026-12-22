@@ -282,6 +282,13 @@ pub fn capture(source: &str, headers: &[(String, String)], body: &Value) -> Opti
             _ => None,
         };
     }
+    // The value of the cookie the response sets, without its name and
+    // attributes: to send it again under a name of the step's choosing.
+    if source == "cookie" {
+        let (_, given) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))?;
+        let (_, value) = given.split(';').next()?.split_once('=')?;
+        return Some(value.to_string());
+    }
     let name = source.trim_start_matches("header:");
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
 }
