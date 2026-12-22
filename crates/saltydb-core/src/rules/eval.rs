@@ -102,12 +102,6 @@ thread_local! {
     pub(super) static CHAIN: std::cell::RefCell<Vec<(String, Vec<ElementId>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `SALTYDB_RULE_CHAIN`: record the cells being evaluated, to report the
-/// chain when the recursion limit is hit.
-pub(super) fn chain_enabled() -> bool {
-    crate::diagnostics::rule_chain()
-}
-
 pub(super) struct ChainGuard;
 
 impl Drop for ChainGuard {
@@ -208,17 +202,7 @@ pub fn read(
         // once they are here. A query keeps its cells from one read to the
         // next, and kept a ratio of two totals as the 0 over 0 of that pass.)
         if READS.with(Cell::get) > before && DEPTH.with(Cell::get) > 0 && !collecting() {
-            SCRATCH.with(|s| {
-                let mut s = s.borrow_mut();
-                if s.cells_len >= MEMO_CELLS {
-                    s.cells.swap(0, 1);
-                    s.cells[0].clear();
-                    s.cells_len = 0;
-                }
-                s.cells[0].entry(address).or_default().insert(MemoKey::of(coords), (*v, *ruled));
-                s.cells_len += 1;
-            });
-            SCRATCH_USED.with(|u| u.set(true));
+            scratch_mut(|s| s.keep_cell(address, coords, *v, *ruled));
         }
     }
     Ok(out)
@@ -231,17 +215,7 @@ pub(super) fn remember(cube: &Cube, coords: &[ElementId], v: f64) {
     if DEPTH.with(Cell::get) == 0 || collecting() {
         return;
     }
-    SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.cells_len >= MEMO_CELLS {
-            s.cells.swap(0, 1);
-            s.cells[0].clear();
-            s.cells_len = 0;
-        }
-        s.cells[0].entry(cube.instance() as usize).or_default().insert(MemoKey::of(coords), (v, true));
-        s.cells_len += 1;
-    });
-    SCRATCH_USED.with(|u| u.set(true));
+    scratch_mut(|s| s.keep_cell(cube.instance() as usize, coords, v, true));
 }
 
 pub(super) fn read_inner(
@@ -254,7 +228,7 @@ pub(super) fn read_inner(
     let _g = match DepthGuard::enter() {
         Ok(g) => g,
         Err(e) => {
-            if chain_enabled() {
+            if crate::diagnostics::on(crate::diagnostics::Switch::RuleChain) {
                 CHAIN.with(|c| {
                     let c = c.borrow();
                     crate::diag!("[rules] recursion limit; last cells on the stack:");
@@ -272,7 +246,7 @@ pub(super) fn read_inner(
             return Err(e);
         }
     };
-    let _chain = if chain_enabled() {
+    let _chain = if crate::diagnostics::on(crate::diagnostics::Switch::RuleChain) {
         CHAIN.with(|c| c.borrow_mut().push((cube.name().to_string(), coords.to_vec())));
         Some(ChainGuard)
     } else {
@@ -289,32 +263,20 @@ pub(super) fn read_inner(
     stats::trace();
     let kind = kind_of(cube, dims, coords);
     let ctx = Ctx { model, cube, compiled, dims, coords, leaf: kind == CellKind::Numeric, totals: None };
-    for s in compiled.matching(coords) {
-        if !qualifier_applies(&s.qualifier, kind) {
-            continue;
-        }
-        match eval(&ctx, &s.expr)? {
-            RV::Continue => continue,
-            // (Also of an attribute cube, whose stored value is as given.)
-            RV::Stet => break,
-            v => {
-                let value = match kind {
-                    // A number of an attribute cube, given as text.
-                    CellKind::String if !Cube::is_text(dims, coords) => CellValue::Number(match v {
-                        RV::Str(t) => t.trim().parse().unwrap_or(0.0),
-                        v => v.num(),
-                    }),
-                    CellKind::String => CellValue::String(text_of(&s.expr, v)),
-                    // An infinite or NaN result is an error cell, as in the
-                    // reference server: shown empty, and it poisons every
-                    // consolidation holding it (plain IEEE addition).
-                    _ => CellValue::Number(v.num()),
-                };
-                return Ok((value, true));
-            }
-        }
+    let statements = compiled.matching(coords).filter(|s| qualifier_applies(&s.qualifier, kind));
+    if let Some((s, v)) = first_given(&ctx, statements)? {
+        let value = match kind {
+            CellKind::String if Cube::is_text(dims, coords) => CellValue::String(text_of(&s.expr, v)),
+            // (A number of an attribute cube too, given as text.)
+            // An infinite or NaN result is an error cell, as in the
+            // reference server: shown empty, and it poisons every
+            // consolidation holding it (plain IEEE addition).
+            _ => CellValue::Number(v.num()),
+        };
+        return Ok((value, true));
     }
-    // No rule (or STET): stored value, or consolidation of the leaves.
+    // No rule (or STET, which of an attribute cube leaves the value as
+    // given): stored value, or consolidation of the leaves.
     if cube.attribute_dimension().is_some() {
         return Ok((model.read_cell_plain(cube, coords)?, false));
     }
@@ -379,45 +341,33 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
         if at.iter().any(|(_, t)| t.is_empty()) {
             return Ok(CellValue::Number(0.0));
         }
-        let mut odometer = vec![0usize; at.len()];
-        'cells: loop {
-            for ((p, t), i) in at.iter().zip(&odometer) {
-                k[*p] = t[*i];
-            }
-            if let CellValue::Number(n) = model.read_cell(cube, &k)? {
-                sum.add(n);
-            }
-            for (i, (_, t)) in odometer.iter_mut().zip(&at) {
-                *i += 1;
-                if *i < t.len() {
-                    continue 'cells;
+        for_each_combination(
+            at.len(),
+            |d| at[d].1.len(),
+            |idx| {
+                for ((p, t), i) in at.iter().zip(idx) {
+                    k[*p] = t[*i];
                 }
-                *i = 0;
-            }
-            break;
-        }
+                if let CellValue::Number(n) = model.read_cell(cube, &k)? {
+                    sum.add(n);
+                }
+                Ok::<(), Error>(())
+            },
+        )?;
         return Ok(CellValue::Number(sum.value()));
     };
     let compiled = compiled.as_ref().as_ref().expect("filtered to compiled rules");
     let kind = if string { CellKind::String } else { CellKind::ConsolidatedNumeric };
     let ctx = Ctx { model, cube, compiled, dims: &dims, coords, leaf: false, totals: Some(totals) };
-    for s in &compiled.statements {
-        if !s.area.iter().all(|(p, ids)| totals[*p].is_none() && ids.binary_search(&coords[*p]).is_ok()) {
-            continue;
-        }
-        if !qualifier_applies(&s.qualifier, kind) {
-            continue;
-        }
-        match eval(&ctx, &s.expr)? {
-            RV::Continue => continue,
-            RV::Stet => break,
-            v => {
-                return Ok(match kind {
-                    CellKind::String => CellValue::String(text_of(&s.expr, v)),
-                    _ => CellValue::Number(v.num()),
-                })
-            }
-        }
+    let statements = compiled.statements.iter().filter(|s| {
+        s.area.iter().all(|(p, ids)| totals[*p].is_none() && ids.binary_search(&coords[*p]).is_ok())
+            && qualifier_applies(&s.qualifier, kind)
+    });
+    if let Some((s, v)) = first_given(&ctx, statements)? {
+        return Ok(match kind {
+            CellKind::String => CellValue::String(text_of(&s.expr, v)),
+            _ => CellValue::Number(v.num()),
+        });
     }
     if string {
         return Ok(CellValue::String(String::new()));
@@ -474,14 +424,19 @@ pub fn calculating_line(
     let _g = DepthGuard::enter()?;
     let kind = kind_of(cube, dims, coords);
     let ctx = Ctx { model, cube, compiled, dims, coords, leaf: false, totals: None };
-    for s in compiled.matching(coords) {
-        if !qualifier_applies(&s.qualifier, kind) {
-            continue;
-        }
-        match eval(&ctx, &s.expr)? {
+    let statements = compiled.matching(coords).filter(|s| qualifier_applies(&s.qualifier, kind));
+    Ok(first_given(&ctx, statements)?.map(|(s, _)| s.line))
+}
+
+/// The first of the statements that gives the cell a value, and the value:
+/// one that gives `CONTINUE` passes it on to the next, `STET` (or none
+/// left) leaves it to what is stored (`None`).
+fn first_given<'s>(ctx: &Ctx<'_>, statements: impl Iterator<Item = &'s CStmt>) -> Result<Option<(&'s CStmt, RV)>> {
+    for s in statements {
+        match eval(ctx, &s.expr)? {
             RV::Continue => continue,
-            RV::Stet => return Ok(None),
-            _ => return Ok(Some(s.line)),
+            RV::Stet => break,
+            v => return Ok(Some((s, v))),
         }
     }
     Ok(None)
@@ -524,8 +479,7 @@ pub fn applies(
 /// the reader may not write (a rule gives it, `RuleDerived`). Asked of the
 /// rules and the dimensions alone.
 pub fn covers(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
-    let kind = kind_of(cube, dims, coords);
-    compiled.matching(coords).any(|s| qualifier_applies(&s.qualifier, kind))
+    statement_for(compiled, coords, kind_of(cube, dims, coords)).is_some()
 }
 
 /// Whether a rule gives the cell its value whatever the data: a statement
@@ -547,18 +501,27 @@ pub fn always_applies(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>],
     false
 }
 
+/// The first of the positions `ConsolidateChildren` names whose element
+/// at the cell has children, and those children with their weights.
+pub(super) fn children_of<'d>(
+    dims: &'d [Arc<Dimension>],
+    ps: &[usize],
+    coords: &[ElementId],
+) -> Option<(usize, &'d [(ElementId, f64)])> {
+    ps.iter().find_map(|&p| {
+        let (d, e) = (&dims[p], coords[p]);
+        if d.element_type(e).is_leaf() {
+            return None;
+        }
+        d.owning_hierarchy(e).map(|h| (p, h.children(e)))
+    })
+}
+
 /// Whether an expression may leave a cell to what is stored: a `STET`
 /// anywhere in it, or a sum of children (a cell none of whose named
 /// dimensions has children there is left to them).
 fn may_stet(e: &CExpr) -> bool {
-    match e {
-        CExpr::Stet | CExpr::ConsolidateChildren(_) => true,
-        CExpr::Continue | CExpr::Num(_) | CExpr::Str(_) | CExpr::Cell(..) | CExpr::DimElem(_) => false,
-        CExpr::Neg(a) | CExpr::Not(a) | CExpr::PerElement(_, _, a) => may_stet(a),
-        CExpr::Bin(_, a, b) => may_stet(a) || may_stet(b),
-        CExpr::Db(cube, args) => may_stet(cube) || args.iter().any(may_stet),
-        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(may_stet),
-    }
+    e.any(&mut |x| matches!(x, CExpr::Stet | CExpr::ConsolidateChildren(_)))
 }
 
 /// What a statement leaves a cell to: `Continue`, `Stet`, or a value (any
@@ -584,10 +547,6 @@ pub(super) fn passes_at(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
     }
 }
 
-pub(super) fn read_cell(model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-    model.read_cell(cube, coords)
-}
-
 thread_local! {
     /// Cells read through `DB` at a snapshot version, per (cube, version):
     /// a snapshot's data never changes, and rules read the same cells of
@@ -606,7 +565,7 @@ const SNAPSHOT_READS_TEXT: usize = 256;
 
 /// Reads a cell for `DB`, remembering it when reading a snapshot.
 pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-    let Some(version) = cube.snapshot_version() else { return read_cell(model, cube, coords) };
+    let Some(version) = cube.snapshot_version() else { return model.read_cell(cube, coords) };
     // A cube with rules: its cells also change with what the rules read
     // (other cubes, attributes), which its own version does not show. (A
     // balance rolled forward kept last month's value under the old rate
@@ -628,26 +587,18 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
         None => {
             let key = match model.cube_rules(cube).map(|r| r.compiled(model, cube)) {
                 Some(c) => match c.as_ref() {
-                    Ok(c) => {
-                        let stamp = dependency_stamp(model, cube, c);
-                        cacheable(stamp).then(|| {
-                            version
-                                ^ stamp.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                ^ rules_structure(model, cube, c).rotate_left(29)
-                        })
-                    }
+                    Ok(c) => rules_stamp(model, cube, c).map(|s| mix_version(s, version)),
                     Err(_) => Some(version),
                 },
                 None => Some(version),
             };
             if in_evaluation {
-                SCRATCH.with(|s| s.borrow_mut().snapshot_keys.push((instance, version, key)));
-                SCRATCH_USED.with(|u| u.set(true));
+                scratch_mut(|s| s.snapshot_keys.push((instance, version, key)));
             }
             key
         }
     };
-    let Some(version) = key else { return read_cell(model, cube, coords) };
+    let Some(version) = key else { return model.read_cell(cube, coords) };
     // (By the cube's own number, not its address: a cube made again where
     // a dropped one was, with the same versions, is another cube.)
     let key = (instance as usize, version);
@@ -655,7 +606,7 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
     if let Some(v) = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned())) {
         return Ok(v);
     }
-    let v = read_cell(model, cube, coords)?;
+    let v = model.read_cell(cube, coords)?;
     if matches!(&v, CellValue::String(s) if s.len() > SNAPSHOT_READS_TEXT) {
         return Ok(v);
     }
@@ -722,13 +673,11 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
             }
             let v = eval(ctx, inner)?;
             if DEPTH.with(Cell::get) > 0 && !collecting() {
-                SCRATCH.with(|s| {
-                    let mut s = s.borrow_mut();
+                scratch_mut(|s| {
                     if s.elements.len() < ELEMENT_VALUES {
                         s.elements.insert(key, v.clone());
                     }
                 });
-                SCRATCH_USED.with(|u| u.set(true));
             }
             v
         }
@@ -748,13 +697,7 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                 }
                 return Ok(RV::Num(sum.value()));
             }
-            let Some((p, kids)) = ps.iter().find_map(|&p| {
-                let (d, e) = (&ctx.dims[p], ctx.coords[p]);
-                if d.element_type(e).is_leaf() {
-                    return None;
-                }
-                d.owning_hierarchy(e).map(|h| (p, h.children(e).to_vec()))
-            }) else {
+            let Some((p, kids)) = children_of(ctx.dims, ps, ctx.coords) else {
                 // No named dimension has children here: the cell
                 // consolidates as it would without the rule, as on the
                 // reference server.
@@ -762,7 +705,7 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
             };
             let mut k = ctx.coords.to_vec();
             let mut sum = crate::value::Sum::default();
-            for (child, w) in kids {
+            for &(child, w) in kids {
                 k[p] = child;
                 sum.add(w * cell_rv(read_from(ctx, &k, std::iter::once(p))?).num());
             }
@@ -885,13 +828,11 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                     None => {
                         let found = lookup(d, &sub!(ctx, a).as_text());
                         if let Some(key) = per_element.filter(|_| !collecting()) {
-                            SCRATCH.with(|s| {
-                                let mut s = s.borrow_mut();
+                            scratch_mut(|s| {
                                 if s.targets.len() < ELEMENT_VALUES {
                                     s.targets.insert(key, found);
                                 }
                             });
-                            SCRATCH_USED.with(|u| u.set(true));
                         }
                         found
                     }
@@ -988,25 +929,21 @@ fn meeting(ctx: &Ctx<'_>, subst: &[(usize, ElementId)], k: &mut [ElementId]) -> 
         return Ok(cell_rv(one(k)?));
     }
     let mut sum = crate::value::Sum::default();
-    let mut at = vec![0usize; weighted.len()];
-    'cells: loop {
-        let mut w = 1.0;
-        for ((p, leaves), i) in weighted.iter().zip(&at) {
-            k[*p] = leaves[*i].0;
-            w *= leaves[*i].1;
-        }
-        if let CellValue::Number(n) = one(k)? {
-            sum.add(n * w);
-        }
-        for (i, (_, leaves)) in at.iter_mut().zip(&weighted) {
-            *i += 1;
-            if *i < leaves.len() {
-                continue 'cells;
+    for_each_combination(
+        weighted.len(),
+        |d| weighted[d].1.len(),
+        |at| {
+            let mut w = 1.0;
+            for ((p, leaves), i) in weighted.iter().zip(at) {
+                k[*p] = leaves[*i].0;
+                w *= leaves[*i].1;
             }
-            *i = 0;
-        }
-        break;
-    }
+            if let CellValue::Number(n) = one(k)? {
+                sum.add(n * w);
+            }
+            Ok::<(), Error>(())
+        },
+    )?;
     Ok(RV::Num(sum.value()))
 }
 
@@ -1139,7 +1076,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     // (An empty cube name: the rules' own cube.)
     let name = vals[head - 1].text();
     let own = name.trim().is_empty();
-    let name = if name.trim().is_empty() { ctx.cube.name().to_string() } else { name };
+    let name = if own { ctx.cube.name().to_string() } else { name };
     // A cube or element that is not there makes an error cell (unlike DB,
     // which reads it as empty), as on the reference server.
     let Ok(target) = ctx.model.cube(&name) else { return Ok(RV::Num(f64::NAN)) };
@@ -1213,11 +1150,8 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     // of a grid (a price list's peak beside each unit) was worked out again
     // for each, over 180,000 rolled-forward prices.
     let version = match rules {
-        Some(c) => {
-            let stamp = dependency_stamp(ctx.model, target, c);
-            cacheable(stamp).then(|| stamp.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ rules_structure(ctx.model, target, c))
-        }
-        None => Some(target.read_version().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ crate::model::structure_stamp(&dims)),
+        Some(c) => rules_stamp(ctx.model, target, c),
+        None => Some(mix_version(crate::model::structure_stamp(&dims), target.read_version())),
     };
     let kept_key = version.map(|v| ConsolidatedKey {
         cube: target.instance() as usize,
@@ -1310,18 +1244,15 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
             flush(&mut pending, &mut add)?;
         }
     }
-    let boxes = keys.boxes();
-    for (i, b) in boxes.iter().enumerate() {
-        b.for_each_block(&boxes[..i], 4096, |block| {
-            for k in block.iter() {
-                pending.extend_from_slice(&k);
-            }
-            if pending.len() >= CONSOLIDATED_BLOCK * arity {
-                flush(&mut pending, &mut add)?;
-            }
-            Ok(())
-        })?;
-    }
+    keys.for_each_box_block(4096, |block| {
+        for k in block.iter() {
+            pending.extend_from_slice(&k);
+        }
+        if pending.len() >= CONSOLIDATED_BLOCK * arity {
+            flush(&mut pending, &mut add)?;
+        }
+        Ok(())
+    })?;
     flush(&mut pending, &mut add)?;
     let cells = if skip_empty { filled } else { total };
     // Empty cells count as zeros unless they are left out.

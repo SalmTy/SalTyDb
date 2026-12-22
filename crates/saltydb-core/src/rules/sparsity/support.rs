@@ -405,7 +405,7 @@ fn source_texts(
     let Some(compiled) = compiled else { return Ok(Some(out)) };
     // When finding the cells changes reach, what the rules read: where
     // they give text now says nothing of where it changed.
-    let dependency = DELTA.with(|d| d.borrow().as_ref().is_some_and(|d| d.dependency));
+    let dependency = dependency_mode();
     for s in rules {
         let mut sub = region.clone();
         for (p, ids) in &s.area {
@@ -523,11 +523,7 @@ pub(in crate::rules) fn support_keys_with(
                     // total read after a write under a balance carried
                     // forward kept the first step of the chain alone.)
                     None if delta => {
-                        DELTA.with(|d| {
-                            if let Some(d) = d.borrow_mut().as_mut() {
-                                d.failed = true;
-                            }
-                        });
+                        delta_failed();
                         return Ok(None);
                     }
                     None => {
@@ -760,25 +756,18 @@ pub(in crate::rules) fn gen_keys(
                                     t[*p] = *v;
                                 }
                             }
-                            let member: Vec<Option<Vec<u64>>> = back
+                            let member: Vec<Option<IdBits>> = back
                                 .iter()
                                 .map(|(_, p)| {
-                                    region[*p].as_deref().filter(|_| single.is_some()).map(|set| {
-                                        let top = set.iter().copied().max().map_or(0, |m| m as usize + 1);
-                                        let mut bits = vec![0u64; top.div_ceil(64)];
-                                        for &e in set {
-                                            bits[e as usize / 64] |= 1 << (e % 64);
-                                        }
-                                        bits
-                                    })
+                                    region[*p]
+                                        .as_deref()
+                                        .filter(|_| single.is_some())
+                                        .map(|set| IdBits::of(set.iter().copied()))
                                 })
                                 .collect();
                             partial.reserve(src.len() * dims.len());
-                            let allowed = |n: usize, to: ElementId| {
-                                member[n].as_ref().is_none_or(|bits| {
-                                    bits.get(to as usize / 64).is_some_and(|w| w & (1 << (to % 64)) != 0)
-                                })
-                            };
+                            let allowed =
+                                |n: usize, to: ElementId| member[n].as_ref().is_none_or(|bits| bits.holds(to));
                             let mut several: Vec<(usize, &[ElementId])> = Vec::new();
                             let mut turn: Vec<usize> = Vec::new();
                             // Keys made already (by the elements of the tied
@@ -803,12 +792,8 @@ pub(in crate::rules) fn gen_keys(
                             let shifts: Option<Vec<u32>> = if back.len() <= 4 {
                                 Some((0..back.len() as u32).map(|n| 32 * (back.len() as u32 - 1 - n)).collect())
                             } else {
-                                let bits: Vec<u32> = back
-                                    .iter()
-                                    .map(|(_, p)| {
-                                        (usize::BITS - dims[*p].id_capacity().saturating_sub(1).leading_zeros()).max(1)
-                                    })
-                                    .collect();
+                                let bits: Vec<u32> =
+                                    back.iter().map(|(_, p)| u32::from(keyset::dim_id_bits(&dims[*p]))).collect();
                                 (bits.iter().sum::<u32>() <= 128).then(|| {
                                     let mut at = 0;
                                     bits.iter()

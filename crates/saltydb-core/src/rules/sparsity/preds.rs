@@ -176,29 +176,25 @@ pub(in crate::rules) fn narrow_by_preds(
         let mut kept: Vec<FxHashSet<ElementId>> = vec![FxHashSet::default(); positions.len()];
         let mut passed = false;
         let mut coords: Vec<ElementId> = vec![0; dims.len()];
-        let mut idx = vec![0usize; positions.len()];
-        'combos: loop {
-            for (n, q) in positions.iter().enumerate() {
-                coords[*q] = sets[n][idx[n]];
-            }
-            // (An evaluation error does not rule the cells out.)
-            if !eval(&Ctx { model, cube, compiled, dims, coords: &coords, leaf: false, totals: None }, expr)
-                .is_ok_and(|v| v.num() == 0.0)
-            {
-                passed = true;
+        let _ = for_each_combination(
+            positions.len(),
+            |d| sets[d].len(),
+            |idx| {
                 for (n, q) in positions.iter().enumerate() {
-                    kept[n].insert(coords[*q]);
+                    coords[*q] = sets[n][idx[n]];
                 }
-            }
-            for d in 0..idx.len() {
-                idx[d] += 1;
-                if idx[d] < sets[d].len() {
-                    continue 'combos;
+                // (An evaluation error does not rule the cells out.)
+                if !eval(&Ctx { model, cube, compiled, dims, coords: &coords, leaf: false, totals: None }, expr)
+                    .is_ok_and(|v| v.num() == 0.0)
+                {
+                    passed = true;
+                    for (n, q) in positions.iter().enumerate() {
+                        kept[n].insert(coords[*q]);
+                    }
                 }
-                idx[d] = 0;
-            }
-            break;
-        }
+                Ok::<(), ()>(())
+            },
+        );
         if !passed {
             return Narrowed::Empty;
         }
@@ -324,10 +320,7 @@ impl PredParts {
                     (known && !positions.is_empty() && positions.len() <= 4 && positions.len() < whole)
                         .then(|| positions.into_boxed_slice())
                 });
-                let Some(at) = positions
-                    .as_ref()
-                    .map(|ps| (node, ps.iter().fold(0u128, |t, p| (t << 32) | u128::from(ctx.coords[*p]))))
-                else {
+                let Some(at) = positions.as_ref().map(|ps| (node, elements_key(ps, ctx.coords))) else {
                     return eval(ctx, e).ok().map(|v| v.num());
                 };
                 if let Some(v) = self.values.get(&at) {

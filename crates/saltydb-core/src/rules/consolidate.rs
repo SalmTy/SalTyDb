@@ -113,7 +113,7 @@ pub(super) fn read_many_inner(
         // (A total whose statements fall through is summed with the grid's
         // other sums, from the cells that can be non-zero, not walked leaf
         // by leaf here.)
-        kernel_rounds(&tables, &mut values, &|kernel, n| {
+        kernel_rounds_split(&tables, &mut values, KernelSplit::Contiguous, &|kernel, n| {
             let c = coords[leaves[n]];
             if numeric[n] {
                 kernel.leaf(c, 0)
@@ -796,24 +796,16 @@ pub(super) fn covering_cell(compiled: &Compiled, dims: &[Arc<Dimension>], coords
     // indexed position (or leaving it open) can hold one of its leaves.
     let candidates: Option<Vec<u32>> = compiled.index.as_ref().and_then(|ix| {
         let c = coords[ix.pos];
-        let mut out: Vec<u32> = ix.open.clone();
         if dims[ix.pos].element_type(c).is_leaf() {
-            out.extend_from_slice(ix.by_element.get(&c).map_or(&[][..], Vec::as_slice));
-        } else {
-            let leaves = dims[ix.pos].leaf_weights(c);
-            // More leaves than named elements: every statement may match.
-            if leaves.len() > ix.by_element.len() {
-                return None;
-            }
-            for (e, _) in leaves.iter() {
-                if let Some(list) = ix.by_element.get(&e) {
-                    out.extend_from_slice(list);
-                }
-            }
-            under[ix.pos] = Some(leaves);
+            return Some(ix.candidates([c]));
         }
-        out.sort_unstable();
-        out.dedup();
+        let leaves = dims[ix.pos].leaf_weights(c);
+        // More leaves than named elements: every statement may match.
+        if leaves.len() > ix.by_element.len() {
+            return None;
+        }
+        let out = ix.candidates(leaves.iter().map(|(e, _)| e));
+        under[ix.pos] = Some(leaves);
         Some(out)
     });
     let all = 0..compiled.statements.len() as u32;
@@ -1051,46 +1043,42 @@ pub(super) fn linear_plan(
             (0..dims.len()).filter(|p| !positions.contains(p) && !substituted(*p)).map(|p| sums[p]).product();
         let summed: f64 = cell.iter().filter(|(p, _)| !positions.contains(p)).map(|(p, _)| sums[*p]).product();
         let mut at = coords.to_vec();
-        let mut idx = vec![0usize; positions.len()];
         // (The factor's parts over fewer positions are worked out once each.)
         let mut parts = PredParts::default();
-        'combos: loop {
-            let mut wd = 1.0;
-            for (p, i) in positions.iter().zip(&idx) {
-                let (e, x) = leaves[*p].get(*i);
-                at[*p] = e;
-                wd *= x;
-            }
-            let ctx = Ctx { model, cube, compiled, dims, coords: &at, leaf: false, totals: None };
-            let Some(f) = parts.value(&ctx, factor, positions.len()) else { return false };
-            if !f.is_finite() {
-                return false;
-            }
-            if f != 0.0 {
-                if let Some((_, _, passed, i)) = &foreign {
-                    let rest: f64 = (0..dims.len())
-                        .filter(|p| !passed.contains(p) && !positions.contains(p))
-                        .map(|p| sums[p])
-                        .product();
-                    added.push((w * t.coef * wd * f * rest, Source::Foreign(*i), foreign_key(&at)));
-                } else if t.cell.is_some() {
-                    let mut k = at.clone();
-                    for (p, id) in cell {
-                        k[*p] = *id;
+        let walked: std::result::Result<(), ()> = for_each_combination(
+            positions.len(),
+            |d| leaves[positions[d]].len(),
+            |idx| {
+                let mut wd = 1.0;
+                for (p, i) in positions.iter().zip(idx) {
+                    let (e, x) = leaves[*p].get(*i);
+                    at[*p] = e;
+                    wd *= x;
+                }
+                let ctx = Ctx { model, cube, compiled, dims, coords: &at, leaf: false, totals: None };
+                let f = parts.value(&ctx, factor, positions.len()).filter(|f| f.is_finite()).ok_or(())?;
+                if f != 0.0 {
+                    if let Some((_, _, passed, i)) = &foreign {
+                        let rest: f64 = (0..dims.len())
+                            .filter(|p| !passed.contains(p) && !positions.contains(p))
+                            .map(|p| sums[p])
+                            .product();
+                        added.push((w * t.coef * wd * f * rest, Source::Foreign(*i), foreign_key(&at)));
+                    } else if t.cell.is_some() {
+                        let mut k = at.clone();
+                        for (p, id) in cell {
+                            k[*p] = *id;
+                        }
+                        added.push((w * t.coef * wd * f * summed, Source::Natural, k));
+                    } else {
+                        constant += w * t.coef * wd * f * outside;
                     }
-                    added.push((w * t.coef * wd * f * summed, Source::Natural, k));
-                } else {
-                    constant += w * t.coef * wd * f * outside;
                 }
-            }
-            for d in 0..positions.len() {
-                idx[d] += 1;
-                if idx[d] < leaves[positions[d]].len() {
-                    continue 'combos;
-                }
-                idx[d] = 0;
-            }
-            break;
+                Ok(())
+            },
+        );
+        if walked.is_err() {
+            return false;
         }
     }
     plan.constant += constant;
@@ -1137,10 +1125,7 @@ pub(super) fn piecewise_plan(
         if wk == 0.0 {
             return Ok(());
         }
-        let v = match read(model, cube, compiled, dims, k)?.0 {
-            CellValue::Number(n) => n,
-            CellValue::String(_) => 0.0,
-        };
+        let v = read(model, cube, compiled, dims, k)?.0.as_number().unwrap_or(0.0);
         let ctx = Ctx { model, cube, compiled, dims, coords: k, leaf: true, totals: None };
         let b = eval(&ctx, &pw.base_expr)?.num();
         correction.add(w * wk * (v - b));
@@ -1151,11 +1136,8 @@ pub(super) fn piecewise_plan(
             return false;
         }
     }
-    let boxes = keys.boxes();
-    for (i, b) in boxes.iter().enumerate() {
-        if b.for_each_block(&boxes[..i], 4096, |block| block.iter().try_for_each(|k| visit(&k))).is_err() {
-            return false;
-        }
+    if keys.for_each_box_block(4096, |block| block.iter().try_for_each(|k| visit(&k))).is_err() {
+        return false;
     }
     plan.constant += part.constant + correction.value();
     plan.terms.extend(part.terms);
@@ -1222,33 +1204,30 @@ pub(super) fn separable_sum(
             return None;
         }
         let mut sum = crate::value::Sum::default();
-        let mut idx = vec![0usize; positions.len()];
-        'combos: loop {
-            let mut wd = 1.0;
-            for (p, i) in positions.iter().zip(&idx) {
-                let (e, x) = leaves[*p].get(*i);
-                at[*p] = e;
-                wd *= x;
-            }
-            let ctx = Ctx { model, cube, compiled, dims, coords: &at, leaf: false, totals: None };
-            let mut v = wd;
-            for e in es {
-                let x = eval(&ctx, e).ok()?.num();
-                if !x.is_finite() {
-                    return None;
+        for_each_combination(
+            positions.len(),
+            |d| leaves[positions[d]].len(),
+            |idx| {
+                let mut wd = 1.0;
+                for (p, i) in positions.iter().zip(idx) {
+                    let (e, x) = leaves[*p].get(*i);
+                    at[*p] = e;
+                    wd *= x;
                 }
-                v *= x;
-            }
-            sum.add(v);
-            for d in 0..positions.len() {
-                idx[d] += 1;
-                if idx[d] < leaves[positions[d]].len() {
-                    continue 'combos;
+                let ctx = Ctx { model, cube, compiled, dims, coords: &at, leaf: false, totals: None };
+                let mut v = wd;
+                for e in es {
+                    let x = eval(&ctx, e).map_err(drop)?.num();
+                    if !x.is_finite() {
+                        return Err(());
+                    }
+                    v *= x;
                 }
-                idx[d] = 0;
-            }
-            break;
-        }
+                sum.add(v);
+                Ok(())
+            },
+        )
+        .ok()?;
         total *= sum.value();
     }
     Some(total)
@@ -1274,14 +1253,17 @@ pub(super) fn reuse_slice(
         stats::bump(|s| s.slices_reused += 1);
         return Ok(Some(e.values()));
     }
+    // The values brought up to date, kept with the cube's totals.
+    let publish = |values: Vec<f64>| {
+        cube.rule_cache_put_many(structure, stamp, values.iter().zip(targets).map(|(v, t)| (&**t, *v)));
+        stats::bump(|s| s.slices_updated += 1);
+        Ok(Some(values))
+    };
     if e.deps == deps && e.version < version {
         if let Some(sums) = update_slice(model, cube, compiled, dims, slice, e, version)? {
             e.sums = sums;
-            let values = e.values();
-            cube.rule_cache_put_many(structure, stamp, values.iter().zip(targets).map(|(v, t)| (&**t, *v)));
             e.version = version;
-            stats::bump(|s| s.slices_updated += 1);
-            return Ok(Some(values));
+            return publish(e.values());
         }
     }
     // Otherwise through the dependency sets (no leaf values kept).
@@ -1303,21 +1285,15 @@ pub(super) fn reuse_slice(
                 // at, the slice stays as it is: others bring it forward
                 // from there.
                 if version < e.version || deps.iter().zip(&e.deps).any(|(is, kept)| is < kept) {
-                    let values: Vec<f64> = sums.iter().map(|s| s.value()).collect();
-                    cube.rule_cache_put_many(structure, stamp, values.iter().zip(targets).map(|(v, t)| (&**t, *v)));
-                    stats::bump(|s| s.slices_updated += 1);
-                    return Ok(Some(values));
+                    return publish(sums.iter().map(|s| s.value()).collect());
                 }
                 e.sums = sums;
-                let values = e.values();
-                cube.rule_cache_put_many(structure, stamp, values.iter().zip(targets).map(|(v, t)| (&**t, *v)));
                 e.version = version;
                 e.deps = deps;
                 e.updates += 1;
                 // The kept leaf values are behind now: later updates go this way too.
                 e.leaves = None;
-                stats::bump(|s| s.slices_updated += 1);
-                return Ok(Some(values));
+                return publish(e.values());
             }
         }
     }
@@ -1389,7 +1365,6 @@ pub(super) fn consolidate_slice(
     stats::bump(|s| s.slices_computed += 1);
     let t_keys = t_keys.elapsed();
     let started = std::time::Instant::now();
-    let mut t_leaves = std::time::Duration::ZERO;
     let mut leaves: Option<crate::slice::SliceLeaves> = (keys.len() <= crate::slice::SLICE_LEAVES
         && keys.boxes().is_empty()
         && incremental_positions(cube, compiled).is_some())
@@ -1399,68 +1374,18 @@ pub(super) fn consolidate_slice(
         crate::slice::SliceLeaves::new(&top, keys.len())
     });
     let mut sums = slice.sums();
-    // (Its stamp before any cell is read: a write after it, before the
-    // cells are, changes the stamp the leaves are kept by, and they are
-    // not. Taken after the cells, the leaves of the cells before the
-    // write were kept for the cells after it.)
-    let keep = Keeping::new(model, cube, compiled);
-    let detached = (keys.cells() >= tuning::kernel_min_cells() as u128).then(|| cube.detached_view());
-    tuning::pause_after_detaching();
-    let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
-    let tables =
-        detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
-    // (The leaves asked for are kept here: not left with the kernel cells too.)
-    if let (Some(t), Some(_)) = (tables.as_ref(), keep.as_ref()) {
-        t.tables[0].leaves_kept.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    share_chains(tables.as_ref(), compiled, &keys);
-    let mut values = Vec::new();
-    for block in leaf_blocks(&keys, compiled.series(), tuning::kernel_block()) {
-        let t = std::time::Instant::now();
-        leaf_values(
-            model,
-            cube,
-            compiled,
-            dims,
-            tables.as_ref(),
-            &keys,
-            block.clone(),
-            &|k| sums.covers(k),
-            keep.as_ref(),
-            &mut values,
-        )?;
-        t_leaves += t.elapsed();
-        for (i, v) in values.iter().enumerate() {
-            if *v != 0.0 {
-                let k = keys.key(block.start + i);
-                sums.add(&k, *v);
-                if let Some(l) = leaves.as_mut() {
-                    l.set(&k, *v);
+    let work =
+        evaluate_leaves(model, cube, compiled, dims, &keys, started, &|k| slice.covers(k), |keys, start, values| {
+            for (i, v) in values.iter().enumerate() {
+                if *v != 0.0 {
+                    let k = keys.key(start + i);
+                    sums.add(&k, *v);
+                    if let Some(l) = leaves.as_mut() {
+                        l.set(&k, *v);
+                    }
                 }
             }
-        }
-    }
-    // Areas of unknown sparsity: every leaf, block by block.
-    for_each_dense_block(cube, keys.boxes(), started, |block| {
-        leaf_values(
-            model,
-            cube,
-            compiled,
-            dims,
-            tables.as_ref(),
-            block,
-            0..block.len(),
-            &|k| sums.covers(k),
-            keep.as_ref(),
-            &mut values,
-        )?;
-        for (i, v) in values.iter().enumerate() {
-            if *v != 0.0 {
-                sums.add(&block.key(i), *v);
-            }
-        }
-        Ok(())
-    })?;
+        })?;
     let sums = sums.finish_sums();
     let values: Vec<f64> = sums.iter().map(|s| s.value()).collect();
     if stats::tracing() && (t_keys + started.elapsed()).as_millis() >= 20 {
@@ -1469,10 +1394,10 @@ pub(super) fn consolidate_slice(
             cube.name(),
             targets.len(),
             t_keys,
-            t_leaves,
+            work.leaves,
             started.elapsed(),
             keys.len(),
-            tables.is_some()
+            work.kernel
         );
     }
     cube.rule_cache_put_many(structure, stamp, targets.iter().zip(&values).map(|(t, v)| (&**t, *v)));
@@ -1570,35 +1495,23 @@ pub(super) fn update_slice(
     let budget = crate::slice::update_budget(leaves.len()) / fanout.max(1) as usize;
     let Some(changed) = cube.changed_cells(entry.version, version, budget.max(1)) else { return Ok(None) };
     let mut candidates: FxHashSet<Box<[ElementId]>> = FxHashSet::default();
-    for k in changed.keys() {
-        let mut idx = vec![0usize; options.len()];
-        loop {
-            let mut leaf: Box<[ElementId]> = k.clone();
-            let mut empty = false;
-            for (j, &p) in positions.iter().enumerate() {
-                match options[j].get(idx[j]) {
-                    Some(&e) => leaf[p] = e,
-                    None => empty = true,
-                }
-            }
-            if !empty {
-                candidates.insert(leaf);
-            }
-            let mut j = options.len();
-            loop {
-                if j == 0 {
-                    break;
-                }
-                j -= 1;
-                idx[j] += 1;
-                if idx[j] < options[j].len() {
-                    break;
-                }
-                idx[j] = 0;
-            }
-            if j == 0 && idx.iter().all(|i| *i == 0) {
-                break;
-            }
+    // (Where an element has nothing to take its place, nothing is. The
+    // last position turns fastest.)
+    let n = options.len();
+    if options.iter().all(|o| !o.is_empty()) {
+        for k in changed.keys() {
+            let _ = for_each_combination(
+                n,
+                |d| options[n - 1 - d].len(),
+                |idx| {
+                    let mut leaf: Box<[ElementId]> = k.clone();
+                    for (j, (&p, o)) in positions.iter().zip(&options).enumerate() {
+                        leaf[p] = o[idx[n - 1 - j]];
+                    }
+                    candidates.insert(leaf);
+                    Ok::<(), ()>(())
+                },
+            );
         }
     }
     let mut sums = slice.moving(&entry.sums);
@@ -1609,10 +1522,7 @@ pub(super) fn update_slice(
         if !sums.covers(&leaf) || Cube::classify(dims, &leaf) != CellKind::Numeric {
             continue;
         }
-        let new = match read(model, cube, compiled, dims, &leaf)?.0 {
-            CellValue::Number(n) => n,
-            CellValue::String(_) => 0.0,
-        };
+        let new = read(model, cube, compiled, dims, &leaf)?.0.as_number().unwrap_or(0.0);
         let old = leaves.get(&leaf);
         if !new.is_finite() || !old.is_finite() {
             return Ok(None);
@@ -1668,18 +1578,6 @@ pub(super) fn weighted_leaves(
     let mut sum = crate::value::Sum::default();
     let started = std::time::Instant::now();
     stats::bump(|s| s.consolidated_cells += keys.len() as u64);
-    // (Its stamp before any cell is read: see `consolidate_slice`.)
-    let keep = Keeping::new(model, cube, compiled);
-    let detached = (keys.cells() >= tuning::kernel_min_cells() as u128).then(|| cube.detached_view());
-    let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
-    let tables =
-        detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
-    // (The leaves asked for are kept here: not left with the kernel cells too.)
-    if let (Some(t), Some(_)) = (tables.as_ref(), keep.as_ref()) {
-        t.tables[0].leaves_kept.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    share_chains(tables.as_ref(), compiled, &keys);
-    let t_setup = started.elapsed();
     // Weights by element id (a lookup per position per leaf). None where
     // every leaf counts once (`unit`): the leaves found lie in the region,
     // and each is added as it is. (The tables are as long as the largest
@@ -1704,52 +1602,22 @@ pub(super) fn weighted_leaves(
         k.iter().zip(&dense_weights).map(|(e, ws)| ws.get(*e as usize).copied().unwrap_or(0.0)).product()
     };
     // The keys come in the store's order, so the cells read come in order too.
-    let mut values = Vec::new();
-    for block in leaf_blocks(&keys, compiled.series(), tuning::kernel_block()) {
-        leaf_values(
-            model,
-            cube,
-            compiled,
-            dims,
-            tables.as_ref(),
-            &keys,
-            block.clone(),
-            &|_| true,
-            keep.as_ref(),
-            &mut values,
-        )?;
+    let work = evaluate_leaves(model, cube, compiled, dims, &keys, started, &|_| true, |keys, start, values| {
         if unit {
             // The values as they come, in their order: no leaf's key is
             // taken apart to find a weight of 1. (A total of a million
             // leaves in six dimensions: 120 ms to 104. Summed as four sums
             // side by side they were no faster here, and the last digit
             // of such a sum is not always the one this order gives.)
-            debug_assert!((block.start..block.start + values.len()).all(|i| weight(&keys.key(i)) == 1.0));
+            debug_assert!((start..start + values.len()).all(|i| weight(&keys.key(i)) == 1.0));
             values.iter().for_each(|v| sum.add(*v));
-            continue;
+            return;
         }
         for (i, v) in values.iter().enumerate() {
             if *v != 0.0 {
-                let k = keys.key(block.start + i);
-                sum.add(v * weight(&k));
+                sum.add(v * weight(&keys.key(start + i)));
             }
         }
-    }
-    // Areas of unknown sparsity: every leaf, block by block.
-    for_each_dense_block(cube, keys.boxes(), started, |block| {
-        let keep = keep.as_ref();
-        leaf_values(model, cube, compiled, dims, tables.as_ref(), block, 0..block.len(), &|_| true, keep, &mut values)?;
-        if unit {
-            debug_assert!((0..values.len()).all(|i| weight(&block.key(i)) == 1.0));
-            values.iter().for_each(|v| sum.add(*v));
-            return Ok(());
-        }
-        for (i, v) in values.iter().enumerate() {
-            if *v != 0.0 {
-                sum.add(v * weight(&block.key(i)));
-            }
-        }
-        Ok(())
     })?;
     if stats::tracing() && (t_keys + started.elapsed()).as_millis() >= 20 {
         crate::diag!(
@@ -1757,10 +1625,10 @@ pub(super) fn weighted_leaves(
             cube.name(),
             coords,
             t_keys,
-            t_setup,
+            work.setup,
             started.elapsed(),
             keys.len(),
-            tables.is_some()
+            work.kernel
         );
     }
     Ok(sum)
@@ -1904,13 +1772,8 @@ pub(super) fn leaf_differences(
     let mut differences = Vec::new();
     if !added.is_empty() {
         // The leaves of the region whose values may have changed.
-        DELTA.with(|d| {
-            *d.borrow_mut() = Some(Delta { added, sets: FxHashMap::default(), failed: false, dependency: true })
-        });
-        let guard = DeltaGuard;
-        let leaves = nonzero_keys(model, cube, Some(compiled), dims, region, 0, true);
-        let failed = DELTA.with(|d| d.borrow().as_ref().is_none_or(|d| d.failed));
-        drop(guard);
+        let (leaves, failed) =
+            in_delta(added, true, || nonzero_keys(model, cube, Some(compiled), dims, region, 0, true));
         let Some(leaves) = leaves? else { return Ok(None) };
         if failed || !leaves.boxes().is_empty() || leaves.cells() > LATEST_LEAVES {
             return Ok(None);
@@ -2010,6 +1873,66 @@ pub(super) fn updated_consolidation(
     let sum = sum.normalized();
     cube.rule_latest_put(coords, RuleLatest { structure, version, deps: deps.into(), sum, updates: known.updates + 1 });
     Ok(Some(value))
+}
+
+/// What `evaluate_leaves` took (for the traces).
+pub(super) struct LeafWork {
+    /// Whether kernels evaluated the leaves.
+    kernel: bool,
+    /// From `started` to the first leaf evaluated.
+    setup: std::time::Duration,
+    /// Evaluating the listed leaves.
+    leaves: std::time::Duration,
+}
+
+/// The leaves of `keys` that are `wanted` evaluated a block at a time, the
+/// listed ones and then those of the areas of unknown sparsity (for as long
+/// as the time budget from `started` lasts), each block's values given to
+/// `each` with the keys they are of and where in them the block starts.
+/// Kernels evaluate them where there are enough, and the leaves are kept
+/// for the consolidations after (see `Keeping`).
+pub(super) fn evaluate_leaves(
+    model: &Model,
+    cube: &Cube,
+    compiled: &Compiled,
+    dims: &[Arc<Dimension>],
+    keys: &KeySet,
+    started: std::time::Instant,
+    wanted: &(dyn Fn(&[ElementId]) -> bool + Sync),
+    mut each: impl FnMut(&KeySet, usize, &[f64]),
+) -> Result<LeafWork> {
+    // (Its stamp before any cell is read: a write after it, before the
+    // cells are, changes the stamp the leaves are kept by, and they are
+    // not. Taken after the cells, the leaves of the cells before the
+    // write were kept for the cells after it.)
+    let keep = Keeping::new(model, cube, compiled);
+    let detached = (keys.cells() >= tuning::kernel_min_cells() as u128).then(|| cube.detached_view());
+    tuning::pause_after_detaching();
+    let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
+    let tables =
+        detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
+    // (The leaves asked for are kept here: not left with the kernel cells too.)
+    if let (Some(t), Some(_)) = (tables.as_ref(), keep.as_ref()) {
+        t.tables[0].leaves_kept.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    share_chains(tables.as_ref(), compiled, keys);
+    let setup = started.elapsed();
+    let (tables, keep) = (tables.as_ref(), keep.as_ref());
+    let mut values = Vec::new();
+    let mut leaves = std::time::Duration::ZERO;
+    for block in leaf_blocks(keys, compiled.series(), tuning::kernel_block()) {
+        let t = std::time::Instant::now();
+        leaf_values(model, cube, compiled, dims, tables, keys, block.clone(), wanted, keep, &mut values)?;
+        leaves += t.elapsed();
+        each(keys, block.start, &values);
+    }
+    // Areas of unknown sparsity: every leaf, block by block.
+    for_each_dense_block(cube, keys.boxes(), started, |block| {
+        leaf_values(model, cube, compiled, dims, tables, block, 0..block.len(), wanted, keep, &mut values)?;
+        each(block, 0, &values);
+        Ok(())
+    })?;
+    Ok(LeafWork { kernel: tables.is_some(), setup, leaves })
 }
 
 /// Walks the leaves of areas whose sparsity is unknown, a block at a time,

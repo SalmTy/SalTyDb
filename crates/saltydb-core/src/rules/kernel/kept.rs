@@ -14,7 +14,7 @@ use super::*;
 /// later one reads all of it (the threads of a consolidation each worked
 /// out their part, and only the last one's was kept: a schedule by year
 /// after its total took 0.46 s, the source 0.05).
-pub(in crate::rules) struct KeptCells {
+pub(crate) struct KeptCells {
     pub(in crate::rules) key: (u64, u64, u64),
     pub(in crate::rules) memo: Shards,
     pub(in crate::rules) sums: Shards,
@@ -27,8 +27,8 @@ pub(in crate::rules) struct KeptCells {
 
 /// The cells rule kernels left with a cube (see `Cube::with_kernel_cells`):
 /// the bytes they hold, for cells of `arity` elements.
-pub(crate) fn kept_cells_bytes(slot: &Option<Box<dyn std::any::Any + Send>>, arity: usize) -> usize {
-    slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).map_or(0, |k| {
+pub(crate) fn kept_cells_bytes(slot: &Option<Arc<KeptCells>>, arity: usize) -> usize {
+    slot.as_ref().map_or(0, |k| {
         let held = |s: &Shards| s.0.iter().map(|m| m.read().bytes(arity)).sum::<usize>();
         std::mem::size_of::<KeptCells>() + held(&k.memo) + held(&k.sums) + held(&k.chain)
     })
@@ -38,11 +38,7 @@ pub(crate) fn kept_cells_bytes(slot: &Option<Box<dyn std::any::Any + Send>>, ari
 /// left with it (measurements and tests).
 #[doc(hidden)]
 pub fn kernel_kept_cells(cube: &Cube) -> usize {
-    cube.with_kernel_cells(|slot| {
-        slot.as_ref()
-            .and_then(|c| c.downcast_ref::<Arc<KeptCells>>())
-            .map_or(0, |k| k.memo.0.iter().map(|m| m.read().len()).sum())
-    })
+    cube.with_kernel_cells(|slot| slot.as_ref().map_or(0, |k| k.memo.0.iter().map(|m| m.read().len()).sum()))
 }
 
 /// A map read and added to by several threads, in parts by hash.

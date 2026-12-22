@@ -163,9 +163,12 @@ impl ChainPins {
             .iter()
             .filter(|s| s.chained && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf))
             .collect();
+        if chained.is_empty() {
+            return ChainPins(Vec::new());
+        }
         let mut pins = Vec::new();
         for (p, d) in dims.iter().enumerate().take(64) {
-            if p == series.pos || series.skip & (1 << p) == 0 || chained.is_empty() {
+            if p == series.pos || series.skip & (1 << p) == 0 {
                 continue;
             }
             let mut ids = Vec::new();
@@ -224,8 +227,9 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                 None => f64::from_bits(VALUE_NONE),
             }
         };
+        let kernels = || Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
         let part = |from: usize, slots: &mut [f64]| {
-            let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+            let kernel = kernels();
             for (n, slot) in slots.iter_mut().enumerate() {
                 if slot.to_bits() == VALUE_UNSET {
                     *slot = one(&kernel, from + n);
@@ -246,9 +250,9 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     for (from, len) in aligned_ranges(rest.len(), threads, &|end, _| end) {
                         let (chunk, after) = rest.split_at_mut(len);
                         rest = after;
-                        let one = &one;
+                        let (one, kernels) = (&one, &kernels);
                         workers.push(crate::par::spawn(s, move || {
-                            let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+                            let kernel = kernels();
                             let mut chained = Vec::new();
                             for (n, slot) in chunk.iter_mut().enumerate() {
                                 if slot.to_bits() == VALUE_UNSET {
@@ -282,9 +286,9 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     let results: Vec<Vec<(usize, f64)>> = crate::par::scope(|s| {
                         let workers: Vec<_> = (0..threads.min(buckets.len()))
                             .map(|_| {
-                                let (one, buckets, taken) = (&one, &buckets, &taken);
+                                let (one, kernels, buckets, taken) = (&one, &kernels, &buckets, &taken);
                                 crate::par::spawn(s, move || {
-                                    let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+                                    let kernel = kernels();
                                     let mut out = Vec::new();
                                     while let Some(indices) =
                                         buckets.get(taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
@@ -332,14 +336,6 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
     }
 }
 
-pub(in crate::rules) fn kernel_rounds<'a>(
-    tables: &'a KernelSet<'a>,
-    slots: &mut [f64],
-    cell: &(dyn Fn(&Kernels<'a>, usize) -> Option<f64> + Sync),
-) {
-    kernel_rounds_split(tables, slots, KernelSplit::Contiguous, cell);
-}
-
 /// The values of a block of rule leaves (`0` for those not `wanted`). With
 /// a detached view, kernels evaluate what they can, large blocks on several
 /// threads; the other leaves are read the usual way.
@@ -374,13 +370,10 @@ pub(in crate::rules) fn leaf_values(
         // The cells of one series to one thread (see `compile::Series`),
         // where a chain can hold them.
         let pins = ChainPins::of(compiled, dims);
-        let series = |i: usize| {
-            let s = compiled.series()?;
-            pins.holds(&keys.key(block.start + i)).then(|| keys.series_hash(block.start + i, s.skip) as usize)
-        };
-        let align = |end: usize, total: usize| {
-            compiled.series().map_or(end, |s| series_end(keys, block.start, s.skip, end, total, total))
-        };
+        let skip = compiled.series().map_or(0, |s| s.skip);
+        let series =
+            |i: usize| pins.holds(&keys.key(block.start + i)).then(|| keys.series_hash(block.start + i, skip) as usize);
+        let align = |end: usize, total: usize| series_end(keys, block.start, skip, end, total, total);
         let split = match compiled.series() {
             Some(s) if s.pos > 0 => KernelSplit::Series(&series),
             Some(_) => KernelSplit::Aligned(&align),
@@ -397,9 +390,9 @@ pub(in crate::rules) fn leaf_values(
         if slot.to_bits() == VALUE_UNSET {
             crate::cancel::check_every(i, 4096)?;
             let k = keys.key(block.start + i);
-            *slot = match wanted(&k).then(|| read(model, cube, compiled, dims, &k)).transpose()? {
-                Some((CellValue::Number(v), _)) => v,
-                _ => 0.0,
+            *slot = match wanted(&k) {
+                true => read(model, cube, compiled, dims, &k)?.0.as_number().unwrap_or(0.0),
+                false => 0.0,
             };
         }
     }

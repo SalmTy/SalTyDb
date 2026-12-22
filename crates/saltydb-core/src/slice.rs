@@ -149,6 +149,12 @@ impl Slice {
     }
 
     /// An accumulator for the slice's cells.
+    /// Whether a leaf lies in the slice's region.
+    #[inline]
+    pub(crate) fn covers(&self, leaf: &[ElementId]) -> bool {
+        leaf.iter().enumerate().all(|(p, &e)| !self.entries_of(p, e).is_empty())
+    }
+
     pub(crate) fn sums(&self) -> Sums<'_> {
         Sums {
             slice: self,
@@ -293,7 +299,7 @@ impl<'a> Sums<'a> {
     /// Whether a leaf lies in the slice's region.
     #[inline]
     pub(crate) fn covers(&self, leaf: &[ElementId]) -> bool {
-        leaf.iter().enumerate().all(|(p, &e)| !self.slice.entries_of(p, e).is_empty())
+        self.slice.covers(leaf)
     }
 
     /// Adds a leaf's value into every requested cell it rolls up to.

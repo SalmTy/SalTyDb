@@ -251,7 +251,7 @@ pub(in crate::rules) fn stored_keys_scan(cube: &Cube, region: &Region) -> KeySet
     // A position asking for most of its ids does not narrow the scan (it
     // would be searched id by id under every value above it): the scan
     // leaves it open and the cells are tested against a bitset here.
-    let wide: Vec<Option<Vec<u64>>> = sorted
+    let wide: Vec<Option<IdBits>> = sorted
         .iter_mut()
         .map(|r| {
             let ids = r.as_ref()?;
@@ -259,21 +259,14 @@ pub(in crate::rules) fn stored_keys_scan(cube: &Cube, region: &Region) -> KeySet
             if ids.len() < 256 || ids.len() * 2 < top {
                 return None;
             }
-            let mut bits = vec![0u64; top.div_ceil(64)];
-            for &e in ids {
-                bits[e as usize / 64] |= 1 << (e % 64);
-            }
+            let bits = IdBits::of(ids.iter().copied());
             *r = None;
             Some(bits)
         })
         .collect();
     let filtered = wide.iter().any(Option::is_some);
-    let inside = |k: &[ElementId]| {
-        !filtered
-            || k.iter().zip(&wide).all(|(e, w)| {
-                w.as_ref().is_none_or(|bits| bits.get(*e as usize / 64).is_some_and(|x| x & (1 << (*e % 64)) != 0))
-            })
-    };
+    let inside =
+        |k: &[ElementId]| !filtered || k.iter().zip(&wide).all(|(e, w)| w.as_ref().is_none_or(|bits| bits.holds(*e)));
     let mut scanned = 0u64;
     let out = cube.with_store(|store| {
         // Large stores: the region scan in parallel parts, each part's keys

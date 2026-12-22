@@ -26,36 +26,22 @@ pub enum Switch {
     CacheReport,
 }
 
-static RULE_TRACE: AtomicBool = AtomicBool::new(false);
-static RULE_CHAIN: AtomicBool = AtomicBool::new(false);
-static CACHE_REPORT: AtomicBool = AtomicBool::new(false);
+/// Each switch's state and environment variable, in the order of `Switch`.
+static FLAGS: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+const VARIABLES: [&str; 3] = ["SALTYDB_RULE_TRACE", "SALTYDB_RULE_CHAIN", "SALTYDB_CACHE_REPORT"];
 static FROM_ENVIRONMENT: Once = Once::new();
 
 impl Switch {
     fn flag(self) -> &'static AtomicBool {
-        match self {
-            Switch::RuleTrace => &RULE_TRACE,
-            Switch::RuleChain => &RULE_CHAIN,
-            Switch::CacheReport => &CACHE_REPORT,
-        }
+        &FLAGS[self as usize]
     }
-
-    fn variable(self) -> &'static str {
-        match self {
-            Switch::RuleTrace => "SALTYDB_RULE_TRACE",
-            Switch::RuleChain => "SALTYDB_RULE_CHAIN",
-            Switch::CacheReport => "SALTYDB_CACHE_REPORT",
-        }
-    }
-
-    const ALL: [Switch; 3] = [Switch::RuleTrace, Switch::RuleChain, Switch::CacheReport];
 }
 
 fn from_environment() {
     FROM_ENVIRONMENT.call_once(|| {
-        for s in Switch::ALL {
-            if std::env::var_os(s.variable()).is_some() {
-                s.flag().store(true, Ordering::Relaxed);
+        for (flag, variable) in FLAGS.iter().zip(VARIABLES) {
+            if std::env::var_os(variable).is_some() {
+                flag.store(true, Ordering::Relaxed);
             }
         }
     });
@@ -72,18 +58,6 @@ pub fn on(switch: Switch) -> bool {
 pub fn set(switch: Switch, on: bool) {
     from_environment();
     switch.flag().store(on, Ordering::Relaxed);
-}
-
-pub(crate) fn rule_trace() -> bool {
-    on(Switch::RuleTrace)
-}
-
-pub(crate) fn rule_chain() -> bool {
-    on(Switch::RuleChain)
-}
-
-pub(crate) fn cache_report() -> bool {
-    on(Switch::CacheReport)
 }
 
 /// Tells a diagnostic line: to the event log, or to standard error where

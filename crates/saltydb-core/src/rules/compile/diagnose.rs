@@ -26,17 +26,6 @@ pub struct CalculatedArea {
 pub fn calculated_areas(text: &str, model: &Model, cube: &Cube) -> Vec<CalculatedArea> {
     let Ok(c) = compile(text, model, cube) else { return Vec::new() };
     let Ok(dims) = model.cube_dimensions(cube) else { return Vec::new() };
-    fn stets(e: &CExpr) -> bool {
-        match e {
-            CExpr::Stet => true,
-            CExpr::Continue | CExpr::Num(_) | CExpr::Str(_) => false,
-            CExpr::Cell(..) | CExpr::DimElem(_) | CExpr::ConsolidateChildren(_) => false,
-            CExpr::Neg(a) | CExpr::Not(a) | CExpr::PerElement(_, _, a) => stets(a),
-            CExpr::Bin(_, a, b) => stets(a) || stets(b),
-            CExpr::Db(cube, args) => stets(cube) || args.iter().any(stets),
-            CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(stets),
-        }
-    }
     let overlap = |a: &CStmt, b: &CStmt| {
         a.area.iter().all(|(p, x)| {
             b.area.iter().filter(|(q, _)| q == p).all(|(_, y)| x.iter().any(|id| y.binary_search(id).is_ok()))
@@ -50,7 +39,8 @@ pub fn calculated_areas(text: &str, model: &Model, cube: &Cube) -> Vec<Calculate
             }
             // (A statement for another kind of cell is passed over: it
             // leaves no cell of this kind stored.)
-            let left = |t: &CStmt| qualifier_applies(&t.qualifier, kind) && stets(&t.expr);
+            let left =
+                |t: &CStmt| qualifier_applies(&t.qualifier, kind) && t.expr.any(&mut |e| matches!(e, CExpr::Stet));
             if c.statements[..i].iter().any(|t| left(t) && overlap(t, s)) {
                 continue;
             }
@@ -151,7 +141,7 @@ pub fn warnings(text: &str, model: &Model, cube: &Cube) -> Vec<RuleError> {
             CExpr::Bin(op, a, b) => {
                 let (l, r) = (at_empty(a)?, at_empty(b)?);
                 let b = |x: bool| f64::from(u8::from(x));
-                match op {
+                match *op {
                     Op::Add => l + r,
                     Op::Sub => l - r,
                     Op::Mul => l * r,
@@ -163,12 +153,7 @@ pub fn warnings(text: &str, model: &Model, cube: &Cube) -> Vec<RuleError> {
                         }
                     }
                     Op::Div if r != 0.0 => l / r,
-                    Op::Eq => b(l == r),
-                    Op::Ne => b(l != r),
-                    Op::Lt => b(l < r),
-                    Op::Gt => b(l > r),
-                    Op::Le => b(l <= r),
-                    Op::Ge => b(l >= r),
+                    op @ (Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge) => b(compare(l, op, r)),
                     Op::And => b(l != 0.0 && r != 0.0),
                     Op::Or => b(l != 0.0 || r != 0.0),
                     _ => return None,
@@ -279,19 +264,9 @@ pub fn describe(cube: &Cube, compiled: &Compiled) -> Vec<StatementInfo> {
         match e {
             CExpr::Num(_) | CExpr::Cell(..) | CExpr::PerElement(..) | CExpr::ConsolidateChildren(_) => true,
             CExpr::Neg(x) | CExpr::Not(x) => kernel(x, cube, own),
-            CExpr::Bin(op, a, b) => {
-                !matches!(op, Op::Concat | Op::SEq | Op::SNe | Op::SLt | Op::SGt | Op::SLe | Op::SGe)
-                    && kernel(a, cube, own)
-                    && kernel(b, cube, own)
-            }
+            CExpr::Bin(op, a, b) => !op.takes_text() && kernel(a, cube, own) && kernel(b, cube, own),
             CExpr::Call(f, args) if f == "IF" && args.len() == 3 => args.iter().all(|a| kernel(a, cube, own)),
-            CExpr::Call(f, args) => {
-                crate::scalar::signature(f.as_str()).is_some_and(|(takes, gives)| {
-                    gives == crate::scalar::Returns::Num
-                        && args.len() <= takes.len().min(2)
-                        && takes.iter().all(|t| *t == crate::scalar::Returns::Num)
-                }) && args.iter().all(|a| kernel(a, cube, own))
-            }
+            CExpr::Call(f, args) => f.numeric_call(args.len()).is_some() && args.iter().all(|a| kernel(a, cube, own)),
             CExpr::Db(c, args) => {
                 let CExpr::Str(n) = &**c else { return false };
                 *own |= names_equal(n, cube.name());

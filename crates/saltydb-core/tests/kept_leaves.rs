@@ -660,6 +660,9 @@ fn kept_rule_leaves_follow_every_kind_of_input_they_read() {
         ("DIMSIZ of another dimension", charge_rules("DIMSIZ('Zone')"), None, |db| {
             db.execute(vec![add("Zone", "z3", ElementType::Numeric)]).unwrap();
         }),
+        ("ELEMENTCOUNT of another dimension's hierarchy", charge_rules("ELEMENTCOUNT('Zone', 'Zone')"), None, |db| {
+            db.execute(vec![add("Zone", "z3", ElementType::Numeric)]).unwrap();
+        }),
         ("DIMIX after a reorder", charge_rules("DIMIX('Zone', 'z2')"), None, |db| {
             db.execute(vec![Op::ReorderElements { dimension: "Zone".into(), hierarchy: String::new(), names: vec!["z2".into(), "z1".into()] }]).unwrap();
         }),

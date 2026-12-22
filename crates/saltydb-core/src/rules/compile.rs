@@ -416,15 +416,7 @@ impl Compiled {
     pub(super) fn overlapping(&self, region: &Region) -> Vec<u32> {
         if let Some(ix) = &self.index {
             if let Some(ids) = region[ix.pos].as_ref().filter(|ids| ids.len() <= ix.by_element.len()) {
-                let mut out: Vec<u32> = ix.open.clone();
-                for id in ids.iter() {
-                    if let Some(list) = ix.by_element.get(id) {
-                        out.extend_from_slice(list);
-                    }
-                }
-                out.sort_unstable();
-                out.dedup();
-                return out;
+                return ix.candidates(ids.iter().copied());
             }
         }
         (0..self.statements.len() as u32).collect()
@@ -440,6 +432,22 @@ pub(super) struct StatementIndex {
     pub(super) by_element: FxHashMap<ElementId, Vec<u32>>,
     /// The statements whose area leaves the position open.
     pub(super) open: Vec<u32>,
+}
+
+impl StatementIndex {
+    /// The statements naming one of these elements at the indexed position
+    /// or leaving it open, in the order they are written.
+    pub(super) fn candidates(&self, ids: impl IntoIterator<Item = ElementId>) -> Vec<u32> {
+        let mut out: Vec<u32> = self.open.clone();
+        for id in ids {
+            if let Some(list) = self.by_element.get(&id) {
+                out.extend_from_slice(list);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// Rules with fewer statements are walked as they are.
@@ -527,11 +535,9 @@ fn settled(e: &CExpr) -> bool {
         CExpr::Num(_) | CExpr::Stet | CExpr::PerElement(..) => true,
         CExpr::Cell(_, how) => how.plain,
         CExpr::Neg(x) | CExpr::Not(x) => settled(x),
-        CExpr::Bin(Op::Concat | Op::SEq | Op::SNe | Op::SLt | Op::SGt | Op::SLe | Op::SGe, ..) => false,
-        CExpr::Bin(_, a, b) => settled(a) && settled(b),
+        CExpr::Bin(op, a, b) => !op.takes_text() && settled(a) && settled(b),
         CExpr::Call(f, args) => {
-            let known = (f.kind == FuncKind::If && args.len() == 3)
-                || f.numeric.is_some_and(|(_, takes)| args.len() <= takes as usize);
+            let known = (f.kind == FuncKind::If && args.len() == 3) || f.numeric_call(args.len()).is_some();
             known && args.iter().all(settled)
         }
         _ => false,
@@ -584,13 +590,29 @@ impl Piecewise {
 
 /// Whether an expression holds a `STET` or a `CONTINUE` anywhere.
 pub(super) fn may_pass(e: &CExpr) -> bool {
-    match e {
-        CExpr::Stet | CExpr::Continue => true,
-        CExpr::Num(_) | CExpr::Str(_) | CExpr::Cell(..) | CExpr::DimElem(_) | CExpr::ConsolidateChildren(_) => false,
-        CExpr::Neg(a) | CExpr::Not(a) | CExpr::PerElement(_, _, a) => may_pass(a),
-        CExpr::Bin(_, a, b) => may_pass(a) || may_pass(b),
-        CExpr::Db(cube, args) => may_pass(cube) || args.iter().any(may_pass),
-        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(may_pass),
+    e.any(&mut |x| matches!(x, CExpr::Stet | CExpr::Continue))
+}
+
+impl CExpr {
+    /// Whether `f` holds of the expression or of any expression in it
+    /// (looked at before its parts, the first that holds ending the walk).
+    pub(super) fn any(&self, f: &mut impl FnMut(&CExpr) -> bool) -> bool {
+        if f(self) {
+            return true;
+        }
+        match self {
+            CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => x.any(f),
+            CExpr::Bin(_, a, b) => a.any(f) || b.any(f),
+            CExpr::Db(cube, args) => cube.any(f) || args.iter().any(|a| a.any(f)),
+            CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(|a| a.any(f)),
+            CExpr::Num(_)
+            | CExpr::Str(_)
+            | CExpr::Cell(..)
+            | CExpr::DimElem(_)
+            | CExpr::ConsolidateChildren(_)
+            | CExpr::Stet
+            | CExpr::Continue => false,
+        }
     }
 }
 
@@ -779,6 +801,12 @@ impl Func {
         self.name
     }
 
+    /// The function a kernel calls for it with this many arguments (see
+    /// `numeric`).
+    pub(super) fn numeric_call(self, args: usize) -> Option<crate::scalar::NumFn> {
+        self.numeric.filter(|&(_, takes)| args <= takes as usize).map(|(call, _)| call)
+    }
+
     /// The function where rules can give the attribute it reads: not fixed
     /// for an element (the rules read cells), so under a name that nothing
     /// that knows `ATTRS` and `ATTRN` by theirs takes it for them.
@@ -789,6 +817,18 @@ impl Func {
             }
             _ => Func { name: "DB of rules", kind: FuncKind::AttributeCell, numeric: None },
         }
+    }
+
+    /// Whether its first argument names a dimension.
+    fn names_a_dimension(self) -> bool {
+        matches!(
+            self.kind,
+            FuncKind::Attribute { .. }
+                | FuncKind::AttributeCell
+                | FuncKind::Element(_)
+                | FuncKind::DNext
+                | FuncKind::DnLev
+        )
     }
 
     /// Whether it reads an attribute rules can give.
@@ -1070,9 +1110,11 @@ impl Compiler<'_> {
                 }
                 // (No hierarchy named: the default one.)
                 let (dim, hierarchy) = (&args[0], &args[1]);
-                let of_it = match hierarchy {
-                    RExpr::Str(h) if h.trim().is_empty() => dim.clone(),
-                    h => {
+                let of_it = match (dim, hierarchy) {
+                    (_, RExpr::Str(h)) if h.trim().is_empty() => dim.clone(),
+                    // (Both named: the name, as it would be put together.)
+                    (RExpr::Str(d), RExpr::Str(h)) => RExpr::Str(format!("{d}:{h}")),
+                    (_, h) => {
                         let colon =
                             Box::new(RExpr::Bin(Op::Concat, Box::new(dim.clone()), Box::new(RExpr::Str(":".into()))));
                         RExpr::Bin(Op::Concat, colon, Box::new(h.clone()))
@@ -1275,29 +1317,7 @@ fn check_arguments(name: &str, args: &[CExpr]) -> std::result::Result<(), String
 /// 0, or the number as its text).
 fn check_operands(op: Op, a: &CExpr, b: &CExpr) -> std::result::Result<(), String> {
     use crate::scalar::Returns::{Num, Str};
-    let (symbol, takes) = match op {
-        Op::Concat => ("|", Str),
-        Op::SEq => ("@=", Str),
-        Op::SNe => ("@<>", Str),
-        Op::SLt => ("@<", Str),
-        Op::SGt => ("@>", Str),
-        Op::SLe => ("@<=", Str),
-        Op::SGe => ("@>=", Str),
-        Op::Or => ("%", Num),
-        Op::And => ("&", Num),
-        Op::Eq => ("=", Num),
-        Op::Ne => ("<>", Num),
-        Op::Lt => ("<", Num),
-        Op::Gt => (">", Num),
-        Op::Le => ("<=", Num),
-        Op::Ge => (">=", Num),
-        Op::Add => ("+", Num),
-        Op::Sub => ("-", Num),
-        Op::Mul => ("*", Num),
-        Op::Div => ("/", Num),
-        Op::SafeDiv => ("\\", Num),
-        Op::Pow => ("^", Num),
-    };
+    let (symbol, takes) = (op.symbol(), if op.takes_text() { Str } else { Num });
     for (side, e) in [("left", a), ("right", b)] {
         if certainly(e).is_some_and(|is| is != takes) {
             let wanted = if takes == Num { "a number" } else { "text" };
@@ -1315,15 +1335,16 @@ pub(super) fn support(e: &CExpr) -> Support {
 /// `support` for a statement of the cube `own` (see `at_zero`).
 pub(super) fn support_in(e: &CExpr, own: Option<&NameKey>) -> Support {
     use Support::*;
+    // A value read from dimensions only: non-zero where it evaluates so.
+    if let Some(p) = dim_predicate(e) {
+        return p;
+    }
     match e {
         CExpr::Num(n) if *n == 0.0 => Empty,
         // (Empty text: an empty string cell, as 0 is an empty number.)
         CExpr::Str(t) if t.is_empty() => Empty,
         CExpr::Num(_) | CExpr::Str(_) | CExpr::DimElem(_) => All,
-        // Non-zero where it evaluates so, per element.
-        CExpr::PerElement(..) => dim_predicate(e).unwrap_or(All),
-        // A value read from dimensions only: non-zero where it evaluates so.
-        e if dim_predicate(e).is_some() => dim_predicate(e).expect("checked"),
+        CExpr::PerElement(..) => All,
         // Comparisons and logic used as values are 1 or 0.
         CExpr::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge | Op::And | Op::Or, ..) => condition_in(e, own),
         CExpr::Not(x) => cond_not_in(x, own),
@@ -1489,60 +1510,6 @@ fn at_zero(e: &CExpr, own: Option<&NameKey>) -> Option<Support> {
         return (number(&rest)? == 0.0).then_some(cells);
     }
     Some(union(cells, Support::Pred { positions, expr: Arc::new(rest), cells: reads }))
-}
-
-/// Whether an expression can give `CONTINUE`.
-fn continues(e: &CExpr) -> bool {
-    match e {
-        CExpr::Continue => true,
-        CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => continues(x),
-        CExpr::Bin(_, a, b) => continues(a) || continues(b),
-        CExpr::Db(c, args) => continues(c) || args.iter().any(continues),
-        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(continues),
-        CExpr::Num(_)
-        | CExpr::Str(_)
-        | CExpr::Cell(..)
-        | CExpr::DimElem(_)
-        | CExpr::ConsolidateChildren(_)
-        | CExpr::Stet => false,
-    }
-}
-
-/// Whether an expression calls a function of the clock.
-fn reads_clock(e: &CExpr) -> bool {
-    match e {
-        CExpr::Call(f, args) => matches!(f.as_str(), "NOW" | "TODAY" | "TIME") || args.iter().any(reads_clock),
-        CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => reads_clock(x),
-        CExpr::Bin(_, a, b) => reads_clock(a) || reads_clock(b),
-        CExpr::Db(c, args) => reads_clock(c) || args.iter().any(reads_clock),
-        CExpr::Consolidated(_, args) => args.iter().any(reads_clock),
-        CExpr::Num(_)
-        | CExpr::Str(_)
-        | CExpr::Cell(..)
-        | CExpr::DimElem(_)
-        | CExpr::ConsolidateChildren(_)
-        | CExpr::Stet
-        | CExpr::Continue => false,
-    }
-}
-
-/// Whether an expression reads the cube `own` through `DB` by its name.
-fn reads_by_name(e: &CExpr, own: &NameKey) -> bool {
-    match e {
-        CExpr::Db(cube, args) => {
-            matches!(&**cube, CExpr::Str(n) if NameKey::new(n) == *own) || args.iter().any(|a| reads_by_name(a, own))
-        }
-        CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => reads_by_name(x, own),
-        CExpr::Bin(_, a, b) => reads_by_name(a, own) || reads_by_name(b, own),
-        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(|a| reads_by_name(a, own)),
-        CExpr::Num(_)
-        | CExpr::Str(_)
-        | CExpr::Cell(..)
-        | CExpr::DimElem(_)
-        | CExpr::ConsolidateChildren(_)
-        | CExpr::Stet
-        | CExpr::Continue => false,
-    }
 }
 
 /// An element of a cell of its own cube a statement reads, by position.
@@ -1792,6 +1759,12 @@ pub(super) fn references(e: &CExpr) -> Support {
 /// A dimension predicate for an expression that reads dimension elements
 /// only (attributes, structure, literals) and at least one position.
 pub(super) fn dim_predicate(e: &CExpr) -> Option<Support> {
+    let positions = predicate_positions(e)?;
+    Some(Support::Pred { positions, expr: Arc::new(e.clone()), cells: false })
+}
+
+/// The positions a `dim_predicate` of the expression reads.
+fn predicate_positions(e: &CExpr) -> Option<Vec<usize>> {
     if matches!(e, CExpr::Num(_) | CExpr::Str(_) | CExpr::DimElem(_)) {
         return None;
     }
@@ -1801,7 +1774,7 @@ pub(super) fn dim_predicate(e: &CExpr) -> Option<Support> {
     }
     positions.sort_unstable();
     positions.dedup();
-    Some(Support::Pred { positions, expr: Arc::new(e.clone()), cells: false })
+    Some(positions)
 }
 
 /// A comparison with a numeric constant, as (expression, operator, constant)
@@ -1925,8 +1898,10 @@ pub(super) fn cond_not(e: &CExpr) -> Support {
 }
 
 fn cond_not_in(e: &CExpr, own: Option<&NameKey>) -> Support {
-    if !matches!(e, CExpr::Bin(Op::And | Op::Or, ..) | CExpr::Not(_)) && dim_predicate(e).is_some() {
-        return dim_predicate(&CExpr::Not(Box::new(e.clone()))).unwrap_or(Support::All);
+    if !matches!(e, CExpr::Bin(Op::And | Op::Or, ..) | CExpr::Not(_)) {
+        if let Some(positions) = predicate_positions(e) {
+            return Support::Pred { positions, expr: Arc::new(CExpr::Not(Box::new(e.clone()))), cells: false };
+        }
     }
     if let Some((x, op, k)) = against_constant(e) {
         return if compare(0.0, negate(op), k) { Support::All } else { support_in(x, own) };
@@ -1943,28 +1918,7 @@ fn cond_not_in(e: &CExpr, own: Option<&NameKey>) -> Support {
 /// Whether an expression depends on dimension elements only (attributes,
 /// structure, literals), collecting the positions it reads.
 pub(super) fn dim_only(e: &CExpr, positions: &mut Vec<usize>) -> bool {
-    match e {
-        CExpr::Num(_) | CExpr::Str(_) => true,
-        CExpr::DimElem(p) => {
-            positions.push(*p);
-            true
-        }
-        CExpr::Neg(x) | CExpr::Not(x) => dim_only(x, positions),
-        CExpr::Bin(_, a, b) => dim_only(a, positions) && dim_only(b, positions),
-        CExpr::PerElement(_, p, _) => {
-            positions.push(*p);
-            true
-        }
-        // ISLEAF looks at the whole cell.
-        CExpr::Call(f, _) if !f.of_elements() => false,
-        CExpr::Call(_, args) => args.iter().all(|a| dim_only(a, positions)),
-        CExpr::Cell(..)
-        | CExpr::Db(..)
-        | CExpr::Stet
-        | CExpr::Continue
-        | CExpr::ConsolidateChildren(_)
-        | CExpr::Consolidated(..) => false,
-    }
+    reads_elements(e, positions, |_| false)
 }
 
 /// `dim_only`, reading attributes through their cube too
@@ -1972,17 +1926,7 @@ pub(super) fn dim_only(e: &CExpr, positions: &mut Vec<usize>) -> bool {
 /// !Period, 'Last')` written another way): an element of one position mapped
 /// to a name, as fixed as the attributes are.
 pub(super) fn attribute_only(e: &CExpr, positions: &mut Vec<usize>) -> bool {
-    match e {
-        CExpr::Db(cube, args) => {
-            matches!(&**cube, CExpr::Str(n) if crate::cube::is_attribute_object_name(n))
-                && args.iter().all(|a| attribute_only(a, positions))
-        }
-        CExpr::Neg(x) | CExpr::Not(x) => attribute_only(x, positions),
-        CExpr::Bin(_, a, b) => attribute_only(a, positions) && attribute_only(b, positions),
-        CExpr::Call(f, _) if !f.of_elements() => false,
-        CExpr::Call(_, args) => args.iter().all(|a| attribute_only(a, positions)),
-        _ => dim_only(e, positions),
-    }
+    reads_elements(e, positions, crate::cube::is_attribute_object_name)
 }
 
 /// Whether an expression depends only on the cell's elements at some
@@ -1990,13 +1934,29 @@ pub(super) fn attribute_only(e: &CExpr, positions: &mut Vec<usize>) -> bool {
 /// elements so chosen. Its value is fixed for those elements while the
 /// data is (within one evaluation).
 pub(super) fn lookup_only(e: &CExpr, positions: &mut Vec<usize>) -> bool {
+    reads_elements(e, positions, |_| true)
+}
+
+/// `dim_only` with the `DB` references of the named cubes `db` takes, at
+/// arguments of the same kind.
+fn reads_elements(e: &CExpr, positions: &mut Vec<usize>, db: fn(&str) -> bool) -> bool {
     match e {
-        CExpr::Db(cube, args) => matches!(**cube, CExpr::Str(_)) && args.iter().all(|a| lookup_only(a, positions)),
-        CExpr::Neg(x) | CExpr::Not(x) => lookup_only(x, positions),
-        CExpr::Bin(_, a, b) => lookup_only(a, positions) && lookup_only(b, positions),
+        CExpr::Num(_) | CExpr::Str(_) => true,
+        CExpr::DimElem(p) | CExpr::PerElement(_, p, _) => {
+            positions.push(*p);
+            true
+        }
+        CExpr::Neg(x) | CExpr::Not(x) => reads_elements(x, positions, db),
+        CExpr::Bin(_, a, b) => reads_elements(a, positions, db) && reads_elements(b, positions, db),
+        // ISLEAF looks at the whole cell.
         CExpr::Call(f, _) if !f.of_elements() => false,
-        CExpr::Call(_, args) => args.iter().all(|a| lookup_only(a, positions)),
-        _ => dim_only(e, positions),
+        CExpr::Call(_, args) => args.iter().all(|a| reads_elements(a, positions, db)),
+        CExpr::Db(cube, args) => {
+            matches!(&**cube, CExpr::Str(n) if db(n)) && args.iter().all(|a| reads_elements(a, positions, db))
+        }
+        CExpr::Cell(..) | CExpr::Stet | CExpr::Continue | CExpr::ConsolidateChildren(_) | CExpr::Consolidated(..) => {
+            false
+        }
     }
 }
 
@@ -2078,7 +2038,6 @@ pub(super) fn compile_statements(
     cube: &Cube,
 ) -> std::result::Result<Compiled, RuleError> {
     let dims = model.cube_dimensions(cube).map_err(|e| RuleError { line: 1, message: e.to_string() })?;
-    let dims_read = dimensions_named(text);
     let mut c = Compiler { model, cube: cube.name(), dims, deps: Some(Vec::new()) };
     let own = NameKey::new(cube.name());
     let mut out = Vec::with_capacity(statements.len());
@@ -2126,8 +2085,12 @@ pub(super) fn compile_statements(
             takes_all: false,
             line: s.line,
         });
-        let chained = reads_by_name(&expr, &own);
-        let takes_all = area.len() == 1 && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf) && !continues(&expr);
+        // (Whether it reads its own cube through `DB` by name.)
+        let chained =
+            expr.any(&mut |e| matches!(e, CExpr::Db(c, _) if matches!(&**c, CExpr::Str(n) if NameKey::new(n) == own)));
+        let takes_all = area.len() == 1
+            && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf)
+            && !expr.any(&mut |e| matches!(e, CExpr::Continue));
         out.push(CStmt {
             area,
             qualifier: s.qualifier.clone(),
@@ -2160,7 +2123,11 @@ pub(super) fn compile_statements(
     let leaf_rules = out.iter().any(|s| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf));
     let index = index_statements(&out);
     let cell_conditions = out.iter().any(|s| reads_cells(&s.support));
-    let clock = out.iter().any(|s| reads_clock(&s.expr));
+    // (A function of the clock called.)
+    let dims_read = dimensions_read(&out, &dims);
+    let clock = out
+        .iter()
+        .any(|s| s.expr.any(&mut |e| matches!(e, CExpr::Call(f, _) if matches!(f.as_str(), "NOW" | "TODAY" | "TIME"))));
     Ok(Compiled {
         cell_conditions,
         clock,
@@ -2180,6 +2147,31 @@ pub(super) fn compile_statements(
     })
 }
 
+/// The dimensions the statements' element and attribute functions name
+/// (by their first argument), and those `ConsolidateChildren` sums over;
+/// `None` when a function's dimension is worked out.
+fn dimensions_read(statements: &[CStmt], dims: &[Arc<Dimension>]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let computed = statements.iter().any(|s| {
+        s.expr.any(&mut |e| match e {
+            CExpr::Call(f, args) if f.names_a_dimension() => match args.first() {
+                // ('Dimension:Hierarchy' names the dimension before the colon.)
+                Some(CExpr::Str(d)) => {
+                    out.push(d.split(':').next().unwrap_or(d).trim().to_string());
+                    false
+                }
+                _ => true,
+            },
+            CExpr::ConsolidateChildren(ps) => {
+                out.extend(ps.iter().map(|p| dims[*p].name().to_string()));
+                false
+            }
+            _ => false,
+        })
+    });
+    (!computed).then_some(out)
+}
+
 /// Wraps the largest sub-expressions that call functions and read the
 /// elements of one position only (see `CExpr::PerElement`).
 pub(super) fn per_element(e: CExpr) -> CExpr {
@@ -2189,9 +2181,8 @@ pub(super) fn per_element(e: CExpr) -> CExpr {
         match e {
             // (An attribute read through its cube is one written as a cell.)
             CExpr::Call(..) | CExpr::Db(..) => true,
-            CExpr::Bin(Op::Concat | Op::SEq | Op::SNe | Op::SLt | Op::SGt | Op::SLe | Op::SGe, ..) => true,
+            CExpr::Bin(op, a, b) => op.takes_text() || calls(a) || calls(b),
             CExpr::Neg(x) | CExpr::Not(x) => calls(x),
-            CExpr::Bin(_, a, b) => calls(a) || calls(b),
             _ => false,
         }
     }

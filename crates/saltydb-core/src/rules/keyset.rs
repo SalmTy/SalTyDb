@@ -341,7 +341,21 @@ impl KeySet {
 
     /// All the set's cells: listed ones and those of its boxes.
     pub(crate) fn cells(&self) -> u128 {
-        self.boxes.iter().fold(self.len() as u128, |a, b| a.saturating_add(b.cells()))
+        self.box_cells().saturating_add(self.len() as u128)
+    }
+
+    /// The cells of its boxes.
+    pub(crate) fn box_cells(&self) -> u128 {
+        self.boxes.iter().fold(0u128, |a, b| a.saturating_add(b.cells()))
+    }
+
+    /// The cells of its boxes, `block` at a time, each once (see
+    /// `DenseBox::for_each_block`).
+    pub(crate) fn for_each_box_block(&self, block: usize, mut f: impl FnMut(&KeySet) -> Result<()>) -> Result<()> {
+        for (i, b) in self.boxes.iter().enumerate() {
+            b.for_each_block(&self.boxes[..i], block, &mut f)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn iter(&self) -> KeyIter<'_> {
@@ -831,9 +845,15 @@ impl Packing {
         Packing::new(top.len(), Some(&bits))
     }
 
+    /// The ones of a field of `bits` bits.
+    #[inline]
+    fn field_mask(bits: u32) -> u64 {
+        (1u64 << bits) - 1
+    }
+
     /// The largest id each position holds.
     fn tops(&self) -> Vec<ElementId> {
-        self.fields.iter().map(|&(_, bits)| ((1u64 << bits) - 1) as ElementId).collect()
+        self.fields.iter().map(|&(_, bits)| Self::field_mask(bits) as ElementId).collect()
     }
 
     /// Whether ids up to `top` per position fit.
@@ -844,7 +864,7 @@ impl Packing {
     #[inline]
     pub(crate) fn unpack(&self, k: u128, out: &mut Vec<ElementId>) {
         for &(shift, bits) in &self.fields {
-            out.push(((k >> shift) as u64 & ((1u64 << bits) - 1)) as ElementId);
+            out.push(((k >> shift) as u64 & Self::field_mask(bits)) as ElementId);
         }
     }
 
@@ -865,7 +885,7 @@ impl Packing {
         let (low, high) = (k as u64, (k >> 64) as u64);
         let mut ids = [0 as ElementId; PACKED_ARITY];
         for (slot, &(shift, bits)) in ids.iter_mut().zip(&self.fields) {
-            let mask = (1u64 << bits) - 1;
+            let mask = Self::field_mask(bits);
             *slot = if shift + bits <= 64 {
                 (low >> shift) & mask
             } else if shift >= 64 {
@@ -875,6 +895,44 @@ impl Packing {
             } as ElementId;
         }
         KeyRef::Inline(ids, self.fields.len() as u8)
+    }
+}
+
+/// The bits an id of each dimension takes (at least one), as the store
+/// packs them.
+pub(crate) fn id_bits(dims: &[Arc<crate::dimension::Dimension>]) -> Vec<u8> {
+    dims.iter().map(|d| dim_id_bits(d)).collect()
+}
+
+/// The bits an id of a dimension takes (at least one).
+pub(crate) fn dim_id_bits(d: &crate::dimension::Dimension) -> u8 {
+    (usize::BITS - d.id_capacity().saturating_sub(1).leading_zeros()).clamp(1, 32) as u8
+}
+
+/// Element ids as bits, one a test.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IdBits(Vec<u64>);
+
+impl IdBits {
+    /// The bits of these ids.
+    pub(crate) fn of(ids: impl Iterator<Item = ElementId> + Clone) -> IdBits {
+        let top = ids.clone().max().map_or(0, |m| m as usize + 1);
+        let mut bits = IdBits(vec![0u64; top.div_ceil(64)]);
+        ids.for_each(|e| bits.insert(e));
+        bits
+    }
+
+    pub(crate) fn insert(&mut self, e: ElementId) {
+        let word = e as usize / 64;
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (e % 64);
+    }
+
+    #[inline]
+    pub(crate) fn holds(&self, e: ElementId) -> bool {
+        self.0.get(e as usize / 64).is_some_and(|w| w & (1 << (e % 64)) != 0)
     }
 }
 
@@ -983,7 +1041,7 @@ fn merge_sorted(a: Vec<u128>, b: Vec<u128>) -> Vec<u128> {
 
 /// Flat addresses in the store's order, each once: flat, or packed when
 /// there are many (see `settle`).
-fn sort_dedup(arity: usize, mut flat: Vec<ElementId>) -> Keys {
+fn sort_dedup(arity: usize, flat: Vec<ElementId>) -> Keys {
     let n = flat.len() / arity;
     let strictly_sorted =
         (1..n).all(|i| key_cmp(&flat[(i - 1) * arity..i * arity], &flat[i * arity..(i + 1) * arity]) == Ordering::Less);
@@ -991,29 +1049,10 @@ fn sort_dedup(arity: usize, mut flat: Vec<ElementId>) -> Keys {
         return settle(arity, Keys::Flat(flat));
     }
     super::stats::bump(|s| s.listings_sorted += 1);
-    if arity <= 4 {
-        // Packed: position p in bits 32p.., so u128 order is the store's order.
-        let mut packed: Vec<u128> = flat
-            .chunks_exact(arity)
-            .map(|k| k.iter().enumerate().fold(0u128, |acc, (p, &e)| acc | (u128::from(e) << (32 * p))))
-            .collect();
-        packed.sort_unstable();
-        packed.dedup();
-        flat.clear();
-        for k in packed {
-            for p in 0..arity {
-                flat.push((k >> (32 * p)) as ElementId);
-            }
-        }
-        // (Duplicates gone: the room they took given back when it is much.)
-        if flat.capacity() > flat.len() + flat.len() / 4 {
-            flat.shrink_to_fit();
-        }
-        return Keys::Flat(flat);
-    }
-    // More positions: packed too where the ids listed fit 128 bits between
-    // them (each position in the bits of its largest id, a later position
-    // above the earlier ones, so the packed order is the keys'). Sorting
+    // Packed where the ids listed fit 128 bits between them (four positions
+    // or fewer always do, 32 bits each; more each in the bits of its largest
+    // id), a later position above the earlier ones, so the packed order is
+    // the keys'. Sorting
     // the addresses through an index and writing them out in order made a
     // second copy of them and compared twelve numbers a time: the 6M cells
     // of a running balance (296 MB) took 0.35 s and as much memory again.
@@ -1203,14 +1242,12 @@ mod tests {
         assert_eq!(all.iter().map(|k| k.to_vec()).collect::<Vec<_>>(), vec![vec![1, 1], vec![9, 9]]);
         assert_eq!(all.cells(), 2 + 6 + 6);
         let mut cells: Vec<Vec<ElementId>> = Vec::new();
-        for (i, b) in all.boxes().iter().enumerate() {
-            b.for_each_block(&all.boxes()[..i], 4, |block| {
-                assert!(block.len() <= 4);
-                cells.extend(block.iter().map(|k| k.to_vec()));
-                Ok(())
-            })
-            .unwrap();
-        }
+        all.for_each_box_block(4, |block| {
+            assert!(block.len() <= 4);
+            cells.extend(block.iter().map(|k| k.to_vec()));
+            Ok(())
+        })
+        .unwrap();
         // The 6 cells of one box and the other's 4 that are not in it.
         assert_eq!(cells.len(), 6 + 4);
         let mut unique = cells.clone();

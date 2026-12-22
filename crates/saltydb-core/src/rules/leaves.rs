@@ -425,11 +425,7 @@ impl Keeping {
         }
         let _timed = Timed(std::time::Instant::now());
         let Ok(dims) = model.cube_dims(cube) else { return };
-        let bits: Vec<u8> = dims
-            .iter()
-            .map(|d| (usize::BITS - d.id_capacity().saturating_sub(1).leading_zeros()).clamp(1, 32) as u8)
-            .collect();
-        let Some(packing) = Packing::new(dims.len(), Some(&bits)) else { return };
+        let Some(packing) = Packing::new(dims.len(), Some(&keyset::id_bits(&dims))) else { return };
         let mut new: Vec<(u128, f64)> = Vec::new();
         let mut kept_here = Unsettled::new(compiled);
         for (i, v) in values.iter().enumerate() {

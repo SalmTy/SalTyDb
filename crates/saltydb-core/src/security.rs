@@ -852,7 +852,7 @@ pub struct RightsTable {
     /// Per dimension of the security cube (but `}Groups`), the elements
     /// some entry is at, as bits by element id: a cell with an element at
     /// none has no entry, which is most cells of most cubes.
-    present: Vec<Vec<u64>>,
+    present: Vec<crate::rules::IdBits>,
     /// The lowest level any entry gives.
     lowest: Option<Level>,
 }
@@ -860,7 +860,7 @@ pub struct RightsTable {
 impl RightsTable {
     fn read(sec: &Cube, groups: &[ElementId]) -> RightsTable {
         let picked = sec.dimensions().len().saturating_sub(1);
-        let mut table = RightsTable { present: vec![Vec::new(); picked], ..Default::default() };
+        let mut table = RightsTable { present: vec![Default::default(); picked], ..Default::default() };
         sec.with_store(|store| {
             store.for_each_text(|k, v| {
                 if k.len() != picked + 1 || !groups.contains(&k[picked]) || v.trim().is_empty() {
@@ -878,11 +878,7 @@ impl RightsTable {
         for (key, level) in &table.levels {
             table.lowest = Some(table.lowest.map_or(*level, |l| l.min(*level)));
             for (bits, &e) in table.present.iter_mut().zip(key.iter()) {
-                let (word, bit) = (e as usize / 64, e as usize % 64);
-                if bits.len() <= word {
-                    bits.resize(word + 1, 0);
-                }
-                bits[word] |= 1 << bit;
+                bits.insert(e);
             }
         }
         table
@@ -892,11 +888,7 @@ impl RightsTable {
     /// of its elements at the security cube's dimensions (`positions`).
     #[inline]
     fn may_hold(&self, positions: &[usize], coords: &[ElementId]) -> bool {
-        self.present.iter().zip(positions).all(|(bits, p)| {
-            coords
-                .get(*p)
-                .is_some_and(|e| bits.get(*e as usize / 64).is_some_and(|w| w & (1 << (*e as usize % 64)) != 0))
-        })
+        self.present.iter().zip(positions).all(|(bits, p)| coords.get(*p).is_some_and(|e| bits.holds(*e)))
     }
 
     /// The level at an entry (`None`: there is none).

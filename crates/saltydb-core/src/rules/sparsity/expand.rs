@@ -82,18 +82,10 @@ pub(in crate::rules) fn expand_inner(
     }
     // Substituted positions take region elements; the others are checked.
     // (Membership as a bitset per checked position: one test per key.)
-    let checked: Vec<(usize, Vec<u64>)> = if check {
+    let checked: Vec<(usize, IdBits)> = if check {
         (0..arity)
             .filter(|p| !positions.contains(p))
-            .filter_map(|p| region[p].as_deref().map(|s| (p, s)))
-            .map(|(p, set)| {
-                let top = set.iter().copied().max().map_or(0, |m| m as usize + 1);
-                let mut bits = vec![0u64; top.div_ceil(64)];
-                for &e in set {
-                    bits[e as usize / 64] |= 1 << (e % 64);
-                }
-                (p, bits)
-            })
+            .filter_map(|p| region[p].as_deref().map(|s| (p, IdBits::of(s.iter().copied()))))
             .collect()
     } else {
         Vec::new()
@@ -144,13 +136,7 @@ pub(in crate::rules) fn expand_inner(
         let passing = if checked.is_empty() {
             src.len()
         } else {
-            src.iter()
-                .filter(|s| {
-                    checked
-                        .iter()
-                        .all(|(p, bits)| bits.get(s[*p] as usize / 64).is_some_and(|w| w & (1 << (s[*p] % 64)) != 0))
-                })
-                .count()
+            src.iter().filter(|s| checked.iter().all(|(p, bits)| bits.holds(s[*p]))).count()
         };
         // (As the listing below gives up: once more than the cap is made
         // with a source key still to come.)
@@ -248,10 +234,7 @@ pub(in crate::rules) fn expand_inner(
             let mut valid_seeds: Vec<usize> = Vec::new();
             for (n, s) in src.iter().enumerate() {
                 let s: &[ElementId] = &s;
-                if !checked
-                    .iter()
-                    .all(|(p, bits)| bits.get(s[*p] as usize / 64).is_some_and(|w| w & (1 << (s[*p] % 64)) != 0))
-                {
+                if !checked.iter().all(|(p, bits)| bits.holds(s[*p])) {
                     continue;
                 }
                 if let Some(holds) = filter.as_deref_mut().and_then(|f| f.holds.as_mut()) {
@@ -318,8 +301,7 @@ pub(in crate::rules) fn expand_inner(
     let mut idx = vec![0usize; options.len()];
     'keys: for s in src.iter() {
         let s: &[ElementId] = &s;
-        if !checked.iter().all(|(p, bits)| bits.get(s[*p] as usize / 64).is_some_and(|w| w & (1 << (s[*p] % 64)) != 0))
-        {
+        if !checked.iter().all(|(p, bits)| bits.holds(s[*p])) {
             continue;
         }
         k.copy_from_slice(s);
@@ -451,7 +433,7 @@ pub(in crate::rules) const EXPAND_RUNS: usize = 64;
 pub(in crate::rules) fn expand_in_runs(
     src: &KeySet,
     options: &[(usize, Arc<Vec<ElementId>>)],
-    checked: &[(usize, Vec<u64>)],
+    checked: &[(usize, IdBits)],
     combos: usize,
 ) -> Option<KeySet> {
     if !(2..=EXPAND_RUNS).contains(&combos) || src.len() < 4096 || !src.boxes().is_empty() {
@@ -483,8 +465,7 @@ pub(in crate::rules) fn expand_in_runs(
     let mut runs: Vec<Vec<u128>> = (0..placed.len()).map(|_| Vec::with_capacity(src.len())).collect();
     for k in src.iter() {
         let k: &[ElementId] = &k;
-        if !checked.iter().all(|(p, bits)| bits.get(k[*p] as usize / 64).is_some_and(|w| w & (1 << (k[*p] % 64)) != 0))
-        {
+        if !checked.iter().all(|(p, bits)| bits.holds(k[*p])) {
             continue;
         }
         let (packed, over) = packing.pack(k);

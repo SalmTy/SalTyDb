@@ -227,11 +227,7 @@ pub(super) fn nonzero_keys(
             // Not converged: give up bounding this set (and bringing a set
             // up to date).
             if !stable && delta {
-                DELTA.with(|d| {
-                    if let Some(d) = d.borrow_mut().as_mut() {
-                        d.failed = true;
-                    }
-                });
+                delta_failed();
             }
             break if stable { accumulated } else { None };
         }
@@ -317,7 +313,7 @@ pub(super) fn nonzero_keys_uncached(
     let Some(compiled) = compiled else { return Ok(Some(stored)) };
     let mut parts = vec![stored];
     let overlapping = compiled.overlapping(region);
-    let dependency = DELTA.with(|d| d.borrow().as_ref().is_some_and(|d| d.dependency));
+    let dependency = dependency_mode();
     for (n, s) in overlapping.iter().map(|i| (*i as usize, &compiled.statements[*i as usize])) {
         // When finding the cells changes reach, the statements for text
         // too: a number read from a text cell of a rule changes with what
@@ -765,7 +761,7 @@ pub(super) mod expand_tests {
             // Position 0 is checked: every other element.
             region[0] = Some(Arc::new((0..13).filter(|e| e % 2 == 0).collect()));
             let options: Vec<(usize, Arc<Vec<ElementId>>)> = vec![(1, Arc::new(vec![3, 9, 30]))];
-            let checked: Vec<(usize, Vec<u64>)> = vec![(0, vec![0b1_0101_0101_0101])];
+            let checked: Vec<(usize, IdBits)> = vec![(0, IdBits::of((0..13).filter(|e| e % 2 == 0)))];
             let runs = expand_in_runs(&src, &options, &checked, 3).expect("in runs");
             let mut plain = Vec::new();
             for k in src.iter().filter(|k| k[0] % 2 == 0) {

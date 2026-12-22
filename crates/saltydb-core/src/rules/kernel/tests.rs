@@ -141,7 +141,7 @@ fn the_cells_of_a_chain_are_kept_when_the_others_are_too_many() {
     // Kept by addresses packed into 64 bits (the cube's ids fit them).
     let model = db.model();
     let (packed, wide) = model.cube("Stock").unwrap().with_kernel_cells(|slot| {
-        let kept = slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).unwrap();
+        let kept = slot.as_ref().unwrap();
         let count = |f: fn(&CellMap<f64>) -> usize| kept.chain.0.iter().map(|m| f(&m.read())).sum::<usize>();
         (count(|m| m.packed.len()), count(|m| m.wide.len()))
     });

@@ -19,8 +19,8 @@
 mod keyset;
 pub mod parser;
 
-pub(crate) use keyset::KeySet;
 pub(crate) use keyset::Packing;
+pub(crate) use keyset::{IdBits, KeySet};
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -175,7 +175,7 @@ pub mod stats {
     }
 
     pub(super) fn tracing() -> bool {
-        crate::diagnostics::rule_trace()
+        crate::diagnostics::on(crate::diagnostics::Switch::RuleTrace)
     }
 
     /// With `SALTYDB_RULE_TRACE` set, prints the counters every 100k rule
@@ -228,6 +228,51 @@ struct Scratch {
     /// version; `None`: its reads are not remembered. The same for as long
     /// as the evaluation lasts: the data does not change under it.
     snapshot_keys: Vec<(u64, u64, Option<u64>)>,
+}
+
+impl Scratch {
+    /// Keeps a cell's value (and whether a rule gave it) for the cells of
+    /// the evaluation that read it next, the older generation let go when
+    /// the newer is full.
+    fn keep_cell(&mut self, address: usize, coords: &[ElementId], v: f64, ruled: bool) {
+        if self.cells_len >= MEMO_CELLS {
+            self.cells.swap(0, 1);
+            self.cells[0].clear();
+            self.cells_len = 0;
+        }
+        self.cells[0].entry(address).or_default().insert(kernel::MemoKey::of(coords), (v, ruled));
+        self.cells_len += 1;
+    }
+}
+
+/// Changes what this thread's evaluation has worked out (see `SCRATCH`).
+fn scratch_mut<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
+    let out = SCRATCH.with(|s| f(&mut s.borrow_mut()));
+    SCRATCH_USED.with(|u| u.set(true));
+    out
+}
+
+/// Calls `f` with every combination of `n` indexes, the one at `d` below
+/// `len(d)`, the first turning fastest (once, all at 0, where there are
+/// none or one has nothing to turn through); stops at the first error.
+#[inline]
+pub(super) fn for_each_combination<E>(
+    n: usize,
+    len: impl Fn(usize) -> usize,
+    mut f: impl FnMut(&[usize]) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut idx: smallvec::SmallVec<[usize; 16]> = smallvec::smallvec![0; n];
+    'combos: loop {
+        f(&idx)?;
+        for d in 0..n {
+            idx[d] += 1;
+            if idx[d] < len(d) {
+                continue 'combos;
+            }
+            idx[d] = 0;
+        }
+        return Ok(());
+    }
 }
 
 /// Ids of per-element expressions (unique per compilation).
@@ -443,8 +488,8 @@ pub mod tuning {
 }
 
 mod kernel;
-pub(crate) use kernel::kept_cells_bytes;
 pub use kernel::kernel_kept_cells;
+pub(crate) use kernel::{kept_cells_bytes, KeptCells};
 
 mod leaves;
 use kernel::*;

@@ -57,12 +57,40 @@ pub(in crate::rules) fn delta_mode() -> bool {
 }
 
 /// Ends delta mode when dropped (errors included).
-pub(in crate::rules) struct DeltaGuard;
+struct DeltaGuard;
 
 impl Drop for DeltaGuard {
     fn drop(&mut self) {
         DELTA.with(|d| *d.borrow_mut() = None);
     }
+}
+
+/// What `f` gives in delta mode over the cells `added` (see `Delta`), and
+/// whether a set it asked for could not be told so (`Delta::failed`).
+pub(in crate::rules) fn in_delta<T>(
+    added: FxHashMap<usize, Arc<KeySet>>,
+    dependency: bool,
+    f: impl FnOnce() -> T,
+) -> (T, bool) {
+    DELTA.with(|d| *d.borrow_mut() = Some(Delta { added, sets: FxHashMap::default(), failed: false, dependency }));
+    let _guard = DeltaGuard;
+    let out = f();
+    (out, DELTA.with(|d| d.borrow().as_ref().is_none_or(|d| d.failed)))
+}
+
+/// Notes that a set asked for in delta mode could not be told so.
+pub(in crate::rules) fn delta_failed() {
+    DELTA.with(|d| {
+        if let Some(d) = d.borrow_mut().as_mut() {
+            d.failed = true;
+        }
+    });
+}
+
+/// Whether delta mode follows every cell the statements read (see
+/// `Delta::dependency`).
+pub(in crate::rules) fn dependency_mode() -> bool {
+    DELTA.with(|d| d.borrow().as_ref().is_some_and(|d| d.dependency))
 }
 
 /// The cube and every cube its rules lead to, with the data versions this
@@ -149,13 +177,8 @@ pub(in crate::rules) fn updated_set(
     let out = if added.is_empty() {
         keys
     } else {
-        DELTA.with(|d| {
-            *d.borrow_mut() = Some(Delta { added, sets: FxHashMap::default(), failed: false, dependency: false })
-        });
-        let guard = DeltaGuard;
-        let more = nonzero_keys(model, cube, compiled, dims, region, 0, key.dense)?;
-        let failed = DELTA.with(|d| d.borrow().as_ref().is_none_or(|d| d.failed));
-        drop(guard);
+        let (more, failed) = in_delta(added, false, || nonzero_keys(model, cube, compiled, dims, region, 0, key.dense));
+        let more = more?;
         match more {
             Some(more) if !failed => {
                 if more.is_empty() {
@@ -292,11 +315,11 @@ impl KeptSets {
         Some(set.clone())
     }
 
+    /// Bytes of the sets kept.
     pub(in crate::rules) fn bytes(&self) -> usize {
         self.bytes
     }
 
-    #[cfg(test)]
     pub(in crate::rules) fn len(&self) -> usize {
         self.sets.len()
     }
@@ -307,31 +330,52 @@ impl KeptSets {
         }
     }
 
+    /// Keeps a set (in place of one kept under its key), as used now.
+    fn put(&mut self, key: NzKey, set: Option<Arc<KeySet>>) {
+        self.remove(&key);
+        let used = stamp(&mut self.clock);
+        self.bytes += set.as_ref().map_or(0, |k| k.bytes());
+        self.sets.insert(key, (set, used));
+    }
+
+    /// Keeps the sets `keep` holds to, the others let go.
+    fn retain(&mut self, mut keep: impl FnMut(&NzKey, &Option<Arc<KeySet>>) -> bool) {
+        self.sets.retain(|k, (set, _)| keep(k, set));
+        self.bytes = self.sets.values().filter_map(|(set, _)| set.as_ref()).map(|k| k.bytes()).sum();
+    }
+
+    /// The keys of the sets `which` takes, those asked for longest ago
+    /// first.
+    fn by_use(&self, mut which: impl FnMut(&NzKey, &Option<Arc<KeySet>>) -> bool) -> Vec<NzKey> {
+        let mut by_use: Vec<(u64, NzKey)> = self
+            .sets
+            .iter()
+            .filter(|(k, (set, _))| which(k, set))
+            .map(|(k, (_, used))| (used.load(Ordering::Relaxed), k.clone()))
+            .collect();
+        by_use.sort_unstable_by_key(|(used, _)| *used);
+        by_use.into_iter().map(|(_, k)| k).collect()
+    }
+
     /// Keeps a set: with it there are `most` sets at most, of `budget`
     /// bytes together.
     pub(in crate::rules) fn insert(&mut self, key: NzKey, set: Option<Arc<KeySet>>, most: usize, budget: usize) {
         self.remove(&key);
         let more = set.as_ref().map_or(0, |k| k.bytes());
         if self.sets.len() >= most || self.bytes + more > budget {
-            let mut by_use: Vec<(u64, NzKey)> =
-                self.sets.iter().map(|(k, (_, used))| (used.load(Ordering::Relaxed), k.clone())).collect();
-            by_use.sort_unstable_by_key(|(used, _)| *used);
             // (Room for a quarter more of either before the next sort.)
-            for (_, k) in by_use {
+            for k in self.by_use(|_, _| true) {
                 if self.sets.len() < most - most / 4 && self.bytes + more <= budget - budget / 4 {
                     break;
                 }
                 self.remove(&k);
             }
         }
-        let used = stamp(&mut self.clock);
-        self.bytes += more;
-        self.sets.insert(key, (set, used));
+        self.put(key, set);
     }
 
     pub(super) fn forget(&mut self, cubes: &FxHashSet<usize>) {
-        self.sets.retain(|k, _| !cubes.contains(&k.cube));
-        self.bytes = self.sets.values().filter_map(|(set, _)| set.as_ref()).map(|k| k.bytes()).sum();
+        self.retain(|k, _| !cubes.contains(&k.cube));
     }
 }
 
@@ -362,8 +406,7 @@ pub(crate) fn forget_cubes(cubes: &FxHashSet<usize>) {
     }
     {
         let mut cache = NZ_CACHE.write();
-        cache.sets.retain(|k, _| !cubes.contains(&k.cube));
-        cache.bytes = cache.sets.values().filter_map(|(set, _)| set.as_ref()).map(|k| k.bytes()).sum();
+        cache.sets.forget(cubes);
         cache.stamps.retain(|k, _| !cubes.contains(&k.0));
         cache.wide.retain(|cube, _| !cubes.contains(cube));
     }
@@ -387,13 +430,8 @@ pub(in crate::rules) const NZ_VERSIONS_KEPT: usize = 2;
 /// The memoized non-zero sets.
 #[derive(Default)]
 pub(in crate::rules) struct NzCache {
-    /// Each set with when it was last asked for (`clock` then).
-    sets: FxHashMap<NzKey, (Option<Arc<KeySet>>, AtomicU64)>,
-    /// Moved as sets are kept (see `stamp`); a set asked for takes it.
-    clock: u64,
-    /// The bytes of the sets, kept as they come and go (summed over all of
-    /// them at every insert before).
-    bytes: usize,
+    /// The sets, each with when it was last asked for.
+    sets: KeptSets,
     /// The versions (stamps) each set is kept for, oldest first, by cube,
     /// structure, region and `dense`.
     pub(in crate::rules) stamps: FxHashMap<(usize, u64, u64, bool), Vec<u64>>,
@@ -427,32 +465,18 @@ pub(in crate::rules) const NZ_WIDE_TESTS: usize = 1 << 16;
 pub(in crate::rules) const NZ_WIDE_SHARE: f64 = 1.0 / 64.0;
 
 impl NzCache {
-    /// A kept set, which counts as used now.
-    /// (Under the cache's read lock: the clock is not moved, the set's
-    /// stamp is set to it, and written only when it was older. Moved for
-    /// every set asked for, the clock was one more write every reader of
-    /// the process made to one place.)
+    /// A kept set, which counts as used now (see `KeptSets::get`).
     pub(in crate::rules) fn get(&self, key: &NzKey) -> Option<Option<Arc<KeySet>>> {
-        let (set, used) = self.sets.get(key)?;
-        if used.load(Ordering::Relaxed) != self.clock {
-            used.store(self.clock, Ordering::Relaxed);
-        }
-        Some(set.clone())
+        self.sets.get(key)
     }
 
     /// Bytes of the sets kept.
     pub(in crate::rules) fn bytes(&self) -> usize {
-        self.bytes
+        self.sets.bytes()
     }
 
     pub(in crate::rules) fn len(&self) -> usize {
         self.sets.len()
-    }
-
-    fn remove(&mut self, key: &NzKey) {
-        if let Some((Some(gone), _)) = self.sets.remove(key) {
-            self.bytes -= gone.bytes();
-        }
     }
 
     /// Lets go of `keys`, kept for versions of the cube, structure, region
@@ -463,13 +487,15 @@ impl NzCache {
         let held: Vec<NzKey> = stamps
             .iter()
             .map(|&stamp| NzKey { cube: slot.0, generation: slot.1, stamp, region: slot.2, dense: slot.3 })
-            .filter(|k| self.sets.get(k).is_some_and(|(set, _)| set.as_ref().is_some_and(|s| Arc::ptr_eq(s, keys))))
+            .filter(|k| {
+                self.sets.sets.get(k).is_some_and(|(set, _)| set.as_ref().is_some_and(|s| Arc::ptr_eq(s, keys)))
+            })
             .collect();
         if held.is_empty() || Arc::strong_count(keys) != held.len() + 1 {
             return;
         }
         for k in &held {
-            self.remove(k);
+            self.sets.remove(k);
         }
         if let Some(stamps) = self.stamps.get_mut(&slot) {
             stamps.retain(|s| !held.iter().any(|k| k.stamp == *s));
@@ -557,13 +583,12 @@ impl NzCache {
             // query over a ledger reading sales made 10,000 small sets and
             // had the three of a million cells it needs under each of its
             // measures listed again each time, 0.3 to 0.7 s apiece.)
-            self.sets.retain(|_, (set, _)| set.as_ref().is_some_and(|keys| keys.len() >= NZ_CACHE_LARGE));
+            self.sets.retain(|_, set| set.as_ref().is_some_and(|keys| keys.len() >= NZ_CACHE_LARGE));
             if self.sets.len() >= NZ_CACHE_ENTRIES / 2 {
-                self.sets.clear();
+                self.sets.retain(|_, _| false);
             }
-            self.bytes = self.sets.values().filter_map(|(set, _)| set.as_ref()).map(|k| k.bytes()).sum();
             self.stamps.clear();
-            for k in self.sets.keys() {
+            for k in self.sets.sets.keys() {
                 self.stamps.entry((k.cube, k.generation, k.region, k.dense)).or_default().push(k.stamp);
             }
         }
@@ -572,31 +597,21 @@ impl NzCache {
             stamps.push(key.stamp);
             if stamps.len() > NZ_VERSIONS_KEPT {
                 let oldest = stamps.remove(0);
-                self.remove(&NzKey { stamp: oldest, ..key.clone() });
+                self.sets.remove(&NzKey { stamp: oldest, ..key.clone() });
             }
         }
-        self.remove(&key);
-        let used = stamp(&mut self.clock);
-        self.bytes += set.as_ref().map_or(0, |k| k.bytes());
-        self.sets.insert(key.clone(), (set, used));
+        self.sets.put(key.clone(), set);
         // Within a budget of memory: past it, others go until a quarter of
         // it is free, those asked for longest ago first (in the order of
         // the map before, which let go of the set a query was reading for
         // one nothing had asked for since). (A sales query over every
         // scenario left 632 MB of sets.)
-        if self.bytes > budget {
-            let mut others: Vec<(u64, NzKey)> = self
-                .sets
-                .iter()
-                .filter(|(k, (set, _))| **k != key && set.is_some())
-                .map(|(k, (_, used))| (used.load(Ordering::Relaxed), k.clone()))
-                .collect();
-            others.sort_unstable_by_key(|(used, _)| *used);
-            for (_, k) in others {
-                if self.bytes <= budget / 4 * 3 {
+        if self.sets.bytes() > budget {
+            for k in self.sets.by_use(|k, set| *k != key && set.is_some()) {
+                if self.sets.bytes() <= budget / 4 * 3 {
                     break;
                 }
-                self.remove(&k);
+                self.sets.remove(&k);
             }
         }
     }

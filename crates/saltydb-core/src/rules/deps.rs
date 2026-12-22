@@ -22,24 +22,42 @@ pub(super) struct Reach {
 }
 
 /// A model, cube and rules: what `REACH` and `STRUCTURES` are kept by.
-pub(super) type RulesKey = (u64, usize, u64);
+type RulesKey = (u64, usize, u64);
+
+type Memo<K, V> = std::thread::LocalKey<std::cell::RefCell<FxHashMap<K, V>>>;
 
 thread_local! {
     /// What rules lead to, per model generation (`None`: a cube name is
     /// computed, so any cube may be read).
-    pub(super) static REACH: std::cell::RefCell<FxHashMap<RulesKey, Option<Arc<Reach>>>> = std::cell::RefCell::new(FxHashMap::default());
+    static REACH: std::cell::RefCell<FxHashMap<RulesKey, Option<Arc<Reach>>>> = std::cell::RefCell::new(FxHashMap::default());
     /// `rules_structure` per model generation.
-    pub(super) static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, u64>> = std::cell::RefCell::new(FxHashMap::default());
+    static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, u64>> = std::cell::RefCell::new(FxHashMap::default());
     /// Whether rules of the model may read the clock, for rules that may
     /// read any cube (see `any_clock`), per model generation.
     static ANY_CLOCK: std::cell::RefCell<FxHashMap<RulesKey, bool>> = std::cell::RefCell::new(FxHashMap::default());
 }
 
-/// Entries kept in `REACH` and `STRUCTURES` (older generations pile up).
-pub(super) const REACH_ENTRIES: usize = 4096;
+/// Entries kept in each of those (older generations pile up).
+const REACH_ENTRIES: usize = 4096;
 
-pub(super) fn rules_key(model: &Model, cube: &Cube) -> RulesKey {
+fn rules_key(model: &Model, cube: &Cube) -> RulesKey {
     (model.generation, cube.instance() as usize, model.cube_rules(cube).map_or(0, |r| r.id))
+}
+
+/// What `work` gives, kept in `table` under `key` (on this thread).
+fn memo<K: std::hash::Hash + Eq, V: Clone>(table: &'static Memo<K, V>, key: K, work: impl FnOnce() -> V) -> V {
+    if let Some(hit) = table.with(|m| m.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let found = work();
+    table.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= REACH_ENTRIES {
+            m.clear();
+        }
+        m.insert(key, found.clone());
+    });
+    found
 }
 
 /// The leaf cells of a region that rules can make non-zero (stored cells
@@ -229,7 +247,7 @@ pub fn nonempty_leaves(
     let dims = model.cube_dimensions(cube)?;
     let region: Region = region.iter().map(|s| Some(Arc::new(s.clone()))).collect();
     let Some(keys) = nonzero_keys(model, cube, Some(c), &dims, &region, 0, true)? else { return Ok(false) };
-    if keys.boxes().iter().fold(0u128, |a, b| a.saturating_add(b.cells())) > DENSE_CELLS {
+    if keys.box_cells() > DENSE_CELLS {
         return Ok(false);
     }
     // Strings rules give: where the cells their statements read hold values.
@@ -252,7 +270,7 @@ pub fn nonempty_leaves(
             Some(k) => texts.push(k),
             None => {
                 let k = enumerate(&sub, s.line)?;
-                if k.boxes().iter().fold(0u128, |a, b| a.saturating_add(b.cells())) > DENSE_CELLS {
+                if k.box_cells() > DENSE_CELLS {
                     return Ok(false);
                 }
                 texts.push(k);
@@ -263,9 +281,7 @@ pub fn nonempty_leaves(
         if !k.flat().is_empty() {
             each(&k.flat())?;
         }
-        for (i, b) in k.boxes().iter().enumerate() {
-            b.for_each_block(&k.boxes()[..i], 1 << 16, |cells| each(&cells.flat()))?;
-        }
+        k.for_each_box_block(1 << 16, |cells| each(&cells.flat()))?;
     }
     Ok(true)
 }
@@ -312,11 +328,8 @@ pub fn cache_report(model: &Model) -> String {
         CONSOLIDATED_KEPT.sum(|m| m.len())
     );
     for cube in model.cubes() {
-        let kept = cube.with_kernel_cells(|slot| {
-            slot.as_ref()
-                .and_then(|c| c.downcast_ref::<Arc<KeptCells>>())
-                .map_or(0, |k| k.len.load(std::sync::atomic::Ordering::Relaxed))
-        });
+        let kept = cube
+            .with_kernel_cells(|slot| slot.as_ref().map_or(0, |k| k.len.load(std::sync::atomic::Ordering::Relaxed)));
         let (leaves, values) = cube.slice_cache().lock().held();
         let totals = cube.rule_cache_len();
         let rule_leaves = super::kept_leaves(cube);
@@ -341,11 +354,7 @@ pub fn direct_dependencies(model: &Model, cube: &Cube) -> Option<Vec<String>> {
 /// The cubes and dimensions the values of a cube's rules depend on, through
 /// the rules of every cube they read (`None`: any cube).
 pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<Arc<Reach>> {
-    let key = rules_key(model, cube);
-    if let Some(hit) = REACH.with(|m| m.borrow().get(&key).cloned()) {
-        return hit;
-    }
-    let found = (|| {
+    memo(&REACH, rules_key(model, cube), || {
         let mut cubes: Vec<String> = Vec::new();
         let mut cell_conditions = compiled.cell_conditions;
         let mut clock = compiled.clock;
@@ -386,15 +395,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
             cubes.push(name);
         }
         Some(Arc::new(Reach { cubes, cell_conditions, clock, dims }))
-    })();
-    REACH.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= REACH_ENTRIES {
-            m.clear();
-        }
-        m.insert(key, found.clone());
-    });
-    found
+    })
 }
 
 /// Changes whenever the structure rules results depend on changes: the
@@ -402,11 +403,11 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
 /// dimensions those rules name, and the rules of those cubes. Falls back to
 /// the model generation when rules compute cube or dimension names.
 pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
-    let key = rules_key(model, cube);
-    if let Some(hit) = STRUCTURES.with(|m| m.borrow().get(&key).copied()) {
-        return hit;
-    }
-    let structure = (|| {
+    memo(&STRUCTURES, rules_key(model, cube), || structure_of(model, cube, compiled))
+}
+
+fn structure_of(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
+    (|| {
         let reach = reach(model, cube, compiled)?;
         let dims_read = reach.dims.as_ref()?;
         let mut parts: Vec<u64> = Vec::new();
@@ -432,15 +433,7 @@ pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -
         }
         Some(parts.iter().fold(0x7a11_57c0_u64, |acc, x| acc.wrapping_mul(1_000_003).wrapping_add(*x)))
     })()
-    .unwrap_or(model.generation ^ GENERATION_DOMAIN);
-    STRUCTURES.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= REACH_ENTRIES {
-            m.clear();
-        }
-        m.insert(key, structure);
-    });
-    structure
+    .unwrap_or(model.generation ^ GENERATION_DOMAIN)
 }
 
 /// The data versions this thread reads of the cubes a cube's rules lead to
@@ -466,19 +459,9 @@ const MISSING_CUBE: u64 = crate::cube::PRIVATE_VERSIONS_FROM - 1;
 /// name too. (By the text, not compiled: rules of every cube were compiled
 /// for it otherwise.)
 fn any_clock(model: &Model, cube: &Cube) -> bool {
-    let key = rules_key(model, cube);
-    if let Some(hit) = ANY_CLOCK.with(|m| m.borrow().get(&key).copied()) {
-        return hit;
-    }
-    let found = model.rules.values().any(|r| names_the_clock(&r.text));
-    ANY_CLOCK.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= REACH_ENTRIES {
-            m.clear();
-        }
-        m.insert(key, found);
-    });
-    found
+    // (By the cube too: the generation is a database's own count, and two
+    // databases on one thread may be at the same one.)
+    memo(&ANY_CLOCK, rules_key(model, cube), || model.rules.values().any(|r| names_the_clock(&r.text)))
 }
 
 /// Whether a text calls `NOW`, `TODAY` or `TIME` (in any case, a word
@@ -571,11 +554,18 @@ pub(super) fn mix_version(stamp: u64, version: u64) -> u64 {
 pub(crate) fn applies_stamp(model: &Model, cube: &Cube) -> Option<u64> {
     let compiled = model.compiled_rules(cube);
     let Some(rules) = compiled.as_deref().and_then(|r| r.as_ref().ok()) else { return Some(0) };
-    if reach(model, cube, rules)?.clock {
-        return None;
-    }
-    let stamp = dependency_stamp(model, cube, rules);
-    cacheable(stamp).then(|| mix_version(rules_structure(model, cube, rules), stamp))
+    // (A cube name worked out: what is read is not known. Rules that read
+    // the clock have no stamp to be kept by: see `dependency_stamp`.)
+    reach(model, cube, rules)?;
+    rules_stamp(model, cube, rules)
+}
+
+/// What the results of a cube's rules are kept by: the data they read
+/// (`dependency_stamp`) and the structure they depend on
+/// (`rules_structure`). `None` where data they read changes unseen.
+pub(super) fn rules_stamp(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<u64> {
+    let stamp = dependency_stamp(model, cube, compiled);
+    cacheable(stamp).then(|| mix_version(rules_structure(model, cube, compiled), stamp))
 }
 
 #[cfg(test)]

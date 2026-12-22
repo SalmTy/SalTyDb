@@ -112,7 +112,7 @@ pub struct Cube {
     /// What the last rule kernel over this cube worked out, for the next
     /// (the rule engine's; see `rules::KeptCells`). Kept with the cube: it
     /// goes when the cube does.
-    kernel_cells: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    kernel_cells: Mutex<Option<Arc<crate::rules::KeptCells>>>,
     /// `kernel_cells` holds something: the next write lets it go (it is
     /// of a version of the cube no later reader asks for; memory audit 8:
     /// an idle cube kept its last query's cells for good).
@@ -1041,7 +1041,7 @@ impl Cube {
 
     /// What rule kernels left with the cube (see `kernel_cells`), to read
     /// or change under its lock.
-    pub(crate) fn with_kernel_cells<R>(&self, f: impl FnOnce(&mut Option<Box<dyn std::any::Any + Send>>) -> R) -> R {
+    pub(crate) fn with_kernel_cells<R>(&self, f: impl FnOnce(&mut Option<Arc<crate::rules::KeptCells>>) -> R) -> R {
         let mut slot = self.kernel_cells.lock();
         let out = f(&mut slot);
         if slot.is_some() {

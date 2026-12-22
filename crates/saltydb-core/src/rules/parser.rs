@@ -61,6 +61,45 @@ pub enum Op {
     Pow,
 }
 
+impl Op {
+    /// Whether it takes text (concatenation and the text comparisons);
+    /// the others take numbers.
+    pub fn takes_text(self) -> bool {
+        matches!(self, Op::Concat | Op::SEq | Op::SNe | Op::SLt | Op::SGt | Op::SLe | Op::SGe)
+    }
+
+    /// How it is written.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Op::Concat => "|",
+            Op::SEq => "@=",
+            Op::SNe => "@<>",
+            Op::SLt => "@<",
+            Op::SGt => "@>",
+            Op::SLe => "@<=",
+            Op::SGe => "@>=",
+            Op::Or => "%",
+            Op::And => "&",
+            Op::Eq => "=",
+            Op::Ne => "<>",
+            Op::Lt => "<",
+            Op::Gt => ">",
+            Op::Le => "<=",
+            Op::Ge => ">=",
+            Op::Add => "+",
+            Op::Sub => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+            Op::SafeDiv => "\\",
+            Op::Pow => "^",
+        }
+    }
+}
+
+/// The comparisons, as `cmp` reads them.
+const COMPARISONS: [Op; 12] =
+    [Op::Eq, Op::Ne, Op::Lt, Op::Gt, Op::Le, Op::Ge, Op::SEq, Op::SNe, Op::SLt, Op::SGt, Op::SLe, Op::SGe];
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RExpr {
     Num(f64),
@@ -112,10 +151,10 @@ const SYMS: &[&str] = &[
     "+", "-", "*", "/", "\\", "^", "&", "|", "%", "~", "<", ">",
 ];
 
-/// The tokens of a rules text as they are read. Past `FEEDERS` at the
-/// start of a statement nothing is kept: the parser stops there and so do
-/// the comparisons of rules texts, but the rest is still read, so a
-/// feeders section that does not lex still fails the text.
+/// The tokens of a rules text as they are read. From `FEEDERS` at the
+/// start of a statement on nothing is kept: the rules end there, but the
+/// rest is still read, so a feeders section that does not lex still fails
+/// the text.
 struct Tokens {
     t: Vec<(usize, Tok)>,
     at_start: bool,
@@ -129,7 +168,9 @@ impl Tokens {
         }
         self.feeders = self.at_start && matches!(&tok, Tok::Ident(w) if w.eq_ignore_ascii_case("FEEDERS"));
         self.at_start = matches!(tok, Tok::Sym(";"));
-        self.t.push((line, tok));
+        if !self.feeders {
+            self.t.push((line, tok));
+        }
     }
 }
 
@@ -315,9 +356,6 @@ impl P {
                 self.expect(";")?;
                 continue;
             }
-            if self.is_word("FEEDERS") {
-                break; // feeders are not needed: ignore the rest
-            }
             let line = self.line();
             let area = self.elem_list(true)?;
             self.expect("=")?;
@@ -496,24 +534,8 @@ impl P {
     fn cmp(&mut self) -> std::result::Result<RExpr, RuleError> {
         let e = self.concat()?;
         let mut h = self.height;
-        let op = match self.peek() {
-            Some(Tok::Sym(s)) => match *s {
-                "=" => Op::Eq,
-                "<>" => Op::Ne,
-                "<" => Op::Lt,
-                ">" => Op::Gt,
-                "<=" => Op::Le,
-                ">=" => Op::Ge,
-                "@=" => Op::SEq,
-                "@<>" => Op::SNe,
-                "@<" => Op::SLt,
-                "@>" => Op::SGt,
-                "@<=" => Op::SLe,
-                "@>=" => Op::SGe,
-                _ => return Ok(e),
-            },
-            _ => return Ok(e),
-        };
+        let Some(Tok::Sym(s)) = self.peek() else { return Ok(e) };
+        let Some(op) = COMPARISONS.into_iter().find(|op| op.symbol() == *s) else { return Ok(e) };
         self.i += 1;
         Ok(RExpr::Bin(op, Box::new(e), Box::new(self.right(&mut h, Self::concat)?)))
     }
@@ -669,15 +691,7 @@ fn source(src: &str) -> std::borrow::Cow<'_, str> {
 /// reads the text as written, a rule file's header line included.)
 pub fn same_calculation(a: &str, b: &str) -> bool {
     fn calculation(src: &str) -> Option<(Vec<(usize, Tok)>, bool)> {
-        let mut t = lex(&source(src)).ok()?;
-        let mut at_start = true;
-        let end = t.iter().position(|(_, tok)| {
-            let feeders = at_start && matches!(tok, Tok::Ident(w) if w.eq_ignore_ascii_case("FEEDERS"));
-            at_start = matches!(tok, Tok::Sym(";"));
-            feeders
-        });
-        t.truncate(end.unwrap_or(t.len()));
-        Some((t, declares_undefvals(src)))
+        Some((lex(&source(src)).ok()?, declares_undefvals(src)))
     }
     matches!((calculation(a), calculation(b)), (Some(a), Some(b)) if a == b)
 }
@@ -688,7 +702,6 @@ pub fn declares_undefvals(src: &str) -> bool {
     let mut at_start = true;
     for (_, tok) in &t {
         match tok {
-            Tok::Ident(w) if at_start && w.eq_ignore_ascii_case("FEEDERS") => return false,
             Tok::Ident(w) if at_start && w.eq_ignore_ascii_case("UNDEFVALS") => return true,
             Tok::Sym(";") => {
                 at_start = true;
@@ -713,8 +726,7 @@ mod tests {
         let feeders: String = (0..1000).map(|i| format!("['a{i}'] => ['b{i}'];\n")).collect();
         let text = format!("SKIPCHECK;\n['a'] = N: ['b'] * 2;\nFEEDERS;\n{feeders}");
         let t = lex(&text).unwrap();
-        assert_eq!(t.len(), 15, "{:?}", t.last());
-        assert!(matches!(&t[14].1, Tok::Ident(w) if w == "FEEDERS"));
+        assert_eq!(t.len(), 14, "{:?}", t.last());
         assert_eq!(parse(&text).unwrap().len(), 1);
         // A word FEEDERS inside a statement is not the section.
         assert!(lex("['a'] = FEEDERS + 1;").unwrap().len() > 6);
