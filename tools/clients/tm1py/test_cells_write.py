@@ -29,13 +29,6 @@ from test_cells_cubes import (  # noqa: F401
     refused,
 )
 
-GAP_CELLSET_UPDATE = (
-    "server gap: POST Cellsets('id')/tm1.Update with {\"BeginOrdinal\":0,\"Value\":\"RP30\","
-    "\"ReferenceCell@odata.bind\":[...],\"ReferenceCube@odata.bind\":\"Cubes('Skarrow')\"} is answered 404 "
-    "\"'tm1.Update' is not a property or action of Cellset.\"; TM1py spreads against a reference and clears "
-    "that way (CellService.relative_proportional_spread, clear_spread, _post_against_cellset)"
-)
-
 GAP_LOGGING_DEFAULT = (
     "difference, small: the LOGGING property of a new cube in }CubeProperties reads \"\" (TM1 logs a new "
     "cube's changes unless told not to; its value there was not read from a reference server in this work), "
@@ -237,7 +230,6 @@ def test_write_values_clears_a_consolidation(model):
     assert tm1.cells.get_value(CUBE, "Brin Total,Tarv All,Glem Units") == 11
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_CELLSET_UPDATE)
 def test_relative_proportional_spread(model):
     tm1 = model
     # 30 over Rate of Brin Total at Tarv Y, in the proportions of Units at Tarv X (5 : 7 : 0).
@@ -247,7 +239,6 @@ def test_relative_proportional_spread(model):
     assert leaves(tm1) == changed(A_Y_Rate=12.5, B_Y_Rate=17.5)
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_CELLSET_UPDATE)
 def test_clear_spread(model):
     tm1 = model
     target = [member(ROWS, "Brin Total"), member(COLS, "Tarv X"), member(MEASURES, "Glem Units")]

@@ -33,14 +33,6 @@ VIEW_MDX = (
 NATIVE_VALUES = [5, 1.5, 7, None, 12, 1.5]
 MDX_VALUES = [5, 23]
 
-GAP_FILTER_ISOF = (
-    "server gap: $filter with isof() is answered 400 \"Function isof unknown or currently not supported!\"; "
-    "TM1py looks for the native views that use a subset with "
-    "Cubes?$expand=PrivateViews($filter=isof(tm1.NativeView) and ...),Views(...) "
-    "(ViewService.search_subset_in_native_views)"
-)
-
-
 def native_view(name=NATIVE):
     view = NativeView(CUBE, name, suppress_empty_columns=False, suppress_empty_rows=False)
     view.add_row(ROWS, subset=AnonymousSubset(ROWS, ROWS, elements=["Brin A", "Brin B", "Brin Total"]))
@@ -319,7 +311,6 @@ def test_views_are_deleted(views):
     assert tm1.cells.get_value(CUBE, "Brin Total,Tarv All,Glem Units") == 23
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_FILTER_ISOF)
 def test_the_native_views_that_use_a_subset_are_found(views):
     tm1 = views
     assert tm1.views.search_subset_in_native_views(dimension_name=ROWS, subset_name="Skar Missing", cube_name=CUBE) == ([], [])

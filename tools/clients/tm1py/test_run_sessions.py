@@ -59,11 +59,6 @@ def test_the_sessions_are_listed_with_their_users_and_threads(tm1, server):
     assert theirs not in [session["ID"] for session in tm1.sessions.get_all(include_threads=False)]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the Context of a session stays empty: what the client names itself in the TM1-SessionContext header "
-    "(TM1py sends 'TM1py', or the session_context it is given) is not kept",
-)
 def test_a_session_shows_what_the_client_calls_itself(tm1, server):
     named = connect(server, session_context="Kervish Desk")
     try:

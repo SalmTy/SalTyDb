@@ -269,11 +269,6 @@ def test_the_chores_that_run_a_process_are_found(tm1):
     assert tm1.chores.search_for_process_name("Snarfle No Such") == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="the $filter function isof() is refused (400 'Function isof unknown or currently not supported!')",
-)
 def test_the_chores_that_pass_a_value_are_found(tm1):
     tm1.chores.create(nightly())
     assert [chore.name for chore in tm1.chores.search_for_parameter_value("wibble")] == [NIGHTLY]

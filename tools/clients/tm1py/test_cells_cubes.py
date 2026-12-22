@@ -261,6 +261,17 @@ def test_the_measure_dimension_is_the_last_one(model):
     assert model.cubes.get_measure_dimension(CUBE) == MEASURES
 
 
+def test_a_cube_is_told_its_measures_and_time_dimension(model):
+    tm1 = model
+    assert tm1.cubes.set_measure_dimension(CUBE, COLS).ok
+    assert tm1.cubes.get_measure_dimension(CUBE) == COLS
+    assert tm1.cubes.set_time_dimension(CUBE, ROWS).ok
+    assert tm1.cubes.get_time_dimension(CUBE) == ROWS
+    assert tm1.cubes.get_measure_dimension(CUBE) == COLS
+    assert tm1.cubes.set_measure_dimension(CUBE, MEASURES).ok
+    assert tm1.cubes.get_measure_dimension(CUBE) == MEASURES
+
+
 def test_the_cubes_that_use_a_dimension_are_found(model):
     tm1 = model
     assert tm1.cubes.search_for_dimension(ROWS, skip_control_cubes=True) == [CUBE]

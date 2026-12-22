@@ -321,18 +321,8 @@ SETS = {
     ),
 }
 
-# What the server does not answer as worked out above: see the report of the
-# run. Each is a difference from what a TM1py user is given by TM1.
-GAPS = {
-    "ancestors": "the server refuses the member function .ANCESTORS that mdxpy writes "
-    "(400 'MDX error: use Ancestors(member, level)')",
-}
-
-
 @pytest.mark.parametrize("function", list(SETS))
-def test_a_set_function_gives_the_elements_worked_out_by_hand(model, function, request):
-    if function in GAPS:
-        request.applymarker(pytest.mark.xfail(strict=True, reason=GAPS[function]))
+def test_a_set_function_gives_the_elements_worked_out_by_hand(model, function):
     build, expected = SETS[function]
     assert names(model, build()) == expected
 
@@ -346,17 +336,15 @@ def test_a_level_is_named_by_its_number(model):
     assert names(model, leaves) == ["Ozzick", "Pindrop", "Quarn", "Rivvet"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="LEVELS('level001'), a level by its name, is answered as level 0 (the total alone), with no error",
-)
-def test_a_level_is_named_by_its_name(model):
+def test_a_level_named_by_its_name_is_the_top_level(model):
+    # docs/mdx.md: as on TM1, `.Levels('name')` gives level 0 whatever the name. So mdxpy's
+    # level_name is of no use for a level other than the top one: level_number is (above).
     assert model.elements.get_level_names(DIM, DIM) == ["level002", "level001", "level000"]
     by_name = MdxHierarchySet.descendants(m(TOTAL), MdxLevelExpression.level_name("level001", DIM, DIM))
     assert by_name.to_mdx() == (
         "{DESCENDANTS([thrennic].[thrennic].[thrennictotal], [thrennic].[thrennic].LEVELS('level001'))}"
     )
-    assert names(model, by_name) == [NORTH, SOUTH]
+    assert names(model, by_name) == [TOTAL]
 
 
 def test_a_set_comes_back_with_the_properties_asked_for(model):

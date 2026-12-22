@@ -29,13 +29,6 @@ ALIAS_NOT_KEPT = (
     "server gap: a subset's alias is not kept. POST .../Subsets with \"Alias\": \"Yor Latin\" is answered 201, and "
     "GET .../Subsets('s')?...&$select=*,Alias reads \"Alias\": \"\" (keeping it changes what is stored of a subset)"
 )
-SAVE_AS = (
-    "server gap: POST .../Subsets('s')/tm1.SaveAs with {Name, MakePrivate, MakeStatic} "
-    "(SubsetService.make_static, SubsetService.py:107-133) is answered 404, code 278, "
-    "\"'tm1.SaveAs' is not a property or action of Subset.\""
-)
-
-
 @pytest.fixture
 def yorvane(tm1):
     """The dimension above, new for the scenario and gone after it."""
@@ -266,7 +259,6 @@ def test_a_list_subset_is_emptied(tm1, yorvane):
     assert tm1.elements.get_number_of_elements(D, D) == 5
 
 
-@pytest.mark.xfail(strict=True, reason=SAVE_AS)
 @pytest.mark.parametrize("private", [False, True])
 def test_an_mdx_subset_is_made_a_list(tm1, yorvane, private):
     tm1.subsets.create(Subset("Yor Leaves", D, D, expression=EVERY_LEAF), private=private)

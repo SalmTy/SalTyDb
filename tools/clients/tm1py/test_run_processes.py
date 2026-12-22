@@ -482,11 +482,6 @@ def test_a_process_is_run_to_a_breakpoint(tm1):
         finish(tm1, debug_id)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="$expand=CallStack($expand=Variables($filter=tolower(Name) eq 'nb';$select=Value)): the filter inside is "
-    "not applied, the first variable of all is given ('NULL', the type of the data source)",
-)
 def test_one_variable_is_read_while_debugging(tm1):
     tm1.processes.create(stepper())
     debug_id = tm1.processes.debug_process("Grobbit Steps")["ID"]

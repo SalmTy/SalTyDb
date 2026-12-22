@@ -70,12 +70,6 @@ def test_the_configuration_is_read(tm1, server):
     assert tm1.configuration.get_static() == static
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="GET Configuration/AdminHost/$value and Configuration/DataBaseDirectory/$value are answered 404 "
-    "(\"'AdminHost' is not a setting of Configuration.\")",
-)
 def test_the_admin_host_and_the_data_folder_are_told(tm1):
     assert isinstance(tm1.server.get_admin_host(), str)
     assert tm1.server.get_data_directory() != ""
@@ -204,10 +198,18 @@ def test_the_client_writes_to_the_message_log(tm1, mark):
     ]
 
 
+def test_the_message_log_is_asked_for_as_a_function(tm1, mark):
+    log(tm1, ("INFO", f"{mark} said"))
+    # As TM1py writes it (an order by a text, a filter), without the logger's name.
+    answer = tm1.connection.GET(f"/MessageLog()?$orderby='TimeStamp'&$filter=contains(Message, '{mark} said')")
+    assert [entry["Message"].split(" process=")[0] for entry in answer.json()["value"]] == [f"{mark} said"]
+
+
 @pytest.mark.xfail(
     strict=True,
-    raises=TM1pyRestException,
-    reason="GET MessageLog()?$filter=... is answered 404 \"'MessageLog' is not a resource of this service.\"",
+    raises=TypeError,
+    reason="MessageLog() is answered, but TM1py asks it for the entries of the logger 'TM1.Process', and the "
+    "loggers have the server's own names: no entry is found and TM1py gives None",
 )
 def test_the_last_message_of_a_process_is_read(tm1, mark):
     name = "Zimwick Talker"
@@ -284,12 +286,6 @@ def test_the_changes_of_a_cube_are_read_from_the_transaction_log(pad):
     assert pad.server.get_transaction_log_entries(cube=CUBE, top=1) == newest_first[:1]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="a filter on the elements of a change, Tuple/any(e: e eq 'Zim B'), is refused "
-    "(400 'The request is not valid.')",
-)
 def test_the_transaction_log_is_read_by_element(pad):
     pad.cells.write_value(11, CUBE, ("Zim A", "Count"))
     pad.cells.write_value(22, CUBE, ("Zim B", "Count"))
@@ -337,12 +333,6 @@ def test_the_loggers_are_listed(tm1):
     assert tm1.loggers.get(names[0]) == loggers[0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="PATCH Loggers('name') {\"Level\": 4}, a level by its number as TM1py sends it, is refused "
-    "(400 \"'Level' must be Off, Fatal, Error, Warning, Info or Debug.\")",
-)
 def test_the_level_of_a_logger_is_set(tm1):
     name = [n for n in tm1.loggers.get_all_names() if n.endswith(".Process")][0]
     was = tm1.loggers.get(name)["Level"]
