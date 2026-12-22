@@ -52,7 +52,8 @@ fn frames_are_written_and_read_as_they_go() {
     // Larger than a whole frame: written out twice, the same bytes.
     let mut streamed = Vec::new();
     write_frame(&mut streamed, &msg, 1_000).unwrap();
-    assert!(whole.len() > 100_000 && streamed == whole);
+    // (Three bytes a value: as a list that named the kind of each, 17.)
+    assert!(whole.len() > 40_000 && whole.len() < 80_000 && streamed == whole, "{} bytes", whole.len());
     let len = u32::from_le_bytes(whole[..4].try_into().unwrap()) as usize;
     assert_eq!(len, whole.len() - 4);
     // Read as it arrives, a few bytes at a time.
@@ -145,11 +146,197 @@ fn places_of_cells_go_as_one_block() {
     #[derive(Serialize)]
     struct Raw {
         width: u32,
+        #[serde(with = "saltydb_core::columns::whole")]
         ids: Vec<u32>,
     }
     let mut buf = Vec::new();
     ciborium::into_writer(&Raw { width: 3, ids: vec![1, 2, 3, 4, 5] }, &mut buf).unwrap();
     assert!(ciborium::from_reader::<Places, _>(&buf[..]).is_err());
+    // (Six ids of places three wide, by the same hand, are read.)
+    let mut buf = Vec::new();
+    ciborium::into_writer(&Raw { width: 3, ids: vec![1, 2, 3, 4, 5, 6] }, &mut buf).unwrap();
+    assert_eq!(ciborium::from_reader::<Places, _>(&buf[..]).unwrap().len(), 2);
+}
+
+/// What a message's cells are written as before nodes spoke wire version
+/// 2: lists (a mirror of the messages by their names, for the tests).
+#[derive(Serialize)]
+enum Listed {
+    CellsAt { cells: Vec<CellValue>, positions: Vec<(u32, u64)> },
+    LeavesAt { leaves: ListedLeaves, positions: Vec<(u32, u64)> },
+    ReadCells { db: String, cube: String, coords: ListedPlaces, sandbox: Option<(String, String, u64)>, catalog: u64 },
+    CellPage(Vec<saltydb_core::CellWrite>),
+}
+
+#[derive(Serialize)]
+struct ListedPlaces {
+    width: u32,
+    ids: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct ListedLeaves {
+    places: ListedPlaces,
+    values: Vec<f64>,
+}
+
+fn framed<T: Serialize>(msg: &T) -> Vec<u8> {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, msg, usize::MAX).unwrap();
+    frame
+}
+
+fn unframed(frame: &[u8]) -> Result<Msg> {
+    decode_frame::<_, Msg>(&mut &frame[4..], frame.len() - 4, || None)
+}
+
+/// The cells of the messages between nodes go as columns of bytes and a
+/// page of a cube as a column of its cells: each comes back as it went, bit for bit
+/// (none, one, and more than a piece of a column; numbers of every kind,
+/// texts among them), written whole or as it goes; and the same messages
+/// with their cells as lists, as nodes of wire version 1 wrote them, are
+/// refused.
+#[test]
+fn the_cells_of_messages_go_as_columns_and_lists_are_refused() {
+    use saltydb_core::CellWrite;
+    assert_eq!(WIRE_VERSION, 2, "the wire version of cells as columns");
+    let number = |i: usize| match i % 7 {
+        0 => 0.0,
+        1 => -0.0,
+        2 => ((i * 7919) % 10_000_000) as f64 / 100.0,
+        3 => (i % 5000) as f64,
+        4 => 1.0 / (i as f64 + 3.0),
+        5 => f64::from_bits(0x7ff8_0000_0000_0000 | i as u64),
+        _ => f64::NEG_INFINITY,
+    };
+    let place =
+        |i: usize| vec![(i % 50) as ElementId, ((i * 7) % 2000) as ElementId, ((i * 13) % 100_000) as ElementId];
+    let bits = |v: &CellValue| match v {
+        CellValue::Number(n) => (n.to_bits(), String::new()),
+        CellValue::String(s) => (u64::MAX, s.clone()),
+    };
+    let both_ways = |msg: &Msg| {
+        let whole = framed(msg);
+        let mut streamed = Vec::new();
+        write_frame(&mut streamed, msg, 100).unwrap();
+        assert!(streamed == whole, "{}: written as it goes, other bytes", msg.kind());
+        for cut in [4, 5, whole.len() / 2, whole.len() - 1] {
+            assert!(unframed(&whole[..cut.min(whole.len() - 1)]).is_err(), "{} cut at {cut}", msg.kind());
+        }
+        (unframed(&whole).unwrap(), whole.len() - 4)
+    };
+    for count in [0usize, 1, 2, 499, 500, 501, 20_000] {
+        // The values of cells read, a text every tenth.
+        let cells: Vec<CellValue> = (0..count)
+            .map(|i| if i % 10 == 3 { CellValue::String(format!("note {i}")) } else { CellValue::Number(number(i)) })
+            .collect();
+        let (back, _) = both_ways(&Msg::CellsAt { cells: cells.clone(), positions: vec![(1, 2)] });
+        match back {
+            Msg::CellsAt { cells: back, positions } => {
+                assert!(positions == [(1, 2)] && back.len() == count);
+                assert!(back.iter().map(bits).eq(cells.iter().map(bits)), "{count} values");
+            }
+            other => panic!("{}", other.kind()),
+        }
+        assert!(unframed(&framed(&Listed::CellsAt { cells, positions: vec![(1, 2)] })).is_err(), "{count} listed");
+        // Leaves: places and numbers.
+        let leaves: Vec<(Vec<ElementId>, f64)> = (0..count).map(|i| (place(i), number(i))).collect();
+        let (back, _) = both_ways(&Msg::LeavesAt { leaves: LeafCells::of(&leaves, 3).unwrap(), positions: vec![] });
+        match back {
+            Msg::LeavesAt { leaves: back, .. } => {
+                let back = back.into_pairs();
+                assert_eq!(back.len(), count);
+                for ((k, v), (bk, bv)) in leaves.iter().zip(&back) {
+                    assert!(k == bk && v.to_bits() == bv.to_bits());
+                }
+            }
+            other => panic!("{}", other.kind()),
+        }
+        let ids: Vec<u32> = leaves.iter().flat_map(|(k, _)| k.clone()).collect();
+        let listed = Listed::LeavesAt {
+            leaves: ListedLeaves {
+                places: ListedPlaces { width: 3, ids: ids.clone() },
+                values: leaves.iter().map(|l| l.1).collect(),
+            },
+            positions: vec![],
+        };
+        assert!(unframed(&framed(&listed)).is_err(), "{count} leaves listed");
+        // The places of cells asked for.
+        let rows: Vec<Vec<ElementId>> = (0..count).map(place).collect();
+        let coords = Places::of(&rows).unwrap();
+        let ask =
+            Msg::ReadCells { db: "D".into(), cube: "C".into(), coords: coords.clone(), sandbox: None, catalog: 7 };
+        match both_ways(&ask).0 {
+            Msg::ReadCells { coords: back, catalog: 7, .. } => assert_eq!(back, coords),
+            other => panic!("{}", other.kind()),
+        }
+        let listed = Listed::ReadCells {
+            db: "D".into(),
+            cube: "C".into(),
+            coords: ListedPlaces { width: if count == 0 { 0 } else { 3 }, ids },
+            sandbox: None,
+            catalog: 7,
+        };
+        assert!(unframed(&framed(&listed)).is_err(), "{count} places listed");
+        // A page of a cube.
+        let page: Vec<CellWrite> = (0..count)
+            .map(|i| CellWrite {
+                coords: place(i),
+                value: if i % 10 == 3 { CellValue::String(format!("note {i}")) } else { CellValue::Number(number(i)) },
+            })
+            .collect();
+        match both_ways(&Msg::CellPage(page.clone())).0 {
+            Msg::CellPage(back) => {
+                assert_eq!(back.len(), count);
+                for (b, c) in back.iter().zip(&page) {
+                    assert!(b.coords == c.coords && bits(&b.value) == bits(&c.value));
+                }
+            }
+            other => panic!("{}", other.kind()),
+        }
+        assert!(unframed(&framed(&Listed::CellPage(page))).is_err(), "a page of {count} listed");
+    }
+    // What they take: amounts in cents, 20,000 of them.
+    let cents = |i: usize| ((i * 7919) % 10_000_000) as f64 / 100.0;
+    let cells: Vec<CellValue> = (0..20_000).map(|i| CellValue::Number(cents(i))).collect();
+    let (_, bytes) = both_ways(&Msg::CellsAt { cells, positions: vec![] });
+    // (16.8 bytes a value as a list that named each value's kind.)
+    assert!(bytes < 20_000 * 5, "{bytes} bytes for 20,000 amounts");
+    let leaves: Vec<(Vec<ElementId>, f64)> = (0..20_000).map(|i| (place(i), cents(i))).collect();
+    let (_, bytes) = both_ways(&Msg::LeavesAt { leaves: LeafCells::of(&leaves, 3).unwrap(), positions: vec![] });
+    // (20.2 bytes a leaf as two lists.)
+    assert!(bytes < 20_000 * 11, "{bytes} bytes for 20,000 leaves");
+    let page: Vec<CellWrite> =
+        (0..20_000).map(|i| CellWrite { coords: place(i), value: CellValue::Number(cents(i)) }).collect();
+    let (_, bytes) = both_ways(&Msg::CellPage(page));
+    // (22.2 bytes a cell as a list of pairs.)
+    assert!(bytes < 20_000 * 11, "{bytes} bytes for a page of 20,000 cells");
+}
+
+/// A page of a cube with a piece of its cells damaged on the way is an
+/// error of the request, not cells: its frame is refused as it is read.
+#[test]
+fn a_damaged_page_of_a_cube_is_an_error() {
+    use saltydb_core::CellWrite;
+    let page: Vec<CellWrite> =
+        (0..100).map(|i| CellWrite { coords: vec![i, i + 1], value: CellValue::Number(f64::from(i)) }).collect();
+    let frame = framed(&Msg::CellPage(page.clone()));
+    let Msg::CellPage(back) = unframed(&frame).unwrap() else { panic!("a page") };
+    assert_eq!(back, page);
+    // The piece of its cells one byte shorter, in a frame that says so.
+    #[derive(Serialize)]
+    enum ByHand {
+        CellPage(ciborium::Value),
+    }
+    let ciborium::Value::Map(msg) = ciborium::from_reader::<ciborium::Value, _>(&frame[4..]).unwrap() else {
+        panic!("a message is a map of its name")
+    };
+    let ciborium::Value::Array(mut parts) = msg[0].1.clone() else { panic!("a page is a column") };
+    assert_eq!(unframed(&framed(&ByHand::CellPage(ciborium::Value::Array(parts.clone())))).unwrap().kind(), "CellPage");
+    let ciborium::Value::Bytes(piece) = &mut parts[1] else { panic!("a piece is bytes") };
+    piece.pop();
+    let e = unframed(&framed(&ByHand::CellPage(ciborium::Value::Array(parts)))).unwrap_err();
+    assert!(e.to_string().contains("cell frame truncated"), "{e}");
 }
 
 fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
@@ -197,6 +384,7 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
         address: "localhost:2".into(),
         pool: Mutex::new(Vec::new()),
         down_until: Mutex::new(None),
+        wire: Refused::default(),
         resolver: resolve::Resolver::new("localhost:2", stalled),
     });
     cluster.peers.write().insert("b".into(), peer.clone());
@@ -386,6 +574,10 @@ fn the_secret_is_proven_not_sent() {
         let (s, _) = listener.accept().unwrap();
         let mut s = Wire::Plain(s);
         let mut heard = Vec::new();
+        let mut told = [0u8; 8];
+        s.read_exact(&mut told).unwrap();
+        assert_eq!(version_of(&told), Some(WIRE_VERSION));
+        s.write_all(&opening(WIRE_VERSION)).unwrap();
         let greet = read_msg(&mut s).unwrap();
         heard.push(format!("{greet:?}"));
         write_msg(&mut s, &Msg::Prove { nonce: vec![7; 32], mac: vec![0; 32] }).unwrap();
@@ -876,4 +1068,905 @@ fn the_peer_connection_past_the_cap_is_let_go_after_its_handshake() {
     drop(held);
     drop(client);
     drop(registry);
+}
+
+/// What a handshake costs (printed with `SALTYDB_WIRE_SIZES` set): the
+/// bytes each side sends and the time of one over the loopback.
+#[test]
+fn what_a_handshake_costs() {
+    if std::env::var_os("SALTYDB_WIRE_SIZES").is_none() {
+        return;
+    }
+    const SECRET: &str = "a-secret-nobody-guesses";
+    const ROUNDS: usize = 2_000;
+    let reached = Cluster::new(handshake_config("a", SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        for _ in 0..ROUNDS * 3 {
+            let (s, _) = listener.accept().unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut s = Wire::Plain(s);
+            assert!(admit(&mut s, &reached, Instant::now() + HANDSHAKE_DEADLINE));
+        }
+    });
+    let config = handshake_config("b", SECRET);
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut s = Wire::Plain(s);
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert!(introduce(&mut s, &config).is_ok());
+        }
+        best = best.min(started.elapsed());
+    }
+    t.join().unwrap();
+    println!(
+        "a handshake over the loopback, connection included: {:?} (best of 3 runs of {ROUNDS})",
+        best / ROUNDS as u32
+    );
+}
+
+/// What a test's subscriber writes (the event log's lines).
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+    type Writer = Logged;
+    fn make_writer(&'a self) -> Logged {
+        self.clone()
+    }
+}
+
+/// Runs `what` and returns what it logged on this thread with its answer.
+fn logged<T>(what: impl FnOnce() -> T) -> (T, String) {
+    let written = Logged::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(written.clone()).with_ansi(false).finish();
+    // (A second subscriber beside this one while it listens. With one
+    // alone, a line whose place in the code is first reached on the thread
+    // of another test, which has none, is noted as of interest to nobody,
+    // and this thread never gets it: tests run beside each other lost
+    // lines that way, three runs of four once two more tests ran here.)
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let answer = tracing::subscriber::with_default(subscriber, what);
+    let text = String::from_utf8(written.0.lock().clone()).unwrap();
+    (answer, text)
+}
+
+/// One handshake between a node reached that speaks `reached` and a node
+/// connecting that speaks `connecting`: whether the first admitted the
+/// second, what the first logged, and what the second got.
+fn handshake_between(reached: u32, connecting: u32) -> (bool, String, std::result::Result<(), Introduced>) {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    let cluster = Cluster::new(handshake_config("a", SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = std::thread::spawn(move || {
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        introduce_as(&mut s, &handshake_config("b", SECRET), connecting)
+    });
+    let (admitted, log) = logged(|| {
+        let (s, _) = listener.accept().unwrap();
+        admit_as(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE, reached)
+    });
+    (admitted, log, client.join().unwrap())
+}
+
+/// The first eight bytes of a connection between nodes are the same in
+/// every release: a mark and the version. The mark read as a frame's
+/// length (as a release from before the version reads it) is past any
+/// frame, and a frame's length is no mark.
+#[test]
+fn the_opening_of_a_connection_is_a_mark_and_the_version() {
+    assert_eq!(opening(1), *b"SDBW\x01\0\0\0");
+    assert_eq!(opening(0x0102_0304), *b"SDBW\x04\x03\x02\x01");
+    for v in [0, 1, 2, WIRE_VERSION, u32::MAX - 1, u32::MAX] {
+        assert_eq!(version_of(&opening(v)), Some(v));
+    }
+    assert!(u32::from_le_bytes(*b"SDBW") as usize > MAX_FRAME, "an earlier release refuses it as a frame");
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &Msg::Greet { node: "b".into(), nonce: vec![0; 32] }, usize::MAX).unwrap();
+    assert_eq!(version_of(frame[..8].try_into().unwrap()), None, "a frame is no opening");
+    assert_eq!(version_of(b"sDBW\x01\0\0\0"), None);
+    // (Every byte of the mark counts.)
+    for byte in 0..4 {
+        for bit in 0..8 {
+            let mut other = opening(1);
+            other[byte] ^= 1 << bit;
+            assert!(!marked(&other) && version_of(&other).is_none(), "byte {byte} bit {bit}");
+        }
+    }
+    assert_eq!(version_of(b"SDBX\x01\0\0\0"), None);
+    assert_eq!(version_of(&[0; 8]), None);
+}
+
+/// Nodes of one wire version connect; a node of a lower or a higher one
+/// is refused, whichever of the two connects, and both are told the two
+/// versions: the node connecting by its error, the node reached by its
+/// event log.
+#[test]
+fn nodes_of_another_wire_version_are_refused_both_ways() {
+    for version in [WIRE_VERSION, 7, 8, 0, u32::MAX] {
+        let (admitted, log, introduced) = handshake_between(version, version);
+        assert!(admitted && introduced.is_ok(), "version {version} on both nodes");
+        assert!(!log.contains("wire version"), "{log}");
+    }
+    // (Reached, connecting): the connecting node lower, then higher.
+    for (reached, connecting) in [(8, 7), (7, 8), (WIRE_VERSION + 1, WIRE_VERSION), (WIRE_VERSION, WIRE_VERSION + 1)] {
+        let (admitted, log, introduced) = handshake_between(reached, connecting);
+        assert!(!admitted, "{connecting} reached {reached}");
+        // The node connecting learns the version of the node it reached.
+        assert!(matches!(introduced, Err(Introduced::Version(v)) if v == reached), "{connecting} reached {reached}");
+        // The node reached says both, and what to do, once.
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("wire version")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let said = format!("speaks wire version {connecting} and this node speaks wire version {reached}");
+        assert!(lines[0].contains("WARN") && lines[0].contains(&said), "{log}");
+        assert!(lines[0].contains("a node connecting from 127.0.0.1:"), "{log}");
+        assert!(lines[0].contains("Run the same release on every node"), "{log}");
+    }
+}
+
+/// A node of a release from before the wire version (its first bytes are
+/// a frame) is refused by the node it reaches, which says so in its event
+/// log; and a node that reaches such a one (it reads the mark as a frame
+/// too large and closes) or something that is no node at all says which
+/// version it speaks itself.
+#[test]
+fn a_node_that_tells_no_wire_version_is_refused() {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    // Reaching this node.
+    let cluster = Cluster::new(handshake_config("a", SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let old = std::thread::spawn(move || {
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_msg(&mut s, &Msg::Greet { node: "b".into(), nonce: vec![1; 32] }).unwrap();
+        let mut answer = Vec::new();
+        let _ = s.read_to_end(&mut answer);
+        answer
+    });
+    let (admitted, log) = logged(|| {
+        let (s, _) = listener.accept().unwrap();
+        admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE)
+    });
+    assert!(!admitted);
+    assert!(old.join().unwrap().is_empty(), "nothing is sent to it");
+    let said = format!("did not begin with a wire version (this node speaks wire version {WIRE_VERSION})");
+    assert!(log.contains("WARN") && log.contains(&said), "{log}");
+
+    // Reached by this node: one that closes on the mark, as a release
+    // from before it does.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let old = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut s = Wire::Plain(s);
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len).unwrap();
+        assert!(read_frame_within(&mut s, len, MAX_HELLO).is_err());
+        // (What it was sent besides is read before it closes, so that
+        // the close is seen as one on every system.)
+        drain(&mut s, Instant::now() + Duration::from_secs(1));
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let Err(Introduced::Silent(e)) = introduce(&mut s, &handshake_config("b", SECRET)) else {
+        panic!("a node that tells no version was taken for one of this release")
+    };
+    old.join().unwrap();
+    let said =
+        format!("closed the connection before it told its wire version (this node speaks wire version {WIRE_VERSION})");
+    assert!(e.to_string().contains(&said) && e.to_string().contains("same release"), "{e}");
+
+    // And something that answers with other bytes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let other = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+        drain(&mut Wire::Plain(s), Instant::now() + Duration::from_secs(1));
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let Err(Introduced::Refused(e)) = introduce(&mut s, &handshake_config("b", SECRET)) else {
+        panic!("an answer that is no opening was taken for one")
+    };
+    other.join().unwrap();
+    assert!(e.to_string().contains("did not begin with a wire version"), "{e}");
+}
+
+/// A node that told another wire version is not asked again at once:
+/// every request for it fails with the message of the refusal and opens
+/// no connection until `WIRE_RETRY` has passed, the event log is told
+/// once in `WIRE_WARN_EVERY`, and the node is asked again as soon as it
+/// reaches this one speaking its version.
+#[test]
+fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = move |node: &str| {
+        crate::config::Config::from_json(&format!(
+            r#"{{"Cluster":{{"NodeId":"{node}","CatalogNode":"a","Secret":"{SECRET}","Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"{addr}"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
+        ))
+        .unwrap()
+        .cluster
+        .unwrap()
+    };
+    // Node b speaks the next version; later, this node's.
+    let b = Cluster::new(config("b"));
+    let (connections, upgraded) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (seen, same) = (connections.clone(), upgraded.clone());
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(s) = s else { return };
+            seen.fetch_add(1, Ordering::AcqRel);
+            let version = if same.load(Ordering::Acquire) { WIRE_VERSION } else { WIRE_VERSION + 1 };
+            admit_as(&mut Wire::Plain(s), &b, Instant::now() + HANDSHAKE_DEADLINE, version);
+        }
+    });
+    let a = Cluster::new(config("a"));
+    let peer = a.peers.read().get("b").cloned().unwrap();
+    let said = format!(
+        "node b ({addr}) speaks wire version {} and this node speaks wire version {WIRE_VERSION}: nodes of different releases do not talk to each other. Run the same release on every node (a cluster is upgraded all at once).",
+        WIRE_VERSION + 1
+    );
+    let started = Instant::now();
+    let (errors, log) = logged(|| {
+        (0..500)
+            .map(|_| a.call("b", &Msg::Ok, true, Wait::For(Duration::from_secs(5))).unwrap_err())
+            .collect::<Vec<_>>()
+    });
+    assert!(started.elapsed() < WIRE_RETRY, "the requests took {:?}", started.elapsed());
+    for e in &errors {
+        assert!(is_unsent(e) && e.to_string().contains(&said), "{e}");
+    }
+    assert_eq!(connections.load(Ordering::Acquire), 1, "one connection for 500 requests");
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("wire version")).collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains("WARN") && lines[0].contains(&said), "{log}");
+    assert!(peer.pool.lock().is_empty());
+
+    // The refusal stands for `WIRE_RETRY`, and a later one is logged
+    // again only after `WIRE_WARN_EVERY`.
+    let refused = Refused::default();
+    let t0 = Instant::now();
+    assert!(refused.held(t0).is_none());
+    let (_, log) = logged(|| refused.refuse(t0, "b", "10.0.0.2:7101", 3, 2));
+    assert_eq!(log.matches("speaks wire version 3 and this node speaks wire version 2").count(), 1, "{log}");
+    assert!(refused.held(t0).is_some() && refused.held(t0 + WIRE_RETRY - Duration::from_millis(1)).is_some());
+    assert!(refused.held(t0 + WIRE_RETRY).is_none(), "tried again after WIRE_RETRY");
+    let (_, log) = logged(|| {
+        let mut at = t0;
+        while at + WIRE_RETRY < t0 + WIRE_WARN_EVERY {
+            at += WIRE_RETRY;
+            refused.refuse(at, "b", "10.0.0.2:7101", 3, 2);
+        }
+    });
+    assert!(log.is_empty(), "refused again within WIRE_WARN_EVERY: {log}");
+    let (_, log) = logged(|| refused.refuse(t0 + WIRE_WARN_EVERY, "b", "10.0.0.2:7101", 3, 2));
+    assert_eq!(log.matches("wire version 3").count(), 1, "{log}");
+    assert!(refused.held(t0 + WIRE_WARN_EVERY + WIRE_RETRY - Duration::from_millis(1)).is_some());
+    refused.clear();
+    assert!(refused.held(t0 + WIRE_WARN_EVERY).is_none());
+
+    // The node reached counts the same way: one line in WIRE_WARN_EVERY.
+    let turned = Turned::default();
+    assert!(turned.away(t0, "10.0.0.2:50000", Some(3), 2));
+    assert!(!turned.away(t0 + Duration::from_secs(1), "10.0.0.2:50001", Some(3), 2));
+    assert!(!turned.away(t0 + WIRE_WARN_EVERY - Duration::from_millis(1), "10.0.0.2:50002", Some(4), 2));
+    let (told, log) = logged(|| turned.away(t0 + WIRE_WARN_EVERY, "10.0.0.2:50003", Some(3), 2));
+    assert!(told && log.contains("refused=3"), "{log}");
+
+    // Node b, upgraded, reaches this node: it is asked again at once.
+    assert!(peer.wire.held(Instant::now()).is_some(), "still refused");
+    upgraded.store(true, Ordering::Release);
+    let reaching = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = reaching.local_addr().unwrap();
+    let from_b = std::thread::spawn(move || {
+        let mut s = Wire::Plain(TcpStream::connect(at).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        introduce(&mut s, &config("b")).is_ok()
+    });
+    let (s, _) = reaching.accept().unwrap();
+    assert!(admit(&mut Wire::Plain(s), &a, Instant::now() + HANDSHAKE_DEADLINE));
+    assert!(from_b.join().unwrap());
+    assert!(peer.wire.held(Instant::now()).is_none());
+    assert!(a.connect(&peer).is_ok(), "node b is reached");
+    assert_eq!(connections.load(Ordering::Acquire), 2);
+}
+
+const WIRE_SECRET: &str = "a-secret-nobody-guesses";
+
+/// The configuration of node `node` of two, where node b listens at `b`.
+fn one_of_two(node: &str, b: std::net::SocketAddr) -> ClusterConfig {
+    crate::config::Config::from_json(&format!(
+        r#"{{"Cluster":{{"NodeId":"{node}","CatalogNode":"a","Secret":"{WIRE_SECRET}","Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"{b}"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
+    ))
+    .unwrap()
+    .cluster
+    .unwrap()
+}
+
+/// What stands for node b: a listener, the wire version it speaks (as
+/// it is changed) and the connections that reached it. Each connection
+/// has a thread of its own, as on a node, and is first handed to
+/// `before` (what a test holds it up with).
+struct NodeB {
+    addr: std::net::SocketAddr,
+    version: Arc<std::sync::atomic::AtomicU32>,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+    /// It closes what reaches it without a word (a node with no room).
+    closes: Arc<AtomicBool>,
+    /// It listens no more.
+    gone: Arc<AtomicBool>,
+}
+
+impl NodeB {
+    fn listening(version: u32, before: impl Fn() + Send + Sync + 'static) -> NodeB {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b = Cluster::new(one_of_two("b", addr));
+        let version = Arc::new(std::sync::atomic::AtomicU32::new(version));
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (speaks, seen, before) = (version.clone(), connections.clone(), Arc::new(before));
+        let (closes, gone) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (closing, going) = (closes.clone(), gone.clone());
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(s) = s else { return };
+                if going.load(Ordering::Acquire) {
+                    return;
+                }
+                seen.fetch_add(1, Ordering::AcqRel);
+                let (b, speaks, before, closing) = (b.clone(), speaks.clone(), before.clone(), closing.clone());
+                std::thread::spawn(move || {
+                    before();
+                    let mut s = Wire::Plain(s);
+                    if closing.load(Ordering::Acquire) {
+                        // (What it was sent is read first, so that the
+                        // close is seen as one on every system.)
+                        return drain(&mut s, Instant::now() + Duration::from_millis(50));
+                    }
+                    let version = speaks.load(Ordering::Acquire);
+                    admit_as(&mut s, &b, Instant::now() + HANDSHAKE_DEADLINE, version);
+                });
+            }
+        });
+        NodeB { addr, version, connections, closes, gone }
+    }
+
+    /// Stops listening: connections to its address are refused.
+    fn stop(&self) {
+        self.gone.store(true, Ordering::Release);
+        drop(TcpStream::connect(self.addr));
+        while TcpStream::connect_timeout(&self.addr, Duration::from_millis(200)).is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn reached(&self) -> usize {
+        self.connections.load(Ordering::Acquire)
+    }
+}
+
+/// `n` requests for node b made at once by node `a`: what each got.
+fn at_once(a: &Arc<Cluster>, n: usize) -> Vec<Result<Msg>> {
+    let together = Arc::new(std::sync::Barrier::new(n));
+    let asking: Vec<_> = (0..n)
+        .map(|_| {
+            let (a, together) = (a.clone(), together.clone());
+            std::thread::spawn(move || {
+                together.wait();
+                a.call("b", &Msg::Ok, true, Wait::For(Duration::from_secs(5)))
+            })
+        })
+        .collect();
+    asking.into_iter().map(|t| t.join().unwrap()).collect()
+}
+
+/// `n` connections to node b opened at once by node `a`: how each went.
+fn connected_at_once(a: &Arc<Cluster>, n: usize) -> Vec<Result<()>> {
+    let together = Arc::new(std::sync::Barrier::new(n));
+    let asking: Vec<_> = (0..n)
+        .map(|_| {
+            let (a, together) = (a.clone(), together.clone());
+            std::thread::spawn(move || {
+                let peer = a.peers.read().get("b").cloned().unwrap();
+                together.wait();
+                a.connect(&peer).map(|_| ())
+            })
+        })
+        .collect();
+    asking.into_iter().map(|t| t.join().unwrap()).collect()
+}
+
+/// The node reached keeps the line about nodes of another wire version
+/// apart from the line about connections that told none: whatever else
+/// knocks on the cluster's port (a scanner, a health check, a node of a
+/// release from before the version), a node of another version is named
+/// in the event log with both versions.
+#[test]
+fn a_connection_that_tells_no_version_does_not_take_the_line_of_a_node_of_another() {
+    let cluster = Cluster::new(handshake_config("a", WIRE_SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let knock = move || {
+        let knocking = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            let _ = s.read_to_end(&mut Vec::new());
+        });
+        let (s, _) = listener.accept().unwrap();
+        assert!(!admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE));
+        knocking.join().unwrap();
+        let other = std::thread::spawn(move || {
+            let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            introduce_as(&mut s, &handshake_config("b", WIRE_SECRET), WIRE_VERSION + 1)
+        });
+        let (s, _) = listener.accept().unwrap();
+        assert!(!admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE));
+        assert!(matches!(other.join().unwrap(), Err(Introduced::Version(WIRE_VERSION))));
+    };
+    // Something that is no node first, then a node of the next version,
+    // ten times over.
+    let (_, log) = logged(|| (0..10).for_each(|_| knock()));
+    let none = "did not begin with a wire version";
+    let both = format!("speaks wire version {} and this node speaks wire version {WIRE_VERSION}", WIRE_VERSION + 1);
+    assert_eq!(log.lines().filter(|l| l.contains(none)).count(), 1, "{log}");
+    assert_eq!(log.lines().filter(|l| l.contains(&both)).count(), 1, "{log}");
+    assert_eq!(log.lines().count(), 2, "{log}");
+
+    // An hour of it: something without a version every second, a node of
+    // another version every five. A line a minute for each, and each
+    // counts its own.
+    let (turned, t0) = (Turned::default(), Instant::now());
+    let (_, log) = logged(|| {
+        for second in 0..3600u64 {
+            let at = t0 + Duration::from_secs(second);
+            turned.away(at, "10.0.0.9:40000", None, 2);
+            if second % 5 == 0 {
+                turned.away(at, "10.0.0.2:50000", Some(3), 2);
+            }
+        }
+    });
+    let lines = |what: &str| log.lines().filter(|l| l.contains(what)).map(str::to_string).collect::<Vec<_>>();
+    let (none, both) = (lines(none), lines("speaks wire version 3 and this node speaks wire version 2"));
+    assert_eq!((none.len(), both.len()), (60, 60), "{log}");
+    assert!(none[0].ends_with("refused=1") && both[0].ends_with("refused=1"), "{log}");
+    assert!(none[1..].iter().all(|l| l.ends_with("refused=60")), "{log}");
+    assert!(both[1..].iter().all(|l| l.ends_with("refused=12")), "{log}");
+}
+
+/// Requests made at once for a node whose wire version is not known yet
+/// open one connection between them: the first finds out and the others
+/// wait for it, so a node of another version is reached once (it was
+/// once for every request under way), again each time the refusal
+/// lapses.
+#[test]
+fn requests_at_once_for_a_node_of_another_wire_version_open_one_connection() {
+    let b = NodeB::listening(WIRE_VERSION + 1, || {});
+    let a = Cluster::new(one_of_two("a", b.addr));
+    let peer = a.peers.read().get("b").cloned().unwrap();
+    let said = format!(
+        "node b ({}) speaks wire version {} and this node speaks wire version {WIRE_VERSION}",
+        b.addr,
+        WIRE_VERSION + 1
+    );
+    for round in 1..=3 {
+        for answer in at_once(&a, 64) {
+            let e = answer.unwrap_err();
+            assert!(is_unsent(&e) && e.to_string().contains(&said), "{e}");
+        }
+        assert_eq!(b.reached(), round, "one connection for the 64 requests of round {round}");
+        peer.wire.lapse();
+    }
+}
+
+/// A refused connection is read for a moment before it is closed, so
+/// that the version just told arrives: closed with the connecting
+/// node's greeting unread, the eight bytes were lost on their way some
+/// of the time, and the node connecting took the other for one that is
+/// down.
+#[test]
+fn a_node_of_another_wire_version_is_told_the_version_every_time() {
+    let cluster = Cluster::new(handshake_config("a", WIRE_SECRET));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    const TIMES: usize = 300;
+    let reached = std::thread::spawn(move || {
+        for _ in 0..=TIMES {
+            let (s, _) = listener.accept().unwrap();
+            assert!(!admit_as(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE, WIRE_VERSION + 1));
+        }
+    });
+    // The greeting has arrived, unread, well before the answer is read.
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut sent = opening(WIRE_VERSION).to_vec();
+    write_frame(&mut sent, &Msg::Greet { node: "b".into(), nonce: vec![1; 32] }, usize::MAX).unwrap();
+    s.write_all(&sent).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut told = [0u8; 8];
+    s.read_exact(&mut told).expect("the version told was lost");
+    assert_eq!(told, opening(WIRE_VERSION + 1));
+    drop(s);
+    // And as nodes connect.
+    let config = handshake_config("b", WIRE_SECRET);
+    for i in 0..TIMES {
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        match introduce(&mut s, &config) {
+            Err(Introduced::Version(v)) => assert_eq!(v, WIRE_VERSION + 1),
+            Err(Introduced::Silent(e) | Introduced::Refused(e)) => panic!("handshake {i}: {e}"),
+            Ok(()) => panic!("handshake {i}: admitted"),
+        }
+    }
+    reached.join().unwrap();
+}
+
+/// A node that was refused, then reached speaking this node's version,
+/// then refused again is in the event log both times: reaching it clears
+/// what was noted of the refusal.
+#[test]
+fn a_node_refused_again_after_it_was_reached_is_logged_again() {
+    let b = NodeB::listening(WIRE_VERSION + 1, || {});
+    let a = Cluster::new(one_of_two("a", b.addr));
+    let peer = a.peers.read().get("b").cloned().unwrap();
+    let said = format!("node b ({}) speaks wire version {}", b.addr, WIRE_VERSION + 1);
+    let refused = || logged(|| a.connect(&peer).map(|_| ()).unwrap_err().to_string());
+    let (e, log) = refused();
+    assert!(e.contains(&said) && log.matches(&said).count() == 1, "{e}\n{log}");
+    // (Refused again within the minute: not a second line.)
+    peer.wire.lapse();
+    let (e, log) = refused();
+    assert!(e.contains(&said) && log.is_empty(), "{e}\n{log}");
+    peer.wire.lapse();
+    b.version.store(WIRE_VERSION, Ordering::Release);
+    assert!(a.connect(&peer).is_ok());
+    b.version.store(WIRE_VERSION + 1, Ordering::Release);
+    let (e, log) = refused();
+    assert!(e.contains(&said) && log.matches(&said).count() == 1, "{e}\n{log}");
+    assert_eq!(b.reached(), 4);
+}
+
+/// A node that closes the connection before its eight bytes, or sends
+/// none in time, is not said to speak another version: one that is
+/// silent is busy or frozen (a release from before the version closes
+/// at once), and one that closes may be restarting or full as well.
+#[test]
+fn a_node_that_closes_or_is_silent_is_not_said_to_run_another_release() {
+    let config = handshake_config("b", WIRE_SECRET);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Closed as it arrives (a node with no room for the connection).
+    let full = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        drain(&mut Wire::Plain(s), Instant::now() + Duration::from_millis(50));
+        listener
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let Err(Introduced::Silent(e)) = introduce(&mut s, &config) else {
+        panic!("a connection closed was taken for a node")
+    };
+    let e = e.to_string();
+    let closed = format!(
+        "the node closed the connection before it told its wire version (this node speaks wire version {WIRE_VERSION}): it is restarting or has no room for another connection, or it runs a release from before nodes told theirs (in that case run the same release on every node)"
+    );
+    assert!(e.contains(&closed), "{e}");
+    // Silent.
+    let listener = full.join().unwrap();
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    let _held = listener.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let Err(Introduced::Silent(e)) = introduce(&mut s, &config) else {
+        panic!("a silent connection was taken for a node")
+    };
+    let e = e.to_string();
+    assert!(e.contains("the node accepted the connection and did not answer in time (it is busy or frozen)"), "{e}");
+    assert!(!e.contains("release") && !e.contains("wire version"), "{e}");
+}
+
+/// Only the first connection to a node finds its wire version out with
+/// the others waiting: a node known to speak this node's version is
+/// connected to by as many requests at once as there are, as before.
+#[test]
+fn a_node_of_this_wire_version_is_connected_to_by_many_at_once() {
+    // (Node b answers no connection before four are open at once.)
+    let (gate, four) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Barrier::new(4)));
+    let (gated, all) = (gate.clone(), four.clone());
+    let b = NodeB::listening(WIRE_VERSION, move || {
+        if gated.load(Ordering::Acquire) {
+            all.wait();
+        }
+    });
+    let a = Cluster::new(one_of_two("a", b.addr));
+    let peer = a.peers.read().get("b").cloned().unwrap();
+    // Not known yet: the requests made at once all connect, the first
+    // before the others.
+    assert!(!peer.wire.open());
+    for made in connected_at_once(&a, 8) {
+        made.unwrap();
+    }
+    assert!(peer.wire.open() && peer.wire.turn(Instant::now).unwrap().is_none());
+    assert_eq!(b.reached(), 8);
+    // Known: four at once (one after another, none would be answered).
+    gate.store(true, Ordering::Release);
+    for made in connected_at_once(&a, 4) {
+        made.unwrap();
+    }
+    assert_eq!(b.reached(), 12);
+}
+
+/// The requests that waited for the first connection to a node get what
+/// it got when it failed without a version told (they do not each try
+/// in turn), and a node that could not be reached is found out about
+/// again by one request: what comes back at its address may be another
+/// release.
+#[test]
+fn a_node_that_could_not_be_reached_is_asked_its_wire_version_again_by_one() {
+    let b = NodeB::listening(WIRE_VERSION, || std::thread::sleep(Duration::from_millis(300)));
+    let a = Cluster::new(one_of_two("a", b.addr));
+    let peer = a.peers.read().get("b").cloned().unwrap();
+    // It closes what reaches it, 300 ms later: one connection for eight
+    // requests, and one error.
+    b.closes.store(true, Ordering::Release);
+    for made in connected_at_once(&a, 8) {
+        let e = made.unwrap_err().to_string();
+        assert!(e.contains("closed the connection before it told its wire version"), "{e}");
+    }
+    assert_eq!(b.reached(), 1);
+    // A later request tries for itself.
+    assert!(a.connect(&peer).is_err());
+    assert_eq!(b.reached(), 2);
+    // Reached, it is known; closing on this node after that, it is not.
+    b.closes.store(false, Ordering::Release);
+    assert!(a.connect(&peer).is_ok() && peer.wire.open());
+    b.closes.store(true, Ordering::Release);
+    assert!(a.connect(&peer).is_err());
+    assert!(!peer.wire.open() && peer.wire.turn(Instant::now).unwrap().is_some());
+    // Nor when nothing listens at its address.
+    b.closes.store(false, Ordering::Release);
+    assert!(a.connect(&peer).is_ok() && peer.wire.open());
+    b.stop();
+    let e = a.connect(&peer).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("unreachable"), "{e}");
+    assert!(!peer.wire.open() && peer.wire.turn(Instant::now).unwrap().is_some());
+    // (A refusal noted is kept through it.)
+    let refused = Refused::default();
+    refused.refuse(Instant::now(), "b", "10.0.0.2:7101", 3, 2);
+    refused.forget();
+    assert!(refused.held(Instant::now()).is_some());
+}
+
+/// What answers at an address and tells this wire version, then answers
+/// the greeting with `reply` (a frame as it is) and waits to be closed.
+fn answering(reply: Vec<u8>) -> std::result::Result<(), Introduced> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let it = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut s = Wire::Plain(s);
+        let mut told = [0u8; 8];
+        s.read_exact(&mut told).unwrap();
+        s.write_all(&opening(WIRE_VERSION)).unwrap();
+        assert_eq!(read_msg(&mut s).unwrap().kind(), "Greet");
+        let _ = s.write_all(&reply);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = s.read_to_end(&mut Vec::new());
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let introduced = introduce(&mut s, &handshake_config("b", "a-secret-nobody-guesses"));
+    drop(s);
+    it.join().unwrap();
+    introduced
+}
+
+/// Before both nodes have shown the secret a connection carries the
+/// messages of the handshake and no other, on both ends: a frame longer
+/// than any of them is refused by its length, with none of it read, and
+/// a message of cells is refused as its name is read. (Both ends read
+/// any message: 64 KiB of empty cells were 6 MB of room on the node
+/// reached, and the node connecting read a frame of up to a gigabyte and
+/// put the whole message into its error, 800 MB for 4 MB.)
+#[test]
+fn a_handshake_reads_its_own_messages_and_no_other() {
+    // The handshake's messages are read as they are written.
+    let hello = |msg: &Msg| ciborium::from_reader::<Hello, _>(&framed(msg)[4..]);
+    let wire: WireError = (&Error::Config("refused".into())).into();
+    for msg in [
+        Msg::Greet { node: "b".into(), nonce: vec![7; 32] },
+        Msg::Prove { nonce: vec![8; 32], mac: vec![9; 32] },
+        Msg::Proof { mac: vec![1; 32] },
+        Msg::Ok,
+        Msg::Error(wire),
+    ] {
+        let read = hello(&msg).unwrap_or_else(|e| panic!("{}: {e}", msg.kind()));
+        assert_eq!(framed(&read), framed(&msg), "{}", msg.kind());
+        assert_eq!(read.kind(), msg.kind());
+    }
+    // No other message is.
+    let empty = Msg::CellsAt { cells: vec![CellValue::Number(0.0); 200_000], positions: Vec::new() };
+    let cells = framed(&empty);
+    assert!(cells.len() < MAX_HELLO, "{} bytes of 200,000 empty cells", cells.len());
+    for msg in [
+        empty,
+        Msg::CellPage(Vec::new()),
+        Msg::Count(3),
+        Msg::CubeCount { db: "D".into(), cube: "C".into() },
+        Msg::NotLeader { leader: None },
+        Msg::ReadCells { db: "D".into(), cube: "C".into(), coords: Places::one(&[0]), sandbox: None, catalog: 0 },
+    ] {
+        assert!(hello(&msg).is_err(), "{} read in a handshake", msg.kind());
+    }
+
+    // The node connecting: what answers with cells is refused, and is
+    // told of in a line, not with its cells.
+    let refused = |reply: Vec<u8>| match answering(reply) {
+        Err(Introduced::Refused(e)) => e.to_string(),
+        Err(Introduced::Silent(e)) => panic!("taken to be down: {e}"),
+        Err(Introduced::Version(v)) => panic!("version {v}"),
+        Ok(()) => panic!("introduced"),
+    };
+    let e = refused(cells.clone());
+    assert!(e.contains("no message of a handshake") && e.len() < 300, "{e}");
+    // A frame said to be longer than a handshake's: refused by what it
+    // says, although nothing of it follows (it was waited for and read).
+    let mut long = ((MAX_HELLO + 1) as u32).to_le_bytes().to_vec();
+    long.extend_from_slice(&cells[4..40]);
+    let started = Instant::now();
+    let e = refused(long);
+    assert!(e.contains("frame too large"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(3), "the frame was waited for: {:?}", started.elapsed());
+    let mut most = (MAX_HELLO as u32).to_le_bytes().to_vec();
+    most.resize(4 + MAX_HELLO, 0);
+    assert!(refused(most).contains("no message of a handshake"));
+    // A message of the handshake out of its turn: named, and no more.
+    let e = refused(framed(&Msg::Greet { node: "x".repeat(50_000), nonce: vec![7; 32] }));
+    assert!(e.contains("unexpected handshake reply Greet") && e.len() < 300, "{} bytes: {:.300}", e.len(), e);
+    // Nothing whole: the node is taken to be down, as before.
+    assert!(matches!(answering(cells[..cells.len() / 2].to_vec()), Err(Introduced::Silent(_))));
+    assert!(matches!(answering(Vec::new()), Err(Introduced::Silent(_))));
+
+    // The node reached: cells in place of a greeting are refused, with
+    // the line a node that fails the handshake gets.
+    let reached = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let admitted = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        admit(&mut Wire::Plain(s), &reached, Instant::now() + HANDSHAKE_DEADLINE)
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(&opening(WIRE_VERSION)).unwrap();
+    s.write_all(&cells).unwrap();
+    let mut told = [0u8; 8];
+    s.read_exact(&mut told).unwrap();
+    match read_msg(&mut s).unwrap() {
+        Msg::Error(e) => assert!(Error::from(e).to_string().contains("peer authentication failed")),
+        other => panic!("{}", other.kind()),
+    }
+    assert!(!admitted.join().unwrap());
+}
+
+/// A message a node does not expect is named in the error, not written
+/// out in it: a message carries cells by the million (an unexpected
+/// answer of 4 MB was an error text of 213 MB).
+#[test]
+fn an_unexpected_message_is_named_not_written_out() {
+    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let cells = Msg::CellsAt { cells: vec![CellValue::Number(1.5); 100_000], positions: Vec::new() };
+    let e = serve::answer(&Weak::new(), &cluster, cells).unwrap_err().to_string();
+    assert!(e.contains("unexpected request CellsAt") && e.len() < 100, "{} bytes: {:.200}", e.len(), e);
+    // (And where an answer is read: no place writes a message out.)
+    for (file, text) in [
+        ("mod.rs", include_str!("mod.rs")),
+        ("net.rs", include_str!("net.rs")),
+        ("serve.rs", include_str!("serve.rs")),
+        ("frame.rs", include_str!("frame.rs")),
+    ] {
+        let written_out = ["{other", ":?}"].concat();
+        assert!(!text.contains(&written_out), "{file} writes a message out in an error");
+    }
+}
+
+/// What node b answers every request with, once a connection has shown
+/// the secret: node a's configuration.
+fn node_b_answering(answer: impl Fn(&Msg) -> Msg + Send + Sync + 'static) -> Arc<Cluster> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let b = Cluster::new(one_of_two("b", addr));
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(s) = s else { return };
+            let (b, answer) = (b.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let mut s = Wire::Plain(s);
+                if !admit(&mut s, &b, Instant::now() + HANDSHAKE_DEADLINE) {
+                    return;
+                }
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                while let Ok(asked) = read_msg(&mut s) {
+                    if write_msg(&mut s, &answer(&asked)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Cluster::new(one_of_two("a", addr))
+}
+
+/// What a node reads in answer to its request holds no more cells than
+/// it asked for: the values of more places than `ReadCells` named, or a
+/// page of more cells than `CubeCells` asked for, are refused by their
+/// count, before room is made for them. (A megabyte of frame was 96 MB
+/// of values or 49 MB of a page, whatever was asked for.)
+#[test]
+fn an_answer_holds_no_more_cells_than_were_asked_for() {
+    use saltydb_core::CellWrite;
+    let a = node_b_answering(|asked| match asked {
+        // (Four values and a page of four cells, whatever is asked for;
+        // any other request gets the values too.)
+        Msg::CubeCells { .. } => {
+            Msg::CellPage(vec![CellWrite { coords: vec![1, 2], value: CellValue::Number(2.5) }; 4])
+        }
+        _ => Msg::CellsAt { cells: vec![CellValue::Number(1.5); 4], positions: Vec::new() },
+    });
+    let ask = |msg: &Msg| a.call("b", msg, true, Wait::For(Duration::from_secs(5)));
+    let read = |places: usize| Msg::ReadCells {
+        db: "P".into(),
+        cube: "C".into(),
+        coords: Places::of(&vec![vec![0 as ElementId, 1]; places]).unwrap(),
+        sandbox: None,
+        catalog: 0,
+    };
+    let page = |limit: u64| Msg::CubeCells { db: "P".into(), cube: "C".into(), start: 0, limit };
+    assert_eq!((read(4).most_cells(), read(0).most_cells()), (4, 0));
+    assert_eq!((page(4).most_cells(), page(0).most_cells(), page(u64::MAX).most_cells()), (4, 1, usize::MAX));
+    assert_eq!(Msg::Ok.most_cells(), usize::MAX);
+    assert_eq!(
+        Msg::LeafCells { db: "P".into(), cube: "C".into(), under: vec![0], catalog: 0 }.most_cells(),
+        usize::MAX
+    );
+    for places in [4, 5, 1000] {
+        assert!(matches!(ask(&read(places)), Ok(Msg::CellsAt { cells, .. }) if cells.len() == 4), "{places} asked");
+    }
+    for places in [3, 1, 0] {
+        let e = ask(&read(places)).unwrap_err().to_string();
+        assert!(e.contains("more than was asked for"), "{places} asked: {e}");
+    }
+    for limit in [4, 5, 100_000] {
+        assert!(matches!(ask(&page(limit)), Ok(Msg::CellPage(cells)) if cells.len() == 4), "a page of {limit}");
+    }
+    for limit in [3, 1, 0] {
+        let e = ask(&page(limit)).unwrap_err().to_string();
+        assert!(e.contains("more than was asked for"), "a page of {limit}: {e}");
+    }
+    // A request that asks for no count of cells is answered as before,
+    // also after one that was refused (the bound is the request's own).
+    assert!(matches!(ask(&Msg::Ok), Ok(Msg::CellsAt { cells, .. }) if cells.len() == 4));
 }

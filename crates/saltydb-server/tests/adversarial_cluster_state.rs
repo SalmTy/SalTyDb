@@ -532,6 +532,67 @@ fn hmac(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8]) -> V
 const REACHED: &[u8] = b"saltydb peer: the node reached";
 const CONNECTING: &[u8] = b"saltydb peer: the node connecting";
 
+/// A message as a node reads it: `{"$bytes": [..]}` stands for a string
+/// of bytes (JSON has none; the cells of messages go as bytes).
+fn cbor_of(v: &Value) -> ciborium::Value {
+    match v {
+        Value::Object(o) if o.len() == 1 && o.contains_key("$bytes") => ciborium::Value::Bytes(bytes_of(&o["$bytes"])),
+        Value::Object(o) => ciborium::Value::Map(o.iter().map(|(k, v)| (k.as_str().into(), cbor_of(v))).collect()),
+        Value::Array(a) => ciborium::Value::Array(a.iter().map(cbor_of).collect()),
+        plain => ciborium::Value::serialized(plain).unwrap(),
+    }
+}
+
+/// A message a node sent, its strings of bytes as lists of them.
+fn json_of(v: ciborium::Value) -> Value {
+    match v {
+        ciborium::Value::Bytes(b) => json!(b),
+        ciborium::Value::Array(a) => Value::Array(a.into_iter().map(json_of).collect()),
+        ciborium::Value::Map(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| (k.as_text().map_or_else(|| format!("{k:?}"), String::from), json_of(v)))
+                .collect(),
+        ),
+        plain => plain.deserialized().unwrap_or(Value::Null),
+    }
+}
+
+/// A number as a column holds one of no fixed length: seven bits a
+/// byte, the low ones first.
+fn varint(mut n: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while n >= 0x80 {
+        bytes.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    bytes.push(n as u8);
+    bytes
+}
+
+/// Ids as a column of a message, by hand: their count (a string of
+/// bytes), then pieces of up to 500, each a string of bytes: the form
+/// the writer takes for them (1, 2 or 4: so many bytes an id, the low
+/// byte first, as the largest needs; 0: each id of its own length, where
+/// that takes fewer bytes) and the ids.
+fn ids(ids: &[u32]) -> Value {
+    let mut column = vec![json!({ "$bytes": varint(ids.len() as u64) })];
+    for piece in ids.chunks(500) {
+        let width = match piece.iter().max() {
+            Some(0x1_0000..) => 4,
+            Some(0x100..) => 2,
+            _ => 1,
+        };
+        let each: Vec<u8> = piece.iter().flat_map(|id| varint(u64::from(*id))).collect();
+        let mut bytes = vec![width as u8];
+        bytes.extend(piece.iter().flat_map(|id| id.to_le_bytes()[..width].to_vec()));
+        if each.len() < width * piece.len() {
+            bytes = [vec![0u8], each].concat();
+        }
+        column.push(json!({ "$bytes": bytes }));
+    }
+    Value::Array(column)
+}
+
 fn bytes_of(v: &Value) -> Vec<u8> {
     v.as_array().map(|a| a.iter().map(|b| b.as_u64().unwrap_or(0) as u8).collect()).unwrap_or_default()
 }
@@ -545,9 +606,21 @@ impl Raw {
         Raw(s)
     }
 
+    /// A connection that has told this release's wire version and heard
+    /// the node's, as every connection between nodes begins.
+    fn opened(port: u16) -> Raw {
+        let mut raw = Raw::connect(port);
+        let ours = saltydb_server::cluster::wire_opening();
+        raw.0.write_all(&ours).unwrap();
+        let mut theirs = [0u8; 8];
+        raw.0.read_exact(&mut theirs).expect("the node tells its wire version");
+        assert_eq!(theirs, ours, "the node speaks this release's wire version");
+        raw
+    }
+
     fn frame(msg: &Value) -> Vec<u8> {
         let mut buf = vec![0u8; 4];
-        ciborium::into_writer(msg, &mut buf).unwrap();
+        ciborium::into_writer(&cbor_of(msg), &mut buf).unwrap();
         let len = (buf.len() - 4) as u32;
         buf[..4].copy_from_slice(&len.to_le_bytes());
         buf
@@ -572,7 +645,7 @@ impl Raw {
         if self.0.read_exact(&mut buf).is_err() {
             return Ok(None);
         }
-        ciborium::from_reader::<Value, _>(&buf[..]).map(Some).map_err(|e| e.to_string())
+        ciborium::from_reader::<ciborium::Value, _>(&buf[..]).map(|v| Some(json_of(v))).map_err(|e| e.to_string())
     }
 
     /// How long the node takes to close the connection (`None`: it had not
@@ -600,7 +673,7 @@ impl Raw {
 
     /// A connection that has shown the secret, as node `node` would.
     fn admitted(port: u16, node: &str) -> Raw {
-        let mut raw = Raw::connect(port);
+        let mut raw = Raw::opened(port);
         let ours: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(port as u8)).collect();
         assert!(raw.send(&json!({ "Greet": { "node": node, "nonce": ours } })));
         let prove = raw.recv().unwrap().expect("the node answers a greeting");
@@ -2425,8 +2498,12 @@ fn garbage_on_the_peer_port_is_closed_and_the_nodes_go_on() {
         json!({ "Greet": { "node": "a" } }),
         json!({ "Greet": { "node": 5, "nonce": "x" } }),
     ];
+    // (Messages out of place: with no wire version before them, and after
+    // this release's.)
     for m in &out_of_place {
         payloads.push(("a message out of place", Raw::frame(m)));
+        let told = [&saltydb_server::cluster::wire_opening()[..], &Raw::frame(m)].concat();
+        payloads.push(("a message out of place after the wire version", told));
     }
     for port in &t.cl.peer_ports {
         for (what, bytes) in &payloads {
@@ -2438,6 +2515,46 @@ fn garbage_on_the_peer_port_is_closed_and_the_nodes_go_on() {
     }
     works(&n, "K0", 1.0);
     // And a node still takes a peer that knows the secret.
+    let mut raw = Raw::admitted(t.cl.peer_ports[1], "a");
+    assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
+    drop(n);
+    t.end();
+}
+
+/// Hazard: nodes of different releases reading each other's messages (a
+/// message that happens to decode, applied as another). Every connection
+/// tells a wire version first: one that tells a lower or a higher one
+/// than the node's is told the node's and closed, with no message of it
+/// read or answered; one that tells none (a release from before the wire
+/// version begins with a greeting) is closed with nothing sent. The
+/// cluster goes on, and a peer of the node's version is taken.
+#[test]
+fn a_peer_of_another_wire_version_is_told_the_nodes_and_closed() {
+    let t = three(1);
+    let n = t.refs();
+    let ours = saltydb_server::cluster::wire_opening();
+    let version = u32::from_le_bytes(ours[4..].try_into().unwrap());
+    let greeting = Raw::frame(&json!({ "Greet": { "node": "b", "nonce": vec![7u8; 32] } }));
+    let rest = |raw: &mut Raw| {
+        let mut heard = Vec::new();
+        let _ = raw.0.read_to_end(&mut heard);
+        heard
+    };
+    for port in &t.cl.peer_ports {
+        for other in [version - 1, version + 1, 0, u32::MAX] {
+            let began = Instant::now();
+            let mut raw = Raw::connect(*port);
+            raw.0.write_all(&[&ours[..4], &other.to_le_bytes()[..], &greeting[..]].concat()).unwrap();
+            let heard = rest(&mut raw);
+            assert_eq!(heard, ours, "wire version {other}: told the node's version and no more");
+            assert!(began.elapsed() < Duration::from_secs(4), "wire version {other}: {:?}", began.elapsed());
+        }
+        // (No wire version: the greeting of a release from before it.)
+        let mut raw = Raw::connect(*port);
+        raw.0.write_all(&greeting).unwrap();
+        assert_eq!(rest(&mut raw), Vec::<u8>::new(), "a greeting with no wire version is answered nothing");
+    }
+    works(&n, "K0", 1.0);
     let mut raw = Raw::admitted(t.cl.peer_ports[1], "a");
     assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
     drop(n);
@@ -2456,6 +2573,7 @@ fn a_greeting_that_never_ends_is_dropped_at_the_deadline() {
     let port = t.cl.peer_ports[0];
     let began = Instant::now();
     let mut half = Raw::connect(port);
+    half.0.write_all(&saltydb_server::cluster::wire_opening()).unwrap();
     half.0.write_all(&[200, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
     let mut silent = Raw::connect(port);
     let mut slow = Raw::connect(port);
@@ -2463,6 +2581,7 @@ fn a_greeting_that_never_ends_is_dropped_at_the_deadline() {
     let drip = std::thread::spawn(move || {
         let mut s = dripping;
         let greeting = Raw::frame(&json!({ "Greet": { "node": "b", "nonce": vec![7u8; 32] } }));
+        let greeting = [&saltydb_server::cluster::wire_opening()[..], &greeting].concat();
         for b in greeting.iter().cycle().take(40) {
             if s.write_all(&[*b]).is_err() {
                 return;
@@ -2499,7 +2618,7 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
     // What the node answers to a greeting, then to what is sent in place
     // of a right proof: never `Ok`, and no request is answered after it.
     let refused = |what: &str, node: &str, nonce: &[u8], second: &dyn Fn(&Value) -> Option<Value>| -> Option<Value> {
-        let mut raw = Raw::connect(port);
+        let mut raw = Raw::opened(port);
         assert!(raw.send(&json!({ "Greet": { "node": node, "nonce": nonce } })));
         let prove = raw.recv().unwrap_or(None);
         if let Some(p) = &prove {
@@ -2538,7 +2657,7 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
     // on a new one with the same greeting: the node's nonce is another.
     let recorded = std::cell::RefCell::new((Vec::new(), Vec::new()));
     {
-        let mut raw = Raw::connect(port);
+        let mut raw = Raw::opened(port);
         assert!(raw.send(&json!({ "Greet": { "node": "b", "nonce": nonce } })));
         let prove = raw.recv().unwrap().unwrap();
         let theirs = bytes_of(&prove["Prove"]["nonce"]);
@@ -2699,11 +2818,11 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         json!({ "CubeCount": { "db": DB, "cube": "Nowhere" } }),
         json!({ "CubeCells": { "db": DB, "cube": "Nowhere", "start": 0, "limit": 10 } }),
         json!({ "LockCube": { "db": DB, "cube": "Nowhere", "holder": 7, "wait_ms": 0, "lease_ms": 1000, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "Nowhere", "coords": { "width": 0, "ids": [] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": [999999, 0] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 1, "ids": [0] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 4, "ids": [0, 0, 0, 0] }, "sandbox": null, "catalog": 0 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": [4294967295u32, 4294967295u32] }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "Nowhere", "coords": { "width": 0, "ids": ids(&[]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": ids(&[999999, 0]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 1, "ids": ids(&[0]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 4, "ids": ids(&[0, 0, 0, 0]) }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": ids(&[u32::MAX, u32::MAX]) }, "sandbox": null, "catalog": 0 } }),
         json!({ "LeafCells": { "db": DB, "cube": "Nowhere", "under": [], "catalog": 0 } }),
         json!({ "ExecuteMdx": { "db": DB, "mdx": "SELECT FROM WHERE", "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
         json!({ "ExecuteMdx": { "db": DB, "mdx": cell_q("Nowhere", "R0", "Sales"), "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
@@ -2715,7 +2834,7 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         json!({ "Applied": true }),
         json!({ "CatalogAt": 3 }),
         json!({ "NotLeader": { "leader": null } }),
-        json!({ "CellsAt": { "cells": [], "positions": [] } }),
+        json!({ "CellsAt": { "cells": [[{ "$bytes": [0] }], []], "positions": [] } }),
     ];
     for ask in &errors {
         let answer = raw.ask(ask);
@@ -2753,6 +2872,82 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
     t.end();
 }
 
+/// Hazard: the cells of a message sent by a peer as lists (as nodes wrote
+/// them before wire version 2), or as a column whose bytes are not what
+/// its count takes: read as other cells than were sent, or the thread
+/// serving the peer dying of it. The node reads none of it: the
+/// connection is closed (it is out of step with its frames), the next
+/// connection is answered, and a column written rightly by hand is read
+/// and answered with the cell, as a column.
+#[test]
+fn cells_sent_as_lists_or_as_columns_that_do_not_fit_are_not_read() {
+    let t = three(1);
+    let n = t.refs();
+    put_soon(n[0], "K0", "R0", "Sales", 5);
+    let leader = leader_of(&n, "shard 0");
+    let other = IDS[(leader + 1) % 3];
+    let ask = |ids: Value| json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": ids }, "sandbox": null, "catalog": 0 } });
+    let model = n[leader].db().model();
+    let place = [
+        model.dimension("Region").unwrap().cell_element("R0").unwrap(),
+        model.dimension("Measure").unwrap().cell_element("Sales").unwrap(),
+    ];
+    // (The value 5 as a column of one number: its count, then one piece,
+    // the form of whole numbers and the number; and no texts.)
+    let five = json!([[[1], [16, 10]], []]);
+    let right = |raw: &mut Raw| raw.ask(&ask(ids(&place)))["CellsAt"]["cells"].clone();
+    assert_eq!(right(&mut Raw::admitted(t.cl.peer_ports[leader], other)), five);
+    assert!(place.iter().all(|id| *id < 256), "two ids of a byte each");
+    let (a, b) = (place[0] as u8, place[1] as u8);
+    let (two, whole) = (json!({ "$bytes": [2] }), vec![1u8, a, b]);
+    assert_eq!(ids(&place), json!([two, { "$bytes": whole }]));
+    let (longer, unknown): (Vec<u8>, Vec<u8>) = ([&whole[..], &[a]].concat(), vec![3u8, a, b]);
+    let wider: Vec<u8> = [&[4u8][..], &place[0].to_le_bytes(), &place[1].to_le_bytes()].concat();
+    let refused = [
+        // A list of the ids; a list of one nought, which read as a
+        // column of no ids.
+        json!(place),
+        json!([]),
+        json!([0]),
+        // The count as a number, or in more bytes than it needs.
+        json!([2, { "$bytes": whole }]),
+        json!([{ "$bytes": [0x82, 0] }, { "$bytes": whole }]),
+        // A count and no piece; a piece of one byte for two ids of one;
+        // of three; two pieces for one; a piece in a form there is none of;
+        // a piece that is no string of bytes.
+        json!([two]),
+        json!([two, { "$bytes": whole[..2] }]),
+        json!([two, { "$bytes": longer }]),
+        json!([two, { "$bytes": whole }, { "$bytes": whole }]),
+        json!([two, { "$bytes": unknown }]),
+        json!([two, "ab"]),
+        // The ids in four bytes each, or each of its own length in more
+        // bytes than it needs: forms the reader took and no writer writes.
+        json!([two, { "$bytes": wider }]),
+        json!([two, { "$bytes": [0, a | 0x80, 0, b] }]),
+    ];
+    for bad in &refused {
+        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        assert!(raw.send(&ask(bad.clone())));
+        assert!(raw.closed_within(5).is_some(), "the connection that sent the ids as {bad} was not closed");
+        assert_eq!(right(&mut Raw::admitted(t.cl.peer_ports[leader], other)), five, "after {bad}");
+    }
+    // The values of cells and a page of a cube as lists, which no node
+    // asks to be sent: closed as well.
+    for bad in [
+        json!({ "CellsAt": { "cells": [{ "Number": 5.0 }], "positions": [] } }),
+        json!({ "CellPage": [[[0, 0], 5.0]] }),
+        json!({ "LeavesAt": { "leaves": { "places": { "width": 2, "ids": [0, 0] }, "values": [5.0] }, "positions": [] } }),
+    ] {
+        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        assert!(raw.send(&bad));
+        assert!(raw.closed_within(5).is_some(), "the connection that sent {bad} was not closed");
+    }
+    works(&n, "K0", 1.0);
+    drop(n);
+    t.end();
+}
+
 /// Hazard: a page of a cube's cells asked for with numbers no page has (a
 /// start past every cell, a limit of every cell there could be): memory
 /// taken for the limit, or the thread serving the peer dying of it. Each
@@ -2773,7 +2968,16 @@ fn pages_of_cells_asked_for_with_absurd_numbers() {
         raw.recv()
     };
     let cells = |v: &Result<Option<Value>, String>| {
-        v.as_ref().ok().and_then(|v| v.as_ref()).and_then(|v| v["CellPage"].as_array().map(Vec::len))
+        // (A page is a column of its cells: its count, a string of one
+        // byte here, then for up to 500 cells a piece: the format of a
+        // frame of cells, then the count again.)
+        let page = v.as_ref().ok().and_then(|v| v.as_ref()).and_then(|v| v["CellPage"].as_array())?;
+        let count = page[0][0].as_u64().map(|n| n as usize)?;
+        assert_eq!(page.len(), 1 + usize::from(count > 0), "the pieces of a page of {count}");
+        if count > 0 {
+            assert_eq!((&page[1][0], &page[1][1]), (&json!(1), &json!(count)), "a frame of cells");
+        }
+        Some(count)
     };
     assert_eq!(cells(&page(0, 100)), Some(5));
     for (start, limit) in [(u64::MAX, 10), (1 << 40, 1), (0, u64::MAX), (u64::MAX, u64::MAX), (3, u64::MAX)] {
@@ -3107,4 +3311,180 @@ fn the_refusal_of_a_consensus_log_with_an_entry_of_zeros_names_the_file() {
     let why = said.expect_err("the node started on a log with an entry of zeros");
     assert!(!why.starts_with("PANIC"), "{why}");
     assert!(why.contains("raft.log"), "the refusal does not name the file: {why}");
+}
+
+/// What a node says of its member of shard 0: (last entry, last applied).
+fn shard_0(x: &Node) -> (Option<u64>, Option<u64>) {
+    let s = x.status();
+    let g = s["Groups"].as_array().unwrap().iter().find(|g| g["Group"] == "shard 0").unwrap().clone();
+    (g["LastLogIndex"].as_u64(), g["AppliedIndex"].as_u64())
+}
+
+/// Puts junk in the place of the payload of the frame `back` frames from
+/// the end of a consensus log: the frame keeps its entry's id and has a
+/// checksum that matches, and is no entry (what only a faulty writer
+/// leaves; a start reads the ids and decodes no entry). The frame's
+/// offset and its entry's index.
+fn no_entry(log: &Path, back: usize) -> (usize, u64) {
+    let bytes = std::fs::read(log).unwrap();
+    let all = frames(log);
+    let (at, len) = all[all.len() - 1 - back];
+    let mut content = bytes[at + 8..at + 8 + 24].to_vec();
+    let index = u64::from_le_bytes(content[..8].try_into().unwrap());
+    content.extend_from_slice(b"\xff\x13\x37 no entry");
+    let mut now = bytes[..at].to_vec();
+    now.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    now.extend_from_slice(&crc32fast::hash(&content).to_le_bytes());
+    now.extend_from_slice(&content);
+    now.extend_from_slice(&bytes[at + len..]);
+    std::fs::write(log, now).unwrap();
+    (at, index)
+}
+
+/// Hazard: an entry of a consensus log that is whole by its checksum and
+/// no entry, which the node has not applied yet (its database's own log
+/// lost its last record): the start reads the entry to apply it. The node
+/// does not start, and the refusal names the log and the place.
+#[test]
+fn the_refusal_of_a_consensus_log_entry_that_is_no_entry_names_the_file_and_the_place() {
+    let mut bad_at = 0;
+    let said = start_after(|folder| {
+        let logs = files(&folder.join("shards").join("0"), "sdtl");
+        let log = logs.last().unwrap();
+        cut(log, std::fs::metadata(log).unwrap().len() - 5);
+        bad_at = no_entry(&raft_log(folder, "shard-0"), 0).0;
+    });
+    let why = said.expect_err("the node started on an entry it cannot read and has not applied");
+    assert!(!why.starts_with("PANIC"), "{why}");
+    assert!(why.contains("raft.log") && why.contains(&format!("offset {bad_at} ")), "{why}");
+}
+
+/// Hazard: an entry of a consensus log that is whole by its checksum and
+/// no entry, which the node has applied: nothing reads it at the start,
+/// and the node starts. It is read when the node, as its group's leader,
+/// has to send it to a node that is behind. Node c misses six writes; the
+/// cluster stops; b, with such an entry among the six, and c start. Then:
+///
+/// * b's member of the group stops at the read and c gets neither that
+///   entry nor one after it; the shard has no leader and takes no write
+///   (as when b had not started), and nothing hangs or panics;
+/// * a started, the shard has a leader again, c is sent the entries, and
+///   writes and reads through every node, b too, are taken and alike;
+/// * b's folder removed, b joins again and holds what the others hold.
+#[test]
+fn an_applied_entry_that_is_no_entry_stops_its_group_on_the_node_that_has_to_send_it() {
+    let t = three_with(1, 3, 0);
+    let total = cell_q("K0", "Total", "Sales");
+    {
+        let n = t.refs();
+        for i in 0..4 {
+            put_soon(n[i % 3], "K0", &format!("R{i}"), "Sales", i as u64 + 1);
+        }
+        assert_eq!(agreed(&n, &total), vec![json!(10)]);
+        wait_until("the entries on every node", || n.iter().all(|x| shard_0(x) == shard_0(n[0])));
+    }
+    let Three { mut nodes, cl, dir, _turn } = t;
+    stop(vec![nodes.remove(2)]);
+    {
+        let n: Vec<&Node> = nodes.iter().collect();
+        for i in 0..6 {
+            put_soon(n[i % 2], "K0", "R4", "Sales", 20 + i as u64);
+        }
+        assert_eq!(agreed(&n, &total), vec![json!(35)]);
+        wait_until("the entries on both nodes", || {
+            shard_0(n[1]) == shard_0(n[0]) && shard_0(n[0]).0 == shard_0(n[0]).1
+        });
+    }
+    let held = shard_0(&nodes[0]).0.unwrap();
+    stop(nodes);
+    let log = raft_log(&dir.path().join("b"), "shard-0");
+    let (_, bad) = no_entry(&log, 2);
+    assert!(bad + 2 == held, "the entry is one of those c missed: {bad} of {held}");
+    let b = match cl.try_start(1, dir.path()) {
+        Ok(b) => b,
+        Err(why) => panic!("b did not start on an entry it has applied and need not read: {why}"),
+    };
+    let c = cl.start(2, dir.path());
+    let behind = shard_0(&c).0.unwrap();
+    assert!(behind < bad, "c holds the entry already: {behind}");
+    // b is elected (the longer log), reads the entry for c, and its
+    // member of the group stops: no leader, no write taken, c as it was.
+    wait_until("b to have led the shard and stopped", || shard_0(&b).0.is_some_and(|last| last > held));
+    assert_eq!(shard_0(&b).1, Some(held), "b applied what it appended as the leader");
+    // (Answered, not left waiting: 0 is a request that got no answer.)
+    for x in [&c, &b] {
+        assert_eq!(x.write("K0", "R5", "Sales", 1), 503, "a write to a shard whose only whole log cannot be read");
+    }
+    assert!(!b.leads("shard 0") && !c.leads("shard 0"));
+    assert_eq!(shard_0(&c), (Some(behind), Some(behind)), "c was sent entries of a log that cannot be read");
+    // With a, the shard goes on; b answers through the others.
+    let a = cl.start(0, dir.path());
+    {
+        let n = [&a, &b, &c];
+        wait_until("a leader of the shard", || a.leads("shard 0") || c.leads("shard 0"));
+        assert_eq!(agreed(&n, &total), vec![json!(35)]);
+        for (i, x) in n.iter().enumerate() {
+            put_soon(x, "K0", "R5", "Sales", 2 + i as u64);
+        }
+        fresh(&n, 2, &total, &[json!(39)]);
+        wait_until("the entries on a and c", || shard_0(&a) == shard_0(&c) && shard_0(&a).0 == shard_0(&a).1);
+        assert_eq!(shard_0(&b).1, Some(held), "b's member of the group stopped, and applied an entry since");
+        assert!(!b.leads("shard 0"));
+    }
+    // Its folder removed, b joins again.
+    stop(vec![b]);
+    std::fs::remove_dir_all(dir.path().join("b")).unwrap();
+    let b = cl.start(1, dir.path());
+    let n = [&a, &b, &c];
+    assert_eq!(agreed(&n, &total), vec![json!(39)]);
+    agreed(&n, &grid_q("K0"));
+    put_soon(&b, "K0", "R0", "Sales", 100);
+    fresh(&n, 1, &total, &[json!(138)]);
+    let stored = |x: &Node| x.db().model().cube("K0").unwrap().stored_cells();
+    wait_until("as many cells stored on every node", || n.iter().all(|x| stored(x) == stored(&a)));
+    stop(vec![a, b, c]);
+}
+
+/// Hazard: the last entry of a node's consensus log is whole by its
+/// checksum and no entry, the node has applied it and no node is behind.
+/// Started on it, the node would vote, and could be elected, by the id of
+/// an entry it cannot send. Node b does not start, and says which log and
+/// that it is the last entry; the file is left as it is; the other two
+/// go on, and take writes, without it.
+#[test]
+fn a_last_entry_that_is_no_entry_stops_the_start_of_its_node_and_the_others_go_on() {
+    let t = three_with(1, 3, 0);
+    let total = cell_q("K0", "Total", "Sales");
+    {
+        let n = t.refs();
+        for i in 0..6 {
+            put_soon(n[i % 3], "K0", &format!("R{}", i % 4), "Sales", i as u64 + 1);
+        }
+        assert_eq!(agreed(&n, &total), vec![json!(3 + 4 + 5 + 6)]);
+        wait_until("the entries on every node", || {
+            n.iter().all(|x| shard_0(x) == shard_0(n[0])) && shard_0(n[0]).0 == shard_0(n[0]).1
+        });
+    }
+    let Three { nodes, cl, dir, _turn } = t;
+    let held = shard_0(&nodes[0]).0.unwrap();
+    stop(nodes);
+    let log = raft_log(&dir.path().join("b"), "shard-0");
+    let (at, bad) = no_entry(&log, 0);
+    assert_eq!(bad, held, "the last entry");
+    let as_it_was = std::fs::read(&log).unwrap();
+    let why = match cl.try_start(1, dir.path()) {
+        Ok(b) => {
+            stop(vec![b]);
+            panic!("b started on a log whose last entry it cannot read")
+        }
+        Err(why) => why,
+    };
+    assert!(!why.starts_with("PANIC"), "{why}");
+    assert!(why.contains("raft.log") && why.contains(&format!("offset {at} ")), "{why}");
+    assert!(why.contains("the log's last entry"), "{why}");
+    assert!(std::fs::read(&log).unwrap() == as_it_was, "the log is left as it is");
+    let (a, c) = (cl.start(0, dir.path()), cl.start(2, dir.path()));
+    put_soon(&a, "K0", "R5", "Sales", 100);
+    fresh(&[&a, &c], 0, &total, &[json!(118)]);
+    stop(vec![a, c]);
 }

@@ -831,6 +831,6 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             }?;
             Msg::Cellset(Box::new(WireCellset { positions: db.positions_read(&read), ..result.into() }))
         }
-        other => return Err(io_err(format!("unexpected request {other:?}"))),
+        other => return Err(io_err(format!("unexpected request {}", other.kind()))),
     })
 }

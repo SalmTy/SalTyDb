@@ -167,6 +167,7 @@ pub(super) struct WireAxis {
     pub(super) len: u32,
     /// For every place of every tuple, in order: the index of its member,
     /// and the two display flags it has there.
+    #[serde(with = "saltydb_core::columns::whole")]
     pub(super) places: Vec<u32>,
 }
 

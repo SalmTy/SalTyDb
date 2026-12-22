@@ -1204,3 +1204,68 @@ fn a_shard_log_read_from_nothing_without_its_first_segment_is_refused() {
         assert!(files_of(&data) == before, "{what}: the folder is changed");
     }
 }
+
+/// Every file under `dir` with its length.
+fn files_under(dir: &Path) -> Vec<(String, u64)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                walk(base, &e.path(), out);
+            } else {
+                let name = e.path().strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((name, e.metadata().unwrap().len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A shard snapshot whose image is of another format (what a node of
+/// another version would send) is refused before anything of it is read
+/// or taken: the data folder holds the files it held, the snapshot's
+/// parts are where they were, and the snapshot as it was written installs
+/// afterwards. (The image's format was looked at last: its header was
+/// decoded and every part taken into the data folder as a run file first,
+/// and the files of a refused snapshot stayed there until a checkpoint.)
+#[test]
+fn a_shard_snapshot_of_another_image_format_is_refused_before_anything_of_it_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = loaded(&dir.path().join("source"));
+    source.checkpoint().unwrap();
+    write(&source, "Shared", shared_cells(&mut Gen(11), 30, 3.0));
+    let shard = source.model().cube("Shared").unwrap().shard();
+    let (manifest, parts) = (dir.path().join("manifest"), dir.path().join("parts"));
+    let lsn = source.write_shard_snapshot(shard, &manifest, &parts).unwrap();
+    assert!(fs::read_dir(&parts).unwrap().count() > 0, "a snapshot with parts");
+    let data = dir.path().join("replica");
+    let replica = Database::open(config(&data)).unwrap();
+    let (catalog_lsn, image) = source.write_catalog_image(Vec::new()).unwrap();
+    replica.install_catalog_image(catalog_lsn, &image[..]).unwrap();
+    // The manifest with the format of its image said to be the one before.
+    let mut bytes = fs::read(&manifest).unwrap();
+    assert_eq!(&bytes[24..30], b"SDCKPT", "the image of a snapshot begins after its head");
+    let format = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    bytes[32..36].copy_from_slice(&(format - 1).to_le_bytes());
+    let other = dir.path().join("manifest of the format before");
+    fs::write(&other, &bytes).unwrap();
+    let (before, held, sent) = (State::of(&replica), files_under(&data), files_under(&parts));
+    let e = replica.install_shard_snapshot(shard, lsn, &other, &parts).unwrap_err().to_string();
+    assert!(e.contains(&format!("format {}", format - 1)) && e.contains(&format!("reads format {format}")), "{e}");
+    assert!(e.contains("nothing of the snapshot is taken") && !e.contains("port the model"), "{e}");
+    assert_eq!(files_under(&data), held, "files put into the data folder for a snapshot that is refused");
+    assert_eq!(files_under(&parts), sent, "the snapshot's parts");
+    assert!(State::of(&replica) == before, "refused, and changed: {}", State::of(&replica).diff(&before));
+    // No image at all, and one cut before its format.
+    for cut in [24usize, 30, 35] {
+        let short = dir.path().join(format!("manifest cut at {cut}"));
+        fs::write(&short, &bytes[..cut]).unwrap();
+        assert!(replica.install_shard_snapshot(shard, lsn, &short, &parts).is_err(), "cut at {cut}");
+        assert_eq!(files_under(&data), held, "cut at {cut}");
+    }
+    // The snapshot as it was written installs.
+    replica.install_shard_snapshot(shard, lsn, &manifest, &parts).unwrap();
+    assert_eq!(State::of(&replica).cells["Shared"], State::of(&source).cells["Shared"]);
+}
