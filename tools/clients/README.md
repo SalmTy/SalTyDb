@@ -71,3 +71,21 @@ them at a server whose data matters.
 A scenario marked `xfail(strict=True)` is a call SalTyDB does not answer as TM1py needs; its reason
 names the request and the answer. It fails the run on the day it starts passing, so the mark is
 removed with the fix.
+
+#### TM1py's own test suite, as a measurement
+
+TM1py's source has a test suite of its own (`Tests/`, about 1,400 tests written against TM1). It is
+not in this repository and is no gate; run against SalTyDB it says how much of TM1py as a whole
+is answered:
+
+```
+node tools/clients/tm1py-suite.mjs <saltydb> <TM1py source>/Tests <python> <out folder> [minutes a file] [files] [relaxed]
+node tools/clients/tm1py-suite-stats.mjs <out folder> [--list]
+```
+
+The first starts a server of its own as `run.mjs` does (the suite closes sessions, disconnects
+users and deletes objects by fixed names), writes a `config.ini` with the run's password into the
+`Tests` folder for the run and removes it again, and runs the suite file by file; the second
+prints the counts and the failures by cause. `relaxed` starts the server with
+`Engine.MdxStrictNames` off and `Security.PasswordMinimumLength` 0: TM1py's tests write
+`[Dimension].[Element]` in MDX and use short passwords, which SalTyDB refuses by default.
