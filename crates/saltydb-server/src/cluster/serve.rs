@@ -826,7 +826,7 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
                 None => pin.run(|| {
                     let p = identity.principal();
                     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
-                    mdx::execute_in(&model, &query, opts, &filter, Some(&*db), Some(&*others))
+                    mdx::execute_taken(&model, &query, opts, &filter, Some(&*db), Some(&*others), None)
                 }),
             }?;
             Msg::Cellset(Box::new(WireCellset { positions: db.positions_read(&read), ..result.into() }))

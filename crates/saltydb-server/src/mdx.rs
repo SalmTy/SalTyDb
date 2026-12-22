@@ -309,14 +309,14 @@ fn execute_query(
             None => pin.run(|| {
                 let p = crate::rest::principal();
                 let filter = saltydb_core::security::ElementFilter::new(&model, &p);
-                mdx::execute_in(&model, &query, opts_mdx, &filter, Some(&**t), Some(&*others))
+                mdx::execute_taken(&model, &query, opts_mdx, &filter, Some(&**t), Some(&*others), None)
             }),
         },
         // Inside a transaction: this node's model, local cells.
         (None, _) => {
             let p = crate::rest::principal();
             let filter = saltydb_core::security::ElementFilter::new(&model, &p);
-            mdx::execute_in(&model, &query, opts_mdx, &filter, None, Some(&*others))
+            mdx::execute_taken(&model, &query, opts_mdx, &filter, None, Some(&*others), None)
         }
     }
     .map_err(mdx_error)?;

@@ -11,15 +11,15 @@ pub fn format_number(n: f64, fmt: &str) -> String {
     if f.is_empty() || f.eq_ignore_ascii_case("general") {
         return crate::scalar::number_text(n);
     }
-    // The common plain formats ("0.00", "0", "0.0000"): one formatting.
+    // The common plain formats ("0.00", "0", "0.0000"): one formatting
+    // (where it is right; otherwise rounded as below).
     if let Some(decimals) = plain_decimals(f) {
         let mut out = Vec::with_capacity(24);
         if push_fixed(&mut out, n, decimals) {
             return String::from_utf8(out).expect("digits");
         }
-        return fixed_exact(n, decimals);
     }
-    // And those next to them (`#,##0.00`, `0.0%`).
+    // Those and the ones next to them (`#,##0.00`, `0.0%`).
     let (digits, percent) = f.strip_suffix('%').map_or((f, false), |d| (d, true));
     let (digits, grouped) = digits.strip_prefix("#,##").map_or((digits, false), |d| (d, true));
     if let Some(decimals) = plain_decimals(digits) {
@@ -447,7 +447,9 @@ pub fn plain_decimals(fmt: &str) -> Option<usize> {
     }
 }
 
-/// A number with a fixed count of decimals (right for every value).
+/// A number with a fixed count of decimals (right for every value): what
+/// `push_fixed` is held to.
+#[cfg(test)]
 fn fixed_exact(n: f64, decimals: usize) -> String {
     if !n.is_finite() {
         return "#N/A".into();

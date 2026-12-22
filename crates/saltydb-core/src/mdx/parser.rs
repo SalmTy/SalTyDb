@@ -231,6 +231,11 @@ const PROPERTIES: &[&str] = &[
     "ancestors",
 ];
 
+/// Whether a name may follow a `.` without parentheses (see `PROPERTIES`).
+fn is_property(name: &str) -> bool {
+    PROPERTIES.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
 /// The cell properties `CELL PROPERTIES` accepts.
 const CELL_PROPERTIES: [&str; 16] = [
     "ACTION_TYPE",
@@ -297,13 +302,22 @@ impl<'a> P<'a> {
         p
     }
 
+    /// The lexer's next token: `None` at the end of the text, and from
+    /// where it refuses the text on (the refusal kept).
+    fn lex_one(&mut self) -> Option<(usize, Tok)> {
+        if self.refused.is_some() {
+            return None;
+        }
+        self.lexer.next().unwrap_or_else(|e| {
+            self.refused = Some(e);
+            None
+        })
+    }
+
     fn fill(&mut self) {
-        while self.t.len() < AHEAD && self.refused.is_none() {
-            match self.lexer.next() {
-                Ok(Some(token)) => self.t.push_back(token),
-                Ok(None) => break,
-                Err(e) => self.refused = Some(e),
-            }
+        while self.t.len() < AHEAD {
+            let Some(token) = self.lex_one() else { break };
+            self.t.push_back(token);
         }
     }
 
@@ -318,13 +332,7 @@ impl<'a> P<'a> {
     /// after the place the parser stopped at, as when the tokens were all
     /// made first.
     fn checked<T>(mut self, parsed: Result<T>) -> Result<T> {
-        while self.refused.is_none() {
-            match self.lexer.next() {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(e) => self.refused = Some(e),
-            }
-        }
+        while self.lex_one().is_some() {}
         match self.refused {
             Some(e) => Err(e),
             None => parsed,
@@ -459,17 +467,11 @@ impl<'a> P<'a> {
         let mut axes = Vec::new();
         if !self.is_word("FROM") {
             loop {
-                let non_empty = if self.is_word("NON") {
-                    self.bump();
+                let non_empty = self.eat_word("NON");
+                if non_empty {
                     self.expect_word("EMPTY")?;
-                    true
-                } else {
-                    false
-                };
-                let ignore_bad_tuples = self.is_word(crate::compat::IGNORE_BAD_TUPLES);
-                if ignore_bad_tuples {
-                    self.bump();
                 }
+                let ignore_bad_tuples = self.eat_word(crate::compat::IGNORE_BAD_TUPLES);
                 let set = self.expr()?;
                 let properties = self.dimension_properties()?;
                 self.expect_word("ON")?;
@@ -543,29 +545,23 @@ impl<'a> P<'a> {
 
     /// A WITH formula: an expression or a quoted expression ('...').
     fn formula(&mut self) -> Result<Expr> {
-        if let Some(Tok::Str(s, true)) = self.peek().cloned() {
-            // Old-style quoted formula; only if the whole formula is the string.
-            if matches!(self.peek_at(1), None | Some(Tok::Sym(",")) | Some(Tok::Word(_))) {
-                let followed_by_kw = match self.peek_at(1) {
-                    Some(Tok::Word(w)) => {
-                        let w = w.to_ascii_uppercase();
-                        matches!(w.as_str(), "MEMBER" | "SET" | "SELECT")
-                    }
-                    _ => true,
-                };
-                if followed_by_kw {
-                    self.bump();
-                    return parse_expression(&s);
-                }
+        // Old-style quoted formula; only if the whole formula is the string.
+        let whole = matches!(self.peek(), Some(Tok::Str(_, true)))
+            && match self.peek_at(1) {
+                None | Some(Tok::Sym(",")) => true,
+                Some(Tok::Word(w)) => ["MEMBER", "SET", "SELECT"].iter().any(|k| w.eq_ignore_ascii_case(k)),
+                _ => false,
+            };
+        if whole {
+            if let Some(Tok::Str(s, _)) = self.bump() {
+                return parse_expression(&s);
             }
         }
         self.expr()
     }
 
     fn axis_name(&mut self) -> Result<usize> {
-        let t = self.peek().cloned();
-        self.bump();
-        Ok(match t {
+        Ok(match self.bump() {
             Some(Tok::Num(n)) => n as usize,
             Some(Tok::Word(w)) => match w.to_ascii_uppercase().as_str() {
                 "COLUMNS" => 0,
@@ -785,7 +781,7 @@ impl<'a> P<'a> {
                     name: (*part.name).into(),
                     args: Some(args.into_boxed_slice()),
                 };
-            } else if !part.bracketed() && PROPERTIES.iter().any(|p| p.eq_ignore_ascii_case(&part.name)) {
+            } else if !part.bracketed() && is_property(&part.name) {
                 self.deeper()?;
                 e = Expr::Method { target: Box::new(e), name: (*part.name).into(), args: None };
             } else {
@@ -807,16 +803,13 @@ impl<'a> P<'a> {
     }
 
     fn primary(&mut self) -> Result<Expr> {
-        let t = self.peek().cloned();
-        match t {
-            Some(Tok::Num(n)) => {
-                self.bump();
-                Ok(Expr::Number(n))
-            }
-            Some(Tok::Str(s, _)) => {
-                self.bump();
-                Ok(Expr::Str(s))
-            }
+        match self.peek() {
+            // (The token taken, not copied.)
+            Some(Tok::Num(_) | Tok::Str(..)) => Ok(match self.bump() {
+                Some(Tok::Num(n)) => Expr::Number(n),
+                Some(Tok::Str(s, _)) => Expr::Str(s),
+                _ => unreachable!("looked at above"),
+            }),
             Some(Tok::Sym("(")) => {
                 self.bump();
                 // `()`: the empty tuple (an axis without dimensions).
@@ -869,8 +862,8 @@ impl<'a> P<'a> {
                 self.expect_word("END")?;
                 Ok(Expr::Case { operand, whens, otherwise })
             }
-            Some(Tok::Word(w)) if matches!(self.peek_at(1), Some(Tok::Sym("("))) => {
-                self.bump();
+            Some(Tok::Word(_)) if matches!(self.peek_at(1), Some(Tok::Sym("("))) => {
+                let Some(Tok::Word(w)) = self.bump() else { unreachable!("looked at above") };
                 let args = self.args()?;
                 Ok(Expr::Call { name: w.to_string().into(), args })
             }
@@ -884,10 +877,7 @@ impl<'a> P<'a> {
                             self.bump();
                             parts.push(self.id_part()?);
                         }
-                        Some(Tok::Word(w))
-                            if !PROPERTIES.contains(&w.to_ascii_lowercase().as_str())
-                                && !matches!(self.peek_at(2), Some(Tok::Sym("("))) =>
-                        {
+                        Some(Tok::Word(w)) if !is_property(w) && !matches!(self.peek_at(2), Some(Tok::Sym("("))) => {
                             self.bump();
                             parts.push(self.id_part()?);
                         }

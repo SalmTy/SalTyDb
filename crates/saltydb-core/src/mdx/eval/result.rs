@@ -99,17 +99,7 @@ impl<'a> TupleRef<'a> {
 
     pub fn iter_indexed(&self) -> impl ExactSizeIterator<Item = (usize, TupleMember<'a>)> + use<'a> {
         let this = *self;
-        (0..this.places.len()).map(move |i| {
-            let p = this.places[i];
-            (
-                p.member as usize,
-                TupleMember {
-                    member: &this.members[p.member as usize],
-                    display_info: p.info.into(),
-                    display_info_above: p.above.into(),
-                },
-            )
-        })
+        (0..this.places.len()).map(move |i| (this.places[i].member as usize, this.get(i).expect("within the tuple")))
     }
 }
 

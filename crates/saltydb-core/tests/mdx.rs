@@ -1832,3 +1832,73 @@ fn members_below_a_second_parent_keep_the_path() {
         ]
     );
 }
+
+/// `Hierarchize` puts members in their hierarchy's order, depth first from
+/// the roots in order, an element under two parents where it is first met,
+/// calculated members last in the order they were defined; with `POST`,
+/// below their descendants. Against the order written out by hand, in a
+/// hierarchy of single parents and in one where an element has two.
+#[test]
+fn hierarchize_orders_by_the_hierarchy_walked_depth_first() {
+    let (_d, db) = db();
+    // (North under Other too: met first under Total. Top, made last, is
+    // above all: first in the walk, last by its index.)
+    db.execute(vec![
+        edge("Region", "Other", "North", -2.0),
+        add("Region", "Top", ElementType::Consolidated),
+        edge("Region", "Top", "Total", 1.0),
+    ])
+    .unwrap();
+    let order = |set: &str, post: bool| {
+        let post = if post { ", POST" } else { "" };
+        let r = run(
+            &db,
+            &format!(
+                "WITH MEMBER {R}.[Z] AS 1 MEMBER {R}.[Y] AS 2 MEMBER {MO}.[Z] AS 3 \
+                 SELECT {{HIERARCHIZE({{{set}}}{post})}} ON 0 FROM [Sales]"
+            ),
+        );
+        names(&r, 0)
+    };
+    let regions =
+        ["Y", "West", "North", "Z", "Other", "Top", "South", "Total"].map(|m| format!("{R}.[{m}]")).join(", ");
+    assert_eq!(order(&regions, false), ["Top", "Total", "North", "South", "Other", "West", "Z", "Y"]);
+    assert_eq!(order(&regions, true), ["North", "South", "West", "Other", "Total", "Top", "Z", "Y"]);
+    let months = ["Feb", "Z", "Q1", "Jan"].map(|m| format!("{MO}.[{m}]")).join(", ");
+    assert_eq!(order(&months, false), ["Q1", "Jan", "Feb", "Z"]);
+    assert_eq!(order(&months, true), ["Jan", "Feb", "Q1", "Z"]);
+}
+
+/// A dynamic subset worked out inside calculated members built on one
+/// another, more than forty deep, is worked out (it failed as "recursive":
+/// the depth of the calculated members was counted against the subset's);
+/// a subset whose expression leads back to itself is still refused.
+#[test]
+fn subsets_deep_in_calculated_members_are_not_taken_for_recursive() {
+    let (_d, db) = db();
+    let subset = |name: &str, expression: &str| Op::CreateSubset {
+        dimension: "Month".into(),
+        hierarchy: String::new(),
+        name: name.into(),
+        expression: Some(expression.into()),
+        elements: Vec::new(),
+    };
+    db.execute(vec![
+        subset("Open", &format!("{{{MO}.[Jan], {MO}.[Feb]}}")),
+        subset("Loop", &format!("{{{MO}.[Back]}}")),
+        subset("Back", &format!("{{{MO}.[Loop]}}")),
+    ])
+    .unwrap();
+    let mut with = format!("WITH MEMBER {ME}.[M0] AS Count({MO}.[Open]) ");
+    for k in 1..=45 {
+        with.push_str(&format!("MEMBER {ME}.[M{k}] AS {ME}.[M{}] + 1 ", k - 1));
+    }
+    let r = run(&db, &format!("{with}SELECT {{{ME}.[M45]}} ON 0 FROM [Sales]"));
+    assert_eq!(values(&r), ["47"]);
+    let model = db.model();
+    for set in ["Loop", "Back"] {
+        let query = mdx::parse_query(&format!("SELECT {{{MO}.[{set}]}} ON 0 FROM [Sales]")).unwrap();
+        let e = mdx::execute(&model, &query, MdxOptions::default(), &AllowAll).expect_err("refused");
+        assert!(e.to_string().contains("is recursive"), "{e}");
+    }
+}

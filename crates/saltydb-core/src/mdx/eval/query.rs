@@ -64,57 +64,9 @@ impl<'a> Evaluator<'a> {
     ) -> Result<AxisResult> {
         let expr = crate::mdx::parser::parse_expression(src)?;
         // Set expressions are not bound to a cube.
-        let mut ev = Evaluator {
-            rules_kind: None,
-            model,
-            cube: None,
-            dims: Vec::new(),
-            opts,
-            filter,
-            masks: false,
-            hiers: Vec::new(),
-            calcs: Vec::new(),
-            set_exprs: HashMap::default(),
-            sets: HashMap::default(),
-            inline_sets: HashMap::default(),
-            levels: Default::default(),
-            occurrences: Default::default(),
-            cache: Default::default(),
-            depth: 0,
-            sparse_exact: false,
-            extra_slots: Vec::new(),
-            named_hiers: Vec::new(),
-            lenient_members: true,
-            source,
-            foreign: HashMap::default(),
-            named_cubes: Vec::new(),
-            secured: filter.restricts_elements(),
-            hidden_seen: HashMap::default(),
-            hidden_ids: Default::default(),
-            prefetched: Default::default(),
-            collecting: None,
-            elsewhere: None,
-            evaluating: Vec::new(),
-            making_sets: Vec::new(),
-            meets: HashMap::default(),
-            defaults: Vec::new(),
-            axis_h: Vec::new(),
-            members_by_id: HashMap::default(),
-            databases: None,
-            set_context: None,
-            kept_aggregates: HashMap::default(),
-            rank_tables: HashMap::default(),
-            kept_sets: HashMap::default(),
-            kept_tuples: 0,
-            covers: HashMap::default(),
-            holding: Default::default(),
-            uniform: HashMap::default(),
-            noted: Default::default(),
-            limited: Default::default(),
-            hier_orders: HashMap::default(),
-            distinct: HashMap::default(),
-            missing_member: std::cell::Cell::new(false),
-        };
+        let mut ev = Evaluator::blank(model, opts, filter);
+        ev.lenient_members = true;
+        ev.source = source;
         let set = ev.eval_set(&expr, &[], None)?;
         ev.check_places(&[], std::slice::from_ref(&set))?;
         Ok(ev.axis_result(&set))
@@ -194,8 +146,8 @@ impl<'a> Evaluator<'a> {
         if fast.is_none() && !self.opts.cell_by_cell {
             let calc_in_ctx = ctx.iter().any(|m| matches!(m.id, MId::Calc(_)));
             let has_calc = |t: &Tuple| t.iter().any(|m| matches!(m.id, MId::Calc(_)));
-            let total = axes.iter().try_fold(1usize, |acc, a| acc.checked_mul(a.len()));
-            if total.is_some_and(|t| t <= PREFETCH_MAX) && (calc_in_ctx || axes.iter().any(|a| a.iter().any(has_calc)))
+            if product(&axes).is_some_and(|t| t <= PREFETCH_MAX)
+                && (calc_in_ctx || axes.iter().any(|a| a.iter().any(has_calc)))
             {
                 // (The axes applied as the cells are: the first last.)
                 // (Those with a calculated member alone are kept, each put
@@ -255,13 +207,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         // Cells: axis 0 varies fastest.
-        let total = axes
-            .iter()
-            .try_fold(1usize, |acc, a| acc.checked_mul(a.len()))
-            .filter(|t| *t <= self.opts.max_cells.min(MAX_SET_TUPLES))
-            .ok_or_else(|| {
-                Error::MemoryLimit(format!("a cellset of more than {} cells", self.opts.max_cells.min(MAX_SET_TUPLES)))
-            })?;
+        let total = self.cellset_size(&axes)?;
         let cells = match fast {
             Some(cells) => cells,
             None => {
@@ -286,13 +232,7 @@ impl<'a> Evaluator<'a> {
                         }
                         cells.push(self.cell_result(&c)?);
                     }
-                    for (k, a) in axes.iter().enumerate() {
-                        idx[k] += 1;
-                        if idx[k] < a.len() {
-                            break;
-                        }
-                        idx[k] = 0;
-                    }
+                    grid::next_index(&mut idx, axes.iter().map(Vec::len));
                 }
                 cells.shrink();
                 cells
@@ -352,8 +292,7 @@ impl<'a> Evaluator<'a> {
             // (The tuples, and the places of their members in the result.)
             bytes = bytes.saturating_add(memory::tuples(a.len(), width)).saturating_add(a.len() * width * 12);
         }
-        let cells = axes.iter().try_fold(1usize, |acc, a| acc.checked_mul(a.len()));
-        if let Some(cells) = cells.filter(|n| *n <= self.opts.max_cells.min(MAX_SET_TUPLES)) {
+        if let Some(cells) = product(axes).filter(|n| *n <= self.opts.max_cells.min(MAX_SET_TUPLES)) {
             bytes = bytes.saturating_add(memory::cells(cells, self.dims.len()));
         }
         self.holding.take(bytes)
@@ -395,11 +334,7 @@ impl<'a> Evaluator<'a> {
         for a in &q.axes {
             let mut f = Vec::new();
             self.missing_member.set(false);
-            let lenient = self.lenient_members;
-            self.lenient_members = lenient || a.ignore_bad_tuples;
-            let r = self.factors(&a.set, ctx, &mut f);
-            self.lenient_members = lenient;
-            r?;
+            self.with_lenient(a.ignore_bad_tuples, |me| me.factors(&a.set, ctx, &mut f))?;
             met_missing.push(self.missing_member.replace(false) && !a.ignore_bad_tuples);
             factored.push(f);
         }
@@ -418,10 +353,9 @@ impl<'a> Evaluator<'a> {
         // from, and stay off the slicer. (They went to the slicer.)
         for (a, first) in firsts.iter_mut().enumerate() {
             if first.is_none() && !empty_sets[a] {
-                let lenient = self.lenient_members;
-                self.lenient_members = lenient || q.axes[a].ignore_bad_tuples;
-                *first = self.sample_tuple(&q.axes[a].set, ctx).unwrap_or(None);
-                self.lenient_members = lenient;
+                *first = self
+                    .with_lenient(q.axes[a].ignore_bad_tuples, |me| me.sample_tuple(&q.axes[a].set, ctx))
+                    .unwrap_or(None);
                 self.missing_member.set(false);
             }
         }
@@ -477,13 +411,12 @@ impl<'a> Evaluator<'a> {
         match e {
             Expr::Set(items) if !items.is_empty() => self.sample_tuple(&items[0], ctx),
             Expr::Call { name, args }
-                if !args.is_empty()
-                    && (name.eq_ignore_ascii_case("crossjoin") || name.eq_ignore_ascii_case("nonemptycrossjoin")) =>
+                if !args.is_empty() && matches!(name.func(), Some(Func::Crossjoin | Func::Nonemptycrossjoin)) =>
             {
                 crossed(self, &args.iter().collect::<Vec<_>>())
             }
             Expr::Binary { op: BinOp::Mul, left, right } => crossed(self, &[left, right]),
-            Expr::Call { name, args } if args.len() >= 2 && name.eq_ignore_ascii_case("generate") => {
+            Expr::Call { name, args } if args.len() >= 2 && name.func() == Some(Func::Generate) => {
                 self.sample_tuple(&args[1], ctx)
             }
             Expr::Call { args, .. } if !args.is_empty() => self.sample_tuple(&args[0], ctx),
@@ -574,7 +507,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn factors(&mut self, e: &Expr, ctx: &[Mem], out: &mut Vec<Vec<Tuple>>) -> Result<()> {
         match e {
             Expr::Set(items) if items.len() == 1 => self.factors(&items[0], ctx, out),
-            Expr::Call { name, args } if name.eq_ignore_ascii_case("crossjoin") && !args.is_empty() => {
+            Expr::Call { name, args } if name.func() == Some(Func::Crossjoin) && !args.is_empty() => {
                 args.iter().try_for_each(|a| self.factors(a, ctx, out))
             }
             Expr::Binary { op: BinOp::Mul, left, right } => {
@@ -1167,25 +1100,43 @@ impl<'a> Evaluator<'a> {
                 break;
             }
             let c = self.apply_tuple(ctx, &t);
-            let nonempty = match filter {
-                None => !Self::is_empty(&self.cell_unmasked(&c)?),
-                Some(fs) => {
-                    let mut any = false;
-                    for f in fs {
-                        let c2 = self.apply_tuple(&c, f);
-                        if !Self::is_empty(&self.cell_unmasked(&c2)?) {
-                            any = true;
-                            break;
-                        }
-                    }
-                    any
-                }
-            };
-            if nonempty {
+            if self.non_empty_at(&c, filter)? {
                 out.push(t);
             }
         }
         Ok(())
+    }
+
+    /// Whether the cell at `c` holds something, or with `filter`, the cell
+    /// at some tuple of `filter` there.
+    fn non_empty_at(&mut self, c: &[Mem], filter: Option<&[Tuple]>) -> Result<bool> {
+        let Some(fs) = filter else { return Ok(!Self::is_empty(&self.cell_unmasked(c)?)) };
+        for f in fs {
+            let at = self.apply_tuple(c, f);
+            if !Self::is_empty(&self.cell_unmasked(&at)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Runs `f` with unknown members evaluating to nothing where `lenient`
+    /// (as they may already).
+    fn with_lenient<R>(&mut self, lenient: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let was = self.lenient_members;
+        self.lenient_members = was || lenient;
+        let r = f(self);
+        self.lenient_members = was;
+        r
+    }
+
+    /// The cells a grid of these axes has, refused past what a cellset may
+    /// have.
+    pub(super) fn cellset_size(&self, axes: &[Vec<Tuple>]) -> Result<usize> {
+        let most = self.opts.max_cells.min(MAX_SET_TUPLES);
+        product(axes)
+            .filter(|t| *t <= most)
+            .ok_or_else(|| Error::MemoryLimit(format!("a cellset of more than {most} cells")))
     }
 
     /// Reads ahead what the calculated cells of a grid read (see `execute`),
@@ -1402,13 +1353,8 @@ impl<'a> Evaluator<'a> {
         // The query's own cells, read as its expressions read them: they go
         // to `prefetched`, by their coordinates alone.
         for chunk in own.chunks(PREFETCH_BATCH) {
-            let values = match self.source {
-                Some(source) => source.read_cells(self.model, cube, crate::places::Places::of(chunk)?)?,
-                None => {
-                    let refs: Vec<&[ElementId]> = chunk.iter().map(Vec::as_slice).collect();
-                    self.model.read_many(cube, &refs)?
-                }
-            };
+            let refs: Vec<&[ElementId]> = chunk.iter().map(Vec::as_slice).collect();
+            let values = self.read_block(cube, &refs)?;
             self.prefetched.extend(chunk.iter().cloned().zip(values));
         }
         // Cells named with their cube, `[cube].(tuple)`: per cube, to the
@@ -1420,17 +1366,9 @@ impl<'a> Evaluator<'a> {
             let target = self.model.cube(&name)?.clone();
             for chunk in wanted[at..end].chunks(PREFETCH_BATCH) {
                 let refs: Vec<&[ElementId]> = chunk.iter().map(|(_, ids)| ids.as_slice()).collect();
-                let values = match self.source {
-                    Some(source) => source.read_cells(self.model, &target, crate::places::Places::of(&refs)?)?,
-                    None => self.model.read_many(&target, &refs)?,
-                };
+                let values = self.read_block(&target, &refs)?;
                 for ((_, ids), v) in chunk.iter().zip(values) {
-                    let as_v = match v {
-                        CellValue::Number(0.0) => V::Empty,
-                        CellValue::Number(n) => V::Num(n),
-                        CellValue::String(s) => V::Str(s),
-                    };
-                    self.foreign.insert((name.clone(), ids.clone()), as_v);
+                    self.foreign.insert((name.clone(), ids.clone()), V::from(v));
                 }
             }
             at = end;

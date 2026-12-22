@@ -25,32 +25,7 @@ pub fn execute(
     opts: MdxOptions,
     filter: &dyn MemberFilter,
 ) -> Result<CellsetResult> {
-    execute_with(model, query, opts, filter, None)
-}
-
-/// Like [`execute`], reading cells through `source` (a clustered database
-/// fetches other nodes' cells remotely).
-pub fn execute_with(
-    model: &Model,
-    query: &ast::Query,
-    opts: MdxOptions,
-    filter: &dyn MemberFilter,
-    source: Option<&dyn CellSource>,
-) -> Result<CellsetResult> {
-    execute_in(model, query, opts, filter, source, None)
-}
-
-/// Like [`execute_with`], with the server's other databases at hand for
-/// `[database].[cube].(tuple)`.
-pub fn execute_in(
-    model: &Model,
-    query: &ast::Query,
-    opts: MdxOptions,
-    filter: &dyn MemberFilter,
-    source: Option<&dyn CellSource>,
-    databases: Option<&dyn Databases>,
-) -> Result<CellsetResult> {
-    execute_taken(model, query, opts, filter, source, databases, None)
+    execute_taken(model, query, opts, filter, None, None, None)
 }
 
 /// The snapshot a query reads, taken here with its cubes' writers paused
@@ -63,7 +38,10 @@ pub fn take_snapshot(model: &Model, query: &ast::Query) -> Result<crate::cube::T
     Ok(crate::cube::Snapshot::capture_consistent(&cubes))
 }
 
-/// Like [`execute_in`], reading `taken` (see [`take_snapshot`]) when given.
+/// Like [`execute`], reading cells through `source` (a clustered database
+/// fetches other nodes' cells remotely), with the server's other databases
+/// at hand for `[database].[cube].(tuple)`, and reading `taken` (see
+/// [`take_snapshot`]) when given.
 pub fn execute_taken(
     model: &Model,
     query: &ast::Query,
@@ -89,11 +67,9 @@ pub fn execute_taken(
         result.database = query.cube.database.clone();
         Ok(result)
     };
-    // A cellset is one consistent snapshot of the cubes it reads: run
-    // optimistically and repeat when any of them changed meanwhile; after a
-    // few attempts, run once with their writers paused.
-    // The versions are taken with the cubes' writers paused for a moment,
-    // so they are one state across cubes; the query then reads that state
+    // A cellset is one consistent snapshot of the cubes it reads: the
+    // versions are taken with the cubes' writers paused for a moment, so
+    // they are one state across cubes; the query then reads that state
     // while writers carry on.
     let _snapshot = match taken {
         Some(t) => t.install(),
@@ -155,47 +131,22 @@ fn query_names(query: &ast::Query, f: &mut dyn FnMut(&str)) {
         parts.iter().for_each(|p| f(&p.name));
     }
     fn expr(e: &Expr, f: &mut dyn FnMut(&str)) {
-        match e {
-            Expr::Number(_) | Expr::Null => {}
-            Expr::Str(s) => f(s),
-            Expr::Id(parts) => ids(parts, f),
-            Expr::Tuple(items) | Expr::Set(items) => items.iter().for_each(|i| expr(i, f)),
-            Expr::Call { name, args } => {
-                f(name);
-                args.iter().for_each(|a| expr(a, f));
-            }
-            Expr::Method { target, name, args } => {
-                f(name);
-                expr(target, f);
-                args.iter().flatten().for_each(|a| expr(a, f));
-            }
-            Expr::Unary { expr: inner, .. } => expr(inner, f),
-            Expr::Binary { left, right, .. } => {
-                expr(left, f);
-                expr(right, f);
-            }
-            Expr::Range(a, b) => {
-                expr(a, f);
-                expr(b, f);
-            }
-            Expr::Case { operand, whens, otherwise } => {
-                operand.iter().for_each(|o| expr(o, f));
-                for (when, then) in whens {
-                    expr(when, f);
-                    expr(then, f);
+        // (As deep as the expression: a row of operators is a tree as deep
+        // as the row is long.)
+        crate::with_stack(|| {
+            match e {
+                Expr::Str(s) => f(s),
+                Expr::Id(parts) => ids(parts, f),
+                Expr::Call { name, .. } => f(name),
+                Expr::Method { name, .. } => f(name),
+                Expr::CubeTuple { cube, .. } => {
+                    cube.database.iter().for_each(|d| f(d));
+                    f(&cube.cube);
                 }
-                otherwise.iter().for_each(|o| expr(o, f));
+                _ => {}
             }
-            Expr::Is { expr: inner, what } => {
-                expr(inner, f);
-                expr(what, f);
-            }
-            Expr::CubeTuple { cube, items } => {
-                cube.database.iter().for_each(|d| f(d));
-                f(&cube.cube);
-                items.iter().for_each(|i| expr(i, f));
-            }
-        }
+            e.for_each_child(|c| expr(c, f));
+        })
     }
     for item in &query.with {
         match item {
@@ -235,4 +186,34 @@ pub fn execute_set_with(
     source: Option<&dyn CellSource>,
 ) -> Result<AxisResult> {
     Evaluator::evaluate_set(model, mdx, opts, filter, source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ast::{BinOp, CubeRef, Expr, Query, WithItem};
+
+    /// The names of a query are found however deep its expressions are (a
+    /// row of operators is a tree as deep as the row is long), without
+    /// running off the stack.
+    #[test]
+    fn names_of_a_deep_expression_are_found() {
+        let mut e = Expr::Str("first".into());
+        for _ in 0..200_000 {
+            e = Expr::Binary { op: BinOp::Add, left: Box::new(e), right: Box::new(Expr::Number(1.0)) };
+        }
+        let query = Query {
+            with: vec![WithItem::Set { name: "s".into(), expr: e }],
+            axes: Vec::new(),
+            cube: CubeRef { database: None, cube: "c".into() },
+            slicer: None,
+            slicer_properties: None,
+            cell_properties: None,
+        };
+        let mut names = Vec::new();
+        super::query_names(&query, &mut |n| names.push(n.to_string()));
+        assert_eq!(names, ["s", "first", "c"]);
+        // (A tree this deep is dropped a level at a time, past the stack:
+        // the parser never makes one.)
+        std::mem::forget(query);
+    }
 }

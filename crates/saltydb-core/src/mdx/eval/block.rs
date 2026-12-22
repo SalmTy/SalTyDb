@@ -55,31 +55,35 @@ pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
             V::Num(0.0) => V::Empty,
             v => v,
         },
-        BlockExpr::Binary(op, exact, l, r) => {
-            let (l, r) = (run_block(l, leaf), run_block(r, leaf));
-            match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => arith(*op, &l, &r),
-                BinOp::And => V::Bool(Evaluator::truthy(&l) && Evaluator::truthy(&r)),
-                BinOp::Or => V::Bool(Evaluator::truthy(&l) || Evaluator::truthy(&r)),
-                BinOp::Xor => V::Bool(Evaluator::truthy(&l) ^ Evaluator::truthy(&r)),
-                BinOp::Concat => V::Str(Evaluator::text(&l) + &Evaluator::text(&r)),
-                _ => {
-                    // A number never compares with a string.
-                    if matches!((&l, &r), (V::Num(_), V::Str(_)) | (V::Str(_), V::Num(_))) {
-                        return V::Bool(false);
-                    }
-                    let o = compare(&l, &r, *exact);
-                    use std::cmp::Ordering::*;
-                    V::Bool(match op {
-                        BinOp::Eq => o == Some(Equal),
-                        BinOp::Ne => o != Some(Equal),
-                        BinOp::Lt => o == Some(Less),
-                        BinOp::Le => matches!(o, Some(Less | Equal)),
-                        BinOp::Gt => o == Some(Greater),
-                        _ => matches!(o, Some(Greater | Equal)),
-                    })
-                }
+        BlockExpr::Binary(op, exact, l, r) => scalar_binary(*op, *exact, &run_block(l, leaf), &run_block(r, leaf)),
+    }
+}
+
+/// A binary operator over two values of cells (not sets), both worked out
+/// already. `exact`: texts compared are told apart by case.
+pub(super) fn scalar_binary(op: BinOp, exact: bool, l: &V, r: &V) -> V {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => arith(op, l, r),
+        BinOp::And => V::Bool(Evaluator::truthy(l) && Evaluator::truthy(r)),
+        BinOp::Or => V::Bool(Evaluator::truthy(l) || Evaluator::truthy(r)),
+        BinOp::Xor => V::Bool(Evaluator::truthy(l) ^ Evaluator::truthy(r)),
+        BinOp::Concat => V::Str(Evaluator::text(l) + &Evaluator::text(r)),
+        _ => {
+            // The reference server: a number never compares with a string
+            // (every operator yields false), e.g. a numeric cell `<> ''`.
+            if matches!((l, r), (V::Num(_), V::Str(_)) | (V::Str(_), V::Num(_))) {
+                return V::Bool(false);
             }
+            let o = compare(l, r, exact);
+            use std::cmp::Ordering::*;
+            V::Bool(match op {
+                BinOp::Eq => o == Some(Equal),
+                BinOp::Ne => o != Some(Equal),
+                BinOp::Lt => o == Some(Less),
+                BinOp::Le => matches!(o, Some(Less | Equal)),
+                BinOp::Gt => o == Some(Greater),
+                _ => matches!(o, Some(Greater | Equal)),
+            })
         }
     }
 }

@@ -445,7 +445,7 @@ pub(super) fn write_cells_picked(
         let stop = to.min(at + 4096);
         {
             let cells = cs.cells.read();
-            let (values, flags, fmt_ids, formats) = cells.raw_columns();
+            let (values, flags, formats) = cells.raw_columns();
             if format_decimals.len() != formats.len() {
                 format_decimals = formats.iter().map(|f| saltydb_core::mdx::format::plain_decimals(f)).collect();
             }
@@ -466,8 +466,8 @@ pub(super) fn write_cells_picked(
                     buf.extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
                     buf.extend_from_slice(p1);
                     let raw = values[i];
-                    let is_null = fl & crate::cellset::Cells::FLAG_NULL != 0;
-                    let is_str = fl & crate::cellset::Cells::FLAG_STRING != 0;
+                    let is_null = fl & saltydb_core::mdx::cells::NULL != 0;
+                    let is_str = fl & saltydb_core::mdx::cells::STRING != 0;
                     if is_null {
                         buf.extend_from_slice(b"null");
                     } else if is_str {
@@ -480,13 +480,13 @@ pub(super) fn write_cells_picked(
                         buf.extend_from_slice(b"null");
                     }
                     buf.extend_from_slice(p2);
-                    let hidden = fl & crate::cellset::Cells::FLAG_HIDDEN != 0;
+                    let hidden = fl & saltydb_core::mdx::cells::HIDDEN != 0;
                     if hidden {
                         buf.extend_from_slice(b"\"\"");
                     } else if is_str {
                         text(&mut buf, cells.string_at(raw.to_bits()))?;
                     } else {
-                        let fidx = if fmt_ids.is_empty() { 0 } else { fmt_ids[i] as usize };
+                        let fidx = cells.format_index(i);
                         let x = if is_null { 0.0 } else { raw };
                         let plain = format_decimals.get(fidx).copied().flatten().is_some_and(|decimals| {
                             buf.push(b'"');

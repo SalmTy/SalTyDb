@@ -219,34 +219,6 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// Depth-first (hierarchical) position of every member, for Hierarchize.
-    pub(super) fn hier_order(&self, h: u16) -> HashMap<ElementId, usize> {
-        let hier = self.h(h);
-        let mut order = HashMap::default();
-        let mut stack: Vec<ElementId> = hier.roots().collect::<Vec<_>>();
-        stack.reverse();
-        while let Some(e) = stack.pop() {
-            if order.contains_key(&e) {
-                continue;
-            }
-            order.insert(e, order.len());
-            for (c, _) in hier.children(e).iter().rev() {
-                stack.push(*c);
-            }
-        }
-        order
-    }
-
-    /// `hier_order`, kept for the rest of the query.
-    pub(super) fn hier_order_kept(&mut self, h: u16) -> Arc<HashMap<ElementId, usize>> {
-        if let Some(ord) = self.hier_orders.get(&h) {
-            return ord.clone();
-        }
-        let ord = Arc::new(self.hier_order(h));
-        self.hier_orders.insert(h, ord.clone());
-        ord
-    }
-
     /// Hierarchize of a set holding members reached under a second parent:
     /// each member stands under the parent it was reached through (its
     /// first parent otherwise), by its place among its parent's children

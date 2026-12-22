@@ -101,9 +101,7 @@ pub trait CellSource: Sync {
 
     /// Reads many cells at once (one round trip for cells stored on
     /// another node).
-    fn read_cells(&self, model: &Model, cube: &Cube, coords: crate::places::Places) -> Result<Vec<CellValue>> {
-        coords.rows().map(|c| self.read_cell(model, cube, c)).collect()
-    }
+    fn read_cells(&self, model: &Model, cube: &Cube, coords: crate::places::Places) -> Result<Vec<CellValue>>;
 
     /// A cell at totals made for the query (see `rules::read_total`), or
     /// `None` where the source cannot work it out here (the cube's cells
@@ -114,21 +112,15 @@ pub trait CellSource: Sync {
         cube: &Cube,
         coords: &[ElementId],
         totals: &crate::rules::Totals,
-    ) -> Result<Option<CellValue>> {
-        crate::rules::read_total(model, cube, coords, totals).map(Some)
-    }
+    ) -> Result<Option<CellValue>>;
 
     /// [`Self::read_cells`] over borrowed addresses (a source that reads
     /// locally needs no copy of them).
-    fn read_cells_ref(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
-        self.read_cells(model, cube, crate::places::Places::of(coords)?)
-    }
+    fn read_cells_ref(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>>;
 
     /// Whether the cube's cells are read from another node (worth reading
     /// in batches).
-    fn is_remote(&self, _model: &Model, _cube: &Cube) -> bool {
-        false
-    }
+    fn is_remote(&self, model: &Model, cube: &Cube) -> bool;
 }
 
 /// Grids with NON EMPTY axes larger than this find their candidate tuples
@@ -339,6 +331,17 @@ impl Mem {
 
 type Tuple = Vec<Mem>;
 
+/// The elements of members, `None` where one is a calculated member.
+fn element_ids(members: &[Mem]) -> Option<Vec<ElementId>> {
+    members
+        .iter()
+        .map(|m| match m.id {
+            MId::Element(e) => Some(e),
+            MId::Calc(_) => None,
+        })
+        .collect()
+}
+
 thread_local! {
     /// Sets of queries (`WITH SET`) worked out on this thread (tests).
     static NAMED_SETS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -449,27 +452,27 @@ fn element_formats(model: &Model, axes: &[AxisResult], query_axes: usize, cells:
 }
 
 /// Functions that make a set from their arguments and nothing else.
-const SET_FUNCTIONS_OF_THEIR_ARGUMENTS: &[&str] = &[
-    "head",
-    "tail",
-    "subset",
-    "hierarchize",
-    "distinct",
-    "union",
-    "except",
-    "intersect",
-    "crossjoin",
-    "descendants",
-    "ancestors",
-    "ancestor",
-    "drilldownmember",
-    crate::compat::DRILLDOWN_MEMBER,
-    crate::compat::SUBSET_ALL,
-    crate::compat::FILTER_BY_LEVEL,
-    crate::compat::FILTER_BY_PATTERN,
-    crate::compat::SORT,
-    crate::compat::SORT_BY_INDEX,
-    crate::compat::SUBSET_TO_SET,
+const SET_FUNCTIONS_OF_THEIR_ARGUMENTS: &[Func] = &[
+    Func::Head,
+    Func::Tail,
+    Func::Subset,
+    Func::Hierarchize,
+    Func::Distinct,
+    Func::Union,
+    Func::Except,
+    Func::Intersect,
+    Func::Crossjoin,
+    Func::Descendants,
+    Func::Ancestors,
+    Func::Ancestor,
+    Func::Drilldownmember,
+    Func::ExtDrilldownmember,
+    Func::ExtSubsetall,
+    Func::ExtFilterbylevel,
+    Func::ExtFilterbypattern,
+    Func::ExtSort,
+    Func::ExtSortbyindex,
+    Func::ExtSubsettoset,
 ];
 
 /// Methods that give members, levels or sets from what they are called on
@@ -514,7 +517,6 @@ fn written_as_set(e: &Expr) -> bool {
 /// short (the members of a hierarchy, descendants, an order not kept) is
 /// not asked piece by piece.
 fn stops_early(e: &Expr) -> bool {
-    use crate::mdx::func::Func;
     match e {
         Expr::Id(_) | Expr::Tuple(_) => true,
         Expr::Set(items) => items.iter().all(stops_early),
@@ -622,6 +624,17 @@ enum V {
     /// A hierarchy's levels (`h.Levels` without an argument).
     Levels(u16),
     Flag(String),
+}
+
+/// A stored cell as an expression reads it: zero is empty.
+impl From<CellValue> for V {
+    fn from(v: CellValue) -> V {
+        match v {
+            CellValue::Number(0.0) => V::Empty,
+            CellValue::Number(n) => V::Num(n),
+            CellValue::String(s) => V::Str(s),
+        }
+    }
 }
 
 /// Most starts of paths a query remembers the hierarchies of.
@@ -761,6 +774,8 @@ pub struct Evaluator<'a> {
     /// again from inside without end, they overflowed the stack, which
     /// ends the process).
     making_sets: Vec<NameKey>,
+    /// The dynamic subsets being worked out, outermost first, the same way.
+    making_subsets: Vec<(u16, NameKey)>,
     /// The members made for members of several hierarchies (see `Meet`),
     /// by their parts in the order of their hierarchies.
     meets: HashMap<Vec<Mem>, Mem>,
@@ -813,10 +828,6 @@ pub struct Evaluator<'a> {
     /// whether they are all that pass. Asked again at the same key for no
     /// more than these, they are given from here.
     limited: HashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<Vec<Tuple>>, bool)>,
-    /// Every member's place in its hierarchy, depth first, for
-    /// `Hierarchize`: made once for a hierarchy. (Made at every call: 30,000
-    /// places, at each cell of a member that asks.)
-    hier_orders: HashMap<u16, Arc<HashMap<ElementId, usize>>>,
     /// Whether no tuple of such a set is in it twice, by its address
     /// (held): what is left of it by `Except` or `Intersect` then needs
     /// no second look.
@@ -868,7 +879,6 @@ struct RankTable {
     values: Vec<f64>,
 }
 
-const MAX_DEPTH: usize = 40;
 /// Calculated members worked out inside each other at most. A member that
 /// leads back to its own cell is found as that (`entered`); this only
 /// bounds how far a chain goes (the stack grows as it does). (At 40, sixty
@@ -878,15 +888,23 @@ const CALC_DEPTH: usize = 4096;
 
 impl<'a> Evaluator<'a> {
     pub fn new(model: &'a Model, cube: &'a Cube, opts: MdxOptions, filter: &'a dyn MemberFilter) -> Result<Self> {
-        let dims = model.cube_dimensions(cube)?;
-        Ok(Evaluator {
+        let mut ev = Self::blank(model, opts, filter);
+        ev.dims = model.cube_dimensions(cube)?;
+        ev.cube = Some(cube);
+        ev.masks = filter.hides_cells(cube);
+        Ok(ev)
+    }
+
+    /// An evaluator of no cube, nothing evaluated yet.
+    fn blank(model: &'a Model, opts: MdxOptions, filter: &'a dyn MemberFilter) -> Self {
+        Evaluator {
             rules_kind: None,
             model,
-            cube: Some(cube),
-            dims,
+            cube: None,
+            dims: Vec::new(),
             opts,
             filter,
-            masks: filter.hides_cells(cube),
+            masks: false,
             hiers: Vec::new(),
             calcs: Vec::new(),
             set_exprs: HashMap::default(),
@@ -911,6 +929,7 @@ impl<'a> Evaluator<'a> {
             elsewhere: None,
             evaluating: Vec::new(),
             making_sets: Vec::new(),
+            making_subsets: Vec::new(),
             meets: HashMap::default(),
             defaults: Vec::new(),
             axis_h: Vec::new(),
@@ -926,10 +945,9 @@ impl<'a> Evaluator<'a> {
             uniform: HashMap::default(),
             noted: Default::default(),
             limited: Default::default(),
-            hier_orders: HashMap::default(),
             distinct: HashMap::default(),
             missing_member: std::cell::Cell::new(false),
-        })
+        }
     }
 
     /// Reads cells through `source` (e.g. a clustered database).
@@ -955,6 +973,14 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Many cells of a cube at once, through the source where there is one.
+    fn read_block(&self, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
+        match self.source {
+            Some(source) => source.read_cells_ref(self.model, cube, coords),
+            None => self.model.read_many(cube, coords),
+        }
+    }
+
     // ----- hierarchy table -----
 
     fn hier_index(&mut self, dim: &Arc<Dimension>, hier: &str) -> u16 {
@@ -964,15 +990,15 @@ impl<'a> Evaluator<'a> {
             return i as u16;
         }
         let pos = self.dims.iter().position(|d| names_equal(d.name(), dim.name()));
-        let h = dim.hierarchy(hier).expect("hierarchy checked by caller");
+        let at = dim.hierarchy_position(hier).expect("hierarchy checked by caller");
+        let name = dim.hierarchy_at(at).expect("hierarchy checked by caller").name().to_string();
         let slot = if pos.is_none() {
             self.extra_slots.push(self.hiers.len() as u16);
             Some(self.dims.len() + self.extra_slots.len() - 1)
         } else {
             None
         };
-        let at = dim.hierarchy_position(hier).expect("hierarchy checked by caller");
-        self.hiers.push(HInfo { dim: dim.clone(), hier: h.name().to_string(), at, pos, slot });
+        self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, slot });
         (self.hiers.len() - 1) as u16
     }
 
@@ -1052,7 +1078,7 @@ impl<'a> Evaluator<'a> {
             let Some(dim) = of_several.iter().find(|d| names_equal(d.name(), &parts[0].name)) else {
                 continue;
             };
-            if dim.hierarchy(&parts[1].name).is_some() && dim.hierarchy_position(&parts[1].name).is_some() {
+            if dim.hierarchy_position(&parts[1].name).is_some() {
                 self.hier_index(dim, &parts[1].name);
             }
         }
@@ -1332,14 +1358,7 @@ impl<'a> Evaluator<'a> {
     fn cell(&mut self, coords: &[Mem]) -> Result<V> {
         let v = self.cell_unmasked(coords)?;
         if self.masks && !matches!(v, V::Empty) {
-            let coords = &coords[..self.dims.len().min(coords.len())];
-            let ids: Option<Vec<ElementId>> = coords
-                .iter()
-                .map(|m| match m.id {
-                    MId::Element(e) => Some(e),
-                    MId::Calc(_) => None,
-                })
-                .collect();
+            let ids = element_ids(&coords[..self.dims.len().min(coords.len())]);
             if let (Some(ids), Some(cube)) = (ids, self.cube) {
                 if self.filter.cell_hidden(cube, &ids) {
                     return Ok(V::Empty);
@@ -1381,28 +1400,11 @@ impl<'a> Evaluator<'a> {
             })
             .reduce(|a, b| self.outer_calc(a, b));
         let v = match calc {
-            Some(c) => {
-                let Some(mark) = self.entered(c, coords) else {
-                    return Ok(V::Str(RECURSION.into()));
-                };
-                self.depth += 1;
-                if self.depth > CALC_DEPTH {
-                    self.depth -= 1;
-                    self.evaluating.truncate(mark);
-                    return Err(err(format!(
-                        "calculated member '{}' is worked out more than {CALC_DEPTH} members deep",
-                        self.calcs[c as usize].name
-                    )));
-                }
-                let r = self.calc_value(c, coords);
-                self.depth -= 1;
-                self.evaluating.truncate(mark);
-                // Like stored cells, a calculated zero is an empty cell (the reference server).
-                match r? {
-                    V::Num(0.0) => V::Empty,
-                    v => v,
-                }
-            }
+            Some(c) => match self.calc_cell(c, coords)? {
+                Some(v) => v,
+                // (Not kept.)
+                None => return Ok(V::Str(RECURSION.into())),
+            },
             None => {
                 let ids: Vec<ElementId> = coords
                     .iter()
@@ -1418,17 +1420,36 @@ impl<'a> Evaluator<'a> {
                         return Ok(V::Empty);
                     }
                 }
-                match self.read_raw(cube, &ids)? {
-                    CellValue::Number(0.0) => V::Empty,
-                    CellValue::Number(n) => V::Num(n),
-                    CellValue::String(s) => V::Str(s),
-                }
+                V::from(self.read_raw(cube, &ids)?)
             }
         };
         if self.collecting.is_none() && self.cache.len() < CELL_MEMO {
             self.cache.insert(coords.into(), v.clone());
         }
         Ok(v)
+    }
+
+    /// A cell calculated member `c` gives, worked out under the guards:
+    /// `None` where the cell leads back to itself (see `entered`), an
+    /// error past `CALC_DEPTH`.
+    fn calc_cell(&mut self, c: u32, coords: &[Mem]) -> Result<Option<V>> {
+        let Some(mark) = self.entered(c, coords) else { return Ok(None) };
+        self.depth += 1;
+        let r = if self.depth > CALC_DEPTH {
+            Err(err(format!(
+                "calculated member '{}' is worked out more than {CALC_DEPTH} members deep",
+                self.calcs[c as usize].name
+            )))
+        } else {
+            self.calc_value(c, coords)
+        };
+        self.depth -= 1;
+        self.evaluating.truncate(mark);
+        // Like stored cells, a calculated zero is an empty cell (the reference server).
+        Ok(Some(match r? {
+            V::Num(0.0) => V::Empty,
+            v => v,
+        }))
     }
 
     // ----- expression evaluation -----
@@ -1511,15 +1532,9 @@ impl<'a> Evaluator<'a> {
                 if self.members_by_id.contains_key(parts.as_slice()) || self.hidden_ids.contains(parts.as_slice()) {
                     return Ok(true);
                 }
-                if parts.len() == 1 {
-                    let key = NameKey::new(&parts[0].name);
-                    // One of the query's sets, or a word such as ASC or SELF.
-                    if self.sets.contains_key(&key) || self.set_exprs.contains_key(&key) {
-                        return Ok(true);
-                    }
-                    if !parts[0].bracketed() && self.model.dimension(&parts[0].name).is_err() {
-                        return Ok(true);
-                    }
+                // One of the query's sets, or a word such as ASC or SELF.
+                if parts.len() == 1 && (self.is_query_set(&NameKey::new(&parts[0].name)) || self.is_flag_word(parts)) {
+                    return Ok(true);
                 }
                 // A hierarchy by its whole name (not a name that is read
                 // as an attribute of the current member first).
@@ -1540,7 +1555,7 @@ impl<'a> Evaluator<'a> {
             }
             Expr::Range(a, b) => self.same_everywhere(a)? && self.same_everywhere(b)?,
             Expr::Call { name, args } => {
-                if !SET_FUNCTIONS_OF_THEIR_ARGUMENTS.contains(&name.to_ascii_lowercase().as_str()) {
+                if !name.func().is_some_and(|f| SET_FUNCTIONS_OF_THEIR_ARGUMENTS.contains(&f)) {
                     return Ok(false);
                 }
                 for a in args {
@@ -1595,12 +1610,7 @@ impl<'a> Evaluator<'a> {
                     return Ok(V::Member(None));
                 }
                 // Bare flag words used as function arguments (ASC, SELF, ...).
-                if parts.len() == 1
-                    && !parts[0].bracketed()
-                    && self.model.dimension(&parts[0].name).is_err()
-                    && !self.sets.contains_key(&NameKey::new(&parts[0].name))
-                    && !self.set_exprs.contains_key(&NameKey::new(&parts[0].name))
-                {
+                if self.is_flag_word(parts) {
                     return Ok(V::Flag(parts[0].name.to_ascii_uppercase()));
                 }
                 if let Some(v) = self.attribute_shorthand(parts, ctx, false)? {
@@ -1700,7 +1710,7 @@ impl<'a> Evaluator<'a> {
                         other => matches!(self.scalar(other, ctx)?, V::Empty),
                     }));
                 }
-                if matches!(&**what, Expr::Id(p) if p.len() == 1 && p[0].name.eq_ignore_ascii_case("EMPTY")) {
+                if functions::is_word(what, "EMPTY") {
                     let v = self.eval_scalar(expr, ctx)?;
                     return Ok(V::Bool(Self::is_empty(&v)));
                 }
@@ -1760,7 +1770,7 @@ impl<'a> Evaluator<'a> {
                 // (Asked again, the set begins as it did: with ALL what
                 // it gave before is put back.)
                 out.truncate(if all { before } else { out.len() });
-                out = union(out, s, all, true);
+                out = union(out, s, all);
                 match Self::pull_more(ask, got, out.len(), limit) {
                     Some(more) => ask = more,
                     None => break,
@@ -1780,7 +1790,6 @@ impl<'a> Evaluator<'a> {
         if !(*n >= 0.0 && *n < 1.0e9) || self.opts.cell_by_cell {
             return Ok(None);
         }
-        use crate::mdx::func::Func;
         let set = match e {
             Expr::Call { name, args } if name.func() == Some(Func::Count) && args.len() == 1 => &args[0],
             Expr::Method { target, name, args }
@@ -1862,7 +1871,7 @@ impl<'a> Evaluator<'a> {
                 let r = self.eval(right, ctx, each)?;
                 let (a, b) = (self.to_set(l)?, self.to_set(r)?);
                 let s = match op {
-                    BinOp::Add => union(a, b, false, true),
+                    BinOp::Add => union(a, b, false),
                     BinOp::Sub => {
                         // (As `Except`: the second set looked up, not searched.)
                         let b: std::collections::HashSet<Tuple> = b.into_iter().collect();
@@ -1883,16 +1892,9 @@ impl<'a> Evaluator<'a> {
             BinOp::Or => {
                 Ok(V::Bool(Self::truthy(&self.eval_scalar(left, ctx)?) || Self::truthy(&self.eval_scalar(right, ctx)?)))
             }
-            BinOp::Xor => {
-                Ok(V::Bool(Self::truthy(&self.eval_scalar(left, ctx)?) ^ Self::truthy(&self.eval_scalar(right, ctx)?)))
-            }
-            BinOp::Div | BinOp::Pow => {
+            BinOp::Xor | BinOp::Div | BinOp::Pow | BinOp::Concat => {
                 let (l, r) = (self.eval_scalar(left, ctx)?, self.eval_scalar(right, ctx)?);
-                Ok(arith(op, &l, &r))
-            }
-            BinOp::Concat => {
-                let (l, r) = (self.eval_scalar(left, ctx)?, self.eval_scalar(right, ctx)?);
-                Ok(V::Str(Self::text(&l) + &Self::text(&r)))
+                Ok(scalar_binary(op, false, &l, &r))
             }
             _ => {
                 let (l, r) = match (self.count_against(left, right, ctx)?, self.count_against(right, left, ctx)?) {
@@ -1900,22 +1902,7 @@ impl<'a> Evaluator<'a> {
                     (None, Some(r)) => (self.eval_scalar(left, ctx)?, r),
                     (None, None) => (self.eval_scalar(left, ctx)?, self.eval_scalar(right, ctx)?),
                 };
-                // The reference server: a number never compares with a string (every operator
-                // yields false), e.g. a numeric cell `<> ''`.
-                if matches!((&l, &r), (V::Num(_), V::Str(_)) | (V::Str(_), V::Num(_))) {
-                    return Ok(V::Bool(false));
-                }
-                let o = compare(&l, &r, !self.model.mdx_ignores_case);
-                use std::cmp::Ordering::*;
-                Ok(V::Bool(match op {
-                    BinOp::Eq => o == Some(Equal),
-                    BinOp::Ne => o != Some(Equal),
-                    BinOp::Lt => o == Some(Less),
-                    BinOp::Le => matches!(o, Some(Less | Equal)),
-                    BinOp::Gt => o == Some(Greater),
-                    BinOp::Ge => matches!(o, Some(Greater | Equal)),
-                    _ => unreachable!(),
-                }))
+                Ok(scalar_binary(op, !self.model.mdx_ignores_case, &l, &r))
             }
         }
     }
@@ -2035,32 +2022,45 @@ impl std::hash::Hash for ByElement<'_> {
     }
 }
 
-/// The tuples of `a` then those of `b` not met before: with `elements`,
-/// compared by element (`ByElement`), otherwise occurrence by occurrence.
-fn union(mut a: Vec<Tuple>, b: Vec<Tuple>, all: bool, elements: bool) -> Vec<Tuple> {
+/// The tuples of `a` then those of `b` not met before, compared by
+/// element (`ByElement`); with `all`, every one.
+fn union(mut a: Vec<Tuple>, b: Vec<Tuple>, all: bool) -> Vec<Tuple> {
     if all {
         a.extend(b);
         return a;
     }
     // (The tuples are looked up where they lie: a copy of each was made
     // for the set of those seen.)
-    let first: Vec<bool> = if elements {
-        let mut seen: std::collections::HashSet<ByElement<'_>> =
-            std::collections::HashSet::with_capacity(a.len() + b.len());
-        a.iter().chain(&b).map(|t| seen.insert(ByElement(t))).collect()
-    } else {
-        let mut seen: std::collections::HashSet<&Tuple> = std::collections::HashSet::with_capacity(a.len() + b.len());
-        a.iter().chain(&b).map(|t| seen.insert(t)).collect()
-    };
+    let mut seen: std::collections::HashSet<ByElement<'_>> =
+        std::collections::HashSet::with_capacity(a.len() + b.len());
+    let first: Vec<bool> = a.iter().chain(&b).map(|t| seen.insert(ByElement(t))).collect();
+    drop(seen);
     let mut first = first.into_iter();
     a.extend(b);
     a.retain(|_| first.next().unwrap_or(true));
     a
 }
 
+/// The tuples of a set, each occurrence once (`Distinct`: a member under
+/// two parents is two members).
+fn dedup_occurrences(mut set: Vec<Tuple>) -> Vec<Tuple> {
+    let mut seen: std::collections::HashSet<&Tuple> = std::collections::HashSet::with_capacity(set.len());
+    let first: Vec<bool> = set.iter().map(|t| seen.insert(t)).collect();
+    drop(seen);
+    let mut first = first.into_iter();
+    set.retain(|_| first.next().unwrap_or(true));
+    set
+}
+
 /// Largest set (or cellset) a query may materialize. Like the reference server's temporary
 /// pool, exceeding it fails the query instead of exhausting memory.
 pub const MAX_SET_TUPLES: usize = 20_000_000;
+
+/// How many cells a grid of these axes has (`None`: more than can be
+/// counted).
+fn product(axes: &[Vec<Tuple>]) -> Option<usize> {
+    axes.iter().try_fold(1usize, |acc, a| acc.checked_mul(a.len()))
+}
 
 fn check_size(a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b)
@@ -2123,12 +2123,24 @@ fn member_condition(e: &Expr) -> Option<Option<&[IdPart]>> {
             _ => None,
         }
     }
-    const TEXT: &[&str] = &["iif", "left", "right", "mid", "len", "ucase", "lcase", "instr", "trim", "ltrim", "rtrim"];
+    const TEXT: &[Func] = &[
+        Func::Iif,
+        Func::Left,
+        Func::Right,
+        Func::Mid,
+        Func::Len,
+        Func::Ucase,
+        Func::Lcase,
+        Func::Instr,
+        Func::Trim,
+        Func::Ltrim,
+        Func::Rtrim,
+    ];
     match e {
         Expr::Number(_) | Expr::Str(_) | Expr::Null => Some(None),
         Expr::Unary { expr, .. } => member_condition(expr),
         Expr::Binary { left, right, .. } => both(member_condition(left)?, member_condition(right)?),
-        Expr::Call { name, args } if TEXT.iter().any(|f| name.eq_ignore_ascii_case(f)) => {
+        Expr::Call { name, args } if name.func().is_some_and(|f| TEXT.contains(&f)) => {
             args.iter().try_fold(None, |acc, a| both(acc, member_condition(a)?))
         }
         Expr::Method { target, name, args: None }
@@ -2147,37 +2159,11 @@ fn member_condition(e: &Expr) -> Option<Option<&[IdPart]>> {
 
 /// The identifiers of an expression.
 fn named_in<'e>(e: &'e Expr, out: &mut Vec<&'e [IdPart]>) {
-    crate::with_stack(|| match e {
-        Expr::Id(parts) => out.push(parts),
-        Expr::Tuple(items) | Expr::Set(items) => items.iter().for_each(|e| named_in(e, out)),
-        Expr::Call { args, .. } => args.iter().for_each(|e| named_in(e, out)),
-        Expr::Method { target, args, .. } => {
-            named_in(target, out);
-            args.iter().flatten().for_each(|e| named_in(e, out));
+    crate::with_stack(|| {
+        if let Expr::Id(parts) = e {
+            out.push(parts);
         }
-        Expr::Unary { expr, .. } => named_in(expr, out),
-        Expr::Binary { left, right, .. } => {
-            named_in(left, out);
-            named_in(right, out);
-        }
-        Expr::Range(a, b) => {
-            named_in(a, out);
-            named_in(b, out);
-        }
-        Expr::Case { operand, whens, otherwise } => {
-            operand.iter().for_each(|e| named_in(e, out));
-            for (when, then) in whens {
-                named_in(when, out);
-                named_in(then, out);
-            }
-            otherwise.iter().for_each(|e| named_in(e, out));
-        }
-        Expr::Is { expr, what } => {
-            named_in(expr, out);
-            named_in(what, out);
-        }
-        Expr::CubeTuple { items, .. } => items.iter().for_each(|e| named_in(e, out)),
-        _ => {}
+        e.for_each_child(|c| named_in(c, out));
     })
 }
 

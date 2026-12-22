@@ -16,14 +16,15 @@ use super::eval::{CellResult, Coords};
 use super::format::format_number;
 use crate::{CellValue, ElementId};
 
-pub(crate) const NULL: u8 = 1;
-pub(crate) const CONSOLIDATED: u8 = 2;
-pub(crate) const CALCULATED: u8 = 4;
-pub(crate) const RULE_DERIVED: u8 = 8;
-pub(crate) const HIDDEN: u8 = 16;
-pub(crate) const RESTRICTED: u8 = 32;
-pub(crate) const ANNOTATED: u8 = 64;
-pub(crate) const STRING: u8 = 128;
+/// The bits of a cell's flags (see `Cells::raw_columns`).
+pub const NULL: u8 = 1;
+pub const CONSOLIDATED: u8 = 2;
+pub const CALCULATED: u8 = 4;
+pub const RULE_DERIVED: u8 = 8;
+pub const HIDDEN: u8 = 16;
+pub const RESTRICTED: u8 = 32;
+pub const ANNOTATED: u8 = 64;
+pub const STRING: u8 = 128;
 
 /// Where the cells' coordinates are in the column of them.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -43,9 +44,9 @@ enum Places {
 ///
 /// Written (to another node) column by column as they are, and read back
 /// into columns: no cell is put together on either side. Columns read
-/// that do not fit together are refused (see `Columns`).
+/// that do not fit together are refused (see `Cells::check`).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "Columns")]
+#[serde(remote = "Self")]
 pub struct Cells {
     /// A number; of a string cell, which string it is (see `string`).
     values: Vec<f64>,
@@ -67,29 +68,27 @@ pub struct Cells {
     changed: Vec<u64>,
 }
 
-/// The columns of [`Cells`] as they are read, before they are known to
-/// fit together.
-#[derive(serde::Deserialize)]
-struct Columns {
-    values: Vec<f64>,
-    flags: Vec<u8>,
-    coords: Vec<ElementId>,
-    places: Places,
-    format: Vec<u16>,
-    formats: Vec<Arc<str>>,
-    text: String,
-    ends: Vec<usize>,
-    picklists: HashMap<u32, crate::picklist::List>,
-    holds: HashMap<u32, Hold>,
-    changed: Vec<u64>,
+impl serde::Serialize for Cells {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        Cells::serialize(self, s)
+    }
 }
 
-impl TryFrom<Columns> for Cells {
-    type Error = String;
+impl<'de> serde::Deserialize<'de> for Cells {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Cells, D::Error> {
+        let cells = Cells::deserialize(d)?;
+        if !cells.check() {
+            return Err(serde::de::Error::custom("cells whose columns do not fit together"));
+        }
+        Ok(cells)
+    }
+}
 
-    /// The columns, if every cell can be read from them as `Cells` reads
+impl Cells {
+    /// Whether every cell can be read from the columns as `Cells` reads
     /// one (lengths, the places of coordinates, formats and strings).
-    fn try_from(c: Columns) -> std::result::Result<Cells, String> {
+    fn check(&self) -> bool {
+        let c = self;
         let n = c.values.len();
         let places = match &c.places {
             Places::Unset => n == 0,
@@ -111,22 +110,7 @@ impl TryFrom<Columns> for Cells {
             && c.picklists.keys().all(|k| (*k as usize) < n)
             && c.holds.keys().all(|k| (*k as usize) < n)
             && c.changed.len() <= n.div_ceil(64);
-        if !fits {
-            return Err("cells whose columns do not fit together".into());
-        }
-        Ok(Cells {
-            values: c.values,
-            flags: c.flags,
-            coords: c.coords,
-            places: c.places,
-            format: c.format,
-            formats: c.formats,
-            text: c.text,
-            ends: c.ends,
-            picklists: c.picklists,
-            holds: c.holds,
-            changed: c.changed,
-        })
+        fits
     }
 }
 
@@ -196,7 +180,7 @@ impl Cells {
     /// empty string is not listed).
     pub(crate) fn uniform(
         width: usize,
-        mut values: Vec<f64>,
+        values: Vec<f64>,
         flags: Vec<u8>,
         coords: Vec<ElementId>,
         format: Arc<str>,
@@ -204,22 +188,15 @@ impl Cells {
         picklists: impl IntoIterator<Item = (usize, crate::picklist::List)>,
     ) -> Cells {
         debug_assert!(values.len() == flags.len() && coords.len() == values.len() * width);
-        let mut out = Cells { formats: vec![format], places: Places::Uniform(width), ..Cells::default() };
-        for (i, s) in strings {
-            values[i] = f64::from_bits(out.keep_string(&s));
-        }
-        out.picklists = picklists.into_iter().map(|(i, p)| (i as u32, p)).collect();
-        out.values = values;
-        out.flags = flags;
-        out.coords = coords;
-        out
+        let out = Cells { formats: vec![format], places: Places::Uniform(width), coords, ..Cells::default() };
+        out.filled(values, flags, strings, picklists)
     }
 
     /// Constructs `Cells` from pre-filled indexed columns (for parallel
     /// `calc_grid` assembly across element and calculated cells).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_indexed(
-        mut values: Vec<f64>,
+        values: Vec<f64>,
         flags: Vec<u8>,
         coords: Vec<ElementId>,
         at: Vec<u32>,
@@ -229,14 +206,27 @@ impl Cells {
         strings: impl IntoIterator<Item = (usize, String)>,
         picklists: impl IntoIterator<Item = (usize, crate::picklist::List)>,
     ) -> Cells {
-        let mut out = Cells { formats, format, places: Places::Indexed { at, len }, coords, ..Cells::default() };
+        let out = Cells { formats, format, places: Places::Indexed { at, len }, coords, ..Cells::default() };
+        out.filled(values, flags, strings, picklists)
+    }
+
+    /// These cells with their numbers and flags, the strings of the cells
+    /// that have one (a string's number is which string it is) and their
+    /// picklists.
+    fn filled(
+        mut self,
+        mut values: Vec<f64>,
+        flags: Vec<u8>,
+        strings: impl IntoIterator<Item = (usize, String)>,
+        picklists: impl IntoIterator<Item = (usize, crate::picklist::List)>,
+    ) -> Cells {
         for (i, s) in strings {
-            values[i] = f64::from_bits(out.keep_string(&s));
+            values[i] = f64::from_bits(self.keep_string(&s));
         }
-        out.picklists = picklists.into_iter().map(|(i, p)| (i as u32, p)).collect();
-        out.values = values;
-        out.flags = flags;
-        out
+        self.picklists = picklists.into_iter().map(|(i, p)| (i as u32, p)).collect();
+        self.values = values;
+        self.flags = flags;
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -271,7 +261,10 @@ impl Cells {
         self.ends.len() as u64
     }
 
-    fn string(&self, k: u64) -> &str {
+    /// The string a string cell's number says it is (`values[i].to_bits()`
+    /// of a cell flagged `STRING`).
+    #[inline]
+    pub fn string_at(&self, k: u64) -> &str {
         let k = k as usize;
         if k == 0 || k > self.ends.len() {
             return "";
@@ -405,14 +398,9 @@ impl Cells {
     /// Adds cell `i` of other cells (column to column: no cell is put
     /// together in between).
     pub fn push_from(&mut self, other: &Cells, i: usize) {
-        let flags = other.flags[i];
-        let value = if flags & STRING != 0 {
-            ValueView::String(other.string(other.values[i].to_bits()))
-        } else {
-            ValueView::Number(other.values[i])
-        };
-        let format = other.formats[other.format.get(i).map_or(0, |f| *f as usize)].clone();
-        self.push_parts(value, flags, other.coords(i), &format, other.picklists.get(&(i as u32)).cloned());
+        let format = other.formats[other.format_index(i)].clone();
+        let value = other.value_view(i);
+        self.push_parts(value, other.flags[i], other.coords(i), &format, other.picklists.get(&(i as u32)).cloned());
         if let Some(h) = other.holds.get(&(i as u32)) {
             self.holds.insert((self.values.len() - 1) as u32, *h);
         }
@@ -435,13 +423,22 @@ impl Cells {
         }
     }
 
+    /// The value of cell `i`, which there is, borrowed from the columns.
+    #[inline]
+    fn value_view(&self, i: usize) -> ValueView<'_> {
+        if self.flags[i] & STRING != 0 {
+            ValueView::String(self.string_at(self.values[i].to_bits()))
+        } else {
+            ValueView::Number(self.values[i])
+        }
+    }
+
     /// The value of cell `i`.
     pub fn value(&self, i: usize) -> Option<CellValue> {
-        let flags = *self.flags.get(i)?;
-        Some(if flags & STRING != 0 {
-            CellValue::String(self.string(self.values[i].to_bits()).to_string())
-        } else {
-            CellValue::Number(self.values[i])
+        self.flags.get(i)?;
+        Some(match self.value_view(i) {
+            ValueView::String(s) => CellValue::String(s.to_string()),
+            ValueView::Number(x) => CellValue::Number(x),
         })
     }
 
@@ -456,7 +453,7 @@ impl Cells {
             calculated: flags & CALCULATED != 0,
             rule_derived: flags & RULE_DERIVED != 0,
             picklist: self.picklists.get(&(i as u32)).cloned(),
-            format_string: self.formats[self.format.get(i).map_or(0, |f| *f as usize)].clone(),
+            format_string: self.formats[self.format_index(i)].clone(),
             hidden: flags & HIDDEN != 0,
             restricted: flags & RESTRICTED != 0,
             annotated: flags & ANNOTATED != 0,
@@ -473,25 +470,12 @@ impl Cells {
         (0..self.len()).map(|i| self.at(i))
     }
 
-    pub const FLAG_NULL: u8 = NULL;
-    pub const FLAG_CONSOLIDATED: u8 = CONSOLIDATED;
-    pub const FLAG_CALCULATED: u8 = CALCULATED;
-    pub const FLAG_RULE_DERIVED: u8 = RULE_DERIVED;
-    pub const FLAG_HIDDEN: u8 = HIDDEN;
-    pub const FLAG_RESTRICTED: u8 = RESTRICTED;
-    pub const FLAG_ANNOTATED: u8 = ANNOTATED;
-    pub const FLAG_STRING: u8 = STRING;
-
-    /// Direct read-only view of the underlying columns for tight serialization loops.
+    /// Direct read-only view of the underlying columns for tight
+    /// serialization loops: the numbers, the flags (see `NULL` and the
+    /// others) and the formats (`format_index` says a cell's).
     #[inline]
-    pub fn raw_columns(&self) -> (&[f64], &[u8], &[u16], &[Arc<str>]) {
-        (&self.values, &self.flags, &self.format, &self.formats)
-    }
-
-    /// Resolves a string index stored in `values[i].to_bits()` when `FLAG_STRING` is set.
-    #[inline]
-    pub fn string_at(&self, bits: u64) -> &str {
-        self.string(bits)
+    pub fn raw_columns(&self) -> (&[f64], &[u8], &[Arc<str>]) {
+        (&self.values, &self.flags, &self.formats)
     }
 
     /// Format index of cell `i`.
@@ -511,17 +495,13 @@ impl Cells {
     pub fn view(&self, i: usize) -> Option<CellView<'_>> {
         let flags = *self.flags.get(i)?;
         Some(CellView {
-            value: if flags & STRING != 0 {
-                ValueView::String(self.string(self.values[i].to_bits()))
-            } else {
-                ValueView::Number(self.values[i])
-            },
+            value: self.value_view(i),
             is_null: flags & NULL != 0,
             consolidated: flags & CONSOLIDATED != 0,
             calculated: flags & CALCULATED != 0,
             rule_derived: flags & RULE_DERIVED != 0,
             picklist: if self.picklists.is_empty() { None } else { self.picklists.get(&(i as u32)).map(|p| &**p) },
-            format_string: &self.formats[if self.format.is_empty() { 0 } else { self.format[i] as usize }],
+            format_string: &self.formats[self.format_index(i)],
             hidden: flags & HIDDEN != 0,
             restricted: flags & RESTRICTED != 0,
             annotated: flags & ANNOTATED != 0,

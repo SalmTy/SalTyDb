@@ -7,12 +7,18 @@ use crate::name::names_equal;
 /// Whether a function's value is one of its arguments' values alone (see
 /// `of_values`), called with this many arguments.
 pub(super) fn is_of_values(func: Func, args: usize) -> bool {
-    match func {
-        Func::Abs | Func::Int | Func::Fix | Func::Sqr | Func::Sgn | Func::Isempty => args >= 1,
-        Func::Round => args >= 1,
-        Func::Coalesceempty => args >= 1,
-        _ => false,
-    }
+    args >= 1
+        && matches!(
+            func,
+            Func::Abs
+                | Func::Int
+                | Func::Fix
+                | Func::Sqr
+                | Func::Sgn
+                | Func::Isempty
+                | Func::Round
+                | Func::Coalesceempty
+        )
 }
 
 /// The value of a function of its arguments' values alone (`is_of_values`),
@@ -73,11 +79,7 @@ impl<'a> Evaluator<'a> {
                 }
                 let i = args.and_then(|a| a.first()).ok_or_else(|| err("Item() expects an index"))?;
                 let i = place_asked(Self::num(&self.eval_scalar(i, ctx)?), "ITEM", 241)?;
-                return Ok(match set.get(i) {
-                    Some(t) if t.len() == 1 => V::Member(Some(t[0])),
-                    Some(t) => V::Tuple(t.clone()),
-                    None => V::Member(None),
-                });
+                return Ok(item_of(set.get(i)));
             }
         }
         // An item at a place written out needs the set up to that place.
@@ -231,14 +233,7 @@ impl<'a> Evaluator<'a> {
                 let i = place_asked(Self::num(&self.eval_scalar(i, ctx)?), "ITEM", 241)?;
                 match v {
                     V::Tuple(t) => V::Member(t.get(i).copied()),
-                    other => {
-                        let s = self.to_set(other)?;
-                        match s.get(i) {
-                            Some(t) if t.len() == 1 => V::Member(Some(t[0])),
-                            Some(t) => V::Tuple(t.clone()),
-                            None => V::Member(None),
-                        }
-                    }
+                    other => item_of(self.to_set(other)?.get(i)),
                 }
             }
             ("value", v) => self.scalar(v, ctx)?,
@@ -310,6 +305,62 @@ impl<'a> Evaluator<'a> {
         match self.eval(a, ctx, None)? {
             V::Set(_) => Err(err("a set is given where a number is taken")),
             v => self.scalar(v, ctx),
+        }
+    }
+
+    /// A count given to a function, or 1 where none is (`Head`, `Tail`):
+    /// below 0 is 0.
+    fn count_or_one(&mut self, a: Option<&Expr>, ctx: &[Mem]) -> Result<usize> {
+        Ok(match a {
+            Some(a) => Self::num(&self.count_arg(a, ctx)?).max(0.0) as usize,
+            None => 1,
+        })
+    }
+
+    /// The first member of each tuple of a set.
+    fn first_members(&mut self, e: &Expr, ctx: &[Mem]) -> Result<Vec<Mem>> {
+        Ok(self.eval_set(e, ctx, None)?.into_iter().filter_map(|t| t.first().copied()).collect())
+    }
+
+    /// The deepest level of the first members of a set's tuples (0 for none).
+    fn deepest_level(&self, set: &[Tuple]) -> u32 {
+        set.iter().filter_map(|t| t.first().map(|m| self.mdepth(*m))).max().unwrap_or(0)
+    }
+
+    /// A tuple as `MemberToStr` and `SetToStr` write it: a member's unique
+    /// name, several in parentheses.
+    fn tuple_text(&self, t: &[Mem]) -> String {
+        let names: Vec<String> = t.iter().map(|m| self.unique_name_text(*m)).collect();
+        if names.len() == 1 {
+            names.into_iter().next().unwrap_or_default()
+        } else {
+            format!("({})", names.join(", "))
+        }
+    }
+
+    /// The key an aggregate over a set that is the same everywhere is kept
+    /// under (see `kept_aggregates`); `None` for a set made here.
+    fn aggregate_key(&mut self, set: &SetRead, expr: Option<&Expr>, tag: u8, ctx: &[Mem]) -> Option<KeptKey> {
+        match set {
+            SetRead::Shared(s) => self.kept_key(s, expr, tag, ctx),
+            SetRead::Own(_) => None,
+        }
+    }
+
+    /// The aggregate kept at `key`, if there is one; in a noting pass, empty
+    /// for a key noted already (each is noted once).
+    fn kept_aggregate(&mut self, key: &Option<KeptKey>) -> Option<V> {
+        let k = key.as_ref()?;
+        if self.collecting.is_some() {
+            return (!self.noted.insert(k.clone())).then_some(V::Empty);
+        }
+        self.kept_aggregates.get(k).map(|(_, v)| v.clone())
+    }
+
+    /// Keeps an aggregate worked out at `key` (not in a noting pass).
+    fn keep_aggregate(&mut self, key: Option<KeptKey>, set: &SetRead, v: &V) {
+        if let (Some(k), SetRead::Shared(s), None) = (key, set, &self.collecting) {
+            self.kept_aggregates.insert(k, (s.clone(), v.clone()));
         }
     }
 
@@ -516,13 +567,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let mut ids = Vec::with_capacity(there.dims.len());
-        for m in &c[..there.dims.len()] {
-            match m.id {
-                MId::Element(e) => ids.push(e),
-                MId::Calc(_) => return Ok(V::Empty),
-            }
-        }
+        let Some(ids) = element_ids(&c[..there.dims.len()]) else { return Ok(V::Empty) };
         if foreign.readable.as_ref().is_some_and(|readable| !readable(&foreign.model, &target, &ids)) {
             return Ok(V::Empty);
         }
@@ -530,11 +575,7 @@ impl<'a> Evaluator<'a> {
         if let Some(v) = self.foreign.get(&key) {
             return Ok(v.clone());
         }
-        let v = match there.read_raw(&target, &key.1)? {
-            CellValue::Number(0.0) => V::Empty,
-            CellValue::Number(n) => V::Num(n),
-            CellValue::String(s) => V::Str(s),
-        };
+        let v = V::from(there.read_raw(&target, &key.1)?);
         self.foreign.insert(key, v.clone());
         Ok(v)
     }
@@ -577,25 +618,7 @@ impl<'a> Evaluator<'a> {
             })
             .reduce(|a, b| self.outer_calc(a, b));
         if let Some(c) = calc {
-            let Some(mark) = self.entered(c, coords) else {
-                return Ok(V::Str(RECURSION.into()));
-            };
-            self.depth += 1;
-            if self.depth > CALC_DEPTH {
-                self.depth -= 1;
-                self.evaluating.truncate(mark);
-                return Err(err(format!(
-                    "calculated member '{}' is worked out more than {CALC_DEPTH} members deep",
-                    self.calcs[c as usize].name
-                )));
-            }
-            let r = self.calc_value(c, coords);
-            self.depth -= 1;
-            self.evaluating.truncate(mark);
-            return Ok(match r? {
-                V::Num(0.0) => V::Empty,
-                v => v,
-            });
+            return Ok(self.calc_cell(c, coords)?.unwrap_or_else(|| V::Str(RECURSION.into())));
         }
         let ids: Vec<ElementId> = there
             .at
@@ -644,11 +667,7 @@ impl<'a> Evaluator<'a> {
             wanted.named.push(key);
             return Ok(V::Empty);
         }
-        let v = match self.read_raw(target, &key.1)? {
-            CellValue::Number(0.0) => V::Empty,
-            CellValue::Number(n) => V::Num(n),
-            CellValue::String(s) => V::Str(s),
-        };
+        let v = V::from(self.read_raw(target, &key.1)?);
         self.foreign.insert(key, v.clone());
         Ok(v)
     }
@@ -719,8 +738,7 @@ impl<'a> Evaluator<'a> {
                     0
                 }
                 None => {
-                    let h =
-                        d.main_hierarchy().ok_or_else(|| err(format!("dimension '{}' has no hierarchy", d.name())))?;
+                    let h = names::main_hierarchy(d)?;
                     h.roots()
                         .next()
                         .or_else(|| h.members().next())
@@ -910,15 +928,13 @@ impl<'a> Evaluator<'a> {
                         _ => return Err(err("EXTRACT() expects hierarchies")),
                     }
                 }
-                let mut out: Vec<Tuple> = Vec::new();
-                let mut seen: std::collections::HashSet<Vec<(u16, MId)>> = std::collections::HashSet::new();
-                for t in set {
-                    let picked: Tuple = hs.iter().filter_map(|h| t.iter().find(|m| m.h == *h).copied()).collect();
-                    if picked.len() == hs.len() && seen.insert(picked.iter().map(|m| (m.h, m.id)).collect()) {
-                        out.push(picked);
-                    }
-                }
-                V::Set(self.secure(out, limit))
+                let picked: Vec<Tuple> = set
+                    .iter()
+                    .map(|t| hs.iter().filter_map(|h| t.iter().find(|m| m.h == *h).copied()).collect::<Tuple>())
+                    .filter(|picked| picked.len() == hs.len())
+                    .collect();
+                // (Each once, by element: see `ByElement`.)
+                V::Set(self.secure(union(picked, Vec::new(), false), limit))
             }
             Func::Drilldownlevel | Func::Drilluplevel => {
                 need(1)?;
@@ -930,8 +946,7 @@ impl<'a> Evaluator<'a> {
                     },
                     None => None,
                 };
-                let depths: Vec<u32> = set.iter().filter_map(|t| t.first().map(|m| self.mdepth(*m))).collect();
-                let deepest = depths.iter().copied().max().unwrap_or(0);
+                let deepest = self.deepest_level(&set);
                 let mut out = Vec::new();
                 if lname == "drilldownlevel" {
                     // Members at the level (default: the deepest present) are
@@ -1022,19 +1037,10 @@ impl<'a> Evaluator<'a> {
                 // Distinct tuples (like the reference server, without
                 // evaluating their cells).
                 need(1)?;
-                let shared = self.shared_set(&args[0], ctx)?;
-                let owned;
-                let set: &[Tuple] = match &shared {
-                    Some(set) => set,
-                    None => {
-                        owned = self.eval_set(&args[0], ctx, None)?;
-                        &owned
-                    }
-                };
+                let set = self.set_to_read(&args[0], ctx)?;
                 // (By element: the parent a member was reached through
                 // does not tell two of them apart.)
-                let seen: std::collections::HashSet<Vec<(u16, MId)>> =
-                    set.iter().map(|t| t.iter().map(|m| (m.h, m.id)).collect()).collect();
+                let seen: std::collections::HashSet<ByElement<'_>> = set.iter().map(|t| ByElement(t)).collect();
                 V::Num(seen.len() as f64)
             }
             Func::Covariance | Func::Covariancen | Func::Correlation => {
@@ -1114,30 +1120,17 @@ impl<'a> Evaluator<'a> {
                 let cond = member_condition(&args[1]).map(|h| h.map(<[IdPart]>::to_vec));
                 // A set of the query's or a kept one is walked where it is
                 // held; the tuples that pass are copied.
-                if let Some(set) = self.shared_set(&args[0], ctx)? {
-                    // What passes is the same wherever the context outside
-                    // the set's hierarchies is: worked out once there, as an
-                    // ordered set is. (A member counting the items of a set
-                    // of 20,000 over a threshold filtered the set again in
-                    // each of 100 cells: 0.76 s.)
-                    let mut key = self.kept_key(&set, Some(&args[1]), 30, ctx);
-                    if let Some(k) = &key {
-                        if self.collecting.is_some() {
-                            if !self.noted.insert(k.clone()) {
-                                return Ok(V::Set(Vec::new()));
-                            }
-                            if limit.is_some() {
-                                key = None;
-                            }
-                        } else if let Some((_, out)) = self.kept_sets.get(k) {
-                            // (As much of it as is asked for; all of it
-                            // where elements are hidden from the user.)
-                            let n =
-                                if self.secured { out.len() } else { limit.map_or(out.len(), |l| l.min(out.len())) };
-                            let out = out[..n].iter().map(|&i| set[i as usize].clone()).collect();
-                            return Ok(V::Set(self.secure(out, limit)));
-                        }
-                    }
+                // What passes is the same wherever the context outside the
+                // set's hierarchies is: worked out once there, as an ordered
+                // set is. (A member counting the items of a set of 20,000
+                // over a threshold filtered the set again in each of 100
+                // cells: 0.76 s.)
+                let shared = match self.kept_set(&args[0], Some(&args[1]), 30, ctx, limit)? {
+                    Kept::Done(out) => return Ok(V::Set(self.secure(out, limit))),
+                    Kept::Compute(key, set) => Some((key, set)),
+                    Kept::Not => None,
+                };
+                if let Some((mut key, set)) = shared {
                     // Asked for up to a limit (its first item): as far as
                     // the limit, and what is found is kept for the same
                     // asked again at the key. (The first that passes of
@@ -1145,7 +1138,7 @@ impl<'a> Evaluator<'a> {
                     // were read ahead each time, 1.4 s.) Not where elements
                     // are hidden from the user.
                     let upto = limit;
-                    let firsts = key.clone().filter(|_| limit.is_some() && !self.secured);
+                    let firsts = key.as_ref().map(|(k, _)| k.clone()).filter(|_| limit.is_some() && !self.secured);
                     if let (Some(k), Some(l)) = (&firsts, limit) {
                         if let Some((_, found, all)) = self.limited.get(k) {
                             if *all || found.len() >= l {
@@ -1194,7 +1187,7 @@ impl<'a> Evaluator<'a> {
                     if let (Some(k), Some(l), None) = (firsts, upto, &self.collecting) {
                         self.limited.insert(k, (set.clone(), Arc::new(out.clone()), out.len() < l));
                     }
-                    self.keep_set(key.map(|k| (k, set.clone())), &passed);
+                    self.keep_set(key, &passed);
                     return Ok(V::Set(self.secure(out, limit)));
                 }
                 // (Under a limit the set is asked for as far as is needed:
@@ -1275,28 +1268,14 @@ impl<'a> Evaluator<'a> {
             }
             Func::Head => {
                 need(1)?;
-                let n = match args.get(1) {
-                    Some(a) => Self::num(&self.count_arg(a, ctx)?).max(0.0) as usize,
-                    None => 1,
-                };
+                let n = self.count_or_one(args.get(1), ctx)?;
                 let n = limit.map_or(n, |l| l.min(n));
                 V::Set(self.eval_set(&args[0], ctx, Some(n))?)
             }
             Func::Tail => {
                 need(1)?;
-                let n = match args.get(1) {
-                    Some(a) => Self::num(&self.count_arg(a, ctx)?).max(0.0) as usize,
-                    None => 1,
-                };
-                let shared = self.shared_set(&args[0], ctx)?;
-                let owned;
-                let s: &[Tuple] = match &shared {
-                    Some(set) => set,
-                    None => {
-                        owned = self.eval_set(&args[0], ctx, None)?;
-                        &owned
-                    }
-                };
+                let n = self.count_or_one(args.get(1), ctx)?;
+                let s = self.set_to_read(&args[0], ctx)?;
                 let start = s.len().saturating_sub(n);
                 V::Set(self.secure(s[start..].to_vec(), limit))
             }
@@ -1327,17 +1306,12 @@ impl<'a> Evaluator<'a> {
             }
             Func::Order => {
                 need(2)?;
-                let desc = match args.get(2) {
-                    Some(a) => {
-                        let f = self.eval(a, ctx, None)?;
-                        matches!(Self::flag(&f).as_deref(), Some("DESC" | "BDESC"))
-                    }
-                    None => false,
+                let flag = match args.get(2) {
+                    Some(a) => Self::flag(&self.eval(a, ctx, None)?),
+                    None => None,
                 };
-                let hierarchical = match args.get(2) {
-                    Some(a) => !matches!(Self::flag(&self.eval(a, ctx, None)?).as_deref(), Some("BASC" | "BDESC")),
-                    None => true,
-                };
+                let desc = matches!(flag.as_deref(), Some("DESC" | "BDESC"));
+                let hierarchical = !matches!(flag.as_deref(), Some("BASC" | "BDESC"));
                 let tag = 10 + u8::from(desc) * 2 + u8::from(hierarchical);
                 let (key, set) = match self.kept_set(&args[0], Some(&args[1]), tag, ctx, limit)? {
                     Kept::Done(out) => return Ok(V::Set(self.secure(out, limit))),
@@ -1453,17 +1427,17 @@ impl<'a> Evaluator<'a> {
                 if set.iter().flatten().any(|m| m.via != NO_VIA) {
                     return Ok(V::Set(self.secure(self.hierarchize_by_paths(set, post), limit)));
                 }
-                let mut orders: HashMap<u16, Arc<HashMap<ElementId, usize>>> = HashMap::default();
+                // (By each member's place in its hierarchy depth first, its
+                // ordinal: none, for an element that is no member, last.)
                 let mut keyed: Vec<(Vec<(usize, u32)>, Tuple)> = Vec::with_capacity(set.len());
                 for t in set {
                     let mut key = Vec::with_capacity(t.len());
                     for m in &t {
-                        let ord = match orders.entry(m.h) {
-                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(v) => v.insert(self.hier_order_kept(m.h)),
-                        };
                         let pos = match m.id {
-                            MId::Element(e) => ord.get(&e).copied().unwrap_or(usize::MAX),
+                            MId::Element(e) => match self.h(m.h).member_tables().ordinal(e) {
+                                0 => usize::MAX,
+                                n => n as usize,
+                            },
                             MId::Calc(c) => usize::MAX - 1_000_000 + c as usize,
                         };
                         let d = self.mdepth(*m);
@@ -1473,11 +1447,7 @@ impl<'a> Evaluator<'a> {
                 }
                 if post {
                     // Children before parents: sort by subtree end.
-                    keyed.sort_by(|a, b| {
-                        let ka: Vec<_> = a.0.iter().map(|(p, d)| (*p, *d)).collect();
-                        let kb: Vec<_> = b.0.iter().map(|(p, d)| (*p, *d)).collect();
-                        ka.cmp(&kb)
-                    });
+                    keyed.sort_by(|a, b| a.0.cmp(&b.0));
                     let mut result: Vec<Tuple> = Vec::new();
                     let mut pending: Vec<Tuple> = Vec::new();
                     for (_, t) in keyed {
@@ -1524,7 +1494,7 @@ impl<'a> Evaluator<'a> {
                 let out = loop {
                     let s = self.eval_set(&args[0], ctx, ask)?;
                     let got = s.len();
-                    let out = union(s, vec![], false, false);
+                    let out = dedup_occurrences(s);
                     match Self::pull_more(ask, got, out.len(), limit) {
                         Some(more) => ask = more,
                         None => break out,
@@ -1534,11 +1504,9 @@ impl<'a> Evaluator<'a> {
             }
             Func::Union => {
                 need(2)?;
-                let all = args.last().and_then(|a| {
-                    matches!(a, Expr::Id(p) if p.len() == 1 && p[0].name.eq_ignore_ascii_case("ALL")).then_some(())
-                });
-                let parts: Vec<&Expr> = args[..args.len() - usize::from(all.is_some())].iter().collect();
-                let out = self.union_of(&parts, all.is_some(), ctx, limit)?;
+                let all = args.last().is_some_and(|a| is_word(a, "ALL"));
+                let parts: Vec<&Expr> = args[..args.len() - usize::from(all)].iter().collect();
+                let out = self.union_of(&parts, all, ctx, limit)?;
                 V::Set(self.secure(out, limit))
             }
             Func::Except | Func::Intersect => {
@@ -1564,9 +1532,7 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 let keep = lname == "intersect";
-                let every = args
-                    .get(2)
-                    .is_some_and(|e| matches!(e, Expr::Id(p) if p.len() == 1 && p[0].name.eq_ignore_ascii_case("ALL")));
+                let every = args.get(2).is_some_and(|e| is_word(e, "ALL"));
                 // What is left of a set with no tuple twice has none twice:
                 // known once for a set of the query's. (Tuples of two
                 // hierarchies were hashed again at every cell: 2 ms a cell
@@ -1643,8 +1609,7 @@ impl<'a> Evaluator<'a> {
                 let outer = self.set_to_read(&args[0], ctx)?;
                 let all = args.get(2).is_some();
                 // Text of each tuple, put together with the delimiter.
-                let named_all =
-                    matches!(args.get(2), Some(Expr::Id(p)) if p.len() == 1 && p[0].name.eq_ignore_ascii_case("ALL"));
+                let named_all = args.get(2).is_some_and(|e| is_word(e, "ALL"));
                 let of_text = match outer.first() {
                     None => all && !named_all,
                     Some(t) => {
@@ -1769,12 +1734,8 @@ impl<'a> Evaluator<'a> {
             Func::Drilldownmember | Func::ExtDrilldownmember => {
                 need(2)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let recursive = args
-                    .iter()
-                    .skip(2)
-                    .any(|a| matches!(a, Expr::Id(p) if p.len() == 1 && p[0].name.eq_ignore_ascii_case("RECURSIVE")));
-                let drill_all =
-                    matches!(&args[1], Expr::Id(p) if p.len() == 1 && p[0].name.eq_ignore_ascii_case("ALL"));
+                let recursive = args.iter().skip(2).any(|a| is_word(a, "RECURSIVE"));
+                let drill_all = is_word(&args[1], "ALL");
                 let targets: Vec<Tuple> = if drill_all { vec![] } else { self.eval_set(&args[1], ctx, None)? };
                 let mut out = Vec::new();
                 // (As far as is asked for; all of it where elements are
@@ -1803,8 +1764,7 @@ impl<'a> Evaluator<'a> {
             Func::Drilldownmembertop | Func::Drilldownmemberbottom => {
                 need(3)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let targets: Vec<Mem> =
-                    self.eval_set(&args[1], ctx, None)?.into_iter().filter_map(|t| t.first().copied()).collect();
+                let targets = self.first_members(&args[1], ctx)?;
                 let n = Self::num(&self.eval_scalar(&args[2], ctx)?).max(0.0) as usize;
                 let top = lname.ends_with("top");
                 let mut out = Vec::new();
@@ -1828,7 +1788,7 @@ impl<'a> Evaluator<'a> {
                         _ => None,
                     },
                 };
-                let deepest = set.iter().filter_map(|t| t.first().map(|m| self.mdepth(*m))).max().unwrap_or(0);
+                let deepest = self.deepest_level(&set);
                 let at = level.unwrap_or(deepest);
                 let top = lname.ends_with("top");
                 let mut out = Vec::new();
@@ -1845,8 +1805,7 @@ impl<'a> Evaluator<'a> {
                 // Drilled-down members (followed by a descendant) collapse; others drill down.
                 need(2)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let targets: Vec<Mem> =
-                    self.eval_set(&args[1], ctx, None)?.into_iter().filter_map(|t| t.first().copied()).collect();
+                let targets = self.first_members(&args[1], ctx)?;
                 let mut out: Vec<Tuple> = Vec::new();
                 let mut i = 0;
                 while i < set.len() {
@@ -1869,8 +1828,7 @@ impl<'a> Evaluator<'a> {
             Func::Drillupmember => {
                 need(2)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let targets: Vec<Mem> =
-                    self.eval_set(&args[1], ctx, None)?.into_iter().filter_map(|t| t.first().copied()).collect();
+                let targets = self.first_members(&args[1], ctx)?;
                 let mut out: Vec<Tuple> = Vec::new();
                 // (The single members kept so far, by element.)
                 let mut kept: std::collections::HashSet<(u16, MId)> = std::collections::HashSet::new();
@@ -2101,23 +2059,11 @@ impl<'a> Evaluator<'a> {
                 }
                 V::Empty
             }
-            Func::Isempty => {
-                need(1)?;
-                of_values(func, &[self.eval_scalar(&args[0], ctx)?])
-            }
             Func::Sum | Func::Aggregate | Func::Avg | Func::Min | Func::Max | Func::Count => {
                 need(1)?;
-                let shared = self.shared_set(&args[0], ctx)?;
-                let owned;
-                let set: &[Tuple] = match &shared {
-                    Some(set) => set,
-                    None => {
-                        owned = self.eval_set(&args[0], ctx, None)?;
-                        &owned
-                    }
-                };
+                let set = self.set_to_read(&args[0], ctx)?;
                 if lname == "aggregate" && args.len() == 1 {
-                    if let Some(v) = self.aggregate_cell(set, ctx)? {
+                    if let Some(v) = self.aggregate_cell(&set, ctx)? {
                         return Ok(v);
                     }
                 }
@@ -2139,21 +2085,12 @@ impl<'a> Evaluator<'a> {
                     "max" => 4,
                     _ => 5,
                 };
-                let key = match &shared {
-                    Some(s) => self.kept_key(s, args.get(1), tag, ctx),
-                    None => None,
-                };
-                if let Some(k) = &key {
-                    if self.collecting.is_some() {
-                        if !self.noted.insert(k.clone()) {
-                            return Ok(V::Empty);
-                        }
-                    } else if let Some((_, v)) = self.kept_aggregates.get(k) {
-                        return Ok(v.clone());
-                    }
+                let key = self.aggregate_key(&set, args.get(1), tag, ctx);
+                if let Some(v) = self.kept_aggregate(&key) {
+                    return Ok(v);
                 }
                 let mut vals = Vec::new();
-                for t in set {
+                for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
                     let v = match args.get(1) {
                         Some(e) if lname != "count" => self.eval_scalar(e, &c)?,
@@ -2175,9 +2112,7 @@ impl<'a> Evaluator<'a> {
                     "max" => V::Num(vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
                     _ => V::Num(vals.iter().sum()),
                 };
-                if let (Some(k), Some(s), None) = (key, &shared, &self.collecting) {
-                    self.kept_aggregates.insert(k, (s.clone(), v.clone()));
-                }
+                self.keep_aggregate(key, &set, &v);
                 v
             }
             Func::Median
@@ -2195,10 +2130,6 @@ impl<'a> Evaluator<'a> {
                 // outside the set's hierarchies, as a sum is. (The median
                 // of a set of 20,000 was sorted out again in each of 100
                 // cells: 0.33 s.)
-                let shared = match &set {
-                    SetRead::Shared(s) => Some(s.clone()),
-                    _ => None,
-                };
                 let tag = match lname {
                     "median" => 40,
                     "stdev" | "stddev" => 41,
@@ -2206,18 +2137,9 @@ impl<'a> Evaluator<'a> {
                     "var" | "variance" => 43,
                     _ => 44,
                 };
-                let key = match &shared {
-                    Some(s) => self.kept_key(s, args.get(1), tag, ctx),
-                    None => None,
-                };
-                if let Some(k) = &key {
-                    if self.collecting.is_some() {
-                        if !self.noted.insert(k.clone()) {
-                            return Ok(V::Empty);
-                        }
-                    } else if let Some((_, v)) = self.kept_aggregates.get(k) {
-                        return Ok(v.clone());
-                    }
+                let key = self.aggregate_key(&set, args.get(1), tag, ctx);
+                if let Some(v) = self.kept_aggregate(&key) {
+                    return Ok(v);
                 }
                 let mut vals = Vec::new();
                 for t in set.iter() {
@@ -2245,9 +2167,7 @@ impl<'a> Evaluator<'a> {
                     let var = ss / if population { n } else { n - 1.0 };
                     V::Num(if lname.starts_with("std") { var.sqrt() } else { var })
                 };
-                if let (Some(k), Some(s), None) = (key, &shared, &self.collecting) {
-                    self.kept_aggregates.insert(k, (s.clone(), v.clone()));
-                }
+                self.keep_aggregate(key, &set, &v);
                 v
             }
             Func::Isleaf => {
@@ -2307,24 +2227,12 @@ impl<'a> Evaluator<'a> {
             Func::Membertostr | Func::Tupletostr => {
                 need(1)?;
                 let v = self.eval(&args[0], ctx, None)?;
-                let t = self.to_tuple(v)?;
-                let names: Vec<String> = t.iter().map(|m| self.unique_name_text(*m)).collect();
-                V::Str(if names.len() == 1 { names[0].clone() } else { format!("({})", names.join(", ")) })
+                V::Str(self.tuple_text(&self.to_tuple(v)?))
             }
             Func::Settostr => {
                 need(1)?;
                 let s = self.eval_set(&args[0], ctx, None)?;
-                let items: Vec<String> = s
-                    .iter()
-                    .map(|t| {
-                        let n: Vec<String> = t.iter().map(|m| self.unique_name_text(*m)).collect();
-                        if n.len() == 1 {
-                            n[0].clone()
-                        } else {
-                            format!("({})", n.join(", "))
-                        }
-                    })
-                    .collect();
+                let items: Vec<String> = s.iter().map(|t| self.tuple_text(t)).collect();
                 V::Str(format!("{{{}}}", items.join(", ")))
             }
             Func::Escapemdxstringliteral => {
@@ -2335,14 +2243,11 @@ impl<'a> Evaluator<'a> {
                 need(1)?;
                 V::Str(esc(&Self::text(&self.eval_scalar(&args[0], ctx)?)))
             }
-            Func::Abs | Func::Int | Func::Fix | Func::Sqr | Func::Sgn => {
-                need(1)?;
-                of_values(func, &[self.eval_scalar(&args[0], ctx)?])
-            }
-            Func::Round => {
+            // (Of their first argument's value; `Round` of its second too.)
+            Func::Isempty | Func::Abs | Func::Int | Func::Fix | Func::Sqr | Func::Sgn | Func::Round => {
                 need(1)?;
                 let n = self.eval_scalar(&args[0], ctx)?;
-                match args.get(1) {
+                match args.get(1).filter(|_| func == Func::Round) {
                     Some(a) => of_values(func, &[n, self.eval_scalar(a, ctx)?]),
                     None => of_values(func, &[n]),
                 }
@@ -2480,4 +2385,19 @@ fn leading_number(text: &str) -> f64 {
         }
     }
     t[..end].parse().unwrap_or(0.0)
+}
+
+/// The tuple at a place of a set, as `Item` gives it: a member where it is
+/// one, none past the end.
+fn item_of(t: Option<&Tuple>) -> V {
+    match t {
+        Some(t) if t.len() == 1 => V::Member(Some(t[0])),
+        Some(t) => V::Tuple(t.clone()),
+        None => V::Member(None),
+    }
+}
+
+/// Whether an argument is a bare word (`ALL`, `RECURSIVE`), in any case.
+pub(super) fn is_word(e: &Expr, word: &str) -> bool {
+    matches!(e, Expr::Id(p) if p.len() == 1 && p[0].name.eq_ignore_ascii_case(word))
 }

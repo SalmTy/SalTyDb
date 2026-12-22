@@ -376,8 +376,16 @@ fn a_database_on_its_own_reads_other_cubes_with_kernels() {
     )
     .unwrap();
     let _ = saltydb_core::rules::stats::take();
-    let r = mdx::execute_with(&db.model(), &query, MdxOptions::default(), &AllowAll, Some(&*db as &dyn CellSource))
-        .unwrap();
+    let r = mdx::execute_taken(
+        &db.model(),
+        &query,
+        MdxOptions::default(),
+        &AllowAll,
+        Some(&*db as &dyn CellSource),
+        None,
+        None,
+    )
+    .unwrap();
     let stats = saltydb_core::rules::stats::take();
     let got = match &r.cells.at(0).value {
         CellValue::Number(n) => *n,
@@ -433,12 +441,14 @@ fn a_total_follows_an_attribute_the_rule_reads() {
         "SELECT {[Fig].[Fig].[Tithe]} ON 0 FROM [Wharf] WHERE ([Vane].[Vane].[All Vane], [Strut].[Strut].[All Strut])",
     )
     .unwrap();
-    let total = || match &mdx::execute_with(
+    let total = || match &mdx::execute_taken(
         &db.model(),
         &query,
         MdxOptions::default(),
         &AllowAll,
         Some(&*db as &dyn CellSource),
+        None,
+        None,
     )
     .unwrap()
     .cells
@@ -504,11 +514,19 @@ fn a_slice_of_a_total_takes_its_cells_from_the_totals() {
     let ask = |vane: &str| {
         let query =
             mdx::parse_query(&format!("SELECT {{[Fig].[Fig].[Tithe]}} ON 0 FROM [Wharf] WHERE ([Vane].[Vane].[{vane}], [Strut].[Strut].[All Strut])")).unwrap();
-        match &mdx::execute_with(&db.model(), &query, MdxOptions::default(), &AllowAll, Some(&*db as &dyn CellSource))
-            .unwrap()
-            .cells
-            .at(0)
-            .value
+        match &mdx::execute_taken(
+            &db.model(),
+            &query,
+            MdxOptions::default(),
+            &AllowAll,
+            Some(&*db as &dyn CellSource),
+            None,
+            None,
+        )
+        .unwrap()
+        .cells
+        .at(0)
+        .value
         {
             CellValue::Number(n) => *n,
             other => panic!("{other:?}"),
@@ -749,15 +767,23 @@ fn a_statement_listed_for_one_query_serves_the_next() {
             "SELECT {{{measures}}} ON 0, {{{vane}}} ON 1 FROM [Wharf] WHERE ([Strut].[Strut].[All Strut])"
         ))
         .unwrap();
-        mdx::execute_with(&db.model(), &query, MdxOptions::default(), &AllowAll, Some(&*db as &dyn CellSource))
-            .unwrap()
-            .cells
-            .iter()
-            .map(|c| match &c.value {
-                CellValue::Number(n) => *n,
-                other => panic!("{other:?}"),
-            })
-            .collect::<Vec<f64>>()
+        mdx::execute_taken(
+            &db.model(),
+            &query,
+            MdxOptions::default(),
+            &AllowAll,
+            Some(&*db as &dyn CellSource),
+            None,
+            None,
+        )
+        .unwrap()
+        .cells
+        .iter()
+        .map(|c| match &c.value {
+            CellValue::Number(n) => *n,
+            other => panic!("{other:?}"),
+        })
+        .collect::<Vec<f64>>()
     };
     assert!(close(mdx("[Fig].[Fig].[Tithe]", "[Vane].[Vane].[All Vane]")[0], tithe));
     let _ = saltydb_core::rules::stats::take();
@@ -842,15 +868,23 @@ fn a_roll_forward_over_another_cube_lists_nothing_without_inputs_and_keeps_its_c
     .unwrap();
     let read = |text: &str| -> Vec<f64> {
         let query = mdx::parse_query(text).unwrap();
-        mdx::execute_with(&db.model(), &query, MdxOptions::default(), &AllowAll, Some(&*db as &dyn CellSource))
-            .unwrap()
-            .cells
-            .iter()
-            .map(|c| match &c.value {
-                CellValue::Number(n) => *n,
-                other => panic!("{other:?}"),
-            })
-            .collect()
+        mdx::execute_taken(
+            &db.model(),
+            &query,
+            MdxOptions::default(),
+            &AllowAll,
+            Some(&*db as &dyn CellSource),
+            None,
+            None,
+        )
+        .unwrap()
+        .cells
+        .iter()
+        .map(|c| match &c.value {
+            CellValue::Number(n) => *n,
+            other => panic!("{other:?}"),
+        })
+        .collect()
     };
     let total = |s: &str| {
         format!("SELECT {{[Fig].[Fig].[Tithe], [Fig].[Fig].[Throck]}} ON 0 FROM [Wharf] WHERE ([Strut].[Strut].[{s}], [Vane].[Vane].[All Vane], [Month].[Month].[Total])")
@@ -973,15 +1007,23 @@ fn a_rolled_forward_balance_follows_an_attribute() {
     }
     let read = |db: &Database, text: &str| -> Vec<f64> {
         let query = mdx::parse_query(text).unwrap();
-        mdx::execute_with(&db.model(), &query, MdxOptions::default(), &AllowAll, Some(db as &dyn CellSource))
-            .unwrap()
-            .cells
-            .iter()
-            .map(|c| match &c.value {
-                CellValue::Number(n) => *n,
-                other => panic!("{other:?}"),
-            })
-            .collect()
+        mdx::execute_taken(
+            &db.model(),
+            &query,
+            MdxOptions::default(),
+            &AllowAll,
+            Some(db as &dyn CellSource),
+            None,
+            None,
+        )
+        .unwrap()
+        .cells
+        .iter()
+        .map(|c| match &c.value {
+            CellValue::Number(n) => *n,
+            other => panic!("{other:?}"),
+        })
+        .collect()
     };
     let first = "SELECT {[LoanMeasure].[LoanMeasure].[Payment], [LoanMeasure].[LoanMeasure].[Interest], [LoanMeasure].[LoanMeasure].[PrincipalPaid], [LoanMeasure].[LoanMeasure].[Balance]} ON 0, {[Loan].[Loan].Members} * {[Month].[Month].[2024-02], [Month].[Month].[2024-03], [Month].[Month].[2024-08], [Month].[Month].[2024-12], [Month].[Month].[2024], [Month].[Month].[2025-07], [Month].[Month].[2025-09], [Month].[Month].[2025], [Month].[Month].[Total]} ON 1 FROM [Loan]";
     let after = "SELECT {[LoanMeasure].[LoanMeasure].[Payment], [LoanMeasure].[LoanMeasure].[Interest], [LoanMeasure].[LoanMeasure].[Balance]} ON 0, {[Loan].[Loan].[Vehicle], [Loan].[Loan].[AllLoans]} * {[Month].[Month].[2024-08], [Month].[Month].[2025-07], [Month].[Month].[2025], [Month].[Month].[Total]} ON 1 FROM [Loan]";
@@ -1028,8 +1070,16 @@ fn totals_of_cancelling_leaves_are_exact() {
         assert_eq!(number(&db, "Wharf", &["All Vane", "s0", m]), 0.0, "{m} alone");
         assert_eq!(number(&db, "Wharf", &["All Vane", "All Strut", m]), 0.0, "{m} over both");
         let q = mdx::parse_query(&format!("SELECT {{[Strut].[Strut].[s0], [Strut].[Strut].[s1], [Strut].[Strut].[All Strut]}} ON 0 FROM [Wharf] WHERE ([Vane].[Vane].[All Vane], [Fig].[Fig].[{m}])")).unwrap();
-        let r = mdx::execute_with(&db.model(), &q, MdxOptions::default(), &AllowAll, Some(&*db as &dyn CellSource))
-            .unwrap();
+        let r = mdx::execute_taken(
+            &db.model(),
+            &q,
+            MdxOptions::default(),
+            &AllowAll,
+            Some(&*db as &dyn CellSource),
+            None,
+            None,
+        )
+        .unwrap();
         for c in &r.cells {
             assert_eq!(c.value.as_number().unwrap_or(0.0), 0.0, "{m} in a grid: {:?}", c.value);
         }

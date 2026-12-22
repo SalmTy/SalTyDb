@@ -229,7 +229,7 @@ impl<'a> Evaluator<'a> {
             }
             let expr = self.calcs[c as usize].expr.clone();
             let Expr::Call { name, args } = &*expr else { return Ok(None) };
-            if !name.eq_ignore_ascii_case("aggregate") || args.len() != 1 {
+            if name.func() != Some(Func::Aggregate) || args.len() != 1 {
                 return Ok(None);
             }
             let other = self.eval_set(&args[0], ctx, None)?;
@@ -261,11 +261,7 @@ impl<'a> Evaluator<'a> {
             Some(s) => s.read_total(self.model, cube, &ids, &totals)?,
             None => Some(crate::rules::read_total(self.model, cube, &ids, &totals)?),
         };
-        Ok(value.map(|v| match v {
-            CellValue::Number(0.0) => V::Empty,
-            CellValue::Number(n) => V::Num(n),
-            CellValue::String(s) => V::Str(s),
-        }))
+        Ok(value.map(V::from))
     }
 
     /// The members of a set per cube position, for `aggregate_cell`: the

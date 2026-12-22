@@ -202,6 +202,36 @@ pub enum Expr {
     },
 }
 
+impl Expr {
+    /// Calls `f` with each expression directly inside this one, in the
+    /// order they are written.
+    pub fn for_each_child<'e>(&'e self, mut f: impl FnMut(&'e Expr)) {
+        match self {
+            Expr::Number(_) | Expr::Str(_) | Expr::Null | Expr::Id(_) => {}
+            Expr::Tuple(items) | Expr::Set(items) | Expr::CubeTuple { items, .. } | Expr::Call { args: items, .. } => {
+                items.iter().for_each(f)
+            }
+            Expr::Method { target, args, .. } => {
+                f(target);
+                args.iter().flatten().for_each(f);
+            }
+            Expr::Unary { expr, .. } => f(expr),
+            Expr::Binary { left: a, right: b, .. } | Expr::Range(a, b) | Expr::Is { expr: a, what: b } => {
+                f(a);
+                f(b);
+            }
+            Expr::Case { operand, whens, otherwise } => {
+                operand.iter().for_each(|e| f(e));
+                for (when, then) in whens {
+                    f(when);
+                    f(then);
+                }
+                otherwise.iter().for_each(|e| f(e));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,

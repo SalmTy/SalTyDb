@@ -183,17 +183,19 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Vec<Tuple>> {
         let s: Vec<Tuple> = match &subset.expression {
             Some(src) => {
-                self.depth += 1;
-                if self.depth > MAX_DEPTH {
-                    self.depth -= 1;
+                // (A subset whose expression leads back to itself is told,
+                // as a query's set is: see `making_sets`.)
+                let making = (h, NameKey::new(&subset.name));
+                if self.making_subsets.contains(&making) {
                     return Err(err(format!("subset '{}' is recursive", subset.name)));
                 }
+                self.making_subsets.push(making);
                 let e = crate::mdx::parser::parse_expression(src);
                 let r = e.and_then(|e| {
                     let base = self.default_context()?;
                     self.eval_set(&e, &base, None)
                 });
-                self.depth -= 1;
+                self.making_subsets.pop();
                 r?
             }
             None => subset.elements.iter().filter_map(|e| self.find_member(h, e)).map(|m| vec![m]).collect(),
@@ -296,11 +298,23 @@ impl<'a> Evaluator<'a> {
                 parts.last().unwrap().name
             )));
         }
-        let hn = dim
-            .main_hierarchy()
-            .map(|h| h.name().to_string())
-            .ok_or_else(|| err(format!("dimension '{}' has no hierarchy", dim.name())))?;
+        let hn = main_hierarchy(&dim)?.name().to_string();
         Ok(Some((self.hier_index(&dim, &hn), 1)))
+    }
+
+    /// Whether an identifier is a bare word given to a function (`ASC`,
+    /// `SELF`, ...): one name, not in brackets, of no dimension and no set
+    /// of the query's.
+    pub(super) fn is_flag_word(&self, parts: &[IdPart]) -> bool {
+        parts.len() == 1
+            && !parts[0].bracketed()
+            && self.model.dimension(&parts[0].name).is_err()
+            && !self.is_query_set(&NameKey::new(&parts[0].name))
+    }
+
+    /// Whether a name is one of the query's sets.
+    pub(super) fn is_query_set(&self, key: &NameKey) -> bool {
+        self.sets.contains_key(key) || self.set_exprs.contains_key(key)
     }
 
     /// The query's set of this name, worked out the first time it is asked
@@ -352,7 +366,7 @@ impl<'a> Evaluator<'a> {
             return self.inline_set(e, ctx, false);
         }
         let key = NameKey::new(&parts[0].name);
-        if !self.sets.contains_key(&key) && !self.set_exprs.contains_key(&key) {
+        if !self.is_query_set(&key) {
             return self.inline_set(e, ctx, false);
         }
         // (What the name would be taken for before a set of the query.)
@@ -385,16 +399,14 @@ impl<'a> Evaluator<'a> {
         }
         match self.resolve_hierarchy(parts, true)? {
             Some((h, used)) if used == parts.len() => Ok(V::Hier(h)),
-            Some((h, used)) => {
+            Some((h, _)) => {
                 let name = &parts.last().unwrap().name;
-                // Level names: }HierarchyProperties names, or level000, level001, ...
-                if let Some(n) = self.h(h).level_by_name(name) {
-                    if self.find_member(h, name).is_none() {
+                let found = self.find_member(h, name);
+                if found.is_none() {
+                    // Level names: }HierarchyProperties names, or level000, level001, ...
+                    if let Some(n) = self.h(h).level_by_name(name) {
                         return Ok(V::Level(h, n));
                     }
-                }
-                let _ = used;
-                if self.find_member(h, name).is_none() {
                     // [Dim].[Hier].[Subset] stands for the subset's members.
                     if let Some(sub) = self.find_subset(h, name) {
                         return Ok(V::Set(self.subset_set(h, &sub, limit)?));
@@ -403,7 +415,6 @@ impl<'a> Evaluator<'a> {
                 // (An element hidden from the user is no member where it is
                 // named: left out of a set, as a set made by a function
                 // leaves it out, and no cell in a tuple.)
-                let found = self.find_member(h, name);
                 if let Some(m) = found {
                     if self.secured && self.hidden(m) {
                         self.hidden_ids.insert(parts.to_vec());
@@ -428,4 +439,9 @@ impl<'a> Evaluator<'a> {
             None => Err(no_object(&parts[0].name)),
         }
     }
+}
+
+/// The hierarchy a dimension is read through where none is named.
+pub(super) fn main_hierarchy(dim: &Dimension) -> Result<&Hierarchy> {
+    dim.main_hierarchy().ok_or_else(|| err(format!("dimension '{}' has no hierarchy", dim.name())))
 }
