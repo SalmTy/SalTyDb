@@ -750,7 +750,10 @@ pub mod values {
     impl<'de> DeserializeSeed<'de> for IntoTexts<'_> {
         type Value = ();
         fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-            d.deserialize_seq(self)
+            // (Whatever is there, which must be a list: asked for a list,
+            // the reader of CBOR gives a string of bytes as the list of
+            // them, and the empty string was read as no texts.)
+            d.deserialize_any(self)
         }
     }
 
@@ -760,8 +763,11 @@ pub mod values {
             f.write_str("the texts among the values of cells, each with its place")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            if seq.size_hint().is_none() {
+                return Err(A::Error::custom("the texts among the values of cells of no told count"));
+            }
             let mut after = 0u64;
-            while let Some((at, text)) = seq.next_element::<(u64, String)>()? {
+            while let Some((at, text)) = seq.next_element_seed(Text)? {
                 // (In the order of their places, each once, where the
                 // numbers hold nothing.)
                 let cell = (at >= after).then(|| self.0.get_mut(usize::try_from(at).ok()?)).flatten();
@@ -777,6 +783,35 @@ pub mod values {
         }
     }
 
+    /// A text with its place, as it is written: a pair told to be one.
+    /// (A list told to be of more than the two it holds, or of no told
+    /// length, was read as the pair: the reader of CBOR takes the first
+    /// two of whatever a list says it holds.)
+    struct Text;
+
+    impl<'de> DeserializeSeed<'de> for Text {
+        type Value = (u64, String);
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(u64, String), D::Error> {
+            d.deserialize_tuple(2, self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Text {
+        type Value = (u64, String);
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a text among the values of cells: its place, then the text")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(u64, String), A::Error> {
+            const PAIR: &str = "a text among the values of cells that is no pair of its place and the text";
+            if seq.size_hint() != Some(2) {
+                return Err(A::Error::custom(PAIR));
+            }
+            let at = seq.next_element()?.ok_or_else(|| A::Error::custom(PAIR))?;
+            let text = seq.next_element()?.ok_or_else(|| A::Error::custom(PAIR))?;
+            Ok((at, text))
+        }
+    }
+
     struct Pair;
 
     impl<'de> Visitor<'de> for Pair {
@@ -785,6 +820,14 @@ pub mod values {
             f.write_str("the values of cells: a column of numbers, then the texts among them")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<CellValue>, A::Error> {
+            // (Told to be the two: a list of no told length, or of more
+            // than it holds, is not the pair its writer writes.)
+            match seq.size_hint() {
+                Some(2) => {}
+                Some(0) => return Err(A::Error::custom("values of cells without their numbers")),
+                Some(1) => return Err(A::Error::custom("values of cells without their texts")),
+                _ => return Err(A::Error::custom("values of cells that are not their numbers and their texts")),
+            }
             let mut out = Vec::new();
             seq.next_element_seed(IntoValues(&mut out))?
                 .ok_or_else(|| A::Error::custom("values of cells without their numbers"))?;

@@ -297,7 +297,9 @@ eight bytes each; or each by itself in 0, 2, 4 or 8 bytes with two bits to say w
 whole multiples of a power of ten down to 10^-10 (whole numbers, cents), the multiple as a
 variable-length integer. A form is taken only if it holds every number of the piece bit for bit
 (`-0.0`, infinities and every NaN come back as they went). The texts among the values of cells
-go beside the numbers, each with its place. A piece is read only as its writer writes it: what
+go beside the numbers, each with its place (a list of a told count, of pairs each told to be
+one: no other list, and no string of bytes, is read as the texts). A piece is read only as
+its writer writes it: what
 was read of it is written again and must be the same bytes, so a number in more bytes than it
 needs, a wider or another form than the smallest, a multiple the writer does not take and a NaN
 in four bytes are refused, as are a piece whose length is not what its form and its count take,

@@ -610,6 +610,45 @@ fn values_of_cells_come_back_with_their_texts() {
     assert!(read::<Values>(&cbor(&third)).is_err());
 }
 
+/// The texts among the values of cells are read only as their writer
+/// writes them: a list of a told count, of pairs each told to be one, in
+/// a pair told to be the two. Each of these was read as the values it
+/// spells (the reader of CBOR takes the first two of a list whatever it
+/// says it holds, and a list of no told length as one of a told one).
+#[test]
+fn the_texts_among_values_are_read_only_as_their_writer_writes_them() {
+    let numbers = column(3, &[&[SCALED, 2, 0, 4]]);
+    let values = |outer: &[u8], texts: &[u8], end: &[u8]| [outer, &numbers[..], texts, end].concat();
+    // What the writer writes of them, and is read.
+    let written = cbor(&Values(vec![CellValue::Number(1.0), CellValue::String("b".into()), CellValue::Number(2.0)]));
+    assert_eq!(written, values(&[0x82], &[0x81, 0x82, 0x01, 0x61, 0x62], &[]));
+    assert_eq!(read::<Values>(&written).unwrap().0[1], CellValue::String("b".into()));
+    const PAIR: &str = "no pair of its place and the text";
+    // A text told to be a list of three: with the two it holds and no
+    // more, and with a third.
+    refused::<Values>(&values(&[0x82], &[0x81, 0x83, 0x01, 0x61, 0x62], &[]), PAIR);
+    refused::<Values>(&values(&[0x82], &[0x81, 0x83, 0x01, 0x61, 0x62, 0x00], &[]), PAIR);
+    // Told to be of one, and of none.
+    refused::<Values>(&values(&[0x82], &[0x81, 0x81, 0x01], &[]), PAIR);
+    refused::<Values>(&values(&[0x82], &[0x81, 0x80], &[]), PAIR);
+    // A text of no told length.
+    refused::<Values>(&values(&[0x82], &[0x81, 0x9f, 0x01, 0x61, 0x62, 0xff], &[]), PAIR);
+    // The texts as a list of no told length: of one text, and of none.
+    refused::<Values>(&values(&[0x82], &[0x9f, 0x82, 0x01, 0x61, 0x62, 0xff], &[]), "of no told count");
+    refused::<Values>(&values(&[0x82], &[0x9f, 0xff], &[]), "of no told count");
+    // The texts as a string of no bytes, which is no list of none, and
+    // as a list of none with a tag before it.
+    assert_eq!(read::<Values>(&values(&[0x82], &[0x80], &[])).unwrap().0.len(), 3);
+    refused::<Values>(&values(&[0x82], &[0x40], &[]), "expected the texts among the values of cells");
+    assert!(read::<Values>(&values(&[0x82], &[0xc1, 0x80], &[])).is_err());
+    // The numbers and the texts in a list of no told length, or one told
+    // to hold a third thing.
+    const TWO: &str = "not their numbers and their texts";
+    refused::<Values>(&values(&[0x9f], &[0x81, 0x82, 0x01, 0x61, 0x62], &[0xff]), TWO);
+    refused::<Values>(&values(&[0x83], &[0x81, 0x82, 0x01, 0x61, 0x62], &[]), TWO);
+    refused::<Values>(&values(&[0x83], &[0x81, 0x82, 0x01, 0x61, 0x62], &[0x80]), TWO);
+}
+
 /// Flags go as one string of bytes, whatever they are.
 #[test]
 fn bytes_go_as_one_string() {
@@ -924,6 +963,8 @@ fn a_column_gets_no_room_by_its_count_alone() {
     }
     let (read_values, peak) = peak_of(|| read::<Values>(&values));
     assert!(read_values.is_err());
+    // (A megabyte, whatever the count.)
+    assert_eq!(ROOM, 1 << 20);
     assert!(peak <= ROOM + 4096, "{peak} bytes for the values of cells");
     let (ids, peak) = peak_of(|| read::<Ids>(&hostile));
     assert!(ids.is_err());
@@ -970,4 +1011,128 @@ fn a_column_gets_no_room_by_its_count_alone() {
     let caught = std::panic::catch_unwind(|| at_most(1, || panic!("a read that fails")));
     assert!(caught.is_err());
     assert_eq!(read::<Values>(&four).unwrap().0.len(), 4);
+}
+
+/// CBOR without its tags and with every length in the fewest bytes, of
+/// the first item of `b` (what the reader of CBOR takes as the same of
+/// every message); `None`: a length that is not told, or cut short.
+fn plain_cbor(b: &[u8]) -> Option<Vec<u8>> {
+    fn head(out: &mut Vec<u8>, major: u8, n: u64) {
+        let first = major << 5;
+        match n {
+            0..=23 => out.push(first | n as u8),
+            24..=0xff => out.extend_from_slice(&[first | 24, n as u8]),
+            0x100..=0xffff => out.extend_from_slice(&[&[first | 25][..], &(n as u16).to_be_bytes()].concat()),
+            0x1_0000..=0xffff_ffff => out.extend_from_slice(&[&[first | 26][..], &(n as u32).to_be_bytes()].concat()),
+            _ => out.extend_from_slice(&[&[first | 27][..], &n.to_be_bytes()].concat()),
+        }
+    }
+    fn item(b: &[u8], at: &mut usize, out: &mut Vec<u8>) -> Option<()> {
+        let first = *b.get(*at)?;
+        *at += 1;
+        let (major, info) = (first >> 5, first & 31);
+        let n = match info {
+            0..=23 => u64::from(info),
+            24..=27 => {
+                let len = 1usize << (info - 24);
+                let mut wide = [0u8; 8];
+                wide[8 - len..].copy_from_slice(b.get(*at..*at + len)?);
+                *at += len;
+                u64::from_be_bytes(wide)
+            }
+            _ => return None,
+        };
+        match major {
+            0 | 1 | 7 => head(out, major, n),
+            2 | 3 => {
+                head(out, major, n);
+                out.extend_from_slice(b.get(*at..at.checked_add(usize::try_from(n).ok()?)?)?);
+                *at += n as usize;
+            }
+            4 => {
+                head(out, major, n);
+                for _ in 0..n {
+                    item(b, at, out)?;
+                }
+            }
+            6 => item(b, at, out)?,
+            _ => return None,
+        }
+        Some(())
+    }
+    let (mut at, mut out) = (0, Vec::new());
+    item(b, &mut at, &mut out)?;
+    Some(out)
+}
+
+/// Columns, values and pages damaged at random (a bit or a byte changed,
+/// a byte taken out or put in, cut short; one to three times each) are
+/// refused or read, and what is read of one is what its writer writes of
+/// it: the same bytes, but for what the reader of CBOR takes of every
+/// message (a tag before an item, a length in more bytes than it needs,
+/// bytes after the message).
+/// (Of 300,000 of the values of five cells, 1,210 were read otherwise
+/// than written: a text in a list told to be longer than the pair it
+/// held, and the texts as an empty string of bytes.)
+#[test]
+fn damaged_columns_are_refused_or_read_as_their_writer_writes_them() {
+    fn damaged<T: Serialize + serde::de::DeserializeOwned>(name: &str, seed: &T, rounds: usize) {
+        let good = cbor(seed);
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64 ^ good.len() as u64;
+        let mut random = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut read_of_them = 0;
+        for _ in 0..rounds {
+            let mut b = good.clone();
+            for _ in 0..1 + random() % 3 {
+                if b.is_empty() {
+                    break;
+                }
+                let at = (random() % b.len() as u64) as usize;
+                match random() % 5 {
+                    0 => b[at] ^= 1 << (random() % 8),
+                    1 => b[at] = random() as u8,
+                    2 => drop(b.remove(at)),
+                    3 => b.insert(at, random() as u8),
+                    _ => b.truncate(at),
+                }
+            }
+            let Ok(back) = read::<T>(&b) else { continue };
+            read_of_them += 1;
+            let again = cbor(&back);
+            assert!(
+                again == b || plain_cbor(&b).is_some_and(|plain| plain == again),
+                "{name}: read {b:02x?}, which its writer writes {again:02x?}"
+            );
+        }
+        // (Some are read: a damaged number is a number.)
+        assert!(read_of_them > rounds / 100, "{name}: {read_of_them} of {rounds} read");
+    }
+    let rounds = 20_000;
+    damaged("ids", &Ids(vec![1, 2, 3, 4, 5, 6, 7]), rounds);
+    damaged("ids of mixed sizes", &Ids((0..40).map(|i| if i % 9 == 0 { 70_000 + i } else { i }).collect()), rounds);
+    damaged("ids of two pieces", &Ids((0..600).map(|i| i * 3).collect()), rounds / 4);
+    damaged("longs", &Longs(vec![1, u64::MAX, 3, 1 << 40]), rounds);
+    damaged("cents", &Numbers((0..20).map(cents).collect()), rounds);
+    damaged("whole numbers", &Numbers((0..20).map(|i| i as f64).collect()), rounds);
+    let each = vec![0.0, 1.0, 1.5, odd(0), -0.0, f64::INFINITY, f64::NAN, 3.0e10, 0.1];
+    damaged("numbers each by itself", &Numbers(each), rounds);
+    damaged("numbers of eight bytes", &Numbers(vec![odd(0), odd(1), odd(2)]), rounds);
+    let text = |s: &str| CellValue::String(s.into());
+    let number = CellValue::Number;
+    damaged("values", &Values(vec![number(1.5), text("a b"), number(0.0), text(""), number(cents(3))]), 2 * rounds);
+    let cell = |i: u32, value: CellValue| CellWrite { coords: vec![i % 3, i, 7], value };
+    damaged("a page of cents", &Page((0..12).map(|i| cell(i, number(cents(i as usize)))).collect()), rounds);
+    let mixed = |i: u32| if i % 4 == 1 { text(&format!("t{i}")) } else { number(odd(i as usize)) };
+    damaged("a page with texts", &Page((0..12).map(|i| cell(i, mixed(i))).collect()), rounds);
+    let ragged = vec![
+        CellWrite { coords: vec![1], value: number(2.0) },
+        CellWrite { coords: vec![1, 2, 3], value: number(-0.0) },
+    ];
+    damaged("a page of cells of two lengths", &Page(ragged), rounds);
+    damaged("a page of two pieces", &Page((0..600).map(|i| cell(i, number(f64::from(i)))).collect()), rounds / 8);
 }
