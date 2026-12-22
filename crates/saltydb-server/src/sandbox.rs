@@ -156,7 +156,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         }
         ("POST", Some(action)) => {
             let v = crate::rest::parse_body(body)?;
-            let verb = crate::compat::unqualify(&action.name).unwrap_or_else(|| action.name.to_ascii_lowercase());
+            let verb = crate::compat::action_name(&action.name);
             match verb.as_str() {
                 // One transaction: every change reaches the base data, or none,
                 // but for the cells a rule calculates as it commits, which are

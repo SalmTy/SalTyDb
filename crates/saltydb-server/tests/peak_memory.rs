@@ -689,7 +689,7 @@ fn a_result_sent_to_another_node_is_held_as_its_columns() {
 #[test]
 fn a_large_commands_pieces_are_held_a_few_at_a_time() {
     use saltydb_core::{CellValue, CellWrite, ElementType, Op};
-    use saltydb_server::raft::{Cmd, PART_BYTES};
+    use saltydb_server::raft::{Change, Cmd, PART_BYTES};
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     struct Count;
     impl std::io::Write for Count {
@@ -700,7 +700,7 @@ fn a_large_commands_pieces_are_held_a_few_at_a_time() {
             Ok(())
         }
     }
-    let command = |ops: Vec<Op>| Cmd { timestamp_us: 1, ops, shard: None, batch: Vec::new(), part: None, user: None };
+    let command = |ops: Vec<Op>| Cmd::Write(Change { timestamp_us: 1, ops, shard: None, user: None });
     // (Peaks over what was held before: the command made counts, and what
     // writing it out takes by itself.)
     let measure = |what: &str, make: &dyn Fn() -> Cmd| -> (usize, usize) {
@@ -710,7 +710,12 @@ fn a_large_commands_pieces_are_held_a_few_at_a_time() {
         let ((of, bytes), peak) = least_peak(|| {
             let pieces = make().into_pieces(PART_BYTES).expect("larger than a piece");
             let of = pieces.of();
-            let bytes: usize = pieces.map(|p| p.part.unwrap().bytes.0.len()).sum();
+            let bytes: usize = pieces
+                .map(|p| match p {
+                    Cmd::Part(part) => part.bytes.0.len(),
+                    other => panic!("not a piece: {other}"),
+                })
+                .sum();
             (of, bytes)
         });
         assert_eq!(bytes, encoded);

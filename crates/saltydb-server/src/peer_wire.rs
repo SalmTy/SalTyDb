@@ -57,10 +57,8 @@ impl Wire {
         match self {
             Wire::Plain(_) | Wire::Client(_) => true,
             Wire::Server(s) => {
-                let Some(cert) = s.conn.peer_certificates().and_then(|c| c.first()) else { return false };
-                let Ok(name) = ServerName::try_from(node.to_string()) else { return false };
-                rustls::server::ParsedCertificate::try_from(cert)
-                    .is_ok_and(|parsed| rustls::client::verify_server_name(&parsed, &name).is_ok())
+                let cert = s.conn.peer_certificates().and_then(|c| c.first());
+                cert.zip(node_name(node)).is_some_and(|(cert, name)| names_node(cert, &name))
             }
         }
     }
@@ -100,6 +98,17 @@ pub(crate) struct PeerTls {
     server: Arc<rustls::ServerConfig>,
 }
 
+/// A node id as a certificate names it (`None`: no certificate can).
+fn node_name(node: &str) -> Option<ServerName<'static>> {
+    ServerName::try_from(node.to_string()).ok()
+}
+
+/// Whether a certificate names a node.
+fn names_node(cert: &CertificateDer<'_>, name: &ServerName<'_>) -> bool {
+    rustls::server::ParsedCertificate::try_from(cert)
+        .is_ok_and(|parsed| rustls::client::verify_server_name(&parsed, name).is_ok())
+}
+
 fn bad(what: &str, file: &str, e: impl std::fmt::Display) -> String {
     format!("Cluster.Tls: cannot read the {what} '{file}': {e}")
 }
@@ -130,12 +139,10 @@ impl PeerTls {
                     PrivateKeyDer::from_pem_slice(&pem).map_err(|e| bad("private key file", &cfg.key_file, e))
                 })
         };
-        let name = ServerName::try_from(node.to_string()).map_err(|_| {
+        let name = node_name(node).ok_or_else(|| {
             format!("Cluster.Tls: the node id '{node}' cannot be named in a certificate (letters, digits, '-', '_' and '.')")
         })?;
-        let named = rustls::server::ParsedCertificate::try_from(&chain[0])
-            .is_ok_and(|parsed| rustls::client::verify_server_name(&parsed, &name).is_ok());
-        if !named {
+        if !names_node(&chain[0], &name) {
             return Err(format!(
                 "Cluster.Tls: the certificate '{}' does not name this node ('{node}'): each node has its own (saltydb --issue-node-certificate {node})",
                 cfg.certificate_file
@@ -172,8 +179,8 @@ impl PeerTls {
     /// The connecting side: the node reached must show a certificate that
     /// names `node`. (The stream's read timeout bounds each step.)
     pub(crate) fn connect(&self, mut tcp: TcpStream, node: &str) -> std::io::Result<Wire> {
-        let name = ServerName::try_from(node.to_string())
-            .map_err(|_| std::io::Error::other(format!("the node id '{node}' cannot be named in a certificate")))?;
+        let name = node_name(node)
+            .ok_or_else(|| std::io::Error::other(format!("the node id '{node}' cannot be named in a certificate")))?;
         let mut conn = rustls::ClientConnection::new(self.client.clone(), name).map_err(std::io::Error::other)?;
         while conn.is_handshaking() {
             conn.complete_io(&mut tcp)?;
@@ -204,7 +211,7 @@ impl PeerTls {
 /// `Cluster.Tls` of that node names.
 pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
     use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
-    if ServerName::try_from(node.to_string()).is_err() || node.parse::<std::net::IpAddr>().is_ok() {
+    if node_name(node).is_none() || node.parse::<std::net::IpAddr>().is_ok() {
         return Err(format!(
             "the node id '{node}' cannot be named in a certificate (letters, digits, '-', '_' and '.')"
         ));

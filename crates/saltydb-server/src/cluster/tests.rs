@@ -30,16 +30,6 @@ fn a_leaders_acknowledgement_ages_as_it_is_read() {
     assert_eq!(acknowledged_for(&m, 2), None);
 }
 
-#[test]
-fn secrets_compare_whole() {
-    assert!(crate::auth::same_text("s3cret", "s3cret") && crate::auth::same_text("", ""));
-    assert!(
-        !crate::auth::same_text("s3cret", "s3creT")
-            && !crate::auth::same_text("s3cret", "s3cre")
-            && !crate::auth::same_text("", "x")
-    );
-}
-
 /// A message larger than a whole frame is written onto the connection
 /// as it is encoded, with its length counted first; a message is read
 /// from the connection as it arrives, and must be the whole frame.
@@ -159,6 +149,30 @@ fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
     ))
     .unwrap();
     cfg.cluster.unwrap()
+}
+
+/// Node `a` of a cluster of `nodes` (ids, `a` first) with `shards`
+/// shards of one replica each, and its database `P` in `dir`, given its
+/// databases as the peer service is when it starts.
+fn registry(
+    dir: &std::path::Path,
+    shards: u32,
+    nodes: &[&str],
+    secret: &str,
+) -> (Arc<crate::server::Registry>, Arc<Cluster>) {
+    let data = dir.join("p").to_string_lossy().replace('\\', "/");
+    let nodes: Vec<String> =
+        nodes.iter().enumerate().map(|(i, n)| format!(r#"{{"Id":"{n}","Address":"127.0.0.1:{}"}}"#, i + 1)).collect();
+    let cfg = crate::config::Config::from_json(&format!(
+        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"{secret}","Shards":{shards},"Replicas":1,"Nodes":[{}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#,
+        nodes.join(",")
+    ))
+    .unwrap();
+    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+    let cluster = registry.cluster().unwrap().clone();
+    let _ = cluster.registry.set(Arc::downgrade(&registry));
+    (registry, cluster)
 }
 
 /// A member the catalog saved at an address of another machine (added
@@ -362,20 +376,11 @@ fn the_secret_is_proven_not_sent() {
         Err(Introduced::Refused(_))
     ));
     assert!(!t.join().unwrap());
-    // The handshake of earlier releases (the secret as it is): refused.
+    // Another message where the handshake begins: refused.
     let (addr, t) = serve_one(reached.clone());
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    use ciborium::Value as C;
-    let hello = C::Map(vec![(
-        C::Text("Hello".into()),
-        C::Map(vec![(C::Text("node".into()), C::Text("b".into())), (C::Text("secret".into()), C::Text(SECRET.into()))]),
-    )]);
-    let mut frame = vec![0u8; 4];
-    ciborium::into_writer(&hello, &mut frame).unwrap();
-    let len = (frame.len() - 4) as u32;
-    frame[..4].copy_from_slice(&len.to_le_bytes());
-    s.write_all(&frame).unwrap();
+    write_msg(&mut s, &Msg::Clock).unwrap();
     assert!(!t.join().unwrap());
 
     // Something else answering: it hears the node's name and a random
@@ -429,23 +434,14 @@ fn the_secret_is_proven_not_sent() {
 #[test]
 fn a_group_is_started_once_and_only_for_a_shard_held() {
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
-    let cfg = crate::config::Config::from_json(&format!(
-        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
-                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
-                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
-    ))
-    .unwrap();
-    let held = cfg.cluster.as_ref().unwrap().local_shards();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
+    let held = cluster.config().local_shards();
     assert_eq!(held.len(), 1, "{held:?}");
     let (mine, other) = (held[0], 1 - held[0]);
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
     let db = registry.get("P").unwrap().clone();
-    let weak = Arc::downgrade(&registry);
 
     // The shard of another node: refused, nothing started.
-    let Err(e) = raft_for(&weak, &cluster, "P", Some(other)) else { panic!("another node's shard started here") };
+    let Err(e) = raft_for(&cluster, "P", Some(other)) else { panic!("another node's shard started here") };
     assert!(e.to_string().contains("not held here yet"), "{e}");
     assert!(cluster.raft("P", Some(other)).is_none());
 
@@ -463,7 +459,7 @@ fn a_group_is_started_once_and_only_for_a_shard_held() {
         }
     });
     // (An entry for it now finds the group there.)
-    drop(raft_for(&weak, &cluster, "P", Some(mine)).unwrap());
+    drop(raft_for(&cluster, "P", Some(mine)).unwrap());
     assert_eq!(started_at(&dir_of), 1, "groups started on the same files");
     let raft = cluster.raft("P", Some(mine)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -488,19 +484,9 @@ fn a_group_is_started_once_and_only_for_a_shard_held() {
 #[test]
 fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
-    let cfg = crate::config::Config::from_json(&format!(
-        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
-                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
-                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
-    ))
-    .unwrap();
-    let mine = cfg.cluster.as_ref().unwrap().local_shards()[0];
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
+    let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    // (As the peer service does when it starts.)
-    *cluster.registry.lock() = Arc::downgrade(&registry);
     start_group(&cluster, &db, Some(mine), true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while cluster.leader_hint("P", Some(mine)) != Some(cluster.me) {
@@ -527,20 +513,13 @@ fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
 #[test]
 fn a_transfer_written_while_another_began_does_not_give_that_one_up() {
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
-    let cfg = crate::config::Config::from_json(&format!(
-        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
-                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
-                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
-    ))
-    .unwrap();
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
     let groups = tempfile::tempdir().unwrap();
     let log = LogStore::open(groups.path(), saltydb_core::config::SyncMode::Never).unwrap();
     let transfer = |id: u64| {
         let data = log.receive_snapshot().unwrap();
-        let files = (data.data_path().unwrap().to_path_buf(), data.parts_dir().unwrap().to_path_buf());
+        let (d, p) = data.received().unwrap();
+        let files = (d.to_path_buf(), p.to_path_buf());
         Transfer { id, next: 4, data: Some(data), files, log: log.clone() }
     };
     let key = ("P".to_string(), Some(0));
@@ -572,18 +551,9 @@ fn a_transfer_written_while_another_began_does_not_give_that_one_up() {
 #[test]
 fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
-    let cfg = crate::config::Config::from_json(&format!(
-        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
-                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
-                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
-    ))
-    .unwrap();
-    let mine = cfg.cluster.as_ref().unwrap().local_shards()[0];
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
+    let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    let weak = Arc::downgrade(&registry);
     start_group(&cluster, &db, Some(mine), true).unwrap();
     let raft = cluster.raft("P", Some(mine)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -606,22 +576,14 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
         },
     };
     // (Taken at once while nothing is held.)
-    assert!(handle(&weak, &cluster, message()).is_ok());
+    assert!(handle(&cluster, message()).is_ok());
 
     // A purge during an install, and a write after it: held.
     let log = cluster.logs.lock().get(&("P".to_string(), Some(mine))).unwrap().clone();
     log.defer_a_purge(applied).unwrap();
     let r = raft.clone();
     cluster.handle.spawn(async move {
-        let cmd = crate::raft::Cmd {
-            timestamp_us: 1,
-            ops: Vec::new(),
-            shard: None,
-            batch: Vec::new(),
-            part: None,
-            user: None,
-        };
-        let _ = r.client_write(cmd).await;
+        let _ = r.client_write(crate::raft::write_cmd(1, Vec::new())).await;
     });
     wait_for(|| log.holds_acks());
     // (Told by the flag kept beside the group, read without a lock.)
@@ -630,14 +592,14 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     // Messages for it are refused at once, however many come (handed
     // to it, the first would wait as long as it does).
     let (tx, rx) = std::sync::mpsc::channel();
-    let (w, c) = (weak.clone(), cluster.clone());
+    let c = cluster.clone();
     std::thread::spawn(move || {
         let mut answers = Vec::new();
         for _ in 0..50 {
             let vote =
                 Msg::Vote { db: "P".into(), group: Some(mine), req: VoteRequest::new(openraft::Vote::new(9, 9), None) };
             for m in [message(), vote] {
-                answers.push(handle(&w, &c, m).map(|_| ()).map_err(|e| e.to_string()));
+                answers.push(handle(&c, m).map(|_| ()).map_err(|e| e.to_string()));
             }
         }
         let _ = tx.send(answers);
@@ -689,9 +651,7 @@ fn a_first_frame_is_small() {
     });
     let (s, _) = listener.accept().unwrap();
     let mut s = Wire::Plain(s);
-    let mut len = [0u8; 4];
-    s.read_exact(&mut len).unwrap();
-    let refused = read_frame_within(&mut s, len, MAX_HELLO);
+    let refused = read_msg_by(&mut s, Instant::now() + HANDSHAKE_DEADLINE, MAX_HELLO);
     assert!(refused.is_err_and(|e| e.to_string().contains("frame too large")));
     drop(sender.join().unwrap());
 }
@@ -700,18 +660,8 @@ fn a_first_frame_is_small() {
 /// cube `K` on the shard.
 fn one_node_with_a_cube(dir: &std::path::Path) -> (Arc<crate::server::Registry>, Arc<Cluster>, Arc<Database>) {
     use saltydb_core::{ElementType, Op};
-    let data = dir.join("p").to_string_lossy().replace('\\', "/");
-    let cfg = crate::config::Config::from_json(&format!(
-        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":1,"Replicas":1,
-                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}}]}},
-                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
-    ))
-    .unwrap();
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
+    let (registry, cluster) = registry(dir, 1, &["a"], "0123456789abcdef");
     let db = registry.get("P").unwrap().clone();
-    // (As the peer service does when it starts.)
-    *cluster.registry.lock() = Arc::downgrade(&registry);
     for group in [None, Some(0)] {
         start_group(&cluster, &db, group, true).unwrap();
     }
@@ -785,25 +735,16 @@ fn a_cube_let_go_while_a_new_leader_asks_the_other_nodes_stays_let_go() {
 fn a_peer_stalled_mid_frame_after_first_byte_is_dropped() {
     const SECRET: &str = "a-secret-nobody-guesses";
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
-    let cfg = crate::config::Config::from_json(&format!(
-        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"{SECRET}","Shards":1,"Replicas":1,
-                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
-                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
-    ))
-    .unwrap();
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
+    let (registry, cluster) = registry(dir.path(), 1, &["a", "b"], SECRET);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let weak = Arc::downgrade(&registry);
     let c = cluster.clone();
     let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(1));
     let peers = Arc::new(PeerSlots::default());
     let peers2 = peers.clone();
     let server = std::thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
-        serve_with_timeout(s, None, weak, c, handshakes, peers2, Duration::from_millis(250));
+        serve(s, None, c, handshakes, peers2, Duration::from_millis(250));
     });
 
     let mut client = Wire::Plain(TcpStream::connect(addr).unwrap());
@@ -845,25 +786,17 @@ fn peer_connections_past_the_cap_are_refused_and_warned_of_once_a_burst() {
 fn the_peer_connection_past_the_cap_is_let_go_after_its_handshake() {
     const SECRET: &str = "a-secret-nobody-guesses";
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
-    let cfg = crate::config::Config::from_json(&format!(
-        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"{SECRET}","Shards":1,"Replicas":1,
-                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
-                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
-    ))
-    .unwrap();
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
+    let (registry, cluster) = registry(dir.path(), 1, &["a", "b"], SECRET);
     let slots = Arc::new(PeerSlots::default());
     let held: Vec<_> = (0..MAX_PEER_CONNECTIONS).map(|_| slots.take(Instant::now()).unwrap()).collect();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let (weak, c, served) = (Arc::downgrade(&registry), cluster.clone(), slots.clone());
+    let (c, served) = (cluster.clone(), slots.clone());
     let (done, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
         let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        serve_with_timeout(s, None, weak, c, handshakes, served, Duration::from_secs(30));
+        serve(s, None, c, handshakes, served, Duration::from_secs(30));
         let _ = done.send(());
     });
     let mut client = Wire::Plain(TcpStream::connect(addr).unwrap());

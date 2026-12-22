@@ -34,10 +34,7 @@ pub struct Receiving {
     data: PathBuf,
     dir: PathBuf,
     /// The manifest's file, then the parts' (once their list has passed).
-    files: Vec<(File, u64, u64)>,
-    pos: u64,
-    seeking: Option<usize>,
-    at: Option<usize>,
+    cursor: Cursor,
     /// The stream's head, and how much of it has passed.
     head: [u8; saltydb_core::SNAPSHOT_STREAM_HEAD],
     head_have: usize,
@@ -53,14 +50,64 @@ pub struct Receiving {
 
 /// Files read one after another as one stream.
 pub struct Parts {
+    cursor: Cursor,
+    total: u64,
+}
+
+/// Files that make up one stream, and a position in it.
+struct Cursor {
     /// Each file, where it starts in the stream, and the bytes it gives.
     files: Vec<(File, u64, u64)>,
-    total: u64,
     pos: u64,
     /// The file a seek is under way on.
     seeking: Option<usize>,
     /// The file that stands at `pos` (its own position matching).
     at: Option<usize>,
+}
+
+impl Cursor {
+    fn new(files: Vec<(File, u64, u64)>) -> Cursor {
+        Cursor { files, pos: 0, seeking: None, at: None }
+    }
+
+    /// The file the position is in (files of no bytes are passed over).
+    fn file_at(&self) -> usize {
+        self.files.partition_point(|(_, start, len)| start.saturating_add(*len) <= self.pos)
+    }
+
+    /// Ends the seek under way, if one is.
+    fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Some(j) = self.seeking {
+            ready!(Pin::new(&mut self.files[j].0).poll_complete(cx))?;
+            self.seeking = None;
+            self.at = Some(j);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Moves file `i` to the position, a seek at a time (whatever was
+    /// under way on a file ends before it is moved).
+    fn poll_stand(&mut self, cx: &mut Context<'_>, i: usize) -> Poll<std::io::Result<()>> {
+        loop {
+            ready!(self.poll_settle(cx))?;
+            if self.at == Some(i) {
+                return Poll::Ready(Ok(()));
+            }
+            let (file, start, _) = &mut self.files[i];
+            ready!(Pin::new(&mut *file).poll_complete(cx))?;
+            Pin::new(&mut *file).start_seek(SeekFrom::Start(self.pos - *start))?;
+            self.seeking = Some(i);
+            self.at = None;
+        }
+    }
+
+    /// Moves the position (the files are moved when the next read or
+    /// write finds where it is).
+    fn seek(&mut self, to: Option<u64>, refused: &str) -> std::io::Result<()> {
+        self.pos = to.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, refused.to_string()))?;
+        self.at = None;
+        Ok(())
+    }
 }
 
 impl SnapshotData {
@@ -76,7 +123,7 @@ impl SnapshotData {
             out.push((File::from_std(std::fs::File::open(path)?), start, len));
             start += len;
         }
-        Ok(SnapshotData::Parts(Parts { files: out, total: start, pos: 0, seeking: None, at: None }))
+        Ok(SnapshotData::Parts(Parts { cursor: Cursor::new(out), total: start }))
     }
 
     /// A snapshot to receive: its manifest (or whole image) into the new
@@ -86,10 +133,7 @@ impl SnapshotData {
         Ok(SnapshotData::Receiving(Receiving {
             data: data.to_path_buf(),
             dir: parts.to_path_buf(),
-            files: vec![(File::from_std(file), 0, u64::MAX)],
-            pos: 0,
-            seeking: None,
-            at: None,
+            cursor: Cursor::new(vec![(File::from_std(file), 0, u64::MAX)]),
             head: [0; saltydb_core::SNAPSHOT_STREAM_HEAD],
             head_have: 0,
             manifest: None,
@@ -100,18 +144,11 @@ impl SnapshotData {
         }))
     }
 
-    /// The directory a snapshot being received puts its parts in.
-    pub fn parts_dir(&self) -> Option<&Path> {
+    /// Where a snapshot being received goes: the file of its manifest (or
+    /// image) and the directory of its parts.
+    pub fn received(&self) -> Option<(&Path, &Path)> {
         match self {
-            SnapshotData::Receiving(r) => Some(&r.dir),
-            SnapshotData::Parts(_) => None,
-        }
-    }
-
-    /// The file a snapshot being received puts its manifest (or image) in.
-    pub fn data_path(&self) -> Option<&Path> {
-        match self {
-            SnapshotData::Receiving(r) => Some(&r.data),
+            SnapshotData::Receiving(r) => Some((&r.data, &r.dir)),
             SnapshotData::Parts(_) => None,
         }
     }
@@ -119,7 +156,7 @@ impl SnapshotData {
     /// Everything written is on disk.
     pub async fn sync_all(&self) -> std::io::Result<()> {
         if let SnapshotData::Receiving(r) = self {
-            for (f, ..) in &r.files {
+            for (f, ..) in &r.cursor.files {
                 f.sync_all().await?;
             }
         }
@@ -143,7 +180,7 @@ impl Receiving {
                 self.manifest = saltydb_core::snapshot_stream_manifest(&self.head);
                 if let Some((list, end)) = self.manifest {
                     self.list = vec![0; (end - list) as usize];
-                    self.files[0].2 = end;
+                    self.cursor.files[0].2 = end;
                 }
             }
         }
@@ -169,7 +206,7 @@ impl Receiving {
                     let long = "a snapshot whose parts are longer than any stream";
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, long));
                 };
-                self.files.push((File::from_std(std::fs::File::create(path)?), start, len));
+                self.cursor.files.push((File::from_std(std::fs::File::create(path)?), start, len));
                 start = end;
             }
         }
@@ -180,60 +217,46 @@ impl Receiving {
 impl AsyncWrite for Receiving {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let me = &mut *self;
-        loop {
-            if let Some(i) = me.seeking {
-                ready!(Pin::new(&mut me.files[i].0).poll_complete(cx))?;
-                me.seeking = None;
-                me.at = Some(i);
-            }
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            // The file the position is in, and how much of it is left.
-            // (Up to the end of the head first: it says where the manifest
-            // ends. A stream that is not a shard's snapshot is one file.)
-            let head = me.head.len() as u64;
-            let (i, left) = if me.head_have < me.head.len() && me.pos < head {
-                (0, head - me.pos)
-            } else {
-                let i = me.files.partition_point(|(_, start, len)| start.saturating_add(*len) <= me.pos);
-                match me.files.get(i) {
-                    Some((_, start, len)) => (i, start.saturating_add(*len) - me.pos),
-                    None => {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "a snapshot written past its parts, or before their list",
-                        )))
-                    }
-                }
-            };
-            let (file, start, _) = &mut me.files[i];
-            if me.at != Some(i) {
-                ready!(Pin::new(&mut *file).poll_complete(cx))?;
-                Pin::new(&mut *file).start_seek(SeekFrom::Start(me.pos - *start))?;
-                me.seeking = Some(i);
-                me.at = None;
-                continue;
-            }
-            let take = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
-            let n = ready!(Pin::new(&mut *file).poll_write(cx, &buf[..take]))?;
-            if n == 0 {
-                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
-            }
-            let pos = me.pos;
-            me.pos += n as u64;
-            if n as u64 == left {
-                me.at = None;
-            }
-            me.passed(pos, &buf[..n])?;
-            return Poll::Ready(Ok(n));
+        ready!(me.cursor.poll_settle(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        // The file the position is in, and how much of it is left. (Up to
+        // the end of the head first: it says where the manifest ends. A
+        // stream that is not a shard's snapshot is one file.)
+        let (pos, head) = (me.cursor.pos, me.head.len() as u64);
+        let (i, left) = if me.head_have < me.head.len() && pos < head {
+            (0, head - pos)
+        } else {
+            let i = me.cursor.file_at();
+            match me.cursor.files.get(i) {
+                Some((_, start, len)) => (i, start.saturating_add(*len) - pos),
+                None => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "a snapshot written past its parts, or before their list",
+                    )))
+                }
+            }
+        };
+        ready!(me.cursor.poll_stand(cx, i))?;
+        let take = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        let n = ready!(Pin::new(&mut me.cursor.files[i].0).poll_write(cx, &buf[..take]))?;
+        if n == 0 {
+            return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+        }
+        me.cursor.pos += n as u64;
+        if n as u64 == left {
+            me.cursor.at = None;
+        }
+        me.passed(pos, &buf[..n])?;
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let me = &mut *self;
-        while me.flushing < me.files.len() {
-            ready!(Pin::new(&mut me.files[me.flushing].0).poll_flush(cx))?;
+        while me.flushing < me.cursor.files.len() {
+            ready!(Pin::new(&mut me.cursor.files[me.flushing].0).poll_flush(cx))?;
             me.flushing += 1;
         }
         me.flushing = 0;
@@ -249,68 +272,52 @@ impl AsyncSeek for Receiving {
     fn start_seek(mut self: Pin<&mut Self>, to: SeekFrom) -> std::io::Result<()> {
         let pos = match to {
             SeekFrom::Start(n) => Some(n),
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::Current(d) => self.cursor.pos.checked_add_signed(d),
             SeekFrom::End(_) => None,
         };
-        self.pos = pos.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "a snapshot being received is written from its start")
-        })?;
-        self.at = None;
-        Ok(())
+        self.cursor.seek(pos, "a snapshot being received is written from its start")
     }
 
     fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
-        Poll::Ready(Ok(self.pos))
+        Poll::Ready(Ok(self.cursor.pos))
     }
 }
 
 impl AsyncRead for Parts {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let me = &mut *self;
-        loop {
-            if let Some(i) = me.seeking {
-                ready!(Pin::new(&mut me.files[i].0).poll_complete(cx))?;
-                me.seeking = None;
-                me.at = Some(i);
-            }
-            if me.pos >= me.total || buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            // The file the position is in (files of no bytes are passed over).
-            let i = me.files.partition_point(|(_, start, len)| start + len <= me.pos);
-            let (file, start, len) = &mut me.files[i];
-            if me.at != Some(i) {
-                // Whatever was under way on the file ends before it is moved.
-                ready!(Pin::new(&mut *file).poll_complete(cx))?;
-                Pin::new(&mut *file).start_seek(SeekFrom::Start(me.pos - *start))?;
-                me.seeking = Some(i);
-                me.at = None;
-                continue;
-            }
-            let left = usize::try_from(*start + *len - me.pos).unwrap_or(usize::MAX);
-            let mut part = buf.take(left);
-            let from = part.filled().as_ptr();
-            ready!(Pin::new(&mut *file).poll_read(cx, &mut part))?;
-            // (In every build: `assume_init` below holds only for a read
-            // that filled the buffer it was given.)
-            assert_eq!(from, part.filled().as_ptr(), "the read gave back another buffer");
-            let n = part.filled().len();
-            if n == 0 {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "a part of the snapshot is shorter than it was",
-                )));
-            }
-            // SAFETY: the file's read put `n` bytes at the start of the
-            // unfilled part of `buf` (`part` is a view of it).
-            unsafe { buf.assume_init(n) };
-            buf.advance(n);
-            me.pos += n as u64;
-            if me.pos == *start + *len {
-                me.at = None;
-            }
+        let c = &mut me.cursor;
+        ready!(c.poll_settle(cx))?;
+        if c.pos >= me.total || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let i = c.file_at();
+        ready!(c.poll_stand(cx, i))?;
+        let (file, start, len) = &mut c.files[i];
+        let end = *start + *len;
+        let left = usize::try_from(end - c.pos).unwrap_or(usize::MAX);
+        let mut part = buf.take(left);
+        let from = part.filled().as_ptr();
+        ready!(Pin::new(&mut *file).poll_read(cx, &mut part))?;
+        // (In every build: `assume_init` below holds only for a read that
+        // filled the buffer it was given.)
+        assert_eq!(from, part.filled().as_ptr(), "the read gave back another buffer");
+        let n = part.filled().len();
+        if n == 0 {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "a part of the snapshot is shorter than it was",
+            )));
+        }
+        // SAFETY: the file's read put `n` bytes at the start of the
+        // unfilled part of `buf` (`part` is a view of it).
+        unsafe { buf.assume_init(n) };
+        buf.advance(n);
+        c.pos += n as u64;
+        if c.pos == end {
+            c.at = None;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -319,17 +326,13 @@ impl AsyncSeek for Parts {
         let pos = match to {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::End(d) => self.total.checked_add_signed(d),
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::Current(d) => self.cursor.pos.checked_add_signed(d),
         };
-        self.pos =
-            pos.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a position before the start"))?;
-        // The files are moved when the next read finds where it is.
-        self.at = None;
-        Ok(())
+        self.cursor.seek(pos, "a position before the start")
     }
 
     fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
-        Poll::Ready(Ok(self.pos))
+        Poll::Ready(Ok(self.cursor.pos))
     }
 }
 
@@ -566,7 +569,7 @@ mod tests {
         }
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut data = SnapshotData::Parts(Parts { files, total: start, pos: 0, seeking: None, at: None });
+            let mut data = SnapshotData::Parts(Parts { cursor: Cursor::new(files), total: start });
             assert_eq!(data.seek(SeekFrom::End(0)).await.unwrap(), whole.len() as u64);
             data.seek(SeekFrom::Start(0)).await.unwrap();
             let mut all = Vec::new();

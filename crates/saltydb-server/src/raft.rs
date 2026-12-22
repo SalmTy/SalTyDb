@@ -46,23 +46,27 @@ use serde::{Deserialize, Serialize};
 
 /// Payload of a group's log entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Cmd {
+pub enum Cmd {
+    /// One transaction.
+    Write(Change),
+    /// Several writes in one entry: the cell writes of a shard that were
+    /// waiting to be proposed when the one before them was on its way. A
+    /// group takes one entry per sync of its log, so this is what lets it
+    /// take more than one write per sync. Each is applied or rejected by
+    /// itself (see `CmdReply::batch`).
+    Batch { timestamp_us: u64, writes: Vec<Change> },
+    /// A piece of a command too large for one entry.
+    Part(Part),
+}
+
+/// A transaction, as one entry holds it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Change {
     pub timestamp_us: u64,
     pub ops: Vec<Op>,
     /// Shard groups: what the write was validated against.
     #[serde(deserialize_with = "saltydb_core::stored::required")]
     pub shard: Option<ShardWrite>,
-    /// Several writes in one entry (the fields above are then unused): the
-    /// cell writes of a shard that were waiting to be proposed when the
-    /// one before them was on its way. A group takes one entry per sync
-    /// of its log, so this is what lets it take more than one write per
-    /// sync. Each is applied or rejected by itself (see `CmdReply::batch`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub batch: Vec<Cmd>,
-    /// A piece of a command too large for one entry (the fields above
-    /// are then unused, but for the time).
-    #[serde(deserialize_with = "saltydb_core::stored::required")]
-    pub part: Option<Part>,
     /// Who made the change: the log record of every replica names them.
     #[serde(deserialize_with = "saltydb_core::stored::required")]
     pub user: Option<String>,
@@ -82,9 +86,10 @@ pub struct Cmd {
 /// comes: as one transaction, at the last piece's position.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Part {
-    /// The command's id, and when it was proposed (µs).
+    /// The command's id, and when it was proposed (µs: every piece's entry
+    /// carries the command's time).
     pub id: u64,
-    pub started_us: u64,
+    pub timestamp_us: u64,
     /// This piece's number, and how many there are.
     pub seq: u32,
     pub of: u32,
@@ -135,6 +140,15 @@ const PART_WEIGHT: usize = 2_000;
 const PART_TTL_US: u64 = 3_600_000_000;
 
 impl Cmd {
+    /// When the command was proposed (µs).
+    pub fn timestamp_us(&self) -> u64 {
+        match self {
+            Cmd::Write(c) => c.timestamp_us,
+            Cmd::Batch { timestamp_us, .. } => *timestamp_us,
+            Cmd::Part(p) => p.timestamp_us,
+        }
+    }
+
     /// Operations and cells: what the command's size goes by.
     fn weight(&self) -> usize {
         fn written(op: &Op) -> usize {
@@ -149,8 +163,12 @@ impl Cmd {
                 op => op.cell_writes().map_or(0, |(_, cells)| cells.len()),
             }
         }
-        let cells = |ops: &[Op]| ops.iter().map(|op| 1 + written(op)).sum::<usize>();
-        cells(&self.ops) + self.batch.iter().map(Cmd::weight).sum::<usize>()
+        let cells = |c: &Change| c.ops.iter().map(|op| 1 + written(op)).sum::<usize>();
+        match self {
+            Cmd::Write(c) => cells(c),
+            Cmd::Batch { writes, .. } => writes.iter().map(cells).sum(),
+            Cmd::Part(_) => 0,
+        }
     }
 
     /// The command as pieces of at most `max` bytes each, when it is
@@ -167,14 +185,14 @@ impl Cmd {
     pub fn into_pieces(self, max: usize) -> std::result::Result<Pieces, Cmd> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let max = max.max(1);
-        if self.part.is_some() || self.weight() < PART_WEIGHT.min(max) {
+        if matches!(self, Cmd::Part(_)) || self.weight() < PART_WEIGHT.min(max) {
             return Err(self);
         }
-        let mut counted = Counted(0);
+        let mut counted = CountingWriter::sink();
         if ciborium::into_writer(&self, &mut counted).is_err() {
             return Err(self);
         }
-        let of = counted.0.div_ceil(max);
+        let of = counted.n.div_ceil(max);
         let Ok(of) = u32::try_from(of) else { return Err(self) };
         if of <= 1 {
             return Err(self);
@@ -184,7 +202,7 @@ impl Cmd {
             ^ u64::from(std::process::id())
             ^ NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let at = self.timestamp_us;
+        let at = self.timestamp_us();
         // Written straight into the pieces, each sent once it is full (the
         // command is not held a second time as one run of bytes).
         struct Cut {
@@ -199,20 +217,13 @@ impl Cmd {
         impl Cut {
             fn send(&mut self) -> std::io::Result<()> {
                 let bytes = std::mem::replace(&mut self.piece, Vec::with_capacity(self.max.min(1 << 20)));
-                let cmd = Cmd {
+                let cmd = Cmd::Part(Part {
+                    id: self.id,
                     timestamp_us: self.at,
-                    ops: Vec::new(),
-                    shard: None,
-                    batch: Vec::new(),
-                    part: Some(Part {
-                        id: self.id,
-                        started_us: self.at,
-                        seq: self.seq,
-                        of: self.of,
-                        bytes: Bytes(bytes),
-                    }),
-                    user: None,
-                };
+                    seq: self.seq,
+                    of: self.of,
+                    bytes: Bytes(bytes),
+                });
                 self.seq += 1;
                 // (Nobody takes them any more: the command was given up.)
                 self.tx.blocking_send(cmd).map_err(|_| std::io::Error::other("the pieces are no longer taken"))
@@ -259,17 +270,27 @@ impl Cmd {
     }
 }
 
-/// Counts bytes written (what a message or a command is written out to
-/// once, for its length).
-pub(crate) struct Counted(pub(crate) usize);
+/// A writer that counts the bytes it passes on (into a sink: what a
+/// message or a command is written out to once, for its length).
+pub(crate) struct CountingWriter<W> {
+    pub(crate) inner: W,
+    pub(crate) n: usize,
+}
 
-impl Write for Counted {
+impl CountingWriter<std::io::Sink> {
+    pub(crate) fn sink() -> Self {
+        CountingWriter { inner: std::io::sink(), n: 0 }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
+        let n = self.inner.write(buf)?;
+        self.n += n;
+        Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.inner.flush()
     }
 }
 
@@ -425,10 +446,10 @@ impl Staged {
     }
 
     /// Applies the entry at `index` that holds a piece.
-    fn apply(&self, db: &Database, group: Group, index: u64, now_us: u64, part: &Part) -> std::io::Result<CmdReply> {
-        self.expire(now_us);
+    fn apply(&self, db: &Database, group: Group, index: u64, part: &Part) -> std::io::Result<CmdReply> {
+        self.expire(part.timestamp_us);
         let mut held = self.open.lock();
-        let key = (part.started_us, part.id);
+        let key = (part.timestamp_us, part.id);
         let (open_dir, done_dir) = (self.path(false, key.0, key.1), self.path(true, key.0, key.1));
         let piece = |dir: &Path, seq: u32| dir.join(format!("{seq:08x}"));
         let refuse = |why: &str| -> std::io::Result<CmdReply> {
@@ -566,10 +587,10 @@ pub struct CmdReply {
 // (What the consensus library prints of a command in its own logging.)
 impl std::fmt::Display for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.part {
-            Some(p) => write!(f, "piece {} of {} of command {:x}", p.seq + 1, p.of, p.id),
-            None if !self.batch.is_empty() => write!(f, "{} writes", self.batch.len()),
-            None => write!(f, "{} operations", self.ops.len()),
+        match self {
+            Cmd::Part(p) => write!(f, "piece {} of {} of command {:x}", p.seq + 1, p.of, p.id),
+            Cmd::Batch { writes, .. } => write!(f, "{} writes", writes.len()),
+            Cmd::Write(c) => write!(f, "{} operations", c.ops.len()),
         }
     }
 }
@@ -595,6 +616,30 @@ pub type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
 #[cfg(test)]
 pub(crate) fn leader(term: u64, node: NodeId) -> openraft::type_config::alias::CommittedLeaderIdOf<TypeConfig> {
     openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig> { term, node_id: node }
+}
+
+/// A command of one write of `ops` (tests).
+#[cfg(test)]
+pub(crate) fn write_cmd(timestamp_us: u64, ops: Vec<Op>) -> Cmd {
+    Cmd::Write(Change { timestamp_us, ops, shard: None, user: None })
+}
+
+/// The piece a command is (tests).
+#[cfg(test)]
+pub(crate) fn part_of(cmd: &Cmd) -> &Part {
+    match cmd {
+        Cmd::Part(p) => p,
+        other => panic!("not a piece: {other}"),
+    }
+}
+
+/// The operations of a command of one write (tests).
+#[cfg(test)]
+pub(crate) fn ops_of(cmd: &Cmd) -> &[Op] {
+    match cmd {
+        Cmd::Write(c) => &c.ops,
+        other => panic!("not a write: {other}"),
+    }
 }
 
 /// Group id: `None` = catalog, `Some(s)` = shard `s`.
@@ -644,14 +689,14 @@ fn write_kept(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result
 /// The version of what a group's folder keeps (the log's entries, the
 /// vote, the snapshot's metadata as the consensus library writes them),
 /// in the file `format`. A folder of another version is refused, not
-/// read (see `check_format`). (4: control cubes listed in `}Cubes` as
-/// they are made, as the database log's version 6.)
+/// read (see `check_format`). (5: an entry's command is one of a write, a
+/// batch of writes or a piece.)
 const FORMAT_FILE: &str = "format";
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 
 /// Refuses a group's folder written in another format, and marks a new
-/// one with this version's. A folder with consensus state and no mark is
-/// of the version before the mark.
+/// (empty) one with this version's. A folder that holds anything and no
+/// mark is of the version before the mark.
 fn check_format(dir: &Path) -> std::io::Result<()> {
     let mark = dir.join(FORMAT_FILE);
     let found = match std::fs::read_to_string(&mark) {
@@ -662,10 +707,7 @@ fn check_format(dir: &Path) -> std::io::Result<()> {
     if found == Some(FORMAT) {
         return Ok(());
     }
-    let holds_state = [LOG_FILE, VOTE_FILE, PURGED_FILE, MEMBERSHIP_FILE, SNAPSHOT_META]
-        .iter()
-        .any(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() > 0));
-    if found.is_some() || holds_state {
+    if found.is_some() || std::fs::read_dir(dir)?.next().is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1312,30 +1354,31 @@ impl StateMachine {
     }
 
     fn apply_one(db: &Database, group: Group, index: u64, cmd: Option<&Cmd>) -> std::io::Result<CmdReply> {
-        // Several writes in one entry of a shard group.
         let empty = ShardWrite::default();
-        if let (Some(shard), Some(c)) = (group, cmd.filter(|c| !c.batch.is_empty())) {
-            // (Each with its user: the writes of an entry may be several
-            // users'.)
-            let writes: Vec<(u64, &ShardWrite, &[Op], Option<&str>)> = c
-                .batch
-                .iter()
-                .map(|w| (w.timestamp_us, w.shard.as_ref().unwrap_or(&empty), w.ops.as_slice(), w.user.as_deref()))
-                .collect();
-            let outcomes = db.apply_shard_entries(shard, index, &writes).map_err(io)?;
-            let batch = outcomes.into_iter().map(|o| CmdReply::of(index, o)).collect();
-            return Ok(CmdReply { lsn: index, error: None, batch });
-        }
-        let (ts, ops) = match cmd {
-            Some(c) => (c.timestamp_us, c.ops.as_slice()),
-            None => (0, &[][..]),
+        let change = match (group, cmd) {
+            // Several writes in one entry of a shard group.
+            (Some(shard), Some(Cmd::Batch { writes, .. })) if !writes.is_empty() => {
+                // (Each with its user: the writes of an entry may be several
+                // users'.)
+                let writes: Vec<(u64, &ShardWrite, &[Op], Option<&str>)> = writes
+                    .iter()
+                    .map(|w| (w.timestamp_us, w.shard.as_ref().unwrap_or(&empty), w.ops.as_slice(), w.user.as_deref()))
+                    .collect();
+                let outcomes = db.apply_shard_entries(shard, index, &writes).map_err(io)?;
+                let batch = outcomes.into_iter().map(|o| CmdReply::of(index, o)).collect();
+                return Ok(CmdReply { lsn: index, error: None, batch });
+            }
+            (_, Some(Cmd::Write(c))) => Some(c),
+            _ => None,
         };
+        let ts = cmd.map_or(0, Cmd::timestamp_us);
+        let ops = change.map_or(&[][..], |c| c.ops.as_slice());
         // (Logged as the change of the user who made it, on every replica.)
-        let user = cmd.and_then(|c| c.user.clone());
+        let user = change.and_then(|c| c.user.clone());
         let outcome = saltydb_core::audit::acting_as(user, || match group {
             None => db.apply_catalog_entry(index, ts, ops),
             Some(s) => {
-                let w = cmd.and_then(|c| c.shard.as_ref()).unwrap_or(&empty);
+                let w = change.and_then(|c| c.shard.as_ref()).unwrap_or(&empty);
                 db.apply_shard_entry(s, index, ts, w, ops)
             }
         })
@@ -1489,13 +1532,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 let e = &e;
                 let index = e.log_id.index;
                 let r = match &e.payload {
-                    EntryPayload::Normal(cmd) => match &cmd.part {
-                        Some(part) => staged.apply(&db, group, index, cmd.timestamp_us, part),
-                        None => {
-                            staged.expire(cmd.timestamp_us);
-                            StateMachine::apply_one(&db, group, index, Some(cmd))
-                        }
-                    },
+                    EntryPayload::Normal(Cmd::Part(part)) => staged.apply(&db, group, index, part),
+                    EntryPayload::Normal(cmd) => {
+                        staged.expire(cmd.timestamp_us());
+                        StateMachine::apply_one(&db, group, index, Some(cmd))
+                    }
                     EntryPayload::Blank => StateMachine::apply_one(&db, group, index, None),
                     EntryPayload::Membership(m) => {
                         let stored = StoredMembership::new(Some(e.log_id), m.clone());
@@ -1546,10 +1587,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let db = self.db()?;
         let group = self.group;
         snapshot.sync_all().await?;
-        let parts = snapshot.parts_dir().map(Path::to_path_buf);
-        let received = snapshot
-            .data_path()
-            .map(Path::to_path_buf)
+        let (received, parts) = snapshot
+            .received()
+            .map(|(data, parts)| (data.to_path_buf(), parts.to_path_buf()))
             .ok_or_else(|| io("a snapshot to install is one that was received"))?;
         drop(snapshot);
         let index = meta.last_log_id.map_or(0, |l| l.index);
@@ -1563,7 +1603,6 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             // The snapshot's log id, for the database's position once it
             // has taken it and before the snapshot is the current one.
             write_kept(&dir, SNAPSHOT_INSTALLING, &meta.last_log_id)?;
-            let parts = parts.unwrap_or_else(|| new_parts(&dir));
             match group {
                 None => {
                     db.install_catalog_image(index, std::io::BufReader::with_capacity(1 << 20, File::open(&received)?))
@@ -1727,8 +1766,9 @@ mod tests {
 
     /// A group's folder is marked with the version of what it keeps when it
     /// is first opened, and opens again with that mark; one with consensus
-    /// state of the version before the mark (none), or another mark, is
-    /// refused with the folder and both versions named, and left as it is.
+    /// that holds anything and no mark (the version before the mark), or
+    /// another mark, is refused with the folder and both versions named,
+    /// and left as it is.
     /// Transfers of a snapshot a stop cut short are removed as it opens.
     #[test]
     fn a_group_folder_of_another_format_is_refused() {
@@ -1759,12 +1799,17 @@ mod tests {
         std::fs::remove_file(dir.path().join(FORMAT_FILE)).unwrap();
         refused(dir.path(), "1");
         assert!(!dir.path().join(FORMAT_FILE).exists(), "a refused folder is not marked");
-        // Another mark.
-        std::fs::write(dir.path().join(FORMAT_FILE), format!("{}\n", FORMAT + 1)).unwrap();
-        refused(dir.path(), &(FORMAT + 1).to_string());
-        // A new folder with an empty log file (no state) is taken and marked.
+        // Another mark: the version before this one's commands, and a later one.
+        for was in [4, FORMAT + 1] {
+            std::fs::write(dir.path().join(FORMAT_FILE), format!("{was}\n")).unwrap();
+            refused(dir.path(), &was.to_string());
+        }
+        // An unmarked folder that holds anything, an empty log file even, is
+        // refused; an empty one is taken and marked.
         let fresh = tempfile::tempdir().unwrap();
         std::fs::write(fresh.path().join(LOG_FILE), b"").unwrap();
+        refused(fresh.path(), "1");
+        std::fs::remove_file(fresh.path().join(LOG_FILE)).unwrap();
         drop(LogStore::open(fresh.path(), SyncMode::Never).unwrap());
         assert!(fresh.path().join(FORMAT_FILE).exists());
     }
@@ -1772,14 +1817,7 @@ mod tests {
     fn entry(term: u64, index: u64) -> Entry {
         Entry {
             log_id: LogId::new(leader(term, 1), index),
-            payload: EntryPayload::Normal(Cmd {
-                timestamp_us: index,
-                ops: Vec::new(),
-                shard: None,
-                batch: Vec::new(),
-                part: None,
-                user: None,
-            }),
+            payload: EntryPayload::Normal(write_cmd(index, Vec::new())),
         }
     }
 
@@ -1940,14 +1978,7 @@ mod tests {
                     .collect();
                 log.append_entries([Entry {
                     log_id: LogId::new(leader(1, 1), index),
-                    payload: EntryPayload::Normal(Cmd {
-                        timestamp_us: index,
-                        ops: vec![Op::WriteCells { cube: "C".into(), cells }],
-                        shard: None,
-                        batch: Vec::new(),
-                        part: None,
-                        user: None,
-                    }),
+                    payload: EntryPayload::Normal(write_cmd(index, vec![Op::WriteCells { cube: "C".into(), cells }])),
                 }])
                 .unwrap();
             }
@@ -2137,14 +2168,7 @@ mod tests {
                 .collect();
             Entry {
                 log_id: LogId::new(leader(1, 1), index),
-                payload: EntryPayload::Normal(Cmd {
-                    timestamp_us: index,
-                    ops: vec![Op::WriteCells { cube: "C".into(), cells }],
-                    shard: None,
-                    batch: Vec::new(),
-                    part: None,
-                    user: None,
-                }),
+                payload: EntryPayload::Normal(write_cmd(index, vec![Op::WriteCells { cube: "C".into(), cells }])),
             }
         };
         for i in 1..=60 {
@@ -2161,26 +2185,22 @@ mod tests {
         assert_eq!(indexes(&all), (1..=60).map(|i| (1, i)).collect::<Vec<_>>());
         let EntryPayload::Normal(first) = &all[0].payload else { panic!("payload") };
         let EntryPayload::Normal(want) = &page(1).payload else { panic!("payload") };
-        assert_eq!(first.ops, want.ops);
+        assert_eq!(ops_of(first), ops_of(want));
         // One entry larger than the bound is kept all the same.
         let dir = tempfile::tempdir().unwrap();
         let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
         let huge = Entry {
             log_id: LogId::new(leader(1, 1), 1),
-            payload: EntryPayload::Normal(Cmd {
-                timestamp_us: 1,
-                ops: vec![Op::WriteCells {
+            payload: EntryPayload::Normal(write_cmd(
+                1,
+                vec![Op::WriteCells {
                     cube: "C".into(),
                     cells: vec![CellWrite {
                         coords: vec![1],
                         value: CellValue::String("x".repeat(TAIL_BYTES as usize + 10)),
                     }],
                 }],
-                shard: None,
-                batch: Vec::new(),
-                part: None,
-                user: None,
-            }),
+            )),
         };
         log.append_entries([huge]).unwrap();
         assert_eq!(log.inner.lock().tail.len(), 1);
@@ -2203,17 +2223,16 @@ mod tests {
     fn commands_are_cut_into_pieces_and_put_together() {
         let mut ops = vec![Op::CreateDimension { name: "Wide".into() }];
         ops.extend(elements("Wide", 0..5_000));
-        let cmd = Cmd { timestamp_us: 77, ops, shard: None, batch: Vec::new(), part: None, user: None };
+        let cmd = write_cmd(77, ops);
         let mut whole = Vec::new();
         ciborium::into_writer(&cmd, &mut whole).unwrap();
         let pieces = cmd.pieces(4_096).expect("larger than a piece");
         assert_eq!(pieces.len(), whole.len().div_ceil(4_096));
         let mut together = Vec::new();
         for (i, p) in pieces.iter().enumerate() {
-            let part = p.part.as_ref().unwrap();
-            assert!(p.ops.is_empty() && p.timestamp_us == 77);
-            assert_eq!((part.seq as usize, part.of as usize, part.started_us), (i, pieces.len(), 77));
-            assert_eq!(part.id, pieces[0].part.as_ref().unwrap().id);
+            let part = part_of(p);
+            assert_eq!((part.seq as usize, part.of as usize, part.timestamp_us), (i, pieces.len(), 77));
+            assert_eq!(part.id, part_of(&pieces[0]).id);
             // An entry holds a piece as its bytes, not a number apiece.
             let mut entry = Vec::new();
             ciborium::into_writer(p, &mut entry).unwrap();
@@ -2224,26 +2243,17 @@ mod tests {
                 part.bytes.0.len()
             );
             let back: Cmd = ciborium::from_reader(&entry[..]).unwrap();
-            together.extend_from_slice(&back.part.unwrap().bytes.0);
+            together.extend_from_slice(&part_of(&back).bytes.0);
         }
         assert!(together == whole);
         let back: Cmd = ciborium::from_reader(&together[..]).unwrap();
-        assert_eq!(back.ops, cmd.ops);
+        assert_eq!(ops_of(&back), ops_of(&cmd));
         // Small commands, and pieces themselves, go as they are.
-        assert!(Cmd {
-            timestamp_us: 1,
-            ops: elements("Wide", 0..10),
-            shard: None,
-            batch: Vec::new(),
-            part: None,
-            user: None
-        }
-        .pieces(4_096)
-        .is_none());
+        assert!(write_cmd(1, elements("Wide", 0..10)).pieces(4_096).is_none());
         assert!(cmd.pieces(whole.len()).is_none());
         assert!(pieces[0].pieces(16).is_none());
         // Another command has another id.
-        assert_ne!(cmd.pieces(4_096).unwrap()[0].part.as_ref().unwrap().id, pieces[0].part.as_ref().unwrap().id);
+        assert_ne!(part_of(&cmd.pieces(4_096).unwrap()[0]).id, part_of(&pieces[0]).id);
     }
 
     /// A large command's pieces are written out as they are taken: no more
@@ -2254,7 +2264,7 @@ mod tests {
     fn pieces_are_written_out_as_they_are_taken() {
         let mut ops = vec![Op::CreateDimension { name: "Wide".into() }];
         ops.extend(elements("Wide", 0..20_000));
-        let cmd = Cmd { timestamp_us: 5, ops, shard: None, batch: Vec::new(), part: None, user: None };
+        let cmd = write_cmd(5, ops);
         let mut whole = Vec::new();
         ciborium::into_writer(&cmd, &mut whole).unwrap();
         let mut pieces = cmd.clone().into_pieces(4_096).expect("larger than a piece");
@@ -2263,10 +2273,10 @@ mod tests {
         let first = pieces.next().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(pieces.rx.len() <= 1, "{} pieces written ahead", pieces.rx.len());
-        let mut together = first.part.unwrap().bytes.0;
+        let mut together = part_of(&first).bytes.0.clone();
         let mut seen = 1;
         for p in pieces.by_ref() {
-            let part = p.part.unwrap();
+            let part = part_of(&p);
             assert_eq!((part.seq as usize, part.of as usize), (seen, of));
             together.extend_from_slice(&part.bytes.0);
             seen += 1;
@@ -2288,8 +2298,7 @@ mod tests {
         let cells: Vec<CellWrite> =
             (0..5_000).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::String(format!("c{i}")) }).collect();
         let write = Op::WriteCells { cube: "}ElementAttributes_Wide".into(), cells };
-        let cmd =
-            |op: Op| Cmd { timestamp_us: 1, ops: vec![op], shard: None, batch: Vec::new(), part: None, user: None };
+        let cmd = |op: Op| write_cmd(1, vec![op]);
         let alone = cmd(write.clone());
         let addressed = cmd(Op::Addressed { meant: Vec::new(), op: Box::new(write) });
         assert_eq!(addressed.weight(), alone.weight());
@@ -2305,8 +2314,7 @@ mod tests {
         use saltydb_core::ops::{AddressedElement, NamedCells};
         use saltydb_core::{CellValue, CellWrite, ElementType};
         const N: u32 = 5_000;
-        let cmd =
-            |op: Op| Cmd { timestamp_us: 1, ops: vec![op], shard: None, batch: Vec::new(), part: None, user: None };
+        let cmd = |op: Op| write_cmd(1, vec![op]);
         let cells: Vec<CellWrite> =
             (0..N).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::Number(f64::from(i)) }).collect();
         let sandbox =
@@ -2377,19 +2385,19 @@ mod tests {
         log.purge_upto(LogId::new(leader(2, 1), n - 5)).unwrap();
         assert_eq!(indexes(&log.read_range(1, n + 1).unwrap()), (n - 4..=n).map(|i| (2, i)).collect::<Vec<_>>());
     }
-    /// A command's `Option` fields are written when they are `None` too,
-    /// and a command without one is refused (`saltydb_core::stored`).
+    /// A write's `Option` fields are written when they are `None` too,
+    /// and a write without one is refused (`saltydb_core::stored`).
     #[test]
     fn a_command_without_an_option_field_is_refused() {
-        let cmd = Cmd { timestamp_us: 1, ops: Vec::new(), shard: None, batch: Vec::new(), part: None, user: None };
-        let ciborium::Value::Map(whole) = ciborium::Value::serialized(&cmd).unwrap() else { panic!("a map") };
-        for field in ["shard", "part", "user"] {
+        let change = Change { timestamp_us: 1, ops: Vec::new(), shard: None, user: None };
+        let ciborium::Value::Map(whole) = ciborium::Value::serialized(&change).unwrap() else { panic!("a map") };
+        for field in ["shard", "user"] {
             let mut left = whole.clone();
             left.retain(|(k, _)| k.as_text() != Some(field));
             assert_eq!(left.len() + 1, whole.len(), "{field} is written");
             let mut bytes = Vec::new();
             ciborium::into_writer(&ciborium::Value::Map(left), &mut bytes).unwrap();
-            assert!(ciborium::from_reader::<Cmd, _>(&bytes[..]).is_err(), "read without {field}");
+            assert!(ciborium::from_reader::<Change, _>(&bytes[..]).is_err(), "read without {field}");
         }
     }
 }

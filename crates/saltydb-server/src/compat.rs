@@ -62,6 +62,13 @@ pub fn unqualify(name: &str) -> Option<String> {
     lower.strip_prefix(&namespace).or_else(|| lower.strip_prefix(&alias)).map(str::to_string)
 }
 
+/// The name of an action or type cast, unqualified and lowercased, with or
+/// without the namespace or the alias (`tm1.UpdateCells` and `UpdateCells`
+/// → `updatecells`).
+pub fn action_name(name: &str) -> String {
+    unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +78,6 @@ mod tests {
         assert_eq!(unqualify(&format!("{SCHEMA_ALIAS}.UpdateCells")).as_deref(), Some("updatecells"));
         assert_eq!(unqualify(&type_name("NativeView")).as_deref(), Some("nativeview"));
         assert_eq!(unqualify("other.Thing"), None);
+        assert_eq!(action_name("UpdateCells"), action_name(&format!("{SCHEMA_ALIAS}.updateCells")));
     }
 }

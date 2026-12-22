@@ -39,7 +39,10 @@ use saltydb_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::peer_wire::{PeerTls, Wire};
-use crate::raft::{Cmd, Group, LogId, LogStore, NodeId, Raft, Snapshot, SnapshotMeta, StateMachine, TypeConfig, Vote};
+use crate::raft::{
+    Change, Cmd, CountingWriter, Group, LogId, LogStore, NodeId, Raft, Snapshot, SnapshotMeta, StateMachine,
+    TypeConfig, Vote,
+};
 use crate::snapshot::SnapshotData;
 use crate::Registry;
 use saltydb_core::places::{LeafCells, Places};
@@ -302,6 +305,28 @@ struct Peer {
     resolver: Arc<resolve::Resolver>,
 }
 
+impl Peer {
+    fn new(name: &str, address: &str) -> Arc<Peer> {
+        Arc::new(Peer {
+            id: name.into(),
+            address: address.into(),
+            pool: Mutex::new(Vec::new()),
+            down_until: Mutex::new(None),
+            resolver: resolve::Resolver::new(address, resolve::system_lookup),
+        })
+    }
+
+    /// Whether the node could not be reached a moment ago.
+    fn is_down(&self) -> bool {
+        self.down_until.lock().is_some_and(|until| Instant::now() < until)
+    }
+
+    /// The node could not be reached: taken to be down for `DOWN_FOR`.
+    fn mark_down(&self) {
+        *self.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+    }
+}
+
 /// How long a connection to another node may take to open (they are on one
 /// network: a node that does not answer in this time is down).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -332,8 +357,8 @@ fn watch_peer(s: &TcpStream) {
     let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(3)));
 }
 
-/// Outcome of a request a node could not serve because it does not lead the
-/// group; carries the leader it knows of.
+/// What a group's leader answered a request routed to it (see
+/// `Cluster::route`), or the leader it named instead.
 enum Routed<T> {
     Done(T),
     NotLeader(Option<NodeId>),
@@ -403,7 +428,7 @@ enum Proposed {
 
 /// A write waiting to be proposed: the group, the write and where its
 /// outcome goes.
-type Waiting = (Raft, Cmd, std::sync::mpsc::SyncSender<Proposed>);
+type Waiting = (Raft, Change, std::sync::mpsc::SyncSender<Proposed>);
 
 /// Writes of one entry at most, and cells.
 const BATCH_WRITES: usize = 256;
@@ -457,7 +482,7 @@ async fn propose_entry(raft: &Raft, cmd: Cmd, wait: Duration) -> Proposed {
 /// applied or rejected by itself (`Database::apply_shard_entries`).
 async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
     let cells =
-        |cmd: &Cmd| cmd.ops.iter().filter_map(|op| op.cell_writes()).map(|(_, cells)| cells.len()).sum::<usize>();
+        |c: &Change| c.ops.iter().filter_map(|op| op.cell_writes()).map(|(_, cells)| cells.len()).sum::<usize>();
     // (Whoever's they are: the entry's log record says whose each of its
     // operations is. Held to one user an entry, sixty-four planners saving
     // under their own names got an entry, and its sync, each.)
@@ -476,16 +501,12 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
         }
         let raft = writes[0].0.clone();
         if writes.len() == 1 {
-            let (_, cmd, to) = writes.pop().expect("one write");
-            let _ = to.send(propose(raft, cmd).await);
+            let (_, change, to) = writes.pop().expect("one write");
+            let _ = to.send(propose(raft, Cmd::Write(change)).await);
             continue;
         }
-        let (cmds, to): (Vec<Cmd>, Vec<_>) = writes.into_iter().map(|(_, cmd, to)| (cmd, to)).unzip();
-        // (The entry's own user where all its writes are one user's.)
-        let user = cmds[0].user.clone().filter(|u| cmds.iter().all(|c| c.user.as_ref() == Some(u)));
-        let outcome =
-            propose(raft, Cmd { timestamp_us: now_us(), ops: Vec::new(), shard: None, batch: cmds, part: None, user })
-                .await;
+        let (writes, to): (Vec<Change>, Vec<_>) = writes.into_iter().map(|(_, change, to)| (change, to)).unzip();
+        let outcome = propose(raft, Cmd::Batch { timestamp_us: now_us(), writes }).await;
         match outcome {
             Proposed::Reply(reply) if reply.batch.len() == to.len() => {
                 for (to, reply) in to.iter().zip(reply.batch) {
@@ -543,9 +564,10 @@ pub struct Cluster {
     /// The proposers of the shard groups this node has led (see `proposer`).
     proposers: Mutex<HashMap<(String, u32), tokio::sync::mpsc::UnboundedSender<Waiting>>>,
     hints: Mutex<HashMap<(String, Group), NodeId>>,
-    registry: Mutex<Weak<Registry>>,
-    /// This cluster, to start groups from `&self` (set by `new`).
-    this: Mutex<Weak<Cluster>>,
+    /// The databases served (set as the node starts serving: see `start`).
+    registry: std::sync::OnceLock<Weak<Registry>>,
+    /// This cluster, to start groups from `&self`.
+    this: Weak<Cluster>,
     /// Every node ever in the membership, by id: a node on its way out is
     /// still addressed until it has left every group.
     names: RwLock<HashMap<NodeId, String>>,
@@ -605,21 +627,19 @@ impl Cluster {
             sandbox: sandbox.clone(),
             catalog,
         };
-        let decode = |m| match m {
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
             Msg::CellsAt { cells, positions } => {
                 self.saw_positions(database, &positions);
-                Ok(Routed::Done(cells))
+                Some(cells)
             }
-            Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-            other => Err(io_err(format!("unexpected reply {other:?}"))),
-        };
-        self.route(database, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)
+            _ => None,
+        })
     }
 
     /// Notes how far the shards were that another node's answer was read
     /// of: this node's copies of them answer no read before they are as far.
     fn saw_positions(&self, database: &str, positions: &[(u32, u64)]) {
-        if let Ok(db) = self.database(&self.registry_hint(), database) {
+        if let Ok(db) = self.database(database) {
             db.saw_positions(positions);
         }
     }
@@ -643,18 +663,7 @@ impl Cluster {
             .nodes
             .iter()
             .filter(|n| n.name != config.node_id)
-            .map(|n| {
-                (
-                    n.name.clone(),
-                    Arc::new(Peer {
-                        id: n.name.clone(),
-                        address: n.address.clone(),
-                        pool: Mutex::new(Vec::new()),
-                        down_until: Mutex::new(None),
-                        resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
-                    }),
-                )
-            })
+            .map(|n| (n.name.clone(), Peer::new(&n.name, &n.address)))
             .collect();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -663,7 +672,7 @@ impl Cluster {
             .build()
             .expect("cluster runtime");
         let handle = runtime.handle().clone();
-        let cluster = Arc::new(Cluster {
+        Arc::new_cyclic(|this| Cluster {
             me: config.raft_id(&config.node_id).unwrap_or(1),
             config,
             membership: RwLock::new(membership.clone()),
@@ -678,8 +687,8 @@ impl Cluster {
             starting: Mutex::new(()),
             proposers: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
-            registry: Mutex::new(Weak::new()),
-            this: Mutex::new(Weak::new()),
+            registry: std::sync::OnceLock::new(),
+            this: this.clone(),
             names: RwLock::new(membership.nodes.iter().map(|n| (n.id, n.name.clone())).collect()),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
@@ -688,9 +697,7 @@ impl Cluster {
             retiring: Mutex::new(std::collections::HashSet::new()),
             settled: Mutex::new(HashMap::new()),
             settling: Mutex::new(HashMap::new()),
-        });
-        *cluster.this.lock() = Arc::downgrade(&cluster);
-        cluster
+        })
     }
 
     pub fn config(&self) -> &ClusterConfig {
@@ -711,23 +718,13 @@ impl Cluster {
         {
             let mut peers = self.peers.write();
             for n in m.nodes.iter().filter(|n| n.name != self.config.node_id) {
-                let fresh = peers.get(&n.name).is_none_or(|p| p.address != n.address);
-                if fresh {
-                    peers.insert(
-                        n.name.clone(),
-                        Arc::new(Peer {
-                            id: n.name.clone(),
-                            address: n.address.clone(),
-                            pool: Mutex::new(Vec::new()),
-                            down_until: Mutex::new(None),
-                            resolver: resolve::Resolver::new(&n.address, resolve::system_lookup),
-                        }),
-                    );
+                if peers.get(&n.name).is_none_or(|p| p.address != n.address) {
+                    peers.insert(n.name.clone(), Peer::new(&n.name, &n.address));
                 }
             }
         }
         let local: BTreeSet<u32> = m.shards_of(self.me).into_iter().collect();
-        let (registry, this) = (self.registry.lock().upgrade(), self.this.lock().upgrade());
+        let (registry, this) = (self.serving(), self.this.upgrade());
         if let (Some(registry), Some(this)) = (registry, this) {
             for db in registry.databases() {
                 db.add_local_shards(&local);
@@ -825,7 +822,7 @@ impl Cluster {
     /// as learners, caught up, then made voters, so each group keeps its
     /// quorum throughout).
     fn reshape(&self, m: ClusterMembership) -> Result<()> {
-        let registry = self.registry.lock().upgrade().ok_or_else(|| io_err("not serving"))?;
+        let registry = self.serving().ok_or_else(|| io_err("not serving"))?;
         let databases: Vec<Arc<Database>> = registry.databases().cloned().collect();
         // Every node learns the membership through the catalog (the leader
         // of a group needs a new node's address to add it); this node's
@@ -846,31 +843,20 @@ impl Cluster {
 
     /// Changes a group's members at its leader.
     fn change_group(&self, database: &str, group: Group, members: Vec<MemberNode>) -> Result<()> {
-        let msg = Msg::ChangeGroup { db: database.into(), group, members: members.clone() };
-        self.route(
-            database,
-            group,
-            true,
-            || self.change_group_local(database, group, &members),
-            &msg,
-            |m| match m {
-                Msg::Ok => Ok(Routed::Done(())),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        let msg = || Msg::ChangeGroup { db: database.into(), group, members: members.clone() };
+        self.route(database, group, true, &msg(), msg, ok)
     }
 
-    fn change_group_local(&self, database: &str, group: Group, members: &[MemberNode]) -> Result<Routed<()>> {
-        let Some(raft) = self.raft(database, group) else { return Ok(Routed::NotLeader(None)) };
-        if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
-        }
+    fn change_group_local(&self, database: &str, group: Group, members: &[MemberNode]) -> Result<Msg> {
+        let raft = match self.leading(database, group) {
+            Ok(raft) => raft,
+            Err(leader) => return Ok(Msg::NotLeader { leader }),
+        };
         let current: BTreeSet<NodeId> =
             raft.metrics().borrow_watched().membership_config.membership().voter_ids().collect();
         let wanted: BTreeSet<NodeId> = members.iter().map(|n| n.id).collect();
         if current == wanted {
-            return Ok(Routed::Done(()));
+            return Ok(Msg::Ok);
         }
         for n in members.iter().filter(|n| !current.contains(&n.id)) {
             let (r, id) = (raft.clone(), n.id);
@@ -880,7 +866,7 @@ impl Cluster {
             match added {
                 Ok(Ok(_)) => {}
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
-                    return Ok(Routed::NotLeader(f.leader_id))
+                    return Ok(Msg::NotLeader { leader: f.leader_id })
                 }
                 Ok(Err(e)) => {
                     return Err(io_err(format!("cannot add node {id} to {}: {e}", group_name(database, group))))
@@ -900,9 +886,9 @@ impl Cluster {
             let changed =
                 self.run(async move { tokio::time::timeout(WRITE_TIMEOUT, r.change_membership(wanted, false)).await })?;
             return match changed {
-                Ok(Ok(_)) => Ok(Routed::Done(())),
+                Ok(Ok(_)) => Ok(Msg::Ok),
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
-                    Ok(Routed::NotLeader(f.leader_id))
+                    Ok(Msg::NotLeader { leader: f.leader_id })
                 }
                 // (A change before this one still committing, or a leader
                 // just elected whose first entry has yet to commit.)
@@ -947,23 +933,14 @@ impl Cluster {
         rx.recv().map_err(|_| io_err("cluster runtime stopped"))
     }
 
-    /// Holds (or lets go) this node's member of a shard group: held, it
-    /// sends no heartbeats and calls no elections. With every member but one
-    /// held, the group's next leader is that one (tests: a group led by a
-    /// chosen node).
+    /// Holds (or lets go) this node's member of a group: held, it sends no
+    /// heartbeats and calls no elections. With every member but one held,
+    /// the group's next leader is that one (tests: a group led by a chosen
+    /// node).
     #[cfg(feature = "test-support")]
-    pub fn hold_group(&self, db: &str, shard: u32, held: bool) -> Result<()> {
-        let raft = self.raft(db, Some(shard)).ok_or_else(|| io_err(format!("no member of shard {shard} here")))?;
-        raft.runtime_config().heartbeat(!held);
-        raft.runtime_config().elect(!held);
-        Ok(())
-    }
-
-    /// Holds (or lets go) this node's member of the catalog's group, as
-    /// `hold_group` does a shard's (tests: a catalog led by another node).
-    #[cfg(feature = "test-support")]
-    pub fn hold_catalog(&self, db: &str, held: bool) -> Result<()> {
-        let raft = self.raft(db, None).ok_or_else(|| io_err("no member of the catalog here"))?;
+    pub fn hold(&self, db: &str, group: Group, held: bool) -> Result<()> {
+        let raft =
+            self.raft(db, group).ok_or_else(|| io_err(format!("no member of {} here", group_name(db, group))))?;
         raft.runtime_config().heartbeat(!held);
         raft.runtime_config().elect(!held);
         Ok(())
@@ -999,8 +976,7 @@ impl Cluster {
                 peer.id, peer.address
             )));
         }
-        let down = peer.down_until.lock().is_some_and(|until| Instant::now() < until);
-        let timeout = if down { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
+        let timeout = if peer.is_down() { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         // (The name looked up within the same time: a lookup has no limit
         // of its own, and one of a node gone from its network took 16 s.)
         let opened = peer.resolver.resolve(timeout).map_err(|e| io_err(e.to_string())).and_then(|addr| {
@@ -1010,7 +986,7 @@ impl Cluster {
         let s = match opened {
             Ok(s) => s,
             Err(e) => {
-                *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.mark_down();
                 return Err(e);
             }
         };
@@ -1025,7 +1001,7 @@ impl Cluster {
             Some(tls) => match tls.connect(s, &peer.id) {
                 Ok(wire) => wire,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                    peer.mark_down();
                     return Err(io_err(format!("node {} ({}) did not answer: {e}", peer.id, peer.address)));
                 }
                 Err(e) => {
@@ -1040,7 +1016,7 @@ impl Cluster {
             Ok(()) => Ok(s),
             // A node that accepts connections and does not answer (frozen).
             Err(Introduced::Silent(e)) => {
-                *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                peer.mark_down();
                 Err(e)
             }
             Err(Introduced::Refused(e)) => Err(e),
@@ -1075,7 +1051,7 @@ impl Cluster {
                 peer.pool.lock().clear();
                 last = Some(unsent(e));
                 if fresh {
-                    *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                    peer.mark_down();
                     break;
                 }
                 continue;
@@ -1109,13 +1085,12 @@ impl Cluster {
                 stop
             });
             match reply {
-                Ok(Msg::Error(e)) => {
-                    peer.pool.lock().push(s);
-                    return Err(e);
-                }
                 Ok(reply) => {
                     peer.pool.lock().push(s);
-                    return Ok(reply);
+                    return match reply {
+                        Msg::Error(e) => Err(e),
+                        reply => Ok(reply),
+                    };
                 }
                 Err(e) => {
                     // A connection that broke: the others kept to this node
@@ -1127,7 +1102,7 @@ impl Cluster {
                     // start an election.
                     if !gave_up {
                         peer.pool.lock().clear();
-                        *peer.down_until.lock() = Some(Instant::now() + DOWN_FOR);
+                        peer.mark_down();
                     }
                     last = Some(e);
                     if !idempotent || attempt == 1 {
@@ -1299,7 +1274,7 @@ impl Cluster {
         if away.is_empty() {
             return;
         }
-        let Ok(db) = self.database(&self.registry_hint(), database) else { return };
+        let Ok(db) = self.database(database) else { return };
         for node in away {
             for cube in db.release_owners_of_node(shard, node) {
                 tracing::info!(
@@ -1331,9 +1306,7 @@ impl Cluster {
         if leader == self.me {
             return (m.state == openraft::ServerState::Leader).then_some(leader);
         }
-        let config = &m.membership_config;
-        let committed = config.log_id().is_some() && *config.log_id() <= m.last_applied;
-        (!committed || config.membership().voter_ids().any(|v| v == leader)).then_some(leader)
+        (!members_applied(&m) || m.membership_config.membership().voter_ids().any(|v| v == leader)).then_some(leader)
     }
 
     /// Best guess of a group's leader.
@@ -1349,26 +1322,19 @@ impl Cluster {
     }
 
     /// Whether this node's member of a group has applied a change of members
-    /// that leaves this node out: the members the change ends with, or (not
-    /// where it leads) the joint ones on the way there, whose new half
-    /// leaves it out. (A follower voted out hears no more of the group once
-    /// its leader has the new members: it kept the joint ones, still took
-    /// itself for a voter, and called elections, its term rising, without
-    /// end.)
-    fn removed_from(&self, raft: &Raft) -> bool {
-        self.left_out(raft).is_some()
-    }
-
-    /// How this node's member of a group was left out (see `removed_from`):
-    /// `Some(true)` by the joint members on the way to ones without it.
+    /// that leaves this node out (`Some`): the members the change ends
+    /// with, or (not where it leads) the joint ones on the way there, whose
+    /// new half leaves it out (`Some(true)`). (A follower voted out hears
+    /// no more of the group once its leader has the new members: it kept
+    /// the joint ones, still took itself for a voter, and called elections,
+    /// its term rising, without end.)
     fn left_out(&self, raft: &Raft) -> Option<bool> {
         let m = raft.metrics();
         let m = m.borrow_watched();
-        let config = &m.membership_config;
-        if config.log_id().is_none() || *config.log_id() > m.last_applied {
+        if !members_applied(&m) {
             return None;
         }
-        let members = config.membership();
+        let members = m.membership_config.membership();
         let joint = members.get_joint_config();
         if joint.last().is_some_and(|v| v.contains(&self.me)) {
             return None;
@@ -1387,9 +1353,7 @@ impl Cluster {
         let raft = self.raft(db, group)?;
         let m = raft.metrics();
         let m = m.borrow_watched();
-        let config = &m.membership_config;
-        let applied = config.log_id().is_some() && *config.log_id() <= m.last_applied;
-        applied.then(|| config.membership().voter_ids().collect())
+        members_applied(&m).then(|| m.membership_config.membership().voter_ids().collect())
     }
 
     /// Whether a member of a group the catalog places it on has applied
@@ -1426,7 +1390,7 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(10));
         }
         let Some(raft) = self.raft(db, group) else { return true };
-        if !self.removed_from(&raft) && !self.left_out_by_the_others(db, group) {
+        if self.left_out(&raft).is_none() && !self.left_out_by_the_others(db, group) {
             return false;
         }
         let key = (db.to_string(), group);
@@ -1457,7 +1421,7 @@ impl Cluster {
     /// was left out (see `retire_if_removed`): asked from the consensus
     /// runtime, whose threads the shutdown needs.
     fn retire_later(&self, db: &str, group: Group) {
-        let Some(this) = self.this.lock().upgrade() else { return };
+        let Some(this) = self.this.upgrade() else { return };
         // (One thread a group: it asks again until it is done.)
         if !self.retiring.lock().insert((db.to_string(), group)) {
             return;
@@ -1490,15 +1454,20 @@ impl Cluster {
     }
 
     /// Sends a request to a group's leader, following `NotLeader` hints and
-    /// waiting out elections.
+    /// waiting out elections, and takes what it answers with `decode`
+    /// (`None`: an answer it does not expect). Where this node is taken for
+    /// the leader the request (`local`) is answered here, as another
+    /// node's would be: asked before (where it was not, or its lease was not
+    /// yet good), it may have been elected since; were it not, the request
+    /// went from member to member, each naming this node, until it gave up.
     fn route<T>(
         &self,
         db: &str,
         group: Group,
         idempotent: bool,
-        local: impl Fn() -> Result<Routed<T>>,
         remote: &Msg,
-        decode: impl Fn(Msg) -> Result<Routed<T>>,
+        local: impl Fn() -> Msg,
+        decode: impl Fn(Msg) -> Option<T>,
     ) -> Result<T> {
         let members = self.members(group);
         // (Elections take about a second: a group without a leader for this
@@ -1528,20 +1497,24 @@ impl Cluster {
                     rotate += 1;
                     members[rotate % members.len()]
                 });
-            let outcome = if target == self.me {
-                if self.raft(db, group).is_some() {
-                    local()
-                } else {
-                    Ok(Routed::NotLeader(None))
+            let reply = if target == self.me {
+                match self.raft(db, group) {
+                    Some(_) => serve::answer(self, local()),
+                    None => Ok(Msg::NotLeader { leader: None }),
                 }
             } else {
                 match self.node_name(target) {
-                    Some(name) => {
-                        self.call(&name, remote, idempotent, Wait::Leading(db, group, target)).and_then(&decode)
-                    }
-                    None => Ok(Routed::NotLeader(None)),
+                    Some(name) => self.call(&name, remote, idempotent, Wait::Leading(db, group, target)),
+                    None => Ok(Msg::NotLeader { leader: None }),
                 }
             };
+            let outcome = reply.and_then(|m| match m {
+                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
+                m => {
+                    let kind = m.kind();
+                    decode(m).map(Routed::Done).ok_or_else(|| io_err(format!("unexpected reply {kind}")))
+                }
+            });
             match outcome {
                 Ok(Routed::Done(v)) => {
                     self.hints.lock().insert((db.to_string(), group), target);
@@ -1589,44 +1562,25 @@ impl Cluster {
         group: Group,
         ops: Vec<Op>,
         holder: &saltydb_core::Holder,
-    ) -> Result<Routed<RemoteExecuted>> {
-        let Some(raft) = self.raft(db.name(), group) else { return Ok(Routed::NotLeader(None)) };
-        if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
-        }
+    ) -> Result<Msg> {
+        let raft = match self.leading(db.name(), group) {
+            Ok(raft) => raft,
+            Err(leader) => return Ok(Msg::NotLeader { leader }),
+        };
         // (`accepted`: the cubes count the write as on its way until this
         // returns, with the write applied here or refused; one that was not
         // confirmed in time, until it is resolved: see
         // `count_until_resolved`.)
         let late = raft.clone();
-        let (cmd, mut accepted) = match group {
-            None => (
-                Cmd {
-                    timestamp_us: now_us(),
-                    ops: db.prepare_catalog(ops)?,
-                    shard: None,
-                    batch: Vec::new(),
-                    part: None,
-                    user: saltydb_core::audit::acting(),
-                },
-                None,
-            ),
+        let (ops, shard, accepted) = match group {
+            None => (db.prepare_catalog(ops)?, None, None),
             Some(shard) => {
                 self.settle_owners(db.name(), shard)?;
                 let (w, accepted) = db.prepare_shard(shard, &ops, holder)?;
-                (
-                    Cmd {
-                        timestamp_us: now_us(),
-                        ops,
-                        shard: Some(w),
-                        batch: Vec::new(),
-                        part: None,
-                        user: saltydb_core::audit::acting(),
-                    },
-                    Some(accepted),
-                )
+                (ops, Some(w), Some(accepted))
             }
         };
+        let change = Change { timestamp_us: now_us(), ops, shard, user: saltydb_core::audit::acting() };
         // Without a quorum a write would wait forever: give up after a while.
         let _waiting = saltydb_core::cancel::waiting_for(|| {
             format!("a majority of {} to take the change", group_name(db.name(), group))
@@ -1634,9 +1588,9 @@ impl Cluster {
         let proposed = match group {
             // Cell writes of a shard go through the group's proposer, which
             // puts those waiting together into one entry.
-            Some(shard) if Database::batchable(&cmd.ops) => {
+            Some(shard) if Database::batchable(&change.ops) => {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let mut waiting = (raft, cmd, tx);
+                let mut waiting = (raft, change, tx);
                 loop {
                     let proposer = {
                         let mut proposers = self.proposers.lock();
@@ -1660,40 +1614,34 @@ impl Cluster {
                 }
                 rx.recv().map_err(|_| io_err("cluster runtime stopped"))?
             }
-            _ => self.run(propose(raft, cmd))?,
+            _ => self.run(propose(raft, Cmd::Write(change)))?,
         };
         match proposed {
             Proposed::Reply(reply) => match reply.error {
                 Some(e) => Err(e),
-                None => Ok(Routed::Done(RemoteExecuted { lsn: reply.lsn, catalog_lsn: db.last_lsn() })),
+                None => Ok(Msg::Executed(RemoteExecuted { lsn: reply.lsn, catalog_lsn: db.last_lsn() })),
             },
-            Proposed::NotLeader(leader) => Ok(Routed::NotLeader(leader)),
+            Proposed::NotLeader(leader) => Ok(Msg::NotLeader { leader }),
             // Not known to have failed: the entry is in the leader's log
-            // and is committed if a majority takes it later. Said so, and
-            // as the cluster's state, not as a failure (robustness X5: told
-            // "did not reach a quorum", a client sent an increment again).
-            Proposed::TimedOut => {
-                if let Some(accepted) = accepted.take() {
+            // and is committed if a majority takes it later (or, discarded,
+            // by the next leader). Said so, and as the cluster's state, not
+            // as a failure (robustness X5: told "did not reach a quorum", a
+            // client sent an increment again).
+            unknown @ (Proposed::TimedOut | Proposed::Discarded) => {
+                if let Some(accepted) = accepted {
                     Self::count_until_resolved(late, accepted);
                 }
-                Err(Error::Cluster {
-                sent: true,
-                message: format!(
-                    "{} did not confirm the change within {}s (are enough replicas running?). Whether it was made is not known: it may still be. Read it back before sending it again",
-                    group_name(db.name(), group),
-                    WRITE_TIMEOUT.as_secs()
-                ),
-            })
-            }
-            // (As a write that timed out: not known to have failed.)
-            Proposed::Discarded => {
-                if let Some(accepted) = accepted.take() {
-                    Self::count_until_resolved(late, accepted);
-                }
+                let what = match unknown {
+                    Proposed::TimedOut => format!(
+                        "did not confirm the change within {}s (are enough replicas running?)",
+                        WRITE_TIMEOUT.as_secs()
+                    ),
+                    _ => "changed its leader with the change in the old leader's log".to_string(),
+                };
                 Err(Error::Cluster {
                     sent: true,
                     message: format!(
-                        "{} changed its leader with the change in the old leader's log. Whether it was made is not known: it may still be. Read it back before sending it again",
+                        "{} {what}. Whether it was made is not known: it may still be. Read it back before sending it again",
                         group_name(db.name(), group)
                     ),
                 })
@@ -1704,23 +1652,15 @@ impl Cluster {
 
     /// Grants ownership of a cube to a transaction on another node, if this
     /// node leads the cube's shard.
-    fn lock_local(
-        &self,
-        db: &Arc<Database>,
-        cube: &str,
-        holder: u64,
-        wait: Duration,
-        lease: Duration,
-    ) -> Result<Routed<u64>> {
+    fn lock_local(&self, db: &Arc<Database>, cube: &str, holder: u64, wait: Duration, lease: Duration) -> Result<Msg> {
         let model = db.model();
         let c = model.cube(cube)?;
-        let Some(raft) = self.raft(db.name(), Some(c.shard())) else { return Ok(Routed::NotLeader(None)) };
-        if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
+        if let Err(leader) = self.leading(db.name(), Some(c.shard())) {
+            return Ok(Msg::NotLeader { leader });
         }
         self.settle_owners(db.name(), c.shard())?;
         db.own_cube(c, holder, wait, Some(lease))?;
-        Ok(Routed::Done(db.applied_lsn(Some(c.shard()))))
+        Ok(Msg::Locked { lsn: db.applied_lsn(Some(c.shard())) })
     }
 
     /// Whether every member of a shard group has applied its log to `index`.
@@ -1728,11 +1668,11 @@ impl Cluster {
     /// it the follower has applied: each is asked. (Taken for applied, a
     /// cube move deleted the copy a follower had yet to adopt, and its cube
     /// stayed empty.)
-    fn applied_everywhere_local(&self, database: &str, shard: u32, index: u64) -> Result<Routed<bool>> {
-        let Some(raft) = self.raft(database, Some(shard)) else { return Ok(Routed::NotLeader(None)) };
-        if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
-        }
+    fn applied_everywhere_local(&self, database: &str, shard: u32, index: u64) -> Result<Msg> {
+        let raft = match self.leading(database, Some(shard)) {
+            Ok(raft) => raft,
+            Err(leader) => return Ok(Msg::NotLeader { leader }),
+        };
         let others: Vec<NodeId> = self.members(Some(shard)).into_iter().filter(|n| *n != self.me).collect();
         let logged = {
             let m = raft.metrics();
@@ -1747,7 +1687,7 @@ impl Cluster {
             matches!(asked, Some(Ok(Msg::Applied(true))))
         };
         if !logged || !self.applied_here(database, shard, index) {
-            return Ok(Routed::Done(false));
+            return Ok(Msg::Applied(false));
         }
         // The followers are asked at the same time: each answer is a round
         // trip of its own. (In turn, the answer took as long as all of them
@@ -1760,7 +1700,7 @@ impl Cluster {
                 asked.into_iter().all(|a| a.join().unwrap_or(false))
             }),
         };
-        Ok(Routed::Done(everywhere))
+        Ok(Msg::Applied(everywhere))
     }
 
     /// Whether this node's member of a shard group has applied its log to
@@ -1772,28 +1712,20 @@ impl Cluster {
         applied.is_some_and(|l| l.index >= index)
     }
 
-    fn renew_local(
-        &self,
-        db: &Arc<Database>,
-        cube: &str,
-        shard: u32,
-        holder: u64,
-        lease: Duration,
-    ) -> Result<Routed<bool>> {
-        let Some(raft) = self.raft(db.name(), Some(shard)) else { return Ok(Routed::NotLeader(None)) };
-        if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
+    fn renew_local(&self, db: &Arc<Database>, cube: &str, shard: u32, holder: u64, lease: Duration) -> Result<Msg> {
+        if let Err(leader) = self.leading(db.name(), Some(shard)) {
+            return Ok(Msg::NotLeader { leader });
         }
         let model = db.model();
         let c = model.cube(cube)?;
         // (Moved, as the leader of the shard it left has it: its writers
         // find it on its new shard.)
         if c.shard() != shard {
-            return Ok(Routed::Done(false));
+            return Ok(Msg::Applied(false));
         }
         self.settle_owners(db.name(), shard)?;
         db.renew_cube(c, holder, lease)?;
-        Ok(Routed::Done(true))
+        Ok(Msg::Applied(true))
     }
 
     fn transfer_local(
@@ -1803,10 +1735,9 @@ impl Cluster {
         shard: u32,
         (from, to): (u64, u64),
         lease: Duration,
-    ) -> Result<Routed<()>> {
-        let Some(raft) = self.raft(db.name(), Some(shard)) else { return Ok(Routed::NotLeader(None)) };
-        if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
+    ) -> Result<Msg> {
+        if let Err(leader) = self.leading(db.name(), Some(shard)) {
+            return Ok(Msg::NotLeader { leader });
         }
         let model = db.model();
         let c = model.cube(cube)?;
@@ -1815,7 +1746,7 @@ impl Cluster {
         }
         self.settle_owners(db.name(), shard)?;
         db.transfer_cube(c, from, to, lease)?;
-        Ok(Routed::Done(()))
+        Ok(Msg::Ok)
     }
 
     /// Counts a write that was not confirmed in time as on its way to its
@@ -1846,12 +1777,11 @@ impl Cluster {
         }
     }
 
-    fn unlock_local(&self, db: &Arc<Database>, cube: &str, holder: u64) -> Result<Routed<()>> {
+    fn unlock_local(&self, db: &Arc<Database>, cube: &str, holder: u64) -> Result<Msg> {
         let model = db.model();
         let c = model.cube(cube)?;
-        let Some(raft) = self.raft(db.name(), Some(c.shard())) else { return Ok(Routed::NotLeader(None)) };
-        if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
+        if let Err(leader) = self.leading(db.name(), Some(c.shard())) {
+            return Ok(Msg::NotLeader { leader });
         }
         // What the shard's leaders before this one granted is taken up
         // first, as before a grant: an ownership given up here before that
@@ -1860,7 +1790,7 @@ impl Cluster {
         // for a transaction that had ended).
         let _ = self.settle_owners(db.name(), c.shard());
         db.release_cube(c, holder);
-        Ok(Routed::Done(()))
+        Ok(Msg::Ok)
     }
 
     /// Takes up the cube ownerships of a shard this node has come to lead:
@@ -1885,10 +1815,7 @@ impl Cluster {
             m.nodes.iter().filter(|n| n.id != self.me).map(|n| n.name.clone()).collect()
         };
         let msg = Msg::ShardOwners { db: database.into(), shard };
-        let down = |node: &String| {
-            let peer = self.peers.read().get(node).cloned();
-            peer.is_some_and(|p| p.down_until.lock().is_some_and(|until| Instant::now() < until))
-        };
+        let down = |node: &String| self.peers.read().get(node).is_some_and(|p| p.is_down());
         let ask = |node: &String| match down(node) {
             true => None,
             false => match self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
@@ -1902,8 +1829,13 @@ impl Cluster {
         })
     }
 
-    fn database(&self, registry: &Weak<Registry>, name: &str) -> Result<Arc<Database>> {
-        registry.upgrade().and_then(|r| r.get(name).cloned()).ok_or_else(|| Error::not_found("Database", name))
+    /// The databases served (`None`: not yet, or no more).
+    fn serving(&self) -> Option<Arc<Registry>> {
+        self.registry.get().and_then(Weak::upgrade)
+    }
+
+    fn database(&self, name: &str) -> Result<Arc<Database>> {
+        self.serving().and_then(|r| r.get(name).cloned()).ok_or_else(|| Error::not_found("Database", name))
     }
 
     /// The catalog position this node has reached, sent along with what it
@@ -1912,7 +1844,7 @@ impl Cluster {
     /// answered "not found" to the first write of the cube (one run in ten
     /// of a test that makes cubes and writes to them at once).
     fn catalog_seen(&self, database: &str) -> u64 {
-        self.database(&self.registry_hint(), database).map_or(0, |db| db.last_lsn())
+        self.database(database).map_or(0, |db| db.last_lsn())
     }
 
     /// Waits for this node's catalog to come as far as its leader's (a
@@ -1958,12 +1890,10 @@ impl Cluster {
             session_subsets: session_subsets.clone(),
             catalog,
         };
-        let decode = |m| match m {
-            Msg::Cellset(w) => Ok(Routed::Done(*w)),
-            Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-            other => Err(io_err(format!("unexpected reply {other:?}"))),
-        };
-        let wire = self.route(db, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)?;
+        let wire = self.route(db, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::Cellset(w) => Some(*w),
+            _ => None,
+        })?;
         self.saw_positions(db, &wire.positions);
         wire.into_result(model)
     }
@@ -2017,8 +1947,8 @@ impl Remote for Cluster {
         ops: Vec<Op>,
         holder: &saltydb_core::Holder,
     ) -> Result<RemoteExecuted> {
-        let catalog = self.catalog_seen(database);
-        let msg = Msg::Execute {
+        // (Answered here: this node's catalog is as far as it is.)
+        let msg = |catalog| Msg::Execute {
             db: database.into(),
             group: shard,
             ops: ops.clone(),
@@ -2027,20 +1957,15 @@ impl Remote for Cluster {
             catalog,
             user: saltydb_core::audit::acting(),
         };
-        let registry = self.registry_hint();
         self.route(
             database,
             shard,
             false,
-            || {
-                let db = self.database(&registry, database)?;
-                self.write_local(&db, shard, ops.clone(), holder)
-            },
-            &msg,
+            &msg(self.catalog_seen(database)),
+            || msg(0),
             |m| match m {
-                Msg::Executed(r) => Ok(Routed::Done(r)),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                Msg::Executed(r) => Some(r),
+                _ => None,
             },
         )
     }
@@ -2069,80 +1994,45 @@ impl Remote for Cluster {
         wait: Duration,
         lease: Duration,
     ) -> Result<u64> {
-        let msg = Msg::LockCube {
+        let msg = |catalog| Msg::LockCube {
             db: database.into(),
             cube: cube.into(),
             holder,
             wait_ms: wait.as_millis() as u64,
             lease_ms: lease.as_millis() as u64,
-            catalog: self.catalog_seen(database),
+            catalog,
         };
-        let registry = self.registry_hint();
         self.route(
             database,
             Some(shard),
             true,
-            || {
-                let db = self.database(&registry, database)?;
-                self.lock_local(&db, cube, holder, wait, lease)
-            },
-            &msg,
+            &msg(self.catalog_seen(database)),
+            || msg(0),
             |m| match m {
-                Msg::Locked { lsn } => Ok(Routed::Done(lsn)),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
+                Msg::Locked { lsn } => Some(lsn),
+                _ => None,
             },
         )
     }
 
     fn unlock_cube(&self, database: &str, shard: u32, cube: &str, holder: u64) -> Result<()> {
-        let msg = Msg::UnlockCube { db: database.into(), cube: cube.into(), holder };
-        let registry = self.registry_hint();
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || {
-                let db = self.database(&registry, database)?;
-                self.unlock_local(&db, cube, holder)
-            },
-            &msg,
-            |m| match m {
-                Msg::Ok => Ok(Routed::Done(())),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        let msg = || Msg::UnlockCube { db: database.into(), cube: cube.into(), holder };
+        self.route(database, Some(shard), true, &msg(), msg, ok)
     }
 
     fn renew_cube(&self, database: &str, shard: u32, cube: &str, holder: u64, lease: Duration) -> Result<bool> {
-        let msg = Msg::RenewCube {
+        let msg = || Msg::RenewCube {
             db: database.into(),
             cube: cube.into(),
             shard,
             holder,
             lease_ms: lease.as_millis() as u64,
         };
-        let registry = self.registry_hint();
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || {
-                let db = self.database(&registry, database)?;
-                self.renew_local(&db, cube, shard, holder, lease)
-            },
-            &msg,
-            |m| match m {
-                Msg::Applied(kept) => Ok(Routed::Done(kept)),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        self.route(database, Some(shard), true, &msg(), msg, applied)
     }
 
     fn transfer_cube(&self, database: &str, shard: u32, cube: &str, from: u64, to: u64, lease: Duration) -> Result<()> {
-        let msg = Msg::TransferCube {
+        let msg = || Msg::TransferCube {
             db: database.into(),
             cube: cube.into(),
             shard,
@@ -2150,22 +2040,7 @@ impl Remote for Cluster {
             to,
             lease_ms: lease.as_millis() as u64,
         };
-        let registry = self.registry_hint();
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || {
-                let db = self.database(&registry, database)?;
-                self.transfer_local(&db, cube, shard, (from, to), lease)
-            },
-            &msg,
-            |m| match m {
-                Msg::Ok => Ok(Routed::Done(())),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        self.route(database, Some(shard), true, &msg(), msg, ok)
     }
 
     fn cube_cells(
@@ -2176,74 +2051,29 @@ impl Remote for Cluster {
         start: usize,
         limit: usize,
     ) -> Result<Vec<saltydb_core::CellWrite>> {
-        let msg = Msg::CubeCells { db: database.into(), cube: cube.into(), start: start as u64, limit: limit as u64 };
-        let registry = self.registry_hint();
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || {
-                let db = self.database(&registry, database)?;
-                let model = db.model();
-                let c = model.cube(cube)?;
-                if !self.serves_reads(database, c.shard()) {
-                    return Ok(Routed::NotLeader(self.leader_hint(database, Some(c.shard()))));
-                }
-                Ok(Routed::Done(c.stored_cells_page(start, limit)?))
-            },
-            &msg,
-            |m| match m {
-                Msg::CellPage(cells) => Ok(Routed::Done(cells)),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        let msg =
+            || Msg::CubeCells { db: database.into(), cube: cube.into(), start: start as u64, limit: limit as u64 };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::CellPage(cells) => Some(cells),
+            _ => None,
+        })
     }
 
     fn cube_cell_count(&self, database: &str, shard: u32, cube: &str) -> Result<u64> {
-        let msg = Msg::CubeCount { db: database.into(), cube: cube.into() };
-        let registry = self.registry_hint();
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || {
-                let db = self.database(&registry, database)?;
-                let model = db.model();
-                let c = model.cube(cube)?;
-                if !self.serves_reads(database, c.shard()) {
-                    return Ok(Routed::NotLeader(self.leader_hint(database, Some(c.shard()))));
-                }
-                let (n, t) = c.stored_cells();
-                Ok(Routed::Done((n + t) as u64))
-            },
-            &msg,
-            |m| match m {
-                Msg::Count(n) => Ok(Routed::Done(n)),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        let msg = || Msg::CubeCount { db: database.into(), cube: cube.into() };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::Count(n) => Some(n),
+            _ => None,
+        })
     }
 
     fn shard_applied_everywhere(&self, database: &str, shard: u32, index: u64) -> Result<bool> {
-        let msg = Msg::ShardApplied { db: database.into(), shard, index };
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || self.applied_everywhere_local(database, shard, index),
-            &msg,
-            |m| match m {
-                Msg::Applied(b) => Ok(Routed::Done(b)),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        let msg = || Msg::ShardApplied { db: database.into(), shard, index };
+        self.route(database, Some(shard), true, &msg(), msg, applied)
     }
 
     fn follow_catalog(&self, database: &str) {
-        if let Ok(db) = self.database(&self.registry_hint(), database) {
+        if let Ok(db) = self.database(database) {
             self.catch_up_catalog(&db);
         }
     }
@@ -2285,7 +2115,7 @@ impl Remote for Cluster {
         if self.settled.lock().get(&key) == Some(&term) {
             return Ok(());
         }
-        let db = self.database(&self.registry_hint(), database)?;
+        let db = self.database(database)?;
         self.take_up_owners(&db, shard, || self.ask_owners(database, shard));
         self.settled.lock().insert(key, term);
         Ok(())
@@ -2351,30 +2181,52 @@ impl Remote for Cluster {
     fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::LeafCells { db: database.into(), cube: cube.into(), under: under.clone(), catalog };
-        let decode = |m| match m {
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
             Msg::LeavesAt { leaves, positions } => {
                 self.saw_positions(database, &positions);
-                Ok(Routed::Done(leaves))
+                Some(leaves)
             }
-            Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-            other => Err(io_err(format!("unexpected reply {other:?}"))),
-        };
-        self.route(database, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)
+            _ => None,
+        })
     }
 }
 
 impl Cluster {
-    fn registry_hint(&self) -> Weak<Registry> {
-        self.registry.lock().clone()
+    /// This node's member of a group, where it leads the group (`Err`: it
+    /// does not, and the leader it knows of).
+    fn leading(&self, db: &str, group: Group) -> std::result::Result<Raft, Option<NodeId>> {
+        let Some(raft) = self.raft(db, group) else { return Err(None) };
+        if !self.is_leader(&raft) {
+            return Err(self.raft_leader(&raft));
+        }
+        Ok(raft)
     }
 
-    /// A read routed to a group's leader that finds this node the leader:
-    /// asked before (where it was not, or its lease was not yet good), it
-    /// may have been elected since. Answered here as another node's request
-    /// would be; were it not, the read went from member to member, each
-    /// naming this node, until it gave up.
-    fn here(&self, msg: Msg) -> Result<Msg> {
-        serve::answer(&self.registry_hint(), self, msg)
+    /// The answer to a read of a shard this node does not serve reads of.
+    fn not_led(&self, db: &str, shard: u32) -> Msg {
+        Msg::NotLeader { leader: self.leader_hint(db, Some(shard)) }
+    }
+}
+
+/// Whether a group's member has applied the members it has.
+fn members_applied(m: &openraft::RaftMetrics<TypeConfig>) -> bool {
+    let config = &m.membership_config;
+    config.log_id().is_some() && *config.log_id() <= m.last_applied
+}
+
+/// The answer `Ok` (see `Cluster::route`).
+fn ok(m: Msg) -> Option<()> {
+    match m {
+        Msg::Ok => Some(()),
+        _ => None,
+    }
+}
+
+/// The answer `Applied` (see `Cluster::route`).
+fn applied(m: Msg) -> Option<bool> {
+    match m {
+        Msg::Applied(b) => Some(b),
+        _ => None,
     }
 }
 

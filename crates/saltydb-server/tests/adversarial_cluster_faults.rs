@@ -2672,11 +2672,11 @@ fn a_follower_that_never_heard_it_was_voted_out_shuts_its_member_down() {
     // (The catalog led by a node c knows: c, which missed the change that
     // added d, takes no connection from d.)
     let d = fleet.n(3).registry.cluster().unwrap().clone();
-    d.hold_catalog("SalTyDB", true).unwrap();
+    d.hold("SalTyDB", None, true).unwrap();
     wait_until("a or b to lead the catalog", || fleet.n(0).leads(None) || fleet.n(1).leads(None));
     fleet.rejoin(2);
     wait_until("c to learn of the node added", || fleet.n(2).registry.cluster().unwrap().membership().nodes.len() == 4);
-    d.hold_catalog("SalTyDB", false).unwrap();
+    d.hold("SalTyDB", None, false).unwrap();
     wait_until("c's members of the shards it gave up to shut down", || given_up.iter().all(|s| term(*s) == json!(0)));
     // The others' terms of those shards stay where they are.
     let theirs = || -> Vec<Value> {

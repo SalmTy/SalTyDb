@@ -59,10 +59,14 @@ const LONG_BODY: usize = 256 << 10;
 
 /// The kind of a request, from its method, resource and the size of its body.
 pub fn kind(method: &str, resource: &str, body: usize) -> Kind {
-    if is_read(method, resource) {
+    if method.eq_ignore_ascii_case("GET") {
         return Kind::Read;
     }
+    let post = method.eq_ignore_ascii_case("POST");
     let r = resource.to_ascii_lowercase();
+    if post && post_reads(&r) {
+        return Kind::Read;
+    }
     let runs = r.contains("processes(")
         || r.contains("chores(")
         || r.contains("executeprocess")
@@ -70,7 +74,7 @@ pub fn kind(method: &str, resource: &str, body: usize) -> Kind {
         || r.contains("executecubedrillthrough")
         || r.contains("executerelationaldrillthrough")
         || r.contains("drillthroughscripts(");
-    if (runs && method.eq_ignore_ascii_case("POST")) || body >= LONG_BODY {
+    if (runs && post) || body >= LONG_BODY {
         Kind::Long
     } else {
         Kind::Write
@@ -144,54 +148,45 @@ impl Admission {
         }
     }
 
-    /// Admits a read (at once) or a short write.
-    pub fn enter(&self, read: bool) -> Permit<'_> {
-        self.enter_as(if read { Kind::Read } else { Kind::Write })
-    }
-
     /// Admits a request: reads at once; writes when fewer writes run than
     /// the cores reads leave, a short write counting only the short ones
-    /// (waiting is cancellable through the thread's token).
-    pub fn enter_as(&self, kind: Kind) -> Permit<'_> {
-        if kind == Kind::Read {
+    /// (waiting is cancellable through the thread's token). Without
+    /// admission a write is let in as a read is.
+    pub fn enter(&self, kind: Kind) -> Permit<'_> {
+        if kind == Kind::Read || !self.enabled {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            return Permit { admission: self, kind };
+            return Permit { admission: self, kind: Kind::Read };
         }
         let mut s = self.state.lock();
         let long = kind == Kind::Long;
-        if !self.enabled {
-            s.writes += 1;
-            s.long += usize::from(long);
-        } else {
-            let line = usize::from(long);
-            let ticket = s.next_ticket[line];
-            s.next_ticket[line] += 1;
-            let full = |s: &State| {
-                let running = if long { s.writes } else { s.writes - s.long };
-                running >= self.cores.saturating_sub(self.reads.load(Ordering::Relaxed)).max(1)
-            };
-            self.waiters.fetch_add(1, Ordering::Relaxed);
-            while s.serving[line] != ticket || full(&s) {
-                if s.serving[line] == ticket && saltydb_core::cancel::check().is_err() {
-                    break;
-                }
-                self.released.wait_for(&mut s, Duration::from_millis(10));
+        let line = usize::from(long);
+        let ticket = s.next_ticket[line];
+        s.next_ticket[line] += 1;
+        let full = |s: &State| {
+            let running = if long { s.writes } else { s.writes - s.long };
+            running >= self.cores.saturating_sub(self.reads.load(Ordering::Relaxed)).max(1)
+        };
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        while s.serving[line] != ticket || full(&s) {
+            if s.serving[line] == ticket && saltydb_core::cancel::check().is_err() {
+                break;
             }
-            self.waiters.fetch_sub(1, Ordering::Relaxed);
-            s.serving[line] += 1;
-            s.writes += 1;
-            s.long += usize::from(long);
-            drop(s);
-            // The next in line may fit too.
-            self.released.notify_all();
-            // (A write within a write, as a batch runs its requests, keeps
-            // the outer one's place as it is.)
-            PLACE.with(|p| {
-                if p.get().0.is_null() {
-                    p.set((std::ptr::from_ref(self), 0, long));
-                }
-            });
+            self.released.wait_for(&mut s, Duration::from_millis(10));
         }
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        s.serving[line] += 1;
+        s.writes += 1;
+        s.long += usize::from(long);
+        drop(s);
+        // The next in line may fit too.
+        self.released.notify_all();
+        // (A write within a write, as a batch runs its requests, keeps
+        // the outer one's place as it is.)
+        PLACE.with(|p| {
+            if p.get().0.is_null() {
+                p.set((std::ptr::from_ref(self), 0, long));
+            }
+        });
         Permit { admission: self, kind }
     }
 }
@@ -232,18 +227,17 @@ impl Drop for Permit<'_> {
 /// Whether a request only reads: GETs, and the POST actions that compute
 /// results without changing data.
 pub fn is_read(method: &str, resource: &str) -> bool {
-    if method.eq_ignore_ascii_case("GET") {
-        return true;
-    }
-    if !method.eq_ignore_ascii_case("POST") {
-        return false;
-    }
-    let r = resource.to_ascii_lowercase();
+    method.eq_ignore_ascii_case("GET")
+        || (method.eq_ignore_ascii_case("POST") && post_reads(&resource.to_ascii_lowercase()))
+}
+
+/// Whether a POST to a resource (`r`, lowercased) only reads: the actions
+/// that compute results without changing data.
+fn post_reads(r: &str) -> bool {
     let action = r.rsplit('/').next().unwrap_or("");
     let action = action.split('?').next().unwrap_or("");
     matches!(action, "executemdx" | "executemdxsetexpression")
-        || (r.contains("views(")
-            && action.strip_prefix(crate::compat::SCHEMA_ALIAS).and_then(|a| a.strip_prefix('.')) == Some("execute"))
+        || (r.contains("views(") && crate::compat::unqualify(action).as_deref() == Some("execute"))
 }
 
 #[cfg(test)]
@@ -295,13 +289,13 @@ mod tests {
     #[test]
     fn short_writes_pass_long_ones() {
         let a = Admission::with(true, 1);
-        let load = a.enter_as(Kind::Long);
+        let load = a.enter(Kind::Long);
         std::thread::scope(|s| {
             // (On a thread of its own: a thread holds one place.)
             s.spawn(|| {
                 // Admitted beside the load (were it not, this would wait for
                 // ever: the load is held until the end).
-                let cell = a.enter_as(Kind::Write);
+                let cell = a.enter(Kind::Write);
                 {
                     let s = a.state.lock();
                     assert_eq!((s.writes, s.long), (2, 1));
@@ -325,7 +319,7 @@ mod tests {
         let released = AtomicBool::new(false);
         std::thread::scope(|s| {
             let waiter = s.spawn(|| {
-                let _next = a.enter_as(kind);
+                let _next = a.enter(kind);
                 released.load(Ordering::SeqCst)
             });
             // Let go of once the write waits (it is admitted, wrongly, or
@@ -349,7 +343,7 @@ mod tests {
     fn waiting_writes_give_their_place_up() {
         let a = Admission::with(true, 1);
         saltydb_core::cancel::set_wait_hook(waiting);
-        let first = a.enter(false);
+        let first = a.enter(Kind::Write);
         assert_eq!(a.state.lock().writes, 1);
         let wait = saltydb_core::cancel::waiting_for(|| "a majority".into());
         let inner = saltydb_core::cancel::waiting_for(|| "the disk".into());
@@ -357,7 +351,7 @@ mod tests {
         // Another write gets in meanwhile (one core: it would wait otherwise).
         std::thread::scope(|s| {
             s.spawn(|| {
-                let second = a.enter(false);
+                let second = a.enter(Kind::Write);
                 assert_eq!(a.state.lock().writes, 1);
                 drop(second);
             });
@@ -369,18 +363,29 @@ mod tests {
         drop(first);
         assert_eq!(a.state.lock().writes, 0);
         // A permit dropped while its thread waits is not counted down twice.
-        let third = a.enter(false);
+        let third = a.enter(Kind::Write);
         let wait = saltydb_core::cancel::waiting_for(|| "a lock".into());
         drop(third);
         drop(wait);
         assert_eq!(*a.state.lock(), State { writes: 0, long: 0, next_ticket: [3, 0], serving: [3, 0] });
     }
 
+    /// Without admission a write is let in at once, as a read is, and takes
+    /// no place among the writes.
+    #[test]
+    fn without_admission_writes_go_in_as_reads() {
+        let a = Admission::with(false, 1);
+        let (load, cell) = (a.enter(Kind::Long), a.enter(Kind::Write));
+        assert_eq!((a.reads.load(Ordering::Relaxed), a.state.lock().writes), (2, 0));
+        drop((load, cell));
+        assert_eq!((a.reads.load(Ordering::Relaxed), a.state.lock().writes), (0, 0));
+    }
+
     #[test]
     fn writes_wait_for_free_cores() {
         let a = Admission::with(true, 2);
-        let r = a.enter(true);
-        let w = a.enter(false); // one write always runs
+        let r = a.enter(Kind::Read);
+        let w = a.enter(Kind::Write); // one write always runs
         {
             assert_eq!((a.reads.load(Ordering::Relaxed), a.state.lock().writes), (1, 1));
         }
@@ -390,7 +395,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
                 drop(w);
             });
-            let _w2 = a.enter(false);
+            let _w2 = a.enter(Kind::Write);
             assert!(started.elapsed() >= Duration::from_millis(40));
         });
         drop(r);

@@ -76,12 +76,23 @@ fn transfer_id(me: NodeId) -> u64 {
 impl Net {
     /// Sends a consensus message and waits for its reply as long as the
     /// sender itself does (a thread must not stay parked on a node that
-    /// has stopped answering).
-    async fn send(&self, msg: Msg, option: &RPCOption) -> std::result::Result<Msg, Error> {
-        let cluster = self.cluster.upgrade().ok_or_else(|| io_err("cluster stopped"))?;
-        let name = cluster.node_name(self.target).ok_or_else(|| io_err("unknown node"))?;
+    /// has stopped answering); `take` takes the reply (`None`: one it does
+    /// not expect). The node is unreachable where it does not answer so.
+    async fn ask<T>(
+        &self,
+        msg: Msg,
+        option: &RPCOption,
+        take: impl FnOnce(Msg) -> Option<T>,
+    ) -> std::result::Result<T, Unreachable<TypeConfig>> {
+        let cluster = self.cluster.upgrade().ok_or_else(|| unreachable("cluster stopped"))?;
+        let name = cluster.node_name(self.target).ok_or_else(|| unreachable("unknown node"))?;
         let limit = option.hard_ttl().max(Duration::from_millis(200));
-        tokio::task::spawn_blocking(move || cluster.call(&name, &msg, true, Wait::For(limit))).await.map_err(io_err)?
+        let reply = tokio::task::spawn_blocking(move || cluster.call(&name, &msg, true, Wait::For(limit)))
+            .await
+            .map_err(unreachable)?
+            .map_err(unreachable)?;
+        let kind = reply.kind();
+        take(reply).ok_or_else(|| unreachable(format!("unexpected reply {kind}")))
     }
 }
 
@@ -101,11 +112,13 @@ impl RaftNetworkV2<TypeConfig> for Net {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> std::result::Result<AppendResult<TypeConfig>, RpcErr> {
-        match self.send(Msg::Append { db: self.db.clone(), group: self.group, req: rpc }, &option).await {
-            Ok(Msg::AppendOk(r)) => Ok(r.into()),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
-            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
-        }
+        let msg = Msg::Append { db: self.db.clone(), group: self.group, req: rpc };
+        self.ask(msg, &option, |m| match m {
+            Msg::AppendOk(r) => Some(r.into()),
+            _ => None,
+        })
+        .await
+        .map_err(RPCError::Unreachable)
     }
 
     async fn vote(
@@ -113,11 +126,8 @@ impl RaftNetworkV2<TypeConfig> for Net {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> std::result::Result<VoteResponse<TypeConfig>, RpcErr> {
-        match self.send(Msg::Vote { db: self.db.clone(), group: self.group, req: rpc }, &option).await {
-            Ok(Msg::VoteOk(r)) => Ok(r),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
-            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
-        }
+        let msg = Msg::Vote { db: self.db.clone(), group: self.group, req: rpc };
+        self.ask(msg, &option, vote_ok).await.map_err(RPCError::Unreachable)
     }
 
     /// Whether the node would vote for this one, asked without raising
@@ -127,11 +137,8 @@ impl RaftNetworkV2<TypeConfig> for Net {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> std::result::Result<VoteResponse<TypeConfig>, RpcErr> {
-        match self.send(Msg::PreVote { db: self.db.clone(), group: self.group, req: rpc }, &option).await {
-            Ok(Msg::VoteOk(r)) => Ok(r),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
-            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
-        }
+        let msg = Msg::PreVote { db: self.db.clone(), group: self.group, req: rpc };
+        self.ask(msg, &option, vote_ok).await.map_err(RPCError::Unreachable)
     }
 
     /// A leader hands the group over: a leader that a change of members
@@ -142,11 +149,13 @@ impl RaftNetworkV2<TypeConfig> for Net {
         req: TransferLeaderRequest<TypeConfig>,
         option: RPCOption,
     ) -> std::result::Result<TransferLeaderResponse<TypeConfig>, RpcErr> {
-        match self.send(Msg::TransferLeader { db: self.db.clone(), group: self.group, req }, &option).await {
-            Ok(Msg::TransferLeaderOk(r)) => Ok(r),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
-            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
-        }
+        let msg = Msg::TransferLeader { db: self.db.clone(), group: self.group, req };
+        self.ask(msg, &option, |m| match m {
+            Msg::TransferLeaderOk(r) => Some(r),
+            _ => None,
+        })
+        .await
+        .map_err(RPCError::Unreachable)
     }
 
     /// Sends a snapshot: its bytes a piece at a time, each acknowledged
@@ -189,13 +198,13 @@ impl RaftNetworkV2<TypeConfig> for Net {
                     data: crate::raft::Bytes(std::mem::take(&mut piece)),
                     end: last.then(|| Box::new(SnapshotEnd { vote, meta: meta.clone(), bytes: offset + len })),
                 };
-                match self.send(msg, &option).await {
-                    Ok(Msg::SnapshotOk(r)) if last => return Ok(r),
-                    Ok(Msg::SnapshotPiece) if !last => {}
-                    Ok(other) => {
-                        return Err(StreamingError::Unreachable(unreachable(format!("unexpected reply {other:?}"))))
-                    }
-                    Err(e) => return Err(StreamingError::Unreachable(unreachable(e))),
+                let answered = self.ask(msg, &option, |m| match m {
+                    Msg::SnapshotOk(r) if last => Some(Some(r)),
+                    Msg::SnapshotPiece if !last => Some(None),
+                    _ => None,
+                });
+                if let Some(r) = answered.await.map_err(StreamingError::Unreachable)? {
+                    return Ok(r);
                 }
                 offset += len;
                 piece = next;
@@ -205,6 +214,14 @@ impl RaftNetworkV2<TypeConfig> for Net {
             sent = sending => sent,
             closed = cancel => Err(StreamingError::Closed(closed)),
         }
+    }
+}
+
+/// The reply `VoteOk` (see `Net::ask`).
+fn vote_ok(m: Msg) -> Option<VoteResponse<TypeConfig>> {
+    match m {
+        Msg::VoteOk(r) => Some(r),
+        _ => None,
     }
 }
 

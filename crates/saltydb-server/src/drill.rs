@@ -15,7 +15,7 @@ use crate::odata::{QueryOptions, Segment};
 use crate::rest::{bad_request, principal, Backend, Call, Reply, Services, R};
 
 fn is(s: &Segment, name: &str) -> bool {
-    crate::compat::unqualify(&s.name).as_deref().unwrap_or(&s.name.to_ascii_lowercase()) == name
+    crate::compat::action_name(&s.name) == name
 }
 
 /// Whether a path is a drill resource (handled here).

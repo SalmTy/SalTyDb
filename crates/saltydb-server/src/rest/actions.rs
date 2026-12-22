@@ -411,7 +411,7 @@ fn cube_action(
     opts: &QueryOptions,
 ) -> R<Reply> {
     // Compatible actions by unqualified name; vendor actions keep their `saltydb.` prefix.
-    match crate::compat::unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase()).as_str() {
+    match crate::compat::action_name(name).as_str() {
         // How a cell gets its value: stored, consolidated, or calculated by
         // a rule statement (then with the statement's text).
         "tracecellcalculation" => {
@@ -579,10 +579,7 @@ fn cube_action(
 /// Whether a cube's action writes cells from a JSON body of cells
 /// (`UpdateCells`, `Update`): read by [`update_cells`] as it comes.
 pub(super) fn updates_cells(name: &str) -> bool {
-    matches!(
-        crate::compat::unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase()).as_str(),
-        "updatecells" | "update"
-    )
+    matches!(crate::compat::action_name(name).as_str(), "updatecells" | "update")
 }
 
 /// The cells an `UpdateCells` or `Update` body writes, worked out update
@@ -719,7 +716,7 @@ impl<'a> CellUpdates<'a> {
 /// cell, all of them or, one of them invalid, none; an empty list writes
 /// nothing), the body read as it comes (see [`CellUpdates`]).
 pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>, name: &str, body: &[u8]) -> R<Reply> {
-    let cells = crate::compat::unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase()) == "updatecells";
+    let cells = crate::compat::action_name(name) == "updatecells";
     // A cube read with its values masked (`SecurityAdmin` without `READ`):
     // refused before any value is looked at (a picklist's, a spread's), as
     // on the reference server.

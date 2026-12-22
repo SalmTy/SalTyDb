@@ -636,7 +636,7 @@ impl Work {
             registration.info.token.set_owner(&format!("{}/{}", self.hosted.db.name(), self.identity.user));
         }
         let admission = self.registry.admission.clone();
-        let _permit = admission.enter_as(crate::admission::kind(&self.method, &self.resource, self.body.len()));
+        let _permit = admission.enter(crate::admission::kind(&self.method, &self.resource, self.body.len()));
         let (threads, user) = (self.registry.threads.clone(), self.identity.user.clone());
         let database = self.hosted.db.name().to_string();
         let mut reply = self.run_registered();
@@ -1713,22 +1713,8 @@ fn pack_with(
     coding: Coding,
     write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
 ) -> Option<(usize, Vec<u8>)> {
+    use crate::raft::CountingWriter as Counted;
     use std::io::Write;
-    /// Counts what goes through it.
-    struct Counted<W> {
-        inner: W,
-        n: usize,
-    }
-    impl<W: Write> Write for Counted<W> {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = self.inner.write(buf)?;
-            self.n += n;
-            Ok(n)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.inner.flush()
-        }
-    }
     match coding {
         Coding::Gzip => {
             let mut z = Counted { inner: flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()), n: 0 };

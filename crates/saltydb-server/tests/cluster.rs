@@ -1062,7 +1062,7 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
         let others: Vec<usize> = (0..3).filter(|i| *i != leader).collect();
         let hold = |held: bool| {
             for i in &others {
-                nodes[*i].registry.cluster().unwrap().hold_group("SalTyDB", shard, held).unwrap();
+                nodes[*i].registry.cluster().unwrap().hold("SalTyDB", Some(shard), held).unwrap();
             }
         };
         hold(true);
@@ -1796,7 +1796,7 @@ fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
             .iter()
             .any(|g| g["Shard"] == json!(shard) && g["LedHere"] == json!(true))
     };
-    let hold = |n: &Node, held: bool| n.registry.cluster().unwrap().hold_group("SalTyDB", shard, held).unwrap();
+    let hold = |n: &Node, held: bool| n.registry.cluster().unwrap().hold("SalTyDB", Some(shard), held).unwrap();
     // a leads the shard.
     hold(&nodes[1], true);
     hold(&nodes[2], true);

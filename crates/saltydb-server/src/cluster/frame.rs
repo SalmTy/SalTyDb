@@ -75,43 +75,21 @@ pub(super) fn write_frame<T: Serialize, W: Write>(s: &mut W, msg: &T, whole: usi
         Err(e) => return Err(io_err(e)),
     }
     drop(buf);
-    let mut counted = crate::raft::Counted(0);
+    let mut counted = CountingWriter::sink();
     ciborium::into_writer(msg, &mut counted).map_err(io_err)?;
-    let len = u32::try_from(counted.0)
+    let len = u32::try_from(counted.n)
         .ok()
         .filter(|l| *l as usize <= MAX_FRAME)
         .ok_or_else(|| io_err("message too large"))?;
-    let mut out = std::io::BufWriter::with_capacity(64 << 10, Passed { inner: s, written: 0 });
+    let mut out = std::io::BufWriter::with_capacity(64 << 10, CountingWriter { inner: s, n: 0 });
     out.write_all(&len.to_le_bytes()).map_err(io_err)?;
     ciborium::into_writer(msg, &mut out).map_err(io_err)?;
     out.flush().map_err(io_err)?;
-    let written = out.get_ref().written;
-    if written != counted.0 + 4 {
+    if out.get_ref().n != counted.n + 4 {
         // (The connection is out of step now: the caller drops it.)
         return Err(io_err("a message was written out at another length than counted"));
     }
     Ok(())
-}
-
-/// A writer that counts what it passes on.
-struct Passed<'a, W> {
-    inner: &'a mut W,
-    written: usize,
-}
-
-impl<W: Write> Write for Passed<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.written += n;
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-pub(super) fn read_frame_body(s: &mut Wire, len_bytes: [u8; 4]) -> Result<Msg> {
-    read_frame_within(s, len_bytes, MAX_FRAME)
 }
 
 /// The largest message of a connection's handshake (a node id, a nonce, a
@@ -126,27 +104,30 @@ pub(super) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 /// beyond are closed as they arrive (each holds a thread).
 pub(super) const MAX_HANDSHAKES: usize = 64;
 
-/// Proof of the secret over both nonces and the connecting node's name:
-/// `role` tells the two proofs apart, so that neither can stand for the
-/// other.
-pub(super) fn proof(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8]) -> ring::hmac::Tag {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
-    let mut ctx = ring::hmac::Context::with_key(&key);
-    for part in [role, node.as_bytes(), first, second] {
-        ctx.update(&(part.len() as u64).to_le_bytes());
-        ctx.update(part);
-    }
-    ctx.sign()
-}
-
-pub(super) fn proven(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8], mac: &[u8]) -> bool {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+/// What a proof of the secret is over: both nonces and the connecting
+/// node's name, each with its length; `role` tells the two proofs apart,
+/// so that neither can stand for the other.
+fn transcript(role: &[u8], node: &str, first: &[u8], second: &[u8]) -> Vec<u8> {
     let mut msg = Vec::new();
     for part in [role, node.as_bytes(), first, second] {
         msg.extend_from_slice(&(part.len() as u64).to_le_bytes());
         msg.extend_from_slice(part);
     }
-    ring::hmac::verify(&key, &msg, mac).is_ok()
+    msg
+}
+
+fn secret_key(secret: &str) -> ring::hmac::Key {
+    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes())
+}
+
+/// Proof of the secret (see `transcript`).
+pub(super) fn proof(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8]) -> ring::hmac::Tag {
+    ring::hmac::sign(&secret_key(secret), &transcript(role, node, first, second))
+}
+
+/// Whether `mac` proves the secret (compared in constant time).
+pub(super) fn proven(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8], mac: &[u8]) -> bool {
+    ring::hmac::verify(&secret_key(secret), &transcript(role, node, first, second), mac).is_ok()
 }
 
 pub(super) const SERVER_ROLE: &[u8] = b"saltydb peer: the node reached";
@@ -159,34 +140,23 @@ pub(super) fn nonce() -> Result<Vec<u8>> {
     Ok(n)
 }
 
-/// One message, which must arrive whole by `deadline`.
+/// One message of `max` bytes at most, which must arrive whole by
+/// `deadline`.
 pub(super) fn read_msg_by(s: &mut Wire, deadline: Instant, max: usize) -> Result<Msg> {
-    let mut read = |buf: &mut [u8]| -> Result<()> {
-        let mut at = 0;
-        while at < buf.len() {
-            let left = deadline.saturating_duration_since(Instant::now());
+    /// A connection whose every read ends by the deadline: each waits only
+    /// as long as is left, and none begins once it has passed.
+    struct ByDeadline<'a>(&'a mut Wire, Instant);
+    impl Read for ByDeadline<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.1.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(io_err("the handshake took too long"));
+                return Err(ErrorKind::TimedOut.into());
             }
-            s.set_read_timeout(Some(left)).map_err(io_err)?;
-            match s.read(&mut buf[at..]) {
-                Ok(0) => return Err(io_err("the connection closed")),
-                Ok(n) => at += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(io_err(e)),
-            }
+            self.0.set_read_timeout(Some(left))?;
+            self.0.read(buf)
         }
-        Ok(())
-    };
-    let mut len = [0u8; 4];
-    read(&mut len)?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > max {
-        return Err(io_err("frame too large"));
     }
-    let mut buf = vec![0u8; len];
-    read(&mut buf)?;
-    ciborium::from_reader(&buf[..]).map_err(io_err)
+    read_frame(&mut ByDeadline(s, deadline), max, || Some(io_err("the handshake took too long")))
 }
 
 /// The node's side of the handshake of a connection that reached it:
@@ -253,17 +223,6 @@ pub(super) enum Introduced {
     Refused(Error),
 }
 
-pub(super) fn read_frame_within(s: &mut Wire, len_bytes: [u8; 4], max: usize) -> Result<Msg> {
-    let len = u32::from_le_bytes(len_bytes) as usize;
-    if len > max {
-        return Err(io_err("frame too large"));
-    }
-    // (A read timeout on the connection, as on a handshake, fails the read
-    // as it did when the frame was read whole: a peer that stops halfway
-    // through a frame does not hold the thread for good.)
-    decode_frame(s, len, || Some(io_err("the connection timed out in the middle of a frame")))
-}
-
 /// A frame's body as it arrives, and no further than its length: a
 /// message is decoded from the connection, not from a copy of its bytes.
 /// While nothing arrives `give_up` is asked whether to go on (with a read
@@ -326,10 +285,56 @@ pub(super) fn decode_frame<R: Read, T: serde::de::DeserializeOwned>(
     Ok(msg)
 }
 
-pub(super) fn read_msg(s: &mut Wire) -> Result<Msg> {
+/// Reads into `buf` until it is full; while nothing arrives (a read
+/// timeout on the connection) `give_up` is asked whether to go on.
+pub(super) fn fill(s: &mut impl Read, buf: &mut [u8], give_up: &mut impl FnMut() -> Option<Error>) -> Result<()> {
+    let mut at = 0;
+    while at < buf.len() {
+        match s.read(&mut buf[at..]) {
+            Ok(0) => return Err(io_err("connection closed")),
+            Ok(n) => at += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if let Some(e) = give_up() {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Ok(())
+}
+
+/// The message of a frame whose length (`len`, `max` at most) was read.
+pub(super) fn read_body(
+    s: &mut impl Read,
+    len: [u8; 4],
+    max: usize,
+    give_up: impl FnMut() -> Option<Error>,
+) -> Result<Msg> {
+    let len = u32::from_le_bytes(len) as usize;
+    if len > max {
+        return Err(io_err("frame too large"));
+    }
+    decode_frame(s, len, give_up)
+}
+
+/// A frame of `max` bytes at most (see `fill` for `give_up`).
+pub(super) fn read_frame(s: &mut impl Read, max: usize, mut give_up: impl FnMut() -> Option<Error>) -> Result<Msg> {
     let mut len = [0u8; 4];
-    s.read_exact(&mut len).map_err(io_err)?;
-    read_frame_body(s, len)
+    fill(s, &mut len, &mut give_up)?;
+    read_body(s, len, max, give_up)
+}
+
+/// A frame, which fails at the connection's read timeout: a peer that
+/// stops halfway through a frame does not hold the thread for good.
+pub(super) fn read_msg(s: &mut Wire) -> Result<Msg> {
+    read_frame(s, MAX_FRAME, timed_out)
+}
+
+/// The `give_up` of a read that ends at the connection's timeout.
+pub(super) fn timed_out() -> Option<Error> {
+    Some(io_err("the connection timed out in the middle of a frame"))
 }
 
 /// A request that did not reach the node (no connection, or the connection
@@ -372,29 +377,7 @@ pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const WAIT_STEP: Duration = Duration::from_millis(200);
 
 /// Reads a reply, asking `give_up` every `WAIT_STEP` while nothing arrives.
-pub(super) fn read_reply(s: &mut Wire, mut give_up: impl FnMut() -> Option<Error>) -> Result<Msg> {
-    fn fill(s: &mut Wire, buf: &mut [u8], give_up: &mut impl FnMut() -> Option<Error>) -> Result<()> {
-        let mut at = 0;
-        while at < buf.len() {
-            match s.read(&mut buf[at..]) {
-                Ok(0) => return Err(io_err("connection closed")),
-                Ok(n) => at += n,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                    if let Some(e) = give_up() {
-                        return Err(e);
-                    }
-                }
-                Err(e) => return Err(io_err(e)),
-            }
-        }
-        Ok(())
-    }
+pub(super) fn read_reply(s: &mut Wire, give_up: impl FnMut() -> Option<Error>) -> Result<Msg> {
     s.set_read_timeout(Some(WAIT_STEP)).map_err(io_err)?;
-    let mut len = [0u8; 4];
-    fill(s, &mut len, &mut give_up)?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_FRAME {
-        return Err(io_err("frame too large"));
-    }
-    decode_frame(s, len, give_up)
+    read_frame(s, MAX_FRAME, give_up)
 }
