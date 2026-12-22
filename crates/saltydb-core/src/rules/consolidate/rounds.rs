@@ -166,7 +166,7 @@ fn too_few_series(buckets: &[Vec<u32>], slots: usize, threads: usize) -> bool {
 fn chunk_depth(longest: usize, slots: usize, threads: usize) -> u32 {
     let per = slots.div_ceil(threads.max(1));
     let shared = longest as u64 * longest as u64 / slots.max(1) as u64;
-    (2 * per as u64).min(shared).clamp(64, u64::from(KERNEL_DEPTH)) as u32
+    (2 * per as u64).min(shared).clamp(64, u64::from(tuning::kernel_depth()).max(64)) as u32
 }
 
 /// The slots of the longest series among `chained`, counted (a bucket of
@@ -202,14 +202,15 @@ fn few_long_series(buckets: &[Vec<u32>], slots: usize) -> bool {
 fn first_slots_depth(longest: usize, slots: usize, threads: usize) -> Option<u32> {
     let per = slots.div_ceil(threads.max(1)) as u64;
     let shared = longest as u64 * longest as u64 / slots.max(1) as u64;
-    let depth = (per / 16).min(shared).min(u64::from(KERNEL_DEPTH));
+    let depth = (per / 16).min(shared).min(u64::from(tuning::kernel_depth()));
     (depth >= FIRST_SLOTS_LEAST).then_some(depth as u32)
 }
 
 /// Chained slots of too few series, in even chunks, one a thread, each as
 /// far as the first cell whose chain goes further down than `chunk_depth`.
 /// Fills the slots worked out and gives those left, with the rule cells
-/// worked out; what the chunks remembered of the chains is left to those who take the rest
+/// worked out in all and by the chunk that worked out most; what the
+/// chunks remembered of the chains is left to those who take the rest
 /// (`Kernels::hand_over`), which then go on from there and not from the
 /// first period. (With no limit the threads did each other's work again,
 /// 170,833 cells for the 79,998 of two series of 20,000 periods on 12
@@ -224,7 +225,7 @@ fn chunks_of_chains<'a>(
     most_depth: u32,
     one: &(dyn Fn(&Kernels<'a>, usize) -> f64 + Sync),
     slots: &mut [f64],
-) -> (Vec<Chained>, u64) {
+) -> (Vec<Chained>, u64, u64) {
     let per = chained.len().div_ceil(threads);
     let chunks: Vec<_> = crate::par::scope(|s| {
         let workers: Vec<_> = chained
@@ -247,21 +248,35 @@ fn chunks_of_chains<'a>(
             .collect();
         workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
     });
-    let (mut left, mut reads, mut chains) = (Vec::new(), 0, Vec::new());
+    let (mut left, mut reads, mut most, mut chains) = (Vec::new(), 0, 0, Vec::new());
     for (chunk, (out, n, chain)) in chained.chunks(per).zip(chunks) {
         left.extend_from_slice(&chunk[out.len()..]);
         for (&(_, i), v) in chunk.iter().zip(out) {
             slots[i as usize] = v;
         }
         reads += n;
+        most = most.max(n);
         chains.push(chain);
     }
     if !left.is_empty() {
+        let handed: usize = chains.iter().map(CellMap::len).sum();
+        stats::bump(|s| s.kernel_series_handed += handed as u64);
         for chain in chains {
             tables.tables[0].take_over(chain);
         }
     }
-    (left, reads)
+    (left, reads, most)
+}
+
+/// What the fullest of `threads` threads holds of `loads` (the buckets'
+/// cells, in the order they are taken) when each goes to the thread with
+/// the least so far.
+fn fullest_thread(loads: &[u64], threads: usize) -> u64 {
+    let mut held = vec![0u64; threads.max(1)];
+    for load in loads {
+        *held.iter_mut().min().expect("a thread") += load;
+    }
+    held.into_iter().max().unwrap_or(0)
 }
 
 /// The leaves that can be cells of a chain: at every position the chained
@@ -350,6 +365,7 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     *slot = one(&kernel, from + n);
                 }
             }
+            kernel.reads()
         };
         {
             // The cores other scans and kernels leave free (see
@@ -404,11 +420,13 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     if let Some(depth) = first_slots_depth(longest_series(&chained), chained.len(), threads) {
                         let per = chained.len().div_ceil(threads);
                         let firsts: Vec<Chained> = chained.iter().step_by(per).copied().collect();
-                        let (left, reads) = chunks_of_chains(tables, defer, &firsts, firsts.len(), depth, &one, slots);
+                        let (left, reads, most) =
+                            chunks_of_chains(tables, defer, &firsts, firsts.len(), depth, &one, slots);
                         short = left.is_empty().then_some(depth);
                         stats::bump(|s| {
                             s.kernel_series_firsts += 1;
                             s.kernel_series_reads += reads;
+                            s.kernel_series_busiest += most;
                         });
                     }
                 }
@@ -418,13 +436,14 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                 {
                     let depth = short.unwrap_or_else(|| chunk_depth(buckets[0].len(), chained.len(), threads));
                     drop(std::mem::take(&mut buckets));
-                    let (left, reads) = chunks_of_chains(tables, defer, &chained, threads, depth, &one, slots);
+                    let (left, reads, most) = chunks_of_chains(tables, defer, &chained, threads, depth, &one, slots);
                     half = left.len() * 2 <= chained.len();
                     chained = left;
                     buckets = series_buckets(&chained, threads);
                     stats::bump(|s| {
                         s.kernel_series_uneven += 1;
                         s.kernel_series_reads += reads;
+                        s.kernel_series_busiest += most;
                     });
                 }
                 drop(chained);
@@ -432,7 +451,7 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     stats::bump(|s| s.kernel_series_splits += 1);
                     // (Each thread takes the next bucket as it finishes one.)
                     let taken = std::sync::atomic::AtomicUsize::new(0);
-                    let results: Vec<(Vec<(usize, Vec<f64>)>, u64)> = crate::par::scope(|s| {
+                    let results: Vec<Vec<(usize, Vec<f64>, u64)>> = crate::par::scope(|s| {
                         let workers: Vec<_> = (0..threads.min(buckets.len()))
                             .map(|_| {
                                 let (one, buckets, taken) = (&one, &buckets, &taken);
@@ -442,40 +461,53 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                                     loop {
                                         let b = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         let Some(bucket) = buckets.get(b) else { break };
-                                        out.push((b, bucket.iter().map(|&i| one(&kernel, i as usize)).collect()));
+                                        let before = kernel.reads();
+                                        let values = bucket.iter().map(|&i| one(&kernel, i as usize)).collect();
+                                        out.push((b, values, kernel.reads() - before));
                                     }
-                                    (out, kernel.reads())
+                                    out
                                 })
                             })
                             .collect();
                         workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
                     });
-                    for (out, reads) in results {
-                        stats::bump(|s| s.kernel_series_reads += reads);
-                        for (b, values) in out {
-                            for (&i, v) in buckets[b].iter().zip(values) {
-                                slots[i as usize] = v;
-                            }
+                    let mut loads = vec![0; buckets.len()];
+                    for (b, values, reads) in results.into_iter().flatten() {
+                        loads[b] = reads;
+                        for (&i, v) in buckets[b].iter().zip(values) {
+                            slots[i as usize] = v;
                         }
                     }
+                    stats::bump(|s| {
+                        s.kernel_series_reads += loads.iter().sum::<u64>();
+                        s.kernel_series_busiest += fullest_thread(&loads, threads);
+                    });
                 }
             } else if threads > 1 {
-                if let KernelSplit::Aligned(_) = &split {
-                    stats::bump(|s| s.kernel_series_splits += 1);
-                }
                 let ranges = match &split {
                     KernelSplit::Aligned(align) => aligned_ranges(slots.len(), threads, align),
                     _ => aligned_ranges(slots.len(), threads, &|end, _| end),
                 };
-                crate::par::scope(|s| {
+                let reads: Vec<u64> = crate::par::scope(|s| {
                     let mut rest = &mut *slots;
+                    let mut workers = Vec::with_capacity(ranges.len());
                     for (from, len) in ranges {
                         let (chunk, after) = rest.split_at_mut(len);
                         rest = after;
                         let part = &part;
-                        crate::par::spawn(s, move || part(from, chunk));
+                        workers.push(crate::par::spawn(s, move || part(from, chunk)));
                     }
+                    workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
                 });
+                // (Runs of whole series, a thread each: counted as the
+                // series gathered by their hash are.)
+                if let KernelSplit::Aligned(_) = &split {
+                    stats::bump(|s| {
+                        s.kernel_series_splits += 1;
+                        s.kernel_series_reads += reads.iter().sum::<u64>();
+                        s.kernel_series_busiest += reads.iter().copied().max().unwrap_or(0);
+                    });
+                }
             } else {
                 part(0, slots);
             }

@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::rules::tuning;
+use saltydb_core::rules::{stats, tuning};
 use saltydb_core::{CellValue, CellWrite, Database, DatabaseConfig, ElementSpec, ElementType, Op};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -838,4 +838,161 @@ impl Model {
             }
         }
     }
+}
+
+pub const RIPM: [D; 4] = [D::Region, D::Item, D::Period, D::Measure];
+
+/// A cube of `items` series of `periods` periods, every leaf with a flow,
+/// a stored balance every `every(item)` periods (0: none) that the chain
+/// starts again from; `listed`: the statements name their items; `back`:
+/// each period's opening is the next one's closing; `pool`: the flow is a
+/// rule that reads another cube, and half of its total over every item
+/// (a cube with rules and too many cells to walk: asked for and read
+/// between rounds).
+pub struct Cut {
+    pub m: Model,
+    pub every: Vec<usize>,
+    pub listed: bool,
+    pub back: bool,
+    pub pool: bool,
+}
+
+impl Cut {
+    pub fn new(order: &[D], rules: Rules, items: usize, periods: usize, every: impl Fn(usize) -> usize) -> Cut {
+        let m = Model::build(&Shape { density: 100, regions: 1, ..Shape::new(order, items, periods) }, rules);
+        m.drop_rules();
+        let every: Vec<usize> = (0..items).map(every).collect();
+        let mut cells = Vec::new();
+        for (i, every) in every.iter().enumerate().filter(|(_, e)| **e > 0) {
+            for p in (0..periods).step_by(*every) {
+                let l = L { i, p, ..L::default() };
+                cells.push(m.stored(l, "Flag", 1.0));
+                cells.push(m.stored(l, "Alt", Self::balance(l)));
+            }
+        }
+        if !cells.is_empty() {
+            m.db.execute(vec![Op::WriteCells { cube: "Bal".into(), cells }]).unwrap();
+        }
+        Cut { m, every, listed: false, back: false, pool: false }
+    }
+
+    /// The balance stored at a cut.
+    pub fn balance(l: L) -> f64 {
+        (l.p % 50 + l.i) as f64
+    }
+
+    pub fn text(&self) -> String {
+        let s = &self.m.shape;
+        let first = "IF(DIMIX('Period', !Period) = 1, 0,";
+        let mut text = self.m.rule_text();
+        assert!(text.contains(first));
+        if self.back {
+            let own = self.m.db("Closing", &[]);
+            let next = self.m.db("Closing", &[(D::Period, "DIMNM('Period', DIMIX('Period', !Period) + 1)")]);
+            assert!(text.contains(&own));
+            text = text.replacen(&own, &next, 1);
+            text = text.replacen(first, &format!("IF(DIMIX('Period', !Period) = {}, 0,", s.periods), 1);
+            text = text.replacen("['Opening'] = N: ", "['Opening'] = N: IF(['Flag'] > 0, ['Alt'], ", 1);
+            text = text.replacen(");\n", "));\n", 1);
+        } else {
+            // (The first period's opening is 0 with or without a cut there.)
+            text = text.replacen(first, &format!("IF(['Flag'] > 0, ['Alt'], {first}"), 1).replacen(");\n", "));\n", 1);
+        }
+        if self.pool {
+            let own = "DB('Mov', !Item, !Period, 'All Lane')";
+            assert!(text.contains(own));
+            text = text.replacen(own, &format!("{own} + DB('Mov', 'All Item', !Period, 'All Lane') * 0.5"), 1);
+        }
+        if self.listed {
+            let names = (0..s.items).map(|i| format!("'i{i}'")).collect::<Vec<_>>().join(", ");
+            text = text.replace("['Opening'] = N", &format!("[{{{names}}}, 'Opening'] = N"));
+            text = text.replace("['Closing'] = N", &format!("[{{{names}}}, 'Closing'] = N"));
+        }
+        text
+    }
+
+    /// The total of every closing balance, in a plain loop over the leaves,
+    /// `with` a flow other than the stored one.
+    pub fn want(&self, with: Option<(L, f64)>) -> f64 {
+        self.want_of(with, |_| true)
+    }
+
+    /// The same of the leaves `under` a total.
+    pub fn want_of(&self, with: Option<(L, f64)>, under: impl Fn(L) -> bool) -> f64 {
+        let s = &self.m.shape;
+        let flow = |l: L| self.m.expected(l, "Flow");
+        let pool: Vec<f64> = (0..s.periods)
+            .map(|p| {
+                if self.pool {
+                    (0..s.items).map(|i| flow(L { i, p, ..L::default() })).sum::<f64>() * 0.5
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut want = 0.0;
+        for i in 0..s.items {
+            let mut balance = 0.0;
+            for n in 0..s.periods {
+                let l = L { i, p: if self.back { s.periods - 1 - n } else { n }, ..L::default() };
+                if self.every[i] > 0 && l.p.is_multiple_of(self.every[i]) {
+                    balance = Self::balance(l);
+                }
+                balance += match with {
+                    Some((at, v)) if at == l => v,
+                    _ => flow(l) + pool[l.p],
+                };
+                if under(l) {
+                    want += balance;
+                }
+            }
+        }
+        want
+    }
+
+    /// The rules set anew (nothing kept of an earlier read), the total read
+    /// and what was counted for it.
+    pub fn read(&self, threads: usize) -> (f64, stats::Stats) {
+        let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
+        self.m.drop_rules();
+        self.m.set_rules(&self.text());
+        stats::take();
+        let total = self.m.read(&[self.m.cell("Closing", &[])])[0];
+        (total, stats::take())
+    }
+
+    /// The total as the cube is (what earlier reads left is kept).
+    pub fn total(&self, threads: usize) -> f64 {
+        let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
+        self.m.read(&[self.m.cell("Closing", &[])])[0]
+    }
+
+    /// The total as a transaction sees it that wrote `v` to the flow at `l`
+    /// and is then given up.
+    pub fn total_within(&self, threads: usize, l: L, v: f64) -> f64 {
+        let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
+        let coords = |names: &[String]| {
+            let specs: Vec<ElementSpec> = names.iter().map(ElementSpec::new).collect();
+            let model = self.m.db.model();
+            model.resolve(model.cube("Bal").unwrap(), &specs).unwrap()
+        };
+        let cells = vec![CellWrite { coords: coords(&self.m.names_of(l, "Flow")), value: v.into() }];
+        let total = coords(&self.m.cell("Closing", &[]));
+        let mut tx = self.m.db.begin();
+        tx.execute(vec![Op::WriteCells { cube: "Bal".into(), cells }]).unwrap();
+        let model = tx.model();
+        let cube = model.cube("Bal").unwrap();
+        number(model.read_many(cube, &[&total[..]]).unwrap().remove(0))
+    }
+
+    /// An opening and a closing a leaf.
+    pub fn cells(&self) -> u64 {
+        2 * (self.m.shape.items * self.m.shape.periods) as u64
+    }
+}
+
+/// How the chained leaves of a block went: the first leaves of the chunks
+/// tried, the times in even chunks, split by series.
+pub fn way(s: &stats::Stats) -> (u64, u64, u64) {
+    (s.kernel_series_firsts, s.kernel_series_uneven, s.kernel_series_splits)
 }

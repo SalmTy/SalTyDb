@@ -114,6 +114,17 @@ pub mod stats {
         /// Rule cells of the cube worked out for those leaves: more than
         /// their chains hold where threads repeat each other's work.
         pub kernel_series_reads: u64,
+        /// Of those, the most one thread had to work out: for each pass
+        /// over the chained leaves of a block (the first slots tried, the
+        /// even chunks each time, the split by series) the cells of its
+        /// fullest thread, added up. A chunk is a thread's; of the split by
+        /// series, whose buckets the threads take as they finish one, what
+        /// the fullest holds when each bucket in turn goes to the thread
+        /// with the least so far (what it comes to on idle processors).
+        pub kernel_series_busiest: u64,
+        /// Chained cells the even chunks handed over to the threads that
+        /// took what they left (`consolidate::rounds`: `chunks_of_chains`).
+        pub kernel_series_handed: u64,
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,
@@ -347,6 +358,15 @@ pub mod tuning {
 
     pub(super) fn kernel_threads() -> Option<usize> {
         Some(KERNEL_THREADS.load(Ordering::Relaxed)).filter(|n| *n > 0)
+    }
+
+    /// Rule cells a kernel follows through other rule cells before it gives
+    /// up (`KERNEL_DEPTH`; tests lower it so that series of a few thousand
+    /// periods are as deep to a kernel as those of tens of thousands).
+    pub static KERNEL_DEPTH_CELLS: AtomicUsize = AtomicUsize::new(super::kernel::KERNEL_DEPTH as usize);
+
+    pub(super) fn kernel_depth() -> u32 {
+        KERNEL_DEPTH_CELLS.load(Ordering::Relaxed).min(super::kernel::KERNEL_DEPTH as usize) as u32
     }
 
     /// Leaves from which kernels leave the cells they worked out to the

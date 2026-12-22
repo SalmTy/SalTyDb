@@ -1032,7 +1032,7 @@ impl<'a> Kernels<'a> {
             defer,
             deferred: Cell::new(false),
             slice_totals: false,
-            most_depth: KERNEL_DEPTH,
+            most_depth: tuning::kernel_depth(),
             now: None,
         }
     }
