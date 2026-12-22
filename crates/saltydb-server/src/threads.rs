@@ -100,34 +100,7 @@ pub fn dispatch(call: &Call<'_>) -> R<Reply> {
         t.database.eq_ignore_ascii_case(&svc.database) && (p.can_operate() || t.name.eq_ignore_ascii_case(&p.user))
     };
     match (method, &segs[0].key, segs.len()) {
-        ("GET", None, 1) => {
-            let mut items = Vec::new();
-            for t in svc.threads.list().iter().filter(|t| visible(t)) {
-                let m = render(t);
-                if let Some(f) = &opts.filter {
-                    if !crate::filter::evaluate(f, &crate::process::JsonTarget(&m))
-                        .map_err(|_| bad_request("The request is not valid."))?
-                    {
-                        continue;
-                    }
-                }
-                items.push(select_props(m, opts.select.as_deref(), None));
-            }
-            let items: Vec<Value> = items
-                .into_iter()
-                .skip(opts.skip.unwrap_or(0))
-                .take(opts.top.unwrap_or(usize::MAX))
-                .map(Value::Object)
-                .collect();
-            let shown = match opts.select.as_ref().filter(|s| !s.is_empty() && !s.iter().any(|x| x == "*")) {
-                Some(sel) => format!("({})", sel.join(",")),
-                None => String::new(),
-            };
-            Ok(Reply::json(
-                200,
-                json!({ "@odata.context": format!("{prefix}$metadata#Threads{shown}"), "value": items }),
-            ))
-        }
+        ("GET", None, 1) => listing(svc, opts, &format!("{prefix}$metadata#Threads"), visible),
         (_, Some(Key::Single(id)), n) => {
             let t = id
                 .trim()
@@ -151,6 +124,39 @@ pub fn dispatch(call: &Call<'_>) -> R<Reply> {
         }
         _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
     }
+}
+
+/// The threads `keep` lets through, as a listing: filtered, paged, with
+/// the properties selected.
+pub(crate) fn listing(
+    svc: &crate::rest::Services,
+    opts: &crate::odata::QueryOptions,
+    context: &str,
+    keep: impl Fn(&ThreadInfo) -> bool,
+) -> R<Reply> {
+    let mut items = Vec::new();
+    for t in svc.threads.list().iter().filter(|t| keep(t)) {
+        let m = render(t);
+        if let Some(f) = &opts.filter {
+            if !crate::filter::evaluate(f, &crate::process::JsonTarget(&m))
+                .map_err(|_| bad_request("The request is not valid."))?
+            {
+                continue;
+            }
+        }
+        items.push(select_props(m, opts.select.as_deref(), None));
+    }
+    let items: Vec<Value> = items
+        .into_iter()
+        .skip(opts.skip.unwrap_or(0))
+        .take(opts.top.unwrap_or(usize::MAX))
+        .map(Value::Object)
+        .collect();
+    let shown = match opts.select.as_ref().filter(|s| !s.is_empty() && !s.iter().any(|x| x == "*")) {
+        Some(sel) => format!("({})", sel.join(",")),
+        None => String::new(),
+    };
+    Ok(Reply::json(200, json!({ "@odata.context": format!("{context}{shown}"), "value": items })))
 }
 
 pub(crate) fn render(t: &ThreadInfo) -> Map<String, Value> {

@@ -930,6 +930,9 @@ pub struct Conditions {
     pub if_none_match: Option<String>,
     /// `Accept: application/json;odata.metadata=none`.
     pub plain: bool,
+    /// `Accept: application/json;<alias>.compact=v0`: the compact format,
+    /// where `$format` does not say.
+    pub compact: bool,
     /// `Accept` names only kinds of content the service does not give
     /// (`text/csv`).
     pub unacceptable: bool,
@@ -1347,6 +1350,26 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
             (Some(Target2::Entity(n)), None) if seg.name.contains('.') => {
                 Target2::Action { parent: n.clone(), name: seg.name.clone() }
             }
+            // The dimension a cube's measures are in: its last, unless its
+            // properties name another of its dimensions.
+            (Some(Target2::Entity(Node::Cube(c, _))), None) if seg.name.eq_ignore_ascii_case("MeasuresDimension") => {
+                match cube_dimension(model, c, "MEASURES_DIMENSION").or_else(|| last_dimension(model, c)) {
+                    Some(d) => Target2::Entity(Node::Dimension(d)),
+                    None => return Err(Error::not_found("Dimension", seg.name.clone()).into()),
+                }
+            }
+            // The dimension its properties name as its time dimension: none
+            // (no content) unless they name one of its dimensions.
+            (Some(Target2::Entity(Node::Cube(c, _))), None)
+                if seg.name.eq_ignore_ascii_case("TimeDimension")
+                    && segs.last().is_some_and(|l| std::ptr::eq(l, seg)) =>
+            {
+                match cube_dimension(model, c, "TIME_DIMENSION") {
+                    Some(d) => Target2::Entity(Node::Dimension(d)),
+                    // (The answer itself: there is nothing to resolve further.)
+                    None => return Err(Reply::no_content()),
+                }
+            }
             (Some(Target2::Entity(n)), None) => {
                 let Some(canonical) = n.nav_props().iter().find(|p| p.eq_ignore_ascii_case(&seg.name)) else {
                     let props = n.props();
@@ -1402,6 +1425,32 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
         cur = Some(next);
     }
     cur.ok_or_else(|| unresolved("", "EntityContainer"))
+}
+
+/// The dimension of a cube that one of its properties names
+/// (`MEASURES_DIMENSION`, `TIME_DIMENSION`), where its reader may read
+/// it; none if the property is empty or names no dimension of the cube.
+fn cube_dimension(model: &Model, c: &Cube, property: &str) -> Option<Arc<Dimension>> {
+    use saltydb_core::security::{CUBES, CUBE_PROPERTIES};
+    let id = |d: &str, e: &str| {
+        let d = model.dimension(d).ok()?;
+        d.default_hierarchy().and_then(|h| d.lookup_in(h, e).ok())
+    };
+    let props = model.cube(CUBE_PROPERTIES).ok()?;
+    let named = match model.read_cell(props, &[id(CUBES, c.name())?, id(CUBE_PROPERTIES, property)?]) {
+        Ok(saltydb_core::CellValue::String(s)) if !s.trim().is_empty() => {
+            c.dimensions().iter().find(|d| NameKey::new(d) == NameKey::new(&s))?
+        }
+        _ => return None,
+    };
+    let d = model.dimension(named).ok()?;
+    principal().dimension_level(model, d.name()).can_read().then(|| d.clone())
+}
+
+/// A cube's last dimension, where its reader may read it.
+fn last_dimension(model: &Model, c: &Cube) -> Option<Arc<Dimension>> {
+    let d = model.dimension(c.dimensions().last()?).ok()?;
+    principal().dimension_level(model, d.name()).can_read().then(|| d.clone())
 }
 
 fn collection_items(model: &Model, parent: &Option<Node>, name: &str) -> Vec<Node> {
@@ -1695,7 +1744,9 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
         .ok()
         .and_then(|(_, p)| p.get("$format").map(|f| f.to_ascii_lowercase().replace(' ', "")));
     let metadata_none = format.as_deref().map_or(req.conditions.plain, |f| f.contains("odata.metadata=none"));
-    let compact = format.as_deref().is_some_and(|f| f.contains(&format!("{}.compact=v0", crate::compat::SCHEMA_ALIAS)));
+    let compact = format
+        .as_deref()
+        .map_or(req.conditions.compact, |f| f.contains(&format!("{}.compact=v0", crate::compat::SCHEMA_ALIAS)));
     COMPACT_WRITTEN.with(|c| c.set(false));
     let mut reply = match with_compact(compact, || with_plain(metadata_none || compact, || dispatch_if(db, svc, req))) {
         Ok(r) | Err(r) => r,
@@ -1829,7 +1880,7 @@ fn dispatch_inner(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Repl
 }
 
 fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Reply> {
-    let (opts, _params) = QueryOptions::parse_query(req.query).map_err(|e| bad_request(e.to_string()))?;
+    let (opts, params) = QueryOptions::parse_query(req.query).map_err(|e| bad_request(e.to_string()))?;
     // (A path with an empty segment, a double or a trailing slash, names
     // nothing, as on the reference server.)
     let inner = req.path.strip_prefix('/').unwrap_or(req.path);
@@ -1942,6 +1993,25 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
             return Ok(reply);
         }
     }
+    // `DELETE Users('u')/Groups?$id=Groups('g')`: the user taken out of the group.
+    if let ("DELETE", Some(id), [user, Segment { name, key: None }]) = (req.method, params.get("$id"), &segs[..]) {
+        if name.eq_ignore_ascii_case("Groups") {
+            if let Target2::Entity(user @ Node::User(..)) = resolve(&model, svc, std::slice::from_ref(user))? {
+                return writes::leave_group(db, svc, &model, &user, id);
+            }
+        }
+    }
+    // `PUT .../Subsets('s')/Elements/$ref`: the subset's elements replaced
+    // by the ones referred to.
+    if req.method == "PUT" && segs.len() > 2 && segs.last().is_some_and(|s| s.name == "$ref" && s.key.is_none()) {
+        if let Target2::Collection { parent: Some(subset @ Node::Subset(..)), name } =
+            resolve(&model, svc, &segs[..segs.len() - 1])?
+        {
+            if name == "Elements" {
+                return writes::replace_subset_elements(db, &subset, &parse_body(req.body)?);
+            }
+        }
+    }
     let target = resolve(&model, svc, &segs)?;
 
     match (req.method, target) {
@@ -2016,6 +2086,28 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
             if name.eq_ignore_ascii_case("saltydb.RevokeApiToken") =>
         {
             revoke_api_token(db, &u, &call)
+        }
+        // A user's sessions ended, by who runs the server's work.
+        ("POST", Target2::Action { parent: Node::User(u, ..), name })
+            if crate::compat::unqualify(&name).as_deref() == Some("disconnect") =>
+        {
+            if !principal().can_operate() {
+                return Err(Reply::error(403, "63", "ObjectSecurityNoAdminRights"));
+            }
+            let sessions = svc.sessions.as_ref().ok_or_else(|| bad_request("sessions are not available"))?;
+            for s in sessions.list().iter().filter(|s| NameKey::new(&s.user) == NameKey::new(&u.name)) {
+                if sessions.close_number(s.number) {
+                    if let Some(database) = db.database() {
+                        database.audit_event(
+                            &svc.identity.user,
+                            "User",
+                            &s.user,
+                            format!("Session {} closed", s.number),
+                        );
+                    }
+                }
+            }
+            Ok(Reply::no_content())
         }
         ("POST", Target2::Action { parent, name }) => {
             let body = parse_body(req.body)?;
@@ -2247,6 +2339,10 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
         if head == "*" || head.starts_with('@') || head.contains('.') || head == "$ref" {
             continue;
         }
+        // (A subset's alias is not kept: selected, it reads empty.)
+        if matches!(node, Node::Subset(..)) && head.eq_ignore_ascii_case("Alias") {
+            continue;
+        }
         let known = props.keys().any(|k| k.eq_ignore_ascii_case(head))
             || node.nav_props().iter().any(|n| n.eq_ignore_ascii_case(head));
         if !known {
@@ -2283,6 +2379,21 @@ fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
 fn post_create(db: &mut dyn Backend, parent: Option<Node>, name: &str, call: &Call<'_>) -> R<Reply> {
     let Call { prefix, body, .. } = *call;
     let body = parse_body(body)?;
+    // Elements, edges or attributes posted as a list are all made, or none is.
+    if let (Some(items), Some(p @ Node::Hierarchy(..)), "Elements" | "Edges" | "ElementAttributes") =
+        (body.as_array(), &parent, name)
+    {
+        let created = writes::create_listed(db, p, name, items)?;
+        let model = db.model();
+        let p = refresh(&model, p)?;
+        let mut value = Vec::with_capacity(created.len());
+        for key in &created {
+            let node = p.nav_key(&model, name, &created_key(name, key))?;
+            value.push(render_entity(&model, &node, &QueryOptions::default())?);
+        }
+        let context = format!("{prefix}$metadata#{}/{name}", p.context_path());
+        return Ok(Reply::json(201, json!({ "@odata.context": context, "value": value })));
+    }
     let created = create(db, parent.as_ref(), name, &body)?;
     let model = db.model();
     let node = match &parent {

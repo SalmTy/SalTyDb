@@ -211,7 +211,7 @@ The "Implemented" lists come from `crates/saltydb-ti/src/functions.rs`.
 | Cubes: `CubeTimeLastUpdated`, `CubeRuleAppend` | Yes | Implemented | |
 | Cubes: `CubeLockOverride` | Yes | Missing | `CubeSetConnParams` is not a function of the reference server |
 | Cubes: `CubeProcessFeeders` | Yes | Intentionally different | No-op |
-| Dimensions: `DimensionCreate`, `DimensionDestroy`, `DimensionExists`, `DimensionElementInsert`/`Delete`, `DimensionElementComponentAdd`/`Delete` (and `...Direct`), `DimensionDeleteAllElements`, `DimensionElementPrincipalName` | Yes | Implemented | |
+| Dimensions: `DimensionCreate`, `DimensionDestroy`, `DimensionExists`, `DimensionElementInsert`/`Delete`, `DimensionElementComponentAdd`/`Delete` (and `...Direct`), `DimensionDeleteAllElements`, `DimensionDeleteElements`, `HierarchyDeleteElements`, `DimensionElementPrincipalName` | Yes | Implemented | |
 | Dimensions: `DimensionTopElementInsert(Direct)` | Yes | Implemented | A consolidation without children, added at once |
 | Dimensions: `DimensionUpdateDirect` | Yes | Implemented | No effect needed |
 | Element info: `DIMIX`, `DIMNM`, `DIMSIZ`, `DTYPE`, `ELLEV`, `ELPAR(N)`, `ELCOMP(N)`, `ELISANC`, `ELISPAR`, `ELISCOMP`, `ELWEIGHT`, `Element*` per hierarchy | Yes | Implemented | |

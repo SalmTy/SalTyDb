@@ -197,7 +197,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             }
             let p = model.process(name).map_err(Reply::from)?.clone();
             let changing =
-                matches!(method, "PATCH" | "DELETE") || (n == 2 && segs[1].name.eq_ignore_ascii_case("ErrorLogs"));
+                matches!(method, "PATCH" | "DELETE") || (n >= 2 && segs[1].name.eq_ignore_ascii_case("ErrorLogs"));
             if changing {
                 require_admin_code(if method == "PATCH" { "67" } else { "63" })?;
             }
@@ -245,14 +245,31 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     db.execute(vec![Op::DeleteProcess { name: p.name.clone() }])?;
                     Ok(Reply::no_content())
                 }
-                ("GET", 2) if segs[1].name.eq_ignore_ascii_case("ErrorLogs") => {
-                    let value: Vec<Value> = svc
+                // One of its error logs by the time it has in the listing:
+                // `ErrorLogs('<timestamp>')/Content` is its text.
+                ("GET", 3)
+                    if segs[1].name.eq_ignore_ascii_case("ErrorLogs")
+                        && segs[1].key.is_some()
+                        && segs[2].name.eq_ignore_ascii_case("Content") =>
+                {
+                    let stamp = segs[1].key_text().unwrap_or_default();
+                    let logs = svc.error_logs.all();
+                    let log = logs
+                        .iter()
+                        .rev()
+                        .find(|f| f.process.eq_ignore_ascii_case(&p.name) && f.timestamp == stamp)
+                        .ok_or_else(|| Reply::from(Error::not_found("ProcessErrorLog", stamp.to_string())))?;
+                    Ok(Reply::new(200, Body::Text(log.content.clone())))
+                }
+                ("GET", 2) if segs[1].name.eq_ignore_ascii_case("ErrorLogs") && segs[1].key.is_none() => {
+                    let all: Vec<Map<String, Value>> = svc
                         .error_logs
                         .all()
                         .iter()
                         .filter(|f| f.process.eq_ignore_ascii_case(&p.name))
-                        .map(|f| json!({ "Timestamp": f.timestamp }))
+                        .filter_map(|f| json!({ "Timestamp": f.timestamp }).as_object().cloned())
                         .collect();
+                    let value: Vec<Value> = query(all, opts)?.into_iter().map(Value::Object).collect();
                     let ctx = format!("{prefix}$metadata#{}/ErrorLogs", crate::rest::entity("Processes", &p.name));
                     Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })))
                 }
@@ -429,7 +446,8 @@ fn result_reply(prefix: &str, svc: &Services, outcome: &ti::Outcome, opts: &Quer
         format!("{prefix}$metadata#{}", crate::compat::type_name("ProcessExecuteResult")).into(),
     );
     out.insert("ProcessExecuteStatusCode".into(), outcome.status.as_str().into());
-    let expanded = opts.expand.iter().any(|e| e.property.eq_ignore_ascii_case("ErrorLogFile"));
+    // (`$expand=*` is every navigation property: the log's file is the one there is.)
+    let expanded = opts.expand.iter().any(|e| e.property == "*" || e.property.eq_ignore_ascii_case("ErrorLogFile"));
     match &outcome.log {
         Some(log) => {
             let name = svc.error_logs.add(log);

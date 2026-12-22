@@ -135,21 +135,15 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
         }
         (None, "Cubes") => {
             let name = str_field(body, "Name")?.to_string();
-            let binds = body
-                .get("Dimensions@odata.bind")
-                .and_then(Value::as_array)
-                .ok_or_else(|| bad_request("'Dimensions@odata.bind' is required"))?;
-            let mut dims = Vec::with_capacity(binds.len());
-            for b in binds {
-                let s = b.as_str().ok_or_else(|| bad_request("dimension bindings must be strings"))?;
-                let segs = bind_path(s)?;
-                match segs.as_slice() {
-                    [Segment { name, key: Some(Key::Single(d)) }] if name.eq_ignore_ascii_case("Dimensions") => {
-                        dims.push(d.clone())
-                    }
-                    _ => return Err(bad_request(format!("invalid dimension binding '{s}'"))),
-                }
-            }
+            let dims = cube_dimension_binds(
+                body.get("Dimensions@odata.bind").ok_or_else(|| bad_request("'Dimensions@odata.bind' is required"))?,
+            )?;
+            // (Its rules with it, where they are given: made with them or not at all.)
+            let rules = match body.get("Rules") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(bad_request("'Rules' must be a string")),
+            };
             // (The reference server's codes: 14 for fewer than two dimensions, 11 for one
             // named twice.)
             if dims.len() < 2 {
@@ -159,38 +153,14 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
                 return Err(Reply::error(400, "11", format!("A dimension is named twice in cube '{name}'.")));
             }
             ops.push(Op::CreateCube { name: name.clone(), dimensions: dims });
+            if rules.is_some() {
+                ops.push(Op::SetRules { cube: name.clone(), rules });
+            }
             name
         }
         (Some(Node::Dimension(d)), "Hierarchies") => hierarchy_ops(d.name(), body, true, &mut ops)?,
-        (Some(Node::Hierarchy(d, h)), "Elements") => {
-            reject_inline_attributes(body, "Element POST")?;
-            let name = str_field(body, "Name")?.to_string();
-            if name.is_empty() {
-                return Err(Reply::error(400, "248", "An element needs a name."));
-            }
-            ops.push(Op::AddElement {
-                dimension: d.name().into(),
-                hierarchy: h.clone(),
-                name: name.clone(),
-                element_type: element_type(body)?,
-            });
-            name
-        }
-        (Some(Node::Hierarchy(d, h)), "Edges") => {
-            let (p, c) = (str_field(body, "ParentName")?, str_field(body, "ComponentName")?);
-            if let Some(n) = [p, c].into_iter().find(|n| d.lookup(h, n).is_err()) {
-                return Err(
-                    bad_request(format!("Could not find element \"{n}\". Edge creation failed.")).retried_if_behind()
-                );
-            }
-            ops.push(Op::AddEdge {
-                dimension: d.name().into(),
-                hierarchy: h.clone(),
-                parent: p.into(),
-                child: c.into(),
-                weight: weight(body)?,
-            });
-            format!("{p}\u{0}{c}")
+        (Some(Node::Hierarchy(d, h)), "Elements" | "Edges" | "ElementAttributes") => {
+            listed_ops(d, h, coll, body, &mut ops)?
         }
         (None, "Users") => {
             let name = str_field(body, "Name")?.to_string();
@@ -290,11 +260,6 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
             }
             name
         }
-        (Some(Node::Hierarchy(d, _)), "ElementAttributes") => {
-            let name = str_field(body, "Name")?.to_string();
-            ops.push(Op::AddAttribute { dimension: d.name().into(), name: name.clone(), kind: attribute_kind(body)? });
-            name
-        }
         _ => return Err(Reply::error(405, "278", format!("POST not allowed on '{coll}'."))),
     };
     db.execute(ops).map_err(|e| match e {
@@ -305,6 +270,83 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
         }
         e => Reply::from(e),
     })?;
+    Ok(created)
+}
+
+/// `"Dimensions@odata.bind": ["Dimensions('d')", ...]` -> dimension names.
+fn cube_dimension_binds(v: &Value) -> R<Vec<String>> {
+    let binds = v.as_array().ok_or_else(|| bad_request("'Dimensions@odata.bind' is required"))?;
+    let mut dims = Vec::with_capacity(binds.len());
+    for b in binds {
+        let s = b.as_str().ok_or_else(|| bad_request("dimension bindings must be strings"))?;
+        let segs = bind_path(s)?;
+        match segs.as_slice() {
+            [Segment { name, key: Some(Key::Single(d)) }] if name.eq_ignore_ascii_case("Dimensions") => {
+                dims.push(d.clone())
+            }
+            _ => return Err(bad_request(format!("invalid dimension binding '{s}'"))),
+        }
+    }
+    Ok(dims)
+}
+
+/// The change that makes one element, edge or attribute of a hierarchy, and
+/// the key of what it makes.
+fn listed_ops(d: &Dimension, h: &str, coll: &str, body: &Value, ops: &mut Vec<Op>) -> R<String> {
+    Ok(match coll {
+        "Elements" => {
+            reject_inline_attributes(body, "Element POST")?;
+            let name = str_field(body, "Name")?.to_string();
+            if name.is_empty() {
+                return Err(Reply::error(400, "248", "An element needs a name."));
+            }
+            ops.push(Op::AddElement {
+                dimension: d.name().into(),
+                hierarchy: h.to_string(),
+                name: name.clone(),
+                element_type: element_type(body)?,
+            });
+            name
+        }
+        "Edges" => {
+            let (p, c) = (str_field(body, "ParentName")?, str_field(body, "ComponentName")?);
+            if let Some(n) = [p, c].into_iter().find(|n| d.lookup(h, n).is_err()) {
+                return Err(
+                    bad_request(format!("Could not find element \"{n}\". Edge creation failed.")).retried_if_behind()
+                );
+            }
+            ops.push(Op::AddEdge {
+                dimension: d.name().into(),
+                hierarchy: h.to_string(),
+                parent: p.into(),
+                child: c.into(),
+                weight: weight(body)?,
+            });
+            format!("{p}\u{0}{c}")
+        }
+        _ => {
+            let name = str_field(body, "Name")?.to_string();
+            ops.push(Op::AddAttribute { dimension: d.name().into(), name: name.clone(), kind: attribute_kind(body)? });
+            name
+        }
+    })
+}
+
+/// Elements, edges or attributes of a hierarchy posted as a list: made in
+/// one change (all or none), their keys in the order given.
+pub(super) fn create_listed(db: &mut dyn Backend, parent: &Node, coll: &str, items: &[Value]) -> R<Vec<String>> {
+    let Node::Hierarchy(d, h) = parent else {
+        return Err(Reply::error(405, "278", format!("POST not allowed on '{coll}'.")));
+    };
+    let mut ops = Vec::with_capacity(items.len());
+    let mut created = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.is_object() {
+            return Err(bad_request(format!("Each entry of a list posted to '{coll}' is an object.")));
+        }
+        created.push(listed_ops(d, h, coll, item, &mut ops)?);
+    }
+    db.execute(ops)?;
     Ok(created)
 }
 
@@ -689,6 +731,73 @@ fn check_view_query(cube: &Cube, mdx: &str, code: &str, what: &str) -> R<()> {
     Ok(())
 }
 
+/// The dimension whose attributes a dimension named `}ElementAttributes_<d>` holds.
+fn attributes_of(name: &str) -> Option<&str> {
+    let prefix = saltydb_core::cube::ATTRIBUTES_PREFIX;
+    name.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).map(|_| &name[prefix.len()..])
+}
+
+/// A user taken out of the group a reference names (`Groups('g')`): the
+/// user's other groups stay, with the checks of any change of them.
+pub(super) fn leave_group(db: &mut dyn Backend, svc: &Services, model: &Model, user: &Node, id: &str) -> R<Reply> {
+    let Node::User(_, groups, _) = user else {
+        return Err(bad_request("Only a user is taken out of a group."));
+    };
+    let segs = bind_path(id)?;
+    let group = match segs.as_slice() {
+        [Segment { name, key: Some(Key::Single(g)) }] if name.eq_ignore_ascii_case("Groups") => g,
+        _ => return Err(bad_request(format!("invalid group reference '{id}'"))),
+    };
+    let left: Vec<String> = groups
+        .iter()
+        .filter(|g| NameKey::new(g) != NameKey::new(group))
+        .map(|g| format!("Groups('{}')", g.replace('\'', "''")))
+        .collect();
+    if left.len() == groups.len() {
+        return Err(Error::not_found("Group", group.clone()).into());
+    }
+    let body = json!({ "Groups@odata.bind": left });
+    db.execute(patch_ops(&*db, svc, model, user, &body, earlier_kept(&*db))?)?;
+    Ok(Reply::no_content())
+}
+
+/// A subset's elements replaced by the ones a list of references names
+/// (`[{"@odata.id": "Dimensions('d')/Hierarchies('h')/Elements('e')"}]`):
+/// the subset is then a static one of these, in the order given.
+pub(super) fn replace_subset_elements(db: &mut dyn Backend, subset: &Node, body: &Value) -> R<Reply> {
+    let Node::Subset(d, h, s, owner) = subset else {
+        return Err(bad_request("Only a subset's elements are replaced."));
+    };
+    let refs = body.as_array().ok_or_else(|| bad_request("A list of references ('@odata.id') is expected."))?;
+    let mut elements = Vec::with_capacity(refs.len());
+    for r in refs {
+        let id = r.get("@odata.id").ok_or_else(|| bad_request("A reference is an object with '@odata.id'."))?;
+        elements.push(bound_element(id)?);
+    }
+    let (dimension, hierarchy, name) = (d.name().to_string(), hier(d, h).name().to_string(), s.name.clone());
+    let ops = match owner {
+        SubsetOwner::Public => vec![
+            Op::DeleteSubset { dimension: dimension.clone(), hierarchy: hierarchy.clone(), name: name.clone() },
+            Op::CreateSubset { dimension, hierarchy, name, expression: None, elements },
+        ],
+        SubsetOwner::Private => {
+            let user = principal().user.clone();
+            vec![
+                Op::DeletePrivateSubset {
+                    user: user.clone(),
+                    dimension: dimension.clone(),
+                    hierarchy: hierarchy.clone(),
+                    name: name.clone(),
+                },
+                Op::CreatePrivateSubset { user, dimension, hierarchy, name, expression: None, elements },
+            ]
+        }
+        _ => return Err(Reply::error(405, "278", "This subset's elements are not replaced.")),
+    };
+    db.execute(ops)?;
+    Ok(Reply::no_content())
+}
+
 pub(super) fn delete_op(model: &Model, node: &Node) -> R<Op> {
     Ok(match node {
         // The configured administrator stays (as the reference server's
@@ -698,6 +807,12 @@ pub(super) fn delete_op(model: &Model, node: &Node) -> R<Op> {
         }
         Node::Dimension(d) => Op::DeleteDimension { name: d.name().into() },
         Node::Hierarchy(d, h) => Op::DeleteHierarchy { dimension: d.name().into(), name: h.clone() },
+        // An element of a dimension's attribute dimension is the attribute:
+        // deleting it there deletes the attribute, as on the reference server.
+        Node::Element(d, _, id) if attributes_of(d.name()).is_some() => Op::DeleteAttribute {
+            dimension: attributes_of(d.name()).unwrap_or_default().into(),
+            name: d.element_name(*id).into(),
+        },
         Node::Element(d, h, id) => {
             Op::DeleteElement { dimension: d.name().into(), hierarchy: h.to_string(), name: d.element_name(*id).into() }
         }
@@ -871,6 +986,17 @@ pub(super) fn patch_ops(
                     }
                     "Name" if v.as_str() == Some(c.name()) => {}
                     "@odata.etag" | "@odata.context" => {}
+                    // (The cube's own dimensions, in its order, sent back
+                    // with a change of its rules: a cube's dimensions are
+                    // not changed.)
+                    "Dimensions@odata.bind" => {
+                        let given = cube_dimension_binds(v)?;
+                        let same = given.len() == c.dimensions().len()
+                            && given.iter().zip(c.dimensions()).all(|(g, d)| NameKey::new(g) == NameKey::new(d));
+                        if !same {
+                            return Err(bad_request("A cube's dimensions cannot be changed."));
+                        }
+                    }
                     other => return Err(bad_request(format!("Cube PATCH does not support '{other}'"))),
                 }
             }

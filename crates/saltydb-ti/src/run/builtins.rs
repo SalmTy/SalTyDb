@@ -487,7 +487,8 @@ impl<'db> Run<'db, '_> {
             | Builtin::DimensionElementComponentAddDirect
             | Builtin::DimensionElementComponentDelete
             | Builtin::DimensionElementComponentDeleteDirect
-            | Builtin::DimensionDeleteAllElements => self.dimension_change(f, spec.op, "", &a[1..], &s(0)),
+            | Builtin::DimensionDeleteAllElements
+            | Builtin::DimensionDeleteElements => self.dimension_change(f, spec.op, "", &a[1..], &s(0)),
             Builtin::HierarchyElementInsert
             | Builtin::HierarchyElementInsertDirect
             | Builtin::HierarchyElementDelete
@@ -496,7 +497,8 @@ impl<'db> Run<'db, '_> {
             | Builtin::HierarchyElementComponentAddDirect
             | Builtin::HierarchyElementComponentDelete
             | Builtin::HierarchyElementComponentDeleteDirect
-            | Builtin::HierarchyDeleteAllElements => {
+            | Builtin::HierarchyDeleteAllElements
+            | Builtin::HierarchyDeleteElements => {
                 let hier = s(1);
                 self.dimension_change(f, spec.op, &hier, &a[2..], &s(0))
             }

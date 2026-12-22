@@ -585,6 +585,23 @@ impl<'db> Run<'db, '_> {
                     Op::DeleteEdge { dimension: d.name().to_string(), hierarchy: hname, parent: s(0), child: s(1) };
                 (direct, vec![op])
             }
+            // The elements a subset of the hierarchy lists (a dynamic one:
+            // those it gives now), deleted as each would be by name.
+            DimensionDeleteElements | HierarchyDeleteElements => {
+                let Some(sub) = h.subset(&s(0)) else {
+                    return minor(super::no_subset(&s(0), &d, h));
+                };
+                let ops = super::subset_elements(&model, &d, sub)
+                    .into_iter()
+                    .filter_map(|name| d.lookup_in(h, &name).ok())
+                    .map(|id| Op::DetachElement {
+                        dimension: d.name().to_string(),
+                        hierarchy: hname.clone(),
+                        name: d.element_name(id).to_string(),
+                    })
+                    .collect();
+                (false, ops)
+            }
             _ => {
                 let ops = h
                     .members()

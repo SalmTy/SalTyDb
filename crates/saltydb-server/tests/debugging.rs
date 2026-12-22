@@ -1258,3 +1258,37 @@ fn a_run_ended_without_a_command_keeps_its_error_log() {
     assert_eq!((c.status(), c.result()), ("Complete", "Aborted"));
     s.assert_clean(Some("Ledger"));
 }
+
+/// Breakpoints posted as a list, as a scripting client sends them, are all
+/// added and each is hit; a list with an id that is taken, or one twice,
+/// or an entry that is no breakpoint, adds none of it.
+#[test]
+fn breakpoints_are_posted_as_a_list() {
+    let s = serve_with(600, 30);
+    model(&s);
+    s.process("Steps", json!({ "PrologProcedure": "a = 1;\nb = 2;\nc = 3;\nd = 4;\n" }));
+    let mut c = s.debug("Steps", json!([]));
+    let (status, v) = c.breakpoint(json!([line_bp(1, "Steps", "Prolog", 2), line_bp(2, "Steps", "Prolog", 4)]));
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["value"].as_array().map(Vec::len), Some(2), "{v}");
+    assert_eq!((&v["value"][0]["ID"], &v["value"][1]["ID"]), (&json!(1), &json!(2)), "{v}");
+    for (list, expected) in [
+        (json!([line_bp(3, "Steps", "Prolog", 3), line_bp(2, "Steps", "Prolog", 1)]), 409),
+        (json!([line_bp(5, "Steps", "Prolog", 3), line_bp(5, "Steps", "Prolog", 1)]), 409),
+        (json!([line_bp(6, "Steps", "Prolog", 3), { "ID": 7 }]), 400),
+    ] {
+        let (status, v) = c.breakpoint(list);
+        assert_eq!(status, expected, "{v}");
+    }
+    let bps = s.get(&format!("{}/Breakpoints", c.path()));
+    assert_eq!(bps["value"].as_array().unwrap().len(), 2, "{bps}");
+    c.command("Continue");
+    assert_eq!((c.line(), c.current()), (2, Some(1)));
+    c.command("Continue");
+    assert_eq!((c.line(), c.current()), (4, Some(2)));
+    c.command("Continue");
+    assert_eq!((c.status(), c.result()), ("Complete", "CompletedSuccessfully"));
+    // One alone is still an entity.
+    let one = c.add(line_bp(8, "Steps", "Prolog", 1));
+    assert_eq!(one["ID"], json!(8), "{one}");
+}

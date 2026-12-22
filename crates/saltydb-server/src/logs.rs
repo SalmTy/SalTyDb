@@ -144,7 +144,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 "The loggers are the server's: they are set by an operations administrator of its default database.",
             ));
         }
-        return loggers(method, segs, body, prefix);
+        return loggers(method, segs, body, prefix, opts);
     }
     if method != "GET" || segs.len() != 1 {
         return Err(Reply::error(405, "278", format!("This resource does not take {method} requests.")));
@@ -525,11 +525,16 @@ fn logger_json(name: &str) -> Value {
     json!({ "Name": name, "Level": level_name(level) })
 }
 
-fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply> {
+fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str, opts: &QueryOptions) -> R<Reply> {
     match (method, segs) {
         ("GET", [s]) if s.key.is_none() => {
-            let value: Vec<Value> =
-                LOGGERS.iter().chain(SWITCHES.iter().map(|(n, _)| n)).map(|n| logger_json(n)).collect();
+            let all: Vec<Map<String, Value>> = LOGGERS
+                .iter()
+                .chain(SWITCHES.iter().map(|(n, _)| n))
+                .filter_map(|n| logger_json(n).as_object().cloned())
+                .collect();
+            // (Filtered, ordered, paged and selected as any listing.)
+            let value: Vec<Value> = crate::process::query_json(all, opts)?.into_iter().map(Value::Object).collect();
             Ok(Reply::json(200, json!({ "@odata.context": format!("{prefix}$metadata#Loggers"), "value": value })))
         }
         ("GET", [s]) => {

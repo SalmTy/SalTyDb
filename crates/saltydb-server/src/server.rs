@@ -551,6 +551,16 @@ fn json_accepted(headers: &HeaderMap) -> Option<bool> {
     wanted
 }
 
+/// Whether `Accept` asks for JSON in the compact format
+/// (`application/json;<alias>.compact=v0`), as `$format` can.
+fn compact_accepted(headers: &HeaderMap) -> bool {
+    let wanted = format!("{}.compact=v0", crate::compat::SCHEMA_ALIAS);
+    headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|range| {
+        let mut parts = range.split(';').map(|p| p.trim().to_ascii_lowercase().replace(' ', ""));
+        parts.next().as_deref() == Some("application/json") && parts.any(|p| p == wanted)
+    })
+}
+
 /// A header's values as one list.
 fn joined(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
     let values: Vec<&str> = headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
@@ -884,6 +894,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                             if_match: joined(&headers, header::IF_MATCH),
                             if_none_match: joined(&headers, header::IF_NONE_MATCH),
                             plain: json_accepted(&headers) == Some(true),
+                            compact: compact_accepted(&headers),
                             unacceptable: rest::Conditions::unacceptable(
                                 headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok()),
                             ),
@@ -1307,7 +1318,9 @@ impl std::io::Write for ChannelWriter {
 /// A finished request's own response as the answer to fetching its
 /// result: a success is `200 OK` whatever the request's own status was.
 fn fetched(mut resp: Response<AxumBody>) -> Response<AxumBody> {
-    if resp.status().is_success() && resp.status() != StatusCode::NO_CONTENT {
+    // (One without content too: a client that waits for `200` would wait
+    // for ever on the `204` of a delete.)
+    if resp.status().is_success() {
         *resp.status_mut() = StatusCode::OK;
     }
     resp

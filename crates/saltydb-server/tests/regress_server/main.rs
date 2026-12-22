@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 
 mod access;
 mod annotations;
+mod client_calls;
 mod databases;
 mod filters;
 mod model;

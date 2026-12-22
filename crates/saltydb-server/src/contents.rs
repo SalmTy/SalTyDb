@@ -177,7 +177,11 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let ctx = format!("{prefix}$metadata#Contents('{f}')/Contents");
             match (method, rest) {
                 ("GET", []) if c.key.is_none() => {
-                    Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": listing(f) })))
+                    // (Filtered, ordered, paged and selected as any listing.)
+                    let all = listing(f).into_iter().filter_map(|v| v.as_object().cloned()).collect();
+                    let value: Vec<Value> =
+                        crate::process::query_json(all, opts)?.into_iter().map(Value::Object).collect();
+                    Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })))
                 }
                 ("POST", []) if c.key.is_none() => {
                     may_write()?;
@@ -247,6 +251,12 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                                 }
                             }
                             Ok(Reply::no_content())
+                        }
+                        // (There are no folders: what is asked for under an
+                        // entry is not there, and a client that asks whether
+                        // it is takes that for its answer.)
+                        ("GET" | "DELETE", [x, ..]) if x.name.eq_ignore_ascii_case("Contents") => {
+                            Err(not_found(x.key_text().unwrap_or(id), "Entry"))
                         }
                         _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
                     }

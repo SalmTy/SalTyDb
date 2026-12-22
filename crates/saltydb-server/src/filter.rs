@@ -150,6 +150,12 @@ fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
                 }
                 out.push((start, Tok::Str(v)));
             }
+            // A date and time written bare (`2026-03-01T08:00:00Z`), as
+            // clients of the reference server write it: the text of it.
+            c if c.is_ascii_digit() && chars.get(i + 4) == Some(&'-') && instant_at(&chars[i..]).is_some() => {
+                i += instant_at(&chars[i..]).unwrap_or(1);
+                out.push((start, Tok::Str(chars[start..i].iter().collect())));
+            }
             c if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())) => {
                 i += 1;
                 // (An exponent may have a sign: `25e-1`, `1E+6`.)
@@ -441,6 +447,51 @@ impl Parser {
     }
 }
 
+/// How many bytes at the start of `b` are a date and time in UTC,
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]Z`; none if it does not start with one.
+fn instant_len(b: &[u8]) -> Option<usize> {
+    const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd:dd";
+    if b.len() <= SHAPE.len() || b[4] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let fits = SHAPE.iter().zip(b).all(|(s, ch)| match s {
+        b'd' => ch.is_ascii_digit(),
+        other => ch == other,
+    });
+    if !fits {
+        return None;
+    }
+    let mut n = SHAPE.len();
+    if b[n] == b'.' {
+        let digits = b[n + 1..].iter().take_while(|ch| ch.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        n += 1 + digits;
+    }
+    (b.get(n) == Some(&b'Z')).then_some(n + 1)
+}
+
+/// The same of characters (of a filter being read).
+fn instant_at(c: &[char]) -> Option<usize> {
+    let bytes: Vec<u8> = c.iter().take(40).map(|ch| if ch.is_ascii() { *ch as u8 } else { 0 }).collect();
+    instant_len(&bytes)
+}
+
+/// The whole seconds and the fraction's digits of a text that is a date
+/// and time in UTC.
+fn instant(s: &str) -> Option<(&str, &str)> {
+    (instant_len(s.as_bytes()) == Some(s.len())).then(|| (&s[..19], s[19..s.len() - 1].trim_start_matches('.')))
+}
+
+/// Two texts that are both dates and times in UTC, in time order: the
+/// whole seconds, then the fractions as fractions (`...:00.5Z` is after
+/// `...:00Z`, which the order of the texts would not say).
+fn instants(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let ((whole_a, part_a), (whole_b, part_b)) = (instant(a)?, instant(b)?);
+    Some(whole_a.cmp(whole_b).then_with(|| part_a.trim_end_matches('0').cmp(part_b.trim_end_matches('0'))))
+}
+
 pub fn parse(s: &str) -> Result<Expr, String> {
     let mut p = Parser { toks: tokenize(s)?, pos: 0, depth: 0, height: 0 };
     let e = p.or()?;
@@ -669,7 +720,7 @@ fn compare(op: CmpOp, a: &Val, b: &Val) -> bool {
     use std::cmp::Ordering;
     let ord = match (a, b) {
         (Val::Num(x), Val::Num(y)) => x.partial_cmp(y),
-        (Val::Str(x), Val::Str(y)) => Some(x.cmp(y)),
+        (Val::Str(x), Val::Str(y)) => Some(instants(x, y).unwrap_or_else(|| x.cmp(y))),
         (Val::Bool(x), Val::Bool(y)) => Some(x.cmp(y)),
         (Val::Null, Val::Null) => Some(Ordering::Equal),
         _ => None,
@@ -713,6 +764,7 @@ fn arities(name: &str) -> Option<&'static [usize]> {
         "startswith" | "endswith" | "contains" | "substringof" | "indexof" | "concat" => &[2],
         "tolower" | "toupper" | "trim" | "length" => &[1],
         "substring" => &[2, 3],
+        "replace" => &[3],
         _ => return None,
     })
 }
@@ -793,6 +845,15 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
             };
             Val::Str(chars[start..end].iter().collect())
         }
+        // (Every occurrence, as written: the case counts.)
+        "replace" => {
+            arity(3)?;
+            match (s(&a[0]), s(&a[1]), s(&a[2])) {
+                (Some(x), Some(from), Some(to)) if !from.is_empty() => Val::Str(x.replace(from, to)),
+                (Some(x), Some(_), Some(_)) => Val::Str(x.to_string()),
+                _ => Val::Null,
+            }
+        }
         "concat" => {
             arity(2)?;
             match (s(&a[0]), s(&a[1])) {
@@ -808,6 +869,40 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Dates and times in UTC are ordered as times: a fraction of a second
+    /// is after the whole second, however the texts would be ordered.
+    #[test]
+    fn dates_and_times_are_ordered_as_times() {
+        use std::cmp::Ordering::*;
+        for (a, b, expected) in [
+            ("2026-03-01T08:00:00Z", "2026-03-01T08:00:00.5Z", Less),
+            ("2026-03-01T08:00:00.50Z", "2026-03-01T08:00:00.5Z", Equal),
+            ("2026-03-01T08:00:00.000Z", "2026-03-01T08:00:00Z", Equal),
+            ("2026-03-01T08:00:00.123456Z", "2026-03-01T08:00:00.2Z", Less),
+            ("2026-03-01T08:00:01Z", "2026-03-01T08:00:00.999Z", Greater),
+            ("2025-12-31T23:59:59Z", "2026-01-01T00:00:00Z", Less),
+        ] {
+            assert_eq!(instants(a, b), Some(expected), "{a} {b}");
+            let lit = |t: &str| Val::Str(t.to_string());
+            assert_eq!(compare(CmpOp::Lt, &lit(a), &lit(b)), expected == Less, "{a} {b}");
+            assert_eq!(compare(CmpOp::Ge, &lit(a), &lit(b)), expected != Less, "{a} {b}");
+        }
+        // What is not both: the texts.
+        for (a, b) in
+            [("2026-03-01", "2026-03-01T08:00:00Z"), ("abc", "2026-03-01T08:00:00Z"), ("2026-03-01T08:00:00.Z", "x")]
+        {
+            assert_eq!(instants(a, b), None, "{a} {b}");
+        }
+        // Written bare in a filter, it is its text.
+        assert_eq!(
+            parse("TimeStamp ge 2026-03-01T08:00:00.5Z").unwrap(),
+            parse("TimeStamp ge '2026-03-01T08:00:00.5Z'").unwrap()
+        );
+        assert!(parse("TimeStamp ge 2026-03-01T08:00:00").is_err());
+        // (A date alone is none.)
+        assert!(parse("TimeStamp ge 2026-03-01").is_err());
+    }
 
     /// Filters changed at random (`saltydb_core::garbled_text`, the same on
     /// every run) are parsed or refused: none stops the parser, however

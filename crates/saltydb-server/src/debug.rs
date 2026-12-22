@@ -207,6 +207,38 @@ fn breakpoints(s: &Arc<DebugSession>, method: &str, key: &Option<Key>, body: &[u
             let value: Vec<Value> = s.snapshot().breakpoints.iter().map(breakpoint_json).collect();
             Ok(Reply::json(200, json!({ "@odata.context": base, "value": value })))
         }
+        // Several at once, as a list: all are added, or none (one that
+        // cannot be read, or an id taken or given twice).
+        ("POST", None) if body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') => {
+            let list = parse_body(body)?;
+            let given = list.as_array().map(Vec::as_slice).unwrap_or_default();
+            let parsed = given.iter().map(|v| parse_breakpoint(v, None)).collect::<R<Vec<Breakpoint>>>()?;
+            let mut taken: Vec<i32> = s.snapshot().breakpoints.iter().map(|b| b.id).collect();
+            for (v, b) in given.iter().zip(&parsed) {
+                if v.get("ID").is_some_and(|x| !x.is_null()) {
+                    if taken.contains(&b.id) {
+                        return Err(Reply::error(
+                            409,
+                            "278",
+                            format!(
+                                "A breakpoint with ID \"{}\" already exists. Failed to create breakpoint.",
+                                id_of(v)
+                            ),
+                        ));
+                    }
+                    taken.push(b.id);
+                }
+            }
+            let mut value = Vec::with_capacity(parsed.len());
+            for (v, b) in given.iter().zip(parsed) {
+                let added = match v.get("ID").is_some_and(|x| !x.is_null()) {
+                    true => s.add_breakpoint_as_given(b).ok_or_else(|| bad_request("The breakpoint was not added."))?,
+                    false => s.add_breakpoint(b),
+                };
+                value.push(breakpoint_json(&added));
+            }
+            Ok(Reply::json(201, json!({ "@odata.context": base, "value": value })))
+        }
         ("POST", None) => {
             let v = parse_body(body)?;
             let b = parse_breakpoint(&v, None)?;

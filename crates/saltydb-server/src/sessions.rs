@@ -14,9 +14,25 @@ pub fn handles(segs: &[Segment], method: &str) -> bool {
     match segs.first() {
         Some(s) if s.name.eq_ignore_ascii_case("Sessions") => true,
         // The close action on `ActiveSession` stays with the generic resources.
-        Some(s) if s.name.eq_ignore_ascii_case("ActiveSession") => segs.len() == 1 && method == "GET",
+        Some(s) if s.name.eq_ignore_ascii_case("ActiveSession") => {
+            method == "GET" && (segs.len() == 1 || is_threads(segs))
+        }
         _ => false,
     }
+}
+
+/// `<a session>/Threads`.
+fn is_threads(segs: &[Segment]) -> bool {
+    segs.len() == 2 && segs[1].key.is_none() && segs[1].name.eq_ignore_ascii_case("Threads")
+}
+
+/// The threads at work in a session, as a listing.
+fn threads(call: &Call<'_>, s: &SessionInfo, entity: &str) -> R<Reply> {
+    let Call { svc, opts, prefix, .. } = *call;
+    let context = format!("{prefix}$metadata#{entity}/Threads");
+    crate::threads::listing(svc, opts, &context, |t| {
+        t.session == Some(s.number) && s.number != 0 && t.database.eq_ignore_ascii_case(&svc.database)
+    })
 }
 
 pub fn dispatch(call: &Call<'_>) -> R<Reply> {
@@ -28,6 +44,9 @@ pub fn dispatch(call: &Call<'_>) -> R<Reply> {
     if segs[0].name.eq_ignore_ascii_case("ActiveSession") {
         let number = svc.session.as_deref().and_then(|s| sessions.number(s)).unwrap_or(0);
         let info = SessionInfo { number, user: p.user.clone() };
+        if is_threads(segs) {
+            return threads(call, &info, "ActiveSession");
+        }
         let mut m = render(svc, &info, opts)?;
         prepend_context_map(&mut m, format!("{prefix}$metadata#Sessions{}/$entity", context(opts)));
         return Ok(Reply::json(200, Value::Object(m)));
@@ -55,6 +74,7 @@ pub fn dispatch(call: &Call<'_>) -> R<Reply> {
                 .filter(|s| visible(s))
                 .ok_or_else(|| Reply::from(Error::not_found("Session", id.clone())))?;
             match (method, n) {
+                ("GET", 2) if is_threads(segs) => threads(call, &s, &format!("Sessions({})", s.number)),
                 ("GET", 1) => {
                     let mut m = render(svc, &s, opts)?;
                     prepend_context_map(&mut m, format!("{prefix}$metadata#Sessions{}/$entity", context(opts)));

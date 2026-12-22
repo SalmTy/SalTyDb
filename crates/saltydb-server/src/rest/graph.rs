@@ -1070,6 +1070,21 @@ impl Node {
                 })();
                 edge.map(|e| Node::Edge(d.clone(), h.clone(), e)).ok_or_else(|| Error::not_found("Edge", "").into())
             }
+            // An element's edge by the same key (its parent is the element).
+            (Node::Element(d, h, id), "edges", Key::Named(_)) => {
+                let (Some(pn), Some(cn)) = (k.named("ParentName"), k.named("ComponentName")) else {
+                    return Err(Error::not_found("Edge", "").into());
+                };
+                let hh = hier(d, h);
+                let edge = (|| {
+                    let p = d.lookup_in(hh, pn).ok().filter(|p| p == id)?;
+                    let c = d.lookup_in(hh, cn).ok().filter(|c| {
+                        principal().element_allows(model, d.name(), *c, saltydb_core::security::Level::Read)
+                    })?;
+                    hh.children(p).iter().find(|(k, _)| *k == c).map(|&(_, w)| Edge { parent: p, child: c, weight: w })
+                })();
+                edge.map(|e| Node::Edge(d.clone(), h.to_string(), e)).ok_or_else(|| Error::not_found("Edge", "").into())
+            }
             (Node::Hierarchy(d, h), "levels", Key::Single(n)) => {
                 let n: u32 = n
                     .trim()

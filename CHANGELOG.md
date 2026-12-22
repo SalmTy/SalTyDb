@@ -13,12 +13,38 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - `ActiveConfiguration/Administration/DisableSandboxing` (`false`) and `ActiveConfiguration/Modelling/EnableNewHierarchyCreation` (`true`): the two questions clients ask when they connect, answered under the names they ask by, for anyone signed in. They say what the server does and are not settings: a `PATCH` of them is `400`, and the configuration file has no such sections.
 - Tests: `tools/clients/run.mjs` runs client programs against a server it starts for the run (a free port, a temporary folder, one database with a small model, `Server.ReferenceClients` on) and stops it again; the first suite signs in with a scripting client's library, reads the version, the user and the lists of cubes and dimensions, and signs out. A client that is not on the machine is reported as not run (exit status 77 when nothing ran; `--require` makes it a failure). `tools/clients/record.mjs` is a logging proxy that writes down what a client sends, without credentials. More suites of the same library walk the model (dimensions, hierarchies, elements, edges, attributes, subsets, element security), the cells (reads, writes, spreading, views, rules, sandboxes, data frames) and what runs (processes, chores, users, sessions, files, logs), and execute every set function of its MDX builder; a call the server does not answer as the library needs is marked as an expected failure with the request and the answer, and fails the run once it passes. The client programs are not in the repository. See tools/clients/README.md.
 
+- Processes: `DimensionDeleteElements(dimension, subset)` and `HierarchyDeleteElements(dimension, hierarchy, subset)` delete the elements a subset lists (a dynamic one: those it gives then), as each would be deleted by name. A subset that is not there is a minor error.
+- REST, requests as clients written for the reference server send them (each seen sent by a scripting client's library, and run with it):
+  - `$expand=*` on the result of a process run (`ExecuteWithReturn`, `ExecuteProcessWithReturn`) includes `ErrorLogFile` (null after a clean run), as `$expand=ErrorLogFile` does. A client that reads the field whatever the status took every run for failed.
+  - `$filter` has `replace(text, from, to)`: how such a client finds an object whatever the spaces of its name.
+  - `$count` named alone (`...&$count`) asks for the count, as `$count=true`.
+  - A date and time in UTC written bare in `$filter` (`TimeStamp ge 2026-03-01T08:00:00Z`) is read, and two dates and times are compared as times, to the fraction of a second.
+  - Elements, edges and element attributes are posted as lists (all made, or none).
+  - `PUT .../Subsets('s')/Elements/$ref` replaces a subset's elements by the ones referred to.
+  - An edge is read, changed and deleted under its parent too: `.../Elements('p')/Edges(ParentName='p',ComponentName='c')`.
+  - An attribute is deleted by deleting its element of the dimension's attribute dimension.
+  - `GET Cubes('c')/MeasuresDimension`: the dimension the cube's `MEASURES_DIMENSION` property names, else its last.
+  - `POST Cubes` takes `Rules`; `PATCH Cubes('c')` takes the cube's own `Dimensions@odata.bind` sent back with it (other dimensions are refused: a cube's dimensions are not changed).
+  - The compact format is asked for in `Accept` (as a parameter of `application/json`) as in `$format`; `$format` counts where both are given.
+  - `GET ActiveSession/Threads` and `GET Sessions(n)/Threads`: the running requests of a session, as a listing.
+  - A chore's tasks expand `Chore` and `*` beside `Process`; `Chores('c')/Tasks/$count`; a task is added (`POST .../Tasks`), replaced (`PATCH .../Tasks(n)`) and taken out (`DELETE .../Tasks(n)`).
+  - `DELETE Users('u')/Groups?$id=Groups('g')` takes a user out of one group.
+  - `Loggers`, the documents of `Contents('Blobs')/Contents` and a process's `ErrorLogs` are listings as any: `$filter`, `$orderby`, `$select`, `$top` and `$skip` apply (they were passed over, so a search by name gave everything).
+  - `GET Processes('p')/ErrorLogs('<Timestamp>')/Content`: the text of one error log of a process.
+  - `POST Users('u')/<alias>.Disconnect` ends every session of a user (operations administrators).
+  - `GET Cubes('c')/TimeDimension`: the dimension the cube's `TIME_DIMENSION` property names, or no content (`204`) when it names none of the cube's.
+  - Breakpoints of a debugging run are posted as a list (all added, or none).
+  - What is asked for under a document of `Contents('Blobs')` (a file in a folder: there are no folders) is `404`, not `405`: a client asking whether a file is there takes `404` for its answer.
+  - A subset read with `$select=*,Alias` is answered (a subset's alias is not kept: it reads empty).
+  - `$select=Attributes/NetWeight` finds the attribute `Net Weight` (names are compared without their spaces) and answers under the attribute's own name.
+
 ### Changed
 
 - Rules: the first read of a total under a rule that reads another cell of the same cube (a condition on it, several references) is quicker on cubes of four dimensions or fewer and on small cubes of more: the cells of the source are listed for the target by copying them whole with the target's element put in, not written out one at a time. Measured on first reads: 18 to 31% less for a condition or eight references over 480,000 cells of three dimensions and 96,000 of six; nothing on a product of two figures or on large cubes of many dimensions, which were already listed in place. The idea comes from [pull request 4](https://github.com/SalmTy/SalTyDb/pull/4) (its commit 6cd139e, by [@DarekDan](https://github.com/DarekDan)), written again here; the values carried with the listing and the indexed slots of that commit are not taken (wrong totals in two cases and more memory held for the first; no gain alone for the second).
 
 ### Fixed
 
+- REST: the result of an asynchronous request that succeeded without content (a `DELETE`, `204`) is fetched with `200` when the client accepts JSON, as the documentation said and as any other success is. It was `204`, which a client waiting for `200` or `201` polled for ever.
 - Rules: a reference that names a dimension twice (`['base', 'units']`, the last is read) over a large cube gave a wrong total: the element's place was put into the listing once for each naming, so another element was listed, or the next dimension's. The place is put in once.
 - Rules: the same reference, where the listing is made from merged runs, takes the dimension's elements once, not once for each naming.
 

@@ -311,11 +311,26 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
                                 || dimension
                                     .is_none_or(|d| d.attribute(p).is_some() || p.eq_ignore_ascii_case("Caption"))
                         };
+                        // (An attribute is named as names are compared, its
+                        // spaces left out too: clients written for the reference
+                        // server ask for `Attributes/NetWeight` of "Net Weight".
+                        // It is answered under its own name.)
+                        let same = |n: &str, p: &str| {
+                            if k == "Attributes" {
+                                saltydb_core::NameKey::new(n) == saltydb_core::NameKey::new(p)
+                            } else {
+                                n.eq_ignore_ascii_case(p)
+                            }
+                        };
+                        let own = |p: &str| match dimension.and_then(|d| d.attribute(p)) {
+                            Some(a) if k == "Attributes" => a.name.clone(),
+                            _ => p.to_string(),
+                        };
                         let picked: Map<String, Value> = paths
                             .iter()
-                            .filter_map(|p| match inner.iter().find(|(n, _)| n.eq_ignore_ascii_case(p)) {
+                            .filter_map(|p| match inner.iter().find(|(n, _)| same(n, p)) {
                                 Some((n, v)) => Some((n.clone(), v.clone())),
-                                None if has(p) => Some(((*p).to_string(), Value::Null)),
+                                None if has(p) => Some((own(p), Value::Null)),
                                 None => None,
                             })
                             .collect();
@@ -343,7 +358,14 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
                 }
             }
         }
-        _ => out.extend(full),
+        Some(select) => {
+            out.extend(full);
+            // (Beside `*` too.)
+            if matches!(node, Node::Subset(..)) && select.iter().any(|s| s.eq_ignore_ascii_case("Alias")) {
+                out.insert("Alias".into(), "".into());
+            }
+        }
+        None => out.extend(full),
     }
     for (prop, nested) in expand_items(node, opts)? {
         if let (Node::Tuple(axis, i, _), "Members") = (node, prop) {

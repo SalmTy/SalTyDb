@@ -131,6 +131,7 @@ builtins! {
     DimensionElementComponentDelete "DimensionElementComponentDelete" Fixed(&[S, S, S]) => VOID;
     DimensionElementComponentDeleteDirect "DimensionElementComponentDeleteDirect" Fixed(&[S, S, S]) => VOID;
     DimensionDeleteAllElements "DimensionDeleteAllElements" Fixed(&[S]) => VOID;
+    DimensionDeleteElements "DimensionDeleteElements" Fixed(&[S, S]) => VOID;
     DimensionSortOrder "DimensionSortOrder" Fixed(&[S, S, S, S, S]) => VOID;
     HierarchySortOrder "HierarchySortOrder" Fixed(&[S, S, S, S, S, S]) => VOID;
     // Element information
@@ -218,6 +219,7 @@ builtins! {
     HierarchyElementComponentDelete "HierarchyElementComponentDelete" Fixed(&[S, S, S, S]) => VOID;
     HierarchyElementComponentDeleteDirect "HierarchyElementComponentDeleteDirect" Fixed(&[S, S, S, S]) => VOID;
     HierarchyDeleteAllElements "HierarchyDeleteAllElements" Fixed(&[S, S]) => VOID;
+    HierarchyDeleteElements "HierarchyDeleteElements" Fixed(&[S, S, S]) => VOID;
     HierarchyElementExists "HierarchyElementExists" Fixed(&[S, S, S]) => NUM;
     HierarchySubsetCreate "HierarchySubsetCreate" Optional(&[S, S, S, N], 3) => VOID;
     HierarchySubsetDestroy "HierarchySubsetDestroy" Fixed(&[S, S, S]) => VOID;
@@ -546,10 +548,12 @@ pub fn is_deferred_metadata(op: Builtin) -> bool {
             | Builtin::DimensionElementComponentAdd
             | Builtin::DimensionElementComponentDelete
             | Builtin::DimensionDeleteAllElements
+            | Builtin::DimensionDeleteElements
             | Builtin::HierarchyElementInsert
             | Builtin::HierarchyElementDelete
             | Builtin::HierarchyElementComponentAdd
             | Builtin::HierarchyElementComponentDelete
             | Builtin::HierarchyDeleteAllElements
+            | Builtin::HierarchyDeleteElements
     )
 }

@@ -33,8 +33,8 @@ Service root: `/api/v1/` (default database) or `/{Database}/api/v1/`.
 | `$expand` | Any depth, with nested `$select`, `$expand`, `$top`, `$skip`, `$count` (separated by `;`). `$expand=*` expands all navigation properties. A property expanded twice, and `$expand` given twice among the options of one expansion, add up; of a `$filter`, `$orderby`, `$top` or `$skip` both expansions give, the last one's counts. A system option written in another case (`$FILTER`) is refused there as at the top. |
 | `$format` | `application/json;odata.metadata=none`: no `@odata.etag` and no `@odata.id` (the `@odata.context` stays, as in TM1); the response's `Content-Type` says so. `application/json;tm1.compact=v0`: the [compact format](#compact-format). |
 | `$top`, `$skip` | Yes (a negative `$top` is ignored and a negative `$skip` skips everything, the count still counting, as in TM1). |
-| `$count=true` | Adds `@odata.count`. The `/$count` path segment returns the count as plain text. |
-| `$filter` | `and`, `or`, `not`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`; `startswith`, `endswith`, `contains`, `substringof`, `tolower`, `toupper`, `trim`, `length`, `indexof`, `substring`, `concat`; `add`, `sub`, `mul`, `div` (of two integers, the whole part), `mod` and `-` of any number; paths such as `Attributes/Caption`, also through a single-valued navigation property (`Hierarchy/Name`); lambdas such as `Parents/any(p: p/Name eq 'Q1')`, `Components/any()` and `Components/$count gt 1`. String comparison is case-sensitive; enums compare by number (`Type eq 3`). Comparisons chain left to right, and `not` and `-` bind tighter than a comparison (write `not (Level eq 1)`: `not Level eq 1` is `(not Level) eq 1`). A property, a lambda's navigation property or a function the type does not have (or a function given the wrong number of arguments) is refused whatever the data, also in an expansion's options and in `$orderby`. A `+` in the query is a plus, not a space. Given twice, the first `$filter` counts. Also allowed inside `$expand`. |
+| `$count=true` | Adds `@odata.count`; `$count` named alone (`...&$count`) is the same. The `/$count` path segment returns the count as plain text. |
+| `$filter` | `and`, `or`, `not`, `eq`, `ne`, `gt`, `ge`, `lt`, `le`; `startswith`, `endswith`, `contains`, `substringof`, `tolower`, `toupper`, `trim`, `length`, `indexof`, `substring`, `concat`, `replace` (every occurrence, case-sensitive); `add`, `sub`, `mul`, `div` (of two integers, the whole part), `mod` and `-` of any number; paths such as `Attributes/Caption`, also through a single-valued navigation property (`Hierarchy/Name`); lambdas such as `Parents/any(p: p/Name eq 'Q1')`, `Components/any()` and `Components/$count gt 1`. String comparison is case-sensitive; enums compare by number (`Type eq 3`). A date and time in UTC may be written bare (`TimeStamp ge 2026-03-01T08:00:00Z`, with or without a fraction of a second); two of them are compared as times. Comparisons chain left to right, and `not` and `-` bind tighter than a comparison (write `not (Level eq 1)`: `not Level eq 1` is `(not Level) eq 1`). A property, a lambda's navigation property or a function the type does not have (or a function given the wrong number of arguments) is refused whatever the data, also in an expansion's options and in `$orderby`. A `+` in the query is a plus, not a space. Given twice, the first `$filter` counts. Also allowed inside `$expand`. |
 | `$orderby` | One or more keys (`Level desc,Name`), each any `$filter` value expression with optional `asc`/`desc`. Strings sort ordinally (case-sensitive), nulls first. Applied after `$filter`, before `$skip`/`$top`. Also allowed inside `$expand`. |
 | `$search`, `$apply` | Not yet (rejected with `400`). |
 
@@ -43,7 +43,8 @@ as plain text; `.../Attributes/Region`), and a key may name its property (`Dimen
 
 ### Compact format
 
-`$format=application/json;tm1.compact=v0` returns values without their names, as TM1 does. The
+`$format=application/json;tm1.compact=v0` returns values without their names, as TM1 does; so
+does `Accept: application/json;tm1.compact=v0` where the request has no `$format`. The
 response is `{"@odata.context": ..., "value": ...}`; an entity is the array of its values in
 the order of its properties, an expanded entity or collection an array inside it, and a
 collection response an array of such arrays:
@@ -112,7 +113,7 @@ attributes cannot be defined or set inside a hierarchy body.
 | Request | Description |
 | --- | --- |
 | `GET .../Hierarchies('h')/Elements` | Elements in hierarchy order |
-| `POST .../Hierarchies('h')/Elements` | `{"Name", "Type"}` |
+| `POST .../Hierarchies('h')/Elements` | `{"Name", "Type"}`, or a list of them: all are made or none (`201` with `{"value": [...]}`). The same for `Edges` and `ElementAttributes` |
 | `GET .../Elements('e')` | Lookup by name or alias. Properties: `Name`, `UniqueName`, `Type`, `Level`, `Index` (1-based), `Attributes`. Navigation: `Hierarchy`, `Parents`, `Components`, `Edges` (those above it and below it), `LocalizedAttributes` |
 | `DELETE .../Elements('e')` | Removes the element from the hierarchy; once it exists in no hierarchy, its cube cells are deleted |
 | `POST .../Elements/tm1.subList()` | `{"Keys": ["e1", "e2", ...]}`: those elements in that order (`$select`, `$expand` apply); a name that is not there is a `null` in its place |
@@ -127,7 +128,7 @@ elements belong to one hierarchy.
 | --- | --- |
 | `GET .../Hierarchies('h')/Edges` | `ParentName`, `ComponentName`, `Weight` |
 | `POST .../Hierarchies('h')/Edges` | `{"ParentName", "ComponentName", "Weight"?}`. A cycle or an existing edge is rejected (`400`). A numeric parent becomes a consolidation. |
-| `GET/PATCH/DELETE .../Edges(ParentName='p',ComponentName='c')` | `PATCH` body: `{"Weight": 0.5}`; returns the updated edge. Navigation: `Parent`, `Component` |
+| `GET/PATCH/DELETE .../Edges(ParentName='p',ComponentName='c')` | `PATCH` body: `{"Weight": 0.5}`; returns the updated edge. Navigation: `Parent`, `Component`. The same under the parent: `.../Elements('p')/Edges(ParentName='p',ComponentName='c')` |
 
 ## Element attributes
 
@@ -165,6 +166,7 @@ POST Cubes('}ElementAttributes_Period')/tm1.Update
 | `PATCH .../Subsets('s')` | `Expression` replaces the definition; `Elements@odata.bind` adds to a static subset's elements (as in TM1), to the list as it is when the change lands: elements added at once by others, through any node of a cluster, stay. Answers with the subset |
 | `DELETE .../Subsets('s')` | Deletes the subset |
 | `DELETE .../Subsets('s')/Elements('e')`, `.../Elements('e')/$ref` | Takes the element out of the subset (every time it is listed; `404` when it is not), never out of its dimension. `DELETE .../Subsets('s')/Elements/$ref` takes them all out. Out of a static subset as it is when the change lands: elements added at once by others, through any node of a cluster, stay. A subset of an expression lists its members from then on |
+| `PUT .../Subsets('s')/Elements/$ref` | `[{"@odata.id": "Dimensions('d')/Hierarchies('h')/Elements('e')"}, ...]`: the subset becomes the static list of these elements, in this order (`204`) |
 | `.../Hierarchies('h')/PrivateSubsets` | The same requests for the caller's private subsets |
 
 **Session subsets** belong to one session:
@@ -196,7 +198,10 @@ Cube rules: `PATCH Cubes('c') {"Rules": "..."}`, `POST Cubes('c')/tm1.CheckRules
 | Request | Description |
 | --- | --- |
 | `GET Cubes` | List cubes (including attribute control cubes). Properties: `Name`, `Rules`, `DrillthroughRules`, `LastSchemaUpdate`, `LastDataUpdate`, `Attributes`. Navigation: `Dimensions` |
-| `POST Cubes` | `{"Name": "c", "Dimensions@odata.bind": ["Dimensions('a')", "Dimensions('b')"]}` (two or more dimensions) |
+| `POST Cubes` | `{"Name": "c", "Dimensions@odata.bind": ["Dimensions('a')", "Dimensions('b')"]}` (two or more dimensions), with `"Rules"` if it has any |
+| `PATCH Cubes('c')` | `Rules`, `DrillthroughRules`. `Name` and `Dimensions@odata.bind` are taken when they are the cube's own (a client sending back what it read); other dimensions are `400` |
+| `GET Cubes('c')/MeasuresDimension` | The dimension the measures are in: the one the cube's `MEASURES_DIMENSION` property names, else its last |
+| `GET Cubes('c')/TimeDimension` | The dimension the cube's `TIME_DIMENSION` property names; `204` when it names none |
 | `DELETE Cubes('c')` | Deletes the cube and its data |
 
 ### Drill-through
@@ -487,6 +492,8 @@ may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, co
 | `GET Users`, `GET Users(u)` | `Name`, `FriendlyName`, `Password` (always `null`), `Type` (`Admin`/`User`), `IsActive`, `Enabled`; navigation `Groups` |
 | `POST Users` | `{"Name", "Password", "FriendlyName", "Enabled", "Groups@odata.bind": ["Groups(g)"]}` |
 | `PATCH Users(u)` | Change `Password`, `FriendlyName`, `Enabled`; `Groups@odata.bind` replaces the memberships |
+| `DELETE Users(u)/Groups?$id=Groups(g)` | Takes the user out of that group (`204`; `404` when not in it) |
+| `POST Users(u)/tm1.Disconnect` | Ends every session of the user (`204`); operations administrators only |
 | `DELETE Users(u)` | |
 | `GET Groups`, `GET Groups(g)` | `Name`; navigation `Users` |
 | `POST Groups`, `DELETE Groups(g)` | Built-in groups cannot be deleted |
@@ -505,7 +512,7 @@ Administrators only. `$filter`, `$orderby`, `$top`, `$skip` and `$count` apply.
 | `GET TransactionLogEntries` | The cell changes still in the write-ahead logs (since the last checkpoint), with only what a log record holds: `LSN`, `Shard` (for a shard's log), `TimeStamp` (to the microsecond), `Cube`, `Tuple` (element names), and `NewValue`, or `Increment` for an amount added, and `User`: who made the change (left out for changes made by no user, and for records of releases before 0.9.0-beta.11). `OldValue`, what the cell held before the change, where the write logged it (`Engine.LogOldValues`; writes of one process run to one cell are one change, from the value before the run to the value it left). No transaction log is kept beside the write-ahead log. Pull deltas with `$filter=TimeStamp gt '...'`; a query that would gather more than 1,000,000 entries asks for a narrower `$filter` |
 | `GET AuditLogEntries` | Model changes, sign-ins and sign-outs, programs started by processes, when `Engine.AuditLog` is on (the default): `ID`, `TimeStamp`, `UserName`, `Description`, `ObjectType`, `ObjectName` |
 | `GET MessageLogEntries` | The server's event log: `ID`, `ThreadID` and `SessionID` (0), `Level`, `TimeStamp`, `Logger` (the module), `Message`. The entries of the latest 100,000 lines (an `ID` is the entry's line in the whole log, from 0); older ones are in the log's files |
-| `GET Loggers`, `PATCH Loggers('SalTyDB.Process') {"Level": "Debug"}` | The event log's levels (`Off`, `Fatal`, `Error`, `Warning`, `Info`, `Debug`), changed while the server runs: `SalTyDB` (everything) and `SalTyDB.Server`, `.Process`, `.Chore`, `.Rules`, `.Storage`, `.Cluster`, `.Security`; and the engine's diagnostic switches `SalTyDB.RuleTrace`, `.RuleChain`, `.CacheReport` (`Debug` on, any other level off; see [rules](rules.md)) |
+| `GET Loggers` (`$filter`, `$select`, `$top`, `$skip`), `PATCH Loggers('SalTyDB.Process') {"Level": "Debug"}` | The event log's levels (`Off`, `Fatal`, `Error`, `Warning`, `Info`, `Debug`), changed while the server runs: `SalTyDB` (everything) and `SalTyDB.Server`, `.Process`, `.Chore`, `.Rules`, `.Storage`, `.Cluster`, `.Security`; and the engine's diagnostic switches `SalTyDB.RuleTrace`, `.RuleChain`, `.CacheReport` (`Debug` on, any other level off; see [rules](rules.md)) |
 
 ## File manager
 
@@ -516,6 +523,7 @@ the reference server, so a process reads it as a file.
 | Request | Description |
 | --- | --- |
 | `GET Contents`, `GET Contents('Blobs')?$expand=Contents` | Folders, with their documents: `ID`, `Name`, `Size`, `LastUpdated` |
+| `GET Contents('Blobs')/Contents` | The documents (`$filter`, `$orderby`, `$select`, `$top`, `$skip`) |
 | `POST Contents('Blobs')/Contents` | `{"@odata.type": "#ibm.tm1.api.v1.Document", "ID": "tariffs.csv", "Name": "tariffs.csv"}`: an empty document |
 | `PUT Contents('Blobs')/Contents('id')/Content` | The document's bytes (the request body) |
 | `GET Contents('Blobs')/Contents('id')/Content` | The bytes, `application/octet-stream` |
@@ -533,7 +541,8 @@ the reference server, so a process reads it as a file.
 | `POST Processes('p')/tm1.Execute` | Run, `204` |
 | `POST Processes('p')/tm1.Compile` | The first compile error (`Procedure`, `LineNumber`, `Message`), or an empty list |
 | `POST ExecuteProcessWithReturn`, `POST CompileProcess` | The same for an unsaved definition: `{"Process": {...}, "Parameters": [...]}` |
-| `GET Processes('p')/ErrorLogs` | Timestamps of the process's error logs |
+| `GET Processes('p')/ErrorLogs` | Timestamps of the process's error logs (`$filter`, `$orderby`, `$top`, `$skip`) |
+| `GET Processes('p')/ErrorLogs('<Timestamp>')/Content` | The text of that error log |
 | `GET ErrorLogFiles`, `GET ErrorLogFiles('f')/Content` | Error log files and their text |
 
 * **Data source.** `DataSource` is an open type: `Type` plus the source's properties.
@@ -544,12 +553,13 @@ the reference server, so a process reads it as a file.
 * **Administrator only.** All process requests need administrator rights.
 
 | `GET` / `POST Chores`, `GET` / `PATCH` / `DELETE Chores('c')` | Chores: `Name`, `StartTime`, `DSTSensitive`, `Active`, `ExecutionMode`, `Frequency`, `Tasks` (`Step`, `Process@odata.bind`, `Parameters`); `$expand=Tasks($expand=Process)`. A `PATCH`, `tm1.Activate`, `tm1.Deactivate` and `tm1.SetServerLocalStartTime` change only what they give (tasks given are appended), on the chore as it is when the change lands |
-| `GET Chores('c')/Tasks`, `Chores('c')/Tasks(n)` | A chore's tasks |
+| `GET Chores('c')/Tasks`, `Chores('c')/Tasks(n)`, `Chores('c')/Tasks/$count` | A chore's tasks (`$expand=Process`, `Chore` or `*`) and how many |
+| `POST Chores('c')/Tasks`, `PATCH` / `DELETE Chores('c')/Tasks(n)` | A task put after the others (`{"Process@odata.bind", "Parameters"}`), replaced, or taken out (those after it move up) |
 | `POST Chores('c')/tm1.Execute` / `tm1.Activate` / `tm1.Deactivate` / `tm1.SetServerLocalStartTime` | Run now (`204`, or `500` when a task failed) / schedule / stop scheduling / set the start |
 | `POST Processes('p')/tm1.Debug` | Start a debugging run, paused (`201`, the context) |
 | `GET ProcessDebugContexts`, `GET ProcessDebugContexts('id')` | Contexts: `Status`, `Result`, `$expand=CallStack($expand=Variables,Process)`, `CurrentBreakpoint`, `Breakpoints` |
 | `POST ProcessDebugContexts('id')/tm1.Continue` / `tm1.StepIn` / `tm1.StepOver` / `tm1.StepOut` | Resume until the next pause or the end (`201`, the context) |
-| `GET` / `POST .../Breakpoints`, `GET` / `PATCH` / `DELETE .../Breakpoints(n)` | Line and data breakpoints |
+| `GET` / `POST .../Breakpoints`, `GET` / `PATCH` / `DELETE .../Breakpoints(n)` | Line and data breakpoints; `POST` takes one or a list (all added, or none) |
 
 See [processes.md](processes.md) for the language, data sources, chores, debugging and execution
 semantics.
@@ -567,6 +577,7 @@ semantics.
 | --- | --- |
 | `GET Sessions`, `GET Sessions(n)` | Sessions by number, with `$expand=User`, `Threads` (their running requests). Administrators see every session, other users their own. |
 | `GET ActiveSession` | The caller's session (`ID`, `Context`, `Active`) |
+| `GET ActiveSession/Threads`, `GET Sessions(n)/Threads` | The running requests of the session (`$filter`, `$select`, `$top`, `$skip`) |
 | `POST Sessions(n)/tm1.Close`, `POST ActiveSession/tm1.Close` | End a session |
 
 The session cookie is `SalTyDBSessionToken` (`TM1SessionId` with [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1)) and holds a signed JWT. Session numbers are
