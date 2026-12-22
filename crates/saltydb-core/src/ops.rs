@@ -168,12 +168,17 @@ pub(crate) mod cell_frame {
         out.push(v as u8);
     }
 
+    /// A number as the writers write it: in no more bytes than it needs
+    /// and of 64 bits at most. (One written longer was read as the same
+    /// number, and bits past 64 of a tenth byte were dropped.)
     fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
         let (mut v, mut shift) = (0u64, 0u32);
         loop {
             let b = *buf.get(*pos).ok_or("cell frame truncated")?;
             *pos += 1;
-            if shift >= 64 {
+            // (The tenth byte holds the one bit left of 64; no number
+            // ends in a byte of no bits.)
+            if shift > 63 || (shift == 63 && b > 1) || (b == 0 && shift > 0) {
                 return Err("cell frame: a number too long".into());
             }
             v |= u64::from(b & 0x7f) << shift;
@@ -300,14 +305,84 @@ pub(crate) mod cell_frame {
         write(|| cells.iter().map(|c| (&c.coords[..], val(&c.value))))
     }
 
+    /// What takes the cells of a frame as they are read: each cell's
+    /// coordinates in the frame's order, then each cell's value by its
+    /// place. (The values of a frame come after all its coordinates.)
+    pub(crate) trait Cells {
+        /// Room for `cells` more (no more than the frame's bytes).
+        fn room(&mut self, cells: usize);
+        fn cell(&mut self, coords: Vec<ElementId>);
+        fn value(&mut self, at: usize, value: CellValue);
+    }
+
+    impl Cells for Vec<CellWrite> {
+        fn room(&mut self, cells: usize) {
+            self.reserve_exact(cells);
+        }
+        fn cell(&mut self, coords: Vec<ElementId>) {
+            self.push(CellWrite { coords, value: CellValue::Number(0.0) });
+        }
+        fn value(&mut self, at: usize, value: CellValue) {
+            self[at].value = value;
+        }
+    }
+
     pub(crate) fn decode(buf: &[u8]) -> Result<Vec<CellWrite>, String> {
+        let mut out: Vec<CellWrite> = Vec::new();
+        read::<_, false>(buf, usize::MAX, &mut out)?;
+        Ok(out)
+    }
+
+    /// The cells of a frame that is, byte for byte, the one [`write`]
+    /// makes of them, and of `most` cells at most (a count past that is
+    /// refused before room is made): its arity said once where the cells
+    /// have one, its values in the form the writer takes for them, each
+    /// scaled value the multiple the writer writes. (An image's pieces:
+    /// two frames that read as the same cells are the same bytes.)
+    pub(crate) fn read_exact(buf: &[u8], most: usize, into: &mut impl Cells) -> Result<(), String> {
+        read::<_, true>(buf, most, into)
+    }
+
+    /// The numbers of a frame of numbers alone, read again from where its
+    /// values start (they were read once: none is cut or too long).
+    fn numbers_again(buf: &[u8], mut pos: usize, kind: Values, cells: usize) -> impl Iterator<Item = Option<f64>> + '_ {
+        (0..cells).map(move |_| {
+            Some(match kind {
+                Values::Narrow => {
+                    pos += 4;
+                    f64::from(f32::from_le_bytes(buf[pos - 4..pos].try_into().expect("four bytes")))
+                }
+                Values::Scaled(scale) => {
+                    let z = get_varint(buf, &mut pos).expect("read before");
+                    let i = ((z >> 1) as i64) ^ -((z & 1) as i64);
+                    if scale == 0 {
+                        i as f64
+                    } else {
+                        (i as f64) / POW10[scale as usize]
+                    }
+                }
+                _ => {
+                    pos += 8;
+                    f64::from_le_bytes(buf[pos - 8..pos].try_into().expect("eight bytes"))
+                }
+            })
+        })
+    }
+
+    #[inline]
+    fn read<C: Cells, const EXACT: bool>(buf: &[u8], most: usize, out: &mut C) -> Result<(), String> {
         let short = || "cell frame truncated".to_string();
+        let other = |what: &str| format!("cell frame: {what}, as no writer writes it");
         let mut pos = 0usize;
         if *buf.first().ok_or_else(short)? != FORMAT {
             return Err(format!("cell frame of an unknown format ({})", buf[0]));
         }
         pos += 1;
-        let cells = get_varint(buf, &mut pos)? as usize;
+        let cells = get_varint(buf, &mut pos)?;
+        if cells > most as u64 {
+            return Err("cell frame: more cells than a piece holds".into());
+        }
+        let cells = cells as usize;
         let arity = get_varint(buf, &mut pos)? as usize;
         let kind = match *buf.get(pos).ok_or_else(short)? {
             0 => Values::Mixed,
@@ -328,35 +403,58 @@ pub(crate) mod cell_frame {
         if cells > buf.len() {
             return Err(short());
         }
-        let mut out: Vec<CellWrite> = Vec::with_capacity(cells);
+        out.room(cells);
+        // Whether every cell has the arity of the first.
+        let (mut first, mut same) = (None::<usize>, true);
         for _ in 0..cells {
             let n = if arity == 0 { get_varint(buf, &mut pos)? as usize } else { arity - 1 };
             if n > buf.len() - pos.min(buf.len()) {
                 return Err(short());
             }
+            same &= *first.get_or_insert(n) == n;
             let mut coords = Vec::with_capacity(n);
             for _ in 0..n {
                 let id = get_varint(buf, &mut pos)?;
                 coords.push(ElementId::try_from(id).map_err(|_| "cell frame: an element id too large".to_string())?);
             }
-            out.push(CellWrite { coords, value: CellValue::Number(0.0) });
+            out.cell(coords);
+        }
+        // (The writer says the arity once where the cells have one, and
+        // of no cells says none.)
+        if EXACT && (arity == 0) != (cells == 0 || !same) {
+            return Err(other("the cells' arity said otherwise than they have it"));
         }
         let number = |pos: &mut usize| -> Result<f64, String> {
             let bytes = buf.get(*pos..*pos + 8).ok_or_else(short)?;
             *pos += 8;
             Ok(f64::from_le_bytes(bytes.try_into().expect("eight bytes")))
         };
-        for cell in &mut out {
-            cell.value = if kind == Values::Wide {
+        let values = pos;
+        let mut text = false;
+        for at in 0..cells {
+            let value = if kind == Values::Wide {
                 CellValue::Number(number(&mut pos)?)
             } else if let Values::Scaled(scale) = kind {
                 let z = get_varint(buf, &mut pos)?;
                 let i = ((z >> 1) as i64) ^ -((z & 1) as i64);
-                CellValue::Number(if scale == 0 { i as f64 } else { (i as f64) / POW10[scale as usize] })
+                let n = if scale == 0 { i as f64 } else { (i as f64) / POW10[scale as usize] };
+                // (Two multiples may divide to one number, and the writer
+                // writes none past what `scaled` takes.)
+                if EXACT && scaled(n, scale as usize) != Some(i) {
+                    return Err(other("a scaled value that is not the multiple of its number"));
+                }
+                CellValue::Number(n)
             } else if kind == Values::Narrow {
                 let bytes = buf.get(pos..pos + 4).ok_or_else(short)?;
                 pos += 4;
-                CellValue::Number(f64::from(f32::from_le_bytes(bytes.try_into().expect("four bytes"))))
+                let single = f32::from_le_bytes(bytes.try_into().expect("four bytes"));
+                let n = f64::from(single);
+                // (A signalling not-a-number widens to a quiet one, which
+                // is written back as other bits: the writer writes none.)
+                if EXACT && single.is_nan() && single.to_bits() & 0x0040_0000 == 0 {
+                    return Err(other("a single that reads as another than it is written"));
+                }
+                CellValue::Number(n)
             } else {
                 let kind = *buf.get(pos).ok_or_else(short)?;
                 pos += 1;
@@ -365,19 +463,33 @@ pub(crate) mod cell_frame {
                     1 => {
                         let len = get_varint(buf, &mut pos)? as usize;
                         let end = pos.checked_add(len).filter(|e| *e <= buf.len()).ok_or_else(short)?;
-                        let text =
+                        let t =
                             std::str::from_utf8(&buf[pos..end]).map_err(|_| "cell frame: text that is not UTF-8")?;
                         pos = end;
-                        CellValue::String(text.to_string())
+                        text = true;
+                        CellValue::String(t.to_string())
                     }
                     other => return Err(format!("cell frame: a value of an unknown kind ({other})")),
                 }
             };
+            out.value(at, value);
         }
         if pos != buf.len() {
             return Err("cell frame: bytes after its last cell".into());
         }
-        Ok(out)
+        if EXACT {
+            // The form the writer takes for these values: each with its
+            // kind only where there is text, else the shortest for the
+            // numbers (worked out as the writer does).
+            let written = match kind {
+                Values::Mixed => text,
+                _ => Values::sized(|| numbers_again(buf, values, kind, cells)).0 == kind,
+            };
+            if !written {
+                return Err(other("values in another form than the writer takes for them"));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn serialize<S: serde::Serializer>(cells: &[CellWrite], serializer: S) -> Result<S::Ok, S::Error> {
@@ -1417,6 +1529,102 @@ mod cell_write_tests {
         // A count the bytes cannot hold asks for no memory.
         assert!(cell_frame::decode(&[1, 0xff, 0xff, 0xff, 0xff, 0x0f, 5, 1]).is_err());
         assert!(cell_frame::decode(&[1, 1, 2, 3, 7]).is_err(), "values of a kind not known");
+    }
+
+    /// A frame's numbers are read only as the writers write them, in a
+    /// log's record as in an image's piece: a count, an arity, an id, a
+    /// scaled value or a text's length in more bytes than it needs, or
+    /// with bits past 64, is refused. (It was read as the same number,
+    /// the bits past 64 dropped.) And a frame is read exactly
+    /// (`read_exact`, an image's pieces) only where it is byte for byte
+    /// the frame the writer makes of its cells and of no more cells than
+    /// asked for: the other forms a log's reader takes are refused there.
+    #[test]
+    fn a_cell_frame_is_read_only_as_the_writers_write_its_numbers() {
+        use cell_frame::{decode, encode, read_exact};
+        let cell = |coords: &[u32], value: CellValue| CellWrite { coords: coords.to_vec(), value };
+        let exact = |frame: &[u8], most: usize| {
+            let mut cells: Vec<CellWrite> = Vec::new();
+            read_exact(frame, most, &mut cells).map(|()| cells)
+        };
+        let one = [cell(&[4, 5], CellValue::Number(2.5))];
+        assert_eq!(encode(&one), [1, 1, 3, 3, 1, 4, 5, 50]);
+        let text = [cell(&[5], CellValue::String("t".into()))];
+        assert_eq!(encode(&text), [1, 1, 2, 0, 5, 1, 1, b't']);
+        let longer: [&[u8]; 9] = [
+            &[1, 0x81, 0x00, 3, 3, 1, 4, 5, 50],
+            &[1, 1, 0x83, 0x00, 3, 1, 4, 5, 50],
+            &[1, 1, 3, 3, 1, 0x84, 0x00, 5, 50],
+            &[1, 1, 3, 3, 1, 4, 5, 0xb2, 0x00],
+            &[1, 1, 3, 3, 1, 4, 5, 0xb2, 0x80, 0x00],
+            &[1, 1, 2, 0, 5, 1, 0x81, 0x00, b't'],
+            // (A cell's own arity.)
+            &[1, 1, 0, 3, 0, 0x81, 0x00, 5, 2],
+            // (Ten bytes, the tenth with bits past the 64th; eleven.)
+            &[1, 1, 3, 3, 1, 0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7e, 5, 50],
+            &[1, 1, 3, 3, 1, 0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 5, 50],
+        ];
+        for frame in longer {
+            for e in [decode(frame).unwrap_err(), exact(frame, 9).unwrap_err()] {
+                assert!(e.contains("a number too long"), "{frame:?}: {e}");
+            }
+        }
+        // (A number of all 64 bits is one: here too large for an id.)
+        let most = [1, 1, 2, 3, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 2];
+        assert!(decode(&most).unwrap_err().contains("an element id too large"));
+        // Other forms of a frame: a log's reader takes them, as it did;
+        // read exactly they are refused, each written otherwise.
+        let one_at_5 = [cell(&[5], CellValue::Number(1.0))];
+        assert_eq!(encode(&one_at_5), [1, 1, 2, 3, 0, 5, 2]);
+        let others: [&[u8]; 6] = [
+            &[1, 1, 0, 3, 0, 1, 5, 2],
+            &[1, 1, 2, 3, 1, 5, 20],
+            &[1, 1, 2, 3, 10, 5, 0x80, 0x90, 0xdf, 0xc0, 0x4a],
+            &[1, 1, 2, 2, 5, 0, 0, 0x80, 0x3f],
+            &[1, 1, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f],
+            &[1, 1, 2, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f],
+        ];
+        for frame in others {
+            assert_eq!(decode(frame).unwrap(), one_at_5, "{frame:?}");
+            assert!(exact(frame, 9).unwrap_err().contains("as no writer writes it"), "{frame:?}");
+        }
+        assert!(decode(&[1, 0, 1, 2]).unwrap().is_empty());
+        assert!(exact(&[1, 0, 1, 2], 9).unwrap_err().contains("as no writer writes it"));
+        // Every frame the writer makes is read exactly, as the cells a
+        // log's reader gives: none, numbers of each form, text, cells of
+        // several arities; and of no more cells than asked for.
+        let mut s = 5u64;
+        let mut random = |of: u64| {
+            s = crate::xorshift(s);
+            s % of
+        };
+        let mut samples: Vec<Vec<CellWrite>> = vec![Vec::new(), one.to_vec(), text.to_vec()];
+        for form in 0..6 {
+            let cells = (0..200u32).map(|i| {
+                let value = match form {
+                    0 => CellValue::Number(random(50) as f64),
+                    1 => CellValue::Number(random(100_000) as f64 / 100.0),
+                    2 => CellValue::Number(f64::from(f32::from_bits(random(1 << 32) as u32 & 0x7f7f_ffff))),
+                    3 => CellValue::Number(f64::from_bits(random(u64::MAX))),
+                    4 if i % 7 == 0 => CellValue::String(format!("t{i}")),
+                    4 => CellValue::Number(-0.0),
+                    _ => CellValue::Number([0.0, -0.0, f64::NAN, f64::INFINITY, 1e300, 0.1][i as usize % 6]),
+                };
+                let arity = if form == 5 { i as usize % 4 } else { 3 };
+                cell(&[i, i % 12, random(70_000) as u32][..arity], value)
+            });
+            samples.push(cells.collect());
+        }
+        for cells in &samples {
+            let frame = encode(cells);
+            let bits = |cells: &[CellWrite]| format!("{cells:?}");
+            assert_eq!(bits(&decode(&frame).unwrap()), bits(cells));
+            assert_eq!(bits(&exact(&frame, cells.len()).unwrap()), bits(cells));
+            if !cells.is_empty() {
+                let e = exact(&frame, cells.len() - 1).unwrap_err();
+                assert!(e.contains("more cells than a piece holds"), "{e}");
+            }
+        }
     }
 
     /// A frame is written into one block of the size it takes: no block

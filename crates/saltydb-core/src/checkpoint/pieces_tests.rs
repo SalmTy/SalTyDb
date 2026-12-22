@@ -2,8 +2,11 @@
 //! items and a piece's 65,536; every kind of element, weight and value
 //! read back bit for bit and written again byte for byte; every piece cut
 //! at every byte and changed at every bit; what no writer writes refused
-//! with no room made for it; never larger than the CBOR they replace; a
-//! frame of the earlier form, and a frame's kind changed, refused.
+//! with no room made for it (a piece that is read is byte for byte the
+//! one the writers make of what was read); never larger than the CBOR
+//! they replace; a frame of the earlier form, and a frame's kind changed,
+//! refused; ids past the dimension's elements refused; the room a piece
+//! takes while it is read.
 
 use std::sync::Arc;
 
@@ -351,8 +354,12 @@ fn edges_pieces_no_writer_writes_are_refused() {
     // (The largest id is read: 2 * (2^32 - 1) as its difference from 0.)
     let most = [2u8, 1, 0, 0xfe, 0xff, 0xff, 0xff, 0x1f, 0];
     assert_eq!(edges_back(&most), [(ElementId::MAX, 0, 1.0)]);
-    // (And as it is.)
-    assert_eq!(edges_back(&[2u8, 1, 2, 0xff, 0xff, 0xff, 0xff, 0x0f, 0]), [(ElementId::MAX, 0, 1.0)]);
+    // (And as it is, where that is shorter: back to 0 after it, the
+    // difference is as long again. Alone it is no shorter, and refused.)
+    let plain = [2u8, 2, 2, 0xff, 0xff, 0xff, 0xff, 0x0f, 0, 0, 0];
+    assert_eq!(pieces::edges(&[(ElementId::MAX, 0, 1.0), (0, 0, 1.0)]), plain);
+    assert_eq!(edges_back(&plain), [(ElementId::MAX, 0, 1.0), (0, 0, 1.0)]);
+    assert!(refused(&[2u8, 1, 2, 0xff, 0xff, 0xff, 0xff, 0x0f, 0]).contains("ids in another form"));
 }
 
 /// An edges piece is never larger than the CBOR frame it replaces (the
@@ -475,13 +482,13 @@ fn values_pieces_no_writer_writes_are_refused() {
         (&[3, 0, 1, 0, 0, 2, b'a'], "cut short"),
         (&[3, 0, 1, 0, 0, 1, b'a', b'b'], "bytes after its last item"),
         (&[3, 0, 1, 0, 0, 1, 0xff], "not UTF-8"),
-        (&[3, 0, 1, 1, 0], "cut short"),
+        (&[3, 0, 1, 1, 0], "cell frame truncated"),
         (&[3, 0, 1, 1, 0, 1, 2, 1, 3, 0, 2, 4], "other values than its ids"),
         (&[3, 0, 2, 1, 0, 2, 1, 1, 1, 3, 0, 2], "other values than its ids"),
         (&[3, 0, 1, 1, 0, 1, 1, 2, 3, 0, 9, 2], "other values than its ids"),
         (&[3, 0, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0], "cell frame truncated"),
         (&[3, 0, 1, 1, 0, 9, 1, 1, 3, 0, 2], "unknown format"),
-        (&[3, 0, 1, 1, 0, 1, 0x81, 0x80, 0x04, 1, 3, 0, 2], "counts more than it holds"),
+        (&[3, 0, 1, 1, 0, 1, 0x81, 0x80, 0x04, 1, 3, 0, 2], "more cells than a piece holds"),
     ];
     for (bytes, why) in cases {
         let e = refused(bytes);
@@ -560,7 +567,7 @@ fn sandbox_cells_pieces_read_back_as_written() {
     assert!(cells_back(&out[0]).1 == many);
     let mut over = vec![4u8, 0, 1, 0x81, 0x80, 0x04, 1, 2];
     over.extend(std::iter::repeat_n(0u8, 4 * (MOST + 1)));
-    assert!(refused(&over).contains("counts more than it holds"));
+    assert!(refused(&over).contains("more cells than a piece holds"));
     // What no writer writes: no name, a name past the bytes or not
     // UTF-8, no frame, a frame of an unknown format, cut, or with bytes
     // after its cells.
@@ -568,11 +575,11 @@ fn sandbox_cells_pieces_read_back_as_written() {
         (&[4], "cut short"),
         (&[4, 3, b'C'], "cut short"),
         (&[4, 1, 0xff, 1, 0, 1, 1], "not UTF-8"),
-        (&[4, 1, b'C'], "cut short"),
+        (&[4, 1, b'C'], "cell frame truncated"),
         (&[4, 1, b'C', 2, 0, 1, 1], "unknown format"),
         (&[4, 1, b'C', 1, 1, 2, 1, 5], "cell frame truncated"),
         (&[4, 1, b'C', 1, 1, 2, 3, 0, 5, 2, 0], "bytes after its last cell"),
-        (&[4, 1, b'C', 1], "cut short"),
+        (&[4, 1, b'C', 1], "cell frame truncated"),
     ];
     for (bytes, why) in cases {
         let e = refused(bytes);
@@ -670,12 +677,31 @@ fn reading(buf: &[u8]) -> Result<String> {
     })
 }
 
+/// The piece the writers make of what `buf` reads as (`None`: refused).
+fn written_again(buf: &[u8]) -> Option<Vec<u8>> {
+    Some(match pieces::decode(buf).ok()? {
+        Piece::Dimension(DimensionPiece::Elements(e)) => pieces::elements(&e),
+        Piece::Dimension(DimensionPiece::Edges(e)) => pieces::edges(&e),
+        Piece::Dimension(DimensionPiece::AttrValues(a, v)) => pieces::attr_values(a, &v),
+        Piece::SandboxCells(cube, cells) => {
+            let out = cell_pieces(&cube, &cells);
+            // (Cells of several classes, or none: no one piece.)
+            match out.len() {
+                1 => out.into_iter().next().unwrap(),
+                _ => out.concat(),
+            }
+        }
+        _ => panic!("no packed piece"),
+    })
+}
+
 /// Every piece cut at every byte is refused (each part of it is there in
 /// a piece: none is read with a default), and with any bit of any byte
 /// changed, or any byte put in or taken out, is refused or read as some
-/// piece: never a panic, and never the piece it was (two pieces that
-/// read the same are the same bytes, but for a number written in a longer
-/// form than the writer's).
+/// piece: never a panic, never the piece it was, and never a piece the
+/// writers would write otherwise (what is read, written again, is the
+/// bytes it was read from: two pieces that read the same are the same
+/// bytes). Every byte is given every value as well.
 #[test]
 fn every_piece_cut_or_changed_anywhere_is_refused_or_read() {
     let hook = std::panic::take_hook();
@@ -703,17 +729,280 @@ fn every_piece_cut_or_changed_anywhere_is_refused_or_read() {
                 b.insert(at, put);
                 changed.push(b);
             }
+            for value in 0..=255u8 {
+                let mut b = piece.clone();
+                b[at] = value;
+                if value != piece[at] {
+                    changed.push(b);
+                }
+            }
         }
+        assert_eq!(written_again(piece).as_ref(), Some(piece), "piece {s}");
         for b in changed {
-            match std::panic::catch_unwind(|| reading(&b)) {
+            match std::panic::catch_unwind(|| (reading(&b), written_again(&b))) {
                 Err(_) => wrongs.push(format!("piece {s} as {b:?}: a panic")),
-                Ok(Ok(read)) if read == whole => wrongs.push(format!("piece {s} as {b:?} reads as it did")),
+                Ok((Ok(read), _)) if read == whole => wrongs.push(format!("piece {s} as {b:?} reads as it did")),
+                Ok((Ok(_), again)) if again.as_ref() != Some(&b) => {
+                    wrongs.push(format!("piece {s} as {b:?} is read, and written again as {again:?}"))
+                }
                 _ => {}
             }
         }
     }
     std::panic::set_hook(hook);
     assert!(wrongs.is_empty(), "{}: {:#?}", wrongs.len(), &wrongs[..wrongs.len().min(20)]);
+}
+
+// ----- only as the writers write it -----
+
+/// A piece that reads as what a writer's piece reads as, but is other
+/// bytes, is refused, each for what it is. In a cell frame (a sandbox's
+/// cells, values that are not all text): a number written longer than it
+/// needs (a count, an arity, an id, a scaled value, a text's length) or
+/// with bits past 64; the arity said for each cell where the cells have
+/// one, or once for no cells; numbers each with its kind where none is
+/// text; numbers in eight bytes that four hold, in four or eight that
+/// scaled take fewer, scaled by a larger power than they need, or as a
+/// multiple past what the writer scales. Elements: an owner twice, one
+/// no element names, owners out of the order they are first named in, an
+/// owner not written as a key is. Edges: weights said where each is 1, a
+/// weight under a longer tag than holds it, ids as they are where their
+/// differences are no longer (or the other way about). Values: texts as
+/// a cell frame, cells of no coordinates with an arity each. A sandbox's
+/// cells: none, or of two classes in a piece. (Each was read.)
+#[test]
+fn a_piece_written_otherwise_than_the_writers_write_it_is_refused() {
+    let number = |coords: &[ElementId], n: f64| CellWrite { coords: coords.to_vec(), value: CellValue::Number(n) };
+    let text = |t: &str| AttrValue::Text(t.to_string());
+    // The writer's pieces these are other forms of.
+    let cu = cell_pieces("Cu", &[number(&[4, 5], 2.5)]).remove(0);
+    assert_eq!(cu, [4, 2, b'C', b'u', 1, 1, 3, 3, 1, 4, 5, 50]);
+    assert_eq!(cell_pieces("C", &[number(&[5], 1.0)])[0], [4, 1, b'C', 1, 1, 2, 3, 0, 5, 2]);
+    assert_eq!(pieces::attr_values(0, &[(0, AttrValue::Number(1.0))]), [3, 0, 1, 1, 0, 1, 1, 1, 3, 0, 2]);
+    assert_eq!(pieces::edges(&[(0, 0, 1.0)]), [2, 1, 0, 0, 0]);
+    assert_eq!(pieces::edges(&[(0, 0, 0.5)]), [2, 1, 1, 0, 0, 2, 0, 0, 0x3f]);
+    let owned = pieces::elements(&[entry("x", ElementType::Consolidated, Some("a"), true)]);
+    assert_eq!(owned, [1, 1, 1, 1, b'a', 0x0e, 0, 1, b'x']);
+    let long = "a number too long";
+    let form = "values in another form than the writer takes";
+    let mut cases: Vec<(Vec<u8>, &str)> = vec![
+        // A cell frame's numbers, longer than they need.
+        (vec![4, 2, b'C', b'u', 1, 1, 3, 3, 1, 0x84, 0x00, 5, 50], long),
+        (vec![4, 2, b'C', b'u', 1, 1, 0x83, 0x00, 3, 1, 4, 5, 50], long),
+        (vec![4, 2, b'C', b'u', 1, 0x81, 0x00, 3, 3, 1, 4, 5, 50], long),
+        (
+            vec![4, 2, b'C', b'u', 1, 1, 3, 3, 1, 0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7e, 5, 50],
+            long,
+        ),
+        (vec![4, 1, b'C', 1, 1, 2, 3, 0, 0x85, 0x00, 2], long),
+        (vec![4, 1, b'C', 1, 1, 0x82, 0x00, 3, 0, 5, 2], long),
+        (vec![4, 1, b'C', 1, 1, 2, 3, 0, 5, 0x82, 0x00], long),
+        (vec![3, 0, 1, 1, 0, 1, 1, 1, 3, 0, 0x82, 0x00], long),
+        (vec![4, 1, b'C', 1, 1, 2, 0, 5, 1, 0x81, 0x00, b't'], long),
+        // The arity: for each cell where they have one, once for none.
+        (vec![4, 1, b'C', 1, 1, 0, 3, 0, 1, 5, 2], "arity said otherwise"),
+        (vec![4, 1, b'C', 1, 2, 0, 3, 0, 1, 5, 1, 6, 2, 4], "arity said otherwise"),
+        (vec![4, 1, b'C', 1, 0, 1, 2], "arity said otherwise"),
+        (vec![3, 0, 2, 1, 0, 2, 1, 2, 0, 3, 0, 0, 0, 2, 4], "arity said otherwise"),
+        // The values' form: 1 scaled by 10^10, by 10, with its kind, as
+        // a double, as a single.
+        (vec![4, 0, 1, 1, 1, 3, 10, 0x80, 0x90, 0xdf, 0xc0, 0x4a], form),
+        (vec![4, 1, b'C', 1, 1, 2, 3, 1, 5, 20], form),
+        (vec![4, 1, b'C', 1, 1, 2, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f], form),
+        (vec![4, 1, b'C', 1, 1, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f], form),
+        (vec![4, 1, b'C', 1, 1, 2, 2, 5, 0, 0, 0x80, 0x3f], form),
+        // Elements' owners.
+        (vec![1, 1, 2, 1, b'a', 1, b'a', 0x0e, 1, 1, b'x'], "an owner twice"),
+        (vec![1, 1, 1, 1, b'a', 4, 1, b'x'], "an owner no element names"),
+        (vec![1, 1, 2, 1, b'a', 1, b'b', 0x0e, 0, 1, b'x'], "an owner no element names"),
+        (vec![1, 2, 2, 1, b'a', 1, b'b', 0x0e, 0x0e, 1, 0, 1, 1, b'x', b'y'], "out of the order"),
+        (vec![1, 1, 1, 5, b'B', b'i', b'g', b' ', b'O', 0x0e, 0, 1, b'x'], "not written as a key is"),
+        (vec![1, 1, 1, 1, b'A', 0x0e, 0, 1, b'x'], "not written as a key is"),
+        // Edges: the weights, the ids.
+        (vec![2, 1, 1, 0, 0, 0], "weights where each is 1"),
+        (vec![2, 0, 1], "weights where each is 1"),
+        (vec![2, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f], "a weight in another form"),
+        (vec![2, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0xe0, 0x3f], "a weight in another form"),
+        (vec![2, 1, 1, 0, 0, 3, 0, 0, 0, 0x3f], "a weight in another form"),
+        (vec![2, 1, 1, 0, 0, 2, 0, 0x80, 0x3f], "a weight in another form"),
+        (vec![2, 1, 1, 0, 0, 3, 0, 0, 0x80, 0xbf], "a weight in another form"),
+        (vec![2, 1, 1, 0, 0, 2, 0, 0xc0, 0x7f], "a weight in another form"),
+        (vec![2, 1, 2, 0, 0], "ids in another form"),
+        (vec![2, 1, 4, 0, 0], "ids in another form"),
+        (vec![2, 2, 0, 0xfe, 0xff, 0xff, 0xff, 0x1f, 0xfd, 0xff, 0xff, 0xff, 0x1f, 0, 0], "ids in another form"),
+        // Values: texts as a cell frame; a sandbox's cells: none.
+        (vec![3, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, b'a'], "texts as a cell frame"),
+        (vec![3, 0, 0, 1, 1, 0, 0, 2], "texts as a cell frame"),
+        (vec![4, 1, b'C', 1, 0, 0, 2], "holds no cell"),
+    ];
+    // A scaled value past what the writer scales: 2^53 + 1.
+    let mut past = vec![4, 1, b'C', 1, 1, 2, 3, 0, 5];
+    let mut z = (1u64 << 54) + 2;
+    while z >= 0x80 {
+        past.push(z as u8 | 0x80);
+        z >>= 7;
+    }
+    past.push(z as u8);
+    cases.push((past, "not the multiple of its number"));
+    // A single's signalling not-a-number: it reads as a quiet one, which
+    // is written as other bytes.
+    cases.push((vec![4, 1, b'C', 1, 1, 2, 2, 5, 1, 0, 0x80, 0x7f], "a single that reads as another"));
+    // A sandbox's cells of two classes in a piece (as one frame).
+    for cells in [
+        vec![number(&[1], 0.5), number(&[2], 0.1)],
+        vec![number(&[1], 0.5), CellWrite { coords: vec![2], value: CellValue::String("t".into()) }],
+    ] {
+        let mut piece = vec![4, 1, b'C'];
+        piece.extend(crate::ops::cell_frame::encode(&cells));
+        cases.push((piece, "cells of two classes"));
+    }
+    for (bytes, why) in &cases {
+        let e = refused(bytes);
+        assert!(e.contains(why), "{bytes:?}: {e}");
+    }
+    // Read, for the writers write them so: an owned element that is not
+    // a consolidation, a cube of no name, values of numbers and text, a
+    // sandbox's texts.
+    for piece in [
+        pieces::elements(&[entry("x", ElementType::Numeric, Some("a"), false)]),
+        cell_pieces("", &[number(&[], 0.1)]).remove(0),
+        pieces::attr_values(0, &[(0, text("a")), (1, AttrValue::Number(0.5))]),
+        cell_pieces("C", &[CellWrite { coords: vec![2], value: CellValue::String("t".into()) }]).remove(0),
+        cu,
+        owned,
+    ] {
+        assert_eq!(written_again(&piece), Some(piece));
+    }
+}
+
+/// An owner's name is kept for the life of the process only when its
+/// piece is whole and as a writer writes it: a piece refused for its
+/// owners, its heads or its names leaves the names of none. (They were
+/// kept as they were read, before the rest of the piece was looked at.)
+#[test]
+fn a_refused_elements_piece_keeps_no_owner_s_name() {
+    let kept = crate::name::owner_is_kept;
+    let pieces: [&[u8]; 4] = [
+        // An owner no element names.
+        &[1, 1, 1, 4, b'q', b'z', b'u', b'1', 4, 1, b'x'],
+        // A name that is not UTF-8.
+        &[1, 1, 1, 4, b'q', b'z', b'u', b'2', 0x0e, 0, 1, 0xff],
+        // Bytes after the names.
+        &[1, 1, 1, 4, b'q', b'z', b'u', b'3', 0x0e, 0, 1, b'x', b'y'],
+        // Cut inside a name.
+        &[1, 1, 1, 4, b'q', b'z', b'u', b'4', 0x0e, 0, 2, b'x'],
+    ];
+    for (i, piece) in pieces.into_iter().enumerate() {
+        refused(piece);
+        assert!(!kept(&format!("qzu{}", i + 1)), "piece {i}");
+    }
+    elements_back(&[1, 1, 1, 4, b'q', b'z', b'u', b'5', 0x0e, 0, 1, b'x']);
+    assert!(kept("qzu5"));
+}
+
+// ----- ids past the elements -----
+
+/// An edge whose parent or child, and a value whose element, is past the
+/// dimension's elements is refused (the first id past them, and one far
+/// past), and no room is made for it; the last element's id is read. (A
+/// child of id 20,000,000 in a piece of eight bytes was read, and four
+/// bytes kept for every id up to it: 81 MB.)
+#[test]
+fn ids_past_a_dimension_s_elements_are_refused_and_take_no_room() {
+    let h = model();
+    let frames = frames_of(&image_of_header(&h));
+    let place = |name: &str| frames.iter().position(|(k, b)| frame_piece(*k, b) == name).unwrap();
+    let (edges, values) = (place("Edges"), place("AttrValues"));
+    let with = |at: usize, piece: Vec<u8>| {
+        let mut f = frames.clone();
+        f[at] = (PACKED, piece);
+        image_of(&f)
+    };
+    // (Six elements: ids 0 to 5.)
+    assert_eq!(h.dimensions[0].id_capacity(), 6);
+    let text = AttrValue::Text("Caption".into());
+    let past: [(usize, Vec<u8>, u32); 6] = [
+        (edges, pieces::edges(&[(4, 20_000_000, 1.0)]), 20_000_000),
+        (edges, pieces::edges(&[(4, 6, 1.0)]), 6),
+        (edges, pieces::edges(&[(6, 0, 1.0)]), 6),
+        (edges, pieces::edges(&[(ElementId::MAX, 0, 1.0), (0, 0, 1.0)]), ElementId::MAX),
+        (values, pieces::attr_values(0, &[(6, text.clone())]), 6),
+        (values, pieces::attr_values(0, &[(ElementId::MAX, AttrValue::Number(1.0))]), ElementId::MAX),
+    ];
+    let whole = image_of(&frames);
+    let (read, room) = crate::test_alloc::peak_of(|| decode(&whole[..]).is_ok());
+    assert!(read);
+    for (at, piece, id) in past {
+        let image = with(at, piece);
+        let (e, peak) = crate::test_alloc::peak_of(|| decode(&image[..]).err().map(|e| e.to_string()));
+        let e = e.unwrap_or_else(|| panic!("id {id} read"));
+        assert!(e.contains(&format!("bad element id {id}")), "{e}");
+        assert!(peak <= room + 4096, "id {id}: {peak} bytes held, {room} for the image as written");
+    }
+    for (at, piece) in [
+        (edges, pieces::edges(&[(4, 5, 1.0)])),
+        (edges, pieces::edges(&[(5, 0, 1.0)])),
+        (values, pieces::attr_values(0, &[(5, text)])),
+    ] {
+        decode(&with(at, piece)[..]).unwrap();
+    }
+}
+
+// ----- the room a piece takes while it is read -----
+
+/// Reading a values piece of numbers holds the values and nothing beside
+/// them (32 bytes a value: no list of the cell frame's cells, which was
+/// 48 more, 5.2 MB at once for 65,536 values where format 13's CBOR
+/// frame took 3.1 MB), and no piece takes more room to read than the
+/// CBOR frame of format 13 it replaces took: elements, edges, values of
+/// text and of numbers, a sandbox's cells.
+#[test]
+fn a_piece_takes_no_more_room_to_read_than_its_cbor_did() {
+    let n = MOST as u32;
+    let read = |piece: &[u8]| crate::test_alloc::peak_of(|| pieces::decode(piece).map(|_| ()).unwrap()).1;
+    let was = |was: Was| {
+        let old = cbor(&was);
+        drop(was);
+        crate::test_alloc::peak_of(|| drop(ciborium::from_reader::<Was, _>(&old[..]).unwrap())).1
+    };
+    let cents: Vec<(u32, AttrValue)> =
+        (0..n).map(|i| (i, AttrValue::Number(f64::from(i * 37 % 100_000) / 100.0))).collect();
+    let piece = pieces::attr_values(2, &cents);
+    let (now, before) = (read(&piece), was(Was::Dimension(WasDimension::AttrValues(2, cents))));
+    println!("ROOM\tvalues of numbers\t{before}\t{now}");
+    assert!(now <= MOST * 32 + 1024, "values of numbers: {now} bytes");
+    assert!(now <= before, "values of numbers: {now} bytes, {before} as CBOR");
+    let texts: Vec<(u32, AttrValue)> = (0..n).map(|i| (i, AttrValue::Text(format!("Widget, blue, {i}")))).collect();
+    let piece = pieces::attr_values(2, &texts);
+    let (now, before) = (read(&piece), was(Was::Dimension(WasDimension::AttrValues(2, texts))));
+    println!("ROOM\tvalues of text\t{before}\t{now}");
+    assert!(now <= before, "values of text: {now} bytes, {before} as CBOR");
+    let owner = Owner::of(&NameKey::new("Product"));
+    let entries: Vec<ElementEntry> = (0..n)
+        .map(|i| ElementEntry {
+            name: Arc::from(format!("Widget {i:06}")),
+            etype: if i % 20 == 19 { ElementType::Consolidated } else { ElementType::Numeric },
+            hierarchy: if i % 20 == 19 { owner } else { None },
+            alive: true,
+        })
+        .collect();
+    let piece = pieces::elements(&entries);
+    let (now, before) = (read(&piece), was(Was::Dimension(WasDimension::Elements(entries))));
+    println!("ROOM\telements\t{before}\t{now}");
+    assert!(now <= before, "elements: {now} bytes, {before} as CBOR");
+    let edges: Vec<(u32, u32, f64)> =
+        (0..n).map(|i| (70_000 + i / 20, i, if i % 31 == 0 { 0.35 } else { 1.0 })).collect();
+    let piece = pieces::edges(&edges);
+    let (now, before) = (read(&piece), was(Was::Dimension(WasDimension::Edges(edges))));
+    println!("ROOM\tedges\t{before}\t{now}");
+    assert!(now <= before, "edges: {now} bytes, {before} as CBOR");
+    let cells: Vec<CellWrite> = (0..n)
+        .map(|i| CellWrite { coords: vec![i % 12, i / 12, 3], value: CellValue::Number(f64::from(i % 1000) / 100.0) })
+        .collect();
+    let piece = cell_pieces("Sales plan", &cells).remove(0);
+    let (now, before) = (read(&piece), was(Was::SandboxCells("Sales plan".into(), cells)));
+    println!("ROOM\ta sandbox's cells\t{before}\t{now}");
+    assert!(now <= before, "a sandbox's cells: {now} bytes, {before} as CBOR");
 }
 
 // ----- in an image -----

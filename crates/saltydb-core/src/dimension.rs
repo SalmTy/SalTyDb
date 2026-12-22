@@ -2040,6 +2040,14 @@ impl DimensionBuilder {
 
     pub(crate) fn add(&mut self, piece: DimensionPiece) -> Result<()> {
         let no_hierarchy = || Error::Stored("image: members before their hierarchy".into());
+        // (The elements come before what names them by id. An edge's
+        // child past them was read, and room made for every id up to it:
+        // 81 MB for a piece of eight bytes.)
+        let elements = self.dim.pool.len();
+        let known = |id: ElementId| match (id as usize) < elements {
+            true => Ok(()),
+            false => Err(Error::Stored(format!("image: bad element id {id}"))),
+        };
         match piece {
             DimensionPiece::Start { .. } => return Err(Error::Stored("image: a dimension inside another".into())),
             DimensionPiece::Elements(entries) => {
@@ -2079,6 +2087,8 @@ impl DimensionBuilder {
             DimensionPiece::Edges(edges) => {
                 let h = self.hierarchy.as_mut().ok_or_else(no_hierarchy)?;
                 for (p, c, w) in edges {
+                    known(p)?;
+                    known(c)?;
                     Arc::make_mut(h.children.or_default(p)).push((c, w));
                     h.parents.add(c, p);
                 }
@@ -2089,6 +2099,7 @@ impl DimensionBuilder {
                 let alias = def.kind == AttributeKind::Alias;
                 let map = self.dim.attr_values.get_mut(key).ok_or_else(unknown)?;
                 for (id, v) in values {
+                    known(id)?;
                     if alias {
                         if let AttrValue::Text(t) = &v {
                             self.dim.aliases.insert(NameKey::new(t), id);

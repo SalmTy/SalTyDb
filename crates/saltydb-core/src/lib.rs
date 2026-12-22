@@ -40,6 +40,12 @@ pub mod spread;
 pub mod stored;
 pub(crate) mod striped;
 pub use saltydb_store::store;
+#[cfg(test)]
+pub(crate) mod test_alloc;
+/// (Tests: the bytes a piece of work holds at once, see `test_alloc`.)
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOC: test_alloc::Counting = test_alloc::Counting;
 pub mod ti;
 pub mod time;
 pub use saltydb_store::value;

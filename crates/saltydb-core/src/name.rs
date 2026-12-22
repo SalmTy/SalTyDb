@@ -170,6 +170,12 @@ impl Owner {
     }
 }
 
+/// Whether a name is among the owners' names kept (tests).
+#[cfg(test)]
+pub(crate) fn owner_is_kept(key: &str) -> bool {
+    OWNER_PLACES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.contains_key(key))
+}
+
 impl fmt::Debug for Owner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Owner({:?})", self.as_str())

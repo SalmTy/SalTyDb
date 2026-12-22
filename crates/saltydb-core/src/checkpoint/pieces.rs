@@ -37,9 +37,20 @@
 //! holds 65,536 items at most, as its writers cut them; a count past that,
 //! or past the bytes that follow, is refused before room is made for it,
 //! and so is a piece with bytes left over, an id out of range, a number
-//! written longer than it needs, text that is not UTF-8 or cut inside a
-//! character. Every part is there in every piece: one cut short is
-//! refused, not read with a default.
+//! written longer than it needs (in a cell frame too), text that is not
+//! UTF-8 or cut inside a character. Every part is there in every piece:
+//! one cut short is refused, not read with a default.
+//!
+//! A piece is read only if it is, byte for byte, the piece the writers
+//! here make of what is read from it: two pieces that read the same are
+//! the same bytes. So refused as well are owners no element names, named
+//! twice, out of the order they are first used in or not written as a
+//! key is; edges whose form says weights where each is 1, or ids as they
+//! are where their differences are no longer; a weight under another tag
+//! than the shortest that holds it; values as a cell frame where each is
+//! text; a cell frame whose arity, form of values or scaled value is not
+//! the writer's (`cell_frame::read_exact`); cells of none, or of two of
+//! the classes above in one piece.
 
 use std::sync::Arc;
 
@@ -173,9 +184,10 @@ impl<'a> In<'a> {
     }
 
     /// `n` ids, each written as its difference from the one before it,
-    /// or (`plain`) as it is.
-    fn ids(&mut self, n: usize, plain: bool, mut each: impl FnMut(usize, ElementId)) -> Result<()> {
-        let mut prev = 0i64;
+    /// or (`plain`) as it is. Gives whether the writer writes them as
+    /// they are (`plain_is_shorter`).
+    fn ids(&mut self, n: usize, plain: bool, mut each: impl FnMut(usize, ElementId)) -> Result<bool> {
+        let (mut prev, mut as_plain, mut as_differences) = (0i64, 0usize, 0usize);
         for i in 0..n {
             let z = self.varint()?;
             let id = match plain {
@@ -183,35 +195,49 @@ impl<'a> In<'a> {
                 false => prev.checked_add(((z >> 1) as i64) ^ -((z & 1) as i64)),
             };
             // (No element has an id below 0 or past the largest.)
-            prev = id
+            let id = id
                 .filter(|id| (0..=i64::from(ElementId::MAX)).contains(id))
                 .ok_or_else(|| bad("holds an id out of range"))?;
+            as_plain += varint_len(id as u64);
+            as_differences += varint_len(zigzag(id - prev));
+            prev = id;
             each(i, prev as ElementId);
         }
-        Ok(())
+        Ok(as_plain < as_differences)
     }
 
-    /// `n` lengths, then the texts they cut what is left of the piece into.
-    fn texts(&mut self, n: usize, mut each: impl FnMut(usize, &'a str)) -> Result<()> {
-        let mut lengths = Vec::with_capacity(n);
+    /// `n` lengths, then the texts they cut what is left of the piece
+    /// into: every one checked before the first is given. (The lengths
+    /// are read where they are each time: a list of them was eight bytes
+    /// an item beside the items.)
+    fn texts(&mut self, n: usize) -> Result<impl Iterator<Item = &'a str>> {
+        let (buf, lengths) = (self.buf, self.pos);
         let mut sum = 0usize;
         for _ in 0..n {
-            let len = self.length()?;
-            sum = sum.saturating_add(len);
-            lengths.push(len);
+            sum = sum.saturating_add(self.length()?);
         }
         let bytes = self.rest();
         if sum != bytes.len() {
             return Err(bad(if sum > bytes.len() { "is cut short" } else { "has bytes after its last item" }));
         }
         let text = std::str::from_utf8(bytes).map_err(|_| bad("holds text that is not UTF-8"))?;
-        let mut at = 0usize;
-        for (i, len) in lengths.into_iter().enumerate() {
-            let t = text.get(at..at + len).ok_or_else(|| bad("holds text cut inside a character"))?;
-            at += len;
-            each(i, t);
+        let ends = move || {
+            let mut r = In { buf, pos: lengths };
+            let mut at = 0usize;
+            (0..n).map(move |_| {
+                at += r.varint().expect("read before") as usize;
+                at
+            })
+        };
+        if ends().any(|end| !text.is_char_boundary(end)) {
+            return Err(bad("holds text cut inside a character"));
         }
-        Ok(())
+        let mut start = 0usize;
+        Ok(ends().map(move |end| {
+            let t = &text[start..end];
+            start = end;
+            t
+        }))
     }
 
     fn text(&mut self) -> Result<&'a str> {
@@ -271,12 +297,24 @@ pub(super) fn elements(entries: &[ElementEntry]) -> Vec<u8> {
 fn read_elements(r: &mut In) -> Result<Vec<ElementEntry>> {
     let n = r.count()?;
     let owners = r.count()?;
-    let owners: Vec<Owner> = (0..owners)
-        .map(|_| Owner::of(&NameKey::stored(r.text()?)).ok_or_else(|| bad("names too many hierarchies")))
-        .collect::<Result<_>>()?;
+    // The owners' keys: each once, written as a key is.
+    let mut keys: Vec<&str> = Vec::with_capacity(owners);
+    let mut once: rustc_hash::FxHashSet<&str> = Default::default();
+    for _ in 0..owners {
+        let key = r.text()?;
+        if !once.insert(key) {
+            return Err(bad("holds an owner twice"));
+        }
+        if !crate::name::with_key(key, |k| k == key) {
+            return Err(bad("holds an owner that is not written as a key is"));
+        }
+        keys.push(key);
+    }
     let heads = r.take(n)?;
-    // The owned elements' owners, in order.
-    let mut owned: Vec<Owner> = Vec::new();
+    // The owned elements' owners by their places, in order: an owner's
+    // place is the count of the owners named before it was first.
+    let mut owned: Vec<u32> = Vec::new();
+    let mut named = 0usize;
     for &h in heads {
         if h & 3 == 3 {
             return Err(bad("holds an element of an unknown type"));
@@ -285,14 +323,28 @@ fn read_elements(r: &mut In) -> Result<Vec<ElementEntry>> {
             return Err(bad("holds an element of an unknown kind"));
         }
         if h & OWNED != 0 {
-            let place = usize::try_from(r.varint()?).ok();
-            owned.push(*place.and_then(|p| owners.get(p)).ok_or_else(|| bad("names an owner it does not hold"))?);
+            let place = usize::try_from(r.varint()?).ok().filter(|p| *p < keys.len());
+            let place = place.ok_or_else(|| bad("names an owner it does not hold"))?;
+            if place > named {
+                return Err(bad("holds its owners out of the order they are named in"));
+            }
+            named += usize::from(place == named);
+            owned.push(place as u32);
         }
     }
+    if named != keys.len() {
+        return Err(bad("holds an owner no element names"));
+    }
+    let names = r.texts(n)?;
+    // (The piece is whole and as a writer writes it: only now are its
+    // owners' names kept, for the life of the process.)
+    let owners: Vec<Owner> = keys
+        .iter()
+        .map(|key| Owner::of(&NameKey::stored(key)).ok_or_else(|| bad("names too many hierarchies")))
+        .collect::<Result<_>>()?;
     let mut owned = owned.into_iter();
     let mut out: Vec<ElementEntry> = Vec::with_capacity(n);
-    r.texts(n, |i, name| {
-        let h = heads[i];
+    for (name, &h) in names.zip(heads) {
         out.push(ElementEntry {
             name: Arc::from(name),
             etype: match h & 3 {
@@ -300,31 +352,40 @@ fn read_elements(r: &mut In) -> Result<Vec<ElementEntry>> {
                 1 => ElementType::String,
                 _ => ElementType::Consolidated,
             },
-            hierarchy: if h & OWNED != 0 { owned.next() } else { None },
+            hierarchy: if h & OWNED != 0 { owned.next().map(|place| owners[place as usize]) } else { None },
             alive: h & ALIVE != 0,
         })
-    })?;
+    }
     Ok(out)
 }
 
 // ----- edges -----
 
-fn put_weight(out: &mut Vec<u8>, w: f64) {
+/// The tag a weight is written under: the shortest form that holds it.
+fn weight_tag(w: f64) -> u8 {
     let narrow = w as f32;
     if w.to_bits() == 1f64.to_bits() {
-        out.push(0);
+        0
     } else if w.to_bits() == (-1f64).to_bits() {
-        out.push(1);
+        1
     } else if w.is_nan() || f64::from(narrow).to_bits() != w.to_bits() {
         // (Every bit of it: a weight that is not a number as well.)
-        out.push(4);
-        out.extend_from_slice(&w.to_bits().to_le_bytes());
+        4
     } else if narrow.to_bits() & 0xff == 0 {
-        out.push(2);
-        out.extend_from_slice(&narrow.to_bits().to_le_bytes()[1..]);
+        2
     } else {
-        out.push(3);
-        out.extend_from_slice(&narrow.to_bits().to_le_bytes());
+        3
+    }
+}
+
+fn put_weight(out: &mut Vec<u8>, w: f64) {
+    let tag = weight_tag(w);
+    out.push(tag);
+    match tag {
+        0 | 1 => {}
+        2 => out.extend_from_slice(&(w as f32).to_bits().to_le_bytes()[1..]),
+        3 => out.extend_from_slice(&(w as f32).to_bits().to_le_bytes()),
+        _ => out.extend_from_slice(&w.to_bits().to_le_bytes()),
     }
 }
 
@@ -359,11 +420,17 @@ fn read_edges(r: &mut In) -> Result<Vec<(ElementId, ElementId, f64)>> {
         return Err(bad("holds edges of an unknown form"));
     }
     let mut out = vec![(0, 0, 1.0); n];
-    r.ids(n, form & PARENTS_PLAIN != 0, |i, id| out[i].0 = id)?;
-    r.ids(n, form & CHILDREN_PLAIN != 0, |i, id| out[i].1 = id)?;
+    // (Each column in the form the writer takes for its ids.)
+    if r.ids(n, form & PARENTS_PLAIN != 0, |i, id| out[i].0 = id)? != (form & PARENTS_PLAIN != 0)
+        || r.ids(n, form & CHILDREN_PLAIN != 0, |i, id| out[i].1 = id)? != (form & CHILDREN_PLAIN != 0)
+    {
+        return Err(bad("holds ids in another form than the writer takes for them"));
+    }
     if form & WEIGHTS != 0 {
+        let mut unit = true;
         for e in &mut out {
-            e.2 = match r.u8()? {
+            let tag = r.u8()?;
+            e.2 = match tag {
                 0 => 1.0,
                 1 => -1.0,
                 2 => {
@@ -374,6 +441,13 @@ fn read_edges(r: &mut In) -> Result<Vec<(ElementId, ElementId, f64)>> {
                 4 => f64::from_bits(u64::from_le_bytes(r.take(8)?.try_into().expect("eight bytes"))),
                 _ => return Err(bad("holds a weight of an unknown kind")),
             };
+            if weight_tag(e.2) != tag {
+                return Err(bad("holds a weight in another form than the shortest that holds it"));
+            }
+            unit &= tag == 0;
+        }
+        if unit {
+            return Err(bad("holds weights where each is 1"));
         }
     }
     Ok(out)
@@ -420,14 +494,45 @@ pub(super) fn attr_values(attribute: u32, values: &[(ElementId, AttrValue)]) -> 
     out
 }
 
-/// The cells of a cell frame that holds a piece's worth at most.
-fn cells_of(frame: &[u8]) -> Result<Vec<CellWrite>> {
-    // (The frame's count, before room is made for its cells.)
-    let mut head = In { buf: frame, pos: 1.min(frame.len()) };
-    if head.varint()? > MOST as u64 {
-        return Err(bad("counts more than it holds"));
+/// A piece's cell frame as its cells are taken: exactly the writer's
+/// (`cell_frame::read_exact`), of a piece's worth at most.
+fn frame_into(frame: &[u8], into: &mut impl cell_frame::Cells) -> Result<()> {
+    cell_frame::read_exact(frame, MOST, into).map_err(|e| bad(&format!("holds a {e}")))
+}
+
+/// The values of a values piece as its cell frame gives them: each into
+/// its place beside its id, no list of cells made of them between. (The
+/// list was 48 bytes a value beside the 32 of the values themselves.)
+struct ValuesInto<'a> {
+    out: &'a mut [(ElementId, AttrValue)],
+    cells: usize,
+    /// Whether a cell has coordinates (none does).
+    coords: bool,
+    /// Whether a value is a number (of texts alone the writer makes no
+    /// cell frame).
+    number: bool,
+}
+
+impl cell_frame::Cells for ValuesInto<'_> {
+    fn room(&mut self, _: usize) {}
+
+    fn cell(&mut self, coords: Vec<ElementId>) {
+        self.cells += 1;
+        self.coords |= !coords.is_empty();
     }
-    cell_frame::decode(frame).map_err(|e| bad(&format!("holds a {e}")))
+
+    fn value(&mut self, at: usize, value: CellValue) {
+        let value = match value {
+            CellValue::Number(n) => {
+                self.number = true;
+                AttrValue::Number(n)
+            }
+            CellValue::String(t) => AttrValue::Text(t),
+        };
+        if let Some(slot) = self.out.get_mut(at) {
+            slot.1 = value;
+        }
+    }
 }
 
 fn read_attr_values(r: &mut In) -> Result<(u32, Vec<(ElementId, AttrValue)>)> {
@@ -437,17 +542,19 @@ fn read_attr_values(r: &mut In) -> Result<(u32, Vec<(ElementId, AttrValue)>)> {
     let mut out: Vec<(ElementId, AttrValue)> = Vec::with_capacity(n);
     r.ids(n, false, |_, id| out.push((id, AttrValue::Number(0.0))))?;
     match kind {
-        0 => r.texts(n, |i, t| out[i].1 = AttrValue::Text(t.to_string()))?,
+        0 => {
+            for (slot, t) in out.iter_mut().zip(r.texts(n)?) {
+                slot.1 = AttrValue::Text(t.to_string());
+            }
+        }
         1 => {
-            let cells = cells_of(r.rest())?;
-            if cells.len() != n || cells.iter().any(|c| !c.coords.is_empty()) {
+            let mut into = ValuesInto { out: &mut out, cells: 0, coords: false, number: false };
+            frame_into(r.rest(), &mut into)?;
+            if into.cells != n || into.coords {
                 return Err(bad("holds other values than its ids"));
             }
-            for (slot, c) in out.iter_mut().zip(cells) {
-                slot.1 = match c.value {
-                    CellValue::Number(n) => AttrValue::Number(n),
-                    CellValue::String(t) => AttrValue::Text(t),
-                };
+            if !into.number {
+                return Err(bad("holds texts as a cell frame"));
             }
         }
         _ => return Err(bad("holds values of an unknown kind")),
@@ -504,7 +611,14 @@ pub(super) fn decode(buf: &[u8]) -> Result<Piece> {
         }
         CELLS => {
             let cube = r.text()?.to_string();
-            Piece::SandboxCells(cube, cells_of(r.rest())?)
+            let mut cells: Vec<CellWrite> = Vec::new();
+            frame_into(r.rest(), &mut cells)?;
+            // (The writer makes a piece of each class of cells there is.)
+            let of = cells.first().map(|c| class(&c.value)).ok_or_else(|| bad("holds no cell"))?;
+            if cells.iter().any(|c| class(&c.value) != of) {
+                return Err(bad("holds cells of two classes"));
+            }
+            Piece::SandboxCells(cube, cells)
         }
         other => return Err(bad(&format!("of an unknown kind ({other})"))),
     };
