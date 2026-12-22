@@ -1516,7 +1516,9 @@ fn results_hold_the_answers_given_at_once() {
         // (Read again: the same bytes.)
         assert_eq!(call(&s, "GET", &at, &[], None).body, message.body, "{what}");
         let as_json = finish(&s, &at, &[JSON]);
-        let expected = if (200..300).contains(&now.status) && now.status != 204 { 200 } else { now.status };
+        // (A success is fetched with 200 whatever its own status was, one without content too:
+        // a client that polls for 200 would wait for ever on 204.)
+        let expected = if (200..300).contains(&now.status) { 200 } else { now.status };
         assert_eq!(as_json.status, expected, "{what}: as JSON");
         assert_eq!(as_json.body, now.body, "{what}: as JSON");
         if now.status != 204 {

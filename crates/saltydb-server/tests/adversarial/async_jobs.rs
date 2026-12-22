@@ -1663,7 +1663,8 @@ fn jobs_that_change_the_same_cell_are_each_counted() {
         .map(|i| later(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &[], &update("b", "v", 100 + i)))
         .collect();
     for job in &jobs {
-        assert_eq!(json_result(&s, job, &[]).status, 204);
+        // (Fetched with 200, as every success is: the write itself answered 204.)
+        assert_eq!(json_result(&s, job, &[]).status, 200);
     }
     let b = num(&s, "b", "v");
     assert!((100.0..130.0).contains(&b), "{b}");
@@ -1760,7 +1761,7 @@ fn jobs_are_each_databases_own() {
 fn a_finished_job_over_a_restart() {
     let s = small_server();
     let job = later(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &[], &update("a", "v", 5));
-    assert_eq!(json_result(&s, &job, &[]).status, 204);
+    assert_eq!(json_result(&s, &job, &[]).status, 200);
     let id = job.rsplit('/').next().unwrap().to_string();
     let s = within(60, "the restart", move || s.restart());
     assert_eq!(cell(&s, "a", "v"), json!(5));
