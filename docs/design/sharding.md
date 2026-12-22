@@ -313,7 +313,9 @@ beside its cells.
 
 What CBOR itself allows is not narrowed: a tag before an item, and a byte string's length in
 more bytes than it needs, are read as the library reads them, in a column as in every other
-part of a message.
+part of a message. So is a byte string sent in segments of no told length where a piece may be
+longer than four kilobytes (a piece of a page's cells, a result's flags); a piece of numbers
+sent so is refused.
 
 **How much room an answer gets.** A column makes room as its pieces arrive, and by its count
 alone no more than a megabyte. Where the node asking knows how many cells it asked for, the
