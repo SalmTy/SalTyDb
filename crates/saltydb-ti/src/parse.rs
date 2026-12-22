@@ -223,7 +223,7 @@ struct Token {
 
 const SYMBOLS: &[&str] = &[
     "@<>", "@<=", "@>=", "<>", "<=", ">=", "@=", "@<", "@>", "+", "-", "*", "/", "\\", "^", "|", "(", ")", ",", ";",
-    "=", "<", ">", "&", "%", "~",
+    "=", "<", ">", "&", "%", "~", ":",
 ];
 
 fn lex(src: &str) -> Result<Vec<Token>, (u32, usize, String)> {
@@ -736,7 +736,7 @@ impl Parser<'_> {
                 "%" => (1, 2),
                 "&" => (2, 3),
                 "=" | "<>" | "<" | ">" | "<=" | ">=" | "@=" | "@<>" | "@<" | "@>" | "@<=" | "@>=" => (4, 5),
-                "|" => (5, 6),
+                "|" | ":" => (5, 6),
                 "+" | "-" => (6, 7),
                 "*" | "/" | "\\" => (7, 8),
                 // (To the left, as the others: 2^3^2 is 64.)
@@ -771,6 +771,12 @@ impl Parser<'_> {
             ("%" | "&", _, _) => return self.error_at(op_pos, "logical expression"),
             ("|", Str(a), Str(b)) => Str(Expr::Concat(Box::new(a), Box::new(b))),
             ("|", _, _) => return self.error_at(op_pos, "invalid string expression"),
+            // `hierarchy:element` written of two values: the two with the
+            // colon between them, as the name is written in one text.
+            (":", Str(a), Str(b)) => {
+                Str(Expr::Concat(Box::new(Expr::Concat(Box::new(a), Box::new(Expr::Str(":".into())))), Box::new(b)))
+            }
+            (":", _, _) => return self.error_at(op_pos, "invalid string expression"),
             (cmp, Num(a), Num(b)) if !cmp.starts_with('@') && cmp_op(cmp).is_some() => {
                 Logic(Cond::Num(cmp_op(cmp).expect("comparison"), a, b))
             }
@@ -911,6 +917,7 @@ impl ArgSpec {
         match self {
             ArgSpec::Fixed(tys) => tys.get(i).copied(),
             ArgSpec::Optional(tys, _) => tys.get(i).copied(),
+            ArgSpec::OptionalAnyFrom(tys, _, from) => tys.get(i).copied().filter(|_| i < *from),
             ArgSpec::Variadic(fixed, rest) => fixed.get(i).copied().or(*rest),
             ArgSpec::Pairs(fixed) => match fixed.get(i) {
                 Some(t) => Some(*t),
@@ -925,7 +932,7 @@ impl ArgSpec {
     pub fn arity(&self) -> (usize, Option<usize>) {
         match self {
             ArgSpec::Fixed(tys) => (tys.len(), Some(tys.len())),
-            ArgSpec::Optional(tys, min) => (*min, Some(tys.len())),
+            ArgSpec::Optional(tys, min) | ArgSpec::OptionalAnyFrom(tys, min, _) => (*min, Some(tys.len())),
             ArgSpec::Variadic(fixed, _) => (fixed.len(), None),
             ArgSpec::Pairs(fixed) => (fixed.len(), None),
         }

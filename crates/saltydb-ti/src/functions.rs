@@ -16,6 +16,10 @@ pub enum ArgSpec {
     Fixed(&'static [Ty]),
     /// The listed arguments, the first `min` of them required.
     Optional(&'static [Ty], usize),
+    /// As `Optional`, but the arguments from the given place on are of any
+    /// type (an attribute's language and the flag after it: a number is
+    /// written in the place of either).
+    OptionalAnyFrom(&'static [Ty], usize, usize),
     /// Fixed arguments, then any number of arguments of one type
     /// (`None`: any type).
     Variadic(&'static [Ty], Option<Ty>),
@@ -42,7 +46,7 @@ macro_rules! builtins {
     };
 }
 
-use ArgSpec::{Fixed, Optional, Pairs, Variadic};
+use ArgSpec::{Fixed, Optional, OptionalAnyFrom, Pairs, Variadic};
 const N: Ty = Ty::Num;
 const S: Ty = Ty::Str;
 const NUM: Option<Ty> = Some(Ty::Num);
@@ -138,6 +142,7 @@ builtins! {
     Dimix "DIMIX" Fixed(&[S, S]) => NUM;
     Dimnm "DIMNM" Fixed(&[S, N]) => STR;
     Dimsiz "DIMSIZ" Fixed(&[S]) => NUM;
+    Dnlev "DNLEV" Fixed(&[S]) => NUM;
     Dtype "DTYPE" Fixed(&[S, S]) => STR;
     Ellev "ELLEV" Fixed(&[S, S]) => NUM;
     Elpar "ELPAR" Fixed(&[S, S, N]) => STR;
@@ -153,8 +158,8 @@ builtins! {
     Attrs "ATTRS" Fixed(&[S, S, S]) => STR;
     Attrn "ATTRN" Fixed(&[S, S, S]) => NUM;
     // (value, dimension, element, attribute[, language])
-    AttrPutS "AttrPutS" Optional(&[S, S, S, S, S], 4) => VOID;
-    AttrPutN "AttrPutN" Optional(&[N, S, S, S, S], 4) => VOID;
+    AttrPutS "AttrPutS" OptionalAnyFrom(&[S, S, S, S, S, N], 4, 4) => VOID;
+    AttrPutN "AttrPutN" OptionalAnyFrom(&[N, S, S, S, S, N], 4, 4) => VOID;
     // Localized values (dimension, [hierarchy,] element, attribute, language)
     AttrSl "AttrSL" Fixed(&[S, S, S, S]) => STR;
     AttrNl "AttrNL" Fixed(&[S, S, S, S]) => NUM;
@@ -177,7 +182,7 @@ builtins! {
     SubsetGetElementName "SubsetGetElementName" Fixed(&[S, S, N]) => STR;
     SubsetElementExists "SubsetElementExists" Fixed(&[S, S, S]) => NUM;
     SubsetElementGetIndex "SubsetElementGetIndex" Fixed(&[S, S, S, N]) => NUM;
-    SubsetIsAllSet "SubsetIsAllSet" Fixed(&[S, S, N]) => VOID;
+    SubsetIsAllSet "SubsetIsAllSet" Fixed(&[S, S, N]) => NUM;
     SubsetMdxGet "SubsetMDXGet" Fixed(&[S, S]) => STR;
     // Display settings of a subset, which holds none here.
     SubsetAliasSet "SubsetAliasSet" Fixed(&[S, S, S]) => VOID;
@@ -232,7 +237,7 @@ builtins! {
     HierarchySubsetDeleteAllElements "HierarchySubsetDeleteAllElements" Fixed(&[S, S, S]) => VOID;
     HierarchySubsetElementExists "HierarchySubsetElementExists" Fixed(&[S, S, S, S]) => NUM;
     HierarchySubsetElementGetIndex "HierarchySubsetElementGetIndex" Fixed(&[S, S, S, S, N]) => NUM;
-    HierarchySubsetIsAllSet "HierarchySubsetIsAllSet" Fixed(&[S, S, S, N]) => VOID;
+    HierarchySubsetIsAllSet "HierarchySubsetIsAllSet" Fixed(&[S, S, S, N]) => NUM;
     HierarchySubsetMdxGet "HierarchySubsetMDXGet" Fixed(&[S, S, S]) => STR;
     HierarchySubsetAliasSet "HierarchySubsetAliasSet" Fixed(&[S, S, S, S]) => VOID;
     // Elements by hierarchy (dimension, hierarchy, ...)
@@ -251,8 +256,8 @@ builtins! {
     ElementWeight "ElementWeight" Fixed(&[S, S, S, S]) => NUM;
     ElementAttrS "ElementAttrS" Fixed(&[S, S, S, S]) => STR;
     ElementAttrN "ElementAttrN" Fixed(&[S, S, S, S]) => NUM;
-    ElementAttrPutS "ElementAttrPutS" Optional(&[S, S, S, S, S, S], 5) => VOID;
-    ElementAttrPutN "ElementAttrPutN" Optional(&[N, S, S, S, S, S], 5) => VOID;
+    ElementAttrPutS "ElementAttrPutS" OptionalAnyFrom(&[S, S, S, S, S, S, N], 5, 5) => VOID;
+    ElementAttrPutN "ElementAttrPutN" OptionalAnyFrom(&[N, S, S, S, S, S, N], 5, 5) => VOID;
     PrincipalName "DimensionElementPrincipalName" Fixed(&[S, S]) => STR;
     // More objects
     // (name, MDX, [dimension or temporary flag], [temporary flag])
@@ -349,14 +354,14 @@ builtins! {
     // Cube and dimension attributes (}CubeAttributes, }DimensionAttributes)
     CubeAttrInsert "CubeAttrInsert" Fixed(&[S, S, S]) => VOID;
     CubeAttrDelete "CubeAttrDelete" Fixed(&[S]) => VOID;
-    CubeAttrPutS "CubeAttrPutS" Fixed(&[S, S, S]) => VOID;
-    CubeAttrPutN "CubeAttrPutN" Fixed(&[N, S, S]) => VOID;
+    CubeAttrPutS "CubeAttrPutS" Optional(&[S, S, S, S], 3) => VOID;
+    CubeAttrPutN "CubeAttrPutN" Optional(&[N, S, S, S], 3) => VOID;
     CubeAttrS "CubeAttrS" Fixed(&[S, S]) => STR;
     CubeAttrN "CubeAttrN" Fixed(&[S, S]) => NUM;
     DimensionAttrInsert "DimensionAttrInsert" Fixed(&[S, S, S]) => VOID;
     DimensionAttrDelete "DimensionAttrDelete" Fixed(&[S]) => VOID;
-    DimensionAttrPutS "DimensionAttrPutS" Fixed(&[S, S, S]) => VOID;
-    DimensionAttrPutN "DimensionAttrPutN" Fixed(&[N, S, S]) => VOID;
+    DimensionAttrPutS "DimensionAttrPutS" Optional(&[S, S, S, S], 3) => VOID;
+    DimensionAttrPutN "DimensionAttrPutN" Optional(&[N, S, S, S], 3) => VOID;
     DimensionAttrS "DimensionAttrS" Fixed(&[S, S]) => STR;
     DimensionAttrN "DimensionAttrN" Fixed(&[S, S]) => NUM;
     // A consolidation without children, added at once (dimension,

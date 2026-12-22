@@ -5,6 +5,14 @@ use super::*;
 /// (Attribute values per language are not kept: a deliberate deviation.)
 const NO_LANGUAGES: &str = "Attribute values per language are not supported: nothing was written";
 
+/// Whether the optional argument after the attribute's name, of a function
+/// that writes an attribute, names a language. A number there, or after the
+/// language, names none: it is the reference server's flag (asking for an
+/// alias to be made unique), and the attribute is written as without it.
+fn names_a_language(last: Option<&Val>) -> bool {
+    matches!(last, Some(Val::Str(language)) if !language.trim().is_empty())
+}
+
 impl<'db> Run<'db, '_> {
     pub(super) fn call(&mut self, f: &mut Frame<'_>, func: Func, args: &[Expr]) -> Flow<Val> {
         let spec = functions::spec(func);
@@ -566,7 +574,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::ElementAttrPutS | Builtin::ElementAttrPutN => {
                 let (value, dim, hier, elem, attr) = (&a[0], s(1), s(2), s(3), s(4));
-                if !s(5).trim().is_empty() {
+                if names_a_language(a.get(5)) {
                     return Err(Signal::Minor(NO_LANGUAGES.into()));
                 }
                 self.attr_put(f, value, &dim, &hier, &elem, &attr)
@@ -1169,6 +1177,15 @@ impl<'db> Run<'db, '_> {
                 };
                 self.metadata(f, false, sort)
             }
+            Builtin::Dnlev => {
+                // The number of levels of the dimension's hierarchy (or of
+                // the one named after a colon); none of one that is not there.
+                let model = self.meta(f);
+                Ok(Val::Num(match hierarchy_of(&model, &s(0), "") {
+                    Ok((d, h)) if !h.is_empty() => f64::from(d.levels(h).max() + 1),
+                    _ => 0.0,
+                }))
+            }
             Builtin::Dimix
             | Builtin::Dimnm
             | Builtin::Dimsiz
@@ -1195,7 +1212,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::AttrPutS | Builtin::AttrPutN => {
                 let (value, dim, elem, attr) = (&a[0], s(1), s(2), s(3));
-                if !s(4).trim().is_empty() {
+                if names_a_language(a.get(4)) {
                     return Err(Signal::Minor(NO_LANGUAGES.into()));
                 }
                 self.attr_put(f, value, &dim, "", &elem, &attr)
@@ -1269,13 +1286,17 @@ impl<'db> Run<'db, '_> {
                 let model = self.model();
                 let (d, h) = hierarchy_of(&model, &s(0), &hier).map_err(Signal::Minor)?;
                 let existing = h.subset(&sub).ok_or_else(|| Signal::Minor(no_subset(&sub, d, h)))?.clone();
+                // (As a value it is 1 where it was done: an error ends the
+                // statement before it has one.)
                 if flag == 0.0 && existing.expression.is_none() {
-                    return Ok(Val::Num(0.0));
+                    return Ok(Val::Num(1.0));
                 }
                 let (dimension, hierarchy) = (d.name().to_string(), h.name().to_string());
                 if flag != 0.0 {
                     drop(model);
-                    return self.direct(f, vec![Op::SetSubsetAll { dimension, hierarchy, name: existing.name }]);
+                    return self
+                        .direct(f, vec![Op::SetSubsetAll { dimension, hierarchy, name: existing.name }])
+                        .map(|_| Val::Num(1.0));
                 }
                 let elements = subset_members_in(&model, &dimension, &hierarchy, &sub, self.strict_names())
                     .map_err(Signal::Minor)?;
@@ -1291,6 +1312,7 @@ impl<'db> Run<'db, '_> {
                         Op::CreateSubset { dimension, hierarchy, name: existing.name, expression, elements },
                     ],
                 )
+                .map(|_| Val::Num(1.0))
             }
             Builtin::HierarchySubsetElementDelete | Builtin::HierarchySubsetDeleteAllElements => {
                 let op = if spec.op == Builtin::HierarchySubsetElementDelete {
@@ -1387,6 +1409,9 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::CubeAttrPutS | Builtin::CubeAttrPutN | Builtin::DimensionAttrPutS | Builtin::DimensionAttrPutN => {
                 let cubes = matches!(spec.op, Builtin::CubeAttrPutS | Builtin::CubeAttrPutN);
+                if names_a_language(a.get(3)) {
+                    return Err(Signal::Minor(NO_LANGUAGES.into()));
+                }
                 let model = self.model();
                 let coords = object_attribute_cell(&model, cubes, &s(1), &s(2))?;
                 let value = match &a[0] {

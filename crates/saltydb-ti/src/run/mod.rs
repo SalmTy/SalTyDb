@@ -1827,7 +1827,13 @@ fn expand(s: &str, f: &Frame<'_>) -> Flow<String> {
         match after.find('%') {
             Some(j) => {
                 let name = &after[..j];
-                match f.var(name) {
+                // (A name is found as it is written, and else without its
+                // spaces: `%nPlace 1%` is the variable `nPlace1`.)
+                let found = f.var(name).or_else(|| {
+                    let close: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+                    (close.len() != name.len()).then(|| f.var(&close)).flatten()
+                });
+                match found {
                     Some(Val::Num(n)) => out.push_str(&format!("{n:10.3}")),
                     Some(Val::Str(t)) => out.push_str(&t),
                     None => return Err(Signal::Fatal(format!("Variable \"{name}\" not found"))),

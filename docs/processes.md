@@ -107,7 +107,7 @@ the reference server's message (`Syntax error on or before: ...`, `Variable "x" 
 | Cubes | `CubeCreate`, `CubeDestroy`, `CubeExists`, `CubeDimensionCountGet`, `TABDIM`, `CubeSetIsVirtual` (no effect), `CubeRuleDestroy`, `RuleLoadFromFile`, `CubeRuleAppend` (adds a line to the rules), `CubeTimeLastUpdated` (the last data change as days since 30 Dec 1899, UTC; 0 for no such cube) |
 | Dimensions | `DimensionCreate`, `DimensionDestroy`, `DimensionExists`, `DimensionElementInsert`, `DimensionElementDelete`, `DimensionElementComponentAdd`, `DimensionElementComponentDelete` (each also as `...Direct`), `DimensionDeleteAllElements`, `DimensionDeleteElements(dim, subset)` and `HierarchyDeleteElements(dim, hier, subset)` (the elements the subset lists), `DimensionElementPrincipalName`, `DimensionTopElementInsert(dim, insertion point, name)` and `HierarchyTopElementInsert(dim, hier, insertion point, name)` (a consolidation without children, added at once; also as `...Direct`), `DimensionUpdateDirect` (no effect: direct changes apply at once) |
 | Hierarchies | `HierarchyCreate`, `HierarchyDestroy`, `HierarchyExists`, `HierarchyElementInsert`, `HierarchyElementDelete`, `HierarchyElementComponentAdd`, `HierarchyElementComponentDelete` (each also as `...Direct`; of `Leaves`: a leaf of the whole dimension), `HierarchyDeleteAllElements`, `HierarchyElementExists`, `HierarchyContainsAllLeaves`, `HierarchyHasOrphanedLeaves` (1 when a leaf of the hierarchy has no parent in it), `HierarchySubset...` |
-| Elements | `DIMIX`, `DIMNM`, `DIMSIZ`, `DTYPE`, `ELLEV`, `ELPAR`, `ELPARN`, `ELCOMP`, `ELCOMPN`, `ELISANC`, `ELISPAR`, `ELISCOMP`, `ELWEIGHT`, and per hierarchy `ElementIndex`, `ElementName`, `ElementCount`, `ElementType`, `ElementLevel`, `ElementParent`, `ElementParentCount`, `ElementComponent`, `ElementComponentCount`, `ElementIsAncestor`, `ElementIsParent`, `ElementIsComponent`, `ElementWeight` |
+| Elements | `DIMIX`, `DIMNM`, `DIMSIZ`, `DNLEV`, `DTYPE`, `ELLEV`, `ELPAR`, `ELPARN`, `ELCOMP`, `ELCOMPN`, `ELISANC`, `ELISPAR`, `ELISCOMP`, `ELWEIGHT`, and per hierarchy `ElementIndex`, `ElementName`, `ElementCount`, `ElementType`, `ElementLevel`, `ElementParent`, `ElementParentCount`, `ElementComponent`, `ElementComponentCount`, `ElementIsAncestor`, `ElementIsParent`, `ElementIsComponent`, `ElementWeight` |
 | Attributes | `ATTRS`, `ATTRN`, `AttrPutS`, `AttrPutN`, `AttrInsert`, `AttrDelete`, `ElementAttrS`, `ElementAttrN`, `ElementAttrPutS`, `ElementAttrPutN`, `ElementAttrInsert`, `ElementAttrDelete`, `HierarchyElementPrincipalName`; no values per language (a [deliberate deviation](tm1-compatibility.md#deliberate-deviations)): `AttrSL`, `AttrNL`, `ElementAttrSL`, `ElementAttrNL` give the attribute's own value, and `AttrPutS`/`AttrPutN` with a language (`ElementAttrPutS`/`N` likewise) is a minor error that writes nothing; cube and dimension attributes `CubeAttrInsert(previous, name, type)`, `CubeAttrDelete`, `CubeAttrPutS`, `CubeAttrPutN`, `CubeAttrS`, `CubeAttrN` and the same `DimensionAttr...` functions: cells of `}CubeAttributes` (`}Cubes` x `}CubeAttributes`) and `}DimensionAttributes`, created with the first attribute and removed with the last, as on the reference server; REST shows them in the object's `Attributes` |
 | Subsets | `SubsetCreate`, `SubsetCreateByMDX`, `SubsetDestroy`, `SubsetExists`, `SubsetElementInsert`, `SubsetElementDelete`, `SubsetDeleteAllElements`, `SubsetMDXSet`, `SubsetMDXGet`, `SubsetGetSize`, `SubsetGetElementName`, `SubsetElementExists`, `SubsetElementGetIndex`, `SubsetIsAllSet` (every element, as a list: `SubsetMDXGet` then reads empty, as there), and per hierarchy `HierarchySubsetElementDelete`, `HierarchySubsetDeleteAllElements`, `HierarchySubsetElementExists`, `HierarchySubsetElementGetIndex`, `HierarchySubsetIsAllSet`, `HierarchySubsetMDXGet`; `PublishSubset(dim, subset, overwrite)` (a private subset becomes public); `SubsetAliasSet`, `SubsetExpandAboveSet`, `SubsetFormatStyleSet`, `HierarchySubsetAliasSet` change nothing (a subset holds no display settings) |
 | Views | `ViewCreate`, `ViewDestroy`, `ViewExists`, `ViewSubsetAssign`, `ViewColumnDimensionSet`, `ViewRowDimensionSet`, `ViewTitleDimensionSet`, `ViewTitleElementSet`, `ViewSuppressZeroesSet`, `ViewRowSuppressZeroesSet`, `ViewColumnSuppressZeroesSet`, `ViewCreateByMDX`, `ViewMDXSet`, `ViewExtractSkipConsolidatedStringsSet`, `ViewExtractSkipZeroesSet`, `ViewExtractSkipCalcsSet`, `ViewExtractSkipRuleValuesSet`, `PublishView(cube, view, with its private subsets, overwrite)` (a private view becomes public), `ViewZeroOut` |
@@ -160,8 +160,24 @@ Behaviors worth knowing:
 * **`SubsetCreateByMDX`** takes either a dimension name or the temporary flag as its third
   argument. Without a dimension, it uses that of the set's first member (a set without members
   then aborts the run); with one, the expression is kept as it is.
-* **`Expand('%name%')`** substitutes variables, numbers formatted as `%10.3f`. An unknown
-  variable aborts the run, and a lone `%` is dropped.
+* **`Expand('%name%')`** substitutes variables, numbers formatted as `%10.3f`. A name is found
+  as it is written, and else without its spaces (`%nPlace 1%` is the variable `nPlace1`: process
+  libraries make names of a stem and a number so). An unknown variable aborts the run, and a lone
+  `%` is dropped.
+* **A colon between two texts** is the two with the colon between them: `sHier:sElem` is
+  `sHier | ':' | sElem`, the way a hierarchy's element (or a dimension's hierarchy) is named in
+  one text. It binds as `|` does; a number on either side is refused when the code is compiled.
+* **`DNLEV(dimension)`** is the number of levels of the dimension's hierarchy (of the hierarchy
+  named `'Dimension:Hierarchy'`), 0 of one that is not there.
+* **`SubsetIsAllSet` and `HierarchySubsetIsAllSet`** are also values: 1 where it was done (a
+  subset that is not there is an error, as of the statement).
+* **The functions that write an attribute** (`AttrPutS`, `AttrPutN`, `ElementAttrPutS`,
+  `ElementAttrPutN`) take a number where they take a language, and one after the language: TM1's
+  flag there asks for an alias that is already taken to be made unique. SalTyDB takes the flag
+  and writes the attribute as without it (an alias already taken is refused as ever). A language
+  named there is refused when the process runs, since values per language are not kept; so it is
+  in the fourth place of `CubeAttrPutS`, `CubeAttrPutN`, `DimensionAttrPutS` and
+  `DimensionAttrPutN`. What the flag does on TM1 was not checked against it.
 * **`ASCIIOutput` / `TextOutput`** write quoted fields:
   * the delimiter and quote character are `DatasourceASCIIDelimiter` and
     `DatasourceASCIIQuoteCharacter`;
