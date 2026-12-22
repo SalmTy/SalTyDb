@@ -178,6 +178,9 @@ pub fn check_headers(want: &Value, actual: &[(String, String)]) -> Result<(), St
     };
     for (name, value) in want {
         match actual.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            // (`"$starts:<text>"`: the header begins so, as a cookie with its name.)
+            Some((_, v))
+                if value.as_str().and_then(|w| w.strip_prefix("$starts:")).is_some_and(|w| v.starts_with(w)) => {}
             Some((_, v)) if matches(value, &Value::String(v.clone())) => {}
             Some((_, v)) => return Err(format!("header {name}: expected {value}, got {v:?}")),
             None => return Err(format!("header {name} missing")),
@@ -264,12 +267,20 @@ pub fn normalize_unique_names(v: &mut Value) {
 /// Reads a capture source: `header:<Name>` or `body:<Key>[.<Key>...]`.
 pub fn capture(source: &str, headers: &[(String, String)], body: &Value) -> Option<String> {
     if let Some(key) = source.strip_prefix("body:") {
-        // Dotted paths reach into nested objects (`body:ErrorLogFile.Filename`).
+        // Dotted paths reach into nested objects (`body:ErrorLogFile.Filename`)
+        // and lists (`body:value.0.ID`); a number is captured as its text.
         let mut cur = body;
         for part in key.split('.') {
-            cur = cur.get(part)?;
+            cur = match (cur, part.parse::<usize>()) {
+                (Value::Array(a), Ok(i)) => a.get(i)?,
+                _ => cur.get(part)?,
+            };
         }
-        return cur.as_str().map(String::from);
+        return match cur {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
     }
     let name = source.trim_start_matches("header:");
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())

@@ -1,0 +1,46 @@
+# The client products run against a server started for the run: TM1py (the
+# scenarios of tools/clients/tm1py), RushTI (a task file with dependencies on
+# several workers) and bedrock (every process posted and compiled, a scenario
+# of each family). Once a week and on demand, never on a push: the requests
+# these clients send are replayed by the normal suite on every change
+# (crates/saltydb-server/tests/blackbox, the scenarios named "scripting"),
+# and this run says whether the clients themselves still work, as when one
+# of them changes.
+#
+# The clients are not in the repository. The Python packages are the pinned
+# ones (every file by its hash); bedrock's processes are fetched from its
+# release and used only when the file's hash is the recorded one
+# (tools/clients/bedrock/run.mjs). Nothing of them is kept.
+name: clients
+on:
+  schedule:
+    - cron: "41 4 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99"
+
+jobs:
+  clients:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install $RUST_TOOLCHAIN --profile minimal && rustup default $RUST_TOOLCHAIN
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked -p saltydb-server
+      # (The runner's own Python 3.12: the pins are resolved for it.)
+      - name: The clients, into a folder outside the checkout
+        run: |
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/client-tools/venv"
+          "$RUNNER_TEMP/client-tools/venv/bin/python" -m pip install --require-hashes -r tools/clients/tm1py/requirements.txt
+          "$RUNNER_TEMP/client-tools/venv/bin/python" -m pip install --require-hashes --no-deps -r tools/clients/rushti/requirements.txt
+          mkdir -p "$RUNNER_TEMP/client-tools/bedrock-4.1.4"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/client-tools/bedrock-4.1.4/processes-all.json" https://github.com/cubewise-code/bedrock/releases/download/v4.1.4/processes-all.json
+      - run: node --test tools/clients/run.test.mjs tools/clients/replay.test.mjs
+      - run: node tools/clients/run.mjs --bin target/release/saltydb --tools "$RUNNER_TEMP/client-tools" --require tm1py --require rushti --require bedrock

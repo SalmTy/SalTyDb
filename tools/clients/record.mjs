@@ -16,6 +16,16 @@
 // scheme or the cookie's name and `(set)`. A body that is not text is written
 // as base64 (`bodyBase64`). The client's `Accept-Encoding` is recorded and not
 // passed on, so that the answers are recorded as text and not compressed.
+//
+// Who asked is written without what signs him in: `user` is the name of a
+// Basic sign-in (never its password), `session` a short digest of the session
+// cookie sent and `sessionSet` of one given, so that the requests of one
+// session can be told from another's.
+//
+// A request to `/__mark` is not passed on: its body is written as
+// `{ "mark": <text> }` and answered 204. The suites say so where a scenario
+// begins (tm1py/conftest.py), which is how a recording is cut into scenarios.
+import { createHash } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
@@ -34,6 +44,35 @@ export function redact(name, value) {
     }
   };
   return Array.isArray(value) ? value.map(one) : one(value);
+}
+
+/// The path the proxy answers itself: a mark in the recording.
+export const MARK = '/__mark';
+
+const digest = (value) => createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
+
+/// Who a request's headers say is asking, without what signs him in:
+/// `{ user }` of a Basic sign-in, `{ session }` of a session cookie (a
+/// digest of the last cookie sent: the session's is the only one a client of
+/// this server has).
+export function asking(headers) {
+  const who = {};
+  const [scheme, value] = String(headers.authorization ?? '').split(' ');
+  if (scheme.toLowerCase() === 'basic' && value) {
+    const text = Buffer.from(value, 'base64').toString('utf8');
+    if (text.includes(':')) who.user = text.slice(0, text.indexOf(':'));
+  }
+  const cookie = String(headers.cookie ?? '').split(';').map((c) => c.trim()).filter(Boolean).pop();
+  if (cookie?.includes('=')) who.session = digest(cookie.slice(cookie.indexOf('=') + 1));
+  return who;
+}
+
+/// The digest of the session cookie an answer gives, where it gives one.
+export function given(headers) {
+  const first = [headers['set-cookie']].flat().filter(Boolean)[0];
+  if (!first) return {};
+  const pair = String(first).split(';')[0];
+  return pair.includes('=') ? { sessionSet: digest(pair.slice(pair.indexOf('=') + 1)) } : {};
 }
 
 const redacted = (headers) => Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, redact(k, v)]));
@@ -58,7 +97,13 @@ export function record({ to, listen = 0, write }) {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      const entry = { n: ++number, method: req.method, path: req.url, headers: redacted(req.headers), ...recorded(body) };
+      if (req.url === MARK) {
+        write({ mark: body.toString('utf8') });
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const entry = { n: ++number, method: req.method, path: req.url, headers: redacted(req.headers), ...asking(req.headers), ...recorded(body) };
       const headers = { ...req.headers };
       delete headers['accept-encoding'];
       const out = http.request(
@@ -70,7 +115,7 @@ export function record({ to, listen = 0, write }) {
             const text = Buffer.concat(parts);
             res.writeHead(answer.statusCode, answer.headers);
             res.end(text);
-            write({ ...entry, status: answer.statusCode, answerHeaders: redacted(answer.headers), answer: recorded(text) });
+            write({ ...entry, status: answer.statusCode, answerHeaders: redacted(answer.headers), ...given(answer.headers), answer: recorded(text) });
           });
         },
       );

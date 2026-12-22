@@ -1,0 +1,10 @@
+{
+  "description": "The sign-in request of a scripting client's library (as scenario 60 replays it) sent to a server that was not told of such clients: Server.ReferenceClients is off, as it is by default, and the session is given under the server's own cookie name, which is the only name it is read under. (That the version is then the server's own is held by the tests of the setting in tests/regress_server: its text changes with every release.)",
+  "databases": ["Zorblat"],
+  "security": { "Mode": "Basic", "AdminUser": "Admin", "AdminPassword": "replay-of-a-client", "PasswordMinimumLength": 12 },
+  "steps": [
+    {"name":"sign in as the client does: the session has the server's own cookie name","method":"GET","path":"/api/v1/Configuration/ProductVersion/$value","headers":{"Authorization":"Basic QWRtaW46cmVwbGF5LW9mLWEtY2xpZW50","Accept":"application/json;odata.metadata=none,text/plain","Content-Type":"application/json; odata.streaming=true; charset=utf-8","TM1-SessionContext":"Client"},"expect":{"status":200,"headers":{"Set-Cookie":"$starts:SalTyDBSessionToken="}}},
+    {"name":"a session sent under the reference server's cookie name is none","method":"GET","path":"/api/v1/ActiveUser","headers":{"Authorization":"","Cookie":"TM1SessionId=anything"},"expect":{"status":401}},
+    {"name":"the setting reads off","method":"GET","path":"/api/v1/ActiveConfiguration/Server/ReferenceClients","headers":{"Authorization":"Basic QWRtaW46cmVwbGF5LW9mLWEtY2xpZW50"},"expect":{"status":200,"body":{"@odata.context":"../../$metadata#ActiveConfiguration/Server/ReferenceClients","value":false}}}
+  ]
+}

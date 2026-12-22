@@ -48,7 +48,7 @@ def test_the_server_tells_its_name_and_version(tm1, server):
     configuration = tm1.server.get_configuration()
     assert configuration["ServerName"] == server["database"]
     assert configuration["ProductVersion"] == tm1.version
-    assert configuration["HTTPPortNumber"] == server["port"]
+    assert configuration["HTTPPortNumber"] == server["server_port"]
     assert configuration["UsingSSL"] is False
     assert configuration["SecurityMode"] == "Basic"
     assert tm1.configuration.get_all() == configuration
@@ -59,7 +59,7 @@ def test_the_server_tells_its_name_and_version(tm1, server):
 def test_the_configuration_is_read(tm1, server):
     static = tm1.server.get_static_configuration()
     active = tm1.server.get_active_configuration()
-    assert static["Server"]["Port"] == server["port"]
+    assert static["Server"]["Port"] == server["server_port"]
     # The setting these clients need, as the file has it and as it is in force.
     assert static["Server"]["ReferenceClients"] is True
     assert active["Server"]["ReferenceClients"] is True

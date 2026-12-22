@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { record, recorded, redact } from './record.mjs';
+import { createHash } from 'node:crypto';
+import { causes, posted, processes } from './bedrock/run.mjs';
+import { asking, given, MARK, record, recorded, redact } from './record.mjs';
 import { binary, CLIENTS, configuration, DATABASE, environment, MODEL, NOTHING_RAN, options, outcome, seed, toolsFolder, venvPython } from './run.mjs';
 
 test('a client that is absent is not run, and that is a failure only when it is required', () => {
@@ -31,12 +33,35 @@ test('the exit status: 0 all that ran passed, 1 one failed, 77 nothing ran', () 
 
 test('options: unknown options and clients are refused', () => {
   const o = options(['--bin', 'x/saltydb', '--require', 'tm1py', '--only', 'tm1py', '--record', 'r.jsonl', '--keep', '--build']);
-  assert.deepEqual(o, { bin: 'x/saltydb', build: true, tools: undefined, python: undefined, only: ['tm1py'], require: ['tm1py'], record: 'r.jsonl', keep: true });
+  assert.deepEqual(o, { bin: 'x/saltydb', build: true, tools: undefined, python: undefined, bedrock: undefined, only: ['tm1py'], require: ['tm1py'], record: 'r.jsonl', keep: true });
   assert.throws(() => options(['--require', 'tm1pi']), /no such client/);
   assert.throws(() => options(['--only']), /takes a value/);
   assert.throws(() => options(['--requires', 'tm1py']), /no such option/);
   assert.throws(() => options(['--bin']), /takes a value/);
   assert.throws(() => options(['--bin', '--keep']), /takes a value/);
+});
+
+test('RushTI and bedrock: not on this machine is said, and what is run when they are', () => {
+  assert.match(CLIENTS.rushti.program({ python: undefined }).absent, /no Python/);
+  assert.match(CLIENTS.rushti.program({ python: 'py', probe: () => 'ModuleNotFoundError' }).absent, /cannot import rushti/);
+  assert.equal(CLIENTS.rushti.program({ python: 'py', probe: () => undefined }).command, 'py');
+  // bedrock: its file in the tools folder, or the one named; never one that is not there.
+  assert.match(CLIENTS.bedrock.program({ tools: undefined }).absent, /no processes-all\.json of bedrock/);
+  assert.match(CLIENTS.bedrock.program({ tools: 't', exists: () => false }).absent, /fetch https:.*processes-all\.json there/);
+  const there = CLIENTS.bedrock.program({ tools: 't', exists: () => true });
+  assert.deepEqual([there.command, there.args[1]], [process.execPath, join('t', 'bedrock-4.1.4', 'processes-all.json')]);
+  assert.equal(CLIENTS.bedrock.program({ tools: 't', bedrock: 'named.json', exists: () => true }).args[1], 'named.json');
+  assert.equal(options([], { SALTYDB_BEDROCK: 'b.json' }).bedrock, 'b.json');
+});
+
+test('bedrock: a file that is not the recorded one is not used', () => {
+  const bytes = Buffer.from(JSON.stringify({ value: [{ Name: 'a', HasSecurityAccess: false, '@odata.etag': 'x', PrologProcedure: 'p' }] }));
+  assert.match(processes(bytes).refused, /SHA-256/);
+  const asset = { sha256: createHash('sha256').update(bytes).digest('hex'), processes: 1, version: 'v' };
+  assert.deepEqual(processes(bytes, asset).list.map(posted), [{ Name: 'a', PrologProcedure: 'p' }]);
+  assert.match(processes(bytes, { ...asset, processes: 2 }).refused, /holds 1 processes/);
+  // Causes are counted without the names in them.
+  assert.deepEqual(causes([{ name: 'a', message: "no 'X' at 3" }, { name: 'b', message: "no 'Y' at 14" }, { name: 'c', message: 'other' }]), [["no <name> at N", ['a', 'b']], ['other', ['c']]]);
 });
 
 test('options: the environment names the binary, the tools folder and the Python; the command line wins', () => {
@@ -96,6 +121,9 @@ test('the suites are told where the server is, and nothing of the caller is lost
   assert.equal(e.SALTYDB_CLIENT_BASE_URL, 'http://127.0.0.1:9/api/v1');
   assert.deepEqual([e.SALTYDB_CLIENT_ADDRESS, e.SALTYDB_CLIENT_PORT, e.SALTYDB_CLIENT_USER, e.SALTYDB_CLIENT_PASSWORD], ['127.0.0.1', '9', 'Admin', 'pw']);
   assert.deepEqual([e.SALTYDB_CLIENT_DATABASE, e.SALTYDB_CLIENT_CUBE, e.SALTYDB_CLIENT_DIMENSIONS], [DATABASE, MODEL.cube, 'Quindle,Vexmoor']);
+  // Through the recording proxy the suites reach another port than the server says it listens on.
+  assert.equal(e.SALTYDB_CLIENT_SERVER_PORT, '9');
+  assert.equal(environment({ port: 9, listens: 7, password: 'pw', base: {} }).SALTYDB_CLIENT_SERVER_PORT, '7');
 });
 
 test('the model: its dimensions, then the cube over them, then its cells', () => {
@@ -155,10 +183,46 @@ test('the proxy passes a request on as it came and its answer back, and writes b
     const e = written[0];
     assert.deepEqual([e.n, e.method, e.path, e.status, e.body], [1, 'POST', '/api/v1/Cubes?$select=Name&$top=2', 201, '{"Name":"x"}']);
     assert.equal(e.headers.authorization, 'Basic (set)');
+    assert.equal(e.sessionSet.length, 12);
     assert.equal(e.headers['accept-encoding'], 'gzip');
     assert.deepEqual(e.answerHeaders['set-cookie'], ['Sess=(set); Path=/']);
     assert.deepEqual(e.answer, { body: '{"got":"{\\"Name\\":\\"x\\"}"}' });
     assert.ok(!JSON.stringify(written).includes('c2VjcmV0') && !JSON.stringify(written).includes('token-value'));
+  } finally {
+    await proxy.close();
+    await new Promise((r) => upstream.close(r));
+  }
+});
+
+test('a recording says who asked without what signs him in', () => {
+  const basic = `Basic ${Buffer.from('Wilm:pass:word').toString('base64')}`;
+  assert.deepEqual(asking({ authorization: basic }), { user: 'Wilm' });
+  assert.deepEqual(asking({ authorization: 'Bearer abc' }), {});
+  const one = asking({ cookie: 'Sess=token-one' });
+  const two = asking({ cookie: 'Sess=token-two' });
+  assert.match(one.session, /^[0-9a-f]{12}$/);
+  assert.notEqual(one.session, two.session);
+  // The session an answer gives is the one a later request sends.
+  assert.deepEqual(given({ 'set-cookie': ['Sess=token-one; Path=/; HttpOnly'] }), { sessionSet: one.session });
+  assert.deepEqual(given({}), {});
+  assert.ok(!JSON.stringify([asking({ authorization: basic, cookie: 'Sess=token-one' })]).includes('pass'));
+});
+
+test('a mark is written into the recording and not passed on', async () => {
+  let asked = 0;
+  const upstream = http.createServer((req, res) => {
+    asked++;
+    res.writeHead(200);
+    res.end();
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const written = [];
+  const proxy = await record({ to: `http://127.0.0.1:${upstream.address().port}`, write: (e) => written.push(e) });
+  try {
+    const answer = await fetch(`http://127.0.0.1:${proxy.port}${MARK}`, { method: 'POST', body: 'a scenario' });
+    assert.equal(answer.status, 204);
+    assert.equal(asked, 0);
+    assert.deepEqual(written, [{ mark: 'a scenario' }]);
   } finally {
     await proxy.close();
     await new Promise((r) => upstream.close(r));

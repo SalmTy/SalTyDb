@@ -245,6 +245,23 @@ In oracle scenarios errors compare by code, member unique names without caret pa
 step may carry `"knownGap": "<reason>"` for a documented difference (reported, and failing once
 it passes).
 
+## Client products
+
+The client programs SalTyDB was run with, the results and what does not work are in
+[clients.md](clients.md). Two things keep it true:
+
+* `node tools/clients/run.mjs` runs the clients themselves against a server it starts
+  ([tools/clients/README.md](../tools/clients/README.md)); `.github/workflows/clients.yml` does so
+  once a week and on demand, never on a push.
+* `tests/blackbox/53_scripting_*.json` to `79_scripting_default.json` replay what the clients sent,
+  in every run of the suite, on one node and on a cluster, with no client present: 27 scenarios,
+  3,922 steps. A scenario with `"client": true` runs on a server with `Server.ReferenceClients` on
+  and the engine's own defaults, as the recorded server had; its steps name their `session` (the
+  first signs in, the later ones send its cookie alone). `tools/clients/replay.mjs` writes them
+  from two recordings of a suite and says what it left out and why; they are not blessed by hand.
+  Scenario `78` is no recording: it holds the request shapes a spreadsheet add-in is documented to
+  send, written by hand.
+
 ## Client REST scenario
 
 `tests/blackbox/34_client_rest.json` covers what a reporting client sends besides MDX text: the OData options they shape responses with, the compact

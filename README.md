@@ -14,7 +14,8 @@
 clustering, and 38× faster over a warm query workload than a leading commercial in-memory OLAP
 server ([measured below](#performance)).**
 
-Clients written for the TM1 OData v4 REST API talk to SalTyDB as they are. TM1 rules, MDX, processes
+Clients written for the TM1 OData v4 REST API talk to SalTyDB: [which were run, and what they
+need](#run-with-the-clients-you-already-use). TM1 rules, MDX, processes
 (TurboIntegrator), chores, sandboxes and security run on it unchanged, so a planning model keeps its
 logic, its reports and its integrations. Underneath is a new engine: rules are evaluated without
 feeders, readers never wait for writers, every change is durable before it is acknowledged, and a
@@ -204,8 +205,9 @@ SalTyDB authenticates on its own, with nothing in between:
 | **Federated** | OAuth 2.0 / OpenID Connect bearer tokens from Okta, Microsoft Entra ID, Keycloak, Auth0 or any standards-compliant provider, groups mapped from the token's claims |
 | **Mixed** | Any of the above at once |
 
-Any client that speaks the REST API (Excel add-ins, reporting tools, your own scripts) connects
-directly.
+A client that speaks the REST API (a reporting tool, your own scripts) connects directly, with
+nothing in between. [Which client products were run](#run-with-the-clients-you-already-use) is
+said below; an Excel add-in was not.
 
 ### Scales out, not only up
 
@@ -255,7 +257,7 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 | | |
 | --- | --- |
 | **3183 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 118,000 lines of integration tests beside the unit tests in the code |
-| **4,880 REST contract steps** | 49 blackbox scenarios replayed request by request against a fresh server, each with an exact expected status and body; 41 of them (4,604 steps) have expectations recorded from the reference server, not from SalTyDB |
+| **8,983 REST contract steps** | 79 blackbox scenarios replayed request by request against a fresh server, each step with its expected status and body; 44 of them (4,785 steps) have expectations recorded from the reference server, not from SalTyDB, and 27 (3,922 steps) are what [client products](#run-with-the-clients-you-already-use) sent, or are documented to send, with the answers those clients were given |
 | **16 comparison models** | whole synthetic models built the same on the reference server and here, their answers compared one by one: a planning model, a generated stress model, a supply chain, a loan book of cohorts, a hotel's nights and bookings, a subscription business, an electricity network settled meter by meter, an insurer's claims reserved by development triangles, three built around the rules of a ledger and its cash-flow metrics, and five around asset, lease, reconciliation and tax rules. Each audit pass adds a new one |
 | **Crash and recovery** | torn log tails, failed writes after the cells went in, checkpoints interrupted half way, damaged files, recovery from the log and from checkpoints, verified backups taken under concurrent writes |
 | **Adversarial suites** | malformed and hostile inputs, corrupted storage, isolation between databases and users, concurrency races, pathological MDX, rules and processes, on a single server and on clusters |
@@ -319,9 +321,36 @@ The same code is offered under a commercial license, for uses the GNU Affero Gen
 License does not suit: see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md). Contributions are
 taken on the terms in [CONTRIBUTING.md](CONTRIBUTING.md), which keep both licenses possible.
 
+## Run with the clients you already use
+
+SalTyDB 0.9.0-beta.26 was run with these client products on 2026-12-22. Each line says what was
+run, not more; [docs/clients.md](docs/clients.md) has the details and everything that does not work.
+
+These clients were written for TM1: they read a TM1 version number from the server and look for
+their session under TM1's cookie name. SalTyDB answers so only with
+[`"ReferenceClients": true`](docs/configuration.md#clients-written-for-tm1) in `Server`, which is
+off by default. Without it TM1py, and what is built on it, cannot be started.
+
+| Client | Version | How it is tested | Result |
+| --- | --- | --- | --- |
+| TM1py | 2.7.0 on Python 3.12 | 473 scenarios of our own run it against a fresh server, weekly and on demand; the requests it sent are replayed by the test suite on every change (24 scenarios, 3,832 steps) | 447 pass. 26 are calls SalTyDB does not answer as TM1py needs, among them applications, the message log followed as it grows and what an editor keeps with a process. A few of TM1py's calls send process code that only TM1 reads (`security_refresh`, `save_data`) and fail |
+| mdxpy | 1.3.2 | every set function it builds is executed (89 of the scenarios above) | all pass |
+| RushTI | 2.4.0 | 20 tasks with dependencies on 4 workers, weekly and on demand | all ran, in the order their dependencies ask for |
+| bedrock | 4.1.4 | its 91 processes posted and compiled, one scenario of nine families run and checked by hand, weekly and on demand | 88 compile; the 9 scenarios give their results. 2 use attributes of chores and subsets, which SalTyDB does not have; 1 is incomplete as published |
+| Arc | 6.1.0, Community Edition | walked by hand once, against a server without sign-in; the requests it sent are replayed by the test suite (47 steps) | the tree, the cube viewer, the subset editor, the lists of processes and chores and the sessions read. **A cell typed into the cube viewer is not written** (Arc asks for a change set, which SalTyDB does not have). The screens behind Arc's license were not walked |
+| Planning Analytics for Microsoft Excel | not run | It connects through Planning Analytics Workspace, not to a database, and needs Excel. Requests of the shapes it is documented to send are answered (40 steps in the test suite); the add-in itself has not been run against SalTyDB | - |
+| Planning Analytics Workspace | not run | It finds databases through an admin host, which SalTyDB does not have | - |
+
+Programs that speak TM1's own protocol and not REST, such as Architect and Perspectives, cannot
+connect.
+
 ## Notices
 
 Copyright (c) 2026 Tyler Salminen.
+
+TM1py, mdxpy, RushTI, bedrock and Arc are products or projects of Cubewise; Microsoft and Excel are
+trademarks of the Microsoft group of companies. SalTyDB is not affiliated with, endorsed by or
+sponsored by any of them: they are named only to say what SalTyDB was run with.
 
 IBM, TM1, Planning Analytics, Planning Analytics Workspace, Cognos and Cognos Analytics are
 trademarks or registered trademarks of International Business Machines Corporation, registered

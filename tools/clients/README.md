@@ -42,6 +42,27 @@ is off by default. The driver's server has it on. Without it TM1py cannot be con
 `node --test tools/clients/run.test.mjs` tests the driver and the proxy; it needs neither a client
 nor a server.
 
+## Recordings and replays
+
+`--record <file>` writes every request of the run. In the recording a request says who asked
+without what signs him in (`user`: the name of a Basic sign-in; `session`: a digest of the session
+cookie), and the suites mark where each of their scenarios begins (a request to `/__mark`, which
+the proxy answers itself).
+
+```
+node tools/clients/replay.mjs <first.jsonl> <second.jsonl> --out crates/saltydb-server/tests/blackbox --from 53 [--summary <file.json>]
+```
+
+turns two recordings of the TM1py scenarios into the replay scenarios of the server's own test
+suite (`53_scripting_*.json` onward): the requests in the order they were sent, each with the
+answer TM1py was given, without TM1py's name. Two recordings, because what differs between them
+is not expected. It prints, and writes into the summary, what it left out and why. After a new
+recording the files are written again (the old ones deleted first), and the list of scenarios in
+`tests/blackbox.rs` follows the files. See [docs/clients.md](../../docs/clients.md) for what the
+replays hold and do not hold.
+
+`node --test tools/clients/replay.test.mjs` tests it.
+
 ## The clients are not in the repository
 
 They live in a tools folder outside it: `--tools <folder>`, else `SALTYDB_CLIENT_TOOLS`, else a
@@ -89,3 +110,58 @@ users and deletes objects by fixed names), writes a `config.ini` with the run's 
 prints the counts and the failures by cause. `relaxed` starts the server with
 `Engine.MdxStrictNames` off and `Security.PasswordMinimumLength` 0: TM1py's tests write
 `[Dimension].[Element]` in MDX and use short passwords, which SalTyDB refuses by default.
+
+### RushTI
+
+```
+<tools>/venv/Scripts/python -m pip install --require-hashes --no-deps -r tools/clients/rushti/requirements.txt
+```
+
+on top of TM1py's packages. `rushti/test_tasks.py` makes a cube and a process, writes a task file
+of 20 tasks with dependencies (five ranks of four; the last task needs its whole rank), runs
+`rushti run --max-workers 4` on it and checks, from what the process wrote, that every task ran,
+that none ran before a task it needed, and, by the time taken (each task waits a second), that the
+workers ran beside each other. RushTI's own files of the run (its configuration with the run's
+password, its logs) are in the test's temporary folder.
+
+### bedrock
+
+bedrock's license does not allow publishing its text, so it is not here and nothing of it is.
+Fetch the asset of its release into its own folder of the tools folder:
+
+```
+<tools>/bedrock-4.1.4/processes-all.json    from https://github.com/cubewise-code/bedrock/releases/download/v4.1.4/processes-all.json
+```
+
+(or name the file with `SALTYDB_BEDROCK`). `bedrock/run.mjs` uses it only when its SHA-256 is the
+recorded one. It posts all 91 processes, compiles each, lists those that do not compile by cause,
+and runs one scenario of each of nine families on the driver's model, each with a result worked
+out by hand (`SCENARIOS` in the file). It fails when a process is not posted, when fewer compile
+than at the last run (`COMPILE_AT_LEAST`), or when a scenario does not give its result.
+`SALTYDB_BEDROCK_DETAIL=<file>` writes the compile errors in full, for looking into a cause.
+
+### Arc
+
+Arc is not run by the driver: it is a program with a browser's screens, and its license is per
+machine. It was walked by hand once (docs/clients.md). To walk it again: unzip Arc into its own
+folder of the tools folder, start a SalTyDB with `Server.ReferenceClients` on,
+start `node tools/clients/record.mjs --to http://127.0.0.1:<port> --out arc.jsonl`, write Arc's
+`settings.yml` beside its program
+
+```
+portno: <a free port>
+connections:
+  - url: http://127.0.0.1:<the proxy's port>
+    name: Zorblat
+```
+
+start Arc, open `http://127.0.0.1:<portno>` and walk the screens. The recording becomes the
+replay scenario with
+
+```
+node tools/clients/replay.mjs arc.jsonl arc.jsonl --out crates/saltydb-server/tests/blackbox --from 77 --prefix developer_tool --whole screens --open --what "a developer tool" --leave BeginChangeSet
+```
+
+(`--open` for a server that asked for no sign-in, as the one walked; `--leave` for requests the
+server does not answer yet, which are listed and not replayed). Starting a trial, accepting its
+terms and signing in are the owner's to do.

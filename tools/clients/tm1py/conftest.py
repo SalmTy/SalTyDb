@@ -11,6 +11,7 @@ without one.
 """
 
 import os
+import urllib.request
 
 import pytest
 from TM1py import TM1Service
@@ -23,12 +24,21 @@ def _setting(name):
     return value
 
 
+def pytest_runtest_logstart(nodeid, location):
+    """Says where a scenario begins to the proxy that records the run, when there is one."""
+    mark = os.environ.get("SALTYDB_CLIENT_MARK")
+    if mark:
+        urllib.request.urlopen(urllib.request.Request(mark, data=nodeid.encode("utf-8"), method="POST"), timeout=10).close()
+
+
 @pytest.fixture(scope="session")
 def server():
     """Where the server is and what was put into it."""
     return {
         "address": _setting("SALTYDB_CLIENT_ADDRESS"),
         "port": int(_setting("SALTYDB_CLIENT_PORT")),
+        # (What the server says it listens on: another port when the run is recorded through a proxy.)
+        "server_port": int(os.environ.get("SALTYDB_CLIENT_SERVER_PORT") or _setting("SALTYDB_CLIENT_PORT")),
         "user": _setting("SALTYDB_CLIENT_USER"),
         "password": _setting("SALTYDB_CLIENT_PASSWORD"),
         "database": _setting("SALTYDB_CLIENT_DATABASE"),

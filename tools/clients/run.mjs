@@ -33,7 +33,8 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { record, toFile } from './record.mjs';
+import { ASSET as BEDROCK } from './bedrock/run.mjs';
+import { MARK, record, toFile } from './record.mjs';
 
 /// Neither passed (0) nor failed (1): no suite ran (as tools/docker).
 export const NOTHING_RAN = 77;
@@ -72,6 +73,23 @@ export const CLIENTS = {
       return { command: python, args: ['-I', '-B', '-m', 'pytest', '-p', 'no:cacheprovider', '-q', join(here, 'tm1py')] };
     },
   },
+  rushti: {
+    title: 'RushTI (a task file of tools/clients/rushti run by several workers)',
+    program({ python, probe = runs }) {
+      if (!python) return { absent: 'no Python: give --python, or --tools <folder> with a venv in it (tools/clients/README.md)' };
+      const missing = probe(python, ['-I', '-c', 'import rushti.cli, TM1py, pytest']);
+      if (missing) return { absent: `${python} cannot import rushti, TM1py and pytest (${missing}): pip install -r tools/clients/rushti/requirements.txt` };
+      return { command: python, args: ['-I', '-B', '-m', 'pytest', '-p', 'no:cacheprovider', '-q', join(here, 'rushti')] };
+    },
+  },
+  bedrock: {
+    title: 'bedrock (every process posted and compiled, a scenario of each family run)',
+    program({ tools, bedrock, exists = existsSync }) {
+      const file = bedrock ?? (tools ? join(tools, BEDROCK.folder, BEDROCK.file) : undefined);
+      if (!file || !exists(file)) return { absent: `no ${BEDROCK.file} of bedrock ${BEDROCK.version}${file ? ` at ${file}` : ''}: fetch ${BEDROCK.url} there, or name it with SALTYDB_BEDROCK (tools/clients/README.md)` };
+      return { command: process.execPath, args: [join(here, 'bedrock', 'run.mjs'), file] };
+    },
+  },
 };
 
 /// Why a program cannot be run with these arguments (its last line), or
@@ -86,7 +104,7 @@ function runs(program, args) {
 /// The command line as options. Unknown options and clients are refused:
 /// a misspelt `--require` must not pass as "nothing required".
 export function options(argv, env = {}) {
-  const o = { bin: env.SALTYDB_BIN, build: false, tools: env.SALTYDB_CLIENT_TOOLS, python: env.SALTYDB_CLIENT_PYTHON, only: [], require: [], record: undefined, keep: false };
+  const o = { bin: env.SALTYDB_BIN, build: false, tools: env.SALTYDB_CLIENT_TOOLS, python: env.SALTYDB_CLIENT_PYTHON, bedrock: env.SALTYDB_BEDROCK, only: [], require: [], record: undefined, keep: false };
   const client = (name, flag) => {
     if (!Object.hasOwn(CLIENTS, name ?? '')) throw new Error(`${flag} ${name ?? ''}: no such client (there ${Object.keys(CLIENTS).length === 1 ? 'is' : 'are'}: ${Object.keys(CLIENTS).join(', ')})`);
     return name;
@@ -165,11 +183,14 @@ export function configuration({ port, folder, password }) {
 }
 
 /// What the suites are told of the server, in their environment.
-export function environment({ port, password, base = process.env }) {
+/// (`listens`: the port the server itself listens on, where the suites reach
+/// it through the recording proxy's.)
+export function environment({ port, password, listens = port, base = process.env }) {
   return {
     ...base,
     SALTYDB_CLIENT_ADDRESS: '127.0.0.1',
     SALTYDB_CLIENT_PORT: String(port),
+    SALTYDB_CLIENT_SERVER_PORT: String(listens),
     SALTYDB_CLIENT_BASE_URL: `http://127.0.0.1:${port}/api/v1`,
     SALTYDB_CLIENT_USER: 'Admin',
     SALTYDB_CLIENT_PASSWORD: password,
@@ -258,7 +279,7 @@ async function main() {
   const results = {};
   const programs = {};
   for (const name of names) {
-    const p = CLIENTS[name].program({ python, tools });
+    const p = CLIENTS[name].program({ python, tools, bedrock: o.bedrock });
     if (p.absent !== undefined) results[name] = { absent: p.absent };
     else programs[name] = p;
   }
@@ -326,7 +347,9 @@ async function main() {
       clientPort = proxy.port;
       console.log(`recording the clients' requests to ${o.record} (through 127.0.0.1:${clientPort})`);
     }
-    const env = environment({ port: clientPort, password });
+    const env = environment({ port: clientPort, password, listens: port });
+    // (Where a suite says that a scenario begins, for the recording to be cut by.)
+    if (proxy) env.SALTYDB_CLIENT_MARK = `http://127.0.0.1:${clientPort}${MARK}`;
     for (const [name, p] of Object.entries(programs)) {
       console.log(`\n== ${name}: ${CLIENTS[name].title}`);
       const done = await new Promise((resolved) => {
