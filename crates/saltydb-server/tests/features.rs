@@ -178,8 +178,8 @@ fn serves_over_tls() {
     std::fs::write(&cert_file, cert.cert.pem()).unwrap();
     std::fs::write(&key_file, cert.signing_key.serialize_pem()).unwrap();
     let tls = saltydb_server::config::TlsConfig {
-        certificate_file: cert_file.to_string_lossy().into_owned(),
-        key_file: key_file.to_string_lossy().into_owned(),
+        certificate_file: cert_file.clone(),
+        key_file: key_file.clone(),
         ..Default::default()
     };
     let acceptor = saltydb_server::tls::acceptor(&tls).unwrap();

@@ -451,17 +451,10 @@ impl Fleet {
             node_id: IDS[me].into(),
             catalog_node: "a".into(),
             secret: saltydb_server::testkit::cluster_secret().into(),
-            secret_file: None,
-            shards: 0,
             replicas: self.replicas,
             snapshot_every_entries: self.snapshot_every,
-            snapshot_after_log_mb: 0,
             log_entries_to_keep: if self.snapshot_every > 0 { 0 } else { 1000 },
             listen: Some(format!("127.0.0.1:{}", self.listen[me])),
-            follower_reads: true,
-            election_timeout_ms: 0,
-            tls: None,
-            allow_unencrypted: false,
             // A node past the configured ones knows them and itself.
             nodes: (0..self.configured.max(me + 1))
                 .map(|i| ClusterNode {
@@ -471,6 +464,7 @@ impl Fleet {
                     failure_domain: None,
                 })
                 .collect(),
+            ..Default::default()
         });
         cfg
     }

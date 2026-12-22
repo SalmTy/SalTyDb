@@ -16,8 +16,7 @@ use crate::name::NameKey;
 use crate::{Error, Result};
 
 /// One hosted database.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct DatabaseConfig {
     pub name: String,
     pub storage: StorageConfig,
@@ -28,16 +27,13 @@ pub struct DatabaseConfig {
     /// other settings, how requests are authenticated, are the server's).
     pub security: SecurityRules,
     pub processes: ProcessConfig,
-    /// What the program hosting the database keeps with it (never read
-    /// from a file).
-    #[serde(skip)]
+    /// What the program hosting the database keeps with it.
     pub host: HostSettings,
     /// The most changed cells the sandboxes of one user hold together; a
     /// write into a sandbox that would pass it is refused. Set by the
     /// program hosting the database (the server's
-    /// `Server.MaxSandboxCellsPerUser`, for databases with security), never
-    /// read from a file. 0: no limit.
-    #[serde(skip)]
+    /// `Server.MaxSandboxCellsPerUser`, for databases with security). 0: no
+    /// limit.
     pub max_sandbox_cells_per_user: usize,
 }
 
@@ -198,19 +194,12 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    /// `LockWaitSeconds` (a second at least).
     pub(crate) fn lock_wait(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.lock_wait_seconds.max(1))
+        std::time::Duration::from_secs(self.lock_wait_seconds)
     }
 
-    /// `LockLeaseSeconds` (a second at least).
     pub(crate) fn lock_lease(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.lock_lease_seconds.max(1))
-    }
-
-    /// `ConsolidationCacheEntries` (one at least).
-    pub(crate) fn cache_limit(&self) -> usize {
-        self.consolidation_cache_entries.max(1)
+        std::time::Duration::from_secs(self.lock_lease_seconds)
     }
 }
 
@@ -258,8 +247,7 @@ impl std::fmt::Debug for HostSettings {
 /// The settings of a database's `Security` section the engine reads: the
 /// rules a new password keeps, whoever sets it (a request, or a process's
 /// `AssignClientPassword`), and who reads the security cubes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct SecurityRules {
     /// Shortest password accepted (0: any), as the reference server's
     /// `PasswordMinimumLength`. 12 by default, as password standards ask
@@ -389,6 +377,12 @@ impl DatabaseConfig {
         c
     }
 
+    /// The folder relative file names of processes and the documents
+    /// resolve against: `Processes.FileDirectory`, or the data directory.
+    pub fn file_directory(&self) -> &std::path::Path {
+        self.processes.file_directory.as_deref().unwrap_or(&self.storage.data_directory)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty()
             || self.name.len() > 64
@@ -404,6 +398,18 @@ impl DatabaseConfig {
         }
         if self.storage.log_segment_bytes < 4096 {
             return Err(Error::Config("Storage.LogSegmentBytes must be at least 4096".into()));
+        }
+        for (setting, value) in [
+            ("Engine.LockWaitSeconds", self.engine.lock_wait_seconds),
+            ("Engine.LockLeaseSeconds", self.engine.lock_lease_seconds),
+            ("Engine.ConsolidationCacheEntries", self.engine.consolidation_cache_entries as u64),
+            ("Engine.AuditLogMaxMb", self.engine.audit_log_max_mb),
+            ("Storage.BackupKeep", u64::from(self.storage.backup_keep)),
+            ("Processes.DebugTimeoutSeconds", self.processes.debug_timeout_seconds),
+        ] {
+            if value == 0 {
+                return Err(Error::Config(format!("{setting} must be at least 1")));
+            }
         }
         if self.security.password_history > MOST_PASSWORDS_REMEMBERED {
             return Err(Error::Config(format!("Security.PasswordHistory is at most {MOST_PASSWORDS_REMEMBERED}")));

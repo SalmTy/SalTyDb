@@ -98,20 +98,11 @@ fn start(dir: &std::path::Path, nodes: usize) -> Server {
                 node_id: ids[me].clone(),
                 catalog_node: "a".into(),
                 secret: saltydb_server::testkit::cluster_secret().into(),
-                secret_file: None,
-                shards: 0,
                 replicas: std::env::var("SALTYDB_LOAD_REPLICAS")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(nodes as u32),
-                snapshot_every_entries: 0,
-                snapshot_after_log_mb: 0,
-                log_entries_to_keep: 1000,
-                listen: None,
                 follower_reads: std::env::var("SALTYDB_LOAD_FOLLOWER_READS").ok().is_none_or(|v| v != "0"),
-                election_timeout_ms: 0,
-                tls: None,
-                allow_unencrypted: false,
                 nodes: (0..nodes)
                     .map(|i| ClusterNode {
                         id: ids[i].clone(),
@@ -120,6 +111,7 @@ fn start(dir: &std::path::Path, nodes: usize) -> Server {
                         failure_domain: None,
                     })
                     .collect(),
+                ..Default::default()
             });
         }
         let registry = Arc::new(Registry::open(&cfg).unwrap());

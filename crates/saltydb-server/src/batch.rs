@@ -376,6 +376,11 @@ fn independent_read(sub: &Sub) -> bool {
 pub const DEFAULT_READERS: usize = 8;
 pub const MAX_READERS: usize = 64;
 
+/// What a `BatchParallelReads` out of 1..=MAX_READERS is refused with.
+pub(crate) fn readers_refused() -> String {
+    format!("Server.BatchParallelReads is a number from 1 (one request after another) to {MAX_READERS}")
+}
+
 /// Runs independent reads on worker threads; the replies are in the order
 /// of the requests. The workers carry the batch's cancellation token.
 fn run_reads(

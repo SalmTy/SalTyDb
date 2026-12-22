@@ -196,22 +196,12 @@ pub struct Registry {
     /// Cluster membership (multi-node deployments).
     cluster: Option<Arc<crate::cluster::Cluster>>,
     default: NameKey,
-    max_request_bytes: usize,
     /// A body that stops arriving for this long ends its request.
     body_idle: Option<Duration>,
-    /// The server speaks HTTPS: its cookies are for HTTPS only.
-    secure_cookies: bool,
     /// Origins other than the server's own whose pages may change things.
     allowed_origins: Vec<String>,
     /// `Server.TrustedProxies`.
     trusted_proxies: Vec<Network>,
-    /// `Server.CompressResponses`.
-    compress_responses: bool,
-    /// Brotli's quality (`Server.BrotliQuality`).
-    brotli_quality: u32,
-    /// The port the server is configured to listen on.
-    http_port: u16,
-    max_batch_requests: usize,
     /// Most threads the reads of a batch run on, as it is now.
     batch_readers: Arc<std::sync::atomic::AtomicUsize>,
     /// The configuration file as read at start (`StaticConfiguration`).
@@ -239,8 +229,7 @@ impl Registry {
     /// Opens (and recovers) every configured database.
     pub fn open(config: &Config) -> saltydb_core::Result<Registry> {
         config.validate()?;
-        let default_name = config.server.default_database.clone().unwrap_or_else(|| config.databases[0].name.clone());
-        let default = NameKey::new(&default_name);
+        let default = NameKey::new(config.default_database());
         let mut databases = IndexMap::new();
         let cluster = config.cluster.clone().map(crate::cluster::Cluster::new);
         let threads = Arc::new(crate::threads::Threads::default());
@@ -311,28 +300,20 @@ impl Registry {
             databases,
             cluster,
             default,
-            max_request_bytes: config.server.max_request_bytes,
             body_idle: Some(config.server.request_body_idle_seconds).filter(|s| *s > 0).map(Duration::from_secs),
-            secure_cookies: config.server.tls.is_some(),
             allowed_origins: config
                 .server
                 .allowed_origins
                 .iter()
                 .map(|o| o.trim().trim_end_matches('/').to_ascii_lowercase())
                 .collect(),
-            trusted_proxies: config.server.trusted_proxies.iter().filter_map(|p| Network::parse(p)).collect(),
-            compress_responses: config.server.compress_responses,
-            brotli_quality: config.server.brotli_quality.min(11),
-            http_port: config.server.port,
-            max_batch_requests: config.server.max_batch_requests,
-            batch_readers: Arc::new(std::sync::atomic::AtomicUsize::new(
-                config.server.batch_parallel_reads.clamp(1, crate::batch::MAX_READERS),
-            )),
+            trusted_proxies: config.server.trusted_networks()?,
+            batch_readers: Arc::new(std::sync::atomic::AtomicUsize::new(config.server.batch_parallel_reads)),
             config: Arc::new(config.clone()),
             threads,
             stopping,
             admission: Arc::new(crate::admission::Admission::new(config.server.read_priority)),
-            write_threads: Arc::new(tokio::sync::Semaphore::new(write_threads(config.server.request_threads))),
+            write_threads: Arc::new(tokio::sync::Semaphore::new(write_threads(config.server.request_threads()))),
             users: Arc::new(UserLines::new(config.server.max_requests_per_user)),
             bodies: Arc::new(bodies::BodyBudget::new(
                 config.server.user_request_bodies_memory_mb,
@@ -359,6 +340,11 @@ impl Registry {
         for hosted in self.databases.values() {
             hosted.sessions.age_proofs(by);
         }
+    }
+
+    /// The server speaks HTTPS: its cookies are for HTTPS only.
+    fn secure_cookies(&self) -> bool {
+        self.config.server.tls.is_some()
     }
 
     pub fn default_db(&self) -> &Arc<Database> {
@@ -618,8 +604,8 @@ impl Work {
             debug_sessions: self.hosted.debug_sessions.clone(),
             session_subsets: self.hosted.session_subsets.clone(),
             threads: self.registry.threads.clone(),
-            http_port: self.registry.http_port,
-            secure: self.registry.secure_cookies,
+            http_port: self.registry.config.server.port,
+            secure: self.registry.secure_cookies(),
             batch_readers: self.registry.batch_readers.clone(),
             config: self.registry.config.clone(),
             batch_parallel: self.batch_parallel,
@@ -733,7 +719,7 @@ fn cross_site(method: &str, headers: &HeaderMap, allowed: &[String]) -> bool {
 /// only, for a year (`Strict-Transport-Security`: a browser that was sent
 /// to the server in the clear once is not sent there in the clear again).
 async fn handle(state: State<Arc<Registry>>, req: Request<AxumBody>) -> Response<AxumBody> {
-    let secure = state.0.secure_cookies;
+    let secure = state.0.secure_cookies();
     let mut response = handle_request(state, req).await;
     if secure {
         response.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
@@ -762,7 +748,11 @@ async fn respond(
     let peer = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>().map(|c| c.0 .0.ip());
     let peer = peer.map(|p| client_address(p, &headers, &registry.trusted_proxies));
     access.client = peer;
-    let coding = if registry.compress_responses { response_coding(&headers, registry.brotli_quality) } else { None };
+    let coding = if registry.config.server.compress_responses {
+        response_coding(&headers, registry.config.server.brotli_quality)
+    } else {
+        None
+    };
     // The sandbox header names the sandbox as `!sandbox=<name>` does.
     let query = match headers.get(crate::compat::SANDBOX_HEADER).and_then(|v| v.to_str().ok()) {
         Some(name) if !query.as_deref().is_some_and(|q| q.split('&').any(|p| p.starts_with("!sandbox="))) => {
@@ -829,8 +819,14 @@ async fn respond(
                         }
                         (axum::body::Bytes::new(), Some(upload))
                     }
-                    None => match receive(body, body_length, registry.max_request_bytes, registry.body_idle, &mut held)
-                        .await
+                    None => match receive(
+                        body,
+                        body_length,
+                        registry.config.server.max_request_bytes,
+                        registry.body_idle,
+                        &mut held,
+                    )
+                    .await
                     {
                         Ok(b) => (b, None),
                         Err(Receive::OverBudget) => {
@@ -868,7 +864,7 @@ async fn respond(
                         body,
                         upload,
                         _held: held,
-                        max_batch: registry.max_batch_requests,
+                        max_batch: registry.config.server.max_batch_requests,
                         batch_parallel: prefers_batch(&headers),
                         identity,
                         session,
@@ -911,7 +907,7 @@ async fn respond(
                     if let Ok(v) = HeaderValue::from_str(&format!(
                         "{}={id}; Path=/; HttpOnly; SameSite=Strict{}",
                         crate::auth::SESSION_COOKIE,
-                        if registry.secure_cookies { "; Secure" } else { "" }
+                        if registry.secure_cookies() { "; Secure" } else { "" }
                     )) {
                         response.headers_mut().append(header::SET_COOKIE, v);
                     }
@@ -1397,7 +1393,7 @@ impl std::io::Write for Cancellable<'_> {
 /// The request threads writes may hold at once, of `threads` configured
 /// (see `Registry::write_threads`).
 fn write_threads(threads: usize) -> usize {
-    threads.max(16) / 4 * 3
+    threads / 4 * 3
 }
 
 /// Bodies smaller than this are sent as they are.

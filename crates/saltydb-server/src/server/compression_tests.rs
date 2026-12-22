@@ -5,7 +5,7 @@ use std::io::Read;
 /// Writes leave a quarter of the request threads to reads.
 #[test]
 fn writes_hold_three_quarters_of_the_request_threads() {
-    assert_eq!((write_threads(2048), write_threads(16), write_threads(0)), (1536, 12, 12));
+    assert_eq!((write_threads(2048), write_threads(16)), (1536, 12));
 }
 
 fn body_of(resp: Response<AxumBody>) -> (Option<String>, Vec<u8>) {

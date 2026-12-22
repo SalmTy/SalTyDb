@@ -61,17 +61,7 @@ fn config(me: usize, dir: &Path, peers: &[u16], secured: bool) -> Config {
         node_id: IDS[me].into(),
         catalog_node: "a".into(),
         secret: saltydb_server::testkit::cluster_secret().into(),
-        secret_file: None,
-        shards: 0,
         replicas: 1,
-        snapshot_every_entries: 0,
-        snapshot_after_log_mb: 0,
-        log_entries_to_keep: 1000,
-        listen: None,
-        follower_reads: true,
-        election_timeout_ms: 0,
-        tls: None,
-        allow_unencrypted: false,
         nodes: (0..peers.len())
             .map(|i| ClusterNode {
                 id: IDS[i].into(),
@@ -80,6 +70,7 @@ fn config(me: usize, dir: &Path, peers: &[u16], secured: bool) -> Config {
                 failure_domain: None,
             })
             .collect(),
+        ..Default::default()
     });
     Config { databases, cluster, ..Config::default() }
 }

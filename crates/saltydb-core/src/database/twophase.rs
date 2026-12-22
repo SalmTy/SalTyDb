@@ -578,7 +578,7 @@ impl Database {
     /// abort) through staging; deterministic on every replica.
     pub(super) fn apply_shard_tx(&self, shard: u32, lsn: u64, timestamp_us: u64, ops: &[Op]) -> Result<Result<u64>> {
         let gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
-        let cache_limit = self.config.engine.cache_limit();
+        let cache_limit = self.config.engine.consolidation_cache_entries;
         let ts = timestamp_us / 1000;
         let current = self.model();
         let mut model = (*current).clone();

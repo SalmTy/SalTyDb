@@ -74,7 +74,7 @@ fn log_name(compact: &str, n: u64, process: &str) -> String {
 /// The settings a process run gets on this server.
 pub(crate) fn run_env(db: &Database, logs: &ErrorLogs, user: &str, security_access: bool) -> ti::Env {
     let cfg = db.config();
-    let file_root = cfg.processes.file_directory.clone().unwrap_or_else(|| cfg.storage.data_directory.clone());
+    let file_root = cfg.file_directory().to_path_buf();
     // (Error logs are kept in memory: the directory named is the one
     // relative file names resolve against.)
     let mut directory = std::path::absolute(&file_root).unwrap_or_else(|_| file_root.clone()).display().to_string();

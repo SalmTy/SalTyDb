@@ -36,18 +36,18 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// alone with `MinVersion` `1.3`; HTTP/1.1).
 pub fn acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&tls.certificate_file)
-        .map_err(|e| format!("cannot read the certificate file '{}': {e}", tls.certificate_file))?
+        .map_err(|e| format!("cannot read the certificate file '{}': {e}", tls.certificate_file.display()))?
         .collect::<Result<_, _>>()
-        .map_err(|e| format!("cannot read the certificate file '{}': {e}", tls.certificate_file))?;
+        .map_err(|e| format!("cannot read the certificate file '{}': {e}", tls.certificate_file.display()))?;
     if certs.is_empty() {
-        return Err(format!("the certificate file '{}' holds no certificate", tls.certificate_file));
+        return Err(format!("the certificate file '{}' holds no certificate", tls.certificate_file.display()));
     }
     // (Sealed as a whole or not: see `saltydb_core::secrets`.)
-    let key = saltydb_core::secrets::read_file(std::path::Path::new(&tls.key_file))
-        .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file))
+    let key = saltydb_core::secrets::read_file(&tls.key_file)
+        .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file.display()))
         .and_then(|pem| {
             PrivateKeyDer::from_pem_slice(&pem)
-                .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file))
+                .map_err(|e| format!("cannot read the private key file '{}': {e}", tls.key_file.display()))
         })?;
     let provider = Arc::new(crypto_provider());
     let versions: &[&'static rustls::SupportedProtocolVersion] = match tls.min_version {

@@ -624,7 +624,7 @@ impl Database {
         fs::create_dir_all(&dir)?;
         let lock = lock_directory(&dir)?;
         checkpoint::remove_temp_files(&dir, backup::STAGING_PREFIX);
-        let cache_limit = config.engine.cache_limit();
+        let cache_limit = config.engine.consolidation_cache_entries;
         let shards = Shards::new(&config);
 
         let started = std::time::Instant::now();
@@ -776,7 +776,7 @@ impl Database {
             audit: crate::audit::AuditLog::open(
                 dir.join(crate::audit::FILE),
                 crate::audit::Keeping {
-                    max_bytes: config.engine.audit_log_max_mb.max(1) << 20,
+                    max_bytes: config.engine.audit_log_max_mb << 20,
                     keep_days: config.engine.audit_log_keep_days,
                 },
             ),

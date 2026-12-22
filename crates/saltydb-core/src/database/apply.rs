@@ -41,7 +41,7 @@ impl Database {
             self.notify_catalog();
             return outcome;
         }
-        let cache_limit = self.config.engine.cache_limit();
+        let cache_limit = self.config.engine.consolidation_cache_entries;
         let ts = timestamp_us / 1000;
         let mut model = (*self.model()).clone();
         // (The changed cells a user's sandboxes may hold were counted where

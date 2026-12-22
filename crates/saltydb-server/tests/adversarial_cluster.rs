@@ -80,17 +80,7 @@ impl Cluster {
             node_id: ids[me].into(),
             catalog_node: "a".into(),
             secret: saltydb_server::testkit::cluster_secret().into(),
-            secret_file: None,
-            shards: 0,
             replicas: self.replicas,
-            snapshot_every_entries: 0,
-            snapshot_after_log_mb: 0,
-            log_entries_to_keep: 1000,
-            listen: None,
-            follower_reads: true,
-            election_timeout_ms: 0,
-            tls: None,
-            allow_unencrypted: false,
             nodes: (0..self.peer_ports.len())
                 .map(|i| ClusterNode {
                     id: ids[i].into(),
@@ -99,6 +89,7 @@ impl Cluster {
                     failure_domain: None,
                 })
                 .collect(),
+            ..Default::default()
         });
         cfg
     }

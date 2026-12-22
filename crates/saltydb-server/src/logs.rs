@@ -125,8 +125,7 @@ pub fn handles(segs: &[Segment]) -> bool {
 /// database reads the log's lines about that database, and sets nothing.
 fn runs_the_server(svc: &crate::rest::Services) -> bool {
     let cfg = &svc.config;
-    let default = cfg.server.default_database.clone().or_else(|| cfg.databases.first().map(|d| d.name.clone()));
-    cfg.databases.len() <= 1 || default.is_some_and(|d| d.eq_ignore_ascii_case(&svc.database))
+    cfg.databases.len() <= 1 || cfg.default_database().eq_ignore_ascii_case(&svc.database)
 }
 
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {

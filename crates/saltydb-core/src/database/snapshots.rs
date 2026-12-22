@@ -70,7 +70,7 @@ impl Database {
     /// their cells (minus cells of deleted elements); the state is made
     /// durable with a checkpoint.
     pub fn install_catalog_image(&self, lsn: u64, image: impl std::io::Read) -> Result<()> {
-        let cache_limit = self.config.engine.cache_limit();
+        let cache_limit = self.config.engine.consolidation_cache_entries;
         // (Read a frame at a time, as a checkpoint is: the cells of the
         // control cubes were held whole, then put into their stores.)
         let (mut model, _) = restore_streamed(

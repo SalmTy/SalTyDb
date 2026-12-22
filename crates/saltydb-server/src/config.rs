@@ -40,32 +40,40 @@ pub struct DatabaseConfig {
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        DatabaseConfig::of_engine(&saltydb_core::DatabaseConfig::default())
+        DatabaseConfig::from_core(&saltydb_core::DatabaseConfig::default())
     }
 }
 
 impl DatabaseConfig {
     /// A database storing its files under `dir` (handy for tests).
     pub fn in_dir(name: &str, dir: impl Into<PathBuf>) -> Self {
-        DatabaseConfig::of_engine(&saltydb_core::DatabaseConfig::in_dir(name, dir))
+        DatabaseConfig::from_core(&saltydb_core::DatabaseConfig::in_dir(name, dir))
+    }
+
+    /// The engine's settings, with the `Security` section's defaults beside
+    /// its password rules.
+    fn from_core(c: &saltydb_core::DatabaseConfig) -> Self {
+        DatabaseConfig {
+            name: c.name.clone(),
+            storage: c.storage.clone(),
+            engine: c.engine.clone(),
+            sharding: c.sharding.clone(),
+            security: SecurityConfig::default().with_rules(&c.security),
+            processes: c.processes.clone(),
+        }
     }
 
     /// What the engine is given: its own settings, the password rules, and
-    /// the server's settings to keep with the database (see [`security`]).
+    /// this configuration to keep with the database (see [`security`]).
     pub fn engine(&self) -> saltydb_core::DatabaseConfig {
         saltydb_core::DatabaseConfig {
             name: self.name.clone(),
             storage: self.storage.clone(),
             engine: self.engine.clone(),
             sharding: self.sharding.clone(),
-            security: SecurityRules {
-                password_minimum_length: self.security.password_minimum_length,
-                password_deny_common: self.security.password_deny_common,
-                password_history: self.security.password_history,
-                security_cubes_by_rights: self.security.security_cubes_by_rights,
-            },
+            security: self.security.rules(),
             processes: self.processes.clone(),
-            host: HostSettings::new(self.security.clone()),
+            host: HostSettings::new(self.clone()),
             // (The server sets it where users sign in: see `Registry::open`.)
             max_sandbox_cells_per_user: 0,
         }
@@ -73,26 +81,23 @@ impl DatabaseConfig {
 
     /// The configuration a database runs with, as the file would give it.
     pub fn of_engine(engine: &saltydb_core::DatabaseConfig) -> DatabaseConfig {
-        DatabaseConfig {
-            name: engine.name.clone(),
-            storage: engine.storage.clone(),
-            engine: engine.engine.clone(),
-            sharding: engine.sharding.clone(),
-            security: SecurityConfig {
-                password_minimum_length: engine.security.password_minimum_length,
-                password_deny_common: engine.security.password_deny_common,
-                password_history: engine.security.password_history,
-                security_cubes_by_rights: engine.security.security_cubes_by_rights,
-                ..engine.host.get::<SecurityConfig>().cloned().unwrap_or_default()
-            },
-            processes: engine.processes.clone(),
-        }
+        engine.host.get::<DatabaseConfig>().cloned().unwrap_or_else(|| DatabaseConfig::from_core(engine))
     }
 
+    /// Checked when the configuration is read, before any database is
+    /// opened.
     pub fn validate(&self) -> Result<()> {
         self.engine().validate()?;
         if !self.security.admin_password.is_empty() && !self.security.admin_password_hash.is_empty() {
             return Err(Error::Config("Security takes AdminPassword or AdminPasswordHash, not both".into()));
+        }
+        if !self.security.admin_password_hash.is_empty()
+            && !crate::auth::is_password_hash(&self.security.admin_password_hash)
+        {
+            return Err(Error::Config(format!(
+                "database '{}': Security.AdminPasswordHash is not a password hash (make one with saltydb --hash-password)",
+                self.name
+            )));
         }
         // A token is this provider's, and meant for this server, by its
         // issuer and audience: without them any token signed by a key of
@@ -119,7 +124,7 @@ impl DatabaseConfig {
 /// first password, so no one signs in to it.
 pub fn security(db: &saltydb_core::Database) -> &SecurityConfig {
     static SHUT: std::sync::OnceLock<SecurityConfig> = std::sync::OnceLock::new();
-    db.config().host.get::<SecurityConfig>().unwrap_or_else(|| {
+    db.config().host.get::<DatabaseConfig>().map(|c| &c.security).unwrap_or_else(|| {
         SHUT.get_or_init(|| SecurityConfig { mode: SecurityMode::Basic, ..SecurityConfig::default() })
     })
 }
@@ -228,7 +233,6 @@ pub struct SecurityConfig {
 
 impl Default for SecurityConfig {
     fn default() -> Self {
-        let rules = SecurityRules::default();
         SecurityConfig {
             mode: SecurityMode::None,
             admin_user: "Admin".into(),
@@ -238,16 +242,40 @@ impl Default for SecurityConfig {
             session_max_hours: 0,
             password_change_needs_current: false,
             oauth: None,
-            password_minimum_length: rules.password_minimum_length,
-            password_deny_common: rules.password_deny_common,
+            password_minimum_length: 0,
+            password_deny_common: false,
             maximum_login_attempts: 0,
             password_max_age_days: 0,
-            password_history: rules.password_history,
+            password_history: 0,
             max_inactive_days: 0,
             reauth_minutes: 0,
             hide_unknown_members: false,
-            security_cubes_by_rights: rules.security_cubes_by_rights,
+            security_cubes_by_rights: false,
             trust_users_of: Vec::new(),
+        }
+        .with_rules(&SecurityRules::default())
+    }
+}
+
+impl SecurityConfig {
+    /// The settings of the section the engine reads.
+    pub fn rules(&self) -> SecurityRules {
+        SecurityRules {
+            password_minimum_length: self.password_minimum_length,
+            password_deny_common: self.password_deny_common,
+            password_history: self.password_history,
+            security_cubes_by_rights: self.security_cubes_by_rights,
+        }
+    }
+
+    /// The section with the engine's settings these.
+    pub fn with_rules(self, rules: &SecurityRules) -> Self {
+        SecurityConfig {
+            password_minimum_length: rules.password_minimum_length,
+            password_deny_common: rules.password_deny_common,
+            password_history: rules.password_history,
+            security_cubes_by_rights: rules.security_cubes_by_rights,
+            ..self
         }
     }
 }
@@ -264,8 +292,9 @@ pub struct OAuthConfig {
     /// JSON Web Key Set URL (fetched at start and when an unknown key id
     /// appears).
     pub jwks_url: Option<String>,
-    /// Or a local JWKS file.
-    pub jwks_file: Option<std::path::PathBuf>,
+    /// Or a local JWKS file (relative paths are the configuration file's
+    /// folder's).
+    pub jwks_file: Option<PathBuf>,
     /// Claim holding the user name (the token's `sub` where it has none).
     /// `sub` by default: the subject is the one a provider never lets
     /// change, where a name a user can change would sign them in as
@@ -312,49 +341,42 @@ impl Default for OAuthConfig {
 /// `NodeId`. Each database's cubes are spread over `Shards` shards; shard
 /// `s` lives on the node listing it in `Shards` (default: round robin).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
 pub struct ClusterConfig {
     /// This node.
     pub node_id: String,
     /// Node that owns the catalog (dimensions, cube definitions, placement).
     pub catalog_node: String,
     /// Shared secret every peer connection must present.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub secret: String,
     /// Or the file that holds it (its first line), so that the
     /// configuration does not: read when the server starts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<PathBuf>,
     /// Total shards per database (default: one per node).
-    #[serde(default)]
     pub shards: u32,
     /// Copies of every shard, each kept by a consensus group (default:
     /// `min(3, nodes)`). The catalog is kept by every node.
-    #[serde(default)]
     pub replicas: u32,
     /// Build a consensus snapshot after this many log entries; the log up
-    /// to it is then purged. Default (0): by the size of the log instead,
-    /// see `snapshot_after_log_mb`.
-    #[serde(default)]
+    /// to it is then purged. 0, the default: by the size of the log
+    /// instead, see `snapshot_after_log_mb`.
     pub snapshot_every_entries: u64,
     /// A group builds a consensus snapshot once its log has grown by this
-    /// much since the last one, in MB (default 64), and by at least the
+    /// much since the last one, in MB (default 64, at least 1), and by at least the
     /// size of that snapshot: a snapshot is an image of the whole shard,
     /// so a large shard is not written out again for a few small writes.
-    #[serde(default)]
     pub snapshot_after_log_mb: u64,
     /// Log entries kept behind a snapshot, so briefly lagging replicas catch
     /// up from the log instead of a snapshot.
-    #[serde(default = "default_log_keep")]
     pub log_entries_to_keep: u64,
     /// Address the peer protocol listens on (default: this node's
     /// `Address` from `Nodes`).
-    #[serde(default)]
     pub listen: Option<String>,
     /// Replicas serve reads once they have applied the writes their node
     /// has seen committed (default true); false sends every read to the
     /// shard's leader.
-    #[serde(default = "default_true")]
     pub follower_reads: bool,
     /// How soon the nodes look for a new leader of a group once its leader
     /// has gone silent, in milliseconds (default 250, at least 150): they
@@ -363,19 +385,16 @@ pub struct ClusterConfig {
     /// Leaders send a heartbeat every 100 ms; on a network or disks that
     /// hold a node up for longer than twice this value, raise it, or the
     /// groups change leaders without need.
-    #[serde(default)]
     pub election_timeout_ms: u64,
     /// TLS between the nodes, each showing the other a certificate that
     /// names its node id. Every node of a cluster has it or none does. A
     /// cluster with an address other machines reach does not start without
     /// it, unless `AllowUnencrypted` says so.
-    #[serde(default)]
     pub tls: Option<ClusterTlsConfig>,
     /// Lets a cluster whose nodes are on different machines speak plain TCP
     /// (what the nodes send each other, the cells and the model, is
     /// readable on the way): for a network only the nodes reach. A warning
     /// is logged at each start. Every node of a cluster has it or none does.
-    #[serde(default)]
     pub allow_unencrypted: bool,
     pub nodes: Vec<ClusterNode>,
 }
@@ -388,12 +407,12 @@ pub struct ClusterConfig {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct ClusterTlsConfig {
     /// This node's certificate (PEM), which names its `NodeId`.
-    pub certificate_file: String,
+    pub certificate_file: PathBuf,
     /// Its private key (PEM).
-    pub key_file: String,
+    pub key_file: PathBuf,
     /// The certificate of the authority every node's certificate is signed
     /// by (PEM).
-    pub ca_file: String,
+    pub ca_file: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,34 +430,32 @@ pub struct ClusterNode {
     pub failure_domain: Option<String>,
 }
 
-fn default_log_keep() -> u64 {
-    1000
-}
-
-fn default_true() -> bool {
-    true
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        ClusterConfig {
+            node_id: String::new(),
+            catalog_node: String::new(),
+            secret: String::new(),
+            secret_file: None,
+            shards: 0,
+            replicas: 0,
+            snapshot_every_entries: 0,
+            snapshot_after_log_mb: 64,
+            log_entries_to_keep: 1000,
+            listen: None,
+            follower_reads: true,
+            election_timeout_ms: 250,
+            tls: None,
+            allow_unencrypted: false,
+            nodes: Vec::new(),
+        }
+    }
 }
 
 impl ClusterConfig {
-    /// The shortest wait before a node stands for election (see the field).
-    pub fn election_timeout_ms(&self) -> u64 {
-        match self.election_timeout_ms {
-            0 => 250,
-            ms => ms.max(150),
-        }
-    }
-
     /// Bytes of log after which a snapshot is due under the size rule.
     pub fn snapshot_after_log_bytes(&self) -> u64 {
-        (if self.snapshot_after_log_mb > 0 { self.snapshot_after_log_mb } else { 64 }) << 20
-    }
-
-    pub fn snapshot_every_entries(&self) -> u64 {
-        if self.snapshot_every_entries > 0 {
-            self.snapshot_every_entries
-        } else {
-            10_000
-        }
+        self.snapshot_after_log_mb << 20
     }
 
     pub fn shard_count(&self) -> u32 {
@@ -541,6 +558,12 @@ impl ClusterConfig {
                 return Err(Error::Config(format!("Cluster.{what} {id:?} is not in Cluster.Nodes")));
             }
         }
+        if self.election_timeout_ms < 150 {
+            return Err(Error::Config("Cluster.ElectionTimeoutMs must be at least 150".into()));
+        }
+        if self.snapshot_after_log_mb == 0 {
+            return Err(Error::Config("Cluster.SnapshotAfterLogMb must be at least 1".into()));
+        }
         match (&self.secret_file, self.secret.is_empty()) {
             (Some(_), false) => return Err(Error::Config("Cluster takes Secret or SecretFile, not both".into())),
             // (Read, and its length looked at, when the server starts.)
@@ -583,13 +606,31 @@ impl ClusterConfig {
 /// Whether a peer address (`host:port`) is this machine's own.
 fn loopback_address(address: &str) -> bool {
     let address = address.trim();
-    let host = match address.rsplit_once(':') {
+    loopback_host(match address.rsplit_once(':') {
         // (An IPv6 address without a port has colons of its own.)
         Some((host, port)) if !port.contains(']') && !host.is_empty() => host,
         _ => address,
-    };
+    })
+}
+
+/// Whether a host (a name, an address, an IPv6 address in brackets or not)
+/// is this machine's own.
+fn loopback_host(host: &str) -> bool {
+    let host = host.trim();
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    loopback_host(host)
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
+/// The host of an `http://` or `https://` address: no user before it, no
+/// port, path, query or fragment after it.
+fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    }
 }
 
 impl Default for Config {
@@ -746,9 +787,9 @@ pub struct ServerConfig {
 #[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
 pub struct TlsConfig {
     /// The certificate, followed by its intermediates if any.
-    pub certificate_file: String,
+    pub certificate_file: PathBuf,
     /// The private key (PKCS#8, PKCS#1 or SEC1).
-    pub key_file: String,
+    pub key_file: PathBuf,
     /// The oldest TLS version a client may use: `1.2` (with 1.3; the
     /// default) or `1.3` (alone).
     pub min_version: TlsVersion,
@@ -767,10 +808,35 @@ pub enum TlsVersion {
 impl ServerConfig {
     /// Whether only this machine reaches the address the server listens on.
     pub fn binds_loopback(&self) -> bool {
-        let address = self.bind_address.trim();
-        let address = address.strip_prefix('[').and_then(|a| a.strip_suffix(']')).unwrap_or(address);
-        address.eq_ignore_ascii_case("localhost")
-            || address.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        loopback_host(&self.bind_address)
+    }
+
+    /// `RequestThreads` (16 at least).
+    pub fn request_threads(&self) -> usize {
+        self.request_threads.max(16)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(1..=crate::batch::MAX_READERS).contains(&self.batch_parallel_reads) {
+            return Err(Error::Config(crate::batch::readers_refused()));
+        }
+        if self.brotli_quality > 11 {
+            return Err(Error::Config("Server.BrotliQuality is a number from 0 to 11".into()));
+        }
+        self.trusted_networks()?;
+        Ok(())
+    }
+
+    /// `TrustedProxies`, parsed.
+    pub(crate) fn trusted_networks(&self) -> Result<Vec<crate::server::Network>> {
+        let parse = |p: &String| {
+            crate::server::Network::parse(p).ok_or_else(|| {
+                Error::Config(format!(
+                    "Server.TrustedProxies: {p:?} is neither an address nor a network (address/bits)"
+                ))
+            })
+        };
+        self.trusted_proxies.iter().map(parse).collect()
     }
 }
 
@@ -908,13 +974,7 @@ impl ReportingConfig {
             }
             // (A report, and whatever `Headers` signs in with, readable on
             // the way.)
-            let host = w.url["http://".len().min(w.url.len())..].split(['/', '?', '#']).next().unwrap_or("");
-            let host = host.rsplit('@').next().unwrap_or("");
-            let host = match host.strip_prefix('[') {
-                Some(v6) => v6.split(']').next().unwrap_or(""),
-                None => host.split(':').next().unwrap_or(""),
-            };
-            if w.url.starts_with("http://") && !w.allow_unencrypted && !loopback_host(host) {
+            if w.url.starts_with("http://") && !w.allow_unencrypted && !loopback_host(url_host(&w.url)) {
                 return Err(Error::Config(
                     "Reporting.Webhook.Url is an http:// address on another machine: reports and Headers would be readable on the way (use https://, or set Reporting.Webhook.AllowUnencrypted)"
                         .into(),
@@ -926,11 +986,6 @@ impl ReportingConfig {
         }
         Ok(())
     }
-}
-
-/// Whether a host name is this machine's own.
-fn loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
 }
 
 /// How the connection to the mail server is protected.
@@ -1095,12 +1150,9 @@ impl Config {
                 return Err(Error::Config(format!("Server.DefaultDatabase {def:?} is not configured")));
             }
         }
-        for p in &self.server.trusted_proxies {
-            if crate::server::Network::parse(p).is_none() {
-                return Err(Error::Config(format!(
-                    "Server.TrustedProxies: {p:?} is neither an address nor a network (address/bits)"
-                )));
-            }
+        self.server.validate()?;
+        if let Err(e) = tracing_subscriber::EnvFilter::try_new(&self.logging.level) {
+            return Err(Error::Config(format!("Logging.Level {:?} is not a log filter: {e}", self.logging.level)));
         }
         // Without security every request is an administrator's, and an
         // administrator changes everything and runs commands on the server:
@@ -1108,12 +1160,20 @@ impl Config {
         if !self.server.allow_unauthenticated_access && !self.server.binds_loopback() {
             if let Some(open) = self.databases.iter().find(|db| db.security.mode == SecurityMode::None) {
                 return Err(Error::Config(format!(
-                    "database {:?} has no security (Security.Mode None) and Server.BindAddress {:?} is reached from                      other machines: anyone who reaches it would be its administrator. Give the database a                      Security.Mode, bind to 127.0.0.1, or set Server.AllowUnauthenticatedAccess to true",
+                    "database {:?} has no security (Security.Mode None) and Server.BindAddress {:?} is reached from \
+                     other machines: anyone who reaches it would be its administrator. Give the database a \
+                     Security.Mode, bind to 127.0.0.1, or set Server.AllowUnauthenticatedAccess to true",
                     open.name, self.server.bind_address
                 )));
             }
         }
         Ok(())
+    }
+
+    /// The database served at the unprefixed `/api/v1` path:
+    /// `Server.DefaultDatabase`, or the first one.
+    pub fn default_database(&self) -> &str {
+        self.server.default_database.as_deref().or(self.databases.first().map(|d| d.name.as_str())).unwrap_or("")
     }
 
     /// Reads the secrets the configuration names files for
@@ -1123,9 +1183,10 @@ impl Config {
     pub fn read_secret_files(&mut self) -> Result<()> {
         if let Some(c) = self.cluster.as_mut() {
             if let Some(file) = &c.secret_file {
-                let text = saltydb_core::secrets::read_text_file(file)
-                    .map_err(|e| Error::Config(format!("Cluster.SecretFile: cannot read {}: {e}", file.display())))?;
-                c.secret = text.lines().next().unwrap_or_default().trim().to_string();
+                c.secret = saltydb_core::secrets::read_first_line(file)
+                    .map_err(|e| Error::Config(format!("Cluster.SecretFile: cannot read {}: {e}", file.display())))?
+                    .trim()
+                    .to_string();
                 if c.secret.len() < 8 {
                     return Err(Error::Config(format!(
                         "Cluster.SecretFile: the secret in {} must be at least 8 characters",
@@ -1197,9 +1258,7 @@ impl Config {
     /// webhook's address and headers, the administrators' first passwords.
     pub fn open_sealed(&mut self) -> Result<()> {
         let open = |what: &str, v: &mut String| -> Result<()> {
-            if saltydb_core::secrets::is_sealed(v) {
-                *v = saltydb_core::secrets::open(v).map_err(|e| Error::Config(format!("{what}: {e}")))?;
-            }
+            *v = saltydb_core::secrets::open(v).map_err(|e| Error::Config(format!("{what}: {e}")))?;
             Ok(())
         };
         if let Some(c) = self.cluster.as_mut() {
@@ -1222,48 +1281,31 @@ impl Config {
 
     /// Resolves relative paths against the directory containing the config file.
     pub fn resolve_paths(&mut self, base: &Path) {
-        if let Some(f) = self.server.secret_key_file.as_mut().filter(|f| f.is_relative()) {
-            *f = base.join(&*f);
-        }
-        if let Some(tls) = self.server.tls.as_mut() {
-            for file in [&mut tls.certificate_file, &mut tls.key_file] {
-                if !file.is_empty() && Path::new(file.as_str()).is_relative() {
-                    *file = base.join(file.as_str()).to_string_lossy().into_owned();
-                }
+        let rebase = |p: &mut PathBuf| {
+            if p.is_relative() {
+                *p = base.join(&*p);
             }
+        };
+        let server = &mut self.server;
+        server.secret_key_file.iter_mut().for_each(rebase);
+        for tls in server.tls.iter_mut() {
+            [&mut tls.certificate_file, &mut tls.key_file].into_iter().for_each(rebase);
         }
         for db in &mut self.databases {
-            if db.storage.data_directory.is_relative() {
-                db.storage.data_directory = base.join(&db.storage.data_directory);
-            }
-            if let Some(d) = db.storage.backup_directory.as_mut().filter(|d| d.is_relative()) {
-                *d = base.join(&*d);
-            }
+            rebase(&mut db.storage.data_directory);
+            db.storage.backup_directory.iter_mut().for_each(rebase);
+            db.processes.file_directory.iter_mut().for_each(rebase);
+            db.security.oauth.iter_mut().filter_map(|o| o.jwks_file.as_mut()).for_each(rebase);
         }
-        if self.logging.directory.is_relative() {
-            self.logging.directory = base.join(&self.logging.directory);
-        }
-        if let Some(d) = self.reporting.directory.as_mut().filter(|d| d.is_relative()) {
-            *d = base.join(&*d);
-        }
-        if let Some(f) =
-            self.reporting.email.as_mut().and_then(|e| e.password_file.as_mut()).filter(|f| f.is_relative())
-        {
-            *f = base.join(&*f);
-        }
-        if let Some(f) =
-            self.reporting.webhook.as_mut().and_then(|w| w.headers_file.as_mut()).filter(|f| f.is_relative())
-        {
-            *f = base.join(&*f);
-        }
-        if let Some(f) = self.cluster.as_mut().and_then(|c| c.secret_file.as_mut()).filter(|f| f.is_relative()) {
-            *f = base.join(&*f);
-        }
-        if let Some(tls) = self.cluster.as_mut().and_then(|c| c.tls.as_mut()) {
-            for file in [&mut tls.certificate_file, &mut tls.key_file, &mut tls.ca_file] {
-                if Path::new(file.as_str()).is_relative() {
-                    *file = base.join(file.as_str()).to_string_lossy().into_owned();
-                }
+        rebase(&mut self.logging.directory);
+        let reporting = &mut self.reporting;
+        reporting.directory.iter_mut().for_each(rebase);
+        reporting.email.iter_mut().filter_map(|e| e.password_file.as_mut()).for_each(rebase);
+        reporting.webhook.iter_mut().filter_map(|w| w.headers_file.as_mut()).for_each(rebase);
+        for c in self.cluster.iter_mut() {
+            c.secret_file.iter_mut().for_each(rebase);
+            for tls in c.tls.iter_mut() {
+                [&mut tls.certificate_file, &mut tls.key_file, &mut tls.ca_file].into_iter().for_each(rebase);
             }
         }
     }
@@ -1301,8 +1343,8 @@ mod tests {
         let base = Path::new("/etc/saltydb");
         tls_cfg.resolve_paths(base);
         let tls = tls_cfg.server.tls.unwrap();
-        assert_eq!(Path::new(&tls.certificate_file), base.join("certs/server.pem"));
-        assert_eq!(Path::new(&tls.key_file), base.join("certs/server.key"));
+        assert_eq!(tls.certificate_file, base.join("certs/server.pem"));
+        assert_eq!(tls.key_file, base.join("certs/server.key"));
     }
 
     #[test]
@@ -1447,11 +1489,13 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         let clear = with(r#""Mode": "Basic", "AdminPassword": "harbour-key""#).unwrap();
         assert_eq!(clear.databases[0].security.admin_password, "harbour-key");
         let both = with(
-            r#""Mode": "Basic", "AdminPassword": "harbour-key", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$x$y""#,
+            r#""Mode": "Basic", "AdminPassword": "harbour-key", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA""#,
         );
         assert!(both.is_err_and(|e| e.to_string().contains("AdminPassword or AdminPasswordHash, not both")));
         assert!(with(r#""Mode": "Basic", "AdminPassword": "sealed:v1:abc""#).is_ok());
-        assert!(with(r#""Mode": "Basic", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$x$y""#).is_ok());
+        assert!(with(&format!(r#""Mode": "Basic", "AdminPasswordHash": "{HASH}""#)).is_ok());
+        let not_a_hash = with(r#""Mode": "Basic", "AdminPasswordHash": "h""#).unwrap_err().to_string();
+        assert!(not_a_hash.contains("Security.AdminPasswordHash is not a password hash"), "{not_a_hash}");
     }
 
     /// A cluster with an address other machines reach needs TLS between its
@@ -1560,8 +1604,11 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert!(Config::from_json(r#"{"Databases":[]}"#).is_err());
         assert!(Config::from_json(r#"{"Server":{"DefaultDatabase":"Nope"}}"#).is_err());
     }
+    /// A password hash as `saltydb --hash-password` writes one (its form).
+    const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA";
+
     /// A database's `Security` section with every key given.
-    const SECURITY_GIVEN: &str = r#"{"Mode":"Mixed","AdminUser":"Root","AdminPassword":"","AdminPasswordHash":"h","SessionTimeoutMinutes":7,"SessionMaxHours":3,"PasswordChangeNeedsCurrent":true,"OAuth":{"Issuer":"https://id.example.org","Audience":"api://db","JwksUrl":"https://id.example.org/keys","JwksFile":"keys.json","UsernameClaim":"email","GroupsClaim":"realm.roles","AutoCreateUsers":false,"Algorithms":["ES256"],"AdministratorGroupsFromToken":true},"PasswordMinimumLength":9,"PasswordDenyCommon":true,"MaximumLoginAttempts":4,"PasswordMaxAgeDays":90,"PasswordHistory":5,"MaxInactiveDays":30,"ReauthMinutes":15,"HideUnknownMembers":true,"SecurityCubesByRights":false,"TrustUsersOf":["other"]}"#;
+    const SECURITY_GIVEN: &str = r#"{"Mode":"Mixed","AdminUser":"Root","AdminPassword":"","AdminPasswordHash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA","SessionTimeoutMinutes":7,"SessionMaxHours":3,"PasswordChangeNeedsCurrent":true,"OAuth":{"Issuer":"https://id.example.org","Audience":"api://db","JwksUrl":"https://id.example.org/keys","JwksFile":"keys.json","UsernameClaim":"email","GroupsClaim":"realm.roles","AutoCreateUsers":false,"Algorithms":["ES256"],"AdministratorGroupsFromToken":true},"PasswordMinimumLength":9,"PasswordDenyCommon":true,"MaximumLoginAttempts":4,"PasswordMaxAgeDays":90,"PasswordHistory":5,"MaxInactiveDays":30,"ReauthMinutes":15,"HideUnknownMembers":true,"SecurityCubesByRights":false,"TrustUsersOf":["other"]}"#;
 
     /// The section as the defaults write it.
     const SECURITY_DEFAULT: &str = r#"{"Mode":"None","AdminUser":"Admin","AdminPassword":"","AdminPasswordHash":"","SessionTimeoutMinutes":60,"SessionMaxHours":0,"PasswordChangeNeedsCurrent":false,"OAuth":null,"PasswordMinimumLength":12,"PasswordDenyCommon":false,"MaximumLoginAttempts":0,"PasswordMaxAgeDays":0,"PasswordHistory":0,"MaxInactiveDays":0,"ReauthMinutes":0,"HideUnknownMembers":false,"SecurityCubesByRights":true,"TrustUsersOf":[]}"#;
@@ -1581,7 +1628,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!(s.mode, SecurityMode::Mixed);
         assert_eq!(
             (s.admin_user.as_str(), s.admin_password.as_str(), s.admin_password_hash.as_str()),
-            ("Root", "", "h")
+            ("Root", "", HASH)
         );
         assert_eq!((s.session_timeout_minutes, s.session_max_hours, s.password_change_needs_current), (7, 3, true));
         assert_eq!((s.password_minimum_length, s.password_deny_common, s.password_history), (9, true, 5));
@@ -1663,13 +1710,14 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!(written(&DatabaseConfig::of_engine(db.config()))["Security"].to_string(), SECURITY_GIVEN);
 
         // The registry opens each database of the file with its section.
-        let mut file = with_security(r#"{"Mode":"Basic","AdminPasswordHash":"h","ReauthMinutes":3}"#).unwrap();
+        let mut file =
+            with_security(&format!(r#"{{"Mode":"Basic","AdminPasswordHash":"{HASH}","ReauthMinutes":3}}"#)).unwrap();
         file.databases[0].storage.data_directory = dir.path().join("registry");
         file.databases[0].storage.sync_mode = saltydb_core::config::SyncMode::Never;
         let registry = crate::Registry::open(&file).unwrap();
         let opened = registry.databases().next().unwrap();
         let kept = security(opened);
-        assert_eq!((kept.mode, kept.admin_password_hash.as_str(), kept.reauth_minutes), (SecurityMode::Basic, "h", 3));
+        assert_eq!((kept.mode, kept.admin_password_hash.as_str(), kept.reauth_minutes), (SecurityMode::Basic, HASH, 3));
     }
 
     /// A database opened without its `Security` section (not by the server)
@@ -1685,5 +1733,145 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert!(shut.admin_password.is_empty() && shut.admin_password_hash.is_empty());
         // (The file's own default stays no authentication.)
         assert_eq!(SecurityConfig::default().mode, SecurityMode::None);
+    }
+
+    /// Settings that a value can only be wrong for are refused when the
+    /// configuration is read, not taken as some other value.
+    #[test]
+    fn values_no_setting_can_take_are_refused() {
+        let db = |section: &str| format!(r#"{{"Databases":[{{"Name":"d",{section}}}]}}"#);
+        let cluster = |more: &str| {
+            format!(
+                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef",{more}"Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}}]}}}}"#
+            )
+        };
+        for (text, error) in [
+            (db(r#""Engine":{"LockWaitSeconds":0}"#), "Engine.LockWaitSeconds must be at least 1"),
+            (db(r#""Engine":{"LockLeaseSeconds":0}"#), "Engine.LockLeaseSeconds must be at least 1"),
+            (db(r#""Engine":{"ConsolidationCacheEntries":0}"#), "Engine.ConsolidationCacheEntries must be at least 1"),
+            (db(r#""Engine":{"AuditLogMaxMb":0}"#), "Engine.AuditLogMaxMb must be at least 1"),
+            (db(r#""Storage":{"BackupKeep":0}"#), "Storage.BackupKeep must be at least 1"),
+            (db(r#""Processes":{"DebugTimeoutSeconds":0}"#), "Processes.DebugTimeoutSeconds must be at least 1"),
+            (
+                db(r#""Security":{"AdminPasswordHash":"not-a-hash"}"#),
+                "Security.AdminPasswordHash is not a password hash",
+            ),
+            (cluster(r#""ElectionTimeoutMs":149,"#), "Cluster.ElectionTimeoutMs must be at least 150"),
+            (cluster(r#""ElectionTimeoutMs":0,"#), "Cluster.ElectionTimeoutMs must be at least 150"),
+            (cluster(r#""SnapshotAfterLogMb":0,"#), "Cluster.SnapshotAfterLogMb must be at least 1"),
+            (r#"{"Server":{"BatchParallelReads":0}}"#.into(), "Server.BatchParallelReads is a number from 1"),
+            (r#"{"Server":{"BatchParallelReads":65}}"#.into(), "Server.BatchParallelReads is a number from 1"),
+            (r#"{"Server":{"BrotliQuality":12}}"#.into(), "Server.BrotliQuality is a number from 0 to 11"),
+            (r#"{"Logging":{"Level":"saltydb=loudest"}}"#.into(), "Logging.Level"),
+            (r#"{"Server":{"TrustedProxies":["10.0.0.0/99"]}}"#.into(), "Server.TrustedProxies"),
+        ] {
+            let said = Config::from_json(&text).unwrap_err().to_string();
+            assert!(said.contains(error), "{text}: {said}");
+        }
+        for good in [
+            db(
+                r#""Engine":{"LockWaitSeconds":1,"LockLeaseSeconds":1,"ConsolidationCacheEntries":1,"AuditLogMaxMb":1}"#,
+            ),
+            db(r#""Storage":{"BackupKeep":1},"Processes":{"DebugTimeoutSeconds":1}"#),
+            cluster(r#""ElectionTimeoutMs":150,"SnapshotAfterLogMb":1,"#),
+            r#"{"Server":{"BatchParallelReads":64,"BrotliQuality":11},"Logging":{"Level":"saltydb_core=debug,info"}}"#
+                .into(),
+            r#"{"Server":{"BatchParallelReads":1,"BrotliQuality":0}}"#.into(),
+        ] {
+            Config::from_json(&good).unwrap();
+        }
+        // (A cluster's settings left out are the documented ones.)
+        let c = Config::from_json(&cluster("")).unwrap().cluster.unwrap();
+        assert_eq!((c.election_timeout_ms, c.snapshot_after_log_bytes(), c.log_entries_to_keep), (250, 64 << 20, 1000));
+        assert!(c.follower_reads && c.snapshot_every_entries == 0);
+        // (The fewest request threads.)
+        let threads = |n| ServerConfig { request_threads: n, ..ServerConfig::default() }.request_threads();
+        assert_eq!((threads(0), threads(16), threads(2048)), (16, 16, 2048));
+    }
+
+    /// A process's \`FileDirectory\` and a local \`JwksFile\` given as relative
+    /// paths are the configuration file's folder's, as the data directory
+    /// is; the documents are kept, and backed up, in that folder.
+    #[test]
+    fn relative_file_directory_and_jwks_file_are_the_configuration_folders() {
+        let mut cfg = Config::from_json(
+            r#"{"Databases":[{"Name":"d","Storage":{"DataDirectory":"data"},"Processes":{"FileDirectory":"files"},
+                "Security":{"OAuth":{"JwksFile":"keys/jwks.json"}}},
+                {"Name":"e","Storage":{"DataDirectory":"other"}}]}"#,
+        )
+        .unwrap();
+        let base = Path::new("/etc/saltydb");
+        cfg.resolve_paths(base);
+        let d = &cfg.databases[0];
+        assert_eq!(d.processes.file_directory.as_deref(), Some(base.join("files").as_path()));
+        assert_eq!(
+            d.security.oauth.as_ref().unwrap().jwks_file.as_deref(),
+            Some(base.join("keys/jwks.json").as_path())
+        );
+        assert_eq!(d.engine().file_directory(), base.join("files"));
+        // Without one: the data directory.
+        assert_eq!(cfg.databases[1].engine().file_directory(), base.join("other"));
+    }
+
+    /// One reading of a host, for the address the server listens on, the
+    /// cluster's addresses and a webhook's: IPv6 in brackets or not, any
+    /// case of \`localhost\`, a user before the host passed over.
+    #[test]
+    fn hosts_are_read_one_way() {
+        for local in ["127.0.0.1", "127.0.0.9", "::1", "[::1]", "localhost", "LocalHost", " [::1] ", "[localhost]"] {
+            assert!(loopback_host(local), "{local:?}");
+        }
+        for other in ["0.0.0.0", "::", "[::]", "10.0.0.2", "[2001:db8::1]", "localhost.example.org", "", "[::1"] {
+            assert!(!loopback_host(other), "{other:?}");
+        }
+        for (address, local) in [
+            ("127.0.0.1:7101", true),
+            ("[::1]:7101", true),
+            ("localhost:7101", true),
+            ("[2001:db8::1]:7101", false),
+            ("2001:db8::1", false),
+            ("node-a:7101", false),
+        ] {
+            assert_eq!(loopback_address(address), local, "{address}");
+        }
+        for (url, host) in [
+            ("http://127.0.0.1:9000/x", "127.0.0.1"),
+            ("http://[::1]:9000/x", "::1"),
+            ("http://[::1]/x", "::1"),
+            ("http://localhost?x=1", "localhost"),
+            ("http://localhost#top", "localhost"),
+            ("http://localhost@hooks.example.org/x", "hooks.example.org"),
+            ("http://user:pw@[::1]:80/x", "::1"),
+            ("https://hooks.example.org", "hooks.example.org"),
+        ] {
+            assert_eq!(url_host(url), host, "{url}");
+        }
+        // (The refusal of an open database on a reached address reads as one
+        // sentence.)
+        let said = Config::from_json(r#"{"Server":{"BindAddress":"0.0.0.0"}}"#).unwrap_err().to_string();
+        assert!(said.contains("reached from other machines: anyone") && !said.contains("  "), "{said}");
+    }
+
+    /// What \`ActiveConfiguration\` shows of a database is the configuration
+    /// it was opened with, as the server opened it: the shards it is spread
+    /// over in a cluster, not the file's.
+    #[test]
+    fn a_database_shows_the_configuration_it_runs_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = DatabaseConfig::in_dir("d", dir.path().join("d"));
+        file.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let mut running = file.clone();
+        running.sharding.shards = 3;
+        let db = saltydb_core::Database::open(running.engine()).unwrap();
+        let shown = serde_json::to_value(DatabaseConfig::of_engine(db.config())).unwrap();
+        assert_eq!((&shown["Sharding"]["Shards"], &shown["Name"]), (&serde_json::json!(3), &serde_json::json!("d")));
+        assert_eq!(serde_json::to_value(&file).unwrap()["Sharding"]["Shards"], serde_json::json!(0));
+        // Opened without the server: the engine's settings, and the
+        // section's defaults beside its password rules.
+        let mut bare = saltydb_core::DatabaseConfig::in_dir("bare", dir.path().join("bare"));
+        bare.security.password_minimum_length = 20;
+        let shown = DatabaseConfig::of_engine(&bare);
+        assert_eq!((shown.name.as_str(), shown.security.password_minimum_length), ("bare", 20));
+        assert_eq!(shown.security.mode, SecurityMode::None);
     }
 }

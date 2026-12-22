@@ -354,7 +354,7 @@ impl Transaction<'_> {
         }
         // (Whatever is staged here may change how the next cell is held.)
         self.last = None;
-        let cache_limit = self.db.config.engine.cache_limit();
+        let cache_limit = self.db.config.engine.consolidation_cache_entries;
         let ops = self.db.place_new_cubes(&self.model, ops);
         // On a cluster, a publish is worked out here, on the transaction's
         // model, into the writes and the discard it comes to (see
@@ -819,7 +819,7 @@ impl Transaction<'_> {
             // On a cluster the staged changes commit through consensus (and
             // are applied by every node's state machine).
             self.materialize_all();
-            let cache_limit = db.config.engine.cache_limit();
+            let cache_limit = db.config.engine.consolidation_cache_entries;
             let ops = for_cluster(&self.base, std::mem::take(&mut self.ops), cache_limit, self.now)?;
             let model = std::mem::take(&mut self.model);
             // The cubes it owns, as the database has them (not those it
@@ -890,7 +890,7 @@ impl Transaction<'_> {
                 let published = match views {
                     false => None,
                     true => {
-                        let cache_limit = db.config.engine.cache_limit();
+                        let cache_limit = db.config.engine.consolidation_cache_entries;
                         let mut next = (*current).clone();
                         for op in self.ops.iter().filter(|o| o.leaves_cells()) {
                             stage(&mut next, op, &mut Vec::new(), cache_limit, self.now)?;
@@ -1039,7 +1039,7 @@ impl Transaction<'_> {
         // (From here the writes are staged again from the operations.)
         RESTAGED.fetch_add(1, Ordering::Relaxed);
         self.materialize_all();
-        let cache_limit = db.config.engine.cache_limit();
+        let cache_limit = db.config.engine.consolidation_cache_entries;
         // The cell addresses of the operations are element ids of the model
         // they were staged on. Ids are places in a dimension's pool: an
         // element this transaction added and one another writer added

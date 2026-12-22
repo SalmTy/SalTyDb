@@ -131,12 +131,7 @@ fn change(db: &dyn Backend, svc: &Services, body: &[u8]) -> R<()> {
                 ("BatchParallelReads", Some(n)) if (1..=crate::batch::MAX_READERS as u64).contains(&n) => {
                     readers = Some(n as usize)
                 }
-                ("BatchParallelReads", _) => {
-                    return Err(bad_request(format!(
-                        "Server.BatchParallelReads is a number from 1 (one request after another) to {}",
-                        crate::batch::MAX_READERS
-                    )))
-                }
+                ("BatchParallelReads", _) => return Err(bad_request(crate::batch::readers_refused())),
                 _ => return Err(in_file(&format!("Server.{k}"))),
             }
         }

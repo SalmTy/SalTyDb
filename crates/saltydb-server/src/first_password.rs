@@ -384,7 +384,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for security in [
             r#""AdminPassword": "sealed:v1:abc""#,
-            r#""AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$x$y""#,
+            r#""AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA""#,
             r#""AdminUser": "Skipper""#,
         ] {
             let before = basic(security);
@@ -488,7 +488,7 @@ mod tests {
     fn a_password_and_a_hash_together_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let both = basic(&format!(
-            r#""AdminPassword": "{PASSWORD}", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$x$y""#
+            r#""AdminPassword": "{PASSWORD}", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA""#
         ));
         let path = file(dir.path(), &both);
         let refused = hash_in_file(&path).unwrap_err().to_string();

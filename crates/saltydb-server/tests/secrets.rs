@@ -87,8 +87,8 @@ fn secrets_are_sealed_with_the_servers_key() {
     std::fs::write(&pem, secrets::seal_file_contents(cert.signing_key.serialize_pem().as_bytes()).unwrap()).unwrap();
     assert!(!std::fs::read_to_string(&pem).unwrap().contains("PRIVATE KEY-----\n"));
     let tls = saltydb_server::config::TlsConfig {
-        certificate_file: crt.to_string_lossy().into_owned(),
-        key_file: pem.to_string_lossy().into_owned(),
+        certificate_file: crt.clone(),
+        key_file: pem.clone(),
         min_version: Default::default(),
     };
     assert!(saltydb_server::tls::acceptor(&tls).is_ok());

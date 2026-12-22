@@ -12,6 +12,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -109,17 +110,17 @@ fn names_node(cert: &CertificateDer<'_>, name: &ServerName<'_>) -> bool {
         .is_ok_and(|parsed| rustls::client::verify_server_name(&parsed, name).is_ok())
 }
 
-fn bad(what: &str, file: &str, e: impl std::fmt::Display) -> String {
-    format!("Cluster.Tls: cannot read the {what} '{file}': {e}")
+fn bad(what: &str, file: &Path, e: impl std::fmt::Display) -> String {
+    format!("Cluster.Tls: cannot read the {what} '{}': {e}", file.display())
 }
 
-fn certificates(what: &str, file: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+fn certificates(what: &str, file: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(file)
         .map_err(|e| bad(what, file, e))?
         .collect::<Result<_, _>>()
         .map_err(|e| bad(what, file, e))?;
     if certs.is_empty() {
-        return Err(format!("Cluster.Tls: the {what} '{file}' holds no certificate"));
+        return Err(format!("Cluster.Tls: the {what} '{}' holds no certificate", file.display()));
     }
     Ok(certs)
 }
@@ -133,8 +134,8 @@ impl PeerTls {
         let authorities = certificates("certificate authority file", &cfg.ca_file)?;
         // (Sealed as a whole or not: see `saltydb_core::secrets`.)
         let key = || {
-            saltydb_core::secrets::read_file(std::path::Path::new(&cfg.key_file))
-                .map_err(|e| format!("Cluster.Tls: the private key file {}: {e}", cfg.key_file))
+            saltydb_core::secrets::read_file(&cfg.key_file)
+                .map_err(|e| format!("Cluster.Tls: the private key file {}: {e}", cfg.key_file.display()))
                 .and_then(|pem| {
                     PrivateKeyDer::from_pem_slice(&pem).map_err(|e| bad("private key file", &cfg.key_file, e))
                 })
@@ -145,7 +146,7 @@ impl PeerTls {
         if !names_node(&chain[0], &name) {
             return Err(format!(
                 "Cluster.Tls: the certificate '{}' does not name this node ('{node}'): each node has its own (saltydb --issue-node-certificate {node})",
-                cfg.certificate_file
+                cfg.certificate_file.display()
             ));
         }
         let mut roots = rustls::RootCertStore::empty();
@@ -353,9 +354,9 @@ mod tests {
     fn tls(dir: &std::path::Path, node: &str) -> ClusterTlsConfig {
         let d = dir.join(node);
         ClusterTlsConfig {
-            certificate_file: d.join("node.pem").to_string_lossy().into_owned(),
-            key_file: d.join("node.key").to_string_lossy().into_owned(),
-            ca_file: d.join("ca.pem").to_string_lossy().into_owned(),
+            certificate_file: d.join("node.pem"),
+            key_file: d.join("node.key"),
+            ca_file: d.join("ca.pem"),
         }
     }
 

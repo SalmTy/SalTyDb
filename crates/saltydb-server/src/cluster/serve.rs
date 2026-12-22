@@ -140,9 +140,9 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
             // the leader for the lease (the longest election timeout) plus
             // its own election timeout, drawn between the two: 0.75 to 1 s
             // with the default of 250 ms. A heartbeat every 100 ms.
-            heartbeat_interval: 100.min(cfg.election_timeout_ms() * 2 / 5),
-            election_timeout_min: cfg.election_timeout_ms(),
-            election_timeout_max: cfg.election_timeout_ms() * 2,
+            heartbeat_interval: 100.min(cfg.election_timeout_ms * 2 / 5),
+            election_timeout_min: cfg.election_timeout_ms,
+            election_timeout_max: cfg.election_timeout_ms * 2,
             // By the size of the log unless a number of entries is
             // configured (see `watch_log_size`).
             snapshot_policy: match cfg.snapshot_every_entries {
@@ -150,7 +150,10 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
                 n => openraft::SnapshotPolicy::LogsSinceLast(n),
             },
             max_in_snapshot_log_to_keep: cfg.log_entries_to_keep,
-            purge_batch_size: cfg.snapshot_every_entries().clamp(1, 256),
+            purge_batch_size: match cfg.snapshot_every_entries {
+                0 => 256,
+                n => n.min(256),
+            },
             // How long a piece of a snapshot may take to be acknowledged.
             // The last piece is acknowledged once the receiver has installed
             // the snapshot (a shard's runs: seconds to minutes); with the

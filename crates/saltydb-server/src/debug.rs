@@ -149,7 +149,7 @@ fn start(
     let mut env = crate::process::run_env(db, &svc.error_logs, &principal().user, principal().admin);
     env.refuse = crate::process::refused_lately(db, svc);
     env.sandbox = sandbox;
-    let timeout = Duration::from_secs(cfg.processes.debug_timeout_seconds.max(1));
+    let timeout = Duration::from_secs(cfg.processes.debug_timeout_seconds);
     // The run is listed among the server's running work (`Threads`) for as
     // long as it lives, paused or running, as the reference server lists a
     // debugging session; cancelling it there aborts the run and rolls it

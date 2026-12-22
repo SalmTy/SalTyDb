@@ -174,13 +174,13 @@ fn message(cfg: &EmailConfig, mail: &Mail<'_>) -> String {
     out
 }
 
+/// The password: its file's first line (sealed or not: see
+/// `saltydb_core::secrets`), or `Password`, opened when the configuration was
+/// read (`Config::open_sealed`).
 fn password(cfg: &EmailConfig) -> Result<String, String> {
-    // (Sealed or not: see `saltydb_core::secrets`.)
     match &cfg.password_file {
-        Some(f) => saltydb_core::secrets::read_text_file(f)
-            .map(|p| p.lines().next().unwrap_or_default().trim_end_matches(['\r', '\n']).to_string())
-            .map_err(|e| format!("cannot read {}: {e}", f.display())),
-        None => saltydb_core::secrets::open(&cfg.password).map_err(|e| e.to_string()),
+        Some(f) => saltydb_core::secrets::read_first_line(f).map_err(|e| format!("cannot read {}: {e}", f.display())),
+        None => Ok(cfg.password.clone()),
     }
 }
 

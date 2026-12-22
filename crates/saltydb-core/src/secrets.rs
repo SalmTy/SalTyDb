@@ -165,6 +165,13 @@ pub fn read_text_file(path: &Path) -> Result<String> {
     }
 }
 
+/// The first line of a file of a secret (see [`read_text_file`]), without
+/// its line end.
+pub fn read_first_line(path: &Path) -> Result<String> {
+    let text = read_text_file(path)?;
+    Ok(text.lines().next().unwrap_or_default().trim_end_matches(['\r', '\n']).to_string())
+}
+
 /// Writes a new file only its owner reads (on Unix, mode 600; on Windows
 /// the folder's permissions apply): a key, a sealed file.
 pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {

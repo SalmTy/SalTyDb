@@ -59,7 +59,7 @@ impl Cluster {
             replicas,
             configured: nodes,
             snapshot_every: 0,
-            snapshot_after_mb: 0,
+            snapshot_after_mb: 64,
             sync: SyncMode::Never,
             tls: None,
             old_values: false,
@@ -80,18 +80,12 @@ impl Cluster {
             node_id: ids[me].into(),
             catalog_node: "a".into(),
             secret: saltydb_server::testkit::cluster_secret().into(),
-            secret_file: None,
-            shards: 0,
             replicas: self.replicas,
             snapshot_every_entries: self.snapshot_every,
             snapshot_after_log_mb: self.snapshot_after_mb,
             log_entries_to_keep: if self.snapshot_every > 0 { 0 } else { 1000 },
-            listen: None,
-            follower_reads: true,
-            election_timeout_ms: 0,
-            allow_unencrypted: false,
             tls: self.tls.as_ref().map(|d| {
-                let file = |name: &str| d.join(ids[me]).join(name).to_string_lossy().into_owned();
+                let file = |name: &str| d.join(ids[me]).join(name);
                 saltydb_server::config::ClusterTlsConfig {
                     certificate_file: file("node.pem"),
                     key_file: file("node.key"),
@@ -107,6 +101,7 @@ impl Cluster {
                     failure_domain: None,
                 })
                 .collect(),
+            ..Default::default()
         });
         cfg
     }

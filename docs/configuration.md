@@ -5,7 +5,8 @@ SalTyDB is configured by a single JSON file, passed with `--config <path>` or th
 
 * Every section and field is optional; omitted values use the defaults below.
 * Unknown fields are rejected at startup, so typos are reported instead of silently ignored.
-* Relative paths are resolved against the directory that contains the config file.
+* Relative paths are resolved against the directory that contains the config file (every path setting: data, backup, log, report and process file folders, certificate, key, secret and JWKS files).
+* A setting given a value it cannot take (a count or a time of 0 where at least 1 is needed, a number out of its range) stops the start with the setting named; it is not taken as some other value.
 
 Environment: `SALTYDB_NO_SIMD=1` makes the engine unpack stored cells with portable code
 only (by default it uses AVX2 on processors that have it; the results are the same).
@@ -89,7 +90,7 @@ only (by default it uses AVX2 on processors that have it; the results are the sa
 | Field | Default | Description |
 | --- | --- | --- |
 | `Directory` | `"logs"` | Directory for the server event log. |
-| `Level` | `"info"` | Filter directive, e.g. `"debug"` or `"saltydb_core=debug,info"`. |
+| `Level` | `"info"` | Filter directive, e.g. `"debug"` or `"saltydb_core=debug,info"`. One that is not a filter stops the start. |
 | `Console` | `true` | Also print human-readable log lines to stdout. |
 | `KeepDays` | `90` | Daily event log files kept: today's and the days before it, by the date in each file's name (not its times). Older ones are deleted when the server starts and when a new day's file is begun; files of other names in the folder are left. `0`: all are kept. |
 
@@ -134,20 +135,20 @@ An array with one entry per hosted database (at least one). See [multi-tenancy.m
 | `LogSegmentBytes` | `268435456` | Start a new log segment file after this size (minimum 4096). |
 | `BackupDirectory` | none | Folder backups are written into, each in `<folder>/<database>/<time>-<position>` (see [storage-and-recovery](storage-and-recovery.md#backups)). Relative to the configuration file. Not inside the data folder. Without it, no backups are taken. |
 | `BackupEveryHours` | `0` | Take a backup this often, the first that long after the newest one in the folder (or after the start). `0`: only when asked for (`saltydb.Backup`). |
-| `BackupKeep` | `7` | Backups kept in the folder; the oldest beyond this are removed once a new one is written. |
+| `BackupKeep` | `7` | Backups kept in the folder (at least 1); the oldest beyond this are removed once a new one is written. |
 | `CheckpointAfterLogBytes` | `1073741824` | Write a checkpoint automatically once this much log has accumulated (at least as much as the last checkpoint image is large, so a load never spends most of its time rewriting images); `0` disables automatic checkpoints. |
 
 ### `Databases[].Engine`
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `ConsolidationCacheEntries` | `1048576` | Maximum cached consolidated values per cube. |
-| `LockWaitSeconds` | `60` | How long a writer waits for a transaction (a process run, an atomic batch) that holds a cube it wants to write; then it fails with `409`. |
-| `LockLeaseSeconds` | `15` | On a cluster: how long a cube stays owned by a transaction on another node (`Synchronized`, or its first write) once that node has stopped renewing the ownership, because it died or is cut off. A live transaction renews it several times in this time and owns its cubes for as long as it runs. |
+| `ConsolidationCacheEntries` | `1048576` | Maximum cached consolidated values per cube (at least 1). |
+| `LockWaitSeconds` | `60` | How long (at least 1 s) a writer waits for a transaction (a process run, an atomic batch) that holds a cube it wants to write; then it fails with `409`. |
+| `LockLeaseSeconds` | `15` | On a cluster: how long (at least 1 s) a cube stays owned by a transaction on another node (`Synchronized`, or its first write) once that node has stopped renewing the ownership, because it died or is cut off. A live transaction renews it several times in this time and owns its cubes for as long as it runs. |
 | `MdxStrictNames` | `true` | Require hierarchy-qualified MDX member references (`[Dim].[Hier].[Member]`). Disable to run MDX written for TM1's looser `[Dim].[Member]` syntax. |
 | `MdxCaseSensitive` | `true` | Texts compared in MDX are told apart by case: `"north" = "North"` is false. It governs `=`, `<>`, `<`, `<=`, `>`, `>=` and the `WHEN`s of a `CASE` with an operand, wherever MDX runs (queries, subsets, views, process sources). `false`: compared without regard to case, as TM1 does; set it for MDX written for TM1 that relies on that. Names of members, dimensions and cubes are found without regard to case either way, and `Order` sorts without it. |
 | `AuditLog` | `true` | Records model changes (objects created, changed, deleted; users and groups), sign-ins (how and from which address; a repeat of the same user, address and means within five minutes is not recorded again), refused sign-ins (ten a minute an address, the rest counted), accounts disabled after failed sign-ins, sign-outs, requests refused for their user's rights (`Refused: POST Groups`, ten a minute a user, the rest counted), and the programs processes start with `ExecuteCommand` or are refused (the program and the length of its command line, not the line: it may hold a password) in `audit.ndjson`, for `AuditLogEntries` (the reference server's `AuditLogOn`, which is off by default). Each entry carries a SHA-256 hash of itself and of the entry before it: `saltydb --verify-audit-log <data directory>` tells whether any entry was changed, removed or put in between. |
-| `AuditLogMaxMb` | `100` | The audit log's file is renamed (`audit-<time>-<id>.ndjson`) past this size and a new one begun; the hash chain goes on across them, and `AuditLogEntries` reads them all. |
+| `AuditLogMaxMb` | `100` | The audit log's file is renamed (`audit-<time>-<id>.ndjson`) past this size (at least 1) and a new one begun; the hash chain goes on across them, and `AuditLogEntries` reads them all. |
 | `AuditLogKeepDays` | `0` | Files of the audit log put aside are deleted this many days after the time in their names (checked as a file is put aside). `0`: they are kept. |
 | `LogOldValues` | `false` | Every cell write logs what each cell held before it beside its new value, so that `TransactionLogEntries` shows `OldValue` next to `User` (who changed a figure, and from what). Each write then reads the cells it replaces under its cubes' locks, and the write-ahead log grows by about as much again; the entries go with the log at each checkpoint, as the rest of it does. |
 | `KeepNumericAttributeZeros` | `false` | Numeric attributes: a 0 written is kept, and shown as 0 among an element's attributes, where an attribute never written is left out, as the reference server shows them (an artefact of how it stores attribute values). Off: writing 0 clears the value, as writing 0 to any cell does, and the element shows none. Either way a rule or process reads 0. The port carries zeros over only to a database with this on. |
@@ -157,10 +158,10 @@ An array with one entry per hosted database (at least one). See [multi-tenancy.m
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `FileDirectory` | the data directory | Folder that relative file names of processes (data sources, `ASCIIOutput`) resolve against. |
+| `FileDirectory` | the data directory | Folder that relative file names of processes (data sources, `ASCIIOutput`) resolve against, and where the documents (`Contents('Blobs')`) are kept. Relative to the configuration file. |
 | `MaxNesting` | `64` | Deepest nesting of `ExecuteProcess` calls. |
 | `MaxErrorLogs` | `1000` | Process error logs kept in memory (oldest dropped first). |
-| `DebugTimeoutSeconds` | `600` | A paused debugging session idle this long is aborted and rolled back (a paused run keeps the cubes it wrote locked). |
+| `DebugTimeoutSeconds` | `600` | A paused debugging session idle this long (at least 1 s) is aborted and rolled back (a paused run keeps the cubes it wrote locked). |
 | `StartupChores` | `[]` | Chores run once when the server starts, one after another as an administrator, before it takes requests (the reference server's `StartupChores`). A missing chore is logged and passed over. |
 | `AllowExecuteCommand` | `true` | Whether `ExecuteCommand` may start programs, through the system shell and as the server's own account. Anyone who may write processes can then run commands on the server, as on the reference server: switch it off where process authors are not trusted with that, together with `AllowFilesOutsideDirectory`. The example configuration (`config/saltydb.example.json`) switches both off: a new installation turns them on where its processes need them. |
 | `ExecuteCommandInheritsEnvironment` | `true` | Whether a program `ExecuteCommand` starts has the server's environment, as on the reference server (variables the service was started with, credentials among them, are then readable by whatever a process starts), less the server's own `SALTYDB_*` variables, which a program never has (on Windows whatever their case). Off: it has only what a shell needs to find and run programs (`PATH`, `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `ComSpec`, `TEMP`, `TMP` on Windows; `PATH`, `LANG`, `TMPDIR` elsewhere). |
@@ -193,7 +194,7 @@ Authentication and object security. See [security.md](security.md).
 | `OAuth.Audience` | `""` | The `aud` claim a token must carry. Must be set, like `Issuer`: without the two, any token signed by a key of the set would sign in (at a provider of many tenants, any tenant's). |
 | `OAuth.Algorithms` | `["RS256", "ES256"]` | The signature algorithms a token may be signed with. Symmetric ones (`HS256`, ...) are never taken. |
 | `OAuth.JwksUrl` | | URL of the provider's JSON Web Key Set. |
-| `OAuth.JwksFile` | | Local JWKS file, instead of `JwksUrl`. |
+| `OAuth.JwksFile` | | Local JWKS file, instead of `JwksUrl`. Relative to the configuration file. |
 | `OAuth.UsernameClaim` | `"sub"` | Claim holding the user name (falls back to `sub`). The subject is the claim a provider never lets change; a readable name (`preferred_username`, `email`) is one some providers let their users change. |
 | `OAuth.GroupsClaim` | `"groups"` | Claim holding group names; groups that exist in `}Groups` apply. |
 | `OAuth.AutoCreateUsers` | `true` | Create unknown users on their first request. |
@@ -268,7 +269,7 @@ joining node is started with the existing nodes in the same order and itself las
 | `Replicas` | `min(3, nodes)` | Copies of every shard. A group of `r` copies tolerates `(r - 1) / 2` failed nodes: use 3 (or 5) to survive failures. |
 | `FollowerReads` | `true` | A node's replica of a shard serves reads once it has applied the writes that node has seen committed (reads wait up to 500 ms for it, then go to the leader). `false`: every read goes to the shard's leader. |
 | `ElectionTimeoutMs` | `250` | How soon the nodes look for a new leader of a group once its leader has gone silent (at least 150). They wait twice this long, then between one and two times this long more, so that they do not all ask at once: 0.75 to 1 s by default. Leaders send a heartbeat every 100 ms. Raise it where the network or the disks can hold a node up for longer than twice this value, or groups change leaders without need. A leader answers reads only while a majority acknowledged it within 1.2 times this value. |
-| `SnapshotAfterLogMb` | `64` | A group builds a consensus snapshot once its log has grown by this much since the last one, and by at least what was written for that snapshot; the consensus log up to it is then purged. The catalog's snapshot is an image of the catalog; a shard's is a manifest and other names of its run files, so only the runs written since and the recent cells are written for it. Checked every second. |
+| `SnapshotAfterLogMb` | `64` | (At least 1.) A group builds a consensus snapshot once its log has grown by this much since the last one, and by at least what was written for that snapshot; the consensus log up to it is then purged. The catalog's snapshot is an image of the catalog; a shard's is a manifest and other names of its run files, so only the runs written since and the recent cells are written for it. Checked every second. |
 | `SnapshotEveryEntries` | `0` | Build a consensus snapshot after this many log entries instead, whatever their size. `0`: by the size of the log (`SnapshotAfterLogMb`). |
 | `LogEntriesToKeep` | `1000` | Log entries kept behind a snapshot, so briefly lagging replicas catch up from the log instead of a snapshot. |
 | `Listen` | this node's `Address` | Address the peer protocol binds to. |

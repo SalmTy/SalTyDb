@@ -38,9 +38,7 @@ fn blob_path(db: &Database, id: &str) -> R<PathBuf> {
     if id.is_empty() || id.contains(['/', '\\', ':']) || id == "." || id == ".." || id.chars().any(char::is_control) {
         return Err(bad_request(format!("'{id}' is not a valid document name")));
     }
-    let cfg = db.config();
-    let root = cfg.processes.file_directory.clone().unwrap_or_else(|| cfg.storage.data_directory.clone());
-    Ok(root.join(format!("{id}.blb")))
+    Ok(db.config().file_directory().join(format!("{id}.blb")))
 }
 
 /// Where the content of a document upload (`PUT`, `PATCH` or `POST` of
@@ -87,15 +85,10 @@ pub fn prepare_upload(
                 return Some(Err(not_found(id, "Entry")));
             }
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            Some(Ok(blob_root(db).join(format!(".upload-{}-{n}.part", std::process::id()))))
+            Some(Ok(db.config().file_directory().join(format!(".upload-{}-{n}.part", std::process::id()))))
         }
         _ => None,
     }
-}
-
-fn blob_root(db: &Database) -> PathBuf {
-    let cfg = db.config();
-    cfg.processes.file_directory.clone().unwrap_or_else(|| cfg.storage.data_directory.clone())
 }
 
 /// An upload received into `received` becomes the document's file (one
@@ -124,7 +117,7 @@ fn document_json(id: &str, meta: &std::fs::Metadata) -> Value {
 
 fn documents(db: &Database) -> Vec<Value> {
     let mut out: Vec<(String, Value)> = Vec::new();
-    if let Ok(dir) = std::fs::read_dir(blob_root(db)) {
+    if let Ok(dir) = std::fs::read_dir(db.config().file_directory()) {
         for e in dir.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with(".upload-")) {
             let name = e.file_name().to_string_lossy().to_string();
             if let (Some(id), Ok(meta)) = (name.strip_suffix(".blb"), e.metadata()) {

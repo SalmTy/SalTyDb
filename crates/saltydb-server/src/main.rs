@@ -142,12 +142,8 @@ fn load_config(path: Option<PathBuf>) -> Result<Config, String> {
 fn admin_password_from_environment(cfg: &mut Config) -> Result<(), String> {
     let password = match (std::env::var("SALTYDB_ADMIN_PASSWORD"), std::env::var_os("SALTYDB_ADMIN_PASSWORD_FILE")) {
         (Ok(p), _) if !p.is_empty() => p,
-        (_, Some(file)) => saltydb_core::secrets::read_text_file(std::path::Path::new(&file))
-            .map_err(|e| format!("SALTYDB_ADMIN_PASSWORD_FILE: cannot read {}: {e}", PathBuf::from(&file).display()))?
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string(),
+        (_, Some(file)) => saltydb_core::secrets::read_first_line(std::path::Path::new(&file))
+            .map_err(|e| format!("SALTYDB_ADMIN_PASSWORD_FILE: cannot read {}: {e}", PathBuf::from(&file).display()))?,
         _ => return Ok(()),
     };
     for db in &mut cfg.databases {
@@ -163,14 +159,6 @@ fn admin_password_from_environment(cfg: &mut Config) -> Result<(), String> {
 fn check_administrators(registry: &Registry) -> Result<(), String> {
     for db in registry.databases() {
         let security = saltydb_server::config::security(db);
-        if !security.admin_password_hash.is_empty()
-            && !saltydb_server::auth::is_password_hash(&security.admin_password_hash)
-        {
-            return Err(format!(
-                "database '{}': Security.AdminPasswordHash is not a password hash (make one with saltydb --hash-password)",
-                db.name()
-            ));
-        }
         let model = db.model();
         let any_admin = model.users().any(|u| {
             u.enabled && saltydb_core::security::Principal::for_user(&model, &u.name).is_some_and(|p| p.admin)
@@ -220,7 +208,8 @@ fn init_logging(cfg: &Config) -> Result<tracing_appender::non_blocking::WorkerGu
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let base = cfg.logging.level.clone();
     // One filter for both outputs, which `Loggers` changes while the server runs.
-    let filter = EnvFilter::try_new(&base).unwrap_or_else(|_| EnvFilter::new("info"));
+    // (A level that is no filter is refused when the configuration is read.)
+    let filter = EnvFilter::try_new(&base).map_err(|e| format!("Logging.Level: {e}"))?;
     let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
     let file_layer = fmt::layer().json().with_current_span(false).with_writer(writer);
     let console = cfg.logging.console.then(|| fmt::layer().compact());
@@ -448,7 +437,7 @@ fn serve(cfg: &Config, listening: impl FnOnce()) -> Result<(), String> {
     // (Set, not left to the runtime's default: a request waiting for its turn
     // or for a lock holds its thread, and once they are all held reads and
     // logins wait behind the waiting writes; architecture A9.)
-    rt.max_blocking_threads(cfg.server.request_threads.max(16));
+    rt.max_blocking_threads(cfg.server.request_threads());
     let rt = rt.enable_all().build().map_err(|e| e.to_string())?;
     let addr = format!("{}:{}", cfg.server.bind_address, cfg.server.port);
     let reg = registry.clone();

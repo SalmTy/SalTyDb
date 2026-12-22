@@ -1433,7 +1433,7 @@ impl Cluster {
         // before that, the next leader needs the old members' majority, this
         // node's vote among them).
         let joint = self.raft(&db, group).and_then(|r| self.left_out(&r)).unwrap_or(false);
-        let grace = Duration::from_millis(self.config.election_timeout_ms() * 4);
+        let grace = Duration::from_millis(self.config.election_timeout_ms * 4);
         let started = std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || {
             if joint {
                 std::thread::sleep(grace);
@@ -2161,7 +2161,7 @@ impl Remote for Cluster {
                 return false;
             }
             let lease = Duration::from_millis(
-                self.config.election_timeout_ms() * 2 * LEADER_LEASE_SHARE.0 / LEADER_LEASE_SHARE.1,
+                self.config.election_timeout_ms * 2 * LEADER_LEASE_SHARE.0 / LEADER_LEASE_SHARE.1,
             );
             if caught_up && acknowledged.is_some_and(|age| age <= lease) {
                 return true;

@@ -120,7 +120,7 @@ impl Database {
     /// database that did not finish (no backup is being written: the
     /// caller holds the backup lock or wrote the newest).
     fn prune_backups(&self, root: &Path) {
-        let keep = self.config.storage.backup_keep.max(1) as usize;
+        let keep = self.config.storage.backup_keep as usize;
         if let Ok(all) = self.backups() {
             for (path, _) in all.iter().take(all.len().saturating_sub(keep)) {
                 if let Err(e) = fs::remove_dir_all(path) {
@@ -173,7 +173,7 @@ impl Database {
             }
             // Documents kept in the data folder (a \`FileDirectory\` of
             // their own is backed up as the folder it is).
-            if self.config.processes.file_directory.as_ref().is_none_or(|d| *d == dir) {
+            if self.config.file_directory() == dir {
                 for e in fs::read_dir(&dir)?.flatten() {
                     let path = e.path();
                     if path.extension().is_some_and(|x| x == "blb") && path.is_file() {
