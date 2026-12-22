@@ -1241,7 +1241,10 @@ fn figures_of_the_packed_pieces() {
         }
         b
     }
-    let row = |what: &str, was: Was, was_bytes: usize, write: &dyn Fn() -> Vec<Vec<u8>>| {
+    // (`timed`: the write as an image makes it, each piece handed on and
+    // not kept. Timed with a copy of every piece kept, a sandbox's cells
+    // were written 0.6 ms of 5 slower than they are.)
+    let row_timed = |what: &str, was: Was, was_bytes: usize, write: &dyn Fn() -> Vec<Vec<u8>>, timed: &dyn Fn()| {
         let old = cbor(&was);
         assert_eq!(old.len(), was_bytes, "{what}: the frame format 13 wrote");
         let out = write();
@@ -1252,9 +1255,7 @@ fn figures_of_the_packed_pieces() {
             old_enc = old_enc.min(best(|| {
                 std::hint::black_box(cbor(&was));
             }));
-            enc = enc.min(best(|| {
-                std::hint::black_box(write());
-            }));
+            enc = enc.min(best(timed));
             old_dec = old_dec.min(best(|| {
                 std::hint::black_box(ciborium::from_reader::<Was, _>(&old[..]).unwrap());
             }));
@@ -1271,6 +1272,18 @@ fn figures_of_the_packed_pieces() {
             old_enc / enc,
             old_dec / dec
         );
+    };
+    let row = |what: &str, was: Was, was_bytes: usize, write: &dyn Fn() -> Vec<Vec<u8>>| {
+        row_timed(what, was, was_bytes, write, &|| {
+            std::hint::black_box(write());
+        })
+    };
+    let handed_on = |cells: &[CellWrite]| {
+        pieces::sandbox_cells("Sales plan", cells, |b| {
+            std::hint::black_box(b.len());
+            Ok(())
+        })
+        .unwrap()
     };
     let n = MOST;
     let owner = Owner::of(&NameKey::new("Product"));
@@ -1329,18 +1342,23 @@ fn figures_of_the_packed_pieces() {
             }
         })
         .collect();
-    row("sandbox cells cents", Was::SandboxCells("Sales plan".into(), cells.clone()), 1_218_533, &|| {
-        cell_pieces("Sales plan", &cells)
-    });
+    let was = Was::SandboxCells("Sales plan".into(), cells.clone());
+    row_timed("sandbox cells cents", was, 1_218_533, &|| cell_pieces("Sales plan", &cells), &|| handed_on(&cells));
     let mixed: Vec<CellWrite> = (0..n as u32)
         .map(|i| CellWrite {
             coords: vec![i % 12, i / 12, 3, 7],
             value: if i % 10 == 0 { CellValue::String(format!("note {i}")) } else { CellValue::Number(i as f64) },
         })
         .collect();
-    row("sandbox cells mixed", Was::SandboxCells("Sales plan".into(), mixed.clone()), 874_976, &|| {
-        cell_pieces("Sales plan", &mixed)
-    });
+    let was = Was::SandboxCells("Sales plan".into(), mixed.clone());
+    row_timed("sandbox cells mixed", was, 874_976, &|| cell_pieces("Sales plan", &mixed), &|| handed_on(&mixed));
+    // (Whole numbers, all of one class: one piece.)
+    let whole: Vec<CellWrite> = (0..n as u32)
+        .map(|i| CellWrite { coords: vec![i % 12, i / 12, 3, 7], value: CellValue::Number(i as f64) })
+        .collect();
+    let was = Was::SandboxCells("Sales plan".into(), whole.clone());
+    let was_bytes = cbor(&was).len();
+    row_timed("sandbox cells whole", was, was_bytes, &|| cell_pieces("Sales plan", &whole), &|| handed_on(&whole));
     // A whole image of the dimension and the sandbox: written and read.
     let mut d = Dimension::new("Product").unwrap();
     for i in 0..n {
@@ -1366,4 +1384,57 @@ fn figures_of_the_packed_pieces() {
         "FIG\timage of 65,536 elements, their captions and 65,536 sandbox cells\t{}\t{written:.2}\t{read:.2}",
         image.len()
     );
+}
+
+/// A sandbox's cells of several classes, in any order: the pieces are
+/// those of each class's cells alone, in the classes' order (the cells
+/// of a class are listed once and framed from the list; each pass of a
+/// frame went over all the cells, leaving the others out).
+#[test]
+fn sandbox_cells_of_several_classes_are_the_pieces_of_each_class_alone() {
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        s = crate::xorshift(s);
+        s
+    };
+    let single = |n: f64| f64::from(n as f32).to_bits() == n.to_bits();
+    for (round, count) in [0usize, 1, 2, 3, 7, 64, 500, 3000].into_iter().enumerate() {
+        for mix in 0..8u64 {
+            let cells: Vec<CellWrite> = (0..count as u32)
+                .map(|i| {
+                    let r = next();
+                    // (Which classes there are goes by the bits of `mix`.)
+                    let class = [0u64, 1, 2].into_iter().filter(|c| mix & (1 << c) != 0).nth((r % 3) as usize);
+                    let value = match class {
+                        Some(1) => CellValue::Number(1.0 / (3.0 + f64::from(i))),
+                        Some(2) => CellValue::String(format!("note {}", r % 97)),
+                        _ => CellValue::Number((r % 4000) as f64 / 4.0),
+                    };
+                    CellWrite { coords: vec![i % 12, i / 12, (r % 7) as u32], value }
+                })
+                .collect();
+            let of = |class: u8| -> Vec<CellWrite> {
+                let is = |c: &&CellWrite| match &c.value {
+                    CellValue::Number(n) => class == u8::from(!single(*n)),
+                    CellValue::String(_) => class == 2,
+                };
+                cells.iter().filter(is).cloned().collect()
+            };
+            let alone: Vec<Vec<u8>> =
+                (0..3).map(of).filter(|c| !c.is_empty()).flat_map(|c| cell_pieces("Cube", &c)).collect();
+            let out = cell_pieces("Cube", &cells);
+            assert!(
+                out == alone,
+                "round {round}, mix {mix}: {} pieces, {} of the classes alone",
+                out.len(),
+                alone.len()
+            );
+            let back: Vec<CellWrite> = out.iter().flat_map(|p| cells_back(p).1).collect();
+            let sorted = |mut c: Vec<String>| {
+                c.sort();
+                c
+            };
+            assert_eq!(sorted(cell_bits(&back)), sorted(cell_bits(&cells)), "round {round}, mix {mix}");
+        }
+    }
 }

@@ -578,15 +578,33 @@ fn class(value: &CellValue) -> u8 {
 /// piece for each class of them there is (see the module).
 pub(super) fn sandbox_cells(cube: &str, cells: &[CellWrite], mut emit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     debug_assert!(cells.len() <= MOST);
-    // (Each cell's class once: a frame is worked out in passes.)
-    let classes: Vec<u8> = cells.iter().map(|c| class(&c.value)).collect();
-    for of in 0..3 {
-        let classes = &classes;
-        let of_kind = || cells.iter().zip(classes).filter(move |(_, k)| **k == of).map(|(c, _)| c);
-        if !classes.contains(&of) {
-            continue;
+    // A frame is worked out in passes over its cells: the cells of each
+    // class are listed once (a reference each, half a megabyte at most),
+    // so that a frame's passes go over its own cells. (Each pass went
+    // over all the cells and left out those of the other classes: up to
+    // thirteen passes over a sandbox's cells, where CBOR made one.) Cells
+    // all of one class, the common case, are listed nowhere.
+    let first = cells.first().map(|c| class(&c.value));
+    let one = cells.iter().all(|c| Some(class(&c.value)) == first);
+    let mut by: [Vec<&CellWrite>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    if !one {
+        for c in cells {
+            by[class(&c.value) as usize].push(c);
         }
-        let frame = cell_frame::write(|| of_kind().map(|c| (&c.coords[..], cell_frame::val(&c.value))));
+    }
+    for of in 0..3u8 {
+        let frame = if one {
+            if first != Some(of) {
+                continue;
+            }
+            cell_frame::write(|| cells.iter().map(|c| (&c.coords[..], cell_frame::val(&c.value))))
+        } else {
+            let list = &by[of as usize];
+            if list.is_empty() {
+                continue;
+            }
+            cell_frame::write(|| list.iter().map(|c| (&c.coords[..], cell_frame::val(&c.value))))
+        };
         let mut out = Vec::with_capacity(12 + cube.len() + frame.len());
         out.push(CELLS);
         put(&mut out, cube.len() as u64);
