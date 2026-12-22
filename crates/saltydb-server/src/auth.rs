@@ -42,8 +42,20 @@ impl Identity {
     }
 }
 
-/// Name of the session cookie.
+/// Name of the session cookie (with `Server.ReferenceClients`:
+/// [`crate::compat::REFERENCE_SESSION_COOKIE`]; see [`session_cookie`]).
 pub const SESSION_COOKIE: &str = "SalTyDBSessionToken";
+
+/// The name the session cookie is set and read under: the server's own, or,
+/// for clients written for the reference server (`Server.ReferenceClients`),
+/// the one they look for. One name at a time: the other is not read.
+pub fn session_cookie(reference_clients: bool) -> &'static str {
+    if reference_clients {
+        crate::compat::REFERENCE_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
 
 /// Claims of a session token.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -65,6 +77,8 @@ pub struct Sessions {
     timeout: Duration,
     /// How long a session lasts however busy (`Security.SessionMaxHours`).
     lifetime: Option<Duration>,
+    /// The name of the session cookie.
+    cookie: &'static str,
     next: std::sync::atomic::AtomicU64,
     encoding: jsonwebtoken::EncodingKey,
     decoding: jsonwebtoken::DecodingKey,
@@ -202,10 +216,27 @@ impl Sessions {
             }),
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
             lifetime: None,
+            cookie: SESSION_COOKIE,
             next: std::sync::atomic::AtomicU64::new(1),
             encoding: jsonwebtoken::EncodingKey::from_secret(&key).expect("a key of 32 bytes"),
             decoding: jsonwebtoken::DecodingKey::from_secret(&key).expect("a key of 32 bytes"),
         }
+    }
+
+    /// Sessions whose cookie has the name [`session_cookie`] gives.
+    pub fn with_cookie(mut self, reference_clients: bool) -> Sessions {
+        self.cookie = session_cookie(reference_clients);
+        self
+    }
+
+    /// The name of the session cookie.
+    pub fn cookie(&self) -> &'static str {
+        self.cookie
+    }
+
+    /// The session id a request carries, if any.
+    pub fn id_of(&self, headers: &HeaderMap) -> Option<String> {
+        cookie(headers, self.cookie)
     }
 
     /// Sessions that last at most `hours` however busy (0: no limit).
@@ -942,11 +973,6 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-/// The session id a request carries, if any.
-pub fn session_id(headers: &HeaderMap) -> Option<String> {
-    cookie(headers, SESSION_COOKIE)
-}
-
 /// Authenticates a request against a database.
 pub fn authenticate(
     db: &Arc<Database>,
@@ -961,7 +987,7 @@ pub fn authenticate(
     }
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
     if auth.is_empty() {
-        if let Some(identity) = session_id(headers).and_then(|id| sessions.current(&id, db)) {
+        if let Some(identity) = sessions.id_of(headers).and_then(|id| sessions.current(&id, db)) {
             return Outcome::Allowed { identity, new_session: None };
         }
         return Outcome::Denied(unauthorized(cfg.mode));
@@ -1011,7 +1037,8 @@ pub fn authenticate(
     match identity {
         Some(identity) => {
             // Reuse the client's session when it is still valid.
-            let (new_session, opened) = match session_id(headers).and_then(|id| sessions.get(&id).map(|i| (id, i))) {
+            let (new_session, opened) = match sessions.id_of(headers).and_then(|id| sessions.get(&id).map(|i| (id, i)))
+            {
                 Some((id, existing)) if existing == identity => {
                     sessions.proved(&id);
                     (None, false)

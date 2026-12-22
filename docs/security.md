@@ -19,8 +19,9 @@ user it was made for (see [Application tokens](#application-tokens)).
 * A request without valid credentials gets `401` with a `WWW-Authenticate` challenge.
 * A successful login opens a session and sets the `SalTyDBSessionToken` cookie (`HttpOnly`,
   `SameSite=Strict`).
-  Later requests may send only the cookie. TM1 calls its cookie `TM1SessionId`; clients return
-  whatever cookie they receive, so the name does not matter to them.
+  Later requests may send only the cookie. TM1 calls its cookie `TM1SessionId`. Most clients
+  return whatever cookie they receive; some look for TM1's name, and for those
+  [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1) gives the cookie that name.
 * The cookie holds a JWT (HS256) with the user (`sub`), the session number (`sid`) and the issue
   time (`iat`), signed with a key generated when the server starts (sessions do not survive a
   restart). The server also tracks each session, so a session ends after

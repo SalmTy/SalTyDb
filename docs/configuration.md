@@ -53,6 +53,34 @@ only (by default it uses AVX2 on processors that have it; the results are the sa
 | `CellsetMemoryMb` | `1024` | Most memory the stored cellsets of one database take together (a numeric cell takes 9 bytes and 4 per dimension of the cube, plus the axis members). When a new cellset would pass it, the oldest are evicted; the newest is kept whatever its size. `0`: no limit. |
 | `ReadPriority` | `true` | Reads first: requests that change data (cell writes, process runs, model changes) run only on the cores that running reads leave free, at least one at a time, in arrival order. Reads are never held back. A write holds its place while it works, not while it waits (for the disk, for a majority of its consensus group, for another node, for a lock). |
 | `Tls` | none | HTTPS: `{ "CertificateFile": "...", "KeyFile": "..." }`. Without it the server speaks plain HTTP. |
+| `ReferenceClients` | `false` | For clients written for TM1 that read the server's version or look for TM1's session cookie (see [Clients written for TM1](#clients-written-for-tm1)). On: `Configuration/ProductVersion` reads a TM1 version number, and the session cookie is named `TM1SessionId`. Off: SalTyDB's own version and its own cookie name. |
+
+### Clients written for TM1
+
+Some client programs decide what to send by the server's version, which they read as a TM1
+version number (digits in fixed places), and find their session under TM1's cookie name only.
+Such a client fails against a server that answers with another form of version: TM1py, and what
+is built on it, cannot be started at all. `"ReferenceClients": true` in `Server` makes the
+server answer as those clients expect:
+
+| | `ReferenceClients` off (default) | on |
+| --- | --- | --- |
+| `Configuration/ProductVersion`, `Server/ProductVersion` | SalTyDB's version (such as `0.9.0-beta.26`) | `11.8.02900.0`: the level of TM1's REST API this build of SalTyDB is validated against, in TM1's form. It is below 12, so clients use the requests of TM1 11. It is fixed by the build, not a value to set |
+| `Configuration/SalTyDBVersion` | SalTyDB's version | SalTyDB's version |
+| Session cookie | `SalTyDBSessionToken` | `TM1SessionId` (the value is SalTyDB's signed token either way) |
+
+Nothing else changes: the setting does not make the server behave as TM1 where the two
+[differ on purpose](tm1-compatibility.md#deliberate-deviations), and a client that asks for a
+feature of TM1 11.8 that SalTyDB does not have is answered as before.
+
+* It is one setting for the whole server (every database), read at start: `PATCH
+  ActiveConfiguration` does not change it. `StaticConfiguration/Server/ReferenceClients` shows it.
+* The server reads the session cookie under one name only. Sessions do not outlive a restart
+  whatever the setting, so changing it leaves nobody with a session of the other name.
+* On a cluster, set it the same on every node. Sessions are each node's own, so nodes that
+  differ still serve, but a client would be told one version by one node and another by the next.
+* Clients that only return the cookie they are given and do not read the version (browsers, most
+  HTTP libraries) work with either value.
 
 ### HTTPS
 
@@ -176,7 +204,7 @@ Authentication and object security. See [security.md](security.md).
 | `AdminUser` | `"Admin"` | Administrator created (in `ADMIN`) on its first Basic login while no such user exists, and an administrator whatever its groups, in every mode, as the reference server's built-in `Admin`: it may not be deleted (`20`), disabled (`67`) or taken out of `ADMIN` by a user's `PATCH` (`19`); a token never makes it. See [security](security.md#the-configured-administrator). |
 | `AdminPassword` | `""` | Its initial password. Written in clear text, it is hashed when the server starts and the file is written again with `AdminPasswordHash` and the hash in its place, the rest of the file as it was (see [below](#a-password-in-clear-text-in-the-file)); or sealed (`sealed:v1:...`, made with `saltydb --seal`), which stays as it is. Change the password after the first login, and take a sealed one out of the file then: it serves only while the database has no administrator, and the server warns at start while it is still there. Empty: `SALTYDB_ADMIN_PASSWORD` in the environment, or the first line of the file `SALTYDB_ADMIN_PASSWORD_FILE` names; an empty password never makes the administrator, and a database with security, no administrator and no password to make one with is refused at start. |
 | `AdminPasswordHash` | `""` | The initial password as an Argon2 hash, instead of `AdminPassword`: the file then holds no password. Make it with `saltydb --hash-password` (it reads the password from its input: `echo pw | saltydb --hash-password`, or type it), or let the server make it from a clear `AdminPassword` at its start. Both in one database's `Security` are refused at start. |
-| `SessionTimeoutMinutes` | `60` | Idle minutes before a session (`SalTyDBSessionToken`) expires. |
+| `SessionTimeoutMinutes` | `60` | Idle minutes before a session (its cookie) expires. |
 | `SessionMaxHours` | `0` | Hours a session lasts however busy it is kept; its user then signs in again. `0`: as long as it is used. A credential sent with every request (an application token, an OAuth token) gets a new session. |
 | `PasswordMinimumLength` | `12` | Shortest password accepted (0: any). It applies to passwords set over REST and by processes, and to an `AdminPassword` written in clear text in the file (a shorter one is refused at start); not to a sealed one, a hash or the environment's. |
 | `PasswordChangeNeedsCurrent` | `false` | A user changing their own password gives the current one as `CurrentPassword` beside `Password` (`PATCH ActiveUser` or `PATCH Users('me')`); without it, or with a wrong one, the change is refused (`403`). An administrator setting another user's password gives none. Off by default: clients made for the reference server send the new password alone. |

@@ -6,6 +6,12 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Added
+
+- Clients written for the reference server: `Server.ReferenceClients` (off by default). On, `Configuration/ProductVersion` (and `Server/ProductVersion`) reads the level of the reference server's REST API this build is validated against, in the reference server's form (`11.8.02900.0`, below 12), and the session cookie has the reference server's name. A client that reads digits out of fixed places of the version to choose its requests, or looks for its session under that cookie name only, could not be started against the server's own version text. Off, the server answers as before: its own version, its own cookie name. One setting for the whole server, read at start; the number is the build's, not a value to set. See docs/configuration.md.
+- `Configuration/SalTyDBVersion` (and `Server/SalTyDBVersion`): the server's own version, whatever `ProductVersion` reads.
+- `ActiveConfiguration/Administration/DisableSandboxing` (`false`) and `ActiveConfiguration/Modelling/EnableNewHierarchyCreation` (`true`): the two questions clients ask when they connect, answered under the names they ask by, for anyone signed in. They say what the server does and are not settings: a `PATCH` of them is `400`, and the configuration file has no such sections.
+
 ### Changed
 
 - Rules: the first read of a total under a rule that reads another cell of the same cube (a condition on it, several references) is quicker on cubes of four dimensions or fewer and on small cubes of more: the cells of the source are listed for the target by copying them whole with the target's element put in, not written out one at a time. Measured on first reads: 18 to 31% less for a condition or eight references over 480,000 cells of three dimensions and 96,000 of six; nothing on a product of two figures or on large cubes of many dimensions, which were already listed in place. The idea comes from [pull request 4](https://github.com/SalmTy/SalTyDb/pull/4) (its commit 6cd139e, by [@DarekDan](https://github.com/DarekDan)), written again here; the values carried with the listing and the indexed slots of that commit are not taken (wrong totals in two cases and more memory held for the first; no gain alone for the second).

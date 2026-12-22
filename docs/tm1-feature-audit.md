@@ -64,7 +64,7 @@ Feeders are not on this list: the engine is feederless by design (spec).
 | Audit log | Yes (REST `AuditLogEntries`) | Implemented | Model changes, sign-ins (and refused ones), sign-outs; hash-chained |
 | Logger levels (`tm1s-log.properties`, REST `Loggers`) | Yes | Implemented | Eight loggers of SalTyDB's own |
 | Process error logs | Yes | Implemented | In memory, `Processes.MaxErrorLogs`; `ProcessError_*.log` name instead of `TM1ProcessError_*` |
-| Sessions | Yes | Implemented | `crates/saltydb-server/src/sessions.rs`; JWT cookie `SalTyDBSessionToken` |
+| Sessions | Yes | Implemented | `crates/saltydb-server/src/sessions.rs`; JWT cookie `SalTyDBSessionToken` (`TM1SessionId` with `Server.ReferenceClients`) |
 | Threads / top monitor, cancel | Yes | Implemented | `crates/saltydb-server/src/threads.rs`; lock counts are always 0 and system threads are not listed |
 | Sandboxes | Yes | Implemented | Delta layer (`crates/saltydb-core/src/sandbox.rs`); see Other |
 | `}` control dimensions `}Clients`, `}Groups`, `}Cubes`, `}Dimensions`, `}Processes`, `}Chores`, `}Hierarchies` | Yes | Implemented | `crates/saltydb-core/src/security.rs` |

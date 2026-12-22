@@ -278,7 +278,8 @@ impl Registry {
             ));
             let sessions = Arc::new(
                 crate::auth::Sessions::new(dbc.security.session_timeout_minutes)
-                    .with_lifetime(dbc.security.session_max_hours),
+                    .with_lifetime(dbc.security.session_max_hours)
+                    .with_cookie(config.server.reference_clients),
             );
             let error_logs =
                 Arc::new(crate::process::ErrorLogs::new(dbc.processes.max_error_logs).listing_in(threads.clone()));
@@ -855,7 +856,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         }
                     },
                 };
-                let session = new_session.clone().or_else(|| crate::auth::session_id(&headers));
+                let session = new_session.clone().or_else(|| hosted.sessions.id_of(&headers));
                 let mut response = if let Some(id) = async_id(resource) {
                     let asker = Asker { user: &identity.user, principal: principal_of(&hosted.db, &identity.user) };
                     hosted.jobs.respond(&method, &id, &raw_path, json_accepted(&headers), &asker, coding)
@@ -917,7 +918,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 if let Some(id) = new_session {
                     if let Ok(v) = HeaderValue::from_str(&format!(
                         "{}={id}; Path=/; HttpOnly; SameSite=Strict{}",
-                        crate::auth::SESSION_COOKIE,
+                        hosted.sessions.cookie(),
                         if registry.secure_cookies { "; Secure" } else { "" }
                     )) {
                         response.headers_mut().append(header::SET_COOKIE, v);

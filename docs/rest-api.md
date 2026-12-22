@@ -63,8 +63,8 @@ responses are streamed in this form too; it is about half the size of the named 
 | `GET /api/v1/` | Service document |
 | `GET /api/v1/$metadata` | CSDL (XML) of the service: its entity types with their properties and navigation properties, its entity sets and singletons. Made from the same schema the server expands navigation properties from, and checked against live entities by a test; of the operations only the common ones are declared so far |
 | `GET /api/v1/` | The service document: every entity set and singleton |
-| `GET Configuration`, `GET Server` | Which server this is: `ServerName` (the database), `ProductVersion` (SalTyDB's version), `HTTPPortNumber`, `UsingSSL`, `SecurityMode` (`None`, `Basic`, `OAuth` or `Mixed`), `Clustered`. Anyone signed in. `$select`, `Configuration/ProductVersion` and `.../$value` work |
-| `GET StaticConfiguration`, `GET ActiveConfiguration` | The configuration, shaped as the configuration file is ([configuration.md](configuration.md)): `Server`, `Logging`, `Reporting`, `Cluster`, and this database's entry as `Database`. `StaticConfiguration` is the file as read at start; `ActiveConfiguration` the values in effect now. Passwords, secrets and a webhook's address and headers read `(set)`. A setting is read by its path (`StaticConfiguration/Database/Storage/SyncMode`, `.../$value`). Operations administrators only |
+| `GET Configuration`, `GET Server` | Which server this is: `ServerName` (the database), `ProductVersion` (SalTyDB's version; with [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1) a TM1 version number, for clients that decide by it), `SalTyDBVersion` (SalTyDB's version, always), `HTTPPortNumber`, `UsingSSL`, `SecurityMode` (`None`, `Basic`, `OAuth` or `Mixed`), `Clustered`. Anyone signed in. `$select`, `Configuration/ProductVersion` and `.../$value` work |
+| `GET StaticConfiguration`, `GET ActiveConfiguration` | The configuration, shaped as the configuration file is ([configuration.md](configuration.md)): `Server`, `Logging`, `Reporting`, `Cluster`, and this database's entry as `Database`. `StaticConfiguration` is the file as read at start; `ActiveConfiguration` the values in effect now. Passwords, secrets and a webhook's address and headers read `(set)`. A setting is read by its path (`StaticConfiguration/Database/Storage/SyncMode`, `.../$value`). Operations administrators only. `ActiveConfiguration` also answers two questions clients written for TM1 ask when they connect, under TM1's names, for anyone signed in: `ActiveConfiguration/Administration/DisableSandboxing` (`false`: sandboxes cannot be switched off) and `ActiveConfiguration/Modelling/EnableNewHierarchyCreation` (`true`: a dimension takes further hierarchies). They say what the server does and are not settings (`PATCH` of them is `400`) |
 | `PATCH ActiveConfiguration` | The settings that can change while the server runs, in the same shape: `{"Server": {"BatchParallelReads": n}}` (1 to 64; 1: a batch's requests run one after another). Operations administrators only: `200` with the configuration. It holds until the server stops, on the node that was asked; any other setting is `400`, naming it (change it in the file). `PATCH` on the other three resources is `405` |
 | `GET ModelCubes()`, `ControlCubes()`, `ModelDimensions()`, `ControlDimensions()` | The cubes or dimensions whose names do not, or do, begin with `}` (query options as for the collections) |
 
@@ -569,7 +569,7 @@ semantics.
 | `GET ActiveSession` | The caller's session (`ID`, `Context`, `Active`) |
 | `POST Sessions(n)/tm1.Close`, `POST ActiveSession/tm1.Close` | End a session |
 
-The session cookie is `SalTyDBSessionToken` and holds a signed JWT. Session numbers are
+The session cookie is `SalTyDBSessionToken` (`TM1SessionId` with [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1)) and holds a signed JWT. Session numbers are
 public; the token never appears in responses.
 
 ## Batch requests

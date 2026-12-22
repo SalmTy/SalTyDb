@@ -162,7 +162,7 @@ pub struct SecurityConfig {
     /// instead of `AdminPassword`: the configuration then does not hold
     /// the password itself.
     pub admin_password_hash: String,
-    /// Idle minutes before a session (`SalTyDBSessionToken`) expires.
+    /// Idle minutes before a session (its cookie) expires.
     pub session_timeout_minutes: u64,
     /// Hours a session lasts however busy it is kept (0: as long as it is
     /// used): its user signs in again after that.
@@ -737,6 +737,15 @@ pub struct ServerConfig {
     pub read_priority: bool,
     /// HTTPS: the certificate and key to serve with (plain HTTP without).
     pub tls: Option<TlsConfig>,
+    /// For clients written for the reference server that read its version
+    /// and look for its session cookie: `Configuration/ProductVersion` is
+    /// the level of the reference server's REST API this build is validated
+    /// against, in the reference server's form
+    /// ([`crate::compat::API_LEVEL`]), and the session cookie has the
+    /// reference server's name. Off by default: the server's own version
+    /// and cookie name. (The server's version is
+    /// `Configuration/SalTyDBVersion` either way.)
+    pub reference_clients: bool,
 }
 
 /// The server's certificate chain and private key, as PEM files.
@@ -814,6 +823,7 @@ impl Default for ServerConfig {
             brotli_quality: 1,
             read_priority: true,
             tls: None,
+            reference_clients: false,
         }
     }
 }
