@@ -3,6 +3,7 @@
 //! on every cube, as the reference server has them (expected values as it
 //! answered the same requests).
 
+use saltydb_core::compat::NAME_PREFIX;
 use saltydb_server::compat::SCHEMA_ALIAS;
 use saltydb_server::type_namespace;
 
@@ -711,4 +712,347 @@ fn called_processes_change_security_by_their_own_access() {
     assert_eq!(groups_of(&s, "u1"), ["G1", "G2"]);
     assert_eq!(run("Admin", "Q5"), "CompletedSuccessfully");
     assert_eq!(groups_of(&s, "u1"), ["G1"]);
+}
+
+/// The configured administrator (`Security.AdminUser`) is an administrator
+/// whatever its groups, as the reference server's built-in `Admin` is
+/// (probed): taken out of `ADMIN` by a writer of `}ClientGroups`, the
+/// last member, and put in a group with no right on a cube, no right on
+/// an element and only `READ` on a cell, it is still `Type` `Admin`,
+/// lists every user, finds that cube, reads and writes those cells
+/// (`Updateable` plain), makes a dimension and runs a process. It may not
+/// be deleted, by another administrator or a security administrator
+/// (`20`) or by a process (`DeleteClient`: a minor error), nor disabled
+/// (`67`), nor taken out of `ADMIN` by a user's `PATCH` (`19`) while it is
+/// in it; out of it, its groups are set as anyone's.
+#[test]
+fn the_configured_administrator_is_one_whatever_its_groups() {
+    let s = served(true);
+    admin(&s, "POST", "Cubes", cube("K", &["A", "M"]));
+    right(&s, "}CubeSecurity", "K", "G1", "NONE");
+    admin(&s, "POST", "Cubes", cube("}CellSecurity_C", &["A", "M", "}Groups"]));
+    right3(&s, "}CellSecurity_C", ["a", "v", "G1"], "READ");
+    // By a writer of }ClientGroups (u1, through G1): into G1, out of ADMIN.
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", "G1"], json!("G1")).0, 204);
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", "ADMIN"], json!("")).0, 204);
+    let column = "SELECT {[}Groups].[}Groups].[ADMIN]} ON 0, {[}Clients].[}Clients].Members} ON 1 FROM [}ClientGroups]";
+    assert!(cells(&s, "u1", column).unwrap().iter().all(|(_, v, _)| v == &json!("")));
+
+    let me = s.by("Admin", "GET", "ActiveUser?$select=Name,Type&$expand=Groups($select=Name)", Value::Null).body;
+    assert_eq!((&me["Type"], names(&json!({ "value": me["Groups"] }))), (&json!("Admin"), vec!["G1".to_string()]));
+    let users = s.by("Admin", "GET", "Users?$select=Name,Type", Value::Null).body;
+    assert_eq!(names(&users), ["Admin", "u1", "u2", "d", "d2", "sa"]);
+    assert_eq!(users["value"][0]["Type"], json!("Admin"));
+    let review = s.by("Admin", "POST", "saltydb.AccessReview", json!({})).body;
+    let me = review["Users"].as_array().unwrap().iter().find(|u| u["Name"] == json!("Admin")).unwrap().clone();
+    assert_eq!((&me["Groups"], &me["Roles"]), (&json!(["G1"]), &json!(["ADMIN"])), "{review}");
+    assert_eq!(s.by("Admin", "GET", "Cubes('K')?$select=Name", Value::Null).status, 200);
+    let q = "SELECT {[A].[A].[a],[A].[A].[c]} ON 0, {[M].[M].[v]} ON 1 FROM [C]";
+    let updateable: Vec<u64> = cells(&s, "Admin", q).unwrap().into_iter().map(|c| c.2).collect();
+    assert_eq!(updateable, [PLAIN, PLAIN]);
+    assert_eq!(put(&s, "Admin", "C", &["a", "v"], json!(6)).0, 204);
+    assert_eq!(put(&s, "Admin", "C", &["c", "v"], json!(5)).0, 204);
+    assert_eq!(cells(&s, "Admin", q).unwrap().into_iter().map(|c| c.1).collect::<Vec<_>>(), [json!(6), json!(5)]);
+    // (u1, in G1 too, for contrast.)
+    assert_eq!(s.by("u1", "GET", "Cubes('K')?$select=Name", Value::Null).status, 404);
+    assert_eq!(put(&s, "u1", "C", &["a", "v"], json!(7)).0, 400);
+    assert_eq!(s.by("Admin", "POST", "Dimensions", dimension("D1", "x", "")).status, 201);
+    let run = s.by(
+        "Admin",
+        "POST",
+        "ExecuteProcessWithReturn",
+        json!({ "Process": { "PrologProcedure": "CellPutN(CellGetN('C','c','v'),'K','a','v');" } }),
+    );
+    assert_eq!(run.body["ProcessExecuteStatusCode"], json!("CompletedSuccessfully"), "{}", run.text);
+    let k = "SELECT {[A].[A].[a]} ON 0, {[M].[M].[v]} ON 1 FROM [K]";
+    assert_eq!(cells(&s, "Admin", k).unwrap()[0].1, json!(5));
+
+    // Not deleted, nor disabled.
+    add_user(&s, "x", &["ADMIN"]);
+    for who in ["x", "sa", "Admin"] {
+        let r = s.by(who, "DELETE", "Users('Admin')", Value::Null);
+        assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("20")), "{who}: {}", r.text);
+    }
+    let run = s.by(
+        "x",
+        "POST",
+        "ExecuteProcessWithReturn",
+        json!({ "Process": { "PrologProcedure": "DeleteClient('Admin');" } }),
+    );
+    assert_eq!(run.body["ProcessExecuteStatusCode"], json!("HasMinorErrors"), "{}", run.text);
+    let r = s.by("x", "PATCH", "Users('Admin')", json!({ "Enabled": false }));
+    assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("67")), "{}", r.text);
+    let user = s.by("x", "GET", "Users('Admin')?$select=Name,Enabled", Value::Null);
+    assert_eq!((user.status, &user.body["Enabled"]), (200, &json!(true)), "{}", user.text);
+
+    // Its groups: set as anyone's while it is out of ADMIN; not without
+    // ADMIN while it is in it.
+    let groups =
+        |gs: &[&str]| json!({ "Groups@odata.bind": gs.iter().map(|g| format!("Groups('{g}')")).collect::<Vec<_>>() });
+    assert_eq!(s.by("x", "PATCH", "Users('Admin')", groups(&["G2"])).status, 200);
+    assert_eq!(groups_of(&s, "Admin"), ["G2"]);
+    assert_eq!(s.by("x", "PATCH", "Users('Admin')", groups(&["ADMIN", "G2"])).status, 200);
+    for who in ["x", "Admin"] {
+        let r = s.by(who, "PATCH", "Users('Admin')", groups(&["G1"]));
+        assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("19")), "{who}: {}", r.text);
+    }
+    assert_eq!(groups_of(&s, "Admin"), ["ADMIN", "G2"]);
+}
+
+/// The configured administrator outside `ADMIN`, more of what the
+/// reference server answered for its built-in `Admin` (probed): in
+/// `SecurityAdmin` and `DataAdmin` only it is `Type` `Admin`; in a group
+/// with `NONE` on a cell it reads and writes that cell (`Updateable`
+/// plain), writes `}CubeSecurity` and makes an administrator; a security
+/// administrator setting its password is refused (`67`, as for any
+/// administrator); it puts itself back in `ADMIN`. It is known by any
+/// spelling of its name: a process's `DeleteClient` of it in other case
+/// and spacing is a minor error, it stays.
+#[test]
+fn the_configured_administrator_outside_admin_by_any_spelling() {
+    let s = served(true);
+    admin(&s, "POST", "Cubes", cube("}CellSecurity_C", &["A", "M", "}Groups"]));
+    right3(&s, "}CellSecurity_C", ["a", "v", "G1"], "NONE");
+    let me =
+        |s: &Server| s.by("sa", "GET", "Users('Admin')?$select=Type&$expand=Groups($select=Name)", Value::Null).body;
+    // (u1 writes }ClientGroups, through G1.)
+    for (g, v) in [("SecurityAdmin", "SecurityAdmin"), ("DataAdmin", "DataAdmin"), ("ADMIN", "")] {
+        assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", g], json!(v)).0, 204);
+    }
+    // (In the order of `}Groups`; the reference server listed them as given.)
+    let m = me(&s);
+    assert_eq!(
+        (&m["Type"], names(&json!({ "value": m["Groups"] }))),
+        (&json!("Admin"), vec!["DataAdmin".into(), "SecurityAdmin".into()])
+    );
+    for (g, v) in [("G1", "G1"), ("SecurityAdmin", ""), ("DataAdmin", "")] {
+        assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", g], json!(v)).0, 204);
+    }
+    assert_eq!(groups_of(&s, "Admin"), ["G1"]);
+    let q = "SELECT {[A].[A].[a]} ON 0, {[M].[M].[v]} ON 1 FROM [C]";
+    assert_eq!(cells(&s, "Admin", q).unwrap()[0].2, PLAIN);
+    assert_ne!(cells(&s, "u1", q).unwrap()[0].2, PLAIN);
+    assert_eq!(put(&s, "Admin", "C", &["a", "v"], json!(11)).0, 204);
+    assert_eq!(put(&s, "Admin", "}CubeSecurity", &["C", "G2"], json!("READ")).0, 204);
+    let made = s.by(
+        "Admin",
+        "POST",
+        "Users",
+        json!({ "Name": "n", "Password": "pw", "Groups@odata.bind": ["Groups('ADMIN')"] }),
+    );
+    assert_eq!((made.status, &made.body["Type"]), (201, &json!("Admin")), "{}", made.text);
+    let r = s.by("sa", "PATCH", "Users('Admin')", json!({ "Password": "Tide-Rope-90311" }));
+    assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("67")), "{}", r.text);
+    let r = s.by("sa", "PATCH", "Users('n')", json!({ "Password": "Tide-Rope-90311" }));
+    assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("67")), "{}", r.text);
+    let run = s.by(
+        "n",
+        "POST",
+        "ExecuteProcessWithReturn",
+        json!({ "Process": { "PrologProcedure": "DeleteClient('ad MIN');" } }),
+    );
+    assert_eq!(run.body["ProcessExecuteStatusCode"], json!("HasMinorErrors"), "{}", run.text);
+    assert_eq!(s.by("n", "GET", "Users('Admin')?$select=Name", Value::Null).status, 200);
+    let back = json!({ "Groups@odata.bind": ["Groups('ADMIN')"] });
+    assert_eq!(s.by("Admin", "PATCH", "Users('Admin')", back).status, 200);
+    assert_eq!(groups_of(&s, "Admin"), ["ADMIN"]);
+}
+
+/// An element at `NONE` for a user's only group (`c`, holding 4, text and
+/// an attribute) is read and written by no route. The reference server
+/// answered the same requests alike but where noted:
+/// - A query that names it alone on an axis (by its name, `StrToMember`,
+///   a view's query) gives one tuple of no members and one cell, the
+///   user's own cell at the first member of the dimension it reads (here
+///   the total, which it may write: 258), as for a member that is not
+///   there (`{Tot.Parent}`). The reference server gives the user an axis
+///   of no tuples and no cell there (one tuple of no members only for a
+///   member that is not there, as here).
+/// - In a set beside others, from a set function, a subset or a view's
+///   subset it is left out; as a slicer it is an error.
+/// - A calculated member reading it (by the cube's name, in a sum, by a
+///   property) reads nothing. (The reference server gave the user its
+///   attribute and `Aggregate({a, c})` with its value in.)
+/// - The total over it shows its value in (both servers).
+/// - A cellset read first for its values and then for `Updateable` (the
+///   write checks left to that first reader), or the other way round, has
+///   the same cells: the element in neither.
+/// - The element is not found (`404`, `278`) as an element, in a write by
+///   the cube's update action and in a private subset's elements; lists of
+///   elements, components and subsets are without it; a cellset has no
+///   cell of it to write (`400`, `90`).
+/// - A cellset made while the user read the element keeps, once the
+///   element is hidden, what it showed then (never a value written
+///   since), its cell read-only, and a write to that cell is not found
+///   (`404`, `278`). (The reference server reads such a cellset's cells
+///   again: no value at the element, read-only, the write refused `149`.)
+#[test]
+fn an_element_at_none_is_read_and_written_by_no_route() {
+    let s = served(true);
+    for (a, m, v) in [("a", "v", json!(1)), ("b", "v", json!(2)), ("c", "v", json!(4)), ("c", "s", json!("secret"))] {
+        assert_eq!(put(&s, "Admin", "C", &[a, m], v).0, 204);
+    }
+    let h = "Dimensions('A')/Hierarchies('A')";
+    let element = |e: &str| format!("{h}/Elements('{e}')");
+    admin(&s, "POST", &format!("{h}/ElementAttributes"), json!({ "Name": "Note", "Type": "String" }));
+    assert_eq!(put(&s, "Admin", "}ElementAttributes_A", &["c", "Note"], json!("hid")).0, 204);
+    admin(
+        &s,
+        "POST",
+        &format!("{h}/Subsets"),
+        json!({ "Name": "ac", "Elements@odata.bind": [element("a"), element("c")] }),
+    );
+    let view = json!({
+        "@odata.type": concat!("#", type_namespace!(), ".NativeView"),
+        "Name": "N",
+        "Columns": [{ "Subset@odata.bind": format!("{h}/Subsets('ac')") }],
+        "Rows": [{ "Subset": { "Hierarchy@odata.bind": "Dimensions('M')/Hierarchies('M')", "Expression": "{[M].[M].[v]}" } }],
+        "Titles": []
+    });
+    admin(&s, "POST", "Cubes('C')/Views", view);
+    let mdx_view = json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "Name": "X", "MDX": "SELECT {[A].[A].[c]} ON 0, {[M].[M].[v]} ON 1 FROM [C]" });
+    admin(&s, "POST", "Cubes('C')/Views", mdx_view);
+
+    const SHOWN: &str = "$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value,Updateable,RuleDerived,HasPicklist)";
+    // The first axis's members and each cell's (value, Updateable); no
+    // answer of u1's names the element or holds what is stored at it.
+    let seen = |r: Answer| -> (Vec<String>, Vec<(Value, u64)>) {
+        assert_eq!(r.status, 201, "{}", r.text);
+        for kept in ["\"c\"", "secret", "hid", ":4,", ":4}"] {
+            assert!(!r.text.contains(kept), "{kept} in {}", r.text);
+        }
+        let members = r.body["Axes"][0]["Tuples"].as_array().unwrap().iter();
+        let members = members
+            .flat_map(|t| t["Members"].as_array().unwrap().iter().map(|m| m["Name"].as_str().unwrap().to_string()));
+        let cells = r.body["Cells"].as_array().unwrap().iter();
+        (members.collect(), cells.map(|c| (c["Value"].clone(), c["Updateable"].as_u64().unwrap())).collect())
+    };
+    let ask = |q: &str| seen(s.by("u1", "POST", &format!("ExecuteMDX?{SHOWN}"), json!({ "MDX": q })));
+    let over = |set: &str| ask(&format!("SELECT {set} ON 0, {{[M].[M].[v]}} ON 1 FROM [C]"));
+    let none: Vec<String> = Vec::new();
+    let total = (json!(-1), PLAIN);
+    let (a, b) = ((json!(1), PLAIN), (json!(2), READ_ONLY));
+
+    // Named alone: no member, and the user's own cell at the total.
+    assert_eq!(over("{[A].[A].[Tot]}"), (vec!["Tot".to_string()], vec![total.clone()]));
+    for set in ["{[A].[A].[c]}", "{[A].[A].[C]}", "{StrToMember(\"[A].[A].[c]\")}", "{[A].[A].[Tot].LastChild}"] {
+        assert_eq!(over(set), (none.clone(), vec![total.clone()]), "{set}");
+    }
+    assert_eq!(over("{[A].[A].[Tot].Parent}"), (none.clone(), vec![total.clone()]));
+    let run = |v: &str| {
+        seen(s.by("u1", "POST", &format!("Cubes('C')/Views('{v}')/{SCHEMA_ALIAS}.Execute?{SHOWN}"), Value::Null))
+    };
+    assert_eq!(run("X"), (none.clone(), vec![total.clone()]));
+    assert_eq!(
+        over("{[A].[A].[c]}").0.len() + ask("SELECT {[A].[A].[c]} ON 0, {[M].[M].[s]} ON 1 FROM [C]").0.len(),
+        0
+    );
+    // Beside others, from set functions, a subset and a view's subset: left out.
+    assert_eq!(over("{[A].[A].[a], [A].[A].[c]}"), (vec!["a".to_string()], vec![a.clone()]));
+    assert_eq!(run("N"), (vec!["a".to_string()], vec![a.clone()]));
+    let all = (vec!["Tot".to_string(), "a".into(), "b".into()], vec![total.clone(), a.clone(), b.clone()]);
+    let every = format!("{{{NAME_PREFIX}SUBSETALL([A].[A])}}");
+    for set in ["{[A].[A].Members}", &every, "{Descendants([A].[A].[Tot])}"] {
+        assert_eq!(over(set), all, "{set}");
+    }
+    let leaves = format!("{{{NAME_PREFIX}FILTERBYLEVEL({every}, 0)}}");
+    for set in ["{[A].[A].[Tot].Children}", &leaves] {
+        assert_eq!(over(set), (vec!["a".to_string(), "b".into()], vec![a.clone(), b.clone()]), "{set}");
+    }
+    assert_eq!(
+        over(&format!("{{{NAME_PREFIX}SubsetToSet([A].[A], \"ac\")}}")),
+        (vec!["a".to_string()], vec![a.clone()])
+    );
+    // A slicer at it: an error.
+    let sliced =
+        s.by("u1", "POST", "ExecuteMDX", json!({ "MDX": "SELECT {[M].[M].[v]} ON 0 FROM [C] WHERE ([A].[A].[c])" }));
+    assert_eq!((sliced.status, sliced.code()), (400, "501"), "{}", sliced.text);
+    // Calculated members reading it: nothing of it.
+    let calc = |x: &str| {
+        let q = format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[A].[A].[a]}} ON 0, {{[M].[M].[x]}} ON 1 FROM [C]");
+        ask(&q).1[0].0.clone()
+    };
+    assert_eq!(calc("[C].([A].[A].[c], [M].[M].[v])"), Value::Null);
+    assert_eq!(calc("[C].([A].[A].[c], [M].[M].[s])"), Value::Null);
+    assert_eq!(calc("Sum({[A].[A].[c]}, [M].[M].[v])"), Value::Null);
+    assert_eq!(calc("Aggregate({[A].[A].[a], [A].[A].[c]}, [M].[M].[v])"), json!(1));
+    assert_eq!(calc("Sum([A].[A].Members, [M].[M].[v])"), json!(2));
+    assert_eq!(calc("[A].[A].[c].Properties(\"Note\")"), json!(""));
+
+    // Values first and the write checks after, and the other way round.
+    let made = || {
+        let r = s.by(
+            "u1",
+            "POST",
+            "ExecuteMDX",
+            json!({ "MDX": "SELECT {[A].[A].Members} ON 0, {[M].[M].[v]} ON 1 FROM [C]" }),
+        );
+        assert_eq!(r.status, 201, "{}", r.text);
+        r.body["ID"].as_str().unwrap().to_string()
+    };
+    let column = |id: &str, select: &str, of: &str| -> Vec<Value> {
+        let r = s.by("u1", "GET", &format!("Cellsets('{id}')/Cells?$select=Ordinal,{select}"), Value::Null);
+        assert_eq!(r.status, 200, "{}", r.text);
+        r.body["value"].as_array().unwrap().iter().map(|c| c[of].clone()).collect()
+    };
+    let values = [json!(-1), json!(1), json!(2)];
+    let rights = [json!(PLAIN), json!(PLAIN), json!(READ_ONLY)];
+    let id = made();
+    assert_eq!(column(&id, "Value", "Value"), values);
+    assert_eq!(column(&id, "Updateable,RuleDerived,HasPicklist", "Updateable"), rights);
+    // No cell of it in the cellset to write.
+    let r = s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 3, "Value": 9 }]));
+    assert_eq!((r.status, r.code()), (400, "90"), "{}", r.text);
+    let id = made();
+    assert_eq!(column(&id, "Updateable,RuleDerived,HasPicklist", "Updateable"), rights);
+    assert_eq!(column(&id, "Value", "Value"), values);
+
+    // By REST: not found, and in no list.
+    let get = |path: &str| s.by("u1", "GET", path, Value::Null);
+    for path in [element("c"), format!("{}/Parents", element("c")), format!("{h}/Members('c')")] {
+        let r = get(&path);
+        assert_eq!((r.status, r.code()), (404, "278"), "{path}: {}", r.text);
+    }
+    assert_eq!(names(&get(&format!("{h}/Elements?$select=Name")).body), ["Tot", "a", "b"]);
+    assert_eq!(names(&get(&format!("{h}/Members?$select=Name")).body), ["Tot", "a", "b"]);
+    assert_eq!(names(&get(&format!("{}/Components?$select=Name", element("Tot"))).body), ["a", "b"]);
+    assert_eq!(names(&get(&format!("{h}/Subsets('ac')/Elements?$select=Name")).body), ["a"]);
+    let edges = get(&format!("{h}/Edges"));
+    assert!(!edges.text.contains("\"c\""), "{}", edges.text);
+    // Written: not found, by its name and by its path; the others by their rights.
+    assert_eq!(put(&s, "u1", "C", &["c", "v"], json!(9)), (404, "278".into()));
+    assert_eq!(put(&s, "u1", "C", &["c", "s"], json!("x")), (404, "278".into()));
+    let bound = json!({ "Cells": [{ "Tuple@odata.bind": [element("c"), "Dimensions('M')/Hierarchies('M')/Elements('v')"] }], "Value": 9 });
+    let r = s.by("u1", "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), bound);
+    assert_eq!((r.status, r.code()), (404, "278"), "{}", r.text);
+    assert_eq!(put(&s, "u1", "C", &["b", "v"], json!(9)), (400, "149".into()));
+    assert_eq!(put(&s, "u1", "C", &["a", "v"], json!(1)).0, 204);
+    let trace = json!({ "Tuple@odata.bind": [element("c"), "Dimensions('M')/Hierarchies('M')/Elements('v')"] });
+    let r = s.by("u1", "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.TraceCellCalculation"), trace);
+    assert_eq!((r.status, r.code()), (404, "278"), "{}", r.text);
+    let kept = cells(&s, "Admin", "SELECT {[M].[M].[v], [M].[M].[s]} ON 0, {[A].[A].[c]} ON 1 FROM [C]").unwrap();
+    assert_eq!(kept, [("c".to_string(), json!(4), PLAIN), ("c".to_string(), json!("secret"), PLAIN)]);
+
+    // A cellset made while the element was read, and the element hidden
+    // and written since: the cells as they were read, none read again, the
+    // element's cell read-only and not found by a write.
+    right(&s, "}ElementSecurity_A", "c", "G1", "READ");
+    let id = made();
+    right(&s, "}ElementSecurity_A", "c", "G1", "NONE");
+    assert_eq!(put(&s, "Admin", "C", &["c", "v"], json!(7)).0, 204);
+    let then = [json!(-1), json!(1), json!(2), json!(4)];
+    assert_eq!(column(&id, "Value", "Value"), then);
+    assert_eq!(
+        column(&id, "Updateable", "Updateable"),
+        [json!(PLAIN), json!(PLAIN), json!(READ_ONLY), json!(READ_ONLY)]
+    );
+    let r = s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 3, "Value": 9 }]));
+    assert_eq!((r.status, r.code()), (404, "278"), "{}", r.text);
+    let r = s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 1, "Value": 1 }]));
+    assert_eq!(r.status, 204, "{}", r.text);
+    assert_eq!(column(&id, "Value", "Value"), then);
+    // (A query made now: the total over what the element holds now.)
+    assert_eq!(over("{[A].[A].Members}").1, [(json!(-4), PLAIN), a, b]);
+    let kept = cells(&s, "Admin", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[c]} ON 1 FROM [C]").unwrap();
+    assert_eq!(kept, [("c".to_string(), json!(7), PLAIN)]);
 }

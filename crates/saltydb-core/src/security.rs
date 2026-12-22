@@ -467,7 +467,10 @@ impl Principal {
                 ids.into_iter().filter(|g| gdim.element(*g).is_some()).map(|g| gdim.element_name(g).to_string()),
             );
         }
-        let admin = groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN));
+        // The configured administrator is one whatever its groups, as the
+        // reference server's built-in `Admin` is outside `ADMIN` (a
+        // writer of `}ClientGroups` may empty `ADMIN`).
+        let admin = groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN)) || model.is_admin_user(&name);
         Some(Principal::new(name, groups, admin))
     }
 

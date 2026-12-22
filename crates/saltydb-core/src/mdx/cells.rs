@@ -37,34 +37,46 @@ enum Places {
     Uniform(usize),
     /// Per cell, where its ids begin (`u32::MAX`: it has none, a calculated
     /// member's cell) and how many there are.
-    Indexed { at: Vec<u32>, len: Vec<u8> },
+    Indexed {
+        #[serde(with = "crate::columns::whole")]
+        at: Vec<u32>,
+        #[serde(with = "crate::columns::bytes")]
+        len: Vec<u8>,
+    },
 }
 
 /// The cells of a result (see the module).
 ///
 /// Written (to another node) column by column as they are, and read back
-/// into columns: no cell is put together on either side. Columns read
+/// into columns: no cell is put together on either side. The columns of
+/// numbers, flags, ids and places go as bytes (see `crate::columns`). Columns read
 /// that do not fit together are refused (see `Cells::check`).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(remote = "Self")]
 pub struct Cells {
     /// A number; of a string cell, which string it is (see `string`).
+    #[serde(with = "crate::columns::numbers")]
     values: Vec<f64>,
+    #[serde(with = "crate::columns::bytes")]
     flags: Vec<u8>,
+    #[serde(with = "crate::columns::whole")]
     coords: Vec<ElementId>,
     places: Places,
     /// Which of `formats` a cell has; empty while every cell has the first.
+    #[serde(with = "crate::columns::whole")]
     format: Vec<u16>,
     formats: Vec<Arc<str>>,
     /// The strings, one after another, and where each ends (string 0, the
     /// empty one, is in neither).
     text: String,
+    #[serde(with = "crate::columns::whole")]
     ends: Vec<usize>,
     picklists: HashMap<u32, crate::picklist::List>,
     /// The reading user's holds on cells (few cells have one).
     holds: HashMap<u32, Hold>,
     /// The cells changed in the sandbox the query read, a bit a cell
     /// (empty outside a sandbox: see `Cells::mark_changed`).
+    #[serde(with = "crate::columns::whole")]
     changed: Vec<u64>,
 }
 
@@ -828,6 +840,102 @@ mod tests {
             let mut bytes = Vec::new();
             ciborium::into_writer(&cells, &mut bytes).unwrap();
             assert!(ciborium::from_reader::<Cells, _>(&bytes[..]).is_err(), "broken columns {k} were read");
+        }
+    }
+
+    /// The columns of a result go to another node as bytes (its numbers,
+    /// its ids, its places and offsets as columns of pieces, its flags as
+    /// one string), and a result with any of them as a list, as they went
+    /// before, is refused.
+    #[test]
+    fn the_columns_of_a_result_go_as_bytes_and_lists_are_refused() {
+        use ciborium::Value;
+        let mut cells: Cells = (0..2000).map(cell).collect();
+        cells.changed = vec![u64::MAX, 5];
+        let (Places::Indexed { at, len }, false) = (cells.places.clone(), cells.ends.is_empty()) else {
+            panic!("cells of several kinds have their places and their texts")
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&cells, &mut bytes).unwrap();
+        let Value::Map(fields) = ciborium::from_reader::<Value, _>(&bytes[..]).unwrap() else { panic!("a map") };
+        let field = |name: &str| fields.iter().find(|(k, _)| k.as_text() == Some(name)).unwrap().1.clone();
+        // (The count: a string of bytes, seven bits of it a byte.)
+        let told = |mut n: usize| {
+            let mut bytes = Vec::new();
+            while n >= 0x80 {
+                bytes.push(n as u8 | 0x80);
+                n >>= 7;
+            }
+            bytes.push(n as u8);
+            Value::Bytes(bytes)
+        };
+        let column = |v: &Value, count: usize| {
+            let parts = v.as_array().expect("a column");
+            assert!(parts[0] == told(count) && parts.len() == 1 + count.div_ceil(500), "{:?}", parts[0]);
+            assert!(parts[1..].iter().all(|p| p.as_bytes().is_some_and(|b| b.len() <= 4001)));
+        };
+        column(&field("values"), 2000);
+        column(&field("coords"), cells.coords.len());
+        column(&field("format"), cells.format.len());
+        column(&field("ends"), cells.ends.len());
+        column(&field("changed"), 2);
+        assert_eq!(field("flags").as_bytes(), Some(&cells.flags));
+        let Value::Map(places) = field("places") else { panic!("a map") };
+        let Value::Map(indexed) = &places[0].1 else { panic!("a map") };
+        column(&indexed[0].1, 2000);
+        assert_eq!(indexed[1].1.as_bytes(), Some(&len));
+        // With one column as the list it was (and, to tell the test from
+        // one that refuses everything, with it as it is).
+        let list = |v: Vec<Value>| Value::Array(v);
+        let places_of = |at: Value, len: Value| {
+            let indexed = vec![(Value::from("at"), at), (Value::from("len"), len)];
+            Value::Map(vec![(Value::from("Indexed"), Value::Map(indexed))])
+        };
+        let listed = [
+            ("values", field("values"), list(cells.values.iter().map(|n| Value::from(*n)).collect())),
+            ("flags", field("flags"), list(cells.flags.iter().map(|n| Value::from(*n)).collect())),
+            ("coords", field("coords"), list(cells.coords.iter().map(|n| Value::from(*n)).collect())),
+            ("format", field("format"), list(cells.format.iter().map(|n| Value::from(*n)).collect())),
+            ("ends", field("ends"), list(cells.ends.iter().map(|n| Value::from(*n as u64)).collect())),
+            ("changed", field("changed"), list(cells.changed.iter().map(|n| Value::from(*n)).collect())),
+            (
+                "places",
+                field("places"),
+                places_of(list(at.iter().map(|n| Value::from(*n)).collect()), indexed[1].1.clone()),
+            ),
+            (
+                "places",
+                field("places"),
+                places_of(indexed[0].1.clone(), list(len.iter().map(|n| Value::from(*n)).collect())),
+            ),
+        ];
+        for (name, as_it_is, as_a_list) in listed {
+            for (column, read) in [(as_it_is, true), (as_a_list, false)] {
+                let mut fields = fields.clone();
+                fields.iter_mut().find(|(k, _)| k.as_text() == Some(name)).unwrap().1 = column;
+                let mut bytes = Vec::new();
+                ciborium::into_writer(&Value::Map(fields), &mut bytes).unwrap();
+                let back = ciborium::from_reader::<Cells, _>(&bytes[..]);
+                assert_eq!(back.is_ok(), read, "{name}: {:?}", back.err());
+            }
+        }
+        // What they take: a grid of 10,000 amounts of three ids each.
+        let grid: Cells = (0..10_000)
+            .map(|i| CellResult {
+                value: CellValue::Number(((i * 7919) % 10_000_000) as f64 / 100.0),
+                is_null: false,
+                coords: Some(Coords::from(vec![i as ElementId % 500, 70_000 + i as ElementId, 2])),
+                ..cell(2)
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&grid, &mut bytes).unwrap();
+        // (As lists: nine bytes a number, a byte or two a flag, eight for
+        // the ids.)
+        assert!(bytes.len() < 10_000 * 12, "{} bytes for 10,000 cells", bytes.len());
+        let back: Cells = ciborium::from_reader(&bytes[..]).unwrap();
+        for i in [0, 1, 4999, 9999] {
+            assert_eq!(format!("{:?}", all(&back.at(i))), format!("{:?}", all(&grid.at(i))));
         }
     }
 

@@ -28,8 +28,9 @@ user it was made for (see [Application tokens](#application-tokens)).
   `POST ActiveSession/tm1.Close` or `POST Sessions(n)/tm1.Close`, even though its token is still
   validly signed.
 * The configured administrator (`AdminUser`, `AdminPassword` or `AdminPasswordHash`) is created at its first login
-  while the database has no administrator, and not again afterwards: once it is renamed,
-  replaced or deleted, the configured password signs nobody in. Give it as `AdminPasswordHash`
+  while the database has no administrator, and not afterwards: while there are others (with
+  `AdminUser` changed to name a user that is not there), the configured password signs nobody
+  in. It is not renamed nor deleted (see [below](#the-configured-administrator)). Give it as `AdminPasswordHash`
   (`saltydb --hash-password`), sealed, or in the environment. A clear `AdminPassword` in the
   configuration file is taken too: the server hashes it when it starts and writes the file
   again with `AdminPasswordHash` in its place, and does not start where it cannot write the
@@ -75,6 +76,48 @@ user it was made for (see [Application tokens](#application-tokens)).
   their groups, are for security administrators.
 * **Bootstrapping:** the first Basic login as `AdminUser` with the password of `AdminPasswordHash` creates that user
   in the `ADMIN` group. Change the password afterwards (`PATCH Users('Admin')`).
+
+### The configured administrator
+
+The user `AdminUser` names (`Admin` by default) is an administrator whatever its groups, as
+the reference server's built-in `Admin` is: taken out of `ADMIN` (by a writer of
+`}ClientGroups`, a process's `RemoveClientFromGroup`), even into a group with no rights, it
+still does everything an administrator does, in every security mode and by every route (REST,
+MDX, processes and chores it runs, the debugger, a request forwarded by another cluster node):
+cube, element and cell security do not reach it, its cells are `Updateable` as an
+administrator's, `Type` reads `Admin` and the access review lists the `ADMIN` role for it.
+As on the reference server (probed):
+
+* It may not be deleted: `DELETE Users('Admin')` is refused `400`, code `20` ("May not delete
+  Admin.") by anyone, and a process's `DeleteClient` of it is a minor error. (The reference
+  server answers `175`, "May not delete the active user", to the user itself.)
+* It may not be disabled: `PATCH` with `"Enabled": false` is refused `400`, code `67`. (The
+  reference server refuses enabling or disabling any administrator or security administrator;
+  SalTyDB only this one, and takes `"Enabled": true`, so one disabled by
+  `MaximumLoginAttempts` or `MaxInactiveDays` can be enabled again.)
+* A user's `PATCH` of its groups may not take it out of `ADMIN` while it is in it (`400`, code
+  `19`); out of `ADMIN`, its groups are set as anyone's. A writer of `}ClientGroups` and a
+  process with security access still take it out of `ADMIN`, as on the reference server.
+* It is not renamed: users have no rename (a `Name` in a `PATCH` is passed over, as there).
+* A security administrator does not make it (`POST Users` with its name while it is not there is
+  refused `400`, code `63`), as it does not change, disable or delete it.
+* A security administrator does not set its password, nor any administrator's (`400`, code
+  `67`, "You lack the security privileges to change an ADMIN's password.", as there).
+* It is known by any spelling of its name that names the same user (case and spaces aside, as
+  every name in a model): `DeleteClient('ad MIN')` is refused as `DeleteClient('Admin')` is.
+
+While no user of that name exists, nobody is an administrator by it: the first Basic login
+with the configured password makes it (while the database has no administrator), or an
+administrator makes it (`POST Users`), when it is an administrator at once, in no group. A
+provider's token naming it never makes it, though `AutoCreateUsers` makes other users: in
+`OAuth` mode set `AdminUser` to the account meant to administer the database, make that user
+in the database (an administrator from the token's groups, with `AdministratorGroupsFromToken`,
+or in `Mixed` mode), and its tokens then sign in as the administrator. A user of that name with
+a password is the database's own, and a token naming it is refused as for any such user.
+A database where a user of that name had been taken out of `ADMIN` finds it an administrator
+again. Changing `AdminUser` in the configuration makes the newly named user the administrator from the
+next start, and the one named before an ordinary user (an administrator only while in
+`ADMIN`).
 
 ### OAuth / OIDC
 
@@ -221,9 +264,10 @@ server: a client obtains the token from the provider and sends it.
   the reference server: it makes itself or another an administrator, and takes any administrator,
   the last too, out of `ADMIN` (nothing stops it); to a security administrator the `ADMIN` column
   is read-only (`149` in a cellset's `PATCH`, `285` by the update action), whatever its other
-  groups may write. The reference server's built-in `Admin` stays an administrator out of `ADMIN`;
-  SalTyDB has no such user: a database whose `ADMIN` is emptied has no administrator until a
-  writer of `}ClientGroups` writes one back, so give `WRITE` on it with care. Without the setting nobody else sees them: for other
+  groups may write. The configured administrator stays one out of `ADMIN` (see
+  [the configured administrator](#the-configured-administrator)), as the reference server's
+  built-in `Admin` does, so a database whose `ADMIN` is emptied still has it; give `WRITE` on
+  `}ClientGroups` with care all the same. Without the setting nobody else sees them: for other
   users they do not exist (not listed, `404`, refused in MDX), whatever `}CubeSecurity` says.
   Without `}CubeSecurity` no one but `ADMIN`, `SecurityAdmin` and (with the setting)
   `DataAdmin` reads them. Other control
@@ -360,7 +404,7 @@ Effect of the rights (checked against the reference server):
 | Cellset `PATCH` of a cell of a cube read but not written | `400`, code `188` (the cube's update action: `144`, or `285` on a control cube) |
 | Cell write to an element at `READ` | `400`, code `149` |
 | Element at `NONE` | Hidden from element lists, MDX sets and cellsets. Direct access and writes return `404`. |
-| MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). |
+| MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). Named alone on an axis it is answered as a member that is not there (one tuple of no members, the cell at the first member the user reads; TM1: no tuples), see [TM1 compatibility](tm1-compatibility.md). |
 | MDX naming what is no element | `400` "not found", as on TM1. With `Security.HideUnknownMembers`, for users who are not administrators and in dimensions with element security, it is answered exactly as a hidden element's name, so names cannot be tried to learn which elements exist. A mistyped name is then silent for those users. |
 | Model change without `ADMIN` / `DataAdmin` | `400`, code `63` |
 | User or group management without `ADMIN` / `SecurityAdmin` | `400`, code `63` |
@@ -674,7 +718,16 @@ both sides show a certificate that names their node, see
 for a network only the nodes reach, and the server then logs a warning at every start. A
 cluster whose addresses are all this machine's (`127.0.0.1`, `::1`, `localhost`) starts
 without either. Every connection between nodes proves the cluster's `Secret` first, with or
-without TLS.
+without TLS. Before that each side tells its wire version (eight bytes, inside TLS where the
+cluster has it): it is no secret, and whatever connects to the port and tells none, or another,
+is closed before any message of it is read. Until both sides have proven the secret a
+connection carries the handshake's own messages and no other, on both ends: a frame of more than
+64 KiB is refused by its length with none of it read, and a message of cells is refused as its
+name is read, so what has not shown the secret gets no more memory than a handshake takes. A
+message a node does not expect is named in its error, not written out in it. The version a node is told comes before the proof
+too: in a cluster without TLS, whatever answers at a node's address with another version is
+named as that node in the warning and not connected to again for 5 seconds (it could as well
+not answer).
 
 ## Cryptography and FIPS 140-3
 

@@ -1,4 +1,4 @@
-//! Framing: messages written and read as length-prefixed CBOR, the handshake that proves the cluster secret, and waiting for a reply.
+//! Framing: messages written and read as length-prefixed CBOR, the handshake that tells the wire version and proves the cluster secret, and waiting for a reply.
 
 use super::*;
 
@@ -7,6 +7,20 @@ pub(super) fn io_err(e: impl std::fmt::Display) -> Error {
 }
 
 impl Msg {
+    /// The most cells an answer to this request holds: as many as it asks
+    /// for (the places of `ReadCells`, the page of `CubeCells`). The
+    /// columns of the answer are read within it: a node that answers more
+    /// is refused before room is made, whatever its frame says. (The
+    /// leaves beneath a cell and the result of a query are of no count
+    /// known to the node asking.)
+    pub(super) fn most_cells(&self) -> usize {
+        match self {
+            Msg::ReadCells { coords, .. } => coords.len(),
+            Msg::CubeCells { limit, .. } => usize::try_from(*limit).unwrap_or(usize::MAX).max(1),
+            _ => usize::MAX,
+        }
+    }
+
     /// The message's name (what a node is asked for).
     pub(super) fn kind(&self) -> String {
         // The first word of the message as it is written for debugging,
@@ -139,44 +153,147 @@ pub(super) fn nonce() -> Vec<u8> {
     n
 }
 
-/// One message of `max` bytes at most, which must arrive whole by
-/// `deadline`.
-pub(super) fn read_msg_by(s: &mut Wire, deadline: Instant, max: usize) -> Result<Msg> {
-    /// A connection whose every read ends by the deadline: each waits only
-    /// as long as is left, and none begins once it has passed.
-    struct ByDeadline<'a>(&'a mut Wire, Instant);
-    impl Read for ByDeadline<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let left = self.1.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(ErrorKind::TimedOut.into());
-            }
-            self.0.set_read_timeout(Some(left))?;
-            self.0.read(buf)
+/// A connection whose every read ends by the deadline: each waits only
+/// as long as is left, and none begins once it has passed.
+struct ByDeadline<'a>(&'a mut Wire, Instant);
+
+impl Read for ByDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.0.set_read_timeout(Some(left))?;
+        self.0.read(buf)
+    }
+}
+
+/// Bytes of a handshake, which must all arrive by `deadline`.
+fn read_by(s: &mut Wire, deadline: Instant, buf: &mut [u8]) -> Result<()> {
+    fill(&mut ByDeadline(s, deadline), buf, &mut || Some(io_err("the handshake took too long")))
+}
+
+/// What a connection carries before both nodes have shown the secret:
+/// the handshake's own messages, as [`Msg`] writes them, and no other. A
+/// frame read then is read as one of these, of [`MAX_HELLO`] bytes at
+/// most: a message of cells (64 KiB of which are megabytes of room) is no
+/// message of a handshake and is refused as it is found, on the node
+/// reached and on the node connecting. (Both read any message, and the
+/// node connecting a frame of up to a gigabyte, whose text it then put
+/// into its error.)
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Hello {
+    Greet { node: String, nonce: Vec<u8> },
+    Prove { nonce: Vec<u8>, mac: Vec<u8> },
+    Proof { mac: Vec<u8> },
+    Ok,
+    Error(Refusal),
+}
+
+/// The error a handshake is refused with, as [`Error`] writes it, and no
+/// other: what a node that has not shown the secret sends is not read as
+/// any error (one that names a kind of object keeps the kind's text for
+/// as long as the process runs).
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Refusal {
+    Config(String),
+}
+
+impl Hello {
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Hello::Greet { .. } => "Greet",
+            Hello::Prove { .. } => "Prove",
+            Hello::Proof { .. } => "Proof",
+            Hello::Ok => "Ok",
+            Hello::Error(_) => "Error",
         }
     }
-    read_frame(&mut ByDeadline(s, deadline), max, || Some(io_err("the handshake took too long")))
+}
+
+/// One message of a handshake, read with `read`. The error outside:
+/// nothing whole arrived. The error inside: what arrived is no message
+/// of a handshake (a frame longer than any of them, of which no more is
+/// read, or another message).
+fn read_hello_with(mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Result<Hello>> {
+    let mut len = [0u8; 4];
+    read(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_HELLO {
+        return Ok(Err(io_err("frame too large")));
+    }
+    let mut buf = vec![0u8; len];
+    read(&mut buf)?;
+    Ok(ciborium::from_reader(&buf[..]).map_err(|e| io_err(format!("no message of a handshake: {e}"))))
+}
+
+/// One message of a handshake, which must arrive whole by `deadline`.
+pub(super) fn read_hello_by(s: &mut Wire, deadline: Instant) -> Result<Result<Hello>> {
+    read_hello_with(|buf| read_by(s, deadline, buf))
+}
+
+/// One message of a handshake this node began (as long as the connection
+/// waits for a read).
+pub(super) fn read_hello(s: &mut Wire) -> Result<Result<Hello>> {
+    read_hello_with(|buf| s.read_exact(buf).map_err(io_err))
 }
 
 /// The node's side of the handshake of a connection that reached it:
-/// whether the peer showed that it knows the secret.
+/// whether the peer speaks this node's wire version and showed that it
+/// knows the secret.
 pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> bool {
+    admit_as(s, cluster, deadline, WIRE_VERSION)
+}
+
+/// `admit` by a node that speaks the wire version `ours`. The versions
+/// come first, each way and whatever they are: a node of another one is
+/// told this node's (it says so in its event log, as this node does in
+/// its own) and nothing more is read of it as a message.
+pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours: u32) -> bool {
+    let from = |s: &Wire| s.peer_addr().map_or_else(|| "an unknown address".to_string(), |a| a.to_string());
+    // (The mark alone first: what begins otherwise is closed at once,
+    // not waited on for four bytes more.)
+    let mut theirs = [0u8; 8];
+    if read_by(s, deadline, &mut theirs[..4]).is_err() {
+        return false;
+    }
+    if !marked(&theirs) {
+        cluster.turned.away(Instant::now(), &from(s), None, ours);
+        return false;
+    }
+    if read_by(s, deadline, &mut theirs[4..]).is_err() {
+        return false;
+    }
+    let Some(theirs) = version_of(&theirs) else { return false };
+    if s.write_all(&opening(ours)).and_then(|()| s.flush()).is_err() {
+        return false;
+    }
+    if theirs != ours {
+        cluster.turned.away(Instant::now(), &from(s), Some(theirs), ours);
+        drain(s, deadline);
+        return false;
+    }
     let refuse = |s: &mut Wire| {
         let _ = write_msg(s, &Msg::Error(Error::Config("peer authentication failed".into())));
         false
     };
     let member = |node: &str| cluster.config.node(node).is_some() || cluster.membership.read().id_of(node).is_some();
     let secret = &cluster.config.secret;
-    match read_msg_by(s, deadline, MAX_HELLO) {
+    match read_hello_by(s, deadline) {
         // (Over TLS, a member whose certificate names it.)
-        Ok(Msg::Greet { node, nonce: theirs }) if member(&node) && theirs.len() == 32 && s.names(&node) => {
+        Ok(Ok(Hello::Greet { node, nonce: theirs })) if member(&node) && theirs.len() == 32 && s.names(&node) => {
             let ours = nonce();
             let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours).as_ref().to_vec();
             if write_msg(s, &Msg::Prove { nonce: ours.clone(), mac }).is_err() {
                 return false;
             }
-            match read_msg_by(s, deadline, MAX_HELLO) {
-                Ok(Msg::Proof { mac }) if proven(secret, CLIENT_ROLE, &node, &ours, &theirs, &mac) => {
+            match read_hello_by(s, deadline) {
+                Ok(Ok(Hello::Proof { mac })) if proven(secret, CLIENT_ROLE, &node, &ours, &theirs, &mac) => {
+                    // (A member that told another version before speaks
+                    // this one now: this node asks it again at once.)
+                    if let Some(peer) = cluster.peers.read().get(&node) {
+                        peer.wire.clear();
+                    }
                     write_msg(s, &Msg::Ok).is_ok()
                 }
                 Ok(_) => refuse(s),
@@ -193,23 +310,43 @@ pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> bool 
 /// asked to connect to an address of anyone's choosing (`AddNode`) hands
 /// nothing of the secret to whoever answers there.
 pub(super) fn introduce(s: &mut Wire, config: &ClusterConfig) -> std::result::Result<(), Introduced> {
+    introduce_as(s, config, WIRE_VERSION)
+}
+
+/// `introduce` by a node that speaks the wire version `version`: it tells
+/// its version first and reads the reached node's before any message.
+pub(super) fn introduce_as(s: &mut Wire, config: &ClusterConfig, version: u32) -> std::result::Result<(), Introduced> {
     use Introduced::{Refused, Silent};
-    let answer = |s: &mut Wire| read_msg(s).map_err(Silent);
-    let refused = |m: Msg| match m {
-        Msg::Error(e) => Refused(e),
-        other => Refused(io_err(format!("unexpected handshake reply {other:?}"))),
+    let answer = |s: &mut Wire| read_hello(s).map_err(Silent)?.map_err(Refused);
+    let refused = |m: Hello| match m {
+        Hello::Error(Refusal::Config(e)) => Refused(Error::Config(e)),
+        other => Refused(io_err(format!("unexpected handshake reply {}", other.kind()))),
     };
     let ours = nonce();
+    s.write_all(&opening(version)).map_err(|e| Silent(io_err(e)))?;
     write_msg(s, &Msg::Greet { node: config.node_id.clone(), nonce: ours.clone() }).map_err(Silent)?;
+    let mut told = [0u8; 8];
+    s.read_exact(&mut told).map_err(|e| Silent(io_err(untold(version, &e))))?;
+    match version_of(&told) {
+        Some(theirs) if theirs == version => {}
+        Some(theirs) => return Err(Introduced::Version(theirs)),
+        None => {
+            return Err(Refused(io_err(
+                "what answered did not begin with a wire version: it is no node of this release",
+            )))
+        }
+    }
     let theirs = match answer(s)? {
-        Msg::Prove { nonce, mac } if proven(&config.secret, SERVER_ROLE, &config.node_id, &ours, &nonce, &mac) => nonce,
-        Msg::Prove { .. } => return Err(Refused(io_err("the node does not know the cluster's secret"))),
+        Hello::Prove { nonce, mac } if proven(&config.secret, SERVER_ROLE, &config.node_id, &ours, &nonce, &mac) => {
+            nonce
+        }
+        Hello::Prove { .. } => return Err(Refused(io_err("the node does not know the cluster's secret"))),
         other => return Err(refused(other)),
     };
     let mac = proof(&config.secret, CLIENT_ROLE, &config.node_id, &theirs, &ours).as_ref().to_vec();
     write_msg(s, &Msg::Proof { mac }).map_err(Silent)?;
     match answer(s)? {
-        Msg::Ok => Ok(()),
+        Hello::Ok => Ok(()),
         other => Err(refused(other)),
     }
 }
@@ -220,6 +357,8 @@ pub(super) enum Introduced {
     Silent(Error),
     /// It answered, and not as a member of this cluster does.
     Refused(Error),
+    /// It speaks this wire version, not this node's.
+    Version(u32),
 }
 
 /// A frame's body as it arrives, and no further than its length: a
@@ -327,6 +466,7 @@ pub(super) fn read_frame(s: &mut impl Read, max: usize, mut give_up: impl FnMut(
 
 /// A frame, which fails at the connection's read timeout: a peer that
 /// stops halfway through a frame does not hold the thread for good.
+#[cfg(test)]
 pub(super) fn read_msg(s: &mut Wire) -> Result<Msg> {
     read_frame(s, MAX_FRAME, timed_out)
 }

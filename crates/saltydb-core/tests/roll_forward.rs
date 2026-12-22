@@ -400,27 +400,44 @@ fn a_long_sparse_chain_lists_few_sets_and_no_dense_area() {
 
 /// A block of many series on several threads is split by series (by hash
 /// where the period is not the first position, in runs where it is); one of
-/// two series on eight threads is not (one thread would take it all), and
-/// is split in even chunks. The totals are the leaves' sums either way.
+/// two series on eight threads or twelve is not (one thread would take it
+/// all), and is split in even chunks; on two threads or four its two series
+/// are a thread's share each, or half of two threads', and it is split by
+/// series. On one thread nothing is split. The totals are the leaves' sums
+/// either way. The threads are held, as a machine of 1, 2, 4, 8 and 12
+/// processors gives them, and once left to the machine the test runs on
+/// (the totals alone: what it splits depends on its processors. Held to
+/// none, the two series were expected in even chunks on any machine, which
+/// one of four processors does not do).
 #[test]
 fn leaves_are_split_between_threads_by_series_where_there_are_enough() {
     let _one = serial();
     let _held = Mode::threads(4096, 8).hold();
-    for order in [[D::Item, D::Period, D::Measure], [D::Period, D::Item, D::Measure], [D::Measure, D::Item, D::Period]]
-    {
-        for (items, periods, even) in [(40, 12, true), (2, 200, false)] {
-            let m = Model::build(&Shape { density: 100, ..Shape::new(&order, items, periods) }, Rules::Classic);
-            stats::take();
-            let total = m.cell("Closing", &[]);
-            assert_eq!(m.read(&[total])[0], m.sum("Closing", &[]));
-            let s = stats::take();
-            let hashed = m.shape.pos(D::Period) != Some(0);
-            if even || !hashed {
-                assert!(s.kernel_series_splits > 0, "{order:?} {items}x{periods}: {s:?}");
-            } else {
-                assert!(s.kernel_series_uneven > 0 && s.kernel_series_splits == 0, "{order:?} {items}x{periods}");
+    for threads in [1, 2, 4, 8, 12, 0] {
+        let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
+        for order in
+            [[D::Item, D::Period, D::Measure], [D::Period, D::Item, D::Measure], [D::Measure, D::Item, D::Period]]
+        {
+            for (items, periods) in [(40, 12), (2, 200)] {
+                let what = format!("{threads} threads {order:?} {items}x{periods}");
+                let m = Model::build(&Shape { density: 100, ..Shape::new(&order, items, periods) }, Rules::Classic);
+                stats::take();
+                let total = m.cell("Closing", &[]);
+                assert_eq!(m.read(&[total])[0], m.sum("Closing", &[]), "{what}");
+                let s = stats::take();
+                let hashed = m.shape.pos(D::Period) != Some(0);
+                let got = (s.kernel_series_splits > 0, s.kernel_series_uneven > 0, s.kernel_series_cells > 0);
+                // (By series, in even chunks, leaves gathered by their hash.)
+                let want = match threads {
+                    0 => got,
+                    1 => (false, false, false),
+                    _ if !hashed => (true, false, false),
+                    _ if items == 2 && threads >= 8 => (false, true, true),
+                    _ => (true, false, true),
+                };
+                assert_eq!(got, want, "{what}: {s:?}");
+                m.check(true, 20, &what);
             }
-            m.check(true, 20, &format!("{order:?} {items}x{periods}"));
         }
     }
 }
@@ -430,23 +447,31 @@ fn leaves_are_split_between_threads_by_series_where_there_are_enough() {
 /// store's order, not gathered by their series; the chained measures'
 /// leaves are. (Gathered by series, a balance carried forward over two
 /// months took 21.1 ms on 12 threads against 18.0 ms in even chunks.) The
-/// totals are the leaves' sums either way.
+/// totals are the leaves' sums either way. The threads are held, as a
+/// machine of 2, 4, 8 and 12 processors gives them; on one thread nothing
+/// is split.
 #[test]
 fn leaves_no_chain_holds_are_not_split_by_series() {
     let _one = serial();
     let _held = Mode::threads(4096, 8).hold();
-    for order in [[D::Item, D::Period, D::Measure], [D::Measure, D::Item, D::Period]] {
-        let m = Model::build(&Shape { density: 100, ..Shape::new(&order, 40, 12) }, Rules::Classic);
-        m.set_rules(&format!("[] = N: IF(DIMIX('Period', !Period) < 0, 1, CONTINUE);\n{}", m.rule_text()));
-        assert!(m.series().is_some(), "{order:?}");
-        stats::take();
-        let flow = m.cell("Flow", &[]);
-        assert_eq!(m.read(&[flow])[0], m.leaf_sum("Flow", &[]), "{order:?}");
-        let s = stats::take();
-        assert_eq!(s.kernel_series_cells, 0, "{order:?}: {s:?}");
-        let closing = m.cell("Closing", &[]);
-        assert_eq!(m.read(&[closing])[0], m.leaf_sum("Closing", &[]), "{order:?}");
-        let s = stats::take();
-        assert!(s.kernel_series_cells > 0 && s.kernel_series_splits > 0, "{order:?}: {s:?}");
+    for threads in [1, 2, 4, 8, 12] {
+        let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
+        for order in [[D::Item, D::Period, D::Measure], [D::Measure, D::Item, D::Period]] {
+            let what = format!("{threads} threads {order:?}");
+            let m = Model::build(&Shape { density: 100, ..Shape::new(&order, 40, 12) }, Rules::Classic);
+            m.set_rules(&format!("[] = N: IF(DIMIX('Period', !Period) < 0, 1, CONTINUE);\n{}", m.rule_text()));
+            assert!(m.series().is_some(), "{what}");
+            stats::take();
+            let flow = m.cell("Flow", &[]);
+            assert_eq!(m.read(&[flow])[0], m.leaf_sum("Flow", &[]), "{what}");
+            let s = stats::take();
+            assert_eq!(s.kernel_series_cells, 0, "{what}: {s:?}");
+            let closing = m.cell("Closing", &[]);
+            assert_eq!(m.read(&[closing])[0], m.leaf_sum("Closing", &[]), "{what}");
+            let s = stats::take();
+            let split = threads > 1;
+            assert_eq!((s.kernel_series_cells > 0, s.kernel_series_splits > 0), (split, split), "{what}: {s:?}");
+            assert_eq!(s.kernel_series_uneven, 0, "{what}: {s:?}");
+        }
     }
 }

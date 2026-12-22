@@ -142,11 +142,7 @@ fn an_element_names_its_owning_hierarchy_in_four_bytes() {
     assert_eq!(owning(&rebuilt, quay), "By Quay");
     assert_eq!(rebuilt.element_as_in(&d, quay), Some(quay));
     assert_eq!(rebuilt.element_like(quay, "All Quays", ElementType::Consolidated, None), None, "a leaf it is not");
-    let mut bytes = Vec::new();
-    ciborium::into_writer(&d.element(quay).unwrap(), &mut bytes).unwrap();
-    let back: ElementEntry = ciborium::from_reader(&bytes[..]).unwrap();
-    assert_eq!(back.hierarchy, d.element(quay).unwrap().hierarchy);
-    assert!(bytes.windows(6).any(|w| w == b"byquay"), "written as the name");
+    // (As an image writes it, by the name: `checkpoint::pieces_tests`.)
 }
 
 /// The members of a hierarchy are the elements put in and not taken

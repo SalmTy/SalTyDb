@@ -73,7 +73,7 @@ pub(super) fn end_of(n: u64) -> Vec<u8> {
 
 /// The header and catalog frames of a model as written: what an image of
 /// it says before its cells (to compare two models by).
-fn model_bytes(d: &CheckpointData) -> Vec<u8> {
+pub(super) fn model_bytes(d: &CheckpointData) -> Vec<u8> {
     let mut out = Vec::new();
     let mut frames = 0;
     write_catalog(&mut out, d, &mut frames).unwrap();
@@ -749,7 +749,7 @@ fn frames_out_of_their_order_are_refused_with_what_is_wrong() {
         f.push((END, end_of(count)));
         assert!(said(f).contains("frame count mismatch"), "{count}");
     }
-    for kind in [0u8, 7, 12, 128, 255] {
+    for kind in [0u8, 7, 13, 128, 255] {
         let mut f = body.to_vec();
         f.insert(3, (kind, vec![1, 2, 3]));
         assert!(said(with_end(f)).contains(&format!("unknown frame kind {kind}")), "{kind}");
@@ -819,13 +819,21 @@ fn pieces_of_the_model_out_of_their_order_are_refused() {
         f.push((END, end_of(n)));
         decode(&image_of(&f)[..])
     };
-    let cells = read(vec![piece(&PieceOut::SandboxCells("Cube", &[]))]);
+    let cell = [crate::ops::CellWrite { coords: vec![1], value: crate::value::CellValue::Number(2.0) }];
+    let mut cells_of_cube = Vec::new();
+    pieces::sandbox_cells("Cube", &cell, |b| {
+        cells_of_cube.push((PACKED, b.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(cells_of_cube.len(), 1);
+    let cells = read(cells_of_cube.clone());
     assert!(cells.err().unwrap().to_string().contains("cells before their sandbox"));
     let sandbox = |name: &'static str| PieceOut::Sandbox { name, owner: "Ann", shared_with: &[], revision: 4 };
-    let two = read(vec![piece(&sandbox("One")), piece(&sandbox("Two")), piece(&PieceOut::SandboxCells("Cube", &[]))])
-        .unwrap();
+    let two = read(vec![piece(&sandbox("One")), piece(&sandbox("Two")), cells_of_cube[0].clone()]).unwrap();
     let names: Vec<&str> = two.sandboxes.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["One", "Two"]);
+    assert_eq!((two.sandboxes[0].changed_cells(), two.sandboxes[1].changed_cells()), (0, 1));
     assert!(two.sandboxes.iter().all(|s| s.revision() == 4));
     // A dimension's pieces as written, then out of order.
     let mut d = Dimension::new("Months").unwrap();
@@ -836,33 +844,31 @@ fn pieces_of_the_model_out_of_their_order_are_refused() {
     for m in ["Jan", "Feb"] {
         d.add_edge("Months", "Year", m, 1.0).unwrap();
     }
-    let mut pieces = Vec::new();
-    d.pieces(&mut |p| {
-        pieces.push(piece(&PieceOut::Dimension(&p)));
-        Ok(())
-    })
-    .unwrap();
-    let names: Vec<String> = pieces
-        .iter()
-        .map(|(_, b)| match ciborium::from_reader::<ciborium::Value, _>(&b[..]).unwrap() {
-            ciborium::Value::Map(m) => match &m[0].1 {
-                ciborium::Value::Map(inner) => inner[0].0.as_text().unwrap().to_string(),
-                v => format!("{v:?}"),
-            },
-            v => format!("{v:?}"),
-        })
-        .collect();
+    // (As an image writes them: the frames between its header and its end.)
+    let frames_of_dimension = |d: &Dimension| {
+        let mut h = bare_header(&[]);
+        h.dimensions.push(Arc::new(d.clone()));
+        let mut frames = frames_of(&image_of_header(&h));
+        frames.pop();
+        frames.remove(0);
+        frames
+    };
+    let pieces = frames_of_dimension(&d);
+    let names: Vec<String> = pieces.iter().map(|(k, b)| frame_piece(*k, b)).collect();
+    assert_eq!(names, ["Start", "Elements", "Hierarchy", "Members", "Edges"]);
     let at = |name: &str| names.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} in {names:?}"));
     let whole = read(pieces.clone()).unwrap();
     assert_eq!(whole.dimensions.len(), 1);
-    let mut rewritten = Vec::new();
-    whole.dimensions[0]
-        .pieces(&mut |p| {
-            rewritten.push(piece(&PieceOut::Dimension(&p)));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(rewritten, pieces, "a dimension read back writes the same pieces");
+    assert_eq!(frames_of_dimension(&whole.dimensions[0]), pieces, "a dimension read back writes the same pieces");
+    let mut no_elements = pieces.clone();
+    no_elements.remove(at("Elements"));
+    assert!(read(no_elements).err().unwrap().to_string().contains("bad element id"));
+    let edges_first: Vec<_> = pieces.iter().filter(|(k, b)| frame_piece(*k, b) == "Edges").cloned().collect();
+    assert!(read(edges_first).err().unwrap().to_string().contains("a piece before its dimension"));
+    let mut edges_early = pieces.clone();
+    let edges = edges_early.remove(at("Edges"));
+    edges_early.insert(1, edges);
+    assert!(read(edges_early).err().unwrap().to_string().contains("members before their hierarchy"));
     let mut no_start = pieces.clone();
     no_start.remove(at("Start"));
     assert!(read(no_start).err().unwrap().to_string().contains("a piece before its dimension"));
@@ -872,14 +878,14 @@ fn pieces_of_the_model_out_of_their_order_are_refused() {
 }
 
 /// An image of a header and nothing else.
-fn image_of_header(h: &CheckpointData) -> Vec<u8> {
+pub(super) fn image_of_header(h: &CheckpointData) -> Vec<u8> {
     write_image(Vec::new(), h, &[], None).unwrap()
 }
 
 /// What is wrong with reading `image`, damaged: it must give an error, or
 /// the model and cells of `model`/`cells` (damage that changes nothing is
 /// no damage); never a panic or another model.
-fn damaged_read(image: &[u8], caps: &[Vec<usize>], model: &[u8], cells: &[Cells]) -> Option<String> {
+pub(super) fn damaged_read(image: &[u8], caps: &[Vec<usize>], model: &[u8], cells: &[Cells]) -> Option<String> {
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(image, None, caps)));
     match read {
         Err(_) => return Some("a panic".into()),
@@ -954,46 +960,76 @@ fn an_image_cut_or_flipped_anywhere_is_refused_or_unchanged() {
 // ----- images earlier releases wrote -----
 
 const BETA_25: &str = "0.9.0-beta.25";
+/// The images of format 14 (written by this release's build: see
+/// `this_release_writes_the_images_of_format_14`).
+const FORMAT_14: &str = "format-14";
 
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/checkpoint/testdata").join(BETA_25).join(name)
+fn fixture(folder: &str, name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/checkpoint/testdata").join(folder).join(name)
 }
 
 /// The cells of the golden stores as the release that wrote the fixtures
 /// held them (one line a cube).
 fn fixture_cells() -> Vec<String> {
-    fs::read_to_string(fixture("cells.txt")).unwrap().lines().map(str::to_string).collect()
+    fs::read_to_string(fixture(FORMAT_14, "cells.txt")).unwrap().lines().map(str::to_string).collect()
 }
 
-/// The data folder of the fixture checkpoint, copied to `dir`.
-fn fixture_folder(dir: &Path) -> PathBuf {
+/// The data folder of a fixture checkpoint, copied to `dir`.
+fn fixture_folder(folder: &str, dir: &Path) -> PathBuf {
     fs::create_dir_all(dir.join("runs")).unwrap();
     let image = dir.join("checkpoint-00000000000000000042.sdcp");
-    fs::copy(fixture("checkpoint-00000000000000000042.sdcp"), &image).unwrap();
-    for e in fs::read_dir(fixture("runs")).unwrap() {
+    fs::copy(fixture(folder, "checkpoint-00000000000000000042.sdcp"), &image).unwrap();
+    for e in fs::read_dir(fixture(folder, "runs")).unwrap() {
         let e = e.unwrap();
         fs::copy(e.path(), dir.join("runs").join(e.file_name())).unwrap();
     }
     image
 }
 
-/// The images 0.9.0-beta.25 wrote (version 13: a checkpoint with run and
-/// filter files, and a catalog image of run frames) are read by this
-/// release as that release wrote them: the same model and cells, its
-/// layout frames referring to tables of the same frame (the shape its own
-/// reader refused), and a database opens on the checkpoint with every
-/// cube's cells. Should the format's version change, they are refused as
-/// of another version instead.
+/// The images 0.9.0-beta.25 wrote (format 13: a checkpoint with run and
+/// filter files, and a catalog image of run frames; their elements,
+/// edges, attribute values and sandbox cells CBOR) are refused as of
+/// another version, by the reader and by a database opening on the
+/// checkpoint, which leaves the folder as it was: no format is read but
+/// the one written.
 #[test]
-fn images_written_by_0_9_0_beta_25_are_read_as_written() {
-    let catalog = fs::read(fixture("catalog.sdimg")).unwrap();
+fn images_written_by_0_9_0_beta_25_are_refused() {
+    let catalog = fs::read(fixture(BETA_25, "catalog.sdimg")).unwrap();
+    assert_eq!(catalog[8..12], 13u32.to_le_bytes());
     let dir = tempfile::tempdir().unwrap();
-    let path = fixture_folder(dir.path());
-    if VERSION != 13 {
+    let path = fixture_folder(BETA_25, dir.path());
+    let before = fs::read(&path).unwrap();
+    let e = decode(&catalog[..]).err().expect("refused");
+    assert!(e.to_string().contains("unsupported image version 13"), "{e}");
+    assert!(e.to_string().contains(&format!("this one reads image version {VERSION}")), "{e}");
+    let e = load(&catalog, None, &[]).err().expect("refused");
+    assert!(e.to_string().contains("unsupported image version 13"), "{e}");
+    assert!(of_another_version(&path));
+    let e = crate::Database::open(crate::DatabaseConfig::in_dir("Golden", dir.path())).expect_err("refused");
+    assert!(e.to_string().contains("unsupported image version 13"), "{e}");
+    assert!(fs::read(&path).unwrap() == before, "the checkpoint left as it was");
+    assert_eq!(fs::read_dir(dir.path().join("runs")).unwrap().count(), 9, "its files left");
+}
+
+/// The images of format 14 kept in the tests (a checkpoint with run and
+/// filter files, and a catalog image of run frames; dimensions with
+/// elements of every type, owned consolidations, weights of every form,
+/// attribute values that are text and numbers, and a sandbox's numbers
+/// and text, all packed) are read as written: the same model and cells,
+/// its layout frames referring to tables of the same frame, and a
+/// database opens on the checkpoint with every cube's cells. Should the
+/// format's version change, they are refused as of another version
+/// instead.
+#[test]
+fn images_of_format_14_are_read_as_written() {
+    let catalog = fs::read(fixture(FORMAT_14, "catalog.sdimg")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture_folder(FORMAT_14, dir.path());
+    if VERSION != 14 {
         let e = decode(&catalog[..]).err().expect("refused");
-        assert!(e.to_string().contains("unsupported image version 13"), "{e}");
+        assert!(e.to_string().contains("unsupported image version 14"), "{e}");
         let e = crate::Database::open(crate::DatabaseConfig::in_dir("Golden", dir.path())).expect_err("refused");
-        assert!(e.to_string().contains("unsupported image version 13"), "{e}");
+        assert!(e.to_string().contains("unsupported image version 14"), "{e}");
         return;
     }
     let lines = fixture_cells();
@@ -1003,6 +1039,7 @@ fn images_written_by_0_9_0_beta_25_are_read_as_written() {
     // Their layout frames refer to tables written earlier in the same frame.
     let mut tables = 0u32;
     let mut within = 0;
+    let mut packed = std::collections::BTreeSet::new();
     for (k, b) in frames_of(&catalog) {
         if k == LAYOUT {
             let before = tables;
@@ -1010,8 +1047,12 @@ fn images_written_by_0_9_0_beta_25_are_read_as_written() {
             within += entries.iter().filter(|e| e.is_some_and(|i| i >= before)).count();
             tables += entries.iter().filter(|e| e.is_none()).count() as u32;
         }
+        if k == PACKED {
+            packed.insert(frame_piece(k, &b));
+        }
     }
     assert!(within >= 2, "{within} references within a frame");
+    assert_eq!(packed.into_iter().collect::<Vec<_>>(), ["AttrValues", "Edges", "Elements", "SandboxCells"]);
     // The catalog image: decoded, and loaded.
     let mut d = decode(&catalog[..]).unwrap();
     for (i, c) in d.cubes.iter_mut().enumerate() {
@@ -1019,6 +1060,7 @@ fn images_written_by_0_9_0_beta_25_are_read_as_written() {
         (c.numeric_coords, c.numeric_values, c.text_coords, c.text_values) = Default::default();
     }
     assert_eq!(model_bytes(&d), model_bytes(&header));
+    assert_eq!(golden_model::golden_said(&d), golden_model::golden_said(&header));
     let (h, back) = load(&catalog, None, &caps).unwrap();
     assert_eq!(model_bytes(&h), model_bytes(&header));
     for (i, s) in back.iter().enumerate() {
@@ -1028,6 +1070,7 @@ fn images_written_by_0_9_0_beta_25_are_read_as_written() {
     let image = fs::read(&path).unwrap();
     let (h, back) = load(&image, Some(&runs_dir(dir.path())), &caps).unwrap();
     assert_eq!(model_bytes(&h), model_bytes(&header));
+    assert_eq!(golden_model::golden_said(&h), golden_model::golden_said(&header));
     for (i, s) in back.iter().enumerate() {
         assert_eq!(format!("{:?}", cells_of(s)), lines[i], "cube {i} from the checkpoint");
     }
@@ -1040,48 +1083,75 @@ fn images_written_by_0_9_0_beta_25_are_read_as_written() {
     }
 }
 
-/// This release writes the golden model as 0.9.0-beta.25 did, byte for
-/// byte (the catalog image, the checkpoint, its run and filter files):
-/// the format has not changed under its version. A change to what an
-/// image holds without a new version fails here; with one, the fixtures
-/// are refused (see above) and this compares nothing.
+/// This release writes the golden model as the images of format 14 kept
+/// in the tests, byte for byte (the catalog image, the checkpoint, its
+/// run and filter files): the format has not changed under its version.
+/// A change to what an image holds without a new version fails here;
+/// with one, the fixtures are refused (see above) and this compares
+/// nothing. (The fixtures are written by this test, run once with
+/// `SALTYDB_WRITE_FIXTURES` set, by the build that brings a format in.)
 #[test]
-fn this_release_writes_the_images_0_9_0_beta_25_wrote() {
-    if VERSION != 13 {
+fn this_release_writes_the_images_of_format_14() {
+    if VERSION != 14 {
         return;
     }
     let stores = golden_model::golden_stores();
-    let lines = fixture_cells();
-    for (i, s) in stores.iter().enumerate() {
-        assert_eq!(format!("{:?}", cells_of(s)), lines[i], "the golden stores hold cube {i}'s cells");
-    }
     let header = golden_model::golden_header(&stores);
     let refs: Vec<&CellStore> = stores.iter().collect();
     let catalog = write_image(Vec::new(), &header, &refs, None).unwrap();
-    assert!(catalog == fs::read(fixture("catalog.sdimg")).unwrap(), "the catalog image differs");
     let dir = tempfile::tempdir().unwrap();
     let next = std::sync::atomic::AtomicU64::new(1);
     let files = RunFiles::new(dir.path(), &next);
     let path = write(dir.path(), &header, &refs, &files).unwrap();
     assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("checkpoint-00000000000000000042.sdcp")));
-    assert!(fs::read(&path).unwrap() == fs::read(fixture(path.file_name().unwrap().to_str().unwrap())).unwrap());
-    let mut names: Vec<String> =
-        fs::read_dir(fixture("runs")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
     let mut ours: Vec<String> = fs::read_dir(runs_dir(dir.path()))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n != UNNAMED)
         .collect();
     ours.sort();
+    if std::env::var_os("SALTYDB_WRITE_FIXTURES").is_some() {
+        let to = fixture(FORMAT_14, "");
+        let _ = fs::remove_dir_all(&to);
+        fs::create_dir_all(to.join("runs")).unwrap();
+        fs::write(to.join("catalog.sdimg"), &catalog).unwrap();
+        fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+        for n in &ours {
+            fs::copy(runs_dir(dir.path()).join(n), to.join("runs").join(n)).unwrap();
+        }
+        let cells: String = stores.iter().map(|s| format!("{:?}\n", cells_of(s))).collect();
+        fs::write(to.join("cells.txt"), cells).unwrap();
+    }
+    let lines = fixture_cells();
+    for (i, s) in stores.iter().enumerate() {
+        assert_eq!(format!("{:?}", cells_of(s)), lines[i], "the golden stores hold cube {i}'s cells");
+    }
+    assert!(catalog == fs::read(fixture(FORMAT_14, "catalog.sdimg")).unwrap(), "the catalog image differs");
+    assert!(
+        fs::read(&path).unwrap() == fs::read(fixture(FORMAT_14, path.file_name().unwrap().to_str().unwrap())).unwrap()
+    );
+    let mut names: Vec<String> = fs::read_dir(fixture(FORMAT_14, "runs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
     assert_eq!(ours, names);
     for n in &names {
         let a = fs::read(runs_dir(dir.path()).join(n)).unwrap();
-        assert!(a == fs::read(fixture("runs").join(n)).unwrap(), "{n} differs");
+        assert!(a == fs::read(fixture(FORMAT_14, "runs").join(n)).unwrap(), "{n} differs");
     }
 }
 
 // ----- the model's pieces, layouts that do not fit, runs out of order -----
+
+/// The name of the piece a catalog or packed frame holds.
+pub(super) fn frame_piece(kind: u8, buf: &[u8]) -> String {
+    match kind {
+        PACKED => pieces::name_of(buf).to_string(),
+        CATALOG => piece_name(buf),
+        k => format!("kind {k}"),
+    }
+}
 
 /// The name of a catalog frame's piece (a dimension's: its own).
 fn piece_name(buf: &[u8]) -> String {
@@ -1192,7 +1262,7 @@ fn dimensions_at_the_size_of_a_piece_read_back_as_written() {
         h.dimensions.push(Arc::new(d));
         let image = image_of_header(&h);
         let frames = frames_of(&image);
-        let count = |name: &str| frames.iter().filter(|(k, b)| *k == CATALOG && piece_name(b) == name).count();
+        let count = |name: &str| frames.iter().filter(|(k, b)| frame_piece(*k, b) == name).count();
         // Elements: the leaves and the consolidation; edges and values:
         // one a leaf.
         assert_eq!(count("Elements"), (leaves + 1).div_ceil(CHUNK), "{leaves}");
@@ -1311,10 +1381,10 @@ fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
     // database is not opened, and the folder is left as it is (a restore
     // checks each frame as decoding does; the cells after a frame's last
     // whole cell were dropped).
-    if VERSION == 13 {
+    if VERSION == 14 {
         for numeric in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let path = fixture_folder(dir.path());
+            let path = fixture_folder(FORMAT_14, dir.path());
             let mut frames = frames_of(&fs::read(&path).unwrap());
             let at = frames
                 .iter()
@@ -1354,13 +1424,12 @@ fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
 
 // ----- every piece of a model at once, sandboxes' cells at a frame's size -----
 
-/// A sandbox's cells of a cube as frames give them: per frame, its cube
-/// and how many cells.
-fn sandbox_cells_frame(buf: &[u8]) -> (String, usize) {
-    let ciborium::Value::Map(m) = ciborium::from_reader::<ciborium::Value, _>(buf).unwrap() else { panic!("a map") };
-    let ciborium::Value::Array(a) = &m[0].1 else { panic!("cube and cells") };
-    let ciborium::Value::Array(cells) = &a[1] else { panic!("cells") };
-    (a[0].as_text().unwrap().to_string(), cells.len())
+/// A sandbox's cells of a cube as frames give them: per frame, its cube,
+/// how many cells, and how many of them text.
+fn sandbox_cells_frame(buf: &[u8]) -> (String, usize, usize) {
+    let Piece::SandboxCells(cube, cells) = pieces::decode(buf).unwrap() else { panic!("cells") };
+    let texts = cells.iter().filter(|c| matches!(c.value, crate::value::CellValue::String(_))).count();
+    (cube, cells.len(), texts)
 }
 
 /// Every piece of a model an image holds, in one image: sandboxes (one
@@ -1369,8 +1438,9 @@ fn sandbox_cells_frame(buf: &[u8]) -> (String, usize) {
 /// private views and subsets, holds, a process, a chore, a prepared
 /// transaction, locks, reservations, decisions and those awaiting shards.
 /// The pieces come in the order the format gives, each sandbox's cells
-/// after it and cut where the format says (a frame is at most 65,536
-/// cells of one cube), and the image reads back as the same model: each
+/// after it and cut where the format says (65,536 cells of one cube at
+/// most at a time, their numbers in one frame and their texts in the
+/// next), and the image reads back as the same model: each
 /// sandbox with its own cells, revision and users, the image written
 /// again the same bytes.
 #[test]
@@ -1443,25 +1513,37 @@ fn every_piece_of_a_model_with_sandbox_cells_at_the_size_of_a_frame_reads_back()
     let image = image_of_header(&h);
     let frames = frames_of(&image);
     // The pieces in their order, each sandbox's cells after it.
-    let names: Vec<String> = frames.iter().filter(|(k, _)| *k == CATALOG).map(|(_, b)| piece_name(b)).collect();
+    let names: Vec<String> =
+        frames.iter().filter(|(k, _)| *k == CATALOG || *k == PACKED).map(|(k, b)| frame_piece(*k, b)).collect();
+    // (Cubes 0 and 1: numbers, then texts. Cube 2: the same of its first
+    // 65,536 cells, then its last cell, a text.)
     let mut want: Vec<&str> = vec!["Sandbox"];
-    want.extend(["SandboxCells"; 4]);
+    want.extend(["SandboxCells"; 7]);
     want.extend(["Sandbox", "Sandbox", "SandboxCells"]);
     want.extend(vec!["PrivateViews"; h.private_views.len()]);
     want.extend(["PrivateSubsets", "PrivateSubsets", "Holds", "Process", "Chores", "Prepared"]);
     let dims = names.iter().position(|n| n != "Sandbox" && n != "SandboxCells" && !want.contains(&n.as_str()));
     assert_eq!(names[..dims.unwrap_or(names.len())], want[..], "the pieces in their order");
-    let sizes: Vec<(String, usize)> = frames
+    let sizes: Vec<(String, usize, usize)> = frames
         .iter()
-        .filter(|(k, b)| *k == CATALOG && piece_name(b) == "SandboxCells")
+        .filter(|(k, b)| frame_piece(*k, b) == "SandboxCells")
         .map(|(_, b)| sandbox_cells_frame(b))
         .collect();
-    assert_eq!(
-        sizes,
-        [("Cube 0", CHUNK - 1), ("Cube 1", CHUNK), ("Cube 2", CHUNK), ("Cube 2", 1), ("Cube 1", 1)]
-            .map(|(c, n)| (c.to_string(), n)),
-        "each frame of one cube, of 65,536 cells at most"
-    );
+    // (Of `n` cells from the first, those that are text: one in 97. A
+    // sandbox gives a cube's numbers, then its texts: of 65,537 cells the
+    // first 65,536 are every number and all texts but one.)
+    let texts = |n: usize| (0..n).filter(|i| i % 97 == 5).count();
+    let mut said = Vec::new();
+    for (cube, n) in [("Cube 0", CHUNK - 1), ("Cube 1", CHUNK), ("Cube 2", CHUNK + 1)] {
+        let over = n.saturating_sub(CHUNK);
+        said.push((cube.to_string(), n - texts(n), 0));
+        said.push((cube.to_string(), texts(n) - over, texts(n) - over));
+        if over > 0 {
+            said.push((cube.to_string(), over, over));
+        }
+    }
+    said.push(("Cube 1".to_string(), 1, 0));
+    assert_eq!(sizes, said, "each frame of one cube, of 65,536 cells at most, numbers or texts");
     // Read back: the same model, each sandbox its own. (A sandbox gives
     // its texts in no fixed order: its cells are compared as sets.)
     type Kept = Vec<(String, String, Vec<String>, u64, Vec<(String, Vec<String>)>)>;

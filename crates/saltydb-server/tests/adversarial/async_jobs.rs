@@ -1284,7 +1284,10 @@ fn thousands_of_small_jobs_started_read_and_deleted() {
 
 /// Results nobody reads hold their places for as long as results are kept
 /// (`AsyncResultRetentionSeconds`) and no longer: then there is room
-/// again, and the old ones are gone.
+/// again, and the old ones are gone. (The second is counted from before
+/// the first job was made, not from when the three were read: on a busy
+/// machine the first was a second old by then, there was room at once,
+/// and the limit was said not to have held.)
 #[test]
 fn results_never_read_give_their_places_up_after_the_retention() {
     let s = server(|c| {
@@ -1293,13 +1296,13 @@ fn results_never_read_give_their_places_up_after_the_retention() {
     });
     small(&s);
     let start = || call(&s, "GET", "Cubes?$select=Name", &[LATER], &Value::Null);
+    let began = Instant::now();
     let old: Vec<String> = (0..3).map(|_| later(&s, "GET", "Cubes?$select=Name", &[], &Value::Null)).collect();
     // (All three done, or the retention would not be what frees them.)
     for job in &old {
         let st = result(&s, job, &[]).status;
         assert!(st == 200 || st == 404, "{st}");
     }
-    let began = Instant::now();
     let mut refused = 0;
     until(6, "room after the retention", || {
         let a = start();

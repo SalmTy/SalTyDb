@@ -142,6 +142,14 @@ const DECISION_WAIT: Duration = Duration::from_secs(30);
 /// the catalog.
 const DECISION_READ_BACK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read a decision back (`decision_within`): a
+    /// test that says a transaction fails without the read-back counts it,
+    /// since the time it took says nothing on a busy machine.
+    static READ_BACKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn is_tx_op(op: &Op) -> bool {
     matches!(op, Op::PrepareTx { .. } | Op::CommitTx { .. } | Op::AbortTx { .. })
 }
@@ -446,6 +454,8 @@ impl Database {
     /// The catalog's decision on a transaction, waited for on this node
     /// for `wait` at most.
     fn decision_within(&self, txid: &str, wait: Duration) -> Option<bool> {
+        #[cfg(test)]
+        READ_BACKS.with(|n| n.set(n.get() + 1));
         let deadline = std::time::Instant::now() + wait;
         loop {
             if let Some(d) = self.model().decisions.get(txid) {
@@ -955,11 +965,10 @@ mod tests {
             let (_dir, db, _) = with_answers_lost("AbortLost", true);
             let remote = Arc::new(AnswerLost { lost: lost.clone(), abort_lost: true, ..AnswerLost::new(&db) });
             db.set_remote(remote.clone());
-            let began = std::time::Instant::now();
+            READ_BACKS.with(|n| n.set(0));
             let failed = db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]));
-            let took = began.elapsed();
             assert!(matches!(failed, Err(Error::Cluster { sent: true, .. })), "{lost:?}: {failed:?}");
-            assert!(took < DECISION_READ_BACK, "{lost:?}: failed after {took:?}");
+            assert_eq!(READ_BACKS.with(|n| n.get()), 0, "{lost:?}: a decision nobody proposed was read back");
             assert!(db.model().decisions.is_empty(), "{lost:?}");
             let seen = remote.seen.lock().clone();
             assert!(!seen.iter().any(|s| s == "commit" || s == "decide" || s == "abort shard"), "{lost:?}: {seen:?}");

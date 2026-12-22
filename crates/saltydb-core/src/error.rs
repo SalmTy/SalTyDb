@@ -238,9 +238,10 @@ type Kind = &'static str;
 
 /// A kind of object read from another node: the engine's own kinds as
 /// they are, any other kept once (the same `&'static str` for the same
-/// text) while few and short, and `Object` past that. What is read before
-/// a peer has proven itself comes here too, so what is kept is bounded:
-/// at most `KEPT` texts of `LONGEST` bytes.
+/// text) while few and short, and `Object` past that: what is kept is
+/// bounded, at most `KEPT` texts of `LONGEST` bytes. (A node that has
+/// not proven itself is read no such error: a handshake between nodes
+/// reads the one error it is refused with and no other.)
 fn kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<&'static str, D::Error> {
     const KNOWN: &[&str] = &[
         "Alias",

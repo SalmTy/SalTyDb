@@ -267,6 +267,10 @@ pub struct SecurityRules {
     /// gives them, and `DataAdmin` reads them all, as on the reference
     /// server. Off: only `ADMIN` and `SecurityAdmin` see them.
     pub security_cubes_by_rights: bool,
+    /// The configured administrator (the server's `Security.AdminUser`):
+    /// an administrator whatever its groups, as the reference server's
+    /// built-in `Admin` is (empty: none).
+    pub admin_user: String,
 }
 
 impl Default for SecurityRules {
@@ -276,6 +280,7 @@ impl Default for SecurityRules {
             password_deny_common: false,
             password_history: 0,
             security_cubes_by_rights: true,
+            admin_user: "Admin".into(),
         }
     }
 }

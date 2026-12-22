@@ -328,10 +328,49 @@ impl KeySet {
     pub(crate) fn from_packed(packing: Arc<Packing>, mut keys: Vec<u128>) -> KeySet {
         let arity = packing.arity();
         if !keys.windows(2).all(|w| w[0] < w[1]) {
+            // (Counted like a flat listing's sort: uncounted, a packed
+            // listing read as never sorted whatever order it came in.)
+            super::stats::bump(|s| s.listings_sorted += 1);
             keys.sort_unstable();
             keys.dedup();
         }
         KeySet { arity, keys: settle(arity, Keys::Packed(packing, keys)), boxes: Vec::new() }
+    }
+
+    /// The listed addresses with the element at each given position
+    /// replaced by the one given, as a set. Where every address held one
+    /// element at each of those positions they stay in key order and
+    /// distinct, which the constructors find in one pass; where not, the
+    /// constructors sort them and take repeats once. A position given
+    /// twice takes the last element given. A packed set stays packed: its
+    /// fields are moved to a packing with room for the elements put in,
+    /// without the addresses being unpacked (flat when that takes more
+    /// than 128 bits).
+    pub(crate) fn replacing(&self, replaced: &[(usize, ElementId)]) -> KeySet {
+        let put = |mut flat: Vec<ElementId>| {
+            for k in flat.chunks_exact_mut(self.arity.max(1)) {
+                for &(p, e) in replaced {
+                    k[p] = e;
+                }
+            }
+            KeySet::from_flat(self.arity, flat)
+        };
+        let (old, keys) = match &self.keys {
+            Keys::Flat(flat) => return put(flat.clone()),
+            Keys::Packed(old, keys) => (old, keys),
+        };
+        let put_at = |p: usize| replaced.iter().rev().find(|(q, _)| *q == p).map(|(_, e)| *e);
+        // (A replaced position takes the bits of its one element.)
+        let top: Vec<ElementId> = old.tops().into_iter().enumerate().map(|(p, t)| put_at(p).unwrap_or(t)).collect();
+        let Some(new) = Packing::fitting(&top) else { return put(old.unpack_all(keys)) };
+        // (Each position kept: where it lies, its width, where it goes.)
+        let kept: Vec<(u32, u128, u32)> = (0..self.arity)
+            .filter(|p| put_at(*p).is_none())
+            .map(|p| (old.fields[p].0, u128::MAX >> (128 - old.fields[p].1), new.fields[p].0))
+            .collect();
+        let placed = (0..self.arity).filter_map(|p| Some(new.place(p, put_at(p)?))).fold(0u128, |all, e| all | e);
+        let out = keys.iter().map(|k| kept.iter().fold(placed, |v, &(from, mask, to)| v | ((k >> from) & mask) << to));
+        KeySet::from_packed(Arc::new(new), out.collect())
     }
 
     /// The dense boxes (see `DenseBox::for_each_block`).
@@ -1339,5 +1378,203 @@ mod tests {
         assert_eq!(all.len(), keys.len());
         // Positions past the arity (or past 64) skip nothing.
         assert_eq!(h(at([0, 1, 0]), 0b101 | 1 << 40), h(at([0, 1, 0]), 0b101));
+    }
+    /// What `replacing` must give: every listed address with the elements
+    /// put in (the last given for a position named twice), in the store's
+    /// order, repeats once.
+    fn replaced_plainly(keys: &KeySet, replaced: &[(usize, ElementId)]) -> Vec<Vec<ElementId>> {
+        let mut out = replaced_as_listed(keys, replaced);
+        out.sort_by(|a, b| key_cmp(a, b));
+        out.dedup();
+        out
+    }
+
+    /// The addresses of a set with the elements put in, in the set's order.
+    fn replaced_as_listed(keys: &KeySet, replaced: &[(usize, ElementId)]) -> Vec<Vec<ElementId>> {
+        keys.iter()
+            .map(|k| {
+                let mut k = k.to_vec();
+                for &(p, e) in replaced {
+                    k[p] = e;
+                }
+                k
+            })
+            .collect()
+    }
+
+    fn strictly_ascending(keys: &[Vec<ElementId>]) -> bool {
+        keys.windows(2).all(|w| key_cmp(&w[0], &w[1]) == Ordering::Less)
+    }
+
+    /// `replacing` checked against the plain listing; the source is left
+    /// as it was.
+    fn replaced_checked(keys: &KeySet, replaced: &[(usize, ElementId)], what: &str) -> KeySet {
+        let before = keys.clone();
+        let got = keys.replacing(replaced);
+        let listed: Vec<Vec<ElementId>> = got.iter().map(|k| k.to_vec()).collect();
+        assert_eq!(listed, replaced_plainly(keys, replaced), "{what}");
+        assert!(strictly_ascending(&listed), "{what}");
+        assert_eq!(got.len(), listed.len(), "{what}");
+        assert!(got.boxes().is_empty(), "{what}");
+        assert_eq!(*keys, before, "{what}: the source changed");
+        got
+    }
+
+    /// `n` addresses of `arity` positions, counted through small ids
+    /// position by position (the last that varies takes what is left), with
+    /// position `at` holding `held` in all of them (`None`: every position
+    /// varies).
+    fn held_keys(arity: usize, n: usize, at: Option<(usize, ElementId)>) -> KeySet {
+        let last = (0..arity).rev().find(|p| at.is_none_or(|(q, _)| q != *p));
+        let mut flat = Vec::with_capacity(n * arity);
+        for k in 0..n as u32 {
+            let mut x = k;
+            for p in 0..arity {
+                let m = 3 + 2 * p as u32;
+                flat.push(match at {
+                    Some((q, held)) if q == p => held,
+                    _ if Some(p) == last => x,
+                    _ => {
+                        let e = x % m;
+                        x /= m;
+                        e
+                    }
+                });
+            }
+        }
+        KeySet::from_flat(arity, flat)
+    }
+
+    /// An element put in at a position where every address held one
+    /// element: the addresses keep their order and stay distinct (what
+    /// lets a mapped listing go unsorted), whichever position it is (the
+    /// first, one in the middle, the last), whether the element sorts
+    /// before or after the one held, for flat sets of one to seven
+    /// positions and packed ones of five to sixteen. No listing is sorted.
+    #[test]
+    fn replacing_a_position_held_constant_keeps_order_and_count() {
+        for arity in 1..=PACKED_ARITY {
+            let sizes: &[usize] = if packs(arity) { &[900, PACK_FROM + 4_321] } else { &[900] };
+            for &n in sizes {
+                if arity > 7 && n == 900 {
+                    continue;
+                }
+                for at in [0, arity / 2, arity - 1] {
+                    let keys = held_keys(arity, n, Some((at, 6)));
+                    assert_eq!(matches!(keys.keys, Keys::Packed(..)), n > 900, "arity {arity}");
+                    assert_eq!(keys.len(), if arity == 1 { 1 } else { n }, "arity {arity} n {n}");
+                    // (Below the element held, itself, above it within the
+                    // bits it has, beyond them, and as large as ids get.)
+                    for e in [0, 6, 7, 300, ElementId::MAX] {
+                        let what = format!("arity {arity} n {n} at {at} element {e}");
+                        // The assumption itself: in order as they come.
+                        assert!(strictly_ascending(&replaced_as_listed(&keys, &[(at, e)])), "{what}");
+                        crate::rules::stats::take();
+                        let got = replaced_checked(&keys, &[(at, e)], &what);
+                        assert_eq!(crate::rules::stats::take().listings_sorted, 0, "{what}: sorted");
+                        assert_eq!(got.len(), keys.len(), "{what}");
+                        assert!(got.iter().all(|k| k[at] == e), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A packed set stays packed with the element put in: in its own
+    /// fields when the element fits them, with its fields moved up when
+    /// the element takes more bits than the position had, and flat when
+    /// the addresses then take more than 128 bits between them.
+    #[test]
+    fn replacing_in_a_packed_set_moves_its_fields_to_make_room() {
+        let fields = |s: &KeySet| match &s.keys {
+            Keys::Packed(p, _) => Some(p.fields.clone()),
+            Keys::Flat(_) => None,
+        };
+        for arity in [5usize, 9, PACKED_ARITY] {
+            for at in [0, 2, arity - 1] {
+                let keys = held_keys(arity, PACK_FROM + 77, Some((at, 1)));
+                let own = fields(&keys).expect("packed");
+                assert_eq!(own[at].1, 1, "arity {arity}: one bit holds the element 1");
+                // Fits the bit the position has: the same fields.
+                let same = replaced_checked(&keys, &[(at, 0)], "fits");
+                assert_eq!(fields(&same), Some(own.clone()), "arity {arity} at {at}");
+                // Ten bits there: every later position nine bits up.
+                let wider = replaced_checked(&keys, &[(at, 1_000)], "wider");
+                let moved = fields(&wider).expect("still packed");
+                assert_eq!(moved[at], (own[at].0, 10), "arity {arity} at {at}");
+                for p in 0..arity {
+                    let up = if p > at { 9 } else { 0 };
+                    assert_eq!(moved[p].0, own[p].0 + up, "arity {arity} at {at} position {p}");
+                }
+                assert!(wider.bytes() <= keys.bytes(), "arity {arity} at {at}: as packed as it was");
+            }
+        }
+        // Sixteen positions of 32 bits do not fit: flat, and still right.
+        let arity = PACKED_ARITY;
+        let keys = held_keys(arity, PACK_FROM + 77, Some((3, 1)));
+        let all: Vec<(usize, ElementId)> = (0..5).map(|p| (p, ElementId::MAX - p as ElementId)).collect();
+        let flat = replaced_checked(&keys, &all, "past 128 bits");
+        assert!(fields(&flat).is_none());
+    }
+
+    /// Positions that do not hold one element in every address: the
+    /// addresses come out of order and repeat, and the set is still the
+    /// plain listing's (sorted, each once), flat and packed; so with
+    /// several positions replaced, and with one named twice (the last
+    /// element given stays).
+    #[test]
+    fn replacing_a_position_that_varies_sorts_and_takes_repeats_once() {
+        for (arity, n) in
+            [(1usize, 500usize), (2, 900), (3, 900), (4, 40_000), (6, 900), (6, PACK_FROM * 2), (11, PACK_FROM * 2)]
+        {
+            let keys = held_keys(arity, n, None);
+            for at in [0, arity / 2, arity - 1] {
+                let what = format!("arity {arity} n {n} at {at}");
+                let as_listed = replaced_as_listed(&keys, &[(at, 2)]);
+                crate::rules::stats::take();
+                let got = replaced_checked(&keys, &[(at, 2)], &what);
+                let sorted = crate::rules::stats::take().listings_sorted;
+                // (The first position turns fastest: replaced, the addresses
+                // come out of order and repeat. The sort is counted, of a
+                // packed set as of a flat one: what lets the count of none
+                // elsewhere say that nothing was sorted.)
+                if at == 0 {
+                    assert!(!strictly_ascending(&as_listed), "{what}");
+                    assert!(got.len() < keys.len(), "{what}");
+                    assert_eq!(sorted, 1, "{what}: sorts counted");
+                }
+            }
+            if arity >= 3 {
+                let some = replaced_checked(&keys, &[(0, 9), (arity - 1, 1)], "two positions");
+                assert!(some.len() < keys.len(), "arity {arity} n {n}");
+                let twice = replaced_checked(&keys, &[(1, 9), (0, 4), (1, 70_000)], "one position twice");
+                assert!(twice.iter().all(|k| k[1] == 70_000 && k[0] == 4), "arity {arity} n {n}");
+            }
+            // Every position replaced: one address.
+            let all: Vec<(usize, ElementId)> = (0..arity).map(|p| (p, 3 + p as ElementId)).collect();
+            assert_eq!(replaced_checked(&keys, &all, "every position").len(), 1, "arity {arity} n {n}");
+            // None replaced: the set itself.
+            assert_eq!(replaced_checked(&keys, &[], "none"), keys, "arity {arity} n {n}");
+        }
+    }
+
+    /// The smallest sets: none (of no positions too), and one address.
+    #[test]
+    fn replacing_in_an_empty_set_and_in_a_set_of_one() {
+        for arity in [1usize, 3, 4, 5, 12] {
+            let none = KeySet::empty(arity).replacing(&[(arity - 1, 7)]);
+            assert!(none.is_empty(), "arity {arity}");
+            let key: Vec<ElementId> = (0..arity as ElementId).map(|p| 10 + p).collect();
+            let one = KeySet::from_flat(arity, key.clone());
+            for at in [0, arity - 1] {
+                let got = replaced_checked(&one, &[(at, 2)], "one address");
+                let mut want = key.clone();
+                want[at] = 2;
+                assert_eq!(got.flat().as_ref(), want.as_slice(), "arity {arity} at {at}");
+            }
+        }
+        assert!(KeySet::empty(0).replacing(&[]).is_empty());
+        // (A set of boxes alone lists nothing to replace in.)
+        assert!(KeySet::dense(vec![vec![1, 2], vec![3]], 1).replacing(&[(0, 5)]).is_empty());
     }
 }

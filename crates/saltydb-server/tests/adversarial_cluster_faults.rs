@@ -120,7 +120,12 @@ impl Net {
         let _ = client.set_nonblocking(false);
         let _ = client.set_nodelay(true);
         let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
-        // The greeting: a length and a CBOR map that names the node.
+        // The wire version (eight bytes, passed on as they are), then the
+        // greeting: a length and a CBOR map that names the node.
+        let mut opening = [0u8; 8];
+        if client.read_exact(&mut opening).is_err() {
+            return;
+        }
         let mut len = [0u8; 4];
         if client.read_exact(&mut len).is_err() {
             return;
@@ -156,7 +161,7 @@ impl Net {
             return;
         };
         let _ = server.set_nodelay(true);
-        if server.write_all(&len).is_err() || server.write_all(&hello).is_err() {
+        if server.write_all(&opening).is_err() || server.write_all(&len).is_err() || server.write_all(&hello).is_err() {
             return;
         }
         for (mut src, mut dst) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {

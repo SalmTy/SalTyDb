@@ -240,7 +240,9 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
             // The cores other scans and kernels leave free (see
             // cube::take_threads), given back while the totals are read.
             let busy = (slots.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
-            let threads = busy.as_ref().map_or(1, |b| b.0.min(slots.len() / tuning::kernel_thread_cells()).max(1));
+            let threads = busy.as_ref().map_or(1, |b| {
+                tuning::kernel_threads().unwrap_or(b.0).min(slots.len() / tuning::kernel_thread_cells()).max(1)
+            });
             if let (KernelSplit::Series(series), true) = (&split, threads > 1) {
                 // The slots no chain holds in even chunks, the chained ones
                 // gathered with their series' hash.

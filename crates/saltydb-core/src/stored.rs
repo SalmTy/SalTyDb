@@ -65,7 +65,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::nulls_and_not_refused;
-    use crate::dimension::{DimensionPiece, ElementEntry, ElementType, Subset};
+    use crate::dimension::{DimensionPiece, ElementType, Subset};
     use crate::ops::{AddressedElement, LockTarget, Op};
     use crate::view::{AxisMove, AxisPlace, SubsetRef, ViewAxis, ViewPatch, ViewTitle};
     use serde::de::DeserializeOwned;
@@ -115,8 +115,8 @@ mod tests {
         check("UserInfo", &user, &["password_hash", "password_set_ms"], &mut read);
         let token = crate::security::ApiToken { id: s(), name: s(), hash: s(), created_ms: 1, expires_ms: None };
         check("ApiToken", &token, &["expires_ms"], &mut read);
-        let element = ElementEntry { name: "x".into(), etype: ElementType::Numeric, hierarchy: None, alive: true };
-        check("ElementEntry", &element, &["hierarchy"], &mut read);
+        // (An element is not CBOR in an image: a packed piece cut anywhere is
+        // refused, `checkpoint::pieces_tests`.)
         let subset = Subset { name: s(), expression: None, elements: vec![s()] };
         check("Subset", &subset, &["expression"], &mut read);
         let hierarchy =

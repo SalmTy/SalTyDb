@@ -73,6 +73,15 @@ pub(in crate::rules) fn expand_inner(
     let arity = region.len();
     let mut options: Vec<(usize, Arc<Vec<ElementId>>)> = Vec::new();
     for p in positions {
+        // (A position named twice is listed once: a reference may name a
+        // dimension twice. Taken twice, its elements were combined with
+        // each other: the merged runs listed an element that is the bits
+        // of two of them, outside the region, and took the element held
+        // there off every key twice; the combinations counted against a
+        // limit were the square of what was listed.)
+        if options.iter().any(|(q, _)| q == p) {
+            continue;
+        }
         let mut v: Vec<ElementId> = region[*p].as_ref()?.iter().copied().collect();
         v.sort_unstable();
         options.push((*p, Arc::new(v)));
@@ -168,11 +177,26 @@ pub(in crate::rules) fn expand_inner(
         if combos == 1 && checked.is_empty() && filter.as_ref().is_none_or(|f| f.holds.is_none()) {
             let kept = (0..arity).filter(|q| !options.iter().any(|(o, _)| o == q));
             if let Some((keys, keep)) = src.projected(kept) {
-                let placed: u128 = options.iter().map(|(q, o)| p.place(*q, o[0])).sum();
+                // (A position named twice holds its element once: added up,
+                // a reference naming a dimension twice listed twice the
+                // element's id there, another element's cells.)
+                let placed = options.iter().fold(0u128, |all, (q, o)| all | p.place(*q, o[0]));
                 let out: Vec<u128> = keys.iter().map(|k| (k & keep) | placed).collect();
                 return Some(KeySet::from_packed(p.clone(), out));
             }
         }
+    }
+    // The same of a source kept flat, or packed without room for the
+    // elements put in, which the listing below wrote flat key by key
+    // (`KeySet::replacing`: in order and distinct as the source was where
+    // it held one element at each replaced position, sorted where not).
+    // 480,000 stored cells of three positions read through one reference
+    // took 42 to 59 ms to list in three sets of runs on a busy machine, 13
+    // to 14 so; 96,000 of six positions, packed in the bits of their own
+    // ids, 16 to 31 ms, 5 to 11 so.
+    if combos == 1 && checked.is_empty() && filter.as_ref().is_none_or(|f| f.holds.is_none()) {
+        let replaced: Vec<(usize, ElementId)> = options.iter().map(|(p, o)| (*p, o[0])).collect();
+        return Some(src.replacing(&replaced));
     }
     let made = if narrowing { src.len() } else { src.len().saturating_mul(combos) };
     // Seeds that differ only below the lowest free position (every seed

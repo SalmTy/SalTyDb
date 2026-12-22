@@ -871,3 +871,53 @@ fn a_read_only_cell_a_rule_leaves_its_value_shows_as_a_rules() {
     locked[at(1, "m7")] = READ_RULE;
     read("Admin", &locked);
 }
+
+/// A query that shows values alone does not work out which cells its user
+/// may not write (element security asked the rights of every element of
+/// every cell: a tenth of every such request over HTTP): the first reader
+/// of `Updateable`, `RuleDerived` or a picklist does, and reads every bit
+/// as a query that showed them; a query that shows `Updateable` works
+/// them out with its cells. For the user and the administrator, through
+/// a listing and the streamed writer, and by a page of the cells.
+#[test]
+fn a_query_that_shows_values_alone_leaves_the_write_checks_to_a_reader_of_them() {
+    let s = model();
+    let registry = s.registry.clone();
+    let pending = |id: &str| saltydb_server::testkit::cellset_writes_pending(&registry, "db", id).expect("the cellset");
+    let query = |who: &str, select: &str| -> (String, Value) {
+        let path = format!("ExecuteMDX?$expand=Cells($select={select})");
+        let r = s.send("POST", &path, &[("Authorization", &auth(who))], &json!({ "MDX": mdx() }));
+        assert_eq!(r.status, 201, "{}", r.text);
+        (r.body["ID"].as_str().unwrap().to_string(), r.body)
+    };
+    for (who, want) in [("u", user_expected()), ("Admin", admin_expected())] {
+        // Values alone: left to a reader of what says it.
+        let (id, body) = query(who, "Value");
+        assert!(pending(&id), "{who}: worked out for values alone");
+        assert_eq!(body["Cells"].as_array().unwrap().len(), want.len());
+        let listed = updateables(&get(&s, who, &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable")));
+        assert_eq!(listed, want, "{who}: Updateable after values alone");
+        assert!(!pending(&id), "{who}: still to do after Updateable was read");
+        // RuleDerived, and the streamed writer.
+        let (id, _) = query(who, "Value");
+        let rules = get(&s, who, &format!("Cellsets('{id}')/Cells?$select=RuleDerived"));
+        let derived: Vec<bool> =
+            rules["value"].as_array().unwrap().iter().map(|c| c["RuleDerived"].as_bool().unwrap()).collect();
+        let expected: Vec<bool> = want.iter().map(|u| u & 0x04 != 0).collect();
+        assert_eq!(derived, expected, "{who}: RuleDerived after values alone");
+        assert!(!pending(&id), "{who}: RuleDerived read");
+        let (id, _) = query(who, "Value");
+        let last = want.len() - 1;
+        let path =
+            format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=0,End={last})?$select=Ordinal,Updateable");
+        assert_eq!(updateables(&get(&s, who, &path)), want, "{who}: streamed after values alone");
+        // A page of the cells: those of the page read as the cellset's.
+        let (id, _) = query(who, "Value");
+        let page = updateables(&get(&s, who, &format!("Cellsets('{id}')/Cells?$select=Updateable&$top=3&$skip=14")));
+        assert_eq!(page, want[14..17], "{who}: a page after values alone");
+        // Updateable shown by the query itself: worked out with the cells.
+        let (id, body) = query(who, "Ordinal,Value,Updateable");
+        assert!(!pending(&id), "{who}: Updateable shown by the query");
+        assert_eq!(updateables(&json!({ "value": body["Cells"] })), want, "{who}: shown by the query");
+    }
+}

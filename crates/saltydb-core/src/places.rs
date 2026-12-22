@@ -1,6 +1,8 @@
 //! Places of cells of one cube, one after another in one block of ids
 //! (`width` a place): what a read of many cells asks another node for, and
 //! the leaves it answers with, without a heap block a cell on either end.
+//! Between nodes the ids and the numbers go as columns of bytes (see
+//! `columns`).
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,7 @@ thread_local! {
 #[serde(try_from = "Raw")]
 pub struct Places {
     width: u32,
+    #[serde(serialize_with = "crate::columns::whole::serialize")]
     ids: Vec<ElementId>,
 }
 
@@ -26,6 +29,7 @@ pub struct Places {
 #[derive(Deserialize)]
 struct Raw {
     width: u32,
+    #[serde(deserialize_with = "crate::columns::whole::deserialize")]
     ids: Vec<ElementId>,
 }
 
@@ -109,12 +113,14 @@ impl Places {
 #[serde(try_from = "RawLeaves")]
 pub struct LeafCells {
     places: Places,
+    #[serde(serialize_with = "crate::columns::numbers::serialize")]
     values: Vec<f64>,
 }
 
 #[derive(Deserialize)]
 struct RawLeaves {
     places: Places,
+    #[serde(deserialize_with = "crate::columns::numbers::deserialize")]
     values: Vec<f64>,
 }
 
@@ -218,5 +224,77 @@ mod tests {
         let refused = leaves().into_pairs_of(2).unwrap_err().to_string();
         assert!(refused.contains("leaves of 1 coordinates answered for a cube of 2 dimensions"), "{refused}");
         assert!(LeafCells::default().into_pairs_of(2).unwrap().is_empty());
+    }
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(v, &mut out).unwrap();
+        out
+    }
+
+    /// Between nodes the ids of places and the numbers of leaves are
+    /// columns of bytes: they come back as they went (none, one, more
+    /// than a piece of a column), lists are refused as they were written
+    /// before, and columns that do not make whole places, or as many
+    /// numbers as places, are refused as lists of them were.
+    #[test]
+    fn places_and_leaves_go_between_nodes_as_columns() {
+        #[derive(Serialize)]
+        struct Listed {
+            width: u32,
+            ids: Vec<ElementId>,
+        }
+        #[derive(Serialize)]
+        struct ListedLeaves {
+            places: Places,
+            values: Vec<f64>,
+        }
+        #[derive(Serialize)]
+        struct ByHand {
+            width: u32,
+            #[serde(with = "crate::columns::whole")]
+            ids: Vec<ElementId>,
+        }
+        #[derive(Serialize)]
+        struct LeavesByHand {
+            places: Places,
+            #[serde(with = "crate::columns::numbers")]
+            values: Vec<f64>,
+        }
+        for count in [0u32, 1, 2, 166, 167, 1200] {
+            let rows: Vec<Vec<ElementId>> = (0..count).map(|i| vec![i % 50, 70_000 + i, 3]).collect();
+            let places = Places::of(&rows).unwrap();
+            let bytes = cbor(&places);
+            assert_eq!(ciborium::from_reader::<Places, _>(&bytes[..]).unwrap(), places);
+            // (Five bytes a place of these, four a piece of the column,
+            // and what names the fields; seven and a half as a list.)
+            assert!(
+                bytes.len() <= 5 * count as usize + count as usize / 25 + 30,
+                "{} bytes for {count} places",
+                bytes.len()
+            );
+            let ids: Vec<ElementId> = rows.iter().flatten().copied().collect();
+            let listed = cbor(&Listed { width: places.width() as u32, ids: ids.clone() });
+            assert!(ciborium::from_reader::<Places, _>(&listed[..]).is_err(), "{count} places as a list");
+            let numbers: Vec<f64> = (0..count).map(|i| if i % 4 == 0 { -0.0 } else { f64::from(i) / 100.0 }).collect();
+            let pairs: Vec<(Vec<ElementId>, f64)> = rows.iter().cloned().zip(numbers.iter().copied()).collect();
+            let leaves = LeafCells::of(&pairs, 3).unwrap();
+            let back: LeafCells = ciborium::from_reader(&cbor(&leaves)[..]).unwrap();
+            assert_eq!(back.places, leaves.places);
+            assert!(back.values.iter().map(|n| n.to_bits()).eq(numbers.iter().map(|n| n.to_bits())));
+            let listed = cbor(&ListedLeaves { places: places.clone(), values: numbers.clone() });
+            assert!(ciborium::from_reader::<LeafCells, _>(&listed[..]).is_err(), "{count} leaves as a list");
+            // By hand, as they are written; then an id or a number short.
+            let by_hand = cbor(&ByHand { width: places.width() as u32, ids: ids.clone() });
+            assert_eq!(by_hand, bytes);
+            let by_hand = cbor(&LeavesByHand { places: leaves.places.clone(), values: numbers.clone() });
+            assert_eq!(by_hand, cbor(&leaves));
+            if count > 0 {
+                let short = cbor(&ByHand { width: 3, ids: ids[1..].to_vec() });
+                assert!(ciborium::from_reader::<Places, _>(&short[..]).is_err());
+                let short = cbor(&LeavesByHand { places: leaves.places.clone(), values: numbers[1..].to_vec() });
+                assert!(ciborium::from_reader::<LeafCells, _>(&short[..]).is_err());
+            }
+        }
     }
 }

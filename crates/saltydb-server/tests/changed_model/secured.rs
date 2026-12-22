@@ -205,10 +205,13 @@ fn a_picklist_worked_out_after_element_security_changed() {
     assert_eq!(lists(&eager), json!(["k1", "k2", "k3"]));
 }
 
-/// `Updateable` says what the user could write when the query ran (its
-/// 0x01 bit is worked out with the cells, as their values); a write is
-/// checked against the rights at the write. (Holds alone are as they are
-/// at each read.)
+/// `Updateable` says what the user could write when the query ran as far
+/// as cell security goes (worked out with the cells, as their values);
+/// the other reasons a write is refused (element and cube security, locks
+/// and the rest) are worked out with the cells where the query shows
+/// `Updateable`, else by its first reader, with the rights then. A write
+/// is checked against the rights at the write. (Holds alone are as they
+/// are at each read.)
 #[test]
 fn updateable_keeps_the_rights_of_the_query() {
     let s = secured_model();
@@ -222,4 +225,53 @@ fn updateable_keeps_the_rights_of_the_query() {
     // A new query shows the cell read-only.
     let (_, v) = s.by("u", "POST", "ExecuteMDX?$expand=Cells($select=Updateable)", json!({ "MDX": QUERY }));
     assert_eq!(v["Cells"][3]["Updateable"].as_u64(), Some(0x1000_0101), "{v}");
+    // Element security changed after a query that showed values alone
+    // counts at its first reader; after one that showed `Updateable`, not.
+    let lazy = cellset_of_u(&s);
+    let (st, v) = s.by("u", "POST", "ExecuteMDX?$expand=Cells($select=Ordinal,Updateable)", json!({ "MDX": QUERY }));
+    assert_eq!(st, 201, "{v}");
+    let eager = v["ID"].as_str().unwrap().to_string();
+    s.cube("}ElementSecurity_R", &["R", "}Groups"]);
+    for (e, level) in
+        [("Tot", "WRITE"), ("r1", "WRITE"), ("r2", "READ"), ("r3", "WRITE"), ("r4", "WRITE"), ("r5", "WRITE")]
+    {
+        s.put("}ElementSecurity_R", &[e, "G"], json!(level));
+    }
+    let r2_v = |id: &str| {
+        let (st, v) = s.by("u", "GET", &format!("Cellsets('{id}')/Cells(6)?$select=Updateable"), Value::Null);
+        assert_eq!(st, 200, "{v}");
+        v["Updateable"].as_u64()
+    };
+    assert_eq!(r2_v(&lazy), Some(0x1000_0101), "values alone");
+    assert_eq!(r2_v(&eager), Some(PLAIN), "Updateable shown");
+}
+
+/// Which cells a user may not write, left by a query that showed values
+/// alone to its first reader of `Updateable`, is worked out of the cells
+/// the cube still has: one of an element deleted since keeps what the
+/// query left it (its id is of no element now: element security read it
+/// as none of the user's and showed it read-only), and those it still has
+/// are read-only where element security says so.
+#[test]
+fn write_checks_left_to_a_reader_skip_the_cells_the_cube_no_longer_has() {
+    let s = secured_model();
+    s.cube("}ElementSecurity_R", &["R", "}Groups"]);
+    for (e, level) in
+        [("Tot", "WRITE"), ("r1", "WRITE"), ("r2", "WRITE"), ("r3", "READ"), ("r4", "WRITE"), ("r5", "WRITE")]
+    {
+        s.put("}ElementSecurity_R", &[e, "G"], json!(level));
+    }
+    let id = cellset_of_u(&s);
+    s.delete("Dimensions('R')/Hierarchies('R')/Elements('r2')");
+    let (st, v) = s.by("u", "GET", &format!("Cellsets('{id}')/Cells?$select=Ordinal,Updateable"), Value::Null);
+    assert_eq!(st, 200, "{v}");
+    let read_only: Vec<u64> = v["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["Updateable"].as_u64().unwrap() & 0x01 != 0)
+        .map(|c| c["Ordinal"].as_u64().unwrap())
+        .collect();
+    // (r3's cells alone: ordinals 9 to 11.)
+    assert_eq!(read_only, [9, 10, 11], "{v}");
 }

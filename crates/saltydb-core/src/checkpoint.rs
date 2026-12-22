@@ -6,9 +6,13 @@
 //! kinds  := 1 header  (CBOR: the positions the image stands at, the cube definitions
 //!                      without cells, locks and reservations)
 //!           10 catalog (CBOR: a piece of the model, after the header: some users,
-//!                      a process, a sandbox or 64Ki of its cells, the start of a
-//!                      dimension or 64Ki of its elements, members, edges or
-//!                      attribute values, ...)
+//!                      a process, a sandbox, the start of a dimension, a
+//!                      hierarchy or 64Ki of its members, ...)
+//!           12 packed (binary: a piece of the model that holds something of
+//!                      every element or cell, among the catalog frames: 64Ki
+//!                      of a dimension's elements, of a hierarchy's edges, of
+//!                      an attribute's values or of a sandbox's cells; see
+//!                      `pieces`)
 //!           2 cells   (CBOR: up to 64Ki cells of one cube, by header position)
 //!           3 end     (CBOR: number of frames before it)
 //!           4 numbers (binary: up to 64Ki numeric cells of one cube, packed)
@@ -64,7 +68,7 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
 /// The one version read: a data directory of another is refused (and its
 /// key filters, which are read through it).
-const VERSION: u32 = 13;
+const VERSION: u32 = 14;
 const HEADER: u8 = 1;
 const CELLS: u8 = 2;
 const END: u8 = 3;
@@ -75,6 +79,7 @@ const LAYOUT: u8 = 8;
 const FILTERREF: u8 = 9;
 const CATALOG: u8 = 10;
 const COUNT: u8 = 11;
+const PACKED: u8 = 12;
 /// Cells per cells frame.
 const CHUNK: usize = 1 << 16;
 
@@ -1091,15 +1096,21 @@ pub(crate) fn write_image<W: Write>(
     Ok(w)
 }
 
-/// Reads the start of an image, its magic and version: one of another
-/// version is refused.
-fn read_prologue(r: &mut impl Read) -> Result<()> {
+/// Reads the start of an image, its magic, and gives the version it
+/// tells.
+fn image_version(r: &mut impl Read) -> Result<u32> {
     let mut magic = [0u8; 12];
     r.read_exact(&mut magic).map_err(|_| Error::Stored("not an image".into()))?;
     if &magic[..8] != MAGIC {
         return Err(Error::Stored("not an image".into()));
     }
-    let version = u32::from_le_bytes(magic[8..12].try_into().unwrap());
+    Ok(u32::from_le_bytes(magic[8..12].try_into().unwrap()))
+}
+
+/// Reads the start of an image, its magic and version: one of another
+/// version is refused.
+fn read_prologue(r: &mut impl Read) -> Result<()> {
+    let version = image_version(r)?;
     if version != VERSION {
         return Err(Error::Stored(another_version("image", version, VERSION)));
     }
@@ -1165,6 +1176,11 @@ pub(crate) fn read_image<R: Read>(
                 let catalog =
                     catalog.as_mut().ok_or_else(|| Error::Stored("image: a piece of the model out of place".into()))?;
                 catalog.add(whole(&buf)?)?;
+            }
+            PACKED => {
+                let catalog =
+                    catalog.as_mut().ok_or_else(|| Error::Stored("image: a piece of the model out of place".into()))?;
+                catalog.add(pieces::decode(&buf)?)?;
             }
             CELLS => on_cells(whole(&buf)?)?,
             NUMBERS => on_cells(decode_numbers(&buf)?)?,
@@ -1544,7 +1560,16 @@ pub(crate) fn snapshot_catalog_lsn(manifest: &Path) -> Result<u64> {
     let layout = snapshot_layout(manifest)?
         .ok_or_else(|| Error::Stored(format!("snapshot {}: not a shard snapshot", manifest.display())))?;
     let mut r = snapshot_image(manifest, &layout)?;
-    read_prologue(&mut r)?;
+    // (Before anything of it is read: the header of an image of another
+    // format was decoded here, and the snapshot's parts were taken into
+    // the data folder as run files before the image was refused.)
+    let version = image_version(&mut r)?;
+    if version != VERSION {
+        return Err(Error::Stored(format!(
+            "snapshot {}: its image is of format {version} and this version reads format {VERSION}: the node that sent it runs another version, and nothing of the snapshot is taken",
+            manifest.display()
+        )));
+    }
     let (kind, buf) = read_frame(&mut r)?;
     if kind != HEADER {
         return Err(Error::Stored("image: no header".into()));
@@ -1697,8 +1722,6 @@ enum PieceOut<'a> {
         shared_with: &'a [String],
         revision: u64,
     },
-    /// Cells of the sandbox before, in a cube.
-    SandboxCells(&'a str, &'a [crate::ops::CellWrite]),
     PrivateViews(&'a (String, String, Vec<crate::view::View>)),
     PrivateSubsets(&'a (String, String, String, Vec<crate::dimension::Subset>)),
     Holds(&'a (String, String, crate::spread::Holds)),
@@ -1708,12 +1731,20 @@ enum PieceOut<'a> {
     Dimension(&'a DimensionPiece),
 }
 
-/// A catalog frame as read (the variants of `PieceOut`).
+/// A catalog frame as read (the variants of `PieceOut`), or a packed
+/// frame: cells of the sandbox before, in a cube, and the pieces of a
+/// dimension that CBOR does not hold.
 #[derive(Deserialize)]
 enum Piece {
     Users(Vec<crate::security::UserInfo>),
     Annotations(Vec<Arc<crate::annotation::Annotation>>),
-    Sandbox { name: String, owner: String, shared_with: Vec<String>, revision: u64 },
+    Sandbox {
+        name: String,
+        owner: String,
+        shared_with: Vec<String>,
+        revision: u64,
+    },
+    #[serde(skip)]
     SandboxCells(String, Vec<crate::ops::CellWrite>),
     PrivateViews((String, String, Vec<crate::view::View>)),
     PrivateSubsets((String, String, String, Vec<crate::dimension::Subset>)),
@@ -1744,9 +1775,17 @@ fn write_catalog<W: Write>(w: &mut W, d: &CheckpointData, frames: &mut u64) -> R
     };
     frame(w, HEADER, &head)?;
     *frames += 1;
-    let mut put = |piece: PieceOut| -> Result<()> {
-        *frames += 1;
+    // (One writer of frames: the pieces come from closures of their own.)
+    let out = std::cell::RefCell::new((w, frames));
+    let put = |piece: PieceOut| -> Result<()> {
+        let (w, frames) = &mut *out.borrow_mut();
+        **frames += 1;
         frame(w, CATALOG, &piece)
+    };
+    let packed = |buf: &[u8]| -> Result<()> {
+        let (w, frames) = &mut *out.borrow_mut();
+        **frames += 1;
+        frame_bytes(w, PACKED, buf)
     };
     for users in d.users.chunks(SMALL_ITEMS) {
         put(PieceOut::Users(users))?;
@@ -1756,7 +1795,7 @@ fn write_catalog<W: Write>(w: &mut W, d: &CheckpointData, frames: &mut u64) -> R
     }
     for s in &d.sandboxes {
         put(PieceOut::Sandbox { name: &s.name, owner: &s.owner, shared_with: &s.shared_with, revision: s.revision() })?;
-        s.each_cube_changes(CHUNK, |cube, cells| put(PieceOut::SandboxCells(cube, cells)))?;
+        s.each_cube_changes(CHUNK, |cube, cells| pieces::sandbox_cells(cube, cells, packed))?;
     }
     for v in &d.private_views {
         put(PieceOut::PrivateViews(v))?;
@@ -1777,7 +1816,12 @@ fn write_catalog<W: Write>(w: &mut W, d: &CheckpointData, frames: &mut u64) -> R
         put(PieceOut::Prepared(p))?;
     }
     for dimension in &d.dimensions {
-        dimension.pieces(&mut |piece| put(PieceOut::Dimension(&piece)))?;
+        dimension.pieces(&mut |piece| match &piece {
+            DimensionPiece::Elements(entries) => packed(&pieces::elements(entries)),
+            DimensionPiece::Edges(edges) => packed(&pieces::edges(edges)),
+            DimensionPiece::AttrValues(attribute, values) => packed(&pieces::attr_values(*attribute, values)),
+            _ => put(PieceOut::Dimension(&piece)),
+        })?;
     }
     Ok(())
 }
@@ -2214,6 +2258,11 @@ mod stored_fields_tests {
         assert_eq!((nulls, read), (vec!["cluster".to_string()], Vec::new()));
     }
 }
+
+mod pieces;
+
+#[cfg(test)]
+mod pieces_tests;
 
 #[cfg(test)]
 mod golden_model;

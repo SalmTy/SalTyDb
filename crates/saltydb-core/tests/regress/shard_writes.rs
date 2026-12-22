@@ -118,7 +118,10 @@ fn only_the_owner_writes_a_cube_that_is_owned() {
 
 /// A transaction that comes to own a cube waits for the writes the leader
 /// has taken for it and not applied yet: what it reads of the cube from
-/// there has them. No write is taken meanwhile.
+/// there has them. No write is taken meanwhile. (The owner to be is known
+/// to wait by a write being refused, not by the time given it: on a busy
+/// machine of two processors its thread had not asked for the cube 150 ms
+/// on, and the write was taken.)
 #[test]
 fn a_new_owner_waits_for_the_writes_on_their_way() {
     let db = sharded();
@@ -132,10 +135,16 @@ fn a_new_owner_waits_for_the_writes_on_their_way() {
             owns.store(true, Ordering::Release);
             r
         });
-        std::thread::sleep(Duration::from_millis(150));
+        // (Not taken: the owner to be is ahead of it. One taken before the
+        // owner to be asked for the cube is applied, and is not on its way.)
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while let Ok((early, accepted)) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()) {
+            apply(&db, &early, &ops).unwrap();
+            drop(accepted);
+            assert!(Instant::now() < deadline, "writes were taken with an owner to be ahead of them");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!owns.load(Ordering::Acquire), "the cube was owned with a write on its way");
-        // (Not taken either: the owner to be is ahead of it.)
-        assert!(db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).is_err());
         apply(&db, &write, &ops).unwrap();
         assert!(!owns.load(Ordering::Acquire), "the write's writer had not been answered");
         drop(accepted);

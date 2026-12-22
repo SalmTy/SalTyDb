@@ -36,6 +36,11 @@ impl Wire {
         }
     }
 
+    /// Where the other end is.
+    pub(crate) fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.tcp().peer_addr().ok()
+    }
+
     pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.tcp().set_read_timeout(timeout)
     }

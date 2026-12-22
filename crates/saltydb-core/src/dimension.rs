@@ -83,12 +83,16 @@ impl ElementType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// (Images hold elements packed, not as a map of these fields: see
+/// `checkpoint::pieces`. The tests still write the map, to measure the
+/// packed piece against it.)
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Serialize, Deserialize))]
 pub struct ElementEntry {
     pub name: std::sync::Arc<str>,
     pub etype: ElementType,
     /// Owning hierarchy for consolidated elements; `None` for shared leaves.
-    #[serde(deserialize_with = "crate::stored::required")]
+    #[cfg_attr(test, serde(deserialize_with = "crate::stored::required"))]
     pub hierarchy: Option<Owner>,
     pub alive: bool,
 }
@@ -1875,7 +1879,7 @@ impl Dimension {
 
 /// At most this many elements, members, edges or attribute values go in a
 /// piece.
-const PIECE: usize = 1 << 16;
+pub(crate) const PIECE: usize = 1 << 16;
 
 fn in_pieces<T>(items: impl Iterator<Item = T>, mut emit: impl FnMut(Vec<T>) -> Result<()>) -> Result<()> {
     let mut piece = Vec::new();
@@ -1893,13 +1897,16 @@ fn in_pieces<T>(items: impl Iterator<Item = T>, mut emit: impl FnMut(Vec<T>) -> 
 
 /// A piece of a dimension as images hold it: `Start`, the elements by id,
 /// then each hierarchy (its members in order, its edges), then the
-/// attribute values (by the attribute's place among `Start`'s).
+/// attribute values (by the attribute's place among `Start`'s). The
+/// pieces that hold something of every element are written packed
+/// (`checkpoint::pieces`), the others as CBOR.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum DimensionPiece {
     Start {
         name: String,
         attributes: Vec<AttributeDef>,
     },
+    #[serde(skip)]
     Elements(Vec<ElementEntry>),
     Hierarchy {
         name: String,
@@ -1909,7 +1916,9 @@ pub(crate) enum DimensionPiece {
         default_member: Option<String>,
     },
     Members(Vec<ElementId>),
+    #[serde(skip)]
     Edges(Vec<(ElementId, ElementId, f64)>),
+    #[serde(skip)]
     AttrValues(u32, Vec<(ElementId, AttrValue)>),
 }
 
@@ -1933,6 +1942,14 @@ impl DimensionBuilder {
 
     pub(crate) fn add(&mut self, piece: DimensionPiece) -> Result<()> {
         let no_hierarchy = || Error::Stored("image: members before their hierarchy".into());
+        // (The elements come before what names them by id. An edge's
+        // child past them was read, and room made for every id up to it:
+        // 81 MB for a piece of eight bytes.)
+        let elements = self.dim.pool.len();
+        let known = |id: ElementId| match (id as usize) < elements {
+            true => Ok(()),
+            false => Err(Error::Stored(format!("image: bad element id {id}"))),
+        };
         match piece {
             DimensionPiece::Start { .. } => return Err(Error::Stored("image: a dimension inside another".into())),
             DimensionPiece::Elements(entries) => {
@@ -1972,6 +1989,8 @@ impl DimensionBuilder {
             DimensionPiece::Edges(edges) => {
                 let h = self.hierarchy.as_mut().ok_or_else(no_hierarchy)?;
                 for (p, c, w) in edges {
+                    known(p)?;
+                    known(c)?;
                     Arc::make_mut(h.children.or_default(p)).push((c, w));
                     h.parents.add(c, p);
                 }
@@ -1982,6 +2001,7 @@ impl DimensionBuilder {
                 let alias = def.kind == AttributeKind::Alias;
                 let map = self.dim.attr_values.get_mut(key).ok_or_else(unknown)?;
                 for (id, v) in values {
+                    known(id)?;
                     if alias {
                         if let AttrValue::Text(t) = &v {
                             self.dim.aliases.insert(NameKey::new(t), id);

@@ -38,6 +38,13 @@ When a run fails:
 - **Work counters** (cells evaluated, sets listed, scans) don't depend on how
   busy the machine is. More than 10% more work always fails the run (counters of work saved,
   such as cache hits, are reported the other way round and never fail it).
+  One exception: where the engine chooses by a time it measured (a non-zero
+  set is kept for the regions inside it once it took 2 ms to list,
+  `tuning::WIDE_SET_MICROS`; rule leaves are kept from 250 ns each,
+  `tuning::KEPT_LEAF_NANOS`), a measurement near that time counts more work
+  in one run than in the next of the same build. A counter that fails and
+  passes without a change is one of these: the test sets the time (as
+  `stock_carried_forward_through_a_total_of_another_cube` does for the sets).
 - **Times, rates and sizes** are reported when they move by more than 15%.
   They fail the run only with `--gate-time`, which needs a quiet machine.
   `--repeat N` keeps the best of N runs of each figure.

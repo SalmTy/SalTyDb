@@ -377,6 +377,16 @@ pub mod tuning {
         KERNEL_THREAD_CELLS.load(Ordering::Relaxed).max(1)
     }
 
+    /// Threads a block's leaves are split between at most, whatever the
+    /// machine's processors and however busy they are (for tests: the split
+    /// a machine of that many makes, on any machine). 0: those
+    /// `cube::take_threads` gives.
+    pub static KERNEL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn kernel_threads() -> Option<usize> {
+        Some(KERNEL_THREADS.load(Ordering::Relaxed)).filter(|n| *n > 0)
+    }
+
     /// Leaves from which kernels leave the cells they worked out to the
     /// kernels of the same consolidation alone, not with the cube
     /// (`KEEP_GIVEN_BELOW`, see `KernelSet::giving`).

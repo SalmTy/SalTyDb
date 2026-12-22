@@ -1436,7 +1436,10 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
         return None;
     }
     if model.user(&user).is_none() {
-        if !cfg.auto_create_users {
+        // The configured administrator (`Security.AdminUser`) is one
+        // whatever its groups: never made by a provider's token (whoever
+        // named an account so at the provider were the administrator).
+        if !cfg.auto_create_users || model.is_admin_user(&user) {
             return None;
         }
         let _ = db.execute(vec![Op::CreateUser {
@@ -1478,7 +1481,8 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
             }
         }
     }
-    principal.admin = principal.in_group(ADMIN);
+    // (The configured administrator is one already.)
+    principal.admin = principal.admin || principal.in_group(ADMIN);
     Some(Identity::from_principal(&principal))
 }
 
