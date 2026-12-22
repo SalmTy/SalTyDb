@@ -1,5 +1,5 @@
 use super::*;
-use crate::ops::{CellBlock, CellWrite};
+use crate::ops::CellWrite;
 use ciborium::Value;
 use serde::Deserialize;
 
@@ -69,7 +69,7 @@ fn numbers_of_every_count_come_back_bit_for_bit() {
         }
     }
     // The count and nothing else, for no numbers.
-    assert_eq!(cbor(&Numbers(Vec::new())), [0x81, 0x00]);
+    assert_eq!(cbor(&Numbers(Vec::new())), [0x81, 0x41, 0x00]);
     assert_eq!(forms(&Numbers(vec![1.0; 2 * PIECE + 1])).len(), 3);
 }
 
@@ -215,29 +215,29 @@ fn a_piece_of_numbers_takes_the_smallest_form() {
     let size = |v: &[f64]| cbor(&Numbers(v.to_vec())).len();
     // Whole numbers and amounts in cents: scaled, a byte or two or three.
     assert_eq!(form(&[1.0, 2.0, 63.0, -64.0]), [SCALED]);
-    assert_eq!(size(&[1.0, 2.0, 63.0, -64.0]), 1 + 1 + 1 + 1 + 4);
-    assert_eq!(size(&[64.0, -65.0]), 1 + 1 + 1 + 1 + 4);
+    assert_eq!(size(&[1.0, 2.0, 63.0, -64.0]), 1 + 2 + 1 + 1 + 4);
+    assert_eq!(size(&[64.0, -65.0]), 1 + 2 + 1 + 1 + 4);
     assert_eq!(form(&[12.34, 0.01, -5.5]), [SCALED + 2]);
-    assert_eq!(size(&[12.34, 0.01, -5.5]), 1 + 1 + 1 + 1 + 2 + 1 + 2);
+    assert_eq!(size(&[12.34, 0.01, -5.5]), 1 + 2 + 1 + 1 + 2 + 1 + 2);
     assert_eq!(form(&[0.000_000_000_1; 9]), [SCALED + 10]);
     // Eleven decimals: no scale; eight bytes each.
     assert_eq!(form(&[0.000_000_000_01; 9]), [WIDE]);
-    assert_eq!(size(&[0.1 + 0.2; 9]), 1 + 1 + 2 + 1 + 72);
+    assert_eq!(size(&[0.1 + 0.2; 9]), 1 + 2 + 2 + 1 + 72);
     // Nothing among numbers no shorter form holds: each by itself, the
     // nothings in two bits.
     assert_eq!(form(&[0.0, 0.1 + 0.2, 0.0, 0.0, 0.0]), [EACH]);
-    assert_eq!(size(&[0.0, 0.1 + 0.2, 0.0, 0.0, 0.0]), 1 + 1 + 1 + 1 + 2 + 8);
+    assert_eq!(size(&[0.0, 0.1 + 0.2, 0.0, 0.0, 0.0]), 1 + 2 + 1 + 1 + 2 + 8);
     // Binary fractions of more than ten decimals: two or four bytes each.
     assert_eq!(form(&[1.0 / 4096.0; 8]), [EACH]);
-    assert_eq!(size(&[1.0 / 4096.0; 8]), 1 + 1 + 1 + 1 + 2 + 16);
-    assert_eq!(size(&[1.0 / 67_108_864.0; 8]), 1 + 1 + 2 + 1 + 2 + 32);
+    assert_eq!(size(&[1.0 / 4096.0; 8]), 1 + 2 + 1 + 1 + 2 + 16);
+    assert_eq!(size(&[1.0 / 67_108_864.0; 8]), 1 + 2 + 2 + 1 + 2 + 32);
     // The same bytes either way: the form read fastest.
     assert_eq!(form(&[0.1 + 0.2, 1.0e300, 3.0e-300, 1.0 / 3.0]), [WIDE]);
     // A NaN in all its eight bytes, whatever a shorter form would make of
     // it on this machine.
     assert_eq!(form(&[f64::NAN; 8]), [WIDE]);
     assert_eq!(form(&[0.0, f64::NAN, 0.0, 0.0, 0.0]), [EACH]);
-    assert_eq!(size(&[0.0, f64::NAN, 0.0, 0.0, 0.0]), 1 + 1 + 1 + 1 + 2 + 8);
+    assert_eq!(size(&[0.0, f64::NAN, 0.0, 0.0, 0.0]), 1 + 2 + 1 + 1 + 2 + 8);
     // Each piece by itself.
     let mut two = vec![0.1 + 0.2; PIECE];
     two.extend(vec![5.0; PIECE]);
@@ -293,7 +293,7 @@ fn whole_numbers_come_back_in_the_smallest_form() {
             }
         }
     }
-    assert_eq!(cbor(&Ids(Vec::new())), [0x81, 0x00]);
+    assert_eq!(cbor(&Ids(Vec::new())), [0x81, 0x41, 0x00]);
     // Small ids beside one large one (places in a cube of a small and a
     // large dimension): each in as many bytes as it needs.
     let places: Vec<u32> = (0..300).flat_map(|i| [i % 50, 70_000 + i, 3]).collect();
@@ -325,9 +325,16 @@ fn whole_numbers_come_back_in_the_smallest_form() {
     }
 }
 
+/// A count as a column tells it.
+fn told(count: u64) -> Value {
+    let (mut told, mut len) = ([0u8; 10], 0);
+    put_varint(&mut told, &mut len, count);
+    Value::Bytes(told[..len].to_vec())
+}
+
 /// A column written by hand: its count, then its pieces.
 fn column(count: u64, pieces: &[&[u8]]) -> Vec<u8> {
-    let mut parts = vec![Value::Integer(count.into())];
+    let mut parts = vec![told(count)];
     parts.extend(pieces.iter().map(|p| Value::Bytes(p.to_vec())));
     cbor(&Value::Array(parts))
 }
@@ -344,20 +351,22 @@ fn refused<T: serde::de::DeserializeOwned + std::fmt::Debug>(bytes: &[u8], why: 
 #[test]
 fn columns_that_do_not_fit_their_count_are_refused() {
     const LENGTH: &str = "of another length than its numbers take";
-    // Read as written by hand, in every form.
-    assert_eq!(read::<Ids>(&column(2, &[&[4, 1, 0, 0, 0, 2, 0, 0, 0]])).unwrap().0, [1, 2]);
-    assert_eq!(read::<Ids>(&column(2, &[&[2, 1, 0, 0, 1]])).unwrap().0, [1, 256]);
+    // Read as written by hand, in every form (each as its writer takes
+    // it: see `a_piece_is_read_only_as_its_writer_writes_it`).
+    assert_eq!(read::<Ids>(&column(2, &[&[4, 1, 0, 0, 0x10, 2, 0, 0, 0x10]])).unwrap().0, [0x1000_0001, 0x1000_0002]);
+    assert_eq!(read::<Ids>(&column(2, &[&[2, 1, 1, 0, 1]])).unwrap().0, [257, 256]);
     assert_eq!(read::<Ids>(&column(2, &[&[1, 7, 9]])).unwrap().0, [7, 9]);
-    assert_eq!(read::<Ids>(&column(2, &[&[0, 0x80, 0x01, 5]])).unwrap().0, [128, 5]);
+    assert_eq!(read::<Ids>(&column(2, &[&[0, 0x80, 0x02, 5]])).unwrap().0, [256, 5]);
     assert_eq!(read::<Longs>(&column(1, &[&[8, 1, 2, 3, 4, 5, 6, 7, 8]])).unwrap().0, [0x0807_0605_0403_0201]);
-    let one = 1.5f64.to_le_bytes();
+    let one = (1.0f64 / 3.0).to_le_bytes();
     let wide: Vec<u8> = [&[WIDE][..], &one, &one].concat();
-    assert_eq!(read::<Numbers>(&column(2, &[&wide])).unwrap().0, [1.5, 1.5]);
+    assert_eq!(read::<Numbers>(&column(2, &[&wide])).unwrap().0, [1.0 / 3.0, 1.0 / 3.0]);
     assert_eq!(read::<Numbers>(&column(2, &[&[SCALED + 2, 0x02, 0x03]])).unwrap().0, [0.01, -0.02]);
-    // (Five numbers each by itself: nothing, 1.0 in two bytes, 0.5 in
-    // four, 1.5 in eight, nothing.)
-    let each: Vec<u8> = [&[EACH, 0b1110_0100, 0, 0x00, 0x3c][..], &0.5f32.to_le_bytes(), &one].concat();
-    assert_eq!(read::<Numbers>(&column(5, &[&each])).unwrap().0, [0.0, 1.0, 0.5, 1.5, 0.0]);
+    // (Five numbers each by itself: nothing, 1.0 in two bytes, a single
+    // in four, a third in eight, nothing.)
+    let single = 16_777_215.0f32 / 4_294_967_296.0;
+    let each: Vec<u8> = [&[EACH, 0b1110_0100, 0, 0x00, 0x3c][..], &single.to_le_bytes(), &one].concat();
+    assert_eq!(read::<Numbers>(&column(5, &[&each])).unwrap().0, [0.0, 1.0, f64::from(single), 1.0 / 3.0, 0.0]);
 
     // Not a multiple of the size of a number; a number too few or too many.
     refused::<Ids>(&column(2, &[&[4, 1, 0, 0, 0, 2, 0, 0]]), LENGTH);
@@ -399,9 +408,13 @@ fn columns_that_do_not_fit_their_count_are_refused() {
     refused::<Ids>(&column(1, &[&[8, 0, 0, 0, 0, 1, 0, 0, 0]]), "too large");
     refused::<Ids>(&column(1, &[&[0, 0x80, 0x80, 0x80, 0x80, 0x10]]), "too large");
     refused::<Shorts>(&column(1, &[&[4, 0, 0, 1, 0]]), "too large");
-    assert_eq!(read::<Shorts>(&column(1, &[&[4, 0xff, 0xff, 0, 0]])).unwrap().0, [u16::MAX]);
+    assert_eq!(read::<Shorts>(&column(1, &[&[2, 0xff, 0xff]])).unwrap().0, [u16::MAX]);
+    assert_eq!(
+        read::<Longs>(&column(1, &[&[8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]])).unwrap().0,
+        [u64::MAX]
+    );
     let most = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
-    assert_eq!(read::<Longs>(&column(1, &[&most])).unwrap().0, [u64::MAX]);
+    refused::<Longs>(&column(1, &[&most]), "in another form than its writer takes");
     let mut over = most;
     over[10] = 0x02;
     refused::<Longs>(&column(1, &[&over]), "too long");
@@ -420,10 +433,11 @@ fn columns_that_do_not_fit_their_count_are_refused() {
     refused::<Ids>(&cbor(&Value::Array(vec![])), "without its count");
     refused::<Numbers>(&cbor(&Value::Array(vec![])), "without its count");
     // A piece of more numbers than a piece holds (the next piece's too).
-    refused::<Ids>(&column(PIECE as u64 + 1, &[&[1; PIECE + 2]]), LENGTH);
+    refused::<Ids>(&column(PIECE as u64 + 1, &[&[1; PIECE + 2]]), "fewer pieces");
+    refused::<Ids>(&column(PIECE as u64 + 1, &[&[1; PIECE + 2], &[1, 1]]), LENGTH);
     assert_eq!(read::<Ids>(&column(PIECE as u64 + 1, &[&[1; PIECE + 1], &[1, 1]])).unwrap().0, vec![1; PIECE + 1]);
     // A piece longer than any is written.
-    refused::<Numbers>(&column(600, &[&[&[WIDE][..], &[0; 4800]].concat()]), "bytes");
+    refused::<Numbers>(&column(600, &[&[&[WIDE][..], &[0; 4800]].concat(), &[SCALED]]), "bytes");
 
     // Lists, as columns were written before: refused, not read as columns.
     assert!(read::<Ids>(&cbor(&vec![1u32, 2, 3])).is_err());
@@ -582,11 +596,12 @@ fn values_of_cells_come_back_with_their_texts() {
     refused::<Values>(&pair(three(), vec![(u64::MAX, "far past")]), PLACE);
     refused::<Values>(&pair(three(), vec![(0, "where a number is")]), PLACE);
     refused::<Values>(&pair(three(), vec![(1, "b"), (1, "again")]), PLACE);
-    let two = || column(3, &[&[SCALED, 0, 0, 4]]);
+    let two = || column(3, &[&[EACH, 0x10, 0x00, 0x40]]);
     assert!(read::<Values>(&pair(two(), vec![(0, "a"), (1, "b")])).is_ok());
     refused::<Values>(&pair(two(), vec![(1, "b"), (0, "out of order")]), PLACE);
     // (A text where the numbers hold -0.0: that is a number.)
-    let minus: Vec<u8> = [&[WIDE][..], &(-0.0f64).to_le_bytes()].concat();
+    let minus = [EACH, 1, 0x00, 0x80];
+    assert_eq!(cbor(&Numbers(vec![-0.0])), column(1, &[&minus]));
     refused::<Values>(&pair(column(1, &[&minus]), vec![(0, "a")]), PLACE);
     // Numbers alone, texts alone, a third part.
     refused::<Values>(&cbor(&Value::Array(vec![read::<Value>(&three()).unwrap()])), "without their texts");
@@ -621,83 +636,338 @@ fn columns_are_lists_in_formats_read_by_people() {
     assert_eq!(serde_json::from_str::<Values>(&json).unwrap(), values);
 }
 
-/// A page of cells is one block: none, one and many cells, numbers and
-/// texts, come back as they were; a block cut short, damaged or of
-/// another format, and a page written as a list, are refused.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Page(#[serde(with = "cells")] Vec<CellWrite>);
+
+#[track_caller]
+fn same_cells(back: &[CellWrite], cells: &[CellWrite]) {
+    assert_eq!(back.len(), cells.len());
+    for (b, c) in back.iter().zip(cells) {
+        assert_eq!(b.coords, c.coords);
+        match (&b.value, &c.value) {
+            (CellValue::Number(b), CellValue::Number(c)) => assert_eq!(b.to_bits(), c.to_bits()),
+            (b, c) => assert_eq!(b, c),
+        }
+    }
+}
+
+/// A page written by hand: its count, then its pieces.
+fn page_of(count: u64, pieces: &[&[u8]]) -> Vec<u8> {
+    column(count, pieces)
+}
+
+/// A page of cells is a column of them, each piece the frame of up to a
+/// piece's worth of cells as the writer of frames writes it: none, one
+/// and many cells, numbers and texts, come back as they were; a page cut
+/// short or damaged, a piece of other cells than it is to hold or in a
+/// form no writer writes, and a page written as a list, are refused.
 #[test]
-fn a_page_of_cells_is_one_block() {
+fn a_page_of_cells_is_a_column_of_their_frames() {
     let cell = |i: usize| CellWrite {
         coords: vec![(i % 50) as u32, ((i * 7) % 2000) as u32, ((i * 13) % 100_000) as u32],
         value: if i % 10 == 3 { CellValue::String(format!("note {i}")) } else { CellValue::Number(cents(i)) },
     };
-    let pages: Vec<Vec<CellWrite>> = vec![
+    let mut pages: Vec<Vec<CellWrite>> = vec![
         vec![],
         vec![cell(0)],
         vec![cell(3)],
         (0..2).map(cell).collect(),
         (0..5000).map(cell).collect(),
         (0..5000).map(|i| CellWrite { coords: vec![i as u32; i % 4], value: CellValue::Number(-0.0) }).collect(),
+        // (Texts longer than a piece of numbers is.)
+        (0..700).map(|i| CellWrite { coords: vec![i], value: CellValue::String("long ".repeat(400)) }).collect(),
+        (0..1200)
+            .map(|i| CellWrite { coords: vec![i], value: CellValue::Number(f64::from_bits(!u64::from(i))) })
+            .collect(),
     ];
+    pages.extend([PIECE - 1, PIECE, PIECE + 1, 2 * PIECE].map(|n| (0..n).map(cell).collect()));
     for page in &pages {
-        let block = CellBlock::of(page);
-        let bytes = cbor(&block);
-        // (The block and the header of a string of bytes, no more.)
-        assert!(bytes.len() <= block.len() + 5);
-        let back: CellBlock = read(&bytes).unwrap();
-        assert_eq!(back, block);
-        let cells = back.cells().unwrap();
-        assert_eq!(cells.len(), page.len());
-        for (b, c) in cells.iter().zip(page) {
-            assert_eq!(b.coords, c.coords);
-            match (&b.value, &c.value) {
-                (CellValue::Number(b), CellValue::Number(c)) => assert_eq!(b.to_bits(), c.to_bits()),
-                (b, c) => assert_eq!(b, c),
-            }
-        }
-        // As a list of pairs, as a page was written before: refused.
-        assert!(read::<CellBlock>(&cbor(page)).is_err(), "a page of {} cells as a list", page.len());
-        // Cut short on the way (the message does not decode), or the
-        // block itself cut short or with bytes after its last cell.
+        let bytes = cbor(&Page(page.clone()));
+        let back: Page = read(&bytes).unwrap();
+        same_cells(&back.0, page);
+        // Its count, then a frame for every piece's worth of its cells.
+        let Value::Array(parts) = read::<Value>(&bytes).unwrap() else { panic!("a page is an array") };
+        assert_eq!(parts[0], told(page.len() as u64));
+        let frames: Vec<Vec<u8>> = page.chunks(PIECE).map(cell_frame::encode).collect();
+        assert_eq!(parts[1..], frames.iter().map(|f| Value::Bytes(f.clone())).collect::<Vec<_>>()[..]);
+        // As a list of pairs, as a page was written first: refused.
+        assert!(read::<Page>(&cbor(page)).is_err(), "a page of {} cells as a list", page.len());
+        // As one block of all its cells, as it was written next: refused.
+        assert!(read::<Page>(&cbor(&Value::Bytes(cell_frame::encode(page)))).is_err());
+        // Cut short on the way.
         for cut in (0..bytes.len()).step_by(bytes.len() / 40 + 1) {
-            assert!(read::<CellBlock>(&bytes[..cut]).is_err());
+            assert!(read::<Page>(&bytes[..cut]).is_err());
         }
-        let raw = |b: &[u8]| read::<CellBlock>(&cbor(&Value::Bytes(b.to_vec()))).unwrap();
-        let block_bytes = match read::<Value>(&bytes).unwrap() {
-            Value::Bytes(b) => b,
-            other => panic!("{other:?}"),
-        };
-        for cut in (0..block_bytes.len()).step_by(block_bytes.len() / 40 + 1) {
-            let e = raw(&block_bytes[..cut]).cells().unwrap_err();
-            assert!(matches!(&e, crate::Error::Remote(m) if m.contains("a page of cells")), "{e}");
-        }
-        let mut longer = block_bytes.clone();
-        longer.push(0);
-        assert!(raw(&longer).cells().is_err());
-        // Another format than this release writes.
-        let mut old = block_bytes.clone();
-        old[0] = 0;
-        let e = raw(&old).cells().unwrap_err();
-        assert!(e.to_string().contains("unknown format"), "{e}");
-        old[0] = 2;
-        assert!(raw(&old).cells().is_err());
-        // A byte changed anywhere: refused or read as some cells.
-        for at in (0..block_bytes.len()).step_by(block_bytes.len() / 200 + 1) {
-            let mut damaged = block_bytes.clone();
+        // A byte changed anywhere: refused or read as so many cells.
+        for at in (0..bytes.len()).step_by(bytes.len() / 200 + 1) {
+            let mut damaged = bytes.clone();
             damaged[at] ^= 0x81;
-            if let Ok(cells) = raw(&damaged).cells() {
-                assert!(cells.len() <= damaged.len());
+            if let Ok(cells) = read::<Page>(&damaged) {
+                assert!(cells.0.len() <= damaged.len());
             }
+        }
+        let frames: Vec<&[u8]> = frames.iter().map(|f| &f[..]).collect();
+        assert!(read::<Page>(&page_of(page.len() as u64, &frames)).is_ok());
+        if let Some((last, rest)) = frames.split_last() {
+            // A piece cut short, with a byte after its last cell, or of
+            // another format than this release writes.
+            let with = |piece: &[u8]| read::<Page>(&page_of(page.len() as u64, &[rest, &[piece]].concat()));
+            assert!(with(&last[..last.len() - 1]).is_err());
+            assert!(with(&[last, &[0][..]].concat()).is_err());
+            let mut other = last.to_vec();
+            other[0] = 0;
+            assert!(with(&other).unwrap_err().contains("unknown format"));
+            // A piece more or a piece fewer than the count takes.
+            refused::<Page>(&page_of(page.len() as u64, rest), "fewer pieces");
+            refused::<Page>(&page_of(page.len() as u64, &[&frames[..], &[last]].concat()), "more pieces");
         }
     }
-    assert!(raw_block(&[]).cells().is_err(), "an empty block is no page");
+    // A piece of fewer or more cells than it is to hold.
+    let (one, two) = (cell_frame::encode(&pages[1]), cell_frame::encode(&pages[3]));
+    refused::<Page>(&page_of(2, &[&one]), "fewer cells than it is to hold");
+    refused::<Page>(&page_of(1, &[&two]), "more cells than a piece holds");
+    refused::<Page>(&page_of(1, &[&cell_frame::encode(&[])]), "fewer cells than it is to hold");
+    // A piece in a form the reader of a log's record takes and no writer
+    // writes: amounts in eight bytes each (the writer scales them), and
+    // the arity said with each cell where all have one.
+    let amounts = [1.25f64, 2.5];
+    let wide: Vec<u8> = [&[1, 2, 2, 1, 7, 9][..], &amounts[0].to_le_bytes(), &amounts[1].to_le_bytes()].concat();
+    let cells = cell_frame::decode(&wide).unwrap();
+    assert_eq!((cells.len(), &cells[1].coords[..], &cells[1].value), (2, &[9][..], &CellValue::Number(2.5)));
+    refused::<Page>(&page_of(2, &[&wide]), "as no writer writes it");
+    assert!(read::<Page>(&page_of(2, &[&cell_frame::encode(&cells)])).is_ok());
+    let each: Vec<u8> = [&[1, 2, 0, 1, 1, 7, 1, 9][..], &odd(0).to_le_bytes(), &odd(4).to_le_bytes()].concat();
+    let cells = cell_frame::decode(&each).unwrap();
+    assert_eq!((cells.len(), &cells[0].coords[..]), (2, &[7][..]));
+    refused::<Page>(&page_of(2, &[&each]), "as no writer writes it");
+    assert!(read::<Page>(&page_of(2, &[&cell_frame::encode(&cells)])).is_ok());
+
     // Amounts at places of three coordinates: under two thirds of the
     // bytes of a list of pairs.
     let amounts: Vec<CellWrite> =
         (0..5000).map(|i| CellWrite { value: CellValue::Number(cents(i)), ..cell(i) }).collect();
-    let (block, list) = (CellBlock::of(&amounts).len(), cbor(&amounts).len());
-    assert!(block * 3 < list * 2, "{block} bytes as a block, {list} as a list");
+    let (paged, list) = (cbor(&Page(amounts.clone())).len(), cbor(&amounts).len());
+    assert!(paged * 3 < list * 2, "{paged} bytes as a page, {list} as a list");
+    // People read a list.
+    let json = serde_json::to_string(&Page(amounts[..2].to_vec())).unwrap();
+    assert!(json.starts_with("[[["), "{json}");
+    same_cells(&serde_json::from_str::<Page>(&json).unwrap().0, &amounts[..2]);
 }
 
-fn raw_block(b: &[u8]) -> CellBlock {
-    read::<CellBlock>(&cbor(&Value::Bytes(b.to_vec()))).unwrap()
+/// A page is written a piece of its cells at a time and read so: the
+/// node that sends it holds no block of all its cells beside them (it
+/// held one: 1.8 MB over a page of a hundred thousand cells), and the
+/// node that reads it holds the cells and a piece.
+#[test]
+fn a_page_of_cells_is_written_and_read_a_piece_at_a_time() {
+    struct Largest(usize, usize);
+    impl std::io::Write for Largest {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.max(buf.len());
+            self.1 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let page = Page(
+        (0..100_000u32)
+            .map(|i| CellWrite { coords: vec![i % 50, i % 2000, i], value: CellValue::Number(cents(i as usize)) })
+            .collect(),
+    );
+    let mut seen = Largest(0, 0);
+    let ((), peak) = crate::test_alloc::peak_of(|| ciborium::into_writer(&page, &mut seen).unwrap());
+    assert!(seen.1 > 900_000, "{} bytes", seen.1);
+    assert!(seen.0 <= 16 * PIECE, "a write of {} bytes", seen.0);
+    assert!(peak <= 64 << 10, "{peak} bytes held while a page of {} was written", seen.1);
+    let bytes = cbor(&page);
+    let cells: usize = page.0.iter().map(|c| std::mem::size_of::<CellWrite>() + 4 * c.coords.len()).sum();
+    let (back, peak) = crate::test_alloc::peak_of(|| at_most(100_000, || read::<Page>(&bytes).unwrap()));
+    same_cells(&back.0, &page.0);
+    assert!(peak <= cells + (64 << 10), "{peak} bytes held while a page whose cells take {cells} was read");
+}
+
+/// A piece is read only as its writer writes it. Each of these was read
+/// as the numbers it spells: a number in more bytes than it needs, a
+/// wider or another form than the smallest, a multiple the writer does
+/// not take, a NaN in four bytes (whose bits differ by the machine that
+/// reads it), a count in more bytes than it needs.
+#[test]
+fn a_piece_is_read_only_as_its_writer_writes_it() {
+    const OTHER: &str = "in another form than its writer takes";
+    // What the writer writes of them is read.
+    assert_eq!(cbor(&Ids(vec![1, 2, 3])), column(3, &[&[1, 1, 2, 3]]));
+    assert_eq!(read::<Ids>(&column(3, &[&[1, 1, 2, 3]])).unwrap().0, [1, 2, 3]);
+    // Whole numbers: wider than the largest needs, or as variable-length
+    // integers where those take no fewer bytes.
+    refused::<Ids>(&column(3, &[&[2, 1, 0, 2, 0, 3, 0]]), OTHER);
+    refused::<Ids>(&column(3, &[&[4, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]]), OTHER);
+    refused::<Longs>(&column(1, &[&[8, 7, 0, 0, 0, 0, 0, 0, 0]]), OTHER);
+    refused::<Ids>(&column(3, &[&[VARINTS, 1, 2, 3]]), OTHER);
+    // (One large and many small: the writer takes variable-length ones.)
+    let mut mixed = vec![1u32; 9];
+    mixed.push(70_000);
+    let written = cbor(&Ids(mixed.clone()));
+    assert_eq!(written, column(10, &[&[VARINTS, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0xf0, 0xa2, 0x04]]));
+    let fixed: Vec<u8> = [&[4u8][..], &mixed.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()].concat();
+    refused::<Ids>(&column(10, &[&fixed]), OTHER);
+    // A variable-length integer in more bytes than it needs.
+    refused::<Ids>(&column(10, &[&[VARINTS, 1, 1, 1, 1, 1, 1, 1, 1, 0x81, 0x00, 0xf0, 0xa2, 0x04]]), OTHER);
+    refused::<Ids>(&column(10, &[&[VARINTS, 0x80, 0x80, 0x00, 1, 1, 1, 1, 1, 1, 1, 1, 0xf0, 0xa2, 0x04]]), OTHER);
+    refused::<Ids>(&column(1, &[&[VARINTS, 0x80, 0x00]]), OTHER);
+    refused::<Ids>(&column(1, &[&[VARINTS, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]]), OTHER);
+
+    // Numbers: eight bytes each where a shorter form holds them.
+    let le = |v: &[f64]| v.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+    let wide = |v: &[f64]| [&[WIDE][..], &le(v)].concat();
+    assert_eq!(cbor(&Numbers(vec![odd(0), odd(4)])), column(2, &[&wide(&[odd(0), odd(4)])]));
+    refused::<Numbers>(&column(2, &[&wide(&[1.0, 2.0])]), OTHER);
+    refused::<Numbers>(&column(3, &[&wide(&[0.0, 0.0, 0.0])]), OTHER);
+    refused::<Numbers>(&column(2, &[&wide(&[1.5, 1.5])]), OTHER);
+    // Each by itself: +0.0 in eight bytes, in four or as a half; 1.0 in
+    // four; with a number beside them that takes its eight.
+    let third = odd(0);
+    let each = |codes: u8, first: &[u8]| [&[EACH, codes][..], first, &third.to_le_bytes()].concat();
+    assert_eq!(cbor(&Numbers(vec![0.0, third])), column(2, &[&each(0b1100, &[])]));
+    assert_eq!(cbor(&Numbers(vec![1.0, third])), column(2, &[&each(0b1101, &[0x00, 0x3c])]));
+    refused::<Numbers>(&column(2, &[&each(0b1111, &0.0f64.to_le_bytes())]), OTHER);
+    refused::<Numbers>(&column(2, &[&each(0b1110, &0.0f32.to_le_bytes())]), OTHER);
+    refused::<Numbers>(&column(2, &[&each(0b1101, &[0, 0])]), OTHER);
+    refused::<Numbers>(&column(2, &[&each(0b1110, &1.0f32.to_le_bytes())]), OTHER);
+    refused::<Numbers>(&column(2, &[&each(0b1111, &1.0f64.to_le_bytes())]), OTHER);
+    // A NaN in four bytes, quiet or signalling: the writer takes eight.
+    for single in [0x7fc0_0000u32, 0x7f80_0001, 0xffc1_2345, 0x7fa0_0000] {
+        assert!(f32::from_bits(single).is_nan());
+        refused::<Numbers>(&column(2, &[&each(0b1110, &single.to_le_bytes())]), OTHER);
+    }
+    let nan = f64::from_bits(0x7ff4_0000_2000_0000);
+    let written = cbor(&Numbers(vec![nan, third]));
+    assert_eq!(written, column(2, &[&wide(&[nan, third])]));
+    assert_eq!(bits(&read::<Numbers>(&written).unwrap().0), bits(&[nan, third]));
+    // Scaled: at a larger power of ten than the numbers need, a multiple
+    // in more bytes than it needs, and multiples the writer never takes.
+    assert_eq!(cbor(&Numbers(vec![0.1, 0.2])), column(2, &[&[SCALED + 1, 2, 4]]));
+    refused::<Numbers>(&column(2, &[&[SCALED + 2, 20, 40]]), OTHER);
+    assert_eq!(cbor(&Numbers(vec![1.0, 3.0])), column(2, &[&[SCALED, 2, 6]]));
+    refused::<Numbers>(&column(2, &[&[SCALED + 2, 0xc8, 0x01, 0xd8, 0x04]]), OTHER);
+    refused::<Numbers>(&column(2, &[&[SCALED, 0x82, 0x00, 6]]), OTHER);
+    refused::<Numbers>(&column(2, &[&[SCALED + 2, 0x82, 0x00, 0x03]]), OTHER);
+    let varint = |v: u64| {
+        let (mut b, mut len) = ([0u8; 10], 0);
+        put_varint(&mut b, &mut len, v);
+        b[..len].to_vec()
+    };
+    for multiple in [i64::MIN, i64::MAX, 9_000_000_000_000_000, -9_000_000_000_000_000] {
+        let piece = [&[SCALED][..], &varint(zigzag(multiple)), &varint(zigzag(1))].concat();
+        refused::<Numbers>(&column(2, &[&piece]), OTHER);
+    }
+    let most = 8_999_999_999_999_999i64;
+    for most in [most, -most] {
+        let piece = [&[SCALED][..], &varint(zigzag(most)), &varint(zigzag(1))].concat();
+        assert_eq!(read::<Numbers>(&column(2, &[&piece])).unwrap().0, [most as f64, 1.0]);
+    }
+    // A text over a zero that is not written as the writer writes one.
+    let values = |numbers: &[u8], texts: &[(u64, &str)]| {
+        let numbers: Value = read(&column(1, &[numbers])).unwrap();
+        let texts =
+            texts.iter().map(|(at, t)| Value::Array(vec![Value::Integer((*at).into()), Value::Text((*t).into())]));
+        cbor(&Value::Array(vec![numbers, Value::Array(texts.collect())]))
+    };
+    assert_eq!(cbor(&Values(vec![CellValue::String("a".into())])), values(&[EACH, 0], &[(0, "a")]));
+    refused::<Values>(&values(&wide(&[0.0]), &[(0, "a")]), OTHER);
+    refused::<Values>(&values(&wide(&[0.0]), &[]), OTHER);
+
+    // The count: in more bytes than it needs, as a number, or none.
+    let counted = |count: Value, piece: &[u8]| cbor(&Value::Array(vec![count, Value::Bytes(piece.to_vec())]));
+    assert_eq!(read::<Ids>(&counted(told(1), &[1, 7])).unwrap().0, [7]);
+    refused::<Ids>(&counted(Value::Bytes(vec![0x81, 0x00]), &[1, 7]), "the count of a column in another form");
+    refused::<Ids>(&counted(Value::Bytes(vec![]), &[1, 7]), "cut short");
+    refused::<Ids>(&counted(Value::Bytes(vec![1, 0]), &[1, 7]), "the count of a column in another form");
+    assert!(read::<Ids>(&counted(Value::Integer(1.into()), &[1, 7])).is_err());
+    assert!(read::<Numbers>(&counted(Value::Integer(1.into()), &wide(&[third]))).is_err());
+    // A list of one nought, which was the count of a column of nothing,
+    // and a string of one byte of nought, which read as that list.
+    assert_eq!(cbor(&Ids(vec![])), cbor(&Value::Array(vec![told(0)])));
+    assert_eq!(read::<Ids>(&cbor(&Value::Array(vec![told(0)]))).unwrap().0, [0u32; 0]);
+    assert!(read::<Ids>(&cbor(&vec![0u32])).is_err(), "the list [0]");
+    assert!(read::<Sizes>(&cbor(&vec![0u32])).is_err());
+    assert!(read::<Numbers>(&cbor(&vec![0u32])).is_err());
+    assert!(read::<Page>(&cbor(&vec![0u32])).is_err());
+    assert!(read::<Ids>(&cbor(&Value::Bytes(vec![0]))).is_err(), "a string of one byte");
+    assert!(read::<Ids>(&cbor(&Value::Bytes(vec![1, 0]))).is_err());
+    // A column of no told length (an array that ends where it says so).
+    let untold = |tail: &[u8]| [&[0x9f][..], tail, &[0xff]].concat();
+    assert_eq!(read::<Value>(&untold(&[0x41, 0x00])).unwrap(), Value::Array(vec![told(0)]));
+    refused::<Ids>(&untold(&[0x41, 0x00]), "of no told length");
+    refused::<Ids>(&untold(&[0x41, 0x01, 0x42, 1, 7]), "of no told length");
+    refused::<Numbers>(&untold(&[0x41, 0x00]), "of no told length");
+    refused::<Page>(&untold(&[0x41, 0x00]), "of no told length");
+}
+
+/// A column that tells a count with nothing behind it gets no more room
+/// than a megabyte (it got 3 MB for the values of cells, of 39 bytes),
+/// and one read in answer to a request holds no more than was asked for:
+/// more is refused before any room is made.
+#[test]
+fn a_column_gets_no_room_by_its_count_alone() {
+    use crate::test_alloc::peak_of;
+    // A count of 2^40 and the length an array of its pieces has, and no
+    // piece.
+    let count = 1u64 << 40;
+    let mut hostile = vec![0x9b];
+    hostile.extend_from_slice(&(1 + count.div_ceil(PIECE as u64)).to_be_bytes());
+    hostile.extend_from_slice(&cbor(&told(count)));
+    let values = [&[0x82][..], &hostile, &[0x80]].concat();
+    for bytes in [&hostile, &values] {
+        assert!(matches!(read::<Value>(&bytes[..12]), Err(e) if !e.is_empty()));
+    }
+    let (read_values, peak) = peak_of(|| read::<Values>(&values));
+    assert!(read_values.is_err());
+    assert!(peak <= ROOM + 4096, "{peak} bytes for the values of cells");
+    let (ids, peak) = peak_of(|| read::<Ids>(&hostile));
+    assert!(ids.is_err());
+    assert!(peak <= ROOM + 4096, "{peak} bytes for ids");
+    let (numbers, peak) = peak_of(|| read::<Numbers>(&hostile));
+    assert!(numbers.is_err());
+    assert!(peak <= ROOM + 4096, "{peak} bytes for numbers");
+    let (page, peak) = peak_of(|| read::<Page>(&hostile));
+    assert!(page.is_err());
+    assert!(peak <= ROOM + 4096, "{peak} bytes for a page");
+    // (And all of a megabyte, of a count that large.)
+    assert!(peak >= ROOM / 2, "{peak}");
+
+    // Within what was asked for.
+    let four = cbor(&Values(vec![CellValue::Number(1.5); 4]));
+    assert_eq!(at_most(4, || read::<Values>(&four)).unwrap().0.len(), 4);
+    assert_eq!(at_most(5, || read::<Values>(&four)).unwrap().0.len(), 4);
+    let (more, peak) = peak_of(|| at_most(3, || read::<Values>(&four)));
+    assert!(more.unwrap_err().contains("more than was asked for"));
+    assert!(peak <= 4096, "{peak}");
+    let (none, peak) = peak_of(|| at_most(0, || read::<Values>(&four)));
+    assert!(none.unwrap_err().contains("more than was asked for"));
+    assert!(peak <= 4096, "{peak}");
+    assert_eq!(at_most(0, || read::<Values>(&cbor(&Values(vec![])))).unwrap().0.len(), 0);
+    let (told_more, peak) = peak_of(|| at_most(1000, || read::<Values>(&values)));
+    assert!(told_more.unwrap_err().contains("more than was asked for"));
+    assert!(peak <= 4096, "{peak}");
+    let ids = cbor(&Ids(vec![7; 4]));
+    assert!(at_most(3, || read::<Ids>(&ids)).is_err());
+    let page = cbor(&Page(vec![CellWrite { coords: vec![1], value: CellValue::Number(2.0) }; 4]));
+    assert!(at_most(3, || read::<Page>(&page)).unwrap_err().contains("more than was asked for"));
+    assert_eq!(at_most(4, || read::<Page>(&page)).unwrap().0.len(), 4);
+    // Room for all of what was asked for is made at once (the list grew
+    // by doubling: twice what it kept, at its largest).
+    let many = cbor(&Values(vec![CellValue::Number(1.5); 300_000]));
+    let kept = 300_000 * std::mem::size_of::<CellValue>();
+    let (back, peak) = peak_of(|| at_most(300_000, || read::<Values>(&many)));
+    assert_eq!(back.unwrap().0.len(), 300_000);
+    assert!(peak <= kept + 8192, "{peak} bytes for values that take {kept}");
+    // The bound is that of the read it was set for, and of no other:
+    // not of one inside it that sets its own, nor of any after.
+    assert_eq!(at_most(3, || at_most(4, || read::<Values>(&four)).map(|_| read::<Values>(&four).is_err())), Ok(true));
+    assert_eq!(read::<Values>(&four).unwrap().0.len(), 4);
+    let caught = std::panic::catch_unwind(|| at_most(1, || panic!("a read that fails")));
+    assert!(caught.is_err());
+    assert_eq!(read::<Values>(&four).unwrap().0.len(), 4);
 }

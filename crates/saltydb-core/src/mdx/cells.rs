@@ -889,9 +889,19 @@ mod tests {
         ciborium::into_writer(&cells, &mut bytes).unwrap();
         let Value::Map(fields) = ciborium::from_reader::<Value, _>(&bytes[..]).unwrap() else { panic!("a map") };
         let field = |name: &str| fields.iter().find(|(k, _)| k.as_text() == Some(name)).unwrap().1.clone();
+        // (The count: a string of bytes, seven bits of it a byte.)
+        let told = |mut n: usize| {
+            let mut bytes = Vec::new();
+            while n >= 0x80 {
+                bytes.push(n as u8 | 0x80);
+                n >>= 7;
+            }
+            bytes.push(n as u8);
+            Value::Bytes(bytes)
+        };
         let column = |v: &Value, count: usize| {
             let parts = v.as_array().expect("a column");
-            assert!(parts[0] == Value::from(count as u64) && parts.len() == 1 + count.div_ceil(500), "{v:?}");
+            assert!(parts[0] == told(count) && parts.len() == 1 + count.div_ceil(500), "{:?}", parts[0]);
             assert!(parts[1..].iter().all(|p| p.as_bytes().is_some_and(|b| b.len() <= 4001)));
         };
         column(&field("values"), 2000);

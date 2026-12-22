@@ -557,14 +557,37 @@ fn json_of(v: ciborium::Value) -> Value {
     }
 }
 
-/// Ids as a column of a message, by hand: their count, then pieces of up
-/// to 500, each a string of bytes: the form (4: four bytes an id, the low
-/// byte first) and the ids.
+/// A number as a column holds one of no fixed length: seven bits a
+/// byte, the low ones first.
+fn varint(mut n: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while n >= 0x80 {
+        bytes.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    bytes.push(n as u8);
+    bytes
+}
+
+/// Ids as a column of a message, by hand: their count (a string of
+/// bytes), then pieces of up to 500, each a string of bytes: the form
+/// the writer takes for them (1, 2 or 4: so many bytes an id, the low
+/// byte first, as the largest needs; 0: each id of its own length, where
+/// that takes fewer bytes) and the ids.
 fn ids(ids: &[u32]) -> Value {
-    let mut column = vec![json!(ids.len())];
+    let mut column = vec![json!({ "$bytes": varint(ids.len() as u64) })];
     for piece in ids.chunks(500) {
-        let mut bytes = vec![4u8];
-        bytes.extend(piece.iter().flat_map(|id| id.to_le_bytes()));
+        let width = match piece.iter().max() {
+            Some(0x1_0000..) => 4,
+            Some(0x100..) => 2,
+            _ => 1,
+        };
+        let each: Vec<u8> = piece.iter().flat_map(|id| varint(u64::from(*id))).collect();
+        let mut bytes = vec![width as u8];
+        bytes.extend(piece.iter().flat_map(|id| id.to_le_bytes()[..width].to_vec()));
+        if each.len() < width * piece.len() {
+            bytes = [vec![0u8], each].concat();
+        }
         column.push(json!({ "$bytes": bytes }));
     }
     Value::Array(column)
@@ -2871,25 +2894,37 @@ fn cells_sent_as_lists_or_as_columns_that_do_not_fit_are_not_read() {
     ];
     // (The value 5 as a column of one number: its count, then one piece,
     // the form of whole numbers and the number; and no texts.)
-    let five = json!([[1, [16, 10]], []]);
+    let five = json!([[[1], [16, 10]], []]);
     let right = |raw: &mut Raw| raw.ask(&ask(ids(&place)))["CellsAt"]["cells"].clone();
     assert_eq!(right(&mut Raw::admitted(t.cl.peer_ports[leader], other)), five);
-    let (a, b) = (place[0].to_le_bytes(), place[1].to_le_bytes());
-    let whole: Vec<u8> = [&[4u8][..], &a, &b].concat();
-    let (longer, unknown): (Vec<u8>, Vec<u8>) = ([&whole[..], &a].concat(), [&[3u8][..], &a, &b].concat());
+    assert!(place.iter().all(|id| *id < 256), "two ids of a byte each");
+    let (a, b) = (place[0] as u8, place[1] as u8);
+    let (two, whole) = (json!({ "$bytes": [2] }), vec![1u8, a, b]);
+    assert_eq!(ids(&place), json!([two, { "$bytes": whole }]));
+    let (longer, unknown): (Vec<u8>, Vec<u8>) = ([&whole[..], &[a]].concat(), vec![3u8, a, b]);
+    let wider: Vec<u8> = [&[4u8][..], &place[0].to_le_bytes(), &place[1].to_le_bytes()].concat();
     let refused = [
-        // A list of the ids.
+        // A list of the ids; a list of one nought, which read as a
+        // column of no ids.
         json!(place),
         json!([]),
-        // A count and no piece; a piece of seven bytes for two ids of four;
-        // of twelve; two pieces for one; a piece in a form there is none of;
+        json!([0]),
+        // The count as a number, or in more bytes than it needs.
+        json!([2, { "$bytes": whole }]),
+        json!([{ "$bytes": [0x82, 0] }, { "$bytes": whole }]),
+        // A count and no piece; a piece of one byte for two ids of one;
+        // of three; two pieces for one; a piece in a form there is none of;
         // a piece that is no string of bytes.
-        json!([2]),
-        json!([2, { "$bytes": whole[..8] }]),
-        json!([2, { "$bytes": longer }]),
-        json!([2, { "$bytes": whole }, { "$bytes": whole }]),
-        json!([2, { "$bytes": unknown }]),
-        json!([2, "ab"]),
+        json!([two]),
+        json!([two, { "$bytes": whole[..2] }]),
+        json!([two, { "$bytes": longer }]),
+        json!([two, { "$bytes": whole }, { "$bytes": whole }]),
+        json!([two, { "$bytes": unknown }]),
+        json!([two, "ab"]),
+        // The ids in four bytes each, or each of its own length in more
+        // bytes than it needs: forms the reader took and no writer writes.
+        json!([two, { "$bytes": wider }]),
+        json!([two, { "$bytes": [0, a | 0x80, 0, b] }]),
     ];
     for bad in &refused {
         let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
@@ -2933,11 +2968,16 @@ fn pages_of_cells_asked_for_with_absurd_numbers() {
         raw.recv()
     };
     let cells = |v: &Result<Option<Value>, String>| {
-        // (A page is one block of bytes: its format, then the count of
-        // its cells, under 128 here, in one byte.)
-        let block = v.as_ref().ok().and_then(|v| v.as_ref()).and_then(|v| v["CellPage"].as_array())?;
-        assert_eq!(block[0], 1, "the format of a block of cells");
-        block[1].as_u64().map(|n| n as usize)
+        // (A page is a column of its cells: its count, a string of one
+        // byte here, then for up to 500 cells a piece: the format of a
+        // frame of cells, then the count again.)
+        let page = v.as_ref().ok().and_then(|v| v.as_ref()).and_then(|v| v["CellPage"].as_array())?;
+        let count = page[0][0].as_u64().map(|n| n as usize)?;
+        assert_eq!(page.len(), 1 + usize::from(count > 0), "the pieces of a page of {count}");
+        if count > 0 {
+            assert_eq!((&page[1][0], &page[1][1]), (&json!(1), &json!(count)), "a frame of cells");
+        }
+        Some(count)
     };
     assert_eq!(cells(&page(0, 100)), Some(5));
     for (start, limit) in [(u64::MAX, 10), (1 << 40, 1), (0, u64::MAX), (u64::MAX, u64::MAX), (3, u64::MAX)] {

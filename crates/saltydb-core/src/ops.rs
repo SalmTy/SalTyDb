@@ -528,47 +528,6 @@ pub(crate) mod cell_frame {
     }
 }
 
-/// The cells of a page of a cube as one node sends them to another (a
-/// cube's move): the block of bytes of a [`cell_frame`], written out once
-/// where the page is read and sent as it is. As a list of pairs a page of
-/// a hundred thousand cells took 2.2 MB and 40 ms to read back; the block
-/// takes 1.3 MB and a few milliseconds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CellBlock(Vec<u8>);
-
-impl CellBlock {
-    pub fn of(cells: &[CellWrite]) -> CellBlock {
-        CellBlock(cell_frame::encode(cells))
-    }
-
-    /// The cells (an error: the block is cut short, has bytes after its
-    /// last cell, or is of a form this release does not write).
-    pub fn cells(&self) -> crate::Result<Vec<CellWrite>> {
-        cell_frame::decode(&self.0).map_err(|e| crate::Error::Remote(format!("a page of cells: {e}")))
-    }
-
-    /// The bytes of the block.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl Serialize for CellBlock {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        crate::columns::bytes::serialize(&self.0, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for CellBlock {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<CellBlock, D::Error> {
-        crate::columns::bytes::deserialize(deserializer).map(CellBlock)
-    }
-}
-
 /// The operations of a transaction as its log record holds them, where
 /// some of its cell writes are kept only as the cells written (a
 /// transaction's private overlay of a cube, see `Transaction`): each

@@ -103,7 +103,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
     ) -> std::result::Result<AppendResult<TypeConfig>, RpcErr> {
         match self.send(Msg::Append { db: self.db.clone(), group: self.group, req: rpc }, &option).await {
             Ok(Msg::AppendOk(r)) => Ok(r.into()),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
+            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {}", other.kind())))),
             Err(e) => Err(RPCError::Unreachable(unreachable(e))),
         }
     }
@@ -115,7 +115,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
     ) -> std::result::Result<VoteResponse<TypeConfig>, RpcErr> {
         match self.send(Msg::Vote { db: self.db.clone(), group: self.group, req: rpc }, &option).await {
             Ok(Msg::VoteOk(r)) => Ok(r),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
+            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {}", other.kind())))),
             Err(e) => Err(RPCError::Unreachable(unreachable(e))),
         }
     }
@@ -129,7 +129,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
     ) -> std::result::Result<VoteResponse<TypeConfig>, RpcErr> {
         match self.send(Msg::PreVote { db: self.db.clone(), group: self.group, req: rpc }, &option).await {
             Ok(Msg::VoteOk(r)) => Ok(r),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
+            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {}", other.kind())))),
             Err(e) => Err(RPCError::Unreachable(unreachable(e))),
         }
     }
@@ -144,7 +144,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
     ) -> std::result::Result<TransferLeaderResponse<TypeConfig>, RpcErr> {
         match self.send(Msg::TransferLeader { db: self.db.clone(), group: self.group, req }, &option).await {
             Ok(Msg::TransferLeaderOk(r)) => Ok(r),
-            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {other:?}")))),
+            Ok(other) => Err(RPCError::Unreachable(unreachable(format!("unexpected reply {}", other.kind())))),
             Err(e) => Err(RPCError::Unreachable(unreachable(e))),
         }
     }
@@ -193,7 +193,10 @@ impl RaftNetworkV2<TypeConfig> for Net {
                     Ok(Msg::SnapshotOk(r)) if last => return Ok(r),
                     Ok(Msg::SnapshotPiece) if !last => {}
                     Ok(other) => {
-                        return Err(StreamingError::Unreachable(unreachable(format!("unexpected reply {other:?}"))))
+                        return Err(StreamingError::Unreachable(unreachable(format!(
+                            "unexpected reply {}",
+                            other.kind()
+                        ))))
                     }
                     Err(e) => return Err(StreamingError::Unreachable(unreachable(e))),
                 }

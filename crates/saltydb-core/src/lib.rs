@@ -146,5 +146,5 @@ pub use dimension::{AttrValue, AttributeKind, Dimension, ElementId, ElementType,
 pub use error::{Error, Result};
 pub use model::{ElementSpec, Model};
 pub use name::NameKey;
-pub use ops::{CellBlock, CellWrite, Op};
+pub use ops::{CellWrite, Op};
 pub use value::CellValue;

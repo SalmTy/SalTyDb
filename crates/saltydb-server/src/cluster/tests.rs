@@ -191,14 +191,14 @@ fn unframed(frame: &[u8]) -> Result<Msg> {
 }
 
 /// The cells of the messages between nodes go as columns of bytes and a
-/// page of a cube as one block: each comes back as it went, bit for bit
+/// page of a cube as a column of its cells: each comes back as it went, bit for bit
 /// (none, one, and more than a piece of a column; numbers of every kind,
 /// texts among them), written whole or as it goes; and the same messages
 /// with their cells as lists, as nodes of wire version 1 wrote them, are
 /// refused.
 #[test]
 fn the_cells_of_messages_go_as_columns_and_lists_are_refused() {
-    use saltydb_core::{CellBlock, CellWrite};
+    use saltydb_core::CellWrite;
     assert_eq!(WIRE_VERSION, 2, "the wire version of cells as columns");
     let number = |i: usize| match i % 7 {
         0 => 0.0,
@@ -285,9 +285,8 @@ fn the_cells_of_messages_go_as_columns_and_lists_are_refused() {
                 value: if i % 10 == 3 { CellValue::String(format!("note {i}")) } else { CellValue::Number(number(i)) },
             })
             .collect();
-        match both_ways(&Msg::CellPage(CellBlock::of(&page))).0 {
+        match both_ways(&Msg::CellPage(page.clone())).0 {
             Msg::CellPage(back) => {
-                let back = back.cells().unwrap();
                 assert_eq!(back.len(), count);
                 for (b, c) in back.iter().zip(&page) {
                     assert!(b.coords == c.coords && bits(&b.value) == bits(&c.value));
@@ -309,39 +308,35 @@ fn the_cells_of_messages_go_as_columns_and_lists_are_refused() {
     assert!(bytes < 20_000 * 11, "{bytes} bytes for 20,000 leaves");
     let page: Vec<CellWrite> =
         (0..20_000).map(|i| CellWrite { coords: place(i), value: CellValue::Number(cents(i)) }).collect();
-    let (_, bytes) = both_ways(&Msg::CellPage(CellBlock::of(&page)));
+    let (_, bytes) = both_ways(&Msg::CellPage(page));
     // (22.2 bytes a cell as a list of pairs.)
     assert!(bytes < 20_000 * 11, "{bytes} bytes for a page of 20,000 cells");
 }
 
-/// A page of a cube whose block is damaged on the way is an error of the
-/// request, not cells: the block is read where the page is used.
+/// A page of a cube with a piece of its cells damaged on the way is an
+/// error of the request, not cells: its frame is refused as it is read.
 #[test]
 fn a_damaged_page_of_a_cube_is_an_error() {
-    use saltydb_core::{CellBlock, CellWrite};
+    use saltydb_core::CellWrite;
     let page: Vec<CellWrite> =
         (0..100).map(|i| CellWrite { coords: vec![i, i + 1], value: CellValue::Number(f64::from(i)) }).collect();
-    let frame = framed(&Msg::CellPage(CellBlock::of(&page)));
-    let Msg::CellPage(block) = unframed(&frame).unwrap() else { panic!("a page") };
-    assert_eq!(block.cells().unwrap(), page);
-    // The block one byte shorter, in a frame that says so: the message
-    // decodes, the page does not.
+    let frame = framed(&Msg::CellPage(page.clone()));
+    let Msg::CellPage(back) = unframed(&frame).unwrap() else { panic!("a page") };
+    assert_eq!(back, page);
+    // The piece of its cells one byte shorter, in a frame that says so.
     #[derive(Serialize)]
     enum ByHand {
         CellPage(ciborium::Value),
     }
-    let bytes = CellBlock::of(&page);
-    let mut raw = Vec::new();
-    ciborium::into_writer(&bytes, &mut raw).unwrap();
-    let ciborium::Value::Bytes(mut raw) = ciborium::from_reader::<ciborium::Value, _>(&raw[..]).unwrap() else {
-        panic!("a block is bytes")
+    let ciborium::Value::Map(msg) = ciborium::from_reader::<ciborium::Value, _>(&frame[4..]).unwrap() else {
+        panic!("a message is a map of its name")
     };
-    raw.pop();
-    let Msg::CellPage(short) = unframed(&framed(&ByHand::CellPage(ciborium::Value::Bytes(raw)))).unwrap() else {
-        panic!("a page")
-    };
-    let e = short.cells().unwrap_err();
-    assert!(e.to_string().contains("a page of cells: cell frame truncated"), "{e}");
+    let ciborium::Value::Array(mut parts) = msg[0].1.clone() else { panic!("a page is a column") };
+    assert_eq!(unframed(&framed(&ByHand::CellPage(ciborium::Value::Array(parts.clone())))).unwrap().kind(), "CellPage");
+    let ciborium::Value::Bytes(piece) = &mut parts[1] else { panic!("a piece is bytes") };
+    piece.pop();
+    let e = unframed(&framed(&ByHand::CellPage(ciborium::Value::Array(parts)))).unwrap_err();
+    assert!(e.to_string().contains("cell frame truncated"), "{e}");
 }
 
 fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
@@ -1762,4 +1757,216 @@ fn a_node_that_could_not_be_reached_is_asked_its_wire_version_again_by_one() {
     refused.refuse(Instant::now(), "b", "10.0.0.2:7101", 3, 2);
     refused.forget();
     assert!(refused.held(Instant::now()).is_some());
+}
+
+/// What answers at an address and tells this wire version, then answers
+/// the greeting with `reply` (a frame as it is) and waits to be closed.
+fn answering(reply: Vec<u8>) -> std::result::Result<(), Introduced> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let it = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut s = Wire::Plain(s);
+        let mut told = [0u8; 8];
+        s.read_exact(&mut told).unwrap();
+        s.write_all(&opening(WIRE_VERSION)).unwrap();
+        assert_eq!(read_msg(&mut s).unwrap().kind(), "Greet");
+        let _ = s.write_all(&reply);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = s.read_to_end(&mut Vec::new());
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let introduced = introduce(&mut s, &handshake_config("b", "a-secret-nobody-guesses"));
+    drop(s);
+    it.join().unwrap();
+    introduced
+}
+
+/// Before both nodes have shown the secret a connection carries the
+/// messages of the handshake and no other, on both ends: a frame longer
+/// than any of them is refused by its length, with none of it read, and
+/// a message of cells is refused as its name is read. (Both ends read
+/// any message: 64 KiB of empty cells were 6 MB of room on the node
+/// reached, and the node connecting read a frame of up to a gigabyte and
+/// put the whole message into its error, 800 MB for 4 MB.)
+#[test]
+fn a_handshake_reads_its_own_messages_and_no_other() {
+    // The handshake's messages are read as they are written.
+    let hello = |msg: &Msg| ciborium::from_reader::<Hello, _>(&framed(msg)[4..]);
+    let wire: WireError = (&Error::Config("refused".into())).into();
+    for msg in [
+        Msg::Greet { node: "b".into(), nonce: vec![7; 32] },
+        Msg::Prove { nonce: vec![8; 32], mac: vec![9; 32] },
+        Msg::Proof { mac: vec![1; 32] },
+        Msg::Ok,
+        Msg::Error(wire),
+    ] {
+        let read = hello(&msg).unwrap_or_else(|e| panic!("{}: {e}", msg.kind()));
+        assert_eq!(framed(&read), framed(&msg), "{}", msg.kind());
+        assert_eq!(read.kind(), msg.kind());
+    }
+    // No other message is.
+    let empty = Msg::CellsAt { cells: vec![CellValue::Number(0.0); 200_000], positions: Vec::new() };
+    let cells = framed(&empty);
+    assert!(cells.len() < MAX_HELLO, "{} bytes of 200,000 empty cells", cells.len());
+    for msg in [
+        empty,
+        Msg::CellPage(Vec::new()),
+        Msg::Count(3),
+        Msg::CubeCount { db: "D".into(), cube: "C".into() },
+        Msg::NotLeader { leader: None },
+        Msg::ReadCells { db: "D".into(), cube: "C".into(), coords: Places::one(&[0]), sandbox: None, catalog: 0 },
+    ] {
+        assert!(hello(&msg).is_err(), "{} read in a handshake", msg.kind());
+    }
+
+    // The node connecting: what answers with cells is refused, and is
+    // told of in a line, not with its cells.
+    let refused = |reply: Vec<u8>| match answering(reply) {
+        Err(Introduced::Refused(e)) => e.to_string(),
+        Err(Introduced::Silent(e)) => panic!("taken to be down: {e}"),
+        Err(Introduced::Version(v)) => panic!("version {v}"),
+        Ok(()) => panic!("introduced"),
+    };
+    let e = refused(cells.clone());
+    assert!(e.contains("no message of a handshake") && e.len() < 300, "{e}");
+    // A frame said to be longer than a handshake's: refused by what it
+    // says, although nothing of it follows (it was waited for and read).
+    let mut long = ((MAX_HELLO + 1) as u32).to_le_bytes().to_vec();
+    long.extend_from_slice(&cells[4..40]);
+    let started = Instant::now();
+    let e = refused(long);
+    assert!(e.contains("frame too large"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(3), "the frame was waited for: {:?}", started.elapsed());
+    let mut most = (MAX_HELLO as u32).to_le_bytes().to_vec();
+    most.resize(4 + MAX_HELLO, 0);
+    assert!(refused(most).contains("no message of a handshake"));
+    // A message of the handshake out of its turn: named, and no more.
+    let e = refused(framed(&Msg::Greet { node: "x".repeat(50_000), nonce: vec![7; 32] }));
+    assert!(e.contains("unexpected handshake reply Greet") && e.len() < 300, "{} bytes: {:.300}", e.len(), e);
+    // Nothing whole: the node is taken to be down, as before.
+    assert!(matches!(answering(cells[..cells.len() / 2].to_vec()), Err(Introduced::Silent(_))));
+    assert!(matches!(answering(Vec::new()), Err(Introduced::Silent(_))));
+
+    // The node reached: cells in place of a greeting are refused, with
+    // the line a node that fails the handshake gets.
+    let reached = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let admitted = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        admit(&mut Wire::Plain(s), &reached, Instant::now() + HANDSHAKE_DEADLINE)
+    });
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(&opening(WIRE_VERSION)).unwrap();
+    s.write_all(&cells).unwrap();
+    let mut told = [0u8; 8];
+    s.read_exact(&mut told).unwrap();
+    match read_msg(&mut s).unwrap() {
+        Msg::Error(e) => assert!(Error::from(e).to_string().contains("peer authentication failed")),
+        other => panic!("{}", other.kind()),
+    }
+    assert!(!admitted.join().unwrap());
+}
+
+/// A message a node does not expect is named in the error, not written
+/// out in it: a message carries cells by the million (an unexpected
+/// answer of 4 MB was an error text of 213 MB).
+#[test]
+fn an_unexpected_message_is_named_not_written_out() {
+    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let cells = Msg::CellsAt { cells: vec![CellValue::Number(1.5); 100_000], positions: Vec::new() };
+    let e = serve::answer(&Weak::new(), &cluster, cells).unwrap_err().to_string();
+    assert!(e.contains("unexpected request CellsAt") && e.len() < 100, "{} bytes: {:.200}", e.len(), e);
+    // (And where an answer is read: no place writes a message out.)
+    for (file, text) in [
+        ("mod.rs", include_str!("mod.rs")),
+        ("net.rs", include_str!("net.rs")),
+        ("serve.rs", include_str!("serve.rs")),
+        ("frame.rs", include_str!("frame.rs")),
+    ] {
+        let written_out = ["{other", ":?}"].concat();
+        assert!(!text.contains(&written_out), "{file} writes a message out in an error");
+    }
+}
+
+/// What node b answers every request with, once a connection has shown
+/// the secret: node a's configuration.
+fn node_b_answering(answer: impl Fn(&Msg) -> Msg + Send + Sync + 'static) -> Arc<Cluster> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let b = Cluster::new(one_of_two("b", addr));
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(s) = s else { return };
+            let (b, answer) = (b.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let mut s = Wire::Plain(s);
+                if !admit(&mut s, &b, Instant::now() + HANDSHAKE_DEADLINE) {
+                    return;
+                }
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                while let Ok(asked) = read_msg(&mut s) {
+                    if write_msg(&mut s, &answer(&asked)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Cluster::new(one_of_two("a", addr))
+}
+
+/// What a node reads in answer to its request holds no more cells than
+/// it asked for: the values of more places than `ReadCells` named, or a
+/// page of more cells than `CubeCells` asked for, are refused by their
+/// count, before room is made for them. (A megabyte of frame was 96 MB
+/// of values or 49 MB of a page, whatever was asked for.)
+#[test]
+fn an_answer_holds_no_more_cells_than_were_asked_for() {
+    use saltydb_core::CellWrite;
+    let a = node_b_answering(|asked| match asked {
+        // (Four values and a page of four cells, whatever is asked for;
+        // any other request gets the values too.)
+        Msg::CubeCells { .. } => {
+            Msg::CellPage(vec![CellWrite { coords: vec![1, 2], value: CellValue::Number(2.5) }; 4])
+        }
+        _ => Msg::CellsAt { cells: vec![CellValue::Number(1.5); 4], positions: Vec::new() },
+    });
+    let ask = |msg: &Msg| a.call("b", msg, true, Wait::For(Duration::from_secs(5)));
+    let read = |places: usize| Msg::ReadCells {
+        db: "P".into(),
+        cube: "C".into(),
+        coords: Places::of(&vec![vec![0 as ElementId, 1]; places]).unwrap(),
+        sandbox: None,
+        catalog: 0,
+    };
+    let page = |limit: u64| Msg::CubeCells { db: "P".into(), cube: "C".into(), start: 0, limit };
+    assert_eq!((read(4).most_cells(), read(0).most_cells()), (4, 0));
+    assert_eq!((page(4).most_cells(), page(0).most_cells(), page(u64::MAX).most_cells()), (4, 1, usize::MAX));
+    assert_eq!(Msg::Ok.most_cells(), usize::MAX);
+    assert_eq!(
+        Msg::LeafCells { db: "P".into(), cube: "C".into(), under: vec![0], catalog: 0 }.most_cells(),
+        usize::MAX
+    );
+    for places in [4, 5, 1000] {
+        assert!(matches!(ask(&read(places)), Ok(Msg::CellsAt { cells, .. }) if cells.len() == 4), "{places} asked");
+    }
+    for places in [3, 1, 0] {
+        let e = ask(&read(places)).unwrap_err().to_string();
+        assert!(e.contains("more than was asked for"), "{places} asked: {e}");
+    }
+    for limit in [4, 5, 100_000] {
+        assert!(matches!(ask(&page(limit)), Ok(Msg::CellPage(cells)) if cells.len() == 4), "a page of {limit}");
+    }
+    for limit in [3, 1, 0] {
+        let e = ask(&page(limit)).unwrap_err().to_string();
+        assert!(e.contains("more than was asked for"), "a page of {limit}: {e}");
+    }
+    // A request that asks for no count of cells is answered as before,
+    // also after one that was refused (the bound is the request's own).
+    assert!(matches!(ask(&Msg::Ok), Ok(Msg::CellsAt { cells, .. }) if cells.len() == 4));
 }

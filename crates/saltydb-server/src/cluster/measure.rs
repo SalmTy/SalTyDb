@@ -47,17 +47,17 @@ fn best<T>(mut f: impl FnMut() -> T) -> (Duration, T) {
     (best, out.unwrap())
 }
 
-/// A page of a cube: with the block made where the page is read, and the
-/// cells read out of it where the page is used.
+/// A page of a cube: written a piece of its cells at a time, and read so.
 fn page_cost(what: &str, cells: &[CellWrite]) {
+    let msg = Msg::CellPage(cells.to_vec());
     let (write, frame) = best(|| {
         let mut frame = Vec::new();
-        write_frame(&mut frame, &Msg::CellPage(saltydb_core::CellBlock::of(cells)), WHOLE_FRAME).unwrap();
+        write_frame(&mut frame, &msg, WHOLE_FRAME).unwrap();
         frame
     });
     let len = frame.len() - 4;
     let (read, back) = best(|| match decode_frame::<_, Msg>(&mut &frame[4..], len, || None).unwrap() {
-        Msg::CellPage(page) => page.cells().unwrap(),
+        Msg::CellPage(page) => page,
         other => panic!("{}", other.kind()),
     });
     assert_eq!(back.len(), cells.len());

@@ -287,20 +287,40 @@ Nodes of different versions do not talk to each other: a cluster is upgraded all
 are not CBOR lists (read back a number at a time, each found by its kind: 15 to 25 ms for
 100,000) but columns inside the CBOR message: the values of cells read (`CellsAt`), the places
 asked for (`ReadCells`), leaves (`LeavesAt`), and the columns of a result (its numbers, ids,
-places, formats and offsets; its flags are one byte string). A column is a CBOR array of its
-count and then pieces of up to 500 numbers, each piece one byte string of at most 4,001 bytes:
+places, formats and offsets; its flags are one byte string). A column is a CBOR array, of a
+told length, of its count and then pieces of up to 500 numbers. The count is a byte string
+holding a variable-length integer (so that no list of numbers reads as a column, not even
+`[0]`); each piece is one byte string of at most 4,001 bytes:
 a form byte, then the numbers in the form of the fewest bytes for that piece, little-endian.
 Whole numbers (ids, offsets): 1, 2, 4 or 8 bytes each, or variable-length integers. Numbers:
 eight bytes each; or each by itself in 0, 2, 4 or 8 bytes with two bits to say which; or, for
 whole multiples of a power of ten down to 10^-10 (whole numbers, cents), the multiple as a
 variable-length integer. A form is taken only if it holds every number of the piece bit for bit
 (`-0.0`, infinities and every NaN come back as they went). The texts among the values of cells
-go beside the numbers, each with its place. A piece whose length is not what its form and its
-count take, a column of fewer or more pieces than its count, and a list where a column belongs
-are refused: the message does not decode and the connection is closed. Pieces are written and
+go beside the numbers, each with its place. A piece is read only as its writer writes it: what
+was read of it is written again and must be the same bytes, so a number in more bytes than it
+needs, a wider or another form than the smallest, a multiple the writer does not take and a NaN
+in four bytes are refused, as are a piece whose length is not what its form and its count take,
+a column of fewer or more pieces than its count or of no told length, and a list where a column
+belongs: the message does not decode and the connection is closed. Pieces are written and
 read one at a time, so a large message still goes onto the connection as it is encoded and is
-decoded as it arrives. A page of a cube's cells (cube moves) is one byte string: the block of
-cells the logs use for a write (`cell_frame`), made once where the page is read.
+decoded as it arrives. A page of a cube's cells (cube moves) is a column too: each piece is the
+frame of up to 500 cells that the logs use for a write (`cell_frame`), in the writer's form and
+no other, so a page is written and read a piece at a time and neither node holds it as bytes
+beside its cells.
+
+What CBOR itself allows is not narrowed: a tag before an item, and a byte string's length in
+more bytes than it needs, are read as the library reads them, in a column as in every other
+part of a message.
+
+**How much room an answer gets.** A column makes room as its pieces arrive, and by its count
+alone no more than a megabyte. Where the node asking knows how many cells it asked for, the
+answer is read within that: the values of more places than `ReadCells` named, or a page of more
+cells than `CubeCells` asked for, are refused by their count before room is made. The leaves
+beneath a cell and the result of a query have no count known to the node asking: they are
+bounded by the frame (1 GiB) and by what a column holds of it (a number that is nought takes two
+bits, so a megabyte of frame can be 96 MB of values; an answer that is mostly nought is that
+dense by design). Only a node that has shown the cluster's secret can send either.
 
 **Wire version.** Every connection between nodes begins with eight bytes each way, in a form no
 release changes: the mark `SDBW` and the wire version as a 32-bit number, low byte first. The

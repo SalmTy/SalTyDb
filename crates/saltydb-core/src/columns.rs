@@ -9,8 +9,12 @@
 //! held whole as bytes beside itself.
 //!
 //! ```text
-//! column  := [count, piece, piece, ...]      (a CBOR array; every piece
-//!            but the last holds PIECE numbers, the last the rest)
+//! column  := [count, piece, piece, ...]      (a CBOR array of a told
+//!            length; every piece but the last holds PIECE numbers, the
+//!            last the rest)
+//! count   := one CBOR byte string: the count as a variable-length
+//!            integer (a list of numbers begins with no string of bytes,
+//!            so no list reads as a column, not even `[0]`)
 //! piece   := one CBOR byte string: form(1) then its numbers
 //!
 //! whole numbers (ids, places, offsets), by form:
@@ -30,9 +34,20 @@
 //!
 //! Every number is read back bit for bit (`-0.0`, infinities and every
 //! NaN included): a form is taken for a piece only if it holds each of
-//! its numbers exactly. A piece whose bytes are not what its form and
-//! its count of numbers take is refused, as is a column with fewer or
-//! more pieces than its count, or one written as a list.
+//! its numbers exactly. A piece is read only as its writer writes it:
+//! what was read of it is written again, and bytes that are not the same
+//! are refused (a number in more bytes than it needs, a wider or another
+//! form than the smallest, a multiple the writer does not take, a NaN in
+//! four bytes). So are a column with fewer or more pieces than its count,
+//! one of no told length, and one written as a list.
+//!
+//! The cells of a page of a cube ([`cells`]) go the same way, each piece
+//! the frame of up to [`PIECE`] cells that the write-ahead log holds a
+//! write as: a page is written and read a piece at a time, on both nodes.
+//!
+//! What a node reads in answer to its own request holds no more than it
+//! asked for ([`at_most`]): a column that tells more is refused before
+//! room is made for it.
 //!
 //! In formats read by people (JSON) a column is a plain list.
 
@@ -40,7 +55,8 @@ use serde::de::{DeserializeSeed, Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserializer, Serialize, Serializer};
 
-use crate::ops::cell_frame::{scaled, varint_len, zigzag, MAX_SCALE, POW10};
+use crate::ops::cell_frame::{self, scaled, varint_len, zigzag, MAX_SCALE, POW10};
+use crate::ops::CellWrite;
 use crate::value::CellValue;
 
 /// Numbers a piece.
@@ -49,8 +65,42 @@ pub const PIECE: usize = 500;
 const PIECE_BYTES: usize = 1 + 8 * PIECE;
 
 /// Room made for a column before any of it is read: no more than this
-/// many numbers, whatever count it tells (the rest as they arrive).
-const ROOM: usize = 1 << 17;
+/// many bytes, whatever count it tells (the rest as it arrives). (It was
+/// a count of items: 3 MB for the values of cells, of a frame of 39
+/// bytes.)
+const ROOM: usize = 1 << 20;
+
+/// In another form than the writer's.
+const OTHER: &str = "a piece of a column in another form than its writer takes for it";
+
+thread_local! {
+    /// The most a column read on this thread may hold (`at_most`).
+    static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Runs `read` with every column it reads on this thread held to `most`
+/// items: the answer to a request for so many cells. A column that tells
+/// more is refused before room is made for it.
+pub fn at_most<R>(most: usize, read: impl FnOnce() -> R) -> R {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            MOST.with(|m| m.set(self.0));
+        }
+    }
+    let _back = Back(MOST.with(|m| m.replace(most)));
+    read()
+}
+
+/// The items room is made for before a column of `count` is read: all of
+/// them where the count is within what was asked for, else no more than
+/// [`ROOM`] bytes of them.
+fn room<T>(count: usize) -> usize {
+    if MOST.with(|m| m.get()) != usize::MAX {
+        return count;
+    }
+    count.min(ROOM / std::mem::size_of::<T>().max(1))
+}
 
 const VARINTS: u8 = 0;
 const WIDE: u8 = 8;
@@ -149,8 +199,19 @@ fn write_whole<T: Whole>(piece: &[T], buf: &mut [u8; PIECE_BYTES]) -> usize {
     at
 }
 
-/// Reads a piece of `count` whole numbers.
+/// Reads a piece of `count` whole numbers, as their writer writes them.
 fn read_whole<T: Whole>(piece: &[u8], count: usize, out: &mut Vec<T>) -> Result<(), &'static str> {
+    let from = out.len();
+    read_whole_of(piece, count, out)?;
+    let mut again = [0u8; PIECE_BYTES];
+    let len = write_whole(&out[from..], &mut again);
+    if again[..len] != *piece {
+        return Err(OTHER);
+    }
+    Ok(())
+}
+
+fn read_whole_of<T: Whole>(piece: &[u8], count: usize, out: &mut Vec<T>) -> Result<(), &'static str> {
     const LARGE: &str = "a number of a column too large for what it is";
     let (&form, body) = piece.split_first().ok_or("an empty piece of a column")?;
     match form {
@@ -316,8 +377,25 @@ fn write_numbers(piece: &[f64], buf: &mut [u8; PIECE_BYTES]) -> usize {
     at
 }
 
-/// Reads a piece of `count` numbers, each given to `push`.
+/// Reads a piece of `count` numbers (a piece's worth at most), each given
+/// to `push`: as their writer writes them.
 fn read_numbers(piece: &[u8], count: usize, mut push: impl FnMut(f64)) -> Result<(), &'static str> {
+    let mut numbers = [0.0f64; PIECE];
+    let mut at = 0;
+    read_numbers_of(piece, count, |n| {
+        numbers[at] = n;
+        at += 1;
+    })?;
+    let mut again = [0u8; PIECE_BYTES];
+    let len = write_numbers(&numbers[..count], &mut again);
+    if again[..len] != *piece {
+        return Err(OTHER);
+    }
+    numbers[..count].iter().for_each(|n| push(*n));
+    Ok(())
+}
+
+fn read_numbers_of(piece: &[u8], count: usize, mut push: impl FnMut(f64)) -> Result<(), &'static str> {
     const LENGTH: &str = "a piece of a column of another length than its numbers take";
     let (&form, body) = piece.split_first().ok_or("an empty piece of a column")?;
     match form {
@@ -383,63 +461,129 @@ fn read_numbers(piece: &[u8], count: usize, mut push: impl FnMut(f64)) -> Result
 /// Writes a column of `count` items: `fill` is given the place of a
 /// piece's first item and how many it has, and writes the piece into the
 /// buffer (the bytes it took).
-fn write_column<S: Serializer>(
+fn write_column<S: Serializer, B: AsRef<[u8]>>(
     s: S,
     count: usize,
-    mut fill: impl FnMut(usize, usize, &mut [u8; PIECE_BYTES]) -> usize,
+    buf: &mut B,
+    mut fill: impl FnMut(usize, usize, &mut B) -> usize,
 ) -> Result<S::Ok, S::Error> {
     let mut seq = s.serialize_seq(Some(1 + count.div_ceil(PIECE)))?;
-    seq.serialize_element(&(count as u64))?;
-    let mut buf = [0u8; PIECE_BYTES];
+    let (mut told, mut len) = ([0u8; 10], 0);
+    put_varint(&mut told, &mut len, count as u64);
+    seq.serialize_element(&Bytes(&told[..len]))?;
     let mut from = 0;
     while from < count {
         let items = PIECE.min(count - from);
-        let len = fill(from, items, &mut buf);
-        seq.serialize_element(&Bytes(&buf[..len]))?;
+        let len = fill(from, items, buf);
+        seq.serialize_element(&Bytes(&buf.as_ref()[..len]))?;
         from += items;
     }
     seq.end()
 }
 
-/// One piece as it is read: its bytes are given to `take` with the count
-/// of its items.
-struct Piece<'a, F>(&'a mut F, usize);
+/// A column's count as it is read: a string of bytes, the count in them
+/// as its writer writes it.
+struct Count;
 
-impl<'de, F: FnMut(&[u8], usize) -> Result<(), &'static str>> DeserializeSeed<'de> for Piece<'_, F> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+impl<'de> DeserializeSeed<'de> for Count {
+    type Value = u64;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<u64, D::Error> {
         d.deserialize_bytes(self)
     }
 }
 
-impl<'de, F: FnMut(&[u8], usize) -> Result<(), &'static str>> Visitor<'de> for Piece<'_, F> {
+impl Visitor<'_> for Count {
+    type Value = u64;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the count of a column: a string of bytes")
+    }
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<u64, E> {
+        let mut at = 0;
+        let count = get_varint(v, &mut at).map_err(E::custom)?;
+        let (mut again, mut len) = ([0u8; 10], 0);
+        put_varint(&mut again, &mut len, count);
+        if again[..len] != *v {
+            return Err(E::custom("the count of a column in another form than its writer takes for it"));
+        }
+        Ok(count)
+    }
+}
+
+/// One piece as it is read: its bytes are given to `take` with the count
+/// of its items. (`large`: a piece of any length, the cells of a page;
+/// one of numbers is four kilobytes at most and is read in place.)
+struct Piece<'a, F> {
+    take: &'a mut F,
+    items: usize,
+    large: bool,
+}
+
+impl<'de, E: std::fmt::Display, F: FnMut(&[u8], usize) -> Result<(), E>> DeserializeSeed<'de> for Piece<'_, F> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        match self.large {
+            true => d.deserialize_byte_buf(self),
+            false => d.deserialize_bytes(self),
+        }
+    }
+}
+
+impl<'de, E: std::fmt::Display, F: FnMut(&[u8], usize) -> Result<(), E>> Visitor<'de> for Piece<'_, F> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a piece of a column: a string of bytes")
     }
-    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<(), E> {
-        (self.0)(v, self.1).map_err(E::custom)
+    fn visit_bytes<X: serde::de::Error>(self, v: &[u8]) -> Result<(), X> {
+        (self.take)(v, self.items).map_err(X::custom)
+    }
+    fn visit_byte_buf<X: serde::de::Error>(self, v: Vec<u8>) -> Result<(), X> {
+        self.visit_bytes(&v)
     }
 }
 
 /// A column as it is read: `begin` is told its count, then `take` is
 /// given each piece's bytes with the count of its items.
-struct Column<B, F>(B, F);
+struct Column<B, F> {
+    begin: B,
+    take: F,
+    large: bool,
+}
 
-impl<'de, B: FnOnce(usize), F: FnMut(&[u8], usize) -> Result<(), &'static str>> Visitor<'de> for Column<B, F> {
+/// A column of numbers: its pieces read in place.
+fn column<B, F>(begin: B, take: F) -> Column<B, F> {
+    Column { begin, take, large: false }
+}
+
+impl<'de, B: FnOnce(usize), E: std::fmt::Display, F: FnMut(&[u8], usize) -> Result<(), E>> Visitor<'de>
+    for Column<B, F>
+{
     type Value = usize;
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a column: its count, then its pieces")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
-        let Column(begin, mut take) = self;
-        let count: u64 = seq.next_element()?.ok_or_else(|| A::Error::custom("a column without its count"))?;
+        let Column { begin, mut take, large } = self;
+        let count = seq.next_element_seed(Count)?.ok_or_else(|| A::Error::custom("a column without its count"))?;
         let count = usize::try_from(count).map_err(|_| A::Error::custom("a column of more than this machine holds"))?;
+        if count > MOST.with(|m| m.get()) {
+            return Err(A::Error::custom("a column of more than was asked for"));
+        }
+        // (The pieces its count takes, told before the first is read.)
+        match seq.size_hint() {
+            None => return Err(A::Error::custom("a column of no told length")),
+            Some(pieces) if pieces < count.div_ceil(PIECE) => {
+                return Err(A::Error::custom("a column of fewer pieces than its count takes"))
+            }
+            Some(pieces) if pieces > count.div_ceil(PIECE) => {
+                return Err(A::Error::custom("a column of more pieces than its count takes"))
+            }
+            Some(_) => {}
+        }
         begin(count);
         let mut read = 0;
         while read < count {
             let items = PIECE.min(count - read);
-            seq.next_element_seed(Piece(&mut take, items))?
+            seq.next_element_seed(Piece { take: &mut take, items, large })?
                 .ok_or_else(|| A::Error::custom("a column of fewer pieces than its count takes"))?;
             read += items;
         }
@@ -458,7 +602,7 @@ pub mod whole {
         if s.is_human_readable() {
             return v.serialize(s);
         }
-        write_column(s, v.len(), |from, items, buf| write_whole(&v[from..from + items], buf))
+        write_column(s, v.len(), &mut [0u8; PIECE_BYTES], |from, items, buf| write_whole(&v[from..from + items], buf))
     }
 
     pub fn deserialize<'de, T: Whole + serde::Deserialize<'de>, D: Deserializer<'de>>(
@@ -468,8 +612,8 @@ pub mod whole {
             return serde::Deserialize::deserialize(d);
         }
         let out = std::cell::RefCell::new(Vec::new());
-        d.deserialize_seq(Column(
-            |count: usize| out.borrow_mut().reserve(count.min(ROOM)),
+        d.deserialize_seq(column(
+            |count: usize| out.borrow_mut().reserve(room::<T>(count)),
             |piece: &[u8], items| read_whole(piece, items, &mut out.borrow_mut()),
         ))?;
         Ok(out.into_inner())
@@ -484,7 +628,7 @@ pub mod numbers {
         if s.is_human_readable() {
             return v.serialize(s);
         }
-        write_column(s, v.len(), |from, items, buf| write_numbers(&v[from..from + items], buf))
+        write_column(s, v.len(), &mut [0u8; PIECE_BYTES], |from, items, buf| write_numbers(&v[from..from + items], buf))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
@@ -492,8 +636,8 @@ pub mod numbers {
             return serde::Deserialize::deserialize(d);
         }
         let out = std::cell::RefCell::new(Vec::new());
-        d.deserialize_seq(Column(
-            |count: usize| out.borrow_mut().reserve(count.min(ROOM)),
+        d.deserialize_seq(column(
+            |count: usize| out.borrow_mut().reserve(room::<f64>(count)),
             |piece: &[u8], items| {
                 let mut out = out.borrow_mut();
                 read_numbers(piece, items, |n| out.push(n))
@@ -548,7 +692,7 @@ pub mod values {
 
     impl Serialize for Numbers<'_> {
         fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            write_column(s, self.0.len(), |from, items, buf| {
+            write_column(s, self.0.len(), &mut [0u8; PIECE_BYTES], |from, items, buf| {
                 // (A text's place holds nothing among the numbers.)
                 let mut piece = [0.0f64; PIECE];
                 for (n, v) in piece.iter_mut().zip(&self.0[from..from + items]) {
@@ -589,8 +733,8 @@ pub mod values {
         type Value = ();
         fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
             let out = std::cell::RefCell::new(self.0);
-            d.deserialize_seq(Column(
-                |count: usize| out.borrow_mut().reserve(count.min(ROOM)),
+            d.deserialize_seq(column(
+                |count: usize| out.borrow_mut().reserve(room::<CellValue>(count)),
                 |piece: &[u8], items| {
                     let mut out = out.borrow_mut();
                     read_numbers(piece, items, |n| out.push(CellValue::Number(n)))
@@ -658,6 +802,60 @@ pub mod values {
             return serde::Deserialize::deserialize(d);
         }
         d.deserialize_tuple(2, Pair)
+    }
+}
+
+/// The cells of a page of a cube as a column of them
+/// (`#[serde(with = "columns::cells")]`): each piece the frame of up to
+/// [`PIECE`] cells, as the writer of frames writes it and no other way.
+/// (A page went as one block of all its cells, held whole beside them on
+/// the node that sent it; before that as a list of pairs, 2.2 MB and 40 ms
+/// to read back for a hundred thousand cells.)
+pub mod cells {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &[CellWrite], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            return v.serialize(s);
+        }
+        write_column(s, v.len(), &mut Vec::new(), |from, items, buf: &mut Vec<u8>| {
+            *buf = cell_frame::encode(&v[from..from + items]);
+            buf.len()
+        })
+    }
+
+    /// The cells of a piece, put after the ones read before.
+    struct After<'a>(&'a mut Vec<CellWrite>, usize);
+
+    impl cell_frame::Cells for After<'_> {
+        fn room(&mut self, _cells: usize) {}
+        fn cell(&mut self, coords: Vec<crate::ElementId>) {
+            self.0.push(CellWrite { coords, value: CellValue::Number(0.0) });
+        }
+        fn value(&mut self, at: usize, value: CellValue) {
+            self.0[self.1 + at].value = value;
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<CellWrite>, D::Error> {
+        if d.is_human_readable() {
+            return serde::Deserialize::deserialize(d);
+        }
+        let out = std::cell::RefCell::new(Vec::new());
+        d.deserialize_seq(Column {
+            begin: |count: usize| out.borrow_mut().reserve(room::<CellWrite>(count)),
+            take: |piece: &[u8], items| {
+                let mut out = out.borrow_mut();
+                let from = out.len();
+                cell_frame::read_exact(piece, items, &mut After(&mut out, from))?;
+                match out.len() - from == items {
+                    true => Ok(()),
+                    false => Err("a piece of a page of fewer cells than it is to hold".to_string()),
+                }
+            },
+            large: true,
+        })?;
+        Ok(out.into_inner())
     }
 }
 
