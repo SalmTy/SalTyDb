@@ -309,10 +309,7 @@ fn compact_format() -> bool {
 }
 
 fn with_compact<T>(compact: bool, f: impl FnOnce() -> T) -> T {
-    let prev = COMPACT.with(|c| c.replace(compact));
-    let out = f();
-    COMPACT.with(|c| c.set(prev));
-    out
+    saltydb_core::scoped(&COMPACT, compact, f)
 }
 
 /// Whether the response being written on this thread was asked for with
@@ -322,10 +319,7 @@ pub(crate) fn plain_metadata() -> bool {
 }
 
 fn with_plain<T>(plain: bool, f: impl FnOnce() -> T) -> T {
-    let prev = PLAIN.with(|p| p.replace(plain));
-    let out = f();
-    PLAIN.with(|p| p.set(prev));
-    out
+    saltydb_core::scoped(&PLAIN, plain, f)
 }
 
 /// Runs `f` as another principal.
@@ -750,48 +744,61 @@ impl Backend for Secured<'_> {
         check_ops(&model, &self.principal, &ops)?;
         self.inner.execute(ops)
     }
-    fn executor_for_cube(&self, cube: &str) -> Option<Arc<saltydb_core::executor::ShardExecutor>> {
-        self.inner.executor_for_cube(cube)
-    }
-    fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> saltydb_core::Result<CellValue> {
-        self.inner.read_cell(model, cube, coords)
-    }
-    fn database(&self) -> Option<&Arc<Database>> {
-        self.inner.database()
-    }
-    fn sandbox(&self) -> Option<(String, String)> {
-        self.inner.sandbox()
-    }
-    fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
-        self.inner.session_subsets()
+    fn inner(&self) -> Option<&dyn Backend> {
+        Some(&*self.inner)
     }
 }
 
 /// What a request runs against: the database itself, or a transaction
 /// (for `$batch` atomicity groups).
+/// The resources served by modules of their own: which requests each
+/// takes, in the order they are asked, and its dispatcher.
+type Route = (fn(&[Segment], &str) -> bool, fn(&mut dyn Backend, &Call<'_>) -> R<Reply>);
+const ROUTES: [Route; 11] = [
+    (crate::sessions::handles, |_, c| crate::sessions::dispatch(c)),
+    (|s, _| crate::threads::handles(s), |_, c| crate::threads::dispatch(c)),
+    (|s, _| crate::debug::handles(s), crate::debug::dispatch),
+    (|s, _| crate::chore::handles(s), crate::chore::dispatch),
+    (|s, _| crate::configuration::handles(s), |db, c| crate::configuration::dispatch(&*db, c)),
+    (|s, _| crate::sandbox::handles(s), crate::sandbox::dispatch),
+    (|s, _| crate::annotations::handles(s), crate::annotations::dispatch),
+    (|s, _| crate::process::handles(s), crate::process::dispatch),
+    (|s, _| crate::contents::handles(s), crate::contents::dispatch),
+    (|s, _| crate::logs::handles(s), crate::logs::dispatch),
+    (|s, _| crate::drill::handles(s), crate::drill::dispatch),
+];
+
 pub trait Backend {
     fn model(&self) -> Arc<Model>;
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()>;
+    /// The backend this one wraps: what it does not change is asked of
+    /// that one.
+    fn inner(&self) -> Option<&dyn Backend> {
+        None
+    }
     /// Executor of the shard owning `cube` (None: run on the caller's thread,
     /// e.g. inside a transaction that holds the database's write lock).
-    fn executor_for_cube(&self, _cube: &str) -> Option<Arc<saltydb_core::executor::ShardExecutor>> {
-        None
+    fn executor_for_cube(&self, cube: &str) -> Option<Arc<saltydb_core::executor::ShardExecutor>> {
+        self.inner()?.executor_for_cube(cube)
     }
     /// Reads one cell (from another node when the cube lives there).
     fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> saltydb_core::Result<CellValue> {
-        model.read_cell(cube, coords)
+        match self.inner() {
+            Some(inner) => inner.read_cell(model, cube, coords),
+            None => model.read_cell(cube, coords),
+        }
     }
     /// The database itself, when this backend is not a transaction.
     fn database(&self) -> Option<&Arc<Database>> {
-        None
+        self.inner()?.database()
     }
     /// The sandbox the request works in, as (owner, name).
     fn sandbox(&self) -> Option<(String, String)> {
-        None
+        self.inner()?.sandbox()
     }
     /// The subsets of the request's session.
     fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
-        Vec::new()
+        self.inner().map(Backend::session_subsets).unwrap_or_default()
     }
 }
 
@@ -1069,20 +1076,13 @@ pub(crate) fn num(n: f64) -> Value {
 
 /// A time as ISO 8601 UTC to the microsecond.
 pub(crate) fn iso_us(us: u64) -> String {
-    let ms = iso_ms(us / 1000);
-    match ms.strip_suffix('Z') {
-        Some(head) => format!("{head}{:03}Z", us % 1000),
-        None => ms,
-    }
+    let iso = saltydb_core::time::utc((us / 1_000_000) as i64).iso();
+    format!("{}.{:06}Z", &iso[..iso.len() - 1], us % 1_000_000)
 }
 
 /// A time as ISO 8601 UTC to the second (`2026-11-16T17:42:16Z`).
 pub(crate) fn iso_seconds(ms: u64) -> String {
-    let full = iso_ms(ms);
-    match full.find('.') {
-        Some(i) => format!("{}Z", &full[..i]),
-        None => full,
-    }
+    saltydb_core::time::utc((ms / 1000) as i64).iso()
 }
 
 pub(crate) use saltydb_core::time::iso_ms;
@@ -1598,17 +1598,8 @@ impl Backend for InSession<'_> {
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
         self.inner.execute(ops)
     }
-    fn executor_for_cube(&self, cube: &str) -> Option<Arc<saltydb_core::executor::ShardExecutor>> {
-        self.inner.executor_for_cube(cube)
-    }
-    fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> saltydb_core::Result<CellValue> {
-        self.inner.read_cell(model, cube, coords)
-    }
-    fn database(&self) -> Option<&Arc<Database>> {
-        self.inner.database()
-    }
-    fn sandbox(&self) -> Option<(String, String)> {
-        self.inner.sandbox()
+    fn inner(&self) -> Option<&dyn Backend> {
+        Some(&*self.inner)
     }
     fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
         self.subsets.clone()
@@ -1658,8 +1649,8 @@ impl Backend for Sandboxed<'_> {
         }
         self.inner.execute(out)
     }
-    fn executor_for_cube(&self, cube: &str) -> Option<Arc<saltydb_core::executor::ShardExecutor>> {
-        self.inner.executor_for_cube(cube)
+    fn inner(&self) -> Option<&dyn Backend> {
+        Some(&*self.inner)
     }
     fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> saltydb_core::Result<CellValue> {
         // The sandbox lies over the cube's cells: where they are not here,
@@ -1675,14 +1666,8 @@ impl Backend for Sandboxed<'_> {
         }
         model.read_cell(cube, coords)
     }
-    fn database(&self) -> Option<&Arc<Database>> {
-        self.inner.database()
-    }
     fn sandbox(&self) -> Option<(String, String)> {
         Some((self.owner.clone(), self.name.clone()))
-    }
-    fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
-        self.inner.session_subsets()
     }
 }
 
@@ -1886,38 +1871,8 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
             ));
         }
     }
-    if crate::sessions::handles(&segs, req.method) {
-        return crate::sessions::dispatch(&call);
-    }
-    if crate::threads::handles(&segs) {
-        return crate::threads::dispatch(&call);
-    }
-    if crate::debug::handles(&segs) {
-        return crate::debug::dispatch(db, &call);
-    }
-    if crate::chore::handles(&segs) {
-        return crate::chore::dispatch(db, &call);
-    }
-    if crate::configuration::handles(&segs) {
-        return crate::configuration::dispatch(&*db, &call);
-    }
-    if crate::sandbox::handles(&segs) {
-        return crate::sandbox::dispatch(db, &call);
-    }
-    if crate::annotations::handles(&segs) {
-        return crate::annotations::dispatch(db, &call);
-    }
-    if crate::process::handles(&segs) {
-        return crate::process::dispatch(db, &call);
-    }
-    if crate::contents::handles(&segs) {
-        return crate::contents::dispatch(db, &call);
-    }
-    if crate::logs::handles(&segs) {
-        return crate::logs::dispatch(db, &call);
-    }
-    if crate::drill::handles(&segs) {
-        return crate::drill::dispatch(db, &call);
+    if let Some((_, route)) = ROUTES.iter().find(|(handles, _)| handles(&segs, req.method)) {
+        return route(db, &call);
     }
     let model = db.model();
     // `.../Elements('e')/$ref`: the entity's id, as on the reference server.

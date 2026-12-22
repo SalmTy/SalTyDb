@@ -21,11 +21,50 @@ use parking_lot::Mutex;
 /// connections or jobs hold stays small.
 pub(super) const UNCOUNTED: usize = 64 << 10;
 
+/// A count for each user in each database (names as keys, case ignored);
+/// a count back to 0 is let go.
+#[derive(Default)]
+pub(super) struct PerUser(HashMap<(String, String), usize>);
+
+impl PerUser {
+    /// The key of `user` in `database`.
+    pub(super) fn key(database: &str, user: &str) -> (String, String) {
+        (database.to_ascii_lowercase(), user.to_ascii_lowercase())
+    }
+
+    pub(super) fn get(&self, key: &(String, String)) -> usize {
+        self.0.get(key).copied().unwrap_or(0)
+    }
+
+    pub(super) fn set(&mut self, key: &(String, String), n: usize) {
+        match n {
+            0 => self.0.remove(key),
+            n => self.0.insert(key.clone(), n),
+        };
+    }
+
+    /// Takes `n` off the count of `key`.
+    pub(super) fn take(&mut self, key: &(String, String), n: usize) {
+        let left = self.get(key).saturating_sub(n);
+        self.set(key, left);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn total(&self) -> usize {
+        self.0.values().sum()
+    }
+}
+
 /// The bytes each user's bodies hold in each database.
 pub(super) struct BodyBudget {
     /// Most bytes one user's bodies hold together (0: no limit).
     most: usize,
-    held: Mutex<HashMap<(String, String), usize>>,
+    held: Mutex<PerUser>,
 }
 
 /// A request's share of its user's budget: given back when dropped.
@@ -41,14 +80,14 @@ impl BodyBudget {
     /// `largest` bytes (`Server.MaxRequestBytes`) always fits by itself.
     pub(super) fn new(most_mb: usize, largest: usize) -> BodyBudget {
         let most = if most_mb == 0 { 0 } else { (most_mb << 20).max(largest) };
-        BodyBudget { most, held: Mutex::new(HashMap::new()) }
+        BodyBudget { most, held: Mutex::new(PerUser::default()) }
     }
 
     /// A hold for a request of `user` in `database`, of no bytes yet.
     /// `secured`: the database has users (in one without, every request is
     /// the same administrator's and nothing is counted).
     pub(super) fn hold(self: &Arc<Self>, database: &str, user: &str, secured: bool) -> BodyHold {
-        let key = (secured && self.most > 0).then(|| (database.to_ascii_lowercase(), user.to_ascii_lowercase()));
+        let key = (secured && self.most > 0).then(|| PerUser::key(database, user));
         BodyHold { budget: self.clone(), key, bytes: 0 }
     }
 
@@ -56,12 +95,12 @@ impl BodyBudget {
     /// it is back to 0 once no request with a counted body is left).
     #[cfg(feature = "test-support")]
     pub(super) fn held_total(&self) -> usize {
-        self.held.lock().values().sum()
+        self.held.lock().total()
     }
 
     #[cfg(test)]
     pub(super) fn held_by(&self, database: &str, user: &str) -> usize {
-        self.held.lock().get(&(database.to_string(), user.to_string())).copied().unwrap_or(0)
+        self.held.lock().get(&(database.to_string(), user.to_string()))
     }
 }
 
@@ -75,11 +114,11 @@ impl BodyHold {
         }
         let more = total - self.bytes;
         let mut held = self.budget.held.lock();
-        let theirs = held.get(key).copied().unwrap_or(0);
+        let theirs = held.get(key);
         if theirs.saturating_add(more) > self.budget.most {
             return false;
         }
-        held.insert(key.clone(), theirs + more);
+        held.set(key, theirs + more);
         self.bytes = total;
         true
     }
@@ -91,13 +130,7 @@ impl Drop for BodyHold {
         if self.bytes == 0 {
             return;
         }
-        let mut held = self.budget.held.lock();
-        if let Some(theirs) = held.get_mut(&key) {
-            *theirs = theirs.saturating_sub(self.bytes);
-            if *theirs == 0 {
-                held.remove(&key);
-            }
-        }
+        self.budget.held.lock().take(&key, self.bytes);
     }
 }
 

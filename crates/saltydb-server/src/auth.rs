@@ -664,9 +664,24 @@ pub fn is_password_hash(text: &str) -> bool {
 }
 
 /// Random bytes from the system (keys, secrets, ids).
-fn random_bytes(out: &mut [u8]) {
+pub(crate) fn random_bytes(out: &mut [u8]) {
     use ring::rand::SecureRandom;
     ring::rand::SystemRandom::new().fill(out).expect("the system's random numbers");
+}
+
+/// A random id of `len` characters of `alphabet` (at most 256 of them),
+/// each equally likely, from the system's random numbers.
+pub(crate) fn random_id(len: usize, alphabet: &[u8]) -> String {
+    // (Bytes past the last whole round of the alphabet are passed over.)
+    let below = 256 - 256 % alphabet.len();
+    let mut id = String::with_capacity(len);
+    let mut bytes = [0u8; 64];
+    while id.len() < len {
+        random_bytes(&mut bytes);
+        let fair = bytes.iter().filter(|&&b| usize::from(b) < below);
+        id.extend(fair.map(|&b| char::from(alphabet[usize::from(b) % alphabet.len()])).take(len - id.len()));
+    }
+    id
 }
 
 /// An Argon2id hash of a password, with a random salt of its own.

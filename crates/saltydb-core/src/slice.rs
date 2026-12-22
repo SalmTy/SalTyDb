@@ -874,15 +874,7 @@ thread_local! {
 /// cells, tables and sums, 0.7 GB, while the next was worked out, and the
 /// last one after the query.)
 pub(crate) fn keeping_none<R>(f: impl FnOnce() -> R) -> R {
-    let before = KEEP_NONE.with(|k| k.replace(true));
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            KEEP_NONE.with(|k| k.set(self.0));
-        }
-    }
-    let _restore = Restore(before);
-    f()
+    crate::scoped(&KEEP_NONE, true, f)
 }
 
 /// One cached slice, locked while it is computed or brought up to date (so

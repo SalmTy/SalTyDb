@@ -43,45 +43,6 @@ struct Sub<'a> {
     conditions: crate::rest::Conditions,
 }
 
-/// The requests of a batch read through a tree of the whole payload, their
-/// bodies written out again: the way that says what is wrong with a batch.
-fn owned_requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'static>>, Reply> {
-    let payload: Value = serde_json::from_slice(body).map_err(crate::rest::invalid_json)?;
-    let Some(requests) = payload.get("requests").and_then(Value::as_array) else {
-        return Err(bad("A $batch request needs a 'requests' list."));
-    };
-    if requests.len() > max_requests {
-        return Err(bad(format!("$batch request contains more than {max_requests} requests")));
-    }
-    let mut subs = Vec::with_capacity(requests.len());
-    for r in requests {
-        let (Some(id), Some(method), Some(url)) = (
-            r.get("id").and_then(Value::as_str),
-            r.get("method").and_then(Value::as_str),
-            r.get("url").and_then(Value::as_str),
-        ) else {
-            return Err(bad("Each request of a $batch needs an id, a method and a url."));
-        };
-        let method = method.to_ascii_uppercase();
-        if !METHODS.contains(&method.as_str()) {
-            return Err(bad("The method of a request in a $batch is DELETE, GET, PATCH, POST or PUT."));
-        }
-        let body = match r.get("body") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::String(s)) => s.clone().into_bytes(),
-            Some(v) => serde_json::to_vec(v).unwrap_or_default(),
-        };
-        let body = Cow::Owned(body);
-        let Some((depends_on, group, conditions)) =
-            written_beside(r.get("dependsOn"), r.get("atomicityGroup"), r.get("headers"))
-        else {
-            return Err(bad("'dependsOn' is a list of request ids."));
-        };
-        subs.push(Sub { id: id.to_string(), method, url: url.to_string(), body, depends_on, group, conditions });
-    }
-    Ok(subs)
-}
-
 /// What a request of a batch says beside its method, address and body: the
 /// requests it depends on, its atomicity group and its conditions. `None`
 /// where what it depends on is no list.
@@ -111,12 +72,12 @@ fn written_beside(
 /// A request of a batch as it is written, its body the bytes it stands in.
 #[derive(serde::Deserialize)]
 struct Written<'a> {
-    #[serde(borrow)]
-    id: Cow<'a, str>,
-    #[serde(borrow)]
-    method: Cow<'a, str>,
-    #[serde(borrow)]
-    url: Cow<'a, str>,
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    method: Option<Value>,
+    #[serde(default)]
+    url: Option<Value>,
     #[serde(borrow, default)]
     body: Option<&'a serde_json::value::RawValue>,
     #[serde(default, rename = "dependsOn", deserialize_with = "present")]
@@ -129,8 +90,8 @@ struct Written<'a> {
 
 #[derive(serde::Deserialize)]
 struct WrittenBatch<'a> {
-    #[serde(borrow)]
-    requests: Vec<Written<'a>>,
+    #[serde(borrow, default)]
+    requests: Option<&'a serde_json::value::RawValue>,
 }
 
 /// (A `null` is something written: told apart from nothing.)
@@ -138,48 +99,77 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
     <Value as serde::Deserialize>::deserialize(d).map(Some)
 }
 
-/// The requests of a well-formed batch, each body the bytes it has in what
-/// was received. (The payload was read into a tree, held until the batch
-/// ended, and each body written out of it again for its request to read:
-/// a batch of cell updates held fifteen to twenty times its bytes so.)
-/// `None` for anything else: a payload that is no JSON, a request that
-/// lacks a part or has one twice, a body its request could not read. Those
-/// are read the way they were, which refuses them with the same words
-/// before any request is run.
-fn borrowed_requests(body: &[u8], max_requests: usize) -> Option<Vec<Sub<'_>>> {
-    let batch: WrittenBatch<'_> = serde_json::from_slice(body).ok()?;
-    if batch.requests.len() > max_requests {
-        return None;
+/// The requests of a batch, each body the bytes it has in what was
+/// received (a tree of the whole payload, held until the batch ended, held
+/// a batch of cell updates at fifteen to twenty times its bytes), or what
+/// refuses the batch before any request is run. A refused batch that is no
+/// JSON is answered with where it goes wrong.
+fn requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'_>>, Reply> {
+    read_requests(body, max_requests).map_err(|refused| match serde_json::from_slice::<Value>(body) {
+        Err(e) => crate::rest::invalid_json(e),
+        Ok(_) => refused,
+    })
+}
+
+/// [`requests`], refusing JSON that is not with any words. Every body is
+/// read once here and let go of, so that one its request could not read (a
+/// number past what one holds, a nesting too deep) refuses the batch; and
+/// a part a request or the batch writes twice refuses it (strict JSON).
+fn read_requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'_>>, Reply> {
+    let no_list = || bad("A $batch request needs a 'requests' list.");
+    let twice = || bad("A part of a $batch request is written twice.");
+    let needs = || bad("Each request of a $batch needs an id, a method and a url.");
+    let object = |raw: &[u8]| raw.trim_ascii_start().starts_with(b"{");
+    // (Of an object, what is no shape a part of it can have is a part
+    // written twice; anything else is no JSON, refused by `requests`.)
+    let batch: WrittenBatch<'_> = match serde_json::from_slice(body) {
+        Ok(b) if object(body) => b,
+        Err(e) if e.is_data() && object(body) => return Err(twice()),
+        _ => return Err(no_list()),
+    };
+    let listed: Vec<&serde_json::value::RawValue> = match batch.requests {
+        Some(r) if r.get().starts_with('[') => serde_json::from_str(r.get()).map_err(|_| no_list())?,
+        _ => return Err(no_list()),
+    };
+    if listed.len() > max_requests {
+        return Err(bad(format!("$batch request contains more than {max_requests} requests")));
     }
-    let mut subs = Vec::with_capacity(batch.requests.len());
-    for r in batch.requests {
-        let method = r.method.to_ascii_uppercase();
-        if !METHODS.contains(&method.as_str()) {
-            return None;
-        }
-        let body: Cow<'_, [u8]> = match r.body {
-            None => Cow::Borrowed(&[][..]),
-            Some(raw) if raw.get().starts_with('"') => {
-                Cow::Owned(serde_json::from_str::<String>(raw.get()).ok()?.into_bytes())
+    listed
+        .into_iter()
+        .map(|raw| {
+            let written: Written<'_> = match serde_json::from_str(raw.get()) {
+                Ok(w) if object(raw.get().as_bytes()) => w,
+                Err(e) if e.is_data() && object(raw.get().as_bytes()) => return Err(twice()),
+                _ => return Err(needs()),
+            };
+            let (Some(Value::String(id)), Some(Value::String(method)), Some(Value::String(url))) =
+                (written.id, written.method, written.url)
+            else {
+                return Err(needs());
+            };
+            let method = method.to_ascii_uppercase();
+            if !METHODS.contains(&method.as_str()) {
+                return Err(bad("The method of a request in a $batch is DELETE, GET, PATCH, POST or PUT."));
             }
-            Some(raw) => {
-                // (Read once here and let go of, so that a body its request
-                // could not read refuses the batch before anything is run,
-                // as it did: a number past what one holds, a nesting too
-                // deep.)
-                if raw.get() == "null" {
-                    Cow::Borrowed(&[][..])
-                } else {
-                    serde_json::from_str::<Value>(raw.get()).ok()?;
+            let body: Cow<'_, [u8]> = match written.body {
+                None => Cow::Borrowed(&[][..]),
+                Some(raw) if raw.get() == "null" => Cow::Borrowed(&[][..]),
+                Some(raw) if raw.get().starts_with('"') => Cow::Owned(
+                    serde_json::from_str::<String>(raw.get()).map_err(crate::rest::invalid_json)?.into_bytes(),
+                ),
+                Some(raw) => {
+                    serde_json::from_str::<Value>(raw.get()).map_err(crate::rest::invalid_json)?;
                     Cow::Borrowed(raw.get().as_bytes())
                 }
-            }
-        };
-        let (depends_on, group, conditions) =
-            written_beside(r.depends_on.as_ref(), r.group.as_ref(), r.headers.as_ref())?;
-        subs.push(Sub { id: r.id.into_owned(), method, url: r.url.into_owned(), body, depends_on, group, conditions });
-    }
-    Some(subs)
+            };
+            let Some((depends_on, group, conditions)) =
+                written_beside(written.depends_on.as_ref(), written.group.as_ref(), written.headers.as_ref())
+            else {
+                return Err(bad("'dependsOn' is a list of request ids."));
+            };
+            Ok(Sub { id, method, url, body, depends_on, group, conditions })
+        })
+        .collect()
 }
 
 fn bad(msg: impl Into<String>) -> Reply {
@@ -238,12 +228,9 @@ pub fn execute(
     // The requests with their bodies as they stand in what was received;
     // whatever is not plainly well formed is read the way that says what is
     // wrong with it.
-    let subs: Vec<Sub<'_>> = match borrowed_requests(body, max_requests) {
-        Some(subs) => subs,
-        None => match owned_requests(body, max_requests) {
-            Ok(subs) => subs,
-            Err(refused) => return refused,
-        },
+    let subs: Vec<Sub<'_>> = match requests(body, max_requests) {
+        Ok(subs) => subs,
+        Err(refused) => return refused,
     };
     // Requests of one atomicity group must be adjacent (OData 4.01).
     let mut closed = std::collections::HashSet::new();
@@ -276,7 +263,8 @@ pub fn execute(
         }
     }
 
-    let setting = svc.batch_readers.load(std::sync::atomic::Ordering::Relaxed).clamp(1, MAX_READERS);
+    // (Between 1 and MAX_READERS: as read at start, and as set since.)
+    let setting = svc.batch_readers.load(std::sync::atomic::Ordering::Relaxed);
     let readers = match svc.batch_parallel {
         Some(false) => 1,
         // Asked for on a server set to serial: the default number.
@@ -599,15 +587,12 @@ fn run(
     // A batch in a batch is run, as on the reference server (one level down
     // at most: deeper is refused).
     if path.trim_matches('/').eq_ignore_ascii_case("$batch") {
-        thread_local! {
-            static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
         let Some(db) = backend.database().cloned() else { return bad("$batch requests cannot be nested here") };
-        if NESTED.with(|n| n.replace(true)) {
+        let Some(reply) =
+            one_level_down(|| execute(&db, svc, Some("application/json"), &sub.body, roots, MAX_NESTED_REQUESTS))
+        else {
             return bad("$batch requests are nested one level at most");
-        }
-        let reply = execute(&db, svc, Some("application/json"), &sub.body, roots, MAX_NESTED_REQUESTS);
-        NESTED.with(|n| n.set(false));
+        };
         // (Its requests are run; its own answer is its status alone, as there.)
         let mut answer = Reply::no_content();
         answer.status = reply.status;
@@ -659,6 +644,16 @@ fn run(
         };
     }
     reply
+}
+
+/// Runs `f` as the batch in a batch on this thread: `None`, without running
+/// it, within one already.
+fn one_level_down<R>(f: impl FnOnce() -> R) -> Option<R> {
+    thread_local! {
+        static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let nested = saltydb_core::Scoped::set(&NESTED, true);
+    (!nested.before()).then(f)
 }
 
 /// `{"id", "status", "headers"?, "body"?}` as the reference server returns it;
@@ -727,6 +722,16 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
         assert_eq!((a.bytes.len(), b.bytes.len()), (6, 4));
     }
+
+    /// A batch in a batch that panics does not leave its thread taking every
+    /// later batch in a batch for a third level.
+    #[test]
+    fn a_panicking_nested_batch_does_not_stay_nested() {
+        let panicked = std::panic::catch_unwind(|| one_level_down(|| panic!("in the nested batch")));
+        assert!(panicked.is_err());
+        assert_eq!(one_level_down(|| one_level_down(|| 2)), Some(None));
+        assert_eq!(one_level_down(|| 1), Some(1));
+    }
 }
 
 #[cfg(test)]
@@ -734,8 +739,7 @@ mod intake_tests {
     use super::*;
 
     /// A well-formed batch is read with each body the bytes it has in what
-    /// was received (a string's its text), and comes to the requests the
-    /// tree of the whole payload gives.
+    /// was received (a string's its text).
     #[test]
     fn bodies_of_a_batch_are_the_bytes_received() {
         let text = concat!(
@@ -750,185 +754,86 @@ mod intake_tests {
             {"id": "5", "method": "PATCH", "url": "Cubes('c')", "body": [1, 2e3, "x"]}
         ], "other": true}"#
         );
-        let got = borrowed_requests(text.as_bytes(), 10).expect("well formed");
-        let old = owned_requests(text.as_bytes(), 10).ok().expect("well formed");
-        assert_eq!(got.len(), 5);
-        for (a, b) in got.iter().zip(&old) {
-            assert_eq!(
-                (&a.id, &a.method, &a.url, &a.depends_on, &a.group),
-                (&b.id, &b.method, &b.url, &b.depends_on, &b.group)
-            );
-            assert_eq!(
-                (&a.conditions.if_match, &a.conditions.if_none_match),
-                (&b.conditions.if_match, &b.conditions.if_none_match)
-            );
-            // What the request reads comes to the same.
-            match serde_json::from_slice::<Value>(&b.body) {
-                Ok(v) if a.id != "3" => assert_eq!(serde_json::from_slice::<Value>(&a.body).unwrap(), v),
-                _ => assert_eq!(a.body, b.body),
-            }
-        }
-        assert_eq!(got[0].method, "POST");
+        let got = requests(text.as_bytes(), 10).ok().expect("well formed");
+        let ids: Vec<_> = got.iter().map(|s| (s.id.as_str(), s.method.as_str(), s.group.as_deref())).collect();
+        assert_eq!(
+            ids,
+            [
+                ("1", "POST", Some("g")),
+                ("2", "GET", None),
+                ("3", "PUT", None),
+                ("4", "DELETE", None),
+                ("5", "PATCH", None)
+            ]
+        );
+        assert_eq!(got[1].url, "Cubes");
         assert_eq!(got[0].conditions.if_match.as_deref(), Some("*"));
+        assert_eq!(got[0].conditions.if_none_match.as_deref(), Some("x"));
+        assert!(got[1].conditions.if_match.is_none());
         assert_eq!(got[1].depends_on, ["g", "1"]);
         assert_eq!(got[2].body.as_ref(), "line \"one\"\n\u{e9}".as_bytes());
         assert!(got[3].body.is_empty() && got[1].body.is_empty());
         // As written, where written: not a copy.
         assert_eq!(got[0].body.as_ref(), br#"{ "Cells" : [ {"Tuple@odata.bind": ["a"]} ], "Value": 1.50 }"#);
+        assert_eq!(got[4].body.as_ref(), br#"[1, 2e3, "x"]"#);
         let within = |b: &[u8]| text.as_bytes().as_ptr_range().contains(&b.as_ptr());
         assert!(within(&got[0].body) && within(&got[4].body));
-        assert!(matches!(got[0].body, Cow::Borrowed(_)) && matches!(old[0].body, Cow::Owned(_)));
+        assert!(matches!(got[0].body, Cow::Borrowed(_)));
     }
 
-    /// Anything else is left to the way that says what is wrong with it,
-    /// before a request is run: a batch that is refused, and one whose
-    /// body a request could not read.
+    /// What is wrong with a refused batch is said before a request is run:
+    /// where JSON that is not goes wrong (also in a body a request could
+    /// not read), else the first part missing or wrong.
     #[test]
-    fn a_batch_not_plainly_well_formed_is_read_through_its_tree() {
+    fn a_refused_batch_says_what_is_wrong_with_it() {
         let deep = format!(
             r#"{{"requests": [{{"id": "1", "method": "POST", "url": "u", "body": {}1{}}}]}}"#,
             "[".repeat(200),
             "]".repeat(200)
         );
+        let list = "A $batch request needs a 'requests' list.";
+        let needs = "Each request of a $batch needs an id, a method and a url.";
+        let depends = "'dependsOn' is a list of request ids.";
+        let twice = "A part of a $batch request is written twice.";
         let refused = [
-            "not json",
-            r#"{"requests": [{"id": "1", "method": "GET", "url": "u"}"#,
-            r#"[1]"#,
-            r#"{"other": 1}"#,
-            r#"{"requests": {"id": "1"}}"#,
-            r#"{"requests": [{"method": "GET", "url": "u"}]}"#,
-            r#"{"requests": [{"id": 1, "method": "GET", "url": "u"}]}"#,
-            r#"{"requests": [{"id": "1", "method": "TRACE", "url": "u"}]}"#,
-            r#"{"requests": [{"id": "1", "method": "GET", "url": "u", "dependsOn": null}]}"#,
-            r#"{"requests": [{"id": "1", "method": "GET", "url": "u", "dependsOn": "1"}]}"#,
-            r#"{"requests": [{"id": "1", "method": "GET", "url": "u"}, {"id": "2", "method": "GET", "url": "u"}, {"id": "3", "method": "GET", "url": "u"}]}"#,
-            r#"{"requests": [{"id": "1", "method": "POST", "url": "u", "body": {"Value": 1e999}}]}"#,
-            deep.as_str(),
+            ("not json", "Invalid JSON: expected ident at line 1 column 2"),
+            (
+                r#"{"requests": [{"id": "1", "method": "GET", "url": "u"}"#,
+                "Invalid JSON: EOF while parsing a list at line 1 column 54",
+            ),
+            (r#"[1]"#, list),
+            (r#"{"other": 1}"#, list),
+            (r#"{"requests": {"id": "1"}}"#, list),
+            (r#"{"requests": [{"method": "GET", "url": "u"}]}"#, needs),
+            (r#"{"requests": [{"id": 1, "method": "GET", "url": "u"}]}"#, needs),
+            (r#"{"requests": [1]}"#, needs),
+            (
+                r#"{"requests": [{"id": "1", "method": "TRACE", "url": "u"}]}"#,
+                "The method of a request in a $batch is DELETE, GET, PATCH, POST or PUT.",
+            ),
+            (r#"{"requests": [{"id": "1", "method": "GET", "url": "u", "dependsOn": null}]}"#, depends),
+            (r#"{"requests": [{"id": "1", "method": "GET", "url": "u", "dependsOn": "1"}]}"#, depends),
+            (
+                r#"{"requests": [{"id": "1", "method": "GET", "url": "u"}, {"id": "2", "method": "GET", "url": "u"}, {"id": "3", "method": "GET", "url": "u"}]}"#,
+                "$batch request contains more than 2 requests",
+            ),
+            (
+                r#"{"requests": [{"id": "1", "method": "POST", "url": "u", "body": {"Value": 1e999}}]}"#,
+                "Invalid JSON: number out of range at line 1 column 79",
+            ),
+            (
+                r#"{"requests": [{"id": "1"}, {"id": "2", "method": "GET", "url": "u", "body": 1e999}]}"#,
+                "Invalid JSON: number out of range at line 1 column 81",
+            ),
+            (deep.as_str(), "Invalid JSON: recursion limit exceeded at line 1 column 189"),
+            // Strict JSON: a part written twice, of a request or the batch.
+            (r#"{"requests": [{"id": "1", "method": "GET", "url": "a", "url": "b"}]}"#, twice),
+            (r#"{"requests": [], "requests": [{"id": "2", "method": "GET", "url": "c"}]}"#, twice),
         ];
-        for text in refused {
-            assert!(borrowed_requests(text.as_bytes(), 2).is_none(), "{text}");
-            assert!(owned_requests(text.as_bytes(), 2).is_err(), "{text}");
+        for (text, said) in refused {
+            let reply = requests(text.as_bytes(), 2).err().unwrap_or_else(|| panic!("{text}"));
+            let Body::Json(v) = &reply.body else { panic!("{text}") };
+            assert_eq!((reply.status, v["error"]["message"].as_str()), (400, Some(said)), "{text}");
         }
-        // Read through its tree and run: a part written twice (the last counts).
-        let twice = r#"{"requests": [{"id": "1", "method": "GET", "url": "a", "url": "b"}], "requests": [{"id": "2", "method": "GET", "url": "c", "id": "3"}]}"#;
-        assert!(borrowed_requests(twice.as_bytes(), 2).is_none());
-        let old = owned_requests(twice.as_bytes(), 2).ok().unwrap();
-        assert_eq!((old.len(), old[0].id.as_str(), old[0].url.as_str()), (1, "3", "c"));
-    }
-}
-
-#[cfg(test)]
-mod intake_random_tests {
-    use super::*;
-
-    /// Whatever a batch's text is: where its bodies are taken as the bytes
-    /// received, the tree of the whole payload gives the same requests, and
-    /// reads the same from each body. (Texts made from a batch by random
-    /// changes: parts dropped, doubled, moved, characters put in.)
-    #[test]
-    fn bodies_taken_as_received_are_what_the_tree_gives() {
-        let seed_text = concat!(
-            r#"{"requests":[{"id":"1","method":"post","url":"Cubes('c')/"#,
-            crate::schema_alias!(),
-            r#".Update","body":{"Cells":[{"Tuple@odata.bind":["a"]}],"Value":1.50,"n":null},"headers":{"If-Match":"*"},"atomicityGroup":"g","dependsOn":[]},{"id":"2","method":"GET","url":"Cubes","dependsOn":["g","1"],"body":"te\"xté"},{"id":"3","method":"PATCH","url":"u","body":[1,-2e3,true,{"a":{"b":[]}}]},{"id":"4","method":"DELETE","url":"u","body":null}]}"#
-        );
-        let pieces = [
-            "{",
-            "}",
-            "[",
-            "]",
-            ",",
-            ":",
-            "\"",
-            "\"id\"",
-            "\"body\"",
-            "\"method\"",
-            "\"url\"",
-            "\"requests\"",
-            "\"dependsOn\"",
-            "\"atomicityGroup\"",
-            "\"headers\"",
-            "null",
-            "true",
-            "1",
-            "1e999",
-            "-0",
-            "0.5",
-            "\"GET\"",
-            "\"x\"",
-            " ",
-            "\n",
-            "\\",
-            "\\u00e9",
-            "\u{e9}",
-            "[[[[",
-            "{\"a\":1}",
-            "\"If-None-Match\"",
-        ];
-        let mut seed = 0x5EED_BA7C_4000_0001u64;
-        let mut next = |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % n.max(1) as u64) as usize
-        };
-        let (mut taken, mut refused_both, mut tree_only) = (0, 0, 0);
-        for round in 0..30_000 {
-            let mut text = seed_text.to_string();
-            for _ in 0..(round % 4) {
-                let at =
-                    |text: &str, i: usize| (0..=i.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap();
-                let (a, b) = (next(text.len() + 1), next(text.len() + 1));
-                let (a, b) = (at(&text, a.min(b)), at(&text, a.max(b)));
-                match next(4) {
-                    0 => text.insert_str(a, pieces[next(pieces.len())]),
-                    1 if b - a < 40 => text.replace_range(a..b, ""),
-                    2 if b - a < 60 => {
-                        let part = text[a..b].to_string();
-                        text.insert_str(a, &part);
-                    }
-                    _ => text.replace_range(a..at(&text, a + 1), pieces[next(pieces.len())]),
-                }
-            }
-            let old = owned_requests(text.as_bytes(), 6);
-            match (borrowed_requests(text.as_bytes(), 6), old) {
-                (Some(new), Ok(old)) => {
-                    taken += 1;
-                    assert_eq!(new.len(), old.len(), "{text}");
-                    for (a, b) in new.iter().zip(&old) {
-                        assert_eq!(
-                            (
-                                &a.id,
-                                &a.method,
-                                &a.url,
-                                &a.depends_on,
-                                &a.group,
-                                &a.conditions.if_match,
-                                &a.conditions.if_none_match
-                            ),
-                            (
-                                &b.id,
-                                &b.method,
-                                &b.url,
-                                &b.depends_on,
-                                &b.group,
-                                &b.conditions.if_match,
-                                &b.conditions.if_none_match
-                            ),
-                            "{text}"
-                        );
-                        match (serde_json::from_slice::<Value>(&a.body), serde_json::from_slice::<Value>(&b.body)) {
-                            (Ok(x), Ok(y)) => assert_eq!(x, y, "{text}"),
-                            _ => assert_eq!(a.body, b.body, "{text}"),
-                        }
-                    }
-                }
-                (Some(_), Err(_)) => panic!("taken as received what the tree refuses: {text}"),
-                (None, Ok(_)) => tree_only += 1,
-                (None, Err(_)) => refused_both += 1,
-            }
-        }
-        // (Each way was gone often: the test looks at what it says it does.)
-        assert!(taken > 3_000 && refused_both > 3_000 && tree_only > 0, "{taken} {refused_both} {tree_only}");
     }
 }

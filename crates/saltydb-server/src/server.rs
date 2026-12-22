@@ -9,8 +9,7 @@
 //!   `DELETE _async('<id>')` discards a result (later reads get `410 Gone`).
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -89,32 +88,50 @@ fn follow_databases(registry: &Registry, server: &crate::config::ServerConfig) {
         STATEMENT_SETS_BYTES.store(fixed(statements_mb).unwrap_or(statements), Relaxed);
         KEPT_LEAVES_BYTES.store(rule_leaf_bytes(leaves_mb, stored, cache_memory), Relaxed);
     };
-    let databases: Vec<std::sync::Weak<Database>> = registry.databases().map(Arc::downgrade).collect();
+    let databases = weak_databases(registry);
     let stored = move || -> Option<usize> {
-        let live: Vec<Arc<Database>> = databases.iter().filter_map(std::sync::Weak::upgrade).collect();
-        (!live.is_empty()).then(|| {
-            live.iter()
-                .flat_map(|db| db.model().cubes().cloned().collect::<Vec<_>>())
+        let cubes = live_cubes(&databases)?;
+        Some(
+            cubes
+                .iter()
                 .map(|c| {
                     let (numbers, texts) = c.stored_cells();
                     numbers + texts
                 })
-                .sum()
-        })
+                .sum(),
+        )
     };
     apply(stored().unwrap_or(0));
     if sets_mb.is_some() && statements_mb.is_some() && leaves_mb.is_some() {
         return;
     }
-    let started = std::thread::Builder::new().name("saltydb-rule-budgets".into()).spawn(move || loop {
-        std::thread::sleep(BUDGETS_EVERY);
-        match stored() {
-            Some(n) => apply(n),
-            None => return,
+    every("saltydb-rule-budgets", BUDGETS_EVERY, "follow the databases with the rule engine's budgets", move || {
+        stored().map(apply).is_some()
+    });
+}
+
+/// The server's databases, held so that they can close.
+fn weak_databases(registry: &Registry) -> Vec<std::sync::Weak<Database>> {
+    registry.databases().map(Arc::downgrade).collect()
+}
+
+/// The cubes of `databases` while any of them is open.
+fn live_cubes(databases: &[std::sync::Weak<Database>]) -> Option<Vec<Arc<saltydb_core::Cube>>> {
+    let live: Vec<Arc<Database>> = databases.iter().filter_map(std::sync::Weak::upgrade).collect();
+    (!live.is_empty()).then(|| live.iter().flat_map(|db| db.model().cubes().cloned().collect::<Vec<_>>()).collect())
+}
+
+/// Runs `step` on a thread of its own every `period`, until it gives
+/// false; `what` it does is said in the warning when there is no thread.
+fn every(name: &str, period: Duration, what: &str, mut step: impl FnMut() -> bool + Send + 'static) {
+    let started = std::thread::Builder::new().name(name.into()).spawn(move || loop {
+        std::thread::sleep(period);
+        if !step() {
+            return;
         }
     });
     if let Err(e) = started {
-        tracing::warn!(error = %e, "no thread to follow the databases with the rule engine's budgets");
+        tracing::warn!(error = %e, "no thread to {what}");
     }
 }
 
@@ -149,21 +166,15 @@ fn keep_caches_within(registry: &Registry, budget: usize) {
     if budget == 0 {
         return;
     }
-    let databases: Vec<std::sync::Weak<Database>> = registry.databases().map(Arc::downgrade).collect();
-    let started = std::thread::Builder::new().name("saltydb-caches".into()).spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(2));
+    let databases = weak_databases(registry);
+    every("saltydb-caches", Duration::from_secs(2), "keep the caches within Server.CacheMemoryMb", move || {
         let now = saltydb_core::cube::tick_caches();
-        let live: Vec<Arc<Database>> = databases.iter().filter_map(std::sync::Weak::upgrade).collect();
-        if live.is_empty() {
-            return;
-        }
-        let cubes: Vec<Arc<saltydb_core::Cube>> =
-            live.iter().flat_map(|db| db.model().cubes().cloned().collect::<Vec<_>>()).collect();
+        let Some(cubes) = live_cubes(&databases) else { return false };
         let held: Vec<(u64, usize, Duration)> =
             cubes.iter().map(|c| (c.kept_used(), c.kept_bytes(), c.kept_cost())).collect();
         let mut total: usize = held.iter().map(|(_, b, _)| b).sum();
         if total <= budget {
-            continue;
+            return true;
         }
         let target = budget / 10 * 9;
         let mut dropped = 0;
@@ -176,10 +187,8 @@ fn keep_caches_within(registry: &Registry, budget: usize) {
             dropped += 1;
         }
         tracing::debug!(cubes = dropped, held_mb = total >> 20, "caches past Server.CacheMemoryMb let go");
+        true
     });
-    if let Err(e) = started {
-        tracing::warn!(error = %e, "no thread to keep the caches within Server.CacheMemoryMb");
-    }
 }
 
 pub struct Registry {
@@ -628,7 +637,7 @@ impl Work {
         // (One user's requests beyond their share wait here, before they
         // take a core or memory.)
         let users = self.registry.users.clone();
-        let secured = crate::config::security(&self.hosted.db).mode != crate::config::SecurityMode::None;
+        let secured = crate::config::secured(&self.hosted.db);
         let _turn = secured.then(|| users.enter(self.hosted.db.name(), &self.identity.user));
         // (What one user's queries hold together is bounded too: the
         // token, which every thread of the request takes, says whose.)
@@ -733,14 +742,26 @@ async fn handle(state: State<Arc<Registry>>, req: Request<AxumBody>) -> Response
 }
 
 async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<AxumBody>) -> Response<AxumBody> {
-    let started = Instant::now();
     let method = req.method().as_str().to_string();
     let raw_path = req.uri().path().to_string();
+    let mut access = Access { started: Instant::now(), user: String::new(), client: None };
+    let response = respond(&registry, req, &method, &raw_path, &mut access).await;
+    log_response(response, &method, &raw_path, &access)
+}
+
+/// The response to a request; `access` is told who asked.
+async fn respond(
+    registry: &Arc<Registry>,
+    req: Request<AxumBody>,
+    method: &str,
+    raw_path: &str,
+    access: &mut Access,
+) -> Response<AxumBody> {
     let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
     let peer = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>().map(|c| c.0 .0.ip());
     let peer = peer.map(|p| client_address(p, &headers, &registry.trusted_proxies));
-    let mut access = Access { started, user: String::new(), client: peer };
+    access.client = peer;
     let coding = if registry.compress_responses { response_coding(&headers, registry.brotli_quality) } else { None };
     // The sandbox header names the sandbox as `!sandbox=<name>` does.
     let query = match headers.get(crate::compat::SANDBOX_HEADER).and_then(|v| v.to_str().ok()) {
@@ -761,13 +782,13 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
     // name (a browser sends the visitor's session, or reaches a server
     // without security at all, with whatever a page asks it to send).
     let body = req.into_body();
-    if cross_site(&method, &headers, &registry.allowed_origins) {
+    if cross_site(method, &headers, &registry.allowed_origins) {
         let refused = Reply::error(403, "278", "A request from a page of another site (its Origin) is refused.");
-        return log_response(discarding(body, response_of(refused)).await, &method, &raw_path, &access);
+        return discarding(body, response_of(refused)).await;
     }
-    let response = match percent_decode(&raw_path) {
+    match percent_decode(raw_path) {
         Err(e) => discarding(body, response_of(Reply::error(400, "278", e.to_string()))).await,
-        Ok(path) => match route(&registry, &path) {
+        Ok(path) => match route(registry, &path) {
             None => {
                 let missing = Reply::error(404, "278", format!("No database or resource at '{raw_path}'."));
                 discarding(body, response_of(missing)).await
@@ -778,40 +799,33 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 // it is thrown away as it is read, see `discarding`).
                 let (identity, new_session) = match authenticate(hosted, &headers, peer).await {
                     crate::auth::Outcome::Allowed { identity, new_session } => (identity, new_session),
-                    crate::auth::Outcome::Denied(reply) => {
-                        return log_response(discarding(body, response_of(reply)).await, &method, &raw_path, &access)
-                    }
+                    crate::auth::Outcome::Denied(reply) => return discarding(body, response_of(reply)).await,
                 };
                 // A document's content goes to a file as it arrives (not
                 // held in memory, not bound by `MaxRequestBytes`).
                 // (The body counts against what its user's bodies may hold
                 // together as it arrives, and until its request has ended.)
                 access.user.clone_from(&identity.user);
-                let secured = crate::config::security(&hosted.db).mode != crate::config::SecurityMode::None;
+                let secured = crate::config::secured(&hosted.db);
                 let mut held = registry.bodies.hold(hosted.db.name(), &identity.user, secured);
-                let (body, upload) = match crate::contents::prepare_upload(&hosted.db, &identity, &method, resource) {
+                let (body, upload) = match crate::contents::prepare_upload(&hosted.db, &identity, method, resource) {
                     Some(Err(reply)) => {
                         if reply.denied {
-                            crate::auth::audit_refusal(&hosted.db, &identity.user, method.as_str(), resource);
+                            crate::auth::audit_refusal(&hosted.db, &identity.user, method, resource);
                         }
-                        return log_response(discarding(body, response_of(reply)).await, &method, &raw_path, &access);
+                        return discarding(body, response_of(reply)).await;
                     }
                     Some(Ok(file)) => {
                         let upload = Upload(file);
                         if let Err(e) = receive_into(body, &upload.0, registry.body_idle).await {
                             if e.kind() == std::io::ErrorKind::TimedOut {
-                                return log_response(closing(response_of(stalled())), &method, &raw_path, &access);
+                                return closing(response_of(stalled()));
                             }
-                            return log_response(
-                                closing(response_of(Reply::error(
-                                    500,
-                                    "500",
-                                    format!("the upload could not be received: {e}"),
-                                ))),
-                                &method,
-                                &raw_path,
-                                &access,
-                            );
+                            return closing(response_of(Reply::error(
+                                500,
+                                "500",
+                                format!("the upload could not be received: {e}"),
+                            )));
                         }
                         (axum::body::Bytes::new(), Some(upload))
                     }
@@ -821,35 +835,23 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         Ok(b) => (b, None),
                         Err(Receive::OverBudget) => {
                             // (The rest of the body is not read: see `closing`.)
-                            return log_response(
-                                closing(response_of(Reply::error(
+                            return closing(response_of(Reply::error(
                                     503,
                                     "278",
                                     "The bodies of this user's requests that wait or run hold as much memory as they may together (Server.UserRequestBodiesMemoryMb): send it again when some have ended.",
-                                ))),
-                                &method,
-                                &raw_path,
-                                &access,
-                            );
+                                )));
                         }
-                        Err(Receive::Stalled) => {
-                            return log_response(closing(response_of(stalled())), &method, &raw_path, &access)
-                        }
+                        Err(Receive::Stalled) => return closing(response_of(stalled())),
                         Err(Receive::TooLarge) => {
                             // (The rest of the body is not read: see `closing`.)
-                            return log_response(
-                                closing(response_of(Reply::error(413, "278", "Request body too large."))),
-                                &method,
-                                &raw_path,
-                                &access,
-                            );
+                            return closing(response_of(Reply::error(413, "278", "Request body too large.")));
                         }
                     },
                 };
                 let session = new_session.clone().or_else(|| crate::auth::session_id(&headers));
                 let mut response = if let Some(id) = async_id(resource) {
                     let asker = Asker { user: &identity.user, principal: principal_of(&hosted.db, &identity.user) };
-                    hosted.jobs.respond(&method, &id, &raw_path, json_accepted(&headers), &asker, coding)
+                    hosted.jobs.respond(method, &id, raw_path, json_accepted(&headers), &asker, coding)
                 } else {
                     // (The slashes of the address as sent, after `api/v1`:
                     // a client resolves the `Location` of a job by those,
@@ -859,7 +861,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                     let work = Work {
                         hosted: hosted.clone(),
                         registry: registry.clone(),
-                        method: method.clone(),
+                        method: method.to_string(),
                         resource: resource.to_string(),
                         query,
                         content_type: headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(String::from),
@@ -917,8 +919,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 response
             }
         },
-    };
-    log_response(response, &method, &raw_path, &access)
+    }
 }
 
 /// A request body received into a file, removed when the request is done
@@ -1096,7 +1097,7 @@ async fn authenticate(
     headers: &HeaderMap,
     peer: Option<std::net::IpAddr>,
 ) -> crate::auth::Outcome {
-    let open = crate::config::security(&hosted.db).mode == crate::config::SecurityMode::None;
+    let open = !crate::config::secured(&hosted.db);
     if open || !headers.contains_key(header::AUTHORIZATION) {
         return crate::auth::authenticate(&hosted.db, &hosted.sessions, &hosted.jwks, headers, peer);
     }
@@ -1305,12 +1306,7 @@ fn fetched(mut resp: Response<AxumBody>) -> Response<AxumBody> {
 
 /// A response without a body, as the asynchronous-request resources give.
 fn empty_response(status: StatusCode) -> Response<AxumBody> {
-    let mut resp = Response::new(AxumBody::empty());
-    *resp.status_mut() = status;
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    h.insert("OData-Version", HeaderValue::from_static("4.0"));
-    resp
+    headed(AxumBody::empty(), status, Some("text/plain"), None, &[])
 }
 
 fn response_of(reply: Reply) -> Response<AxumBody> {
@@ -1336,6 +1332,16 @@ impl Coding {
 
 /// Brotli's window (2^22 bytes, its default).
 const BROTLI_WINDOW: u32 = 22;
+
+/// A gzip compressor into `w`, as every response is compressed.
+fn gzip<W: std::io::Write>(w: W) -> flate2::write::GzEncoder<W> {
+    flate2::write::GzEncoder::new(w, flate2::Compression::fast())
+}
+
+/// A brotli compressor into `w` at `quality`.
+fn brotli<W: std::io::Write>(w: W, quality: u32) -> brotli::CompressorWriter<W> {
+    brotli::CompressorWriter::new(w, 1 << 16, quality, BROTLI_WINDOW)
+}
 
 /// The coding the client takes (`Accept-Encoding`): brotli where it is
 /// weighted at least as high as gzip, else gzip; `*` stands for both; a
@@ -1444,12 +1450,11 @@ fn response_from(
                 let w = ChannelWriter { tx: tx.clone(), buf: Vec::with_capacity(1 << 16) };
                 let result = match coding {
                     Some(Coding::Gzip) => {
-                        let mut z = Beside::new(Gzip(flate2::write::GzEncoder::new(w, flate2::Compression::fast())));
+                        let mut z = Beside::new(Gzip(gzip(w)));
                         buffered(&mut z, |b| f(b)).and_then(|()| z.end())
                     }
                     Some(Coding::Brotli(quality)) => {
-                        let mut z =
-                            Beside::new(Brotli(brotli::CompressorWriter::new(w, 1 << 16, quality, BROTLI_WINDOW)));
+                        let mut z = Beside::new(Brotli(brotli(w, quality)));
                         buffered(&mut z, |b| f(b)).and_then(|()| z.end())
                     }
                     None => {
@@ -1717,13 +1722,12 @@ fn pack_with(
     use std::io::Write;
     match coding {
         Coding::Gzip => {
-            let mut z = Counted { inner: flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()), n: 0 };
+            let mut z = Counted { inner: gzip(Vec::new()), n: 0 };
             buffered(&mut z, write).ok()?;
             Some((z.n, z.inner.finish().ok()?))
         }
         Coding::Brotli(quality) => {
-            let mut z =
-                Counted { inner: brotli::CompressorWriter::new(Vec::new(), 1 << 16, quality, BROTLI_WINDOW), n: 0 };
+            let mut z = Counted { inner: brotli(Vec::new(), quality), n: 0 };
             buffered(&mut z, write).ok()?;
             z.flush().ok()?;
             Some((z.n, z.inner.into_inner()))
@@ -1863,7 +1867,7 @@ fn release_oldest(jobs: &mut HashMap<String, Job>, memory: usize) {
 /// their results need).
 pub(crate) struct UserLines {
     most: usize,
-    running: Mutex<HashMap<(String, String), usize>>,
+    running: Mutex<bodies::PerUser>,
     ended: parking_lot::Condvar,
 }
 
@@ -1875,20 +1879,20 @@ pub(crate) struct Turn<'a> {
 
 impl UserLines {
     fn new(most: usize) -> UserLines {
-        UserLines { most, running: Mutex::new(HashMap::new()), ended: parking_lot::Condvar::new() }
+        UserLines { most, running: Mutex::default(), ended: parking_lot::Condvar::new() }
     }
 
     pub(crate) fn enter(&self, database: &str, user: &str) -> Turn<'_> {
         if self.most == 0 {
             return Turn { lines: self, key: None };
         }
-        let key = (database.to_ascii_lowercase(), user.to_ascii_lowercase());
+        let key = bodies::PerUser::key(database, user);
         let mut running = self.running.lock();
         loop {
-            let n = running.get(&key).copied().unwrap_or(0);
+            let n = running.get(&key);
             // (A cancelled request goes on, to end at its first check.)
             if n < self.most || saltydb_core::cancel::check().is_err() {
-                running.insert(key.clone(), n + 1);
+                running.set(&key, n + 1);
                 return Turn { lines: self, key: Some(key) };
             }
             self.ended.wait_for(&mut running, Duration::from_millis(200));
@@ -1899,14 +1903,7 @@ impl UserLines {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let Some(key) = self.key.take() else { return };
-        let mut running = self.lines.running.lock();
-        if let Some(n) = running.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 {
-                running.remove(&key);
-            }
-        }
-        drop(running);
+        self.lines.running.lock().take(&key, 1);
         self.lines.ended.notify_all();
     }
 }
@@ -1953,8 +1950,6 @@ struct AsyncJobs {
     max: usize,
     /// Most bytes the finished results hold together (0: no limit).
     memory: usize,
-    counter: AtomicU64,
-    seed: std::collections::hash_map::RandomState,
 }
 
 impl AsyncJobs {
@@ -1964,29 +1959,11 @@ impl AsyncJobs {
     }
 
     fn new(retention: Duration, max: usize, memory: usize) -> Self {
-        AsyncJobs {
-            jobs: Arc::new(Mutex::new(HashMap::new())),
-            retention,
-            max,
-            memory,
-            counter: AtomicU64::new(0),
-            seed: std::collections::hash_map::RandomState::new(),
-        }
+        AsyncJobs { jobs: Arc::new(Mutex::new(HashMap::new())), retention, max, memory }
     }
 
     fn new_id(&self) -> String {
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let nanos =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let mut out = String::with_capacity(32);
-        for salt in [0x5a17_u64, 0x7db1] {
-            let mut h = self.seed.build_hasher();
-            h.write_u64(salt);
-            h.write_u64(n);
-            h.write_u128(nanos);
-            out.push_str(&format!("{:016x}", h.finish()));
-        }
-        out
+        crate::auth::random_id(32, b"0123456789abcdef")
     }
 
     /// Starts `work` as a job; `depth`: the slashes of the address it was

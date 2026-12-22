@@ -33,17 +33,8 @@ pub fn with_router<R>(router: &dyn CellRouter, f: impl FnOnce() -> R) -> R {
     // thread-local; it is dereferenced in `routed` alone, while `router`
     // is borrowed here (the previous value is restored before returning).
     let ptr: *const (dyn CellRouter + 'static) = unsafe { std::mem::transmute(router as *const dyn CellRouter) };
-    let prev = ROUTER.with(|r| r.replace(Some(ptr)));
-    let checked = CHECKED_HERE.with(|c| c.replace(false));
-    struct Restore(Option<*const (dyn CellRouter + 'static)>, bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ROUTER.with(|r| r.set(self.0));
-            CHECKED_HERE.with(|c| c.set(self.1));
-        }
-    }
-    let _restore = Restore(prev, checked);
-    f()
+    let _router = crate::Scoped::set(&ROUTER, Some(ptr));
+    crate::scoped(&CHECKED_HERE, false, f)
 }
 
 /// Where a thread's work stands to the router that serves `DB()`.
@@ -84,15 +75,7 @@ pub(crate) fn hop_from_here() -> Hop {
 
 /// Runs `f` as work handed over with `hop`.
 pub(crate) fn hopped<R>(hop: Hop, f: impl FnOnce() -> R) -> R {
-    let prev = HOP.with(|h| h.replace(hop));
-    struct Restore(Hop);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            HOP.with(|h| h.set(self.0));
-        }
-    }
-    let _restore = Restore(prev);
-    f()
+    crate::scoped(&HOP, hop, f)
 }
 
 /// Whether this thread reads another cube without knowing where it is:

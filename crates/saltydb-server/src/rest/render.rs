@@ -384,7 +384,7 @@ pub(super) fn member_attributes(mem: &saltydb_core::mdx::AxisMember) -> Value {
             // (A listed attribute the element has no value for is there
             // as null.)
             for a in only.iter() {
-                out.insert(a.clone(), element_attribute_value(&mem.dimension, e, a));
+                out.insert(a.clone(), element_attribute(&mem.dimension, e, a).unwrap_or(Value::Null));
             }
             Value::Object(out)
         }

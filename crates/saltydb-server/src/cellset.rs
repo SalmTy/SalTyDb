@@ -6,7 +6,6 @@
 //! until deleted or until they expire.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -496,8 +495,7 @@ pub struct CellsetStore {
     max: usize,
     /// Most bytes the stored cellsets take together (0: no limit).
     max_bytes: usize,
-    counter: AtomicU64,
-    seed: std::collections::hash_map::RandomState,
+
     /// When the store was made, and when the cellsets kept past their time
     /// were last let go (milliseconds after that): see `insert`.
     born: Instant,
@@ -507,7 +505,8 @@ pub struct CellsetStore {
 /// The cellsets kept past their time are let go at most this often.
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
-const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+/// The characters of a cellset's or an annotation's id.
+pub(crate) const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 impl CellsetStore {
     pub fn new(retention: Duration, max: usize, max_bytes: usize) -> Self {
@@ -516,28 +515,14 @@ impl CellsetStore {
             retention,
             max,
             max_bytes,
-            counter: AtomicU64::new(0),
-            seed: std::collections::hash_map::RandomState::new(),
+
             born: Instant::now(),
             swept: AtomicU64::new(0),
         }
     }
 
     fn new_id(&self) -> String {
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let mut h = self.seed.build_hasher();
-        h.write_u64(n);
-        h.write_u128(
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
-        );
-        let mut x = h.finish() as u128 | ((n as u128) << 64);
-        (0..16)
-            .map(|_| {
-                let c = ALPHABET[(x % ALPHABET.len() as u128) as usize] as char;
-                x /= ALPHABET.len() as u128;
-                c
-            })
-            .collect()
+        crate::auth::random_id(16, ALPHABET)
     }
 
     /// Stores a result and returns it with its new id.

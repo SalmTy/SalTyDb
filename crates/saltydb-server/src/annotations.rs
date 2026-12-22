@@ -8,7 +8,6 @@
 //! are kept as the client sent them (the entity is open).
 
 use saltydb_core::name::names_equal;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -50,20 +49,8 @@ fn time(ms: u64) -> String {
 
 /// An id no annotation has yet.
 fn new_id(model: &Model) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let seed = std::collections::hash_map::RandomState::new();
     loop {
-        let mut id = String::with_capacity(20);
-        for salt in 0..2u64 {
-            let mut h = seed.build_hasher();
-            h.write_u64(salt);
-            h.write_u64(crate::rest::now_ms());
-            let mut x = h.finish();
-            for _ in 0..10 {
-                id.push(char::from(ALPHABET[(x % ALPHABET.len() as u64) as usize]));
-                x /= ALPHABET.len() as u64;
-            }
-        }
+        let id = crate::auth::random_id(20, crate::cellset::ALPHABET);
         if model.annotations().get(&id).is_none() {
             return id;
         }

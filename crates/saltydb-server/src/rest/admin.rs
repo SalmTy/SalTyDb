@@ -129,12 +129,7 @@ pub(super) fn forget_user(db: &mut dyn Backend, svc: &Services, body: &Value) ->
     if database.model().user(name).is_some() {
         return Err(bad_request(format!("'{name}' is a user: delete the user first")));
     }
-    let stand_in = {
-        use ring::rand::SecureRandom;
-        let mut bytes = [0u8; 5];
-        ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| bad_request("no random numbers"))?;
-        format!("erased-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
-    };
+    let stand_in = format!("erased-{}", crate::auth::random_id(10, b"0123456789abcdef"));
     let key = NameKey::new(name);
     let is = |n: &str| NameKey::new(n) == key;
     let mut annotations = 0;

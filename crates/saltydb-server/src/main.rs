@@ -45,6 +45,7 @@ configuration (or SALTYDB_SECRET_KEY_FILE) names, for a configuration value;\n\
 
 use saltydb_server::STOP;
 
+#[derive(Default)]
 struct Args {
     config: Option<PathBuf>,
     service: bool,
@@ -66,24 +67,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
-    let mut parsed = Args {
-        config: std::env::var_os("SALTYDB_CONFIG").map(PathBuf::from),
-        service: false,
-        test_report: false,
-        hash_password: false,
-        verify_audit_log: None,
-        verify_backup: None,
-        issue_node_certificate: None,
-        ca: None,
-        out: None,
-        new_secret_key: None,
-        protect: false,
-        protect_secret_key: None,
-        keyring_add: None,
-        persistent: false,
-        seal: false,
-        seal_file: None,
-    };
+    let mut parsed = Args { config: std::env::var_os("SALTYDB_CONFIG").map(PathBuf::from), ..Args::default() };
     while let Some(a) = args.next() {
         match a.as_str() {
             "-c" | "--config" => parsed.config = Some(args.next().ok_or("--config needs a path")?.into()),
@@ -254,56 +238,51 @@ fn init_logging(cfg: &Config) -> Result<tracing_appender::non_blocking::WorkerGu
     Ok(guard)
 }
 
-fn main() {
-    let args = match parse_args() {
-        Ok(a) => a,
+/// Prints what a command made, or its error and ends the program with 1.
+fn finish(result: Result<String, String>) {
+    match result {
+        Ok(said) => println!("{said}"),
         Err(e) => {
             eprintln!("saltydb: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => return finish(Err(e)),
     };
     if let Some(node) = args.issue_node_certificate {
         let ca = args.ca.unwrap_or_else(|| PathBuf::from("cluster-ca"));
         let out = args.out.unwrap_or_else(|| PathBuf::from(&node));
-        match saltydb_server::peer_wire::issue_node_certificate(&node, &ca, &out) {
-            Ok(()) => println!(
+        return finish(saltydb_server::peer_wire::issue_node_certificate(&node, &ca, &out).map(|()| {
+            format!(
                 "saltydb: the certificate of node '{node}' is in {} (node.pem, node.key, ca.pem); the authority is in {}",
                 out.display(),
                 ca.display()
-            ),
-            Err(e) => {
-                eprintln!("saltydb: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+            )
+        }));
     }
     if let Some(path) = args.verify_backup {
-        match saltydb_core::database::verify_backup(&path) {
-            Ok(r) => println!(
+        return finish(saltydb_core::database::verify_backup(&path).map_err(|e| e.to_string()).map(|r| {
+            format!(
                 "saltydb: the backup {} is whole (position {}, {} files, {} bytes)",
                 path.display(),
                 r.lsn,
                 r.files,
                 r.bytes
-            ),
-            Err(e) => {
-                eprintln!("saltydb: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+            )
+        }));
     }
     if let Some(path) = args.verify_audit_log {
         let path = if path.is_dir() { path.join(saltydb_core::audit::FILE) } else { path };
-        match saltydb_core::audit::verify(&path) {
-            Ok(n) => println!("saltydb: the audit log {} is whole ({n} entries)", path.display()),
-            Err(e) => {
-                eprintln!("saltydb: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+        return finish(
+            saltydb_core::audit::verify(&path)
+                .map_err(|e| e.to_string())
+                .map(|n| format!("saltydb: the audit log {} is whole ({n} entries)", path.display())),
+        );
     }
     if let Some(file) = args.new_secret_key {
         let made = (|| -> Result<(), String> {
@@ -317,21 +296,16 @@ fn main() {
             saltydb_core::secrets::write_private(&file, &text)
                 .map_err(|e| format!("cannot write {}: {e}", file.display()))
         })();
-        match made {
-            Ok(()) if args.protect => println!(
+        return finish(made.map(|()| match args.protect {
+            true => format!(
                 "saltydb: a new secret key is in {} (protected by the system for this machine): name it in Server.SecretKeyFile and keep it apart from the data and its backups. It opens on this machine only: should the machine be lost, what was sealed with it is entered again (for a key to keep a copy of, or to share between the nodes of a cluster, make a portable one and --protect-secret-key a copy of it on each machine)",
                 file.display()
             ),
-            Ok(()) => println!(
+            false => format!(
                 "saltydb: a new secret key is in {}: name it in Server.SecretKeyFile, keep it apart from the data and its backups, and keep a copy of it where only you can read it (without it nothing sealed with it opens)",
                 file.display()
             ),
-            Err(e) => {
-                eprintln!("saltydb: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+        }));
     }
     if let Some((from, description)) = args.keyring_add {
         let added = (|| -> Result<(), String> {
@@ -346,17 +320,12 @@ fn main() {
             };
             saltydb_core::secrets::add_to_keyring(&description, &key, args.persistent).map_err(|e| e.to_string())
         })();
-        match added {
-            Ok(()) => println!(
+        return finish(added.map(|()| {
+            format!(
                 "saltydb: the secret key is in the {} keyring as '{description}': name it in Server.SecretKeyring (it is gone at the next boot: put it there at each start)",
                 if args.persistent { "user's persistent" } else { "user's" }
-            ),
-            Err(e) => {
-                eprintln!("saltydb: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+            )
+        }));
     }
     if let Some((from, to)) = args.protect_secret_key {
         let made = (|| -> Result<(), String> {
@@ -367,21 +336,16 @@ fn main() {
             let text = saltydb_core::secrets::key_text(&key, true).map_err(|e| e.to_string())?;
             saltydb_core::secrets::write_private(&to, &text).map_err(|e| format!("cannot write {}: {e}", to.display()))
         })();
-        match made {
-            Ok(()) => println!(
+        return finish(made.map(|()| {
+            format!(
                 "saltydb: the key of {} is in {}, protected by the system for this machine: name it in Server.SecretKeyFile here, and keep the portable key apart",
                 from.display(),
                 to.display()
-            ),
-            Err(e) => {
-                eprintln!("saltydb: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+            )
+        }));
     }
     if args.seal || args.seal_file.is_some() {
-        let sealed = (|| -> Result<String, String> {
+        return finish((|| -> Result<String, String> {
             let cfg = load_config(args.config.clone())?;
             if !saltydb_core::secrets::installed() && !cfg.install_secret_key().map_err(|e| e.to_string())? {
                 return Err("no secret key: name it in Server.SecretKeyFile of the configuration (--config) or in SALTYDB_SECRET_KEY_FILE".into());
@@ -404,39 +368,28 @@ fn main() {
                     saltydb_core::secrets::seal(line).map_err(|e| e.to_string())
                 }
             }
-        })();
-        match sealed {
-            Ok(s) => println!("{s}"),
-            Err(e) => {
-                eprintln!("saltydb: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+        })());
     }
     if args.hash_password {
         let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).is_err() || line.trim_end_matches(['\r', '\n']).is_empty() {
-            eprintln!("saltydb: --hash-password reads the password from the first line of its input");
-            std::process::exit(1);
-        }
-        println!("{}", saltydb_server::auth::hash_password(line.trim_end_matches(['\r', '\n'])));
-        return;
+        let read = std::io::stdin().read_line(&mut line).is_ok();
+        let password = line.trim_end_matches(['\r', '\n']);
+        return finish(match read && !password.is_empty() {
+            true => Ok(saltydb_server::auth::hash_password(password)),
+            false => Err("--hash-password reads the password from the first line of its input".into()),
+        });
     }
     if args.test_report {
-        match load_config(args.config).and_then(|cfg| saltydb_server::reports::test(&cfg)) {
-            Ok(done) => println!("saltydb: test report {done}"),
-            Err(e) => {
-                eprintln!("saltydb: test report {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
+        return finish(
+            load_config(args.config)
+                .and_then(|cfg| saltydb_server::reports::test(&cfg))
+                .map(|done| format!("saltydb: test report {done}"))
+                .map_err(|e| format!("test report {e}")),
+        );
     }
     let result = if args.service { service::start(args.config) } else { run(args.config, false, || {}) };
-    if let Err(e) = result {
-        eprintln!("saltydb: {e}");
-        std::process::exit(1);
+    if result.is_err() {
+        finish(result.map(|()| String::new()));
     }
 }
 

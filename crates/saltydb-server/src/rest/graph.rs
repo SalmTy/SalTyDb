@@ -1225,39 +1225,6 @@ pub(super) fn write_element_attributes(
     w.write_all(b"}")
 }
 
-pub(super) fn element_attribute_value(d: &Dimension, id: ElementId, attr: &str) -> Value {
-    let name = d.element_name(id);
-    let given = ATTRIBUTES.with(|a| a.borrow().clone()).filter(|a| a.model.has_rules_of_attributes(d));
-    let of = |attribute: &str, stored: Option<&AttrValue>| match &given {
-        Some(a) => a.value(d, attribute, id),
-        None => stored.cloned(),
-    };
-    if attr == "Caption" {
-        return match of("Caption", d.attribute_value("Caption", id)) {
-            Some(AttrValue::Text(t)) => t.into(),
-            _ => name.into(),
-        };
-    }
-    // (The caption is listed as `Caption` alone, as `element_attributes`
-    // lists it: another spelling of it is no attribute shown.)
-    if saltydb_core::name::with_key(attr, |k| k == "caption") {
-        return Value::Null;
-    }
-    let Some(def) = d.attribute(attr) else { return Value::Null };
-    if def.name != attr {
-        return Value::Null;
-    }
-    let stored = d.attribute_value(attr, id);
-    match (def.kind, of(attr, stored).as_ref()) {
-        (AttributeKind::Numeric, Some(AttrValue::Number(n))) => num(*n),
-        (AttributeKind::Numeric, _) => Value::Null,
-        (AttributeKind::Alias, Some(AttrValue::Text(t))) => t.clone().into(),
-        (AttributeKind::Alias, _) => name.into(),
-        (AttributeKind::String, Some(AttrValue::Text(t))) => t.clone().into(),
-        (AttributeKind::String, _) => Value::Null,
-    }
-}
-
 /// `Attributes` object of an element, as the reference server renders it:
 /// `Caption` first (the element name unless a `Caption` attribute is set),
 /// then attributes in definition order. Numeric values appear when

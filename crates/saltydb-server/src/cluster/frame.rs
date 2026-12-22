@@ -133,11 +133,10 @@ pub(super) fn proven(secret: &str, role: &[u8], node: &str, first: &[u8], second
 pub(super) const SERVER_ROLE: &[u8] = b"saltydb peer: the node reached";
 pub(super) const CLIENT_ROLE: &[u8] = b"saltydb peer: the node connecting";
 
-pub(super) fn nonce() -> Result<Vec<u8>> {
-    use ring::rand::SecureRandom;
+pub(super) fn nonce() -> Vec<u8> {
     let mut n = vec![0u8; 32];
-    ring::rand::SystemRandom::new().fill(&mut n).map_err(|_| io_err("no random numbers"))?;
-    Ok(n)
+    crate::auth::random_bytes(&mut n);
+    n
 }
 
 /// One message of `max` bytes at most, which must arrive whole by
@@ -171,7 +170,7 @@ pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> bool 
     match read_msg_by(s, deadline, MAX_HELLO) {
         // (Over TLS, a member whose certificate names it.)
         Ok(Msg::Greet { node, nonce: theirs }) if member(&node) && theirs.len() == 32 && s.names(&node) => {
-            let Ok(ours) = nonce() else { return false };
+            let ours = nonce();
             let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours).as_ref().to_vec();
             if write_msg(s, &Msg::Prove { nonce: ours.clone(), mac }).is_err() {
                 return false;
@@ -200,7 +199,7 @@ pub(super) fn introduce(s: &mut Wire, config: &ClusterConfig) -> std::result::Re
         Msg::Error(e) => Refused(e),
         other => Refused(io_err(format!("unexpected handshake reply {other:?}"))),
     };
-    let ours = nonce().map_err(Refused)?;
+    let ours = nonce();
     write_msg(s, &Msg::Greet { node: config.node_id.clone(), nonce: ours.clone() }).map_err(Silent)?;
     let theirs = match answer(s)? {
         Msg::Prove { nonce, mac } if proven(&config.secret, SERVER_ROLE, &config.node_id, &ours, &nonce, &mac) => nonce,

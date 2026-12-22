@@ -654,7 +654,7 @@ thread_local! {
 }
 
 /// A registered computation; dropping it lets the waiting requests go on.
-pub(super) struct Flight(pub(super) (usize, u64, u64, u64));
+pub(super) struct Flight((usize, u64, u64, u64), #[allow(dead_code)] crate::Scoped<bool>);
 
 impl Flight {
     /// Registers the computation, or waits for the one registered. Gives
@@ -675,8 +675,7 @@ impl Flight {
             }
         };
         let Some(running) = running else {
-            FLYING.with(|f| f.set(true));
-            return (Some(Flight(key)), false);
+            return (Some(Flight(key, crate::Scoped::set(&FLYING, true))), false);
         };
         let mut done = running.0.lock();
         while !*done && !crate::cancel::cancelled() {
@@ -688,7 +687,7 @@ impl Flight {
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        FLYING.with(|f| f.set(false));
+        // (FLYING is put back by the field's guard, after this.)
         if let Some(flight) = FLIGHTS.lock().remove(&self.0) {
             *flight.0.lock() = true;
             flight.1.notify_all();

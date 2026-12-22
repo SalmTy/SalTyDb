@@ -645,7 +645,7 @@ fn with_attribute_rules<T>(db: &Arc<Database>, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// An attribute of a member read alone (`element_attribute_value`) is the
+/// An attribute of a member read alone (`element_attribute`, null where it gives nothing) is the
 /// one the member's attributes read whole show (`element_attributes`, as a
 /// member listed with `DIMENSION PROPERTIES` showed it before): the caption
 /// (its name where it has none), an alias (the name where it has none), a
@@ -674,7 +674,7 @@ fn an_attribute_read_alone_is_the_one_read_with_the_rest() {
                 let id = d.lookup_in(d.default_hierarchy().unwrap(), e).unwrap();
                 let all = element_attributes(d, id);
                 for a in names {
-                    let alone = element_attribute_value(d, id, a);
+                    let alone = element_attribute(d, id, a).unwrap_or(Value::Null);
                     assert_eq!(alone, all.get(a).cloned().unwrap_or(Value::Null), "{e} {a} (rules in force: {ruled})");
                     seen.insert(alone.to_string());
                 }
@@ -878,4 +878,12 @@ impl Drop for PlainMetadata {
     fn drop(&mut self) {
         PLAIN.with(|p| p.set(self.0));
     }
+}
+
+/// Times written to the second and to the microsecond.
+#[test]
+fn times_to_the_second_and_the_microsecond() {
+    assert_eq!(iso_seconds(1_700_000_000_826), "2023-11-14T22:13:20Z");
+    assert_eq!(iso_us(1_700_000_000_826_123), "2023-11-14T22:13:20.826123Z");
+    assert_eq!(iso_us(7), "1970-01-01T00:00:00.000007Z");
 }

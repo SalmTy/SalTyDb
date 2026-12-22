@@ -124,6 +124,12 @@ pub fn security(db: &saltydb_core::Database) -> &SecurityConfig {
     })
 }
 
+/// Whether a database's requests are authenticated (its security is not
+/// `None`).
+pub fn secured(db: &saltydb_core::Database) -> bool {
+    security(db).mode != SecurityMode::None
+}
+
 /// How requests are authenticated (see docs/security.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecurityMode {
@@ -785,7 +791,7 @@ impl Default for ServerConfig {
             max_connections: 10_000,
             default_database: None,
             max_batch_requests: 1000,
-            batch_parallel_reads: 8,
+            batch_parallel_reads: crate::batch::DEFAULT_READERS,
             async_result_retention_seconds: 3600,
             max_async_jobs: 10_000,
             async_result_memory_mb: 1024,

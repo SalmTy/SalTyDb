@@ -86,24 +86,27 @@ pub(crate) fn allowed_scripts(
 }
 
 /// Whether `allowed_scripts` is not empty, by the same checks, without
-/// making the list: a cell with no drill whose process exists
-/// (`drill::has_scripts`, which reads no process's text) answers before
-/// any security lookup.
+/// making the list: a cell with no drill whose process exists (found
+/// without reading any process's text) answers before any security lookup.
 pub(crate) fn has_allowed_scripts(
     model: &saltydb_core::Model,
     cube: &saltydb_core::Cube,
     coords: &[saltydb_core::ElementId],
     hidden: bool,
 ) -> bool {
-    if hidden || !drill::has_scripts(model, cube, coords) {
+    if hidden {
+        return false;
+    }
+    let processes: Vec<String> = drill::names(model, cube, coords)
+        .into_iter()
+        .map(|name| format!("{}{name}", drill::PROCESS_PREFIX))
+        .filter(|process| model.process(process).is_ok())
+        .collect();
+    if processes.is_empty() {
         return false;
     }
     let p = principal();
-    cell_readable(model, &p, cube, coords)
-        && drill::names(model, cube, coords).iter().any(|name| {
-            let process = format!("{}{name}", drill::PROCESS_PREFIX);
-            model.process(&process).is_ok() && may_run(model, &p, &process)
-        })
+    cell_readable(model, &p, cube, coords) && processes.iter().any(|process| may_run(model, &p, process))
 }
 
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {

@@ -33,15 +33,6 @@ pub fn handles(segs: &[Segment]) -> bool {
     segs.first().is_some_and(|s| s.key.is_none() && RESOURCES.iter().any(|r| r.eq_ignore_ascii_case(&s.name)))
 }
 
-fn security_mode(mode: SecurityMode) -> &'static str {
-    match mode {
-        SecurityMode::None => "None",
-        SecurityMode::Basic => "Basic",
-        SecurityMode::OAuth => "OAuth",
-        SecurityMode::Mixed => "Mixed",
-    }
-}
-
 /// Who the server is (`Configuration`, `Server`).
 fn identity(db: &dyn Backend, svc: &Services) -> Value {
     let mode = db.database().map_or(SecurityMode::Basic, |d| crate::config::security(d).mode);
@@ -50,7 +41,7 @@ fn identity(db: &dyn Backend, svc: &Services) -> Value {
         "ProductVersion": env!("CARGO_PKG_VERSION"),
         "HTTPPortNumber": svc.http_port,
         "UsingSSL": svc.secure,
-        "SecurityMode": security_mode(mode),
+        "SecurityMode": mode,
         "Clustered": svc.cluster.is_some(),
     })
 }

@@ -209,7 +209,7 @@ fn compression_speed() {
     // Brotli's levels on the body alone.
     for quality in [0, 1, 2, 4, 5] {
         let t = std::time::Instant::now();
-        let mut z = brotli::CompressorWriter::new(Vec::new(), 1 << 16, quality, BROTLI_WINDOW);
+        let mut z = brotli(Vec::new(), quality);
         std::io::Write::write_all(&mut z, &plain).unwrap();
         let packed = z.into_inner();
         println!("brotli {quality}: {:.1} MB in {:?}", packed.len() as f64 / 1e6, t.elapsed());

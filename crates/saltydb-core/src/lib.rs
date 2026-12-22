@@ -128,6 +128,41 @@ pub fn with_stack_of<R>(room: usize, size: usize, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// A thread-local value set for a scope: the value it had before is put
+/// back when this is dropped, also when the scope unwinds from a panic.
+pub struct Scoped<T: Copy + 'static> {
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    before: T,
+}
+
+impl<T: Copy + 'static> Scoped<T> {
+    /// Sets `key` to `value` until the guard is dropped.
+    pub fn set(key: &'static std::thread::LocalKey<std::cell::Cell<T>>, value: T) -> Self {
+        Scoped { key, before: key.with(|c| c.replace(value)) }
+    }
+
+    /// The value the key had when it was set.
+    pub fn before(&self) -> T {
+        self.before
+    }
+}
+
+impl<T: Copy + 'static> Drop for Scoped<T> {
+    fn drop(&mut self) {
+        self.key.with(|c| c.set(self.before));
+    }
+}
+
+/// Runs `f` with `key` set to `value` (put back after, also on a panic).
+pub fn scoped<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _scope = Scoped::set(key, value);
+    f()
+}
+
 pub use checkpoint::{snapshot_files, snapshot_stream_manifest, snapshot_stream_parts, SNAPSHOT_STREAM_HEAD};
 pub use config::{
     ClusterMembership, ClusterRole, DatabaseConfig, HostSettings, MemberNode, SecurityRules, ShardingConfig,

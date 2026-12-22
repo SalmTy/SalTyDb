@@ -69,17 +69,11 @@ impl CubeRules {
         thread_local! {
             static ASKED: Cell<bool> = const { Cell::new(false) };
         }
-        struct Asked;
-        impl Drop for Asked {
-            fn drop(&mut self) {
-                ASKED.with(|a| a.set(false));
-            }
-        }
         // (What gives the aliases goes by the names and the aliases written.)
-        if ASKED.with(|a| a.replace(true)) {
+        let asked = crate::Scoped::set(&ASKED, true);
+        if asked.before() {
             return None;
         }
-        let _asked = Asked;
         let model = self.published.read().upgrade()?;
         let (key, _) = model.attribute_rules.iter().find(|(_, r)| r.id == self.id)?;
         let d = model.dimensions.get(key)?;
