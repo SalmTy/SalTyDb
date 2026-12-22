@@ -733,6 +733,12 @@ impl<'db> Run<'db, '_> {
         self.tx.model()
     }
 
+    /// Whether the database takes members by their full names only (see
+    /// [`set_options`]).
+    fn strict_names(&self) -> bool {
+        self.tx.database().config().engine.mdx_strict_names
+    }
+
     /// The sandbox cell functions work in: the active one, while
     /// `UseActiveSandboxProperty` is on.
     fn working(&self) -> Option<&(String, String)> {
@@ -1025,7 +1031,7 @@ impl<'db> Run<'db, '_> {
     fn records(&mut self, f: &mut Frame<'_>, proc: Procedure) -> Step {
         self.begin_procedure(f, proc);
         let model = self.data_model();
-        let records = match source::open(&model, f.process, &f.vars, &f.program, self.env) {
+        let records = match source::open(&model, f.process, &f.vars, &f.program, self.env, self.strict_names()) {
             Ok(r) => r,
             Err(e) => {
                 f.lines.push(format!("Error: Prolog procedure line (0): {e}"));
@@ -1407,6 +1413,18 @@ fn cube_property_cell(model: &Model, cube: &str, prop: &str) -> Option<Vec<Eleme
     Some(vec![id(CUBES, cube)?, id(CUBE_PROPERTIES, prop)?])
 }
 
+/// The cell of a dimension's property in the control cube of dimensions'
+/// properties (none in a database that has no such cube, or for a property
+/// or a dimension it does not list).
+fn dimension_property_cell(model: &Model, dimension: &str, prop: &str) -> Option<Vec<ElementId>> {
+    use saltydb_core::security::{DIMENSIONS, DIMENSION_PROPERTIES};
+    model.cube(DIMENSION_PROPERTIES).ok()?;
+    let id = |d: &str, n: &str| {
+        model.dimension(d).ok().and_then(|d| d.default_hierarchy().and_then(|h| d.lookup_in(h, n).ok()))
+    };
+    Some(vec![id(DIMENSIONS, dimension)?, id(DIMENSION_PROPERTIES, prop)?])
+}
+
 /// Most rows a relational drill returns.
 const DRILL_ROWS: usize = 100_000;
 
@@ -1529,6 +1547,18 @@ fn element_named(d: &Dimension, h: &saltydb_core::dimension::Hierarchy, name: &s
     let (hn, en) = name.split_once(':')?;
     let in_h = if hn.trim().is_empty() { d.default_hierarchy()? } else { d.hierarchy(hn.trim())? };
     d.lookup_in(in_h, en.trim()).ok()
+}
+
+/// The element of a cell's address: as [`element_named`], and in a
+/// dimension with no hierarchy of its own name by `Hierarchy:Element`
+/// alone. (Such a dimension took no address at all: every write of a
+/// process to its cubes, its attributes among them, was an invalid key.)
+fn element_of(d: &Dimension, name: &str) -> Option<ElementId> {
+    if let Some(h) = d.default_hierarchy() {
+        return element_named(d, h, name);
+    }
+    let (hn, en) = name.split_once(':')?;
+    d.lookup_in(d.hierarchy(hn.trim())?, en.trim()).ok()
 }
 
 fn element_function(model: &Model, op: Builtin, a: &[Val], hier: Option<&str>) -> Val {
@@ -1674,8 +1704,8 @@ fn attribute_check(
 }
 
 /// Element names of a public subset (dynamic subsets evaluated).
-fn subset_members(model: &Model, dim: &str, subset: &str) -> std::result::Result<Vec<String>, String> {
-    subset_members_in(model, dim, "", subset)
+fn subset_members(model: &Model, dim: &str, subset: &str, strict: bool) -> std::result::Result<Vec<String>, String> {
+    subset_members_in(model, dim, "", subset, strict)
 }
 
 /// The next file matching a wildcard pattern after `previous` (by name).
@@ -1697,23 +1727,33 @@ fn wildcard_file_search(pattern: &Path, previous: &str) -> String {
     names.into_iter().find(|n| prev.is_empty() || n.to_lowercase() > prev).unwrap_or_default()
 }
 
-fn subset_members_in(model: &Model, dim: &str, hier: &str, subset: &str) -> std::result::Result<Vec<String>, String> {
+fn subset_members_in(
+    model: &Model,
+    dim: &str,
+    hier: &str,
+    subset: &str,
+    strict: bool,
+) -> std::result::Result<Vec<String>, String> {
     let (d, h) = hierarchy_of(model, dim, hier)?;
     let sub = h.subset(subset).ok_or_else(|| no_subset(subset, d, h))?;
-    Ok(subset_elements(model, d, sub))
+    Ok(subset_elements(model, d, sub, strict))
+}
+
+/// How a process works a set out: by the database's rule for the names
+/// of members (`Engine.MdxStrictNames`), as a request does. (By the strict
+/// rule whatever the database's: in a database that takes a member named
+/// without its hierarchy, a view made with such names gave a query its
+/// cells and a process no record at all, and no error.)
+fn set_options(strict: bool) -> saltydb_core::mdx::MdxOptions {
+    saltydb_core::mdx::MdxOptions { strict_names: strict, ..Default::default() }
 }
 
 /// The elements of a subset. (One whose set cannot be worked out has none,
 /// nor has one whose set is of another dimension, as on the reference
 /// server.)
-fn subset_elements(model: &Model, d: &Dimension, sub: &saltydb_core::dimension::Subset) -> Vec<String> {
+fn subset_elements(model: &Model, d: &Dimension, sub: &saltydb_core::dimension::Subset, strict: bool) -> Vec<String> {
     let Some(expr) = &sub.expression else { return sub.elements.clone() };
-    match saltydb_core::mdx::execute_set(
-        model,
-        expr,
-        saltydb_core::mdx::MdxOptions::default(),
-        &saltydb_core::mdx::AllowAll,
-    ) {
+    match saltydb_core::mdx::execute_set(model, expr, set_options(strict), &saltydb_core::mdx::AllowAll) {
         Ok(r) => r
             .tuples
             .iter()
@@ -1763,19 +1803,16 @@ fn no_subset(subset: &str, d: &Dimension, h: &saltydb_core::dimension::Hierarchy
 }
 
 /// Element names of a view axis entry.
-pub(crate) fn axis_members(model: &Model, axis: &saltydb_core::view::ViewAxis) -> Vec<String> {
+pub(crate) fn axis_members(model: &Model, axis: &saltydb_core::view::ViewAxis, strict: bool) -> Vec<String> {
     use saltydb_core::view::SubsetRef;
     match &axis.subset {
         SubsetRef::Elements(e) => e.clone(),
-        SubsetRef::Named(n) => subset_members(model, &axis.dimension, n).unwrap_or_default(),
-        SubsetRef::Expression(x) => saltydb_core::mdx::execute_set(
-            model,
-            x,
-            saltydb_core::mdx::MdxOptions::default(),
-            &saltydb_core::mdx::AllowAll,
-        )
-        .map(|r| r.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())
-        .unwrap_or_default(),
+        SubsetRef::Named(n) => subset_members(model, &axis.dimension, n, strict).unwrap_or_default(),
+        SubsetRef::Expression(x) => {
+            saltydb_core::mdx::execute_set(model, x, set_options(strict), &saltydb_core::mdx::AllowAll)
+                .map(|r| r.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())
+                .unwrap_or_default()
+        }
     }
 }
 

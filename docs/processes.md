@@ -124,11 +124,18 @@ the reference server's message (`Syntax error on or before: ...`, `Variable "x" 
 | SalTyDB extensions | Arrays (`ArrayCreateN`, `ArrayPushS`, `ArrayGetN`, ...), `AsyncExecuteProcess`, `JoinAsyncExecuteProcess`, `AsyncExecuteProcessResult`, `ProcessCommit`, `CubeSliceCopy`: see [Extensions](#extensions) |
 | Other | `Sleep(milliseconds)` waits (a minute at most per call); `CubeSetLogChanges('cube', 0 or 1)` and `CubeGetLogChanges('cube')` write and read the cube's `LOGGING` property in `}CubeProperties` (no separate log is kept: see [storage-and-recovery](storage-and-recovery.md)); `SetOutputEscapeDoubleQuote` and `SetOutputCharacterSet` are accepted and change nothing |
 
+`DimensionSortOrder(dimension, components' type, sense, elements' type, sense)` and
+`HierarchySortOrder(dimension, hierarchy, ...)` put the dimension in that order when the
+procedure's changes of dimensions land (an element the procedure adds is sorted with the rest),
+and write the order to the dimension's sort properties in `}DimensionProperties`, where the
+database has that cube (one whose users sign in), so that later changes of the dimension are
+sorted too. An argument left empty keeps what the property holds. A dimension has one order:
+`HierarchySortOrder` for a hierarchy beside the dimension's own checks its arguments and sets
+nothing.
+
 Some functions do nothing, because the reasons for them don't exist in SalTyDB:
 * `SaveDataAll`, `CubeSaveData`, `CubeUnload`: data is always persistent.
 * `CubeProcessFeeders`: rules need no feeders.
-* `DimensionSortOrder`, `HierarchySortOrder`: the sort is set with the `}DimensionProperties`
-  sort properties (the arguments are checked).
 * `SecurityRefresh`: security applies at once.
 * `SetInputCharacterSet`, `SetOutputCharacterSet`: files are UTF-8.
 
@@ -168,7 +175,7 @@ Behaviors worth knowing:
 | `DataSource.Type` | Records |
 | --- | --- |
 | `None` | No Metadata or Data pass |
-| `ASCII` | Lines of a text file. Delimited (`asciiDelimiterType: Character`), or `FixedWidth` using each variable's `StartByte`/`EndByte`: bytes counted from 1, the end included, spaces kept. As in TM1, the bytes between two fields that no variable has are a column of their own, which a variable's `Position` counts. Empty lines are passed over. Quoted fields may contain the delimiter. Header lines are skipped. |
+| `ASCII` | Lines of a text file. Delimited (`asciiDelimiterType: Character`), or `FixedWidth` using each variable's `StartByte`/`EndByte`: bytes counted from 1, the end included, spaces kept. As in TM1, the bytes between two fields that no variable has are a column of their own, which a variable's `Position` counts. Empty lines are passed over. Quoted fields may contain the delimiter, and line breaks: a field goes on until its quote closes, the record is all of those lines, and errors name the line it begins on (a quoted field still open after a megabyte ends the reading with an error). Header lines are skipped. |
 | `TM1CubeView` | The cells of a native view (`dataSourceNameForServer`: cube, `view`): every combination of the view's subsets, in cube dimension order. The variables hold the element names, then the value. Whatever the value variable's type, `NValue` holds a numeric cell's value, `SValue` a string cell's and `Value_Is_String` says which (a numeric value variable reads 0 at a string cell). |
 | `TM1CubeView` (an MDX view) | The cells of the view's cellset, in cellset order (the first axis varying fastest). The variables hold the members of each cell's tuple axis by axis (columns, then rows, then the slicer), then the value. Zero and consolidated cells are included (`NON EMPTY` in the query removes empty cells); the `ViewExtract...` settings do not apply. |
 | `TM1DimensionSubset` | The elements of a subset (`subset`, or all elements) |

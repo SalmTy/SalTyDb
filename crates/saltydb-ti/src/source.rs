@@ -130,6 +130,7 @@ pub(crate) fn open(
     vars: &[Val],
     program: &Program,
     env: &Env,
+    strict: bool,
 ) -> Result<Records, String> {
     // The type the Prolog left in DatasourceType (the definition's when
     // the process never names the variable).
@@ -161,7 +162,9 @@ pub(crate) fn open(
             );
             let delim_char = delimiter.chars().next().unwrap_or(',');
             let quote_char = quote.chars().next();
-            let (mut buf, mut line, mut done) = (Vec::new(), 0usize, false);
+            let quote_bytes: Vec<u8> =
+                quote_char.filter(|_| !fixed).map(|q| q.to_string().into_bytes()).unwrap_or_default();
+            let (mut buf, mut read, mut done) = (Vec::new(), 0usize, false);
             Ok(Box::new(std::iter::from_fn(move || {
                 use std::io::BufRead;
                 while !done {
@@ -175,7 +178,37 @@ pub(crate) fn open(
                             return Some(Err(format!("Unable to read data source: {e}")));
                         }
                     }
-                    line += 1;
+                    read += 1;
+                    // A record is told by the line it begins on.
+                    let line = read;
+                    // A quoted field goes on over the ends of lines until
+                    // its quote closes, as such a field is written: the
+                    // record is all of those lines. (Each line was a record
+                    // of its own: a text with a line break written to a
+                    // file came back as two records, one short of fields.)
+                    let mut open = line > headers && open_quote(&buf, &quote_bytes);
+                    while open {
+                        if buf.len() > QUOTED_RECORD_BYTES {
+                            done = true;
+                            return Some(Err(format!(
+                                "Unable to read data source: the quoted field that begins on line {line} is not closed."
+                            )));
+                        }
+                        // (Each line is looked at once: a line ends no quote
+                        // character, so what was read stays as counted.)
+                        let from = buf.len();
+                        match reader.read_until(b'\n', &mut buf) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                read += 1;
+                                open ^= open_quote(&buf[from..], &quote_bytes);
+                            }
+                            Err(e) => {
+                                done = true;
+                                return Some(Err(format!("Unable to read data source: {e}")));
+                            }
+                        }
+                    }
                     if buf.last() == Some(&b'\n') {
                         buf.pop();
                     }
@@ -244,7 +277,7 @@ pub(crate) fn open(
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
-            let cells = view_cells(model, &cube, &view, None)?;
+            let cells = view_cells(model, &cube, &view, None, strict)?;
             let dims = model.cube_dimensions(&cube).map_err(|e| e.to_string())?.to_vec();
             // A record's names are built when it is its turn.
             Ok(Box::new(cells.into_iter().enumerate().map(move |(i, (coords, value))| {
@@ -277,7 +310,7 @@ pub(crate) fn open(
                         hierarchy: h.name().to_string(),
                         subset: saltydb_core::view::SubsetRef::Named(subset.clone()),
                     };
-                    let members = axis_members(model, &axis);
+                    let members = axis_members(model, &axis, strict);
                     return Ok(Box::new(members.into_iter().enumerate().map(move |(i, m)| record(i, m))));
                 }
                 None => return Err(format!("Subset \"{subset}\" not found")),
@@ -324,6 +357,35 @@ pub(crate) fn open(
 
 /// Splits a delimited line; quoted fields may contain the delimiter, and a
 /// doubled quote stands for one.
+/// The most a record whose quoted field goes on over lines may hold before
+/// its quote closes: a file with a quote that is never closed is refused
+/// and not read whole into one record.
+const QUOTED_RECORD_BYTES: usize = 1 << 20;
+
+/// Whether the lines read so far end inside a quoted field: a quote opens
+/// or closes one and two in a row inside one are the character itself, so
+/// an odd count of them leaves a field open (as [`split_delimited`] reads
+/// them). No quote character: never.
+fn open_quote(read: &[u8], quote: &[u8]) -> bool {
+    if quote.is_empty() || read.len() < quote.len() {
+        return false;
+    }
+    if let [q] = quote {
+        return read.iter().filter(|b| *b == q).count() % 2 == 1;
+    }
+    let mut count = 0usize;
+    let mut at = 0;
+    while at + quote.len() <= read.len() {
+        if &read[at..at + quote.len()] == quote {
+            count += 1;
+            at += quote.len();
+        } else {
+            at += 1;
+        }
+    }
+    count % 2 == 1
+}
+
 fn split_delimited(line: &str, delimiter: &str, quote: &str) -> Vec<String> {
     let delim = delimiter.chars().next().unwrap_or(',');
     let q = quote.chars().next();
@@ -734,7 +796,7 @@ const EXTRACT_BLOCK: usize = 1 << 16;
 /// subset that is missing gives none); every live element must be in the
 /// default hierarchy (a leaf of another hierarchy alone holds cells no
 /// view of the default one shows). Control and attribute cubes never.
-pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str) -> bool {
+pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str, strict: bool) -> bool {
     use saltydb_core::view::ViewKind;
     if cube.attribute_dimension().is_some() || cube.name().starts_with('}') || model.calculates(cube) {
         return false;
@@ -761,7 +823,7 @@ pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube,
             return false;
         }
         let listed: rustc_hash::FxHashSet<ElementId> =
-            axis_members(model, e).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect();
+            axis_members(model, e, strict).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect();
         if !h.members().all(|m| listed.contains(&m)) {
             return false;
         }
@@ -791,6 +853,7 @@ pub(crate) fn view_cells(
     cube: &Arc<Cube>,
     view: &str,
     ex: Option<ViewExtract>,
+    strict: bool,
 ) -> Result<ViewCells, String> {
     use saltydb_core::view::ViewKind;
     let v = model.view(cube, view).map_err(|_| format!("View \"{view}\" not found"))?;
@@ -807,7 +870,7 @@ pub(crate) fn view_cells(
         // (In the order of the elements, each once, whatever the order of
         // the subset: as on the reference server.)
         let mut list: Vec<ElementId> = match entries.iter().find(|e| e.dimension.eq_ignore_ascii_case(d.name())) {
-            Some(e) => axis_members(model, e).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect(),
+            Some(e) => axis_members(model, e, strict).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect(),
             None => h.members().collect(),
         };
         list.sort_by_cached_key(|e| h.index_of(*e));
@@ -1168,6 +1231,33 @@ fn walk(
 
 #[cfg(test)]
 mod tests {
+    /// A line ends inside a quoted field where its quotes are odd in
+    /// number, as the fields are split: two in a row inside a field are
+    /// the character and leave it open; with no quote character no field
+    /// is ever open; a character of several bytes is counted whole.
+    #[test]
+    fn a_line_ends_inside_a_field_where_its_quotes_are_odd() {
+        let open = |line: &str, quote: &str| super::open_quote(line.as_bytes(), quote.as_bytes());
+        for (line, quote, left_open) in [
+            ("a,\"b\"", "\"", false),
+            ("a,\"b", "\"", true),
+            ("a,\"he said \"\"so\"\"", "\"", true),
+            ("a,\"he said \"\"so\"\"\"", "\"", false),
+            ("", "\"", false),
+            ("a,\"b", "", false),
+            ("a,'b", "\"", false),
+            ("a,\u{ab}b", "\u{ab}", true),
+            ("a,\u{ab}b\u{ab}", "\u{ab}", false),
+        ] {
+            assert_eq!(open(line, quote), left_open, "{line:?} with {quote:?}");
+            // As the splitting reads it: an open field takes the delimiter that follows.
+            if !quote.is_empty() {
+                let fields = super::split_delimited(&format!("{line},z"), ",", quote);
+                assert_eq!(fields.last().is_some_and(|f| f == "z"), !left_open, "{line:?}: {fields:?}");
+            }
+        }
+    }
+
     use super::*;
 
     /// Cells held by their place in a view come out in the view's order,
@@ -1272,7 +1362,7 @@ mod tests {
         // Zeros kept, consolidated cells left out: the leaves walked, the
         // string at the total in its place.
         let leaves = ViewExtract { skip_zeroes: false, skip_calcs: true, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(leaves)).unwrap());
+        let got = names(view_cells(&model, &cube, "v", Some(leaves), true).unwrap());
         assert_eq!(
             got,
             [
@@ -1285,7 +1375,7 @@ mod tests {
         );
         // Every cell, the total computed.
         let all = ViewExtract { skip_zeroes: true, skip_calcs: false, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(all)).unwrap());
+        let got = names(view_cells(&model, &cube, "v", Some(all), true).unwrap());
         assert_eq!(
             got,
             [

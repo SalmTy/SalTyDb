@@ -609,7 +609,7 @@ impl<'db> Run<'db, '_> {
                     // it is.)
                     None => {
                         let model = self.model();
-                        let opts = saltydb_core::mdx::MdxOptions::default();
+                        let opts = set_options(self.strict_names());
                         let set = saltydb_core::mdx::execute_set(&model, &mdx, opts, &saltydb_core::mdx::AllowAll);
                         let first = set.ok().and_then(|r| {
                             r.tuples.first().and_then(|t| t.first().map(|m| m.dimension.name().to_string()))
@@ -638,7 +638,8 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::HierarchySubsetGetSize | Builtin::HierarchySubsetGetElementName => {
                 let model = self.model();
-                let elements = subset_members_in(&model, &s(0), &s(1), &s(2)).map_err(Signal::Minor)?;
+                let elements =
+                    subset_members_in(&model, &s(0), &s(1), &s(2), self.strict_names()).map_err(Signal::Minor)?;
                 if spec.op == Builtin::HierarchySubsetGetSize {
                     Ok(Val::Num(elements.len() as f64))
                 } else {
@@ -1105,13 +1106,19 @@ impl<'db> Run<'db, '_> {
                     }
                 })))
             }
-            // (The sort itself is set with the dimension's properties.)
+            // The sort is written to the dimension's properties, where its
+            // administrator sets it, and the dimension is put in that
+            // order with the procedure's other changes of dimensions. (The
+            // arguments were checked and nothing was done: the dimension
+            // stayed as it was until a property was set by hand and its
+            // structure changed.)
             Builtin::DimensionSortOrder | Builtin::HierarchySortOrder => {
                 let by_hier = spec.op == Builtin::HierarchySortOrder;
                 let at = 1 + usize::from(by_hier);
                 let model = self.meta(f);
-                hierarchy_of(&model, &s(0), &if by_hier { s(1) } else { String::new() })
+                let (d, h) = hierarchy_of(&model, &s(0), &if by_hier { s(1) } else { String::new() })
                     .map_err(|e| Signal::Minor(format!("{e}.")))?;
+                let (dimension, own) = (d.name().to_string(), saltydb_core::name::names_equal(h.name(), d.name()));
                 let check = |i: usize, what: &str, names: &[&str]| match s(i) {
                     given if given.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(&given)) => Ok(()),
                     given => Err(Signal::Minor(format!("Invalid {what} \"{given}\"."))),
@@ -1121,7 +1128,46 @@ impl<'db> Run<'db, '_> {
                 check(at + 1, "component sort sense", &senses)?;
                 check(at + 2, "element sort type", &["ByInput", "ByName", "ByLevel", "ByHierarchy"])?;
                 check(at + 3, "element sort sense", &senses)?;
-                void
+                // (A dimension has one order: a hierarchy beside its own
+                // sets none.)
+                if !own {
+                    return void;
+                }
+                // Components' type and sense, then elements': an argument
+                // left empty keeps what the property holds.
+                let mut given: Vec<String> = (0..4).map(|i| s(at + i)).collect();
+                let mut cells = Vec::new();
+                let names = ["SORTCOMPONENTSTYPE", "SORTCOMPONENTSSENSE", "SORTELEMENTSTYPE", "SORTELEMENTSSENSE"];
+                if let Ok(properties) = model.cube(saltydb_core::security::DIMENSION_PROPERTIES) {
+                    for (value, name) in given.iter_mut().zip(names) {
+                        let Some(coords) = dimension_property_cell(&model, &dimension, name) else { continue };
+                        if value.is_empty() {
+                            if let Ok(CellValue::String(held)) = model.read_cell(properties, &coords) {
+                                *value = held.trim().to_string();
+                            }
+                        } else {
+                            cells.push(CellWrite { coords, value: CellValue::String(value.clone()) });
+                        }
+                    }
+                }
+                drop(model);
+                if !cells.is_empty() {
+                    self.tx
+                        .execute(vec![Op::WriteCells {
+                            cube: saltydb_core::security::DIMENSION_PROPERTIES.into(),
+                            cells,
+                        }])
+                        .map_err(|e| Signal::Minor(e.to_string()))?;
+                }
+                let descending = |sense: &str| sense.eq_ignore_ascii_case("Descending");
+                let sort = Op::SortDimension {
+                    dimension,
+                    elements: given[2].clone(),
+                    elements_descending: descending(&given[3]),
+                    components: given[0].clone(),
+                    components_descending: descending(&given[1]),
+                };
+                self.metadata(f, false, sort)
             }
             Builtin::Dimix
             | Builtin::Dimnm
@@ -1181,7 +1227,7 @@ impl<'db> Run<'db, '_> {
                 let hier = if by_hier { s(1) } else { String::new() };
                 let model = self.model();
                 let index = matches!(spec.op, Builtin::SubsetElementGetIndex | Builtin::HierarchySubsetElementGetIndex);
-                let members = match subset_members_in(&model, &s(0), &hier, &s(1 + at)) {
+                let members = match subset_members_in(&model, &s(0), &hier, &s(1 + at), self.strict_names()) {
                     Ok(members) => members,
                     // (Nothing is in what is not there.)
                     Err(_) if !index => return void,
@@ -1231,7 +1277,8 @@ impl<'db> Run<'db, '_> {
                     drop(model);
                     return self.direct(f, vec![Op::SetSubsetAll { dimension, hierarchy, name: existing.name }]);
                 }
-                let elements = subset_members_in(&model, &dimension, &hierarchy, &sub).map_err(Signal::Minor)?;
+                let elements = subset_members_in(&model, &dimension, &hierarchy, &sub, self.strict_names())
+                    .map_err(Signal::Minor)?;
                 let expression = None;
                 self.direct(
                     f,
@@ -1267,7 +1314,7 @@ impl<'db> Run<'db, '_> {
             | Builtin::SubsetMdxSet => self.subset_change(f, spec.op, &a, ""),
             Builtin::SubsetGetSize | Builtin::SubsetGetElementName => {
                 let model = self.model();
-                let elements = subset_members(&model, &s(0), &s(1)).map_err(Signal::Minor)?;
+                let elements = subset_members(&model, &s(0), &s(1), self.strict_names()).map_err(Signal::Minor)?;
                 if spec.op == Builtin::SubsetGetSize {
                     Ok(Val::Num(elements.len() as f64))
                 } else {
@@ -1443,7 +1490,8 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::ReturnSqlTableHandle => {
                 let model = self.data_model();
-                let records = source::open(&model, f.process, &f.vars, &f.program, self.env).map_err(Signal::Minor)?;
+                let records = source::open(&model, f.process, &f.vars, &f.program, self.env, self.strict_names())
+                    .map_err(Signal::Minor)?;
                 let mut vars: Vec<&crate::process::Variable> = f.process.variables.iter().collect();
                 vars.sort_by_key(|v| v.position);
                 let columns: Vec<String> = vars.iter().map(|v| v.name.clone()).collect();

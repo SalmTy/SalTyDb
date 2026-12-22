@@ -491,7 +491,8 @@ reference server's properties. SalTyDB acts on `LOCK`, `DATARESERVATIONMODE` (se
 dimension sort properties: `SORTELEMENTSTYPE` (`ByName`, `ByLevel`, `ByHierarchy`, `ByInput`),
 `SORTELEMENTSSENSE`, `SORTCOMPONENTSTYPE` (`ByName`) and `SORTCOMPONENTSSENSE` (`ASCENDING` /
 `DESCENDING`). As on the reference server, a dimension is sorted at its next structure change
-(an element or edge added, removed or changed), not when the property is set. Other values are
+(an element or edge added, removed or changed), not when the property is set; a process's
+`DimensionSortOrder` sets the properties and sorts at once. Other values are
 stored only (`LOGGING`, for one: every change is always logged). `}HierarchyProperties` (level
 names and default members) is described in [mdx.md](mdx.md#level-names-and-default-members).
 

@@ -447,7 +447,7 @@ their `Annotated` property.
 | Request | Result |
 | --- | --- |
 | `GET Annotations`, `GET Cubes('c')/Annotations` | All annotations / a cube's, by `ID`. `$select`, `$filter`, `$top`, `$skip`, `$count`, `/$count`. |
-| `POST Annotations` | Creates one: `201`, the annotation, `Location: Annotations('id')` |
+| `POST Annotations` | Creates one: `201`, the annotation, `Location: Annotations('id')`. A list of annotations creates them all, or none: `201`, the annotations as `value` |
 | `GET Annotations('id')` | One annotation. `$expand=DimensionalContext($select=Name,UniqueName),ApplicationContext` |
 | `GET Annotations('id')/DimensionalContext` | The members of its cell, in cube dimension order |
 | `PATCH Annotations('id')` | Changes `Text` and the client's own properties: `200`, the annotation, with `LastUpdatedBy` and `LastUpdated` set |
@@ -491,7 +491,7 @@ may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, co
 
 | Request | Description |
 | --- | --- |
-| `GET Users`, `GET Users(u)` | `Name`, `FriendlyName`, `Password` (always `null`), `Type` (`Admin`/`User`), `IsActive`, `Enabled`; navigation `Groups` |
+| `GET Users`, `GET Users(u)` | `Name`, `FriendlyName`, `Password` (always `null`), `Type` (the administrative group the user is in: `Admin`, else `SecurityAdmin`, else `DataAdmin`, else `OperationsAdmin`; `User` for one in none of them), `IsActive`, `Enabled`; navigation `Groups` |
 | `POST Users` | `{"Name", "Password", "FriendlyName", "Enabled", "Groups@odata.bind": ["Groups(g)"]}` |
 | `PATCH Users(u)` | Change `Password`, `FriendlyName`, `Enabled`; `Groups@odata.bind` replaces the memberships |
 | `DELETE Users(u)/Groups?$id=Groups(g)` | Takes the user out of that group (`204`; `404` when not in it) |

@@ -90,7 +90,7 @@ Feeders are not on this list: the engine is feederless by design (spec).
 | Alternate hierarchies, shared leaves, automatic `Leaves` | Yes | Implemented | Deleting the default hierarchy is refused (deviation) |
 | Levels; level names from `}HierarchyProperties` | Yes | Implemented | REST `Levels`; `RefreshMdxHierarchy` |
 | Default member | Yes | Implemented | `}HierarchyProperties` `defaultMember`, otherwise the first root |
-| Dimension sort (`SORTELEMENTSTYPE` and the others) | Yes | Implemented | Applied at the next structure change; `DimensionSortOrder` is a no-op |
+| Dimension sort (`SORTELEMENTSTYPE` and the others) | Yes | Implemented | Applied at the next structure change; `DimensionSortOrder` sets the properties and sorts |
 | Numeric, string and alias attributes; values on consolidations | Yes | Implemented | `}ElementAttributes_*` cubes, which take rules |
 | `Caption` attribute | Yes | Implemented | |
 | Localized attributes (`}LocalizedElementAttributes_*`, `AttrSL`/`AttrNL`) | Yes | Not offered (deliberate deviation) | An attribute has one value; the `...L` functions give it; the cell `Language` property is always 1033 |

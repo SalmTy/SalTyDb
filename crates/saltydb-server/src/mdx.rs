@@ -505,8 +505,11 @@ fn update_cellset_as(
                 }
             }
             let value = json_to_cell_value(u.get("Value"))?;
-            // Consolidated cells only accept spreading commands.
+            // Consolidated cells only accept spreading commands. (An
+            // attribute of a consolidated element is no consolidation: it
+            // is stored as a leaf's is, and was refused here.)
             if view.consolidated
+                && target_cube.attribute_dimension().is_none()
                 && !matches!(&value, saltydb_core::CellValue::String(s) if !s.trim().is_empty() && s.trim().parse::<f64>().is_err())
             {
                 return Err(code(

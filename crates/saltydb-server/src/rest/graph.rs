@@ -449,7 +449,7 @@ impl Node {
                     m.insert("Type".into(), def.kind.as_str().into());
                 }
             }
-            Node::User(u, _, administrator) => {
+            Node::User(u, groups, administrator) => {
                 if keep("Name") {
                     m.insert("Name".into(), u.name.clone().into());
                 }
@@ -460,7 +460,7 @@ impl Node {
                     m.insert("Password".into(), Value::Null);
                 }
                 if keep("Type") {
-                    m.insert("Type".into(), if *administrator { "Admin" } else { "User" }.into());
+                    m.insert("Type".into(), user_type(groups, *administrator).into());
                 }
                 if keep("IsActive") {
                     m.insert("IsActive".into(), user_active(&u.name).into());
@@ -1720,6 +1720,26 @@ pub(super) fn api_token_json(user: &str, t: &saltydb_core::security::ApiToken) -
         "Created": time(t.created_ms),
         "Expires": t.expires_ms.map(time),
     })
+}
+
+/// A user's `Type`: the administrative group it is in (the first of the
+/// groups of all rights, of security, of data and of operations), else a
+/// plain user. (A member of the data group read `User`: a client that sets
+/// the type with the group read back another than it wrote.)
+fn user_type(groups: &[String], administrator: bool) -> &'static str {
+    use saltydb_core::security::{DATA_ADMIN, OPERATIONS_ADMIN, SECURITY_ADMIN};
+    let member = |g: &str| groups.iter().any(|x| x.eq_ignore_ascii_case(g));
+    if administrator {
+        "Admin"
+    } else if member(SECURITY_ADMIN) {
+        SECURITY_ADMIN
+    } else if member(DATA_ADMIN) {
+        DATA_ADMIN
+    } else if member(OPERATIONS_ADMIN) {
+        OPERATIONS_ADMIN
+    } else {
+        "User"
+    }
 }
 
 pub(super) fn user_node(model: &Model, name: &str) -> Option<Node> {
