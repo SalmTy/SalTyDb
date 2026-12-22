@@ -118,8 +118,8 @@ fn an_empty_log_opens_and_takes_entries() {
         assert_eq!(state(&log), (Vec::new(), 0, None, None), "round {round}");
         assert!(log.is_empty());
         assert!(log.read_range(0, u64::MAX).unwrap().is_empty());
-        assert_eq!(log.log_id_at(0), None);
-        assert_eq!(log.log_id_at(1), None);
+        assert_eq!(log.log_id_at(0).unwrap(), None);
+        assert_eq!(log.log_id_at(1).unwrap(), None);
         drop(log);
         assert_eq!(std::fs::metadata(dir.path().join(LOG_FILE)).unwrap().len(), 0);
     }
@@ -168,7 +168,7 @@ fn one_entry_is_a_frame_of_its_id_and_its_payload() {
         let Op::WriteCells { cells, .. } = &c.ops[0] else { panic!("a write") };
         let CellValue::Number(v) = cells[0].value else { panic!("a number") };
         assert_eq!(v.to_bits(), (-0.0f64).to_bits(), "from {from}");
-        assert_eq!(log.log_id_at(entry.log_id.index), Some(entry.log_id), "from {from}");
+        assert_eq!(log.log_id_at(entry.log_id.index).unwrap(), Some(entry.log_id), "from {from}");
         assert_eq!(state(&log).2.map(|l| l.index), Some(0x1112_1314_1516_1718 + u64::from(from == "memory")));
         if from == "memory" {
             truncate_after(&mut log.clone(), Some(entry.log_id));
@@ -211,10 +211,10 @@ fn many_entries_are_found_again_by_their_ids() {
     same(&log.read_range(0, u64::MAX).unwrap(), &all);
     same(&log.read_range(2_990, 2_993).unwrap(), &all[2_989..2_992]);
     for e in &all {
-        assert_eq!(log.log_id_at(e.log_id.index), Some(e.log_id));
+        assert_eq!(log.log_id_at(e.log_id.index).unwrap(), Some(e.log_id));
     }
-    assert_eq!(log.log_id_at(0), None);
-    assert_eq!(log.log_id_at(N + 1), None);
+    assert_eq!(log.log_id_at(0).unwrap(), None);
+    assert_eq!(log.log_id_at(N + 1).unwrap(), None);
 }
 
 /// Opening a log decodes no entry: frames that are whole by their
@@ -240,7 +240,7 @@ fn an_entry_that_cannot_be_decoded_is_refused_where_it_is_read() {
         let whole = std::fs::read(&path).unwrap();
         let log = open(dir.path());
         assert_eq!(state(&log).0, vec![1, 2, 3]);
-        assert_eq!(log.log_id_at(2), Some(id));
+        assert_eq!(log.log_id_at(2).unwrap(), Some(id));
         same(&log.read_range(1, 2).unwrap(), &[mixed(1, 1)]);
         same(&log.read_range(3, 4).unwrap(), &[mixed(2, 3)]);
         for (from, to) in [(2, 3), (1, 4), (0, u64::MAX)] {
@@ -521,8 +521,8 @@ fn a_purged_log_starts_after_what_was_purged() {
             let last = want.last().map_or(purged, |e| e.log_id);
             assert_eq!(state(log), (ids, end, Some(last), Some(purged)));
             same(&log.read_range(0, u64::MAX).unwrap(), want);
-            assert_eq!(log.log_id_at(purged.index), Some(purged));
-            assert_eq!(log.log_id_at(purged.index.saturating_sub(1)), None);
+            assert_eq!(log.log_id_at(purged.index).unwrap(), Some(purged));
+            assert_eq!(log.log_id_at(purged.index.saturating_sub(1)).unwrap(), None);
             assert_eq!(std::fs::metadata(dir.path().join(LOG_FILE)).unwrap().len(), end);
             let again = open(dir.path());
             assert_eq!(state(&again), state(log));
@@ -551,10 +551,228 @@ fn a_purged_log_starts_after_what_was_purged() {
     }
 }
 
+/// The id of an entry is told from memory or from its frame, and a frame
+/// is believed only with its checksum: a byte of an entry changed in the
+/// file after the log was opened (in its id, in its payload, small frame
+/// and one larger than a piece read) is refused with the file and the
+/// place where its id is asked for, as where the entry is read, and the
+/// ids of the other entries are told. A log is not cut back to such an
+/// entry, nor a gap closed down to it: the file and the log's state stay
+/// as they were. An entry still in memory is told from there.
+#[test]
+fn the_id_of_an_entry_changed_after_the_log_was_opened_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut all: Vec<Entry> = (1..=6).map(|i| mixed(3, i)).collect();
+    let EntryPayload::Normal(c) = &mut all[2].payload else { panic!("a command") };
+    c.part.as_mut().unwrap().bytes = Bytes((0..PART_BYTES).map(|k| (k * 7) as u8).collect());
+    open(dir.path()).append_entries(all.clone()).unwrap();
+    let path = dir.path().join(LOG_FILE);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut tried = 0;
+    for (k, &(at, len)) in frames(&bytes).iter().enumerate() {
+        let index = k as u64 + 1;
+        // (Every byte of the id; the term's low byte is offset 16.)
+        for changed in (at + 8..at + 8 + ID_BYTES).chain([at + 8 + ID_BYTES, at + len / 2, at + len - 1]) {
+            std::fs::write(&path, &bytes).unwrap();
+            let mut log = open(dir.path());
+            assert_eq!(log.log_id_at(index).unwrap(), Some(all[k].log_id));
+            let mut now = bytes.clone();
+            now[changed] ^= 0x04;
+            std::fs::write(&path, &now).unwrap();
+            let why = log.log_id_at(index).expect_err("the id of a changed entry was told");
+            let text = why.to_string();
+            assert_eq!(why.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                text.contains(LOG_FILE) && text.contains(&format!("offset {at} ")) && text.contains("checksum"),
+                "{text}"
+            );
+            for (other, e) in all.iter().enumerate().filter(|(other, _)| *other != k) {
+                assert_eq!(log.log_id_at(other as u64 + 1).unwrap(), Some(e.log_id));
+            }
+            // Not cut back to it: nothing is cut, nothing forgotten.
+            if index < 6 {
+                let before = state(&log);
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let cut = rt.block_on(RaftLogStorage::truncate_after(&mut log, Some(all[k].log_id)));
+                assert!(cut.expect_err("cut back to a changed entry").to_string().contains("checksum"));
+                assert_eq!(state(&log), before);
+                assert!(std::fs::read(&path).unwrap() == now, "the log is left as it is");
+            }
+            tried += 1;
+        }
+    }
+    assert_eq!(tried, 6 * (ID_BYTES + 3));
+    // A file that ends inside the frame, and one that is gone.
+    std::fs::write(&path, &bytes).unwrap();
+    let log = open(dir.path());
+    let (at, len) = frames(&bytes)[5];
+    std::fs::write(&path, &bytes[..at + len - 1]).unwrap();
+    assert!(log.log_id_at(6).expect_err("a frame cut short").to_string().contains(&format!("offset {at} ")));
+    assert_eq!(log.log_id_at(5).unwrap(), Some(all[4].log_id));
+    std::fs::write(&path, &bytes[..at + 8 + ID_BYTES - 1]).unwrap();
+    assert!(log.log_id_at(6).is_err(), "a frame cut short in its id");
+    std::fs::remove_file(&path).unwrap();
+    assert!(log.log_id_at(5).is_err(), "a log file that is gone");
+    assert_eq!(log.log_id_at(7).unwrap(), None);
+    drop(log);
+    // A gap is not closed down to a changed entry (entries 1 to 3, 5, 6).
+    let (gap_at, gap_len) = frames(&bytes)[3];
+    let gapped = [&bytes[..gap_at], &bytes[gap_at + gap_len..]].concat();
+    std::fs::write(&path, &gapped).unwrap();
+    let log = open(dir.path());
+    let before = state(&log);
+    let (at, _) = frames(&bytes)[2];
+    let mut now = gapped.clone();
+    now[at + 16] ^= 0x04;
+    std::fs::write(&path, &now).unwrap();
+    assert!(log.close_a_gap().expect_err("a gap closed down to a changed entry").to_string().contains("checksum"));
+    assert_eq!(state(&log), before);
+    assert!(std::fs::read(&path).unwrap() == now, "the log is left as it is");
+    std::fs::write(&path, &gapped).unwrap();
+    log.close_a_gap().unwrap();
+    assert_eq!(state(&log), (vec![1, 2, 3], gap_at as u64, Some(all[2].log_id), None));
+    drop(log);
+    // From memory: the entries appended are told without the file.
+    std::fs::write(&path, &bytes[..frames(&bytes)[1].0]).unwrap();
+    let mut log = open(dir.path());
+    log.append_entries(all[1..].to_vec()).unwrap();
+    assert_eq!(log.inner.lock().tail.len(), 5);
+    let mut now = bytes.clone();
+    now[frames(&bytes)[4].0 + 16] ^= 0x04;
+    now[16] ^= 0x04;
+    std::fs::write(&path, &now).unwrap();
+    assert_eq!(log.log_id_at(5).unwrap(), Some(all[4].log_id), "from memory");
+    assert!(log.log_id_at(1).is_err(), "from the file: entry 1 is not in memory");
+    truncate_after(&mut log, Some(all[4].log_id));
+    assert_eq!(state(&log).2, Some(all[4].log_id));
+    assert_eq!(state(&log).0, vec![1, 2, 3, 4, 5]);
+}
+
+/// The indexes of a log's entries rise, where they are written as where
+/// they are read: an entry whose index is that of the last entry or one
+/// before it (alone, or anywhere in the entries of one append; after an
+/// entry of the largest index there is) is not appended, nor is any entry
+/// handed over with it. The file and the log are as they were, the log
+/// takes the next entry, and it opens again. (Appended, such an entry
+/// made a log that the next start refused whole.)
+#[test]
+fn an_entry_whose_index_does_not_rise_is_not_appended() {
+    let cases: [(&str, Vec<Entry>, &str); 5] = [
+        ("the last index again", vec![mixed(2, 3)], "entry 3 follows entry 3"),
+        ("an earlier index", vec![mixed(2, 1)], "entry 1 follows entry 3"),
+        ("the first of several", vec![mixed(2, 3), mixed(2, 4)], "entry 3 follows entry 3"),
+        ("twice in one append", vec![mixed(2, 4), mixed(2, 5), mixed(2, 5), mixed(2, 6)], "entry 5 follows entry 5"),
+        ("back in one append", vec![mixed(2, 4), mixed(2, 9), mixed(2, 8)], "entry 8 follows entry 9"),
+    ];
+    for (what, entries, says) in cases {
+        for in_memory in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = open(dir.path());
+            log.append_entries((1..=3).map(|i| mixed(1, i))).unwrap();
+            if !in_memory {
+                log = open(dir.path());
+            }
+            let path = dir.path().join(LOG_FILE);
+            let (bytes, before) = (std::fs::read(&path).unwrap(), state(&log));
+            let tail = log.inner.lock().tail.len();
+            let why = log.append_entries(entries.clone()).expect_err(what);
+            let text = why.to_string();
+            assert_eq!(why.kind(), std::io::ErrorKind::InvalidInput, "{what}");
+            assert!(text.contains(LOG_FILE) && text.contains(says) && text.contains("not appended"), "{what}: {text}");
+            assert!(std::fs::read(&path).unwrap() == bytes, "{what}: the file is as it was");
+            assert_eq!((state(&log), log.inner.lock().tail.len()), (before, tail), "{what}");
+            // The log goes on, and opens again.
+            log.append_entries([mixed(2, 4), mixed(2, 7)]).unwrap();
+            let want = [mixed(1, 1), mixed(1, 2), mixed(1, 3), mixed(2, 4), mixed(2, 7)];
+            same(&log.read_range(0, u64::MAX).unwrap(), &want);
+            drop(log);
+            same(&open(dir.path()).read_range(0, u64::MAX).unwrap(), &want);
+        }
+    }
+    // An empty log takes any index first, and not the same twice (the
+    // largest index there is included: nothing follows it).
+    let dir = tempfile::tempdir().unwrap();
+    let log = open(dir.path());
+    assert!(log.append_entries([mixed(1, 0), mixed(1, 0)]).is_err());
+    assert_eq!(std::fs::metadata(dir.path().join(LOG_FILE)).unwrap().len(), 0);
+    log.append_entries([mixed(1, 0)]).unwrap();
+    assert!(log.append_entries([mixed(1, 0)]).is_err(), "entry 0 twice");
+    log.append_entries([at(1, u64::MAX, cmd(1, Vec::new()))]).unwrap();
+    for index in [7, u64::MAX] {
+        let why =
+            log.append_entries([at(1, index, cmd(1, Vec::new()))]).expect_err("after the largest index").to_string();
+        assert!(why.contains(&format!("entry {index} follows entry {}", u64::MAX)), "{why}");
+    }
+    drop(log);
+    let mut log = open(dir.path());
+    assert_eq!(state(&log).0, vec![0, u64::MAX]);
+    // Cut back, the log takes the indexes after the cut again; purged, any.
+    truncate_after(&mut log, Some(mixed(1, 0).log_id));
+    log.append_entries([mixed(2, 1), mixed(2, 2)]).unwrap();
+    assert!(log.append_entries([mixed(2, 2)]).is_err());
+    log.purge_upto(mixed(2, 2).log_id).unwrap();
+    log.append_entries([mixed(3, 3)]).unwrap();
+    assert_eq!(state(&open(dir.path())).0, vec![3]);
+}
+
+/// A frame holds an entry's id and its payload and nothing after it:
+/// bytes after the payload's CBOR under a checksum that matches (one
+/// byte, many, a second payload) make the frame no entry. It is refused
+/// where it is read, with the file, the place and how many bytes follow,
+/// the entries around it are read, and after a damaged entry it does not
+/// count as a whole one. (They were passed over, and the entry read.)
+#[test]
+fn bytes_after_an_entrys_payload_make_the_frame_no_entry() {
+    let content = |e: &Entry| {
+        let mut c = id_bytes(&e.log_id).to_vec();
+        ciborium::into_writer(&e.payload, &mut c).unwrap();
+        c
+    };
+    let second = content(&mixed(1, 3))[ID_BYTES..].to_vec();
+    let junks: [&[u8]; 5] = [&[0], &[0xff], b"JUNK AFTER THE ENTRY \xff\xff\xff", &second, &[0xf6; 70_000]];
+    for index in 4..8 {
+        let entry = mixed(2, index);
+        assert!(entry_of(&content(&entry)).is_ok(), "an entry of every kind is read to its end");
+        for junk in junks {
+            let dir = tempfile::tempdir().unwrap();
+            open(dir.path()).append_entries((1..=3).map(|i| mixed(1, i))).unwrap();
+            let path = dir.path().join(LOG_FILE);
+            let whole = std::fs::read(&path).unwrap();
+            let bad = frame(&[&content(&entry)[..], junk].concat());
+            let said = entry_of(&bad[8..]).expect_err("bytes after the payload were passed over");
+            assert_eq!(said, format!("{} bytes follow the entry in its frame", junk.len()));
+            let bytes = [&whole[..], &bad, &frame(&content(&mixed(2, 8)))].concat();
+            std::fs::write(&path, &bytes).unwrap();
+            let log = open(dir.path());
+            assert_eq!(state(&log).0, vec![1, 2, 3, index, 8]);
+            assert_eq!(log.log_id_at(index).unwrap(), Some(entry.log_id));
+            same(&log.read_range(1, 4).unwrap(), &[mixed(1, 1), mixed(1, 2), mixed(1, 3)]);
+            same(&log.read_range(8, 9).unwrap(), &[mixed(2, 8)]);
+            let why = log.read_range(index, index + 1).expect_err("bytes after the payload were passed over");
+            let text = why.to_string();
+            assert_eq!(why.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                text.contains(LOG_FILE) && text.contains(&format!("offset {} ", whole.len())) && text.contains(&said),
+                "{text}"
+            );
+            drop(log);
+            assert!(std::fs::read(&path).unwrap() == bytes, "the log is left as it is");
+            // After a damaged entry it is no whole entry: the tail is cut.
+            let mut damaged = frame(&content(&mixed(1, 4)));
+            damaged[9] ^= 0x10;
+            std::fs::write(&path, [&whole[..], &damaged, &bad].concat()).unwrap();
+            assert_eq!(state(&open(dir.path())).0, vec![1, 2, 3]);
+            assert!(std::fs::read(&path).unwrap() == whole, "the tail is cut away");
+        }
+    }
+}
+
 /// A folder of the format before this one (4: a frame held the entry as
 /// CBOR with its log id in it, and no id before it) is refused with the
-/// folder and both formats, and left as it is; so is its log under this
-/// format's mark (bytes of an entry's CBOR are no id of a log).
+/// folder and both formats, and left as it is: the mark is what tells the
+/// format. (Under this format's mark the bytes of such a log would be read
+/// as ids, 24 bytes of an entry's CBOR each: no entry of it is read as an
+/// entry, and of several the same bytes are the same index again.)
 #[test]
 fn a_folder_of_the_format_before_is_refused() {
     assert_eq!(FORMAT, 5);
@@ -573,16 +791,28 @@ fn a_folder_of_the_format_before_is_refused() {
     );
     assert!(std::fs::read(dir.path().join(LOG_FILE)).unwrap() == old, "the log is left as it is");
     assert_eq!(std::fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap(), "4\n");
-    // The same log under this format's mark is no log of this format.
+    // The same log under this format's mark: its frames begin alike, so
+    // the second is the first's index again.
     std::fs::write(dir.path().join(FORMAT_FILE), "5\n").unwrap();
-    assert!(LogStore::open(dir.path(), SyncMode::Never).is_err(), "entries of format 4 were taken as format 5");
+    let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("entries of format 4 were taken as format 5");
+    assert!(why.to_string().contains("follows entry"), "{why}");
     assert!(std::fs::read(dir.path().join(LOG_FILE)).unwrap() == old, "the log is left as it is");
+    // One such frame alone has an index, and is no entry where it is read.
+    for i in 1..=3 {
+        std::fs::write(dir.path().join(LOG_FILE), frame(&written(&mixed(1, i)))).unwrap();
+        let log = open(dir.path());
+        let found = state(&log).0;
+        assert_eq!(found.len(), 1);
+        assert!(log.read_range(0, u64::MAX).is_err(), "an entry of format 4 was read as one of format 5");
+        assert!(entry_of(&written(&mixed(1, i))).is_err());
+    }
 }
 
 /// What opening a log costs (printed with `SALTYDB_LOG_OPEN` set), on logs
 /// of the size a group keeps before its snapshot (64 MB): the time of
 /// `LogStore::open`, of reading the file and checking each frame without
-/// decoding an entry, and of decoding the entries alone.
+/// decoding an entry, and of decoding the entries alone; and what the
+/// appends that wrote the log took, and telling the id of its last entry.
 #[test]
 fn what_opening_a_log_costs() {
     if std::env::var_os("SALTYDB_LOG_OPEN").is_none() {
@@ -619,9 +849,13 @@ fn what_opening_a_log_costs() {
         let dir = tempfile::tempdir().unwrap();
         let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
         let mut index = 0u64;
+        let mut append = Duration::ZERO;
         while log.inner.lock().end < BYTES {
             let n = if what.starts_with("pieces") { 1 } else { 1_000 };
-            log.append_entries((0..n).map(|k| at(1, index + k + 1, make(index + k + 1)))).unwrap();
+            let entries: Vec<Entry> = (0..n).map(|k| at(1, index + k + 1, make(index + k + 1))).collect();
+            let t = Instant::now();
+            log.append_entries(entries).unwrap();
+            append += t.elapsed();
             index += n;
         }
         let (entries, bytes) = {
@@ -644,6 +878,14 @@ fn what_opening_a_log_costs() {
             let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
             assert_eq!(log.inner.lock().offsets.len(), entries);
         });
+        // The id of the last entry of a log just opened (from its frame).
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        let id = best(&mut || {
+            for _ in 0..100 {
+                std::hint::black_box(log.log_id_at(index).unwrap());
+            }
+        }) / 100;
+        drop(log);
         // The file read and every frame's checksum, no entry decoded.
         let frames = best(&mut || {
             let mut reader = BufReader::new(File::open(&path).unwrap());
@@ -673,7 +915,7 @@ fn what_opening_a_log_costs() {
             }
         });
         println!(
-            "{what}: {entries} entries, {bytes} bytes ({} a frame); open {open:?}, frames read and checked {frames:?}, entries decoded {decode:?}",
+            "{what}: {entries} entries, {bytes} bytes ({} a frame); appended in {append:?}; open {open:?}, frames read and checked {frames:?}, entries decoded {decode:?}; the id of the last entry {id:?}",
             bytes / entries as u64
         );
     }

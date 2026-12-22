@@ -3142,3 +3142,135 @@ fn the_refusal_of_a_consensus_log_with_an_entry_of_zeros_names_the_file() {
     assert!(!why.starts_with("PANIC"), "{why}");
     assert!(why.contains("raft.log"), "the refusal does not name the file: {why}");
 }
+
+/// What a node says of its member of shard 0: (last entry, last applied).
+fn shard_0(x: &Node) -> (Option<u64>, Option<u64>) {
+    let s = x.status();
+    let g = s["Groups"].as_array().unwrap().iter().find(|g| g["Group"] == "shard 0").unwrap().clone();
+    (g["LastLogIndex"].as_u64(), g["AppliedIndex"].as_u64())
+}
+
+/// Puts junk in the place of the payload of the frame `back` frames from
+/// the end of a consensus log: the frame keeps its entry's id and has a
+/// checksum that matches, and is no entry (what only a faulty writer
+/// leaves; a start reads the ids and decodes no entry). The frame's
+/// offset and its entry's index.
+fn no_entry(log: &Path, back: usize) -> (usize, u64) {
+    let bytes = std::fs::read(log).unwrap();
+    let all = frames(log);
+    let (at, len) = all[all.len() - 1 - back];
+    let mut content = bytes[at + 8..at + 8 + 24].to_vec();
+    let index = u64::from_le_bytes(content[..8].try_into().unwrap());
+    content.extend_from_slice(b"\xff\x13\x37 no entry");
+    let mut now = bytes[..at].to_vec();
+    now.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    now.extend_from_slice(&crc32fast::hash(&content).to_le_bytes());
+    now.extend_from_slice(&content);
+    now.extend_from_slice(&bytes[at + len..]);
+    std::fs::write(log, now).unwrap();
+    (at, index)
+}
+
+/// Hazard: an entry of a consensus log that is whole by its checksum and
+/// no entry, which the node has not applied yet (its database's own log
+/// lost its last record): the start reads the entry to apply it. The node
+/// does not start, and the refusal names the log and the place.
+#[test]
+fn the_refusal_of_a_consensus_log_entry_that_is_no_entry_names_the_file_and_the_place() {
+    let mut bad_at = 0;
+    let said = start_after(|folder| {
+        let logs = files(&folder.join("shards").join("0"), "sdtl");
+        let log = logs.last().unwrap();
+        cut(log, std::fs::metadata(log).unwrap().len() - 5);
+        bad_at = no_entry(&raft_log(folder, "shard-0"), 0).0;
+    });
+    let why = said.expect_err("the node started on an entry it cannot read and has not applied");
+    assert!(!why.starts_with("PANIC"), "{why}");
+    assert!(why.contains("raft.log") && why.contains(&format!("offset {bad_at} ")), "{why}");
+}
+
+/// Hazard: an entry of a consensus log that is whole by its checksum and
+/// no entry, which the node has applied: nothing reads it at the start,
+/// and the node starts. It is read when the node, as its group's leader,
+/// has to send it to a node that is behind. Node c misses six writes; the
+/// cluster stops; b, with such an entry among the six, and c start. Then:
+///
+/// * b's member of the group stops at the read and c gets neither that
+///   entry nor one after it; the shard has no leader and takes no write
+///   (as when b had not started), and nothing hangs or panics;
+/// * a started, the shard has a leader again, c is sent the entries, and
+///   writes and reads through every node, b too, are taken and alike;
+/// * b's folder removed, b joins again and holds what the others hold.
+#[test]
+fn an_applied_entry_that_is_no_entry_stops_its_group_on_the_node_that_has_to_send_it() {
+    let t = three_with(1, 3, 0);
+    let total = cell_q("K0", "Total", "Sales");
+    {
+        let n = t.refs();
+        for i in 0..4 {
+            put_soon(n[i % 3], "K0", &format!("R{i}"), "Sales", i as u64 + 1);
+        }
+        assert_eq!(agreed(&n, &total), vec![json!(10)]);
+        wait_until("the entries on every node", || n.iter().all(|x| shard_0(x) == shard_0(n[0])));
+    }
+    let Three { mut nodes, cl, dir, _turn } = t;
+    stop(vec![nodes.remove(2)]);
+    {
+        let n: Vec<&Node> = nodes.iter().collect();
+        for i in 0..6 {
+            put_soon(n[i % 2], "K0", "R4", "Sales", 20 + i as u64);
+        }
+        assert_eq!(agreed(&n, &total), vec![json!(35)]);
+        wait_until("the entries on both nodes", || {
+            shard_0(n[1]) == shard_0(n[0]) && shard_0(n[0]).0 == shard_0(n[0]).1
+        });
+    }
+    let held = shard_0(&nodes[0]).0.unwrap();
+    stop(nodes);
+    let log = raft_log(&dir.path().join("b"), "shard-0");
+    let (_, bad) = no_entry(&log, 2);
+    assert!(bad + 2 == held, "the entry is one of those c missed: {bad} of {held}");
+    let b = match cl.try_start(1, dir.path()) {
+        Ok(b) => b,
+        Err(why) => panic!("b did not start on an entry it has applied and need not read: {why}"),
+    };
+    let c = cl.start(2, dir.path());
+    let behind = shard_0(&c).0.unwrap();
+    assert!(behind < bad, "c holds the entry already: {behind}");
+    // b is elected (the longer log), reads the entry for c, and its
+    // member of the group stops: no leader, no write taken, c as it was.
+    wait_until("b to have led the shard and stopped", || shard_0(&b).0.is_some_and(|last| last > held));
+    assert_eq!(shard_0(&b).1, Some(held), "b applied what it appended as the leader");
+    // (Answered, not left waiting: 0 is a request that got no answer.)
+    for x in [&c, &b] {
+        assert_eq!(x.write("K0", "R5", "Sales", 1), 503, "a write to a shard whose only whole log cannot be read");
+    }
+    assert!(!b.leads("shard 0") && !c.leads("shard 0"));
+    assert_eq!(shard_0(&c), (Some(behind), Some(behind)), "c was sent entries of a log that cannot be read");
+    // With a, the shard goes on; b answers through the others.
+    let a = cl.start(0, dir.path());
+    {
+        let n = [&a, &b, &c];
+        wait_until("a leader of the shard", || a.leads("shard 0") || c.leads("shard 0"));
+        assert_eq!(agreed(&n, &total), vec![json!(35)]);
+        for (i, x) in n.iter().enumerate() {
+            put_soon(x, "K0", "R5", "Sales", 2 + i as u64);
+        }
+        fresh(&n, 2, &total, &[json!(39)]);
+        wait_until("the entries on a and c", || shard_0(&a) == shard_0(&c) && shard_0(&a).0 == shard_0(&a).1);
+        assert_eq!(shard_0(&b).1, Some(held), "b's member of the group stopped, and applied an entry since");
+        assert!(!b.leads("shard 0"));
+    }
+    // Its folder removed, b joins again.
+    stop(vec![b]);
+    std::fs::remove_dir_all(dir.path().join("b")).unwrap();
+    let b = cl.start(1, dir.path());
+    let n = [&a, &b, &c];
+    assert_eq!(agreed(&n, &total), vec![json!(39)]);
+    agreed(&n, &grid_q("K0"));
+    put_soon(&b, "K0", "R0", "Sales", 100);
+    fresh(&n, 1, &total, &[json!(138)]);
+    let stored = |x: &Node| x.db().model().cube("K0").unwrap().stored_cells();
+    wait_until("as many cells stored on every node", || n.iter().all(|x| stored(x) == stored(&a)));
+    stop(vec![a, b, c]);
+}

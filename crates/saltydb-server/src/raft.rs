@@ -3,7 +3,7 @@
 //!
 //! * The **Raft log** of a group lives in `<data>/raft/<group>/`: an
 //!   append-only file of CRC-framed entries (each its log id, then its
-//!   payload as CBOR: see `ID_BYTES`) plus the current vote.
+//!   payload as CBOR: see `frame`) plus the current vote.
 //! * The **state machine** is the database itself. Entry `i` of the catalog
 //!   group becomes catalog record `i`, entry `i` of a shard group shard record
 //!   `i` (blank and membership entries become empty records), so the
@@ -647,47 +647,8 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Opt
 const FORMAT_FILE: &str = "format";
 const FORMAT: u32 = 5;
 
-/// A frame of the log file is a length (u32) and a checksum (CRC-32, u32)
-/// of what follows: the entry's index, its term and the node that led the
-/// term (u64 each), then the entry's payload as CBOR. All numbers low byte
-/// first. Opening a log reads the ids and decodes no entry: decoding took
-/// nine tenths of the time to open a log of single-cell writes (0.6 s of
-/// 64 MB, 321,000 entries).
-const ID_BYTES: usize = 24;
-
-fn id_bytes(id: &LogId) -> [u8; ID_BYTES] {
-    let mut b = [0u8; ID_BYTES];
-    b[..8].copy_from_slice(&id.index.to_le_bytes());
-    b[8..16].copy_from_slice(&id.leader_id.term.to_le_bytes());
-    b[16..].copy_from_slice(&id.leader_id.node_id.to_le_bytes());
-    b
-}
-
-/// The log id at the start of a frame's content (`ID_BYTES` or more).
-fn id_of(b: &[u8]) -> LogId {
-    let n = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-    LogId::new(leader(n(8), n(16)), n(0))
-}
-
-/// The entry of a frame's content.
-fn entry_of(content: &[u8]) -> Result<Entry, String> {
-    if content.len() < ID_BYTES {
-        return Err(format!("a frame of {} bytes holds no entry", content.len()));
-    }
-    let payload = ciborium::from_reader(&content[ID_BYTES..]).map_err(|e| e.to_string())?;
-    Ok(Entry { log_id: id_of(content), payload })
-}
-
-/// An entry of the log file that is whole by its checksum and no entry.
-fn unreadable(path: &Path, offset: u64, why: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!(
-            "{}: the entry at offset {offset} cannot be read ({why}). It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
-            path.display()
-        ),
-    )
-}
+mod frame;
+use frame::{checked_id, entry_of, follows, id_bytes, id_of, unreadable, ID_BYTES};
 
 /// Refuses a group's folder written in another format, and marks a new
 /// one with this version's. A folder with consensus state and no mark is
@@ -892,6 +853,25 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+impl LogInner {
+    /// Log id of entry `index`, if present (or the last purged one): from
+    /// the entries in memory, else from the entry's frame, which is checked
+    /// against its checksum as an entry read is and not decoded. (What is
+    /// told as the log's last id, as applied and as a snapshot's last entry
+    /// is no byte that changed in the file since the log was opened.)
+    fn id_at(&self, index: u64) -> std::io::Result<Option<LogId>> {
+        if let Some(p) = self.last_purged.filter(|p| p.index == index) {
+            return Ok(Some(p));
+        }
+        let Ok(found) = self.offsets.binary_search_by_key(&index, |o| o.0) else { return Ok(None) };
+        let kept = self.tail.front().and_then(|f| self.tail.get(index.checked_sub(f.0.log_id.index)? as usize));
+        match kept {
+            Some((e, _)) => Ok(Some(e.log_id)),
+            None => checked_id(&self.path, self.offsets[found].1, self.offsets[found].2).map(Some),
+        }
+    }
+}
+
 impl LogStore {
     pub fn open(dir: &Path, sync_mode: SyncMode) -> std::io::Result<LogStore> {
         std::fs::create_dir_all(dir)?;
@@ -941,9 +921,7 @@ impl LogStore {
                 return Err(unreadable(&path, pos, &format!("a frame of {n} bytes holds no entry")));
             }
             let id = id_of(&buf);
-            if let Some(&(before, _, _)) = offsets.last().filter(|l| l.0 >= id.index) {
-                return Err(unreadable(&path, pos, &format!("entry {} follows entry {before}", id.index)));
-            }
+            follows(offsets.last().map(|l| l.0), id.index).map_err(|why| unreadable(&path, pos, &why))?;
             offsets.push((id.index, pos, 8 + n));
             last_log_id = Some(id);
             pos += 8 + n;
@@ -1023,18 +1001,8 @@ impl LogStore {
     }
 
     /// Log id of entry `index`, if present (or the last purged one).
-    pub fn log_id_at(&self, index: u64) -> Option<LogId> {
-        let inner = self.inner.lock();
-        if let Some(p) = inner.last_purged.filter(|p| p.index == index) {
-            return Some(p);
-        }
-        // (The id alone, from its frame: the entry is not decoded.)
-        let at = inner.offsets[inner.offsets.binary_search_by_key(&index, |o| o.0).ok()?].1;
-        let mut id = [0u8; ID_BYTES];
-        let mut f = File::open(&inner.path).ok()?;
-        f.seek(SeekFrom::Start(at + 8)).ok()?;
-        f.read_exact(&mut id).ok()?;
-        Some(id_of(&id))
+    pub fn log_id_at(&self, index: u64) -> std::io::Result<Option<LogId>> {
+        self.inner.lock().id_at(index)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1202,6 +1170,8 @@ impl LogStore {
         }
         tracing::warn!(dir = %dir.display(), before, after, "the consensus log holds a gap left by a snapshot install that did not finish: the entries after it are cut");
         let mut inner = self.inner.lock();
+        // (The entry before the gap becomes the last: its id, before the cut.)
+        let last_id = inner.id_at(before)?;
         inner.file.flush()?;
         set_len(&inner.path, offset)?;
         let keep = inner.offsets.partition_point(|(i, _, _)| *i <= before);
@@ -1209,14 +1179,7 @@ impl LogStore {
         inner.end = offset;
         inner.tail.clear();
         inner.tail_bytes = 0;
-        let last = inner.offsets.last().map(|(i, _, _)| *i);
-        let purged = inner.last_purged;
-        drop(inner);
-        let last_id = match last {
-            Some(i) => self.log_id_at(i),
-            None => purged,
-        };
-        self.inner.lock().last_log_id = last_id;
+        inner.last_log_id = last_id;
         Ok(())
     }
 
@@ -1226,7 +1189,14 @@ impl LogStore {
         let mut buf = Vec::new();
         let mut frames = Vec::new();
         let mut appended = Vec::new();
+        let mut last = inner.offsets.last().map(|l| l.0);
         for e in entries {
+            // (Nothing of the entries is written: the file is as it was.)
+            follows(last, e.log_id.index).map_err(|why| {
+                let why = format!("{}: {why}: the entries are not appended", inner.path.display());
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, why)
+            })?;
+            last = Some(e.log_id.index);
             // (Written where it goes: the length and the checksum after.)
             let at = buf.len();
             buf.extend_from_slice(&[0; 8]);
@@ -1358,6 +1328,12 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             if keep == inner.offsets.len() {
                 return Ok(());
             }
+            // The id of the entry that becomes the last, before anything
+            // is cut: one that cannot be told leaves the log as it is.
+            let last_id = match keep.checked_sub(1) {
+                Some(k) => inner.id_at(inner.offsets[k].0)?,
+                None => inner.last_purged,
+            };
             let cut = inner.offsets[keep].1;
             inner.file.flush()?;
             set_len(&inner.path, cut)?;
@@ -1368,16 +1344,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                     inner.tail_bytes -= n;
                 }
             }
+            inner.last_log_id = last_id;
             Ok(())
-        })?;
-        // Recompute the last log id from the file.
-        let last = { self.inner.lock().offsets.last().map(|(i, _, _)| *i) };
-        let last_id = match last {
-            Some(i) => self.log_id_at(i),
-            None => self.inner.lock().last_purged,
-        };
-        self.inner.lock().last_log_id = last_id;
-        Ok(())
+        })
     }
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
@@ -1576,7 +1545,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let log_id = if applied == 0 {
             None
         } else {
-            self.log.log_id_at(applied).or_else(|| installed_at(&self.log.dir(), applied))
+            self.log.log_id_at(applied)?.or_else(|| installed_at(&self.log.dir(), applied))
         };
         self.log.applied(applied)?;
         Ok((log_id, self.stored_membership()?))
@@ -1754,7 +1723,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                 None => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
         };
-        let last_log_id = if index == 0 { None } else { self.log.log_id_at(index) };
+        let last_log_id = if index == 0 { None } else { self.log.log_id_at(index)? };
         let sm = StateMachine { db: self.db.clone(), group: self.group, log: self.log.clone() };
         let membership = sm.stored_membership()?;
         let meta = SnapshotMeta { last_log_id, last_membership: membership };
