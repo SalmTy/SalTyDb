@@ -1292,3 +1292,33 @@ fn breakpoints_are_posted_as_a_list() {
     let one = c.add(line_bp(8, "Steps", "Prolog", 1));
     assert_eq!(one["ID"], json!(8), "{one}");
 }
+
+/// The variables of a frame are filtered and selected as the expansion
+/// asks: one is read by its name, whatever its case, with its value alone.
+#[test]
+fn one_variable_of_a_frame_is_read_by_its_name() {
+    let s = serve_with(600, 30);
+    model(&s);
+    s.process("Steps", json!({ "PrologProcedure": "nA = 10;\nnB = 20;\nsC = 'x';\n" }));
+    let mut c = s.debug("Steps", json!([]));
+    c.command("StepOver");
+    c.command("StepOver");
+    let read = |options: &str| {
+        let v = s.get(&format!("{}?$expand=CallStack($expand=Variables({options}))", c.path()));
+        v["CallStack"][0]["Variables"].clone()
+    };
+    assert_eq!(read("$filter=tolower(Name) eq 'nb';$select=Value"), json!([{ "Value": 20 }]));
+    // (A variable has its name in capitals.)
+    assert_eq!(read("$filter=Name eq 'NA'"), json!([{ "Name": "NA", "Value": 10 }]));
+    assert_eq!(read("$filter=Name eq 'ghost'"), json!([]));
+    // Without a filter: all of them, as before.
+    let all = read("$select=Name");
+    let names: Vec<&str> = all.as_array().unwrap().iter().filter_map(|v| v["Name"].as_str()).collect();
+    assert!(names.contains(&"NA") && names.contains(&"NB") && names.len() > 2, "{all}");
+    assert_eq!(read("$orderby=Name desc;$top=1;$select=Name").as_array().map(Vec::len), Some(1));
+    // A filter that names what a variable does not have is refused.
+    let (status, _) =
+        s.call("GET", &format!("{}?$expand=CallStack($expand=Variables($filter=Ghost eq 1))", c.path()), Value::Null);
+    assert_eq!(status, 400);
+    c.command("Continue");
+}

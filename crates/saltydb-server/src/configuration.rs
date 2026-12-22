@@ -7,6 +7,8 @@
 //!   unless `Server.ReferenceClients` is set: it is then the level of the
 //!   reference server's REST API that this build is validated against, in
 //!   the reference server's form (its clients choose their requests by it).
+//!   `AdminHost` is empty (there is none), and `DataBaseDirectory`, the
+//!   database's data folder, is there for operations administrators only.
 //! - `StaticConfiguration`: the configuration file as the server read it at
 //!   start, shaped as the file is (`docs/configuration.md`): `Server`,
 //!   `Logging`, `Reporting`, `Cluster`, and this database's entry of
@@ -53,7 +55,7 @@ fn security_mode(mode: SecurityMode) -> &'static str {
 /// Who the server is (`Configuration`, `Server`).
 fn identity(db: &dyn Backend, svc: &Services) -> Value {
     let mode = db.database().map_or(SecurityMode::Basic, |d| crate::config::security(d).mode);
-    json!({
+    let mut v = json!({
         "ServerName": svc.database,
         "ProductVersion": if svc.config.server.reference_clients { crate::compat::API_LEVEL } else { env!("CARGO_PKG_VERSION") },
         "SalTyDBVersion": env!("CARGO_PKG_VERSION"),
@@ -61,8 +63,20 @@ fn identity(db: &dyn Backend, svc: &Services) -> Value {
         "UsingSSL": svc.secure,
         "SecurityMode": security_mode(mode),
         "Clustered": svc.cluster.is_some(),
-    })
+        // (There is none: clients reach a database by its own address.)
+        "AdminHost": "",
+    });
+    // The database's folder, for those who may read the configuration (a
+    // path of the machine; anyone else is told of no such property).
+    if principal().can_operate() {
+        let folder = db.database().map(|d| d.config().storage.data_directory.to_string_lossy().into_owned());
+        v[DATA_FOLDER] = folder.unwrap_or_default().into();
+    }
+    v
 }
+
+/// The property of `Configuration` that says where the database's data is.
+const DATA_FOLDER: &str = "DataBaseDirectory";
 
 /// What clients ask at connect, under the names they ask by. Neither is a
 /// setting: sandboxes cannot be switched off, and a dimension takes further

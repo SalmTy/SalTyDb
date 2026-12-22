@@ -263,6 +263,19 @@ impl<'a> Evaluator<'a> {
                 }
             }
             ("properties", V::Member(None)) => V::Str(String::new()),
+            // The member's ancestors, the nearest first, each the first parent
+            // of the one before (a member under several parents has one line
+            // of them here, as `Ascendants` has).
+            ("ancestors", V::Member(Some(m))) => {
+                let mut out = Vec::new();
+                let mut above = self.parent(m);
+                while let Some(x) = above {
+                    out.push(vec![x]);
+                    above = self.parent(x);
+                }
+                V::Set(self.secure(out, limit))
+            }
+            ("ancestors", V::Member(None)) => V::Set(Vec::new()),
             ("ancestors", _) => return Err(err("use Ancestors(member, level)")),
             (n, v) => return Err(err(format!("'{n}' is not valid on {}", describe(&v)))),
         })

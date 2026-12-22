@@ -80,7 +80,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         // (In the sandbox the request names, as an executed run: see
         // `process::run`.)
         let session = start(&database, svc, process, &v, db.sandbox())?;
-        return Ok(Reply::json(201, context_json(&session, &session.snapshot(), opts, prefix)));
+        return Ok(Reply::json(201, context_json(&session, &session.snapshot(), opts, prefix)?));
     }
     let sessions = &svc.debug_sessions;
     match (method, &segs[0].key, segs.len()) {
@@ -90,13 +90,13 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 .lock()
                 .iter()
                 .map(|s| {
-                    let mut v = context_json(s, &s.snapshot(), opts, prefix);
+                    let mut v = context_json(s, &s.snapshot(), opts, prefix)?;
                     if let Some(m) = v.as_object_mut() {
                         m.remove("@odata.context");
                     }
-                    v
+                    Ok(v)
                 })
-                .collect();
+                .collect::<R<_>>()?;
             Ok(Reply::json(
                 200,
                 json!({ "@odata.context": format!("{prefix}$metadata#ProcessDebugContexts"), "value": all }),
@@ -105,7 +105,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         (_, Some(Key::Single(id)), n) => {
             let s = sessions.get(id).ok_or_else(|| Reply::from(Error::not_found("ProcessDebugContext", id.clone())))?;
             match (method, n) {
-                ("GET", 1) => Ok(Reply::json(200, context_json(&s, &s.snapshot(), opts, prefix))),
+                ("GET", 1) => Ok(Reply::json(200, context_json(&s, &s.snapshot(), opts, prefix)?)),
                 ("DELETE", 1) => Err(bad_request("DELETE not supported on this resource!")),
                 ("POST", 2) if segs[1].name.contains('.') => {
                     let cmd = match crate::compat::unqualify(&segs[1].name).as_deref() {
@@ -122,7 +122,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                         }
                     };
                     let state = s.resume(cmd).ok_or_else(|| bad_request("The process is not paused."))?;
-                    Ok(Reply::json(201, context_json(&s, &state, opts, prefix)))
+                    Ok(Reply::json(201, context_json(&s, &state, opts, prefix)?))
                 }
                 (_, 2) if segs[1].name.eq_ignore_ascii_case("Breakpoints") => {
                     breakpoints(&s, method, &segs[1].key, body, prefix)
@@ -428,7 +428,7 @@ fn context_url(opts: &QueryOptions, depth: usize) -> String {
     }
 }
 
-fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: &str) -> Value {
+fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: &str) -> R<Value> {
     let model_locks: Vec<Value> = if st.status == DebugStatus::Complete {
         Vec::new()
     } else {
@@ -466,7 +466,7 @@ fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: 
                 st.stack
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| {
+                    .map(|(i, f)| -> R<Value> {
                         let mut fm = Map::new();
                         fm.insert("ID".into(), (i + 1).to_string().into());
                         fm.insert("Procedure".into(), f.procedure.as_str().into());
@@ -482,26 +482,36 @@ fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: 
                                 }
                                 p
                             } else {
-                                Value::Array(
-                                    f.variables
-                                        .iter()
-                                        .map(|(n, v)| {
-                                            json!({ "Name": n, "Value": match v {
+                                // (Filtered, ordered, paged and selected as
+                                // the expansion asks: a client reads one
+                                // variable by its name so.)
+                                let all = f
+                                    .variables
+                                    .iter()
+                                    .map(|(n, v)| {
+                                        let mut m = Map::new();
+                                        m.insert("Name".into(), n.as_str().into());
+                                        m.insert(
+                                            "Value".into(),
+                                            match v {
                                                 ParamValue::Number(x) => crate::rest::num(*x),
                                                 ParamValue::Text(t) => Value::String(t.clone()),
-                                            } })
-                                        })
-                                        .collect(),
-                                )
+                                            },
+                                        );
+                                        m
+                                    })
+                                    .collect();
+                                let asked = crate::process::query_json(all, fopts)?;
+                                Value::Array(asked.into_iter().map(Value::Object).collect())
                             };
                             fm.insert(fnav.into(), v);
                         }
-                        Value::Object(fm)
+                        Ok(Value::Object(fm))
                     })
-                    .collect(),
+                    .collect::<R<_>>()?,
             ),
         };
         m.insert(nav.into(), v);
     }
-    Value::Object(m)
+    Ok(Value::Object(m))
 }

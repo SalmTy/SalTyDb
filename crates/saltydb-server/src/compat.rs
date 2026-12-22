@@ -48,6 +48,10 @@ pub const SANDBOX_HEADER: &str = sandbox_header!();
 /// request (and the session it opens) as that user.
 pub const IMPERSONATE_HEADER: &str = "TM1-Impersonate";
 
+/// The request header a client names itself in when it signs in: kept as
+/// the `Context` of the session the request opens.
+pub const SESSION_CONTEXT_HEADER: &str = "TM1-SessionContext";
+
 /// The name of the session cookie under `Server.ReferenceClients`. Clients
 /// written for the reference server look for their session under this name
 /// only: one that finds no cookie of this name signs in again with every

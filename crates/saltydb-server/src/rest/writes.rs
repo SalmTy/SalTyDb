@@ -290,6 +290,35 @@ fn cube_dimension_binds(v: &Value) -> R<Vec<String>> {
     Ok(dims)
 }
 
+/// The write that names one of a cube's dimensions in a property of the
+/// cube (`MEASURES_DIMENSION`, `TIME_DIMENSION`): the dimension a
+/// reference (`"Dimensions('d')"`) names, by its own name. A dimension
+/// the cube does not have is refused, and so is the change where cubes
+/// have no properties (a database whose users do not sign in).
+fn cube_dimension_property(model: &Model, c: &Cube, property: &str, bind: &Value) -> R<Op> {
+    use saltydb_core::security::{CUBES, CUBE_PROPERTIES};
+    let given = cube_dimension_binds(&Value::Array(vec![bind.clone()]))?;
+    let named = c
+        .dimensions()
+        .iter()
+        .find(|d| NameKey::new(d) == NameKey::new(&given[0]))
+        .ok_or_else(|| bad_request(format!("'{}' is not a dimension of the cube.", given[0])))?;
+    if model.cube(CUBE_PROPERTIES).is_err() {
+        return Err(bad_request(
+            "A cube's measures and time dimension are kept in its properties, which cubes have where users sign in",
+        ));
+    }
+    let id = |d: &str, e: &str| -> R<saltydb_core::ElementId> {
+        let d = model.dimension(d)?;
+        let h =
+            d.default_hierarchy().ok_or_else(|| Reply::from(Error::not_found("Hierarchy", d.name().to_string())))?;
+        Ok(d.lookup_in(h, e)?)
+    };
+    let coords = vec![id(CUBES, c.name())?, id(CUBE_PROPERTIES, property)?];
+    let value = saltydb_core::CellValue::String(named.as_str().into());
+    Ok(Op::WriteCells { cube: CUBE_PROPERTIES.into(), cells: vec![saltydb_core::CellWrite { coords, value }] })
+}
+
 /// The change that makes one element, edge or attribute of a hierarchy, and
 /// the key of what it makes.
 fn listed_ops(d: &Dimension, h: &str, coll: &str, body: &Value, ops: &mut Vec<Op>) -> R<String> {
@@ -517,7 +546,7 @@ pub(super) fn without_typed_axes(opts: &QueryOptions) -> QueryOptions {
 }
 
 /// The subset of one native view axis entry.
-fn axis_subset_node(
+pub(super) fn axis_subset_node(
     model: &Model,
     cube: &Cube,
     view: &saltydb_core::view::View,
@@ -761,6 +790,87 @@ pub(super) fn leave_group(db: &mut dyn Backend, svc: &Services, model: &Model, u
     Ok(Reply::no_content())
 }
 
+/// `SaveAs` of a subset, `{"Name", "MakePrivate", "MakeStatic"}`: the
+/// subset as it is, kept under `Name` (its own when none is given) among
+/// the public subsets or the caller's own; with `MakeStatic` a subset that
+/// follows an expression is kept as the list of what the expression gives
+/// the caller now. A subset there under that name is replaced. Answered
+/// with the subset kept.
+pub(super) fn save_subset_as(
+    db: &mut dyn Backend,
+    svc: &Services,
+    model: &Model,
+    subset: &Node,
+    body: &Value,
+    opts: &QueryOptions,
+) -> R<Reply> {
+    let Node::Subset(d, h, sub, owner @ (SubsetOwner::Public | SubsetOwner::Private)) = subset else {
+        return Err(Reply::error(405, "278", "This subset is not saved under another name."));
+    };
+    let flag = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad_request(format!("'{key}' must be true or false"))),
+    };
+    let (private, fixed) = (flag("MakePrivate")?, flag("MakeStatic")?);
+    if let Some(other) = body
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k)
+        .find(|k| !["Name", "MakePrivate", "MakeStatic"].contains(&k.as_str()))
+    {
+        return Err(bad_request(format!("SaveAs does not take '{other}'")));
+    }
+    let name = match body.get("Name") {
+        None | Some(Value::Null) => sub.name.clone(),
+        Some(Value::String(n)) if !n.trim().is_empty() => n.clone(),
+        Some(_) => return Err(bad_request("'Name' must be a name")),
+    };
+    refuse_signs(&name)?;
+    let (mut expression, mut elements) = (sub.expression.clone(), sub.elements.clone());
+    if let Some(set) = expression.take_if(|_| fixed) {
+        let p = principal();
+        let own = saltydb_core::security::ElementFilter::new(model, &p);
+        let filter = listing_filter(owner, &own, model);
+        let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
+        let axis = saltydb_core::mdx::execute_set_with(model, &set, svc.mdx, &filter, source)?;
+        elements = axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect();
+    }
+    let hh = hier(d, h);
+    let (dimension, hierarchy) = (d.name().to_string(), hh.name().to_string());
+    let user = principal().user.clone();
+    let mut ops = Vec::new();
+    let kept = saltydb_core::dimension::Subset { name: name.clone(), expression, elements };
+    let (expression, elements) = (kept.expression.clone(), kept.elements.clone());
+    if private {
+        if model.private_subset(&user, d.name(), hh.name(), &name).is_some() {
+            ops.push(Op::DeletePrivateSubset {
+                user: user.clone(),
+                dimension: dimension.clone(),
+                hierarchy: hierarchy.clone(),
+                name: name.clone(),
+            });
+        }
+        ops.push(Op::CreatePrivateSubset { user, dimension, hierarchy, name, expression, elements });
+    } else {
+        if hh.subset(&name).is_some() {
+            ops.push(Op::DeleteSubset {
+                dimension: dimension.clone(),
+                hierarchy: hierarchy.clone(),
+                name: name.clone(),
+            });
+        }
+        ops.push(Op::CreateSubset { dimension, hierarchy, name, expression, elements });
+    }
+    db.execute(ops)?;
+    let owner = if private { SubsetOwner::Private } else { SubsetOwner::Public };
+    let node = Node::Subset(d.clone(), h.clone(), Arc::new(kept), owner);
+    let mut v = render_entity(model, &node, opts)?;
+    prepend_context(&mut v, format!("../../../$metadata#{}/$entity", node.context_path()));
+    Ok(Reply::json(201, v))
+}
+
 /// A subset's elements replaced by the ones a list of references names
 /// (`[{"@odata.id": "Dimensions('d')/Hierarchies('h')/Elements('e')"}]`):
 /// the subset is then a static one of these, in the order given.
@@ -996,6 +1106,12 @@ pub(super) fn patch_ops(
                         if !same {
                             return Err(bad_request("A cube's dimensions cannot be changed."));
                         }
+                    }
+                    // Which of the cube's dimensions holds its measures, or
+                    // its time: kept as the cube's property of that name.
+                    "MeasuresDimension@odata.bind" | "TimeDimension@odata.bind" => {
+                        let property = if k.starts_with('M') { "MEASURES_DIMENSION" } else { "TIME_DIMENSION" };
+                        ops.push(cube_dimension_property(model, c, property, v)?);
                     }
                     other => return Err(bad_request(format!("Cube PATCH does not support '{other}'"))),
                 }

@@ -37,6 +37,17 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   - What is asked for under a document of `Contents('Blobs')` (a file in a folder: there are no folders) is `404`, not `405`: a client asking whether a file is there takes `404` for its answer.
   - A subset read with `$select=*,Alias` is answered (a subset's alias is not kept: it reads empty).
   - `$select=Attributes/NetWeight` finds the attribute `Net Weight` (names are compared without their spaces) and answers under the attribute's own name.
+  - A session's `Context` is what the client that opened it called itself in the session-context header of its sign-in (its first 256 characters; empty when it said nothing).
+  - `Configuration/AdminHost` (empty: there is none) and, for operations administrators alone, `Configuration/DataBaseDirectory` (the database's data folder).
+  - A logger's level is set by its number too (`{"Level": 4}`: 0 Fatal, 1 Error, 2 Warning, 3 Info, 4 Debug, 6 Off).
+  - `GET MessageLog()`: the event log's entries asked for as a function, answered as `MessageLogEntries`.
+  - `$filter` ranges over a list of plain values with a lambda: `Tuple/any(e: e eq 'Jan')` finds the changes of the transaction log by an element.
+  - `$filter` has `isof`: `isof(value, Edm.String)` (what kind of value a property holds) and `isof(<alias>.NativeView)` (what kind of view a view is); a path may be read through a type (`<alias>.NativeView/Rows/any(r: r/Subset/Name eq 's')`), and a native view's `Rows`, `Columns` and `Titles` are ranged over in a filter. So the native views that use a subset, and the chores that pass a text, are found as such a client looks for them.
+  - `POST .../Subsets('s')/<alias>.SaveAs` (`{"Name", "MakePrivate", "MakeStatic"}`): the subset kept under a name, public or the caller's own, with `MakeStatic` as the list of what its expression gives now.
+  - `PATCH Cubes('c')` takes `MeasuresDimension@odata.bind` and `TimeDimension@odata.bind`: one of the cube's dimensions, kept in the cube's property (where cubes have properties: where users sign in).
+  - `POST Cellsets('id')/<alias>.Update` (`{"BeginOrdinal", "Value"}`, with `ReferenceCell@odata.bind` and `ReferenceCube@odata.bind` for a spread in the proportions of another cell): the value written to, or spread from, the cell at that place of the cellset.
+  - The variables of a debugging run's frame are filtered, ordered, paged and selected as the expansion asks (`$expand=CallStack($expand=Variables($filter=tolower(Name) eq 'nb';$select=Value))`): the filter was passed over and every variable given.
+- MDX: `member.Ancestors`: the member's ancestors, the nearest first, each the first parent of the one before (it was refused).
 
 ### Changed
 

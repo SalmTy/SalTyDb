@@ -43,7 +43,7 @@ pub fn dispatch(call: &Call<'_>) -> R<Reply> {
     let p = principal();
     if segs[0].name.eq_ignore_ascii_case("ActiveSession") {
         let number = svc.session.as_deref().and_then(|s| sessions.number(s)).unwrap_or(0);
-        let info = SessionInfo { number, user: p.user.clone() };
+        let info = SessionInfo { number, user: p.user.clone(), context: sessions.context_of(number) };
         if is_threads(segs) {
             return threads(call, &info, "ActiveSession");
         }
@@ -114,7 +114,7 @@ fn context(opts: &QueryOptions) -> String {
 fn render(svc: &Services, s: &SessionInfo, opts: &QueryOptions) -> R<Map<String, Value>> {
     let mut m = Map::new();
     m.insert("ID".into(), s.number.into());
-    m.insert("Context".into(), "".into());
+    m.insert("Context".into(), s.context.as_str().into());
     m.insert("Active".into(), true.into());
     let mut m = select_props(m, opts.select.as_deref(), None);
     for e in &opts.expand {

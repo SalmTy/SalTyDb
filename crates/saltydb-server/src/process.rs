@@ -853,6 +853,17 @@ impl<'a> Target for JsonTarget<'a> {
             _ => None,
         }
     }
+
+    /// The entries of a list of plain values (the element names of a
+    /// change in the log).
+    fn values(&self, name: &str) -> Option<Vec<crate::filter::Val>> {
+        match self.0.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))?.1 {
+            Value::Array(items) if items.iter().all(|v| !v.is_object() && !v.is_array()) => {
+                Some(items.iter().map(crate::filter::Val::from_json).collect())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// `$filter`, `$orderby`, `$skip`, `$top` and `$select` over rendered

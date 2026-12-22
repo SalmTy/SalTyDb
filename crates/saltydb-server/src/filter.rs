@@ -24,6 +24,9 @@ pub enum Expr {
     Or(Box<Expr>, Box<Expr>),
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// `isof(Type)`: whether the item is of a type; `isof(value, Type)`:
+    /// whether a value is. The type as written, without its namespace.
+    IsOf(Option<Box<Expr>>, String),
     /// `add`, `sub`, `mul`, `div`, `mod`.
     Arith(ArithOp, Box<Expr>, Box<Expr>),
     Lambda {
@@ -406,6 +409,15 @@ impl Parser {
                     // (Known with its arguments counted as it is read, as on the
                     // reference server: also where it would not be worked out.)
                     let name = w.to_ascii_lowercase();
+                    if name == "isof" {
+                        // (Its last argument names a type, and is no path.)
+                        let named = match args.pop() {
+                            Some(Expr::Path(p)) if p.len() == 1 && args.len() <= 1 => type_named(&p[0]),
+                            Some(_) if args.len() <= 1 => return Err(self.err("isof takes the name of a type")),
+                            _ => return Err(format!("Incorrect number of parameters specified to function {w}.")),
+                        };
+                        return Ok(Expr::IsOf(args.pop().map(Box::new), named));
+                    }
                     match arities(&name) {
                         None => return Err(format!("Function {w} unknown or currently not supported!")),
                         Some(n) if !n.contains(&args.len()) => {
@@ -415,7 +427,10 @@ impl Parser {
                     }
                     return Ok(Expr::Call(name, args));
                 }
-                let mut path = vec![w];
+                // A type the path is read as (`<alias>.NativeView/Rows`) is
+                // left out: what is not of the type has no such property.
+                let cast = is_cast(&w) && self.peek() == Some(&Tok::Slash);
+                let mut path = if cast { Vec::new() } else { vec![w] };
                 while self.peek() == Some(&Tok::Slash) {
                     self.pos += 1;
                     let Some(Tok::Ident(seg)) = self.next() else {
@@ -438,13 +453,33 @@ impl Parser {
                         self.expect(Tok::RParen, "expecting ')'")?;
                         return Ok(Expr::Lambda { any: lower == "any", nav: path, var, body: Box::new(body) });
                     }
-                    path.push(seg);
+                    if !(is_cast(&seg) && self.peek() == Some(&Tok::Slash)) {
+                        path.push(seg);
+                    }
+                }
+                if path.is_empty() {
+                    return Err(self.err("expecting a property name"));
                 }
                 Ok(Expr::Path(path))
             }
             _ => Err(self.err("expecting an expression")),
         }
     }
+}
+
+/// Whether a path segment names a type (`<alias>.NativeView`,
+/// `<namespace>.NativeView`): a qualified name, which no property is.
+fn is_cast(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    [crate::compat::SCHEMA_ALIAS, crate::compat::TYPE_NAMESPACE].iter().any(|q| {
+        lower.strip_prefix(&q.to_ascii_lowercase()).is_some_and(|rest| rest.len() > 1 && rest.starts_with('.'))
+    })
+}
+
+/// The name of a type as `isof` compares it: without its namespace, in
+/// lower case (`Edm.String` -> `string`).
+fn type_named(written: &str) -> String {
+    written.rsplit('.').next().unwrap_or(written).to_ascii_lowercase()
 }
 
 /// How many bytes at the start of `b` are a date and time in UTC,
@@ -527,6 +562,17 @@ pub trait Target: Sized {
     fn follow(&self, _name: &str) -> Option<Option<Self>> {
         None
     }
+    /// The plain values of a collection property (the element names of a
+    /// change): a lambda ranges over them, its variable being the value.
+    /// `None` if it is no such property.
+    fn values(&self, _name: &str) -> Option<Vec<Val>> {
+        None
+    }
+    /// Whether this is of the type named (`isof`; the name without its
+    /// namespace, in lower case). `None`: types are not told apart here.
+    fn is_of(&self, _named: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// The value of a property path of `t`, through single-valued navigation
@@ -568,10 +614,12 @@ pub struct InvalidRequest;
 struct Env<'a, T> {
     it: &'a T,
     vars: Vec<(String, &'a T)>,
+    /// Lambda variables that range over plain values.
+    values: Vec<(String, Val)>,
 }
 
 pub fn evaluate<T: Target>(e: &Expr, it: &T) -> Result<bool, InvalidRequest> {
-    let env = Env { it, vars: Vec::new() };
+    let env = Env { it, vars: Vec::new(), values: Vec::new() };
     match eval(e, &env)? {
         // (A number or text is no condition.)
         Val::Num(_) | Val::Str(_) => Err(InvalidRequest),
@@ -592,6 +640,7 @@ pub fn paths(e: &Expr, f: &mut impl FnMut(&[String])) {
             paths(b, f);
         }
         Expr::Call(_, args) => args.iter().for_each(|a| paths(a, f)),
+        Expr::IsOf(value, _) => value.iter().for_each(|v| paths(v, f)),
         Expr::Lambda { nav, body, .. } => {
             f(nav);
             paths(body, f);
@@ -601,7 +650,7 @@ pub fn paths(e: &Expr, f: &mut impl FnMut(&[String])) {
 
 /// Evaluates an expression to a value (used by `$orderby`).
 pub fn evaluate_value<T: Target>(e: &Expr, it: &T) -> Result<Val, InvalidRequest> {
-    let env = Env { it, vars: Vec::new() };
+    let env = Env { it, vars: Vec::new(), values: Vec::new() };
     eval(e, &env)
 }
 
@@ -637,6 +686,10 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
         Expr::Lit(v) => v.clone(),
         Expr::Int(n) => Val::Num(*n),
         Expr::Path(path) => {
+            // (A variable that stands for a plain value, named alone.)
+            if let ([_], Some((_, v))) = (&path[..], env.values.iter().rev().find(|(n, _)| *n == path[0])) {
+                return Ok(v.clone());
+            }
             let (target, rest) = match env.vars.iter().rev().find(|(n, _)| *n == path[0]) {
                 Some((_, t)) => (*t, &path[1..]),
                 None => (env.it, &path[..]),
@@ -645,6 +698,18 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
                 return Err(InvalidRequest);
             }
             path_val(target, rest)?
+        }
+        // (Of the item itself, or of the item a lambda variable stands for.)
+        Expr::IsOf(None, named) => Val::Bool(env.it.is_of(named).ok_or(InvalidRequest)?),
+        Expr::IsOf(Some(value), named) => {
+            let v = eval(value, env)?;
+            Val::Bool(match named.as_str() {
+                "string" => matches!(v, Val::Str(_)),
+                "boolean" => matches!(v, Val::Bool(_)),
+                "double" | "single" | "decimal" => matches!(v, Val::Num(_)),
+                "int32" | "int64" | "int16" | "byte" | "sbyte" => matches!(v, Val::Num(n) if n.fract() == 0.0),
+                _ => return Err(InvalidRequest),
+            })
         }
         Expr::Not(x) => Val::Bool(!eval(x, env)?.truthy()),
         Expr::And(a, b) => Val::Bool(eval(a, env)?.truthy() && eval(b, env)?.truthy()),
@@ -672,12 +737,29 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
             if rest.len() != 1 {
                 return Err(InvalidRequest);
             }
-            let items = target.navigate(&rest[0]).ok_or(InvalidRequest)?;
+            let (items, plain) = match target.navigate(&rest[0]) {
+                Some(items) => (items, Vec::new()),
+                None => (Vec::new(), target.values(&rest[0]).ok_or(InvalidRequest)?),
+            };
             let mut result = !*any;
+            for value in plain {
+                let mut values = env.values.clone();
+                values.push((var.clone(), value));
+                let inner = Env { it: env.it, vars: env.vars.clone(), values };
+                let hit = eval(body, &inner)?.truthy();
+                if *any && hit {
+                    result = true;
+                    break;
+                }
+                if !*any && !hit {
+                    result = false;
+                    break;
+                }
+            }
             for item in &items {
                 let mut vars: Vec<(String, &T)> = env.vars.clone();
                 vars.push((var.clone(), item));
-                let inner = Env { it: env.it, vars };
+                let inner = Env { it: env.it, vars, values: env.values.clone() };
                 let hit = eval(body, &inner)?.truthy();
                 if *any && hit {
                     result = true;

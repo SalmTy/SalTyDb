@@ -509,6 +509,8 @@ pub const ENTITIES: &[EntityType] = &[
             p("UsingSSL", BOOL),
             p("SecurityMode", STR),
             p("Clustered", BOOL),
+            p("AdminHost", STR),
+            p("DataBaseDirectory", STR),
         ],
         &[],
     ),

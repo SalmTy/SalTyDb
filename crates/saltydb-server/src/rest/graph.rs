@@ -1420,11 +1420,14 @@ pub(super) struct FilterNode<'a> {
     /// The node's properties, built when the first of them is read: a
     /// filter or an order over several properties builds them once.
     props: std::cell::OnceCell<Map<String, Value>>,
+    /// An entry of a native view's axis, standing on its subset: all a
+    /// filter reads of one is its `Subset`.
+    entry: bool,
 }
 
 impl<'a> FilterNode<'a> {
     pub(super) fn new(model: &'a Model, node: Node) -> Self {
-        FilterNode { model, node, cells: None, props: std::cell::OnceCell::new() }
+        FilterNode { model, node, cells: None, props: std::cell::OnceCell::new(), entry: false }
     }
 
     pub(super) fn with_cells(
@@ -1432,7 +1435,7 @@ impl<'a> FilterNode<'a> {
         node: Node,
         cells: Option<(&'a Cellset, &'a crate::cellset::Cells)>,
     ) -> Self {
-        FilterNode { model, node, cells, props: std::cell::OnceCell::new() }
+        FilterNode { model, node, cells, props: std::cell::OnceCell::new(), entry: false }
     }
 
     /// A property of a cell, as the cell is rendered (`cell_property`;
@@ -1491,6 +1494,9 @@ impl Target for FilterNode<'_> {
     }
 
     fn property(&self, path: &[String]) -> Option<Value> {
+        if self.entry {
+            return None;
+        }
         // A cell's properties are read where the filter reads them (see
         // `property_val`), never through `Node::props`: that takes the
         // cells' lock the pass already holds, and says no cell has a drill.
@@ -1578,6 +1584,9 @@ impl Target for FilterNode<'_> {
     }
 
     fn follow(&self, name: &str) -> Option<Option<Self>> {
+        if self.entry {
+            return name.eq_ignore_ascii_case("Subset").then(|| Some(FilterNode::new(self.model, self.node.clone())));
+        }
         let canonical = crate::schema::single_navigation(self.node.type_name(), name)?;
         match self.node.nav(self.model, canonical)? {
             Nav::One(node) => Some(Some(FilterNode::new(self.model, node))),
@@ -1586,7 +1595,42 @@ impl Target for FilterNode<'_> {
         }
     }
 
+    fn is_of(&self, named: &str) -> Option<bool> {
+        if self.entry {
+            return None;
+        }
+        Some(match &self.node {
+            // (A view is of its kind, and a view.)
+            Node::View(_, v, _) => match v.kind {
+                saltydb_core::view::ViewKind::Mdx { .. } => matches!(named, "mdxview" | "view"),
+                saltydb_core::view::ViewKind::Native(_) => matches!(named, "nativeview" | "view"),
+            },
+            node => node.type_name().eq_ignore_ascii_case(named),
+        })
+    }
+
     fn navigate(&self, name: &str) -> Option<Vec<Self>> {
+        if self.entry {
+            return None;
+        }
+        // The entries of a native view's axis (an MDX view has none).
+        if let Node::View(c, v, _) = &self.node {
+            if let Some(axis) = ["Rows", "Columns", "Titles"].iter().find(|a| a.eq_ignore_ascii_case(name)) {
+                let saltydb_core::view::ViewKind::Native(n) = &v.kind else { return Some(Vec::new()) };
+                let entries: Vec<&saltydb_core::view::ViewAxis> = match *axis {
+                    "Rows" => n.rows.iter().collect(),
+                    "Columns" => n.columns.iter().collect(),
+                    _ => n.titles.iter().map(|t| &t.axis).collect(),
+                };
+                return Some(
+                    entries
+                        .into_iter()
+                        .filter_map(|e| super::writes::axis_subset_node(self.model, c, v, e).ok())
+                        .map(|node| FilterNode { entry: true, ..FilterNode::new(self.model, node) })
+                        .collect(),
+                );
+            }
+        }
         let canonical = self.node.nav_props().iter().find(|p| p.eq_ignore_ascii_case(name))?;
         match self.node.nav(self.model, canonical)? {
             Nav::Many(items) => Some(items.into_iter().map(|node| FilterNode::new(self.model, node)).collect()),

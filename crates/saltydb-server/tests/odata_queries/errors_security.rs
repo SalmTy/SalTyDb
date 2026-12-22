@@ -109,7 +109,6 @@ fn functions_the_server_lacks_are_refused_wherever_they_are() {
         ("year(Attributes/Color) eq 2026", "year"),
         ("date(Name) eq '2026-01-01'", "date"),
         ("cast(Attributes/Score, 'Edm.Int32') eq 3", "cast"),
-        ("isof(Name, 'Edm.String')", "isof"),
         // (Three lambdas down.)
         ("Components/any(c: c/Components/any(g: round(g/Attributes/Score) eq 3))", "round"),
         // No level is above 4, so `and` would stop before the function.
@@ -124,6 +123,13 @@ fn functions_the_server_lacks_are_refused_wherever_they_are() {
             &format!("Function {function} unknown or currently not supported!"),
         );
     }
+    // (`isof` is known: its type is named, not written as a text.)
+    assert_refused(
+        &filter_status(ITEMS, "isof(Name, 'Edm.String')"),
+        400,
+        "Syntax error at end of $filter: isof takes the name of a type.",
+    );
+    assert_eq!(filter_status(ITEMS, "isof(Name, Edm.String) and Level eq 99").status, 200);
 }
 
 /// Each kind of malformed filter names its fault and, where it has one,
