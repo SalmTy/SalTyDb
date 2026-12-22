@@ -5,17 +5,11 @@ rule "Rate = Units * 2" at the leaves, Rate is 10 at Brin A, Tarv X (the 1.5
 stored there is hidden), 14 at Brin B, Tarv X and 22 at Brin C, Tarv Y.
 """
 
-import pytest
 from TM1py import Cube, Rules
-from TM1py.Exceptions import TM1pyRestException
-
 from test_cells_cubes import (  # noqa: F401
     COLS,
     CUBE,
     DIMENSIONS,
-    GAP_CUBE_CREATE_RULES,
-    GAP_CUBE_PATCH,
-    GAP_FILTER_REPLACE,
     MEASURES,
     ROWS,
     SEED,
@@ -164,7 +158,6 @@ def test_rules_are_replaced_and_removed(model):
     assert tm1.cubes.get_all_names_with_rules(skip_control_cubes=True) == []
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_CUBE_PATCH)
 def test_rules_are_written_with_the_cube_object(model):
     # The way TM1py's own examples do it: get the cube, set its rules, update it.
     tm1 = model
@@ -178,7 +171,6 @@ def test_rules_are_written_with_the_cube_object(model):
     assert leaves(tm1) == DOUBLED  # (a body without "Rules" leaves them as they are)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=GAP_CUBE_CREATE_RULES)
 def test_a_cube_is_created_with_its_rules(dimensions):
     tm1 = dimensions
     assert tm1.cubes.create(Cube(CUBE, DIMENSIONS, DOUBLE)).status_code == 201
@@ -189,7 +181,6 @@ def test_a_cube_is_created_with_its_rules(dimensions):
     assert tm1.cells.get_value(CUBE, "Brin A,Tarv X,Glem Rate") == 6
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_FILTER_REPLACE)
 def test_the_cubes_whose_rules_have_a_text_are_found(model):
     tm1 = model
     tm1.cubes.update_or_create_rules(CUBE, DOUBLE)

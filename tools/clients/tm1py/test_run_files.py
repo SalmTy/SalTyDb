@@ -104,11 +104,6 @@ def test_folders_are_not_offered_to_a_server_of_version_11(files):
     assert files.files.ti_file_name("blorp_notes.txt") == "blorp_notes.txt.blb"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GET Contents('Blobs')/Contents takes no notice of $filter (nor of $select and $top): "
-    "every file comes back whatever is searched for",
-)
 def test_files_are_found_by_their_names(files):
     for name in ("blorp_notes.txt", "blorp_other.csv", "blorp_notes_old.txt"):
         files.files.create(name, b"x")

@@ -9,16 +9,10 @@ import json
 
 import pytest
 from mdxpy import MdxBuilder, MdxHierarchySet, Member
-from TM1py.Exceptions import TM1pyTimeout
-
 from conftest import connect
 from test_cells_cubes import (  # noqa: F401
     COLS,
     CUBE,
-    GAP_ASYNC_NO_CONTENT,
-    GAP_COMPACT_ACCEPT,
-    GAP_PROCESS_RESULT,
-    GAP_VIEW_EXTRACT_ZEROS,
     MEASURES,
     ROWS,
     a_set,
@@ -43,7 +37,6 @@ TITLED = (
     f"FROM [{CUBE}] WHERE ({member(COLS, 'Tarv X')})"
 )
 TITLED_VALUES = [5, "hello", 12, ""]
-
 
 
 def grid_cell(row, measure):
@@ -239,7 +232,6 @@ def test_execute_mdx_values(model):
     assert list(tm1.cells.execute_mdx_values(GRID, skip_zeros=True)) == [5, 1.5, 7, 11, 12, 1.5, 11]
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_COMPACT_ACCEPT)
 def test_execute_mdx_values_in_the_compact_form(model):
     assert list(model.cells.execute_mdx_values(GRID, use_compact_json=True)) == GRID_VALUES
 
@@ -309,7 +301,6 @@ def test_execute_mdx_csv_read_as_a_stream(model):
 
 
 @needs_pandas
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT + "; " + GAP_VIEW_EXTRACT_ZEROS)
 def test_execute_mdx_csv_through_a_file(model):
     tm1 = model
     # (TM1py makes a view, has a process write it to a file on the server, and reads the file.)
@@ -318,12 +309,17 @@ def test_execute_mdx_csv_through_a_file(model):
         f"{a_set(MEASURES, 'Glem Units')} ON COLUMNS FROM [{CUBE}]"
     )
     got = tm1.cells.execute_mdx_csv(mdx, use_blob=True)
-    assert got.split("\r\n")[:3] == [
+    # The empty cell is there too: a process whose source is an MDX view is fed every cell of its
+    # cellset (docs/processes.md: the ViewExtract settings apply to native views; NON EMPTY in the
+    # query takes empty cells out). TM1py sets ViewExtractSkipZeroesSet for it all the same; whether
+    # TM1 then leaves the cell out was not checked against a TM1 server.
+    assert got.split("\r\n")[:4] == [
         '"Brindlow","Tarvesh","Glemmick","Value"',
         '"Brin A","Tarv X","Glem Units","5"',
         '"Brin B","Tarv X","Glem Units","7"',
+        '"Brin C","Tarv X","Glem Units","0"',
     ]
-    assert got.count("\r\n") == 3
+    assert got.count("\r\n") == 4
     assert tm1.views.get_all_names(CUBE) == ([], [])
 
 
@@ -443,7 +439,6 @@ def test_the_requests_a_read_sends(model, server):
     assert tm1.connection.DELETE(f"/Cellsets('{cellset}')").status_code == 204
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyTimeout, reason=GAP_ASYNC_NO_CONTENT)
 def test_a_read_in_async_requests_mode(model, server):
     # (The timeout is there so that the scenario ends: TM1py has none of its own.)
     tm1 = connect(server, async_requests_mode=True, timeout=3)

@@ -12,7 +12,6 @@ from TM1py.Exceptions import TM1pyRestException
 from test_cells_cubes import (  # noqa: F401
     COLS,
     CUBE,
-    GAP_PROCESS_RESULT,
     MEASURES,
     ROWS,
     a_set,
@@ -201,7 +200,6 @@ def test_execute_view_csv(views):
 
 
 @needs_pandas
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_execute_view_csv_through_a_file(views):
     tm1 = views
     got = tm1.cells.execute_view_csv(CUBE, NATIVE, private=False, use_blob=True)

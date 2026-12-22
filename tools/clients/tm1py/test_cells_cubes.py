@@ -39,63 +39,7 @@ SEED = {
 # What TM1py is told of the measures when it must not ask the server.
 MEASURE_TYPES = {"Glem Units": "Numeric", "Glem Rate": "Numeric", "Glem Note": "String"}
 
-GAP_MEASURES_DIMENSION = (
-    "server gap: GET Cubes('Skarrow')/MeasuresDimension?$select=Name is answered 404 "
-    "\"'MeasuresDimension' is not a property or action of Cube.\"; TM1py asks it from version 11.8.018 on "
-    "(CubeService.get_measure_dimension, and through CellService.get_elements_from_all_measure_hierarchies "
-    "every write by a process or a file that is not told the measures' types)"
-)
-GAP_FILTER_REPLACE = (
-    "server gap: $filter with replace() is answered 400 \"Function replace unknown or currently not "
-    "supported!\"; TM1py compares names without their spaces that way (CubeService.search_for_dimension, "
-    "search_for_dimension_substring, search_for_rule_substring)"
-)
-GAP_CUBE_PATCH = (
-    "server gap: PATCH Cubes('Skarrow') with the body TM1py's Cube object makes "
-    "({\"Name\", \"Dimensions@odata.bind\", \"Rules\"}) is answered 400 \"Cube PATCH does not support "
-    "'Dimensions@odata.bind'.\"; CubeService.update sends cube.body whole, with the cube's own dimensions"
-)
-GAP_CUBE_CREATE_RULES = (
-    "server gap: POST Cubes with \"Rules\" in the body is answered 201 and the rules are dropped "
-    "(\"Rules\":null in the answer); TM1py's Cube(name, dimensions, rules) creates a cube with its rules "
-    "in one request (CubeService.create sends cube.body)"
-)
 
-
-GAP_BARE_COUNT = (
-    "server gap: GET ModelCubes()?$select=Name&$top=0&$count (a $count with no value) is answered 400 "
-    "\"$count must be true or false.\"; TM1py counts the cubes that are not control cubes that way and reads "
-    "\"@odata.count\" (CubeService.get_number_of_cubes with skip_control_cubes)"
-)
-
-GAP_COMPACT_ACCEPT = (
-    "server gap: \"tm1.compact=v0\" in the Accept header is not acted on (the server gives the compact form "
-    "only for $format): GET Cellsets('id')?$expand=Cells($select=Value) with Accept "
-    "\"application/json;tm1.compact=v0;odata.metadata=none,text/plain\" is answered 200 with the usual "
-    "{\"Cells\":[{\"Value\":5},...]}; TM1py asks that way (RestService.add_compact_json_header) and reads "
-    "response[\"value\"][1] (Utils.extract_compact_json_cellset): KeyError 'value'"
-)
-GAP_ASYNC_NO_CONTENT = (
-    "server gap: in TM1py's async_requests_mode, after DELETE Cellsets('id') with \"Prefer: respond-async,"
-    "wait=55\" is answered 202, GET _async('id') with TM1py's Accept (\"application/json;odata.metadata=none,"
-    "text/plain\") is answered 204 with nothing once the request is done; TM1py polls until it sees 200 or "
-    "201 (RestService._poll_async_response), so it never ends (here: until the timeout the scenario sets). "
-    "Every request whose own answer is 204 does this: deleting a cellset after any read, every write"
-)
-GAP_PROCESS_RESULT = (
-    "server gap: POST ExecuteProcessWithReturn?$expand=* is answered 201 "
-    "{\"ProcessExecuteStatusCode\":\"CompletedSuccessfully\"} with no \"ErrorLogFile\"; TM1py reads "
-    "execution_summary[\"ErrorLogFile\"] whatever the status (ProcessService._execute_with_return_parse_response, "
-    "written for an answer that has \"ErrorLogFile\": null when there is none): KeyError 'ErrorLogFile'. The process has run and "
-    "the cells are written, but every TM1py call that runs a process of its own fails after it: writes with "
-    "use_ti or use_blob, write_async, clear, the reads with use_blob"
-)
-GAP_VIEW_EXTRACT_ZEROS = (
-    "and behind that gap a second one, seen only with TM1py's reading of the process result patched in a "
-    "scratch copy: a process whose data source is an MDX view feeds its Data procedure the empty cells too, "
-    "although its Prolog says ViewExtractSkipZeroesSet(cube, view, 1) (TM1py: CellService.export_to_blob), so "
-    "the file has a line \"Brin C\",\"Tarv X\",\"Glem Units\",\"0\" that TM1 leaves out"
-)
 # The calls of TM1py that go through a file on the server need pandas inside TM1py.
 needs_pandas = pytest.mark.skipif(importlib.util.find_spec("pandas") is None, reason="pandas is not installed")
 
@@ -283,7 +227,6 @@ def test_update_or_create_makes_the_cube_when_it_is_not_there(dimensions):
     assert tm1.cubes.get_dimension_names(CUBE) == DIMENSIONS
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_CUBE_PATCH)
 def test_update_or_create_updates_the_cube_when_it_is_there(model):
     tm1 = model
     assert tm1.cubes.update_or_create(Cube(CUBE, DIMENSIONS)).ok
@@ -306,7 +249,6 @@ def test_a_random_intersection_is_a_cell_of_the_cube(model):
     assert measure in ("Glem Units", "Glem Rate", "Glem Note")
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_BARE_COUNT)
 def test_the_cubes_that_are_not_control_cubes_are_counted(model):
     tm1 = model
     counted = tm1.cubes.get_number_of_cubes(skip_control_cubes=True)
@@ -315,12 +257,10 @@ def test_the_cubes_that_are_not_control_cubes_are_counted(model):
     assert tm1.cubes.get_number_of_cubes(skip_control_cubes=True) == counted - 1
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_MEASURES_DIMENSION)
 def test_the_measure_dimension_is_the_last_one(model):
     assert model.cubes.get_measure_dimension(CUBE) == MEASURES
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_FILTER_REPLACE)
 def test_the_cubes_that_use_a_dimension_are_found(model):
     tm1 = model
     assert tm1.cubes.search_for_dimension(ROWS, skip_control_cubes=True) == [CUBE]
@@ -328,7 +268,6 @@ def test_the_cubes_that_use_a_dimension_are_found(model):
     assert tm1.cubes.search_for_dimension("Brindlow Missing") == []
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_FILTER_REPLACE)
 def test_the_cubes_that_use_a_dimension_are_found_by_a_part_of_its_name(model):
     found = model.cubes.search_for_dimension_substring("rindl", skip_control_cubes=True)
     assert found == {CUBE: [ROWS]}

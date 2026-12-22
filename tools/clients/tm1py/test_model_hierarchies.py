@@ -33,13 +33,6 @@ EDGES = {
     ("Krad Mid", "Krad Two"): 1,
 }
 
-ATTRIBUTE_THROUGH_CONTROL_DIMENSION = (
-    "server gap: TM1py deletes an attribute as an element of the control dimension, "
-    "DELETE Dimensions('}ElementAttributes_d')/Hierarchies('}ElementAttributes_d')/Elements('a') "
-    "(ElementService.delete_element_attribute, ElementService.py:1205-1227; so does every update of a hierarchy "
-    "or dimension whose object lacks an attribute the server has); answered 400, code 278, "
-    "'Attribute control dimensions are maintained automatically.'"
-)
 CODE_A_CHARACTER_A_LINE = (
     "server gap, or a quirk of the reference server (NOT ESTABLISHED which): update_default_member gives "
     "execute_ti_code a string where it takes a list of lines (HierarchyService.py:377-379), so the process's "
@@ -265,7 +258,6 @@ def test_writing_a_hierarchy_back_keeps_the_attributes_when_asked_to(tm1, kradno
     assert tm1.elements.get_element_attribute_names(D, D) == ["Krad Colour", "Krad Length"]
 
 
-@pytest.mark.xfail(strict=True, reason=ATTRIBUTE_THROUGH_CONTROL_DIMENSION)
 def test_writing_a_hierarchy_back_drops_the_attributes_it_does_not_have(tm1, kradnor):
     tm1.elements.create_element_attribute(D, D, ElementAttribute("Krad Colour", "String"))
     tm1.elements.create_element_attribute(D, D, ElementAttribute("Krad Length", "Numeric"))
@@ -278,7 +270,6 @@ def test_writing_a_hierarchy_back_drops_the_attributes_it_does_not_have(tm1, kra
     assert tm1.elements.get_element_attribute_names(D, D) == ["Krad Length", "Krad Width"]
 
 
-@pytest.mark.xfail(strict=True, reason=ATTRIBUTE_THROUGH_CONTROL_DIMENSION)
 def test_writing_a_hierarchy_back_changes_the_type_of_an_attribute(tm1, kradnor):
     tm1.elements.create_element_attribute(D, D, ElementAttribute("Krad Colour", "String"))
     hierarchy = tm1.hierarchies.get(D, D)

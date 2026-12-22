@@ -20,12 +20,6 @@ from conftest import connect
 
 ITEM, GAUGE, CUBE = "Grobbit Item", "Grobbit Gauge", "Grobbit Store"
 
-WITH_RETURN = (
-    "tm1.ExecuteWithReturn?$expand=* and ExecuteProcessWithReturn?$expand=* are answered without "
-    "ErrorLogFile (it is there with $expand=ErrorLogFile): TM1py reads it and raises KeyError"
-)
-REPLACE = "the $filter function replace() is refused (400 'Function replace unknown or currently not supported!')"
-
 
 @pytest.fixture(scope="module")
 def store(server):
@@ -149,7 +143,6 @@ def test_a_process_is_found_by_its_name(tm1):
     ]
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=REPLACE)
 def test_a_process_is_found_by_its_code(tm1):
     tm1.processes.create(loader())
     tm1.processes.create(Process(name="Grobbit Other", prolog_procedure="nX = 1;"))
@@ -341,11 +334,6 @@ def test_the_error_log_of_a_run_is_listed_and_read(tm1):
     assert tm1.processes.get_processerrorlogs("Grobbit Clean") == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="GET Processes('p')/ErrorLogs('timestamp')/Content is answered 405 'This resource does not take GET requests.'",
-)
 def test_the_last_message_of_a_process_is_read_from_its_error_logs(tm1):
     tm1.processes.create(Process(name="Grobbit Minor", prolog_procedure=f"CellPutN(1, '{CUBE}', 'Gro Zed', 'Amount');"))
     tm1.processes.execute("Grobbit Minor")
@@ -366,7 +354,6 @@ OUTCOMES = {
 }
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=WITH_RETURN)
 def test_a_run_with_return_says_how_it_ended(tm1):
     for number, (code, (success, status, logged)) in enumerate(OUTCOMES.items()):
         name = f"Grobbit Outcome {number}"
@@ -379,7 +366,6 @@ def test_a_run_with_return_says_how_it_ended(tm1):
             assert ended[2] is None
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=WITH_RETURN)
 def test_a_run_with_return_takes_parameters(tm1):
     tm1.processes.create(loader())
     assert tm1.processes.execute_with_return("Grobbit Load", pCount=10, pLabel="x") == (
@@ -390,7 +376,6 @@ def test_a_run_with_return_takes_parameters(tm1):
     assert (cell(tm1, "Gro A"), cell(tm1, "Gro A", "Label")) == (21, "x!")
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=WITH_RETURN)
 def test_code_that_is_not_stored_is_run_with_return(tm1):
     process = Process(name="", prolog_procedure=f"CellPutN(pValue + 1, '{CUBE}', 'Gro B', 'Amount');")
     process.add_parameter("pValue", "A value", 1)
@@ -402,7 +387,6 @@ def test_code_that_is_not_stored_is_run_with_return(tm1):
         assert (ended[2] is not None) == logged, code
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=WITH_RETURN)
 def test_a_condition_is_evaluated_by_the_server(tm1):
     tm1.processes.execute_ti_code([f"CellPutN(8, '{CUBE}', 'Gro A', 'Amount');"])
     assert tm1.processes.evaluate_boolean_ti_expression(f"CellGetN('{CUBE}', 'Gro A', 'Amount') = 8") is True
@@ -469,12 +453,6 @@ def test_a_process_is_started_under_the_debugger_and_let_run(tm1):
         finish(tm1, started["ID"])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="POST ProcessDebugContexts('id')/Breakpoints with a list of breakpoints, as TM1py sends them, is refused "
-    "(400 'Only line and data breakpoints are supported.'); one breakpoint as an object is taken",
-)
 def test_a_process_is_run_to_a_breakpoint(tm1):
     tm1.processes.create(stepper())
     debug_id = tm1.processes.debug_process("Grobbit Steps")["ID"]

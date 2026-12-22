@@ -10,16 +10,11 @@ import pytest
 
 pd = pytest.importorskip("pandas")
 
-from TM1py.Exceptions import TM1pyRestException  # noqa: E402
 
 from test_cells_cubes import (  # noqa: E402,F401
     COLS,
     CUBE,
     DIMENSIONS,
-    GAP_COMPACT_ACCEPT,
-    GAP_MEASURES_DIMENSION,
-    GAP_PROCESS_RESULT,
-    GAP_VIEW_EXTRACT_ZEROS,
     MEASURE_TYPES,
     MEASURES,
     ROWS,
@@ -150,13 +145,20 @@ def test_execute_mdx_dataframe_async(model):
     ]
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT + "; " + GAP_VIEW_EXTRACT_ZEROS)
 def test_execute_mdx_dataframe_through_a_file(model):
     tm1 = model
     # (TM1py makes a view, has a process write it to a file on the server, and reads the file.)
     frame = tm1.cells.execute_mdx_dataframe(UNITS_AT_X, use_blob=True)
     assert list(frame.columns) == [ROWS, COLS, MEASURES, "Value"]
-    assert rows(frame) == [["Brin A", "Tarv X", "Glem Units", 5.0], ["Brin B", "Tarv X", "Glem Units", 7.0]]
+    # The empty cell is there too: a process whose source is an MDX view is fed every cell of its
+    # cellset (docs/processes.md: the ViewExtract settings apply to native views; NON EMPTY in the
+    # query takes empty cells out). TM1py sets ViewExtractSkipZeroesSet for it all the same; whether
+    # TM1 then leaves the cell out was not checked against a TM1 server.
+    assert rows(frame) == [
+        ["Brin A", "Tarv X", "Glem Units", 5.0],
+        ["Brin B", "Tarv X", "Glem Units", 7.0],
+        ["Brin C", "Tarv X", "Glem Units", 0.0],
+    ]
     assert tm1.views.get_all_names(CUBE) == ([], [])
 
 
@@ -188,7 +190,6 @@ def test_execute_view_dataframe_shaped_and_pivot(views):
     assert list(pivot[("Values", "Glem Rate")]) == [1.5, 0.0, 1.5]
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_execute_view_dataframe_through_a_file(views):
     frame = views.cells.execute_view_dataframe(CUBE, NATIVE, private=False, use_blob=True)
     assert rows(frame)[0] == ["Brin A", "Glem Units", 5.0]
@@ -278,7 +279,6 @@ def test_write_dataframe_of_the_wrong_shape_is_refused_by_tm1py(model):
     assert leaves(model) == SEED
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_COMPACT_ACCEPT)
 def test_write_dataframe_adding_to_what_is_there(model):
     tm1 = model
     frame = pd.DataFrame([["Brin A", "Tarv X", "Glem Units", 2.0]], columns=[ROWS, COLS, MEASURES, "Value"])
@@ -286,28 +286,24 @@ def test_write_dataframe_adding_to_what_is_there(model):
     assert leaves(tm1) == changed(A_X_Units=7)
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_MEASURES_DIMENSION)
 def test_write_dataframe_through_a_process(model):
     tm1 = model
     tm1.cells.write_dataframe(CUBE, new_values(), use_ti=True)
     assert leaves(tm1) == changed(A_Y_Units=4, B_Y_Units=2)
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_dataframe_through_a_process_told_the_measures(model):
     tm1 = model
     tm1.cells.write_dataframe(CUBE, new_values(), use_ti=True, measure_dimension_elements=MEASURE_TYPES)
     assert leaves(tm1) == changed(A_Y_Units=4, B_Y_Units=2)
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_dataframe_through_a_file(model):
     tm1 = model
     tm1.cells.write_dataframe(CUBE, new_values(), use_blob=True)
     assert leaves(tm1) == changed(A_Y_Units=4, B_Y_Units=2)
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_dataframe_async(model):
     tm1 = model
     # (A file and a process for each slice of the frame, at the same time; it adds to what is there.)
@@ -319,7 +315,6 @@ def test_write_dataframe_async(model):
     assert leaves(tm1) == changed(A_X_Units=7, B_Y_Units=4, C_Y_Units=12)
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_clear_with_dataframe(model):
     tm1 = model
     # Every cell of Brin C at Tarv Y, whatever the measure.

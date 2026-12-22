@@ -21,11 +21,6 @@ DORRIT = "Dorrit Flumph"
 # (Made up for these scenarios; the user exists for the length of one.)
 FIRST, SECOND = "first-Flumph-1", "second-Flumph-2"
 
-REPLACE = (
-    "TM1py first looks the name up with $filter=tolower(replace(Name, ' ', '')) eq '...', and the $filter function "
-    "replace() is refused (400 'Function replace unknown or currently not supported!')"
-)
-
 
 def sweep(tm1):
     """Takes away what these scenarios make, with plain requests."""
@@ -184,7 +179,6 @@ def test_security_is_refreshed_by_tm1pys_own_call(admin):
     assert admin.security.security_refresh().status_code == 204
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=REPLACE)
 def test_a_user_is_read_by_name(dorrit):
     user = dorrit.security.get_user("dorrit flumph")
     assert (user.name, user.friendly_name, user.groups, user.enabled) == (DORRIT, "Dorrit F", [READERS], True)
@@ -192,7 +186,6 @@ def test_a_user_is_read_by_name(dorrit):
     assert dorrit.security.determine_actual_group_name("flumphwriters") == WRITERS
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=REPLACE)
 def test_a_user_is_changed_and_disabled(dorrit, server):
     user = dorrit.security.get_user(DORRIT)
     user.friendly_name = "Dorrit Renamed"
@@ -207,7 +200,6 @@ def test_a_user_is_changed_and_disabled(dorrit, server):
     assert refused.value.status_code == 401
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=REPLACE)
 def test_a_user_is_put_into_groups_and_taken_out(dorrit):
     assert dorrit.security.get_groups(DORRIT) == [READERS]
     dorrit.security.add_user_to_groups(DORRIT, [WRITERS])
@@ -219,7 +211,6 @@ def test_a_user_is_put_into_groups_and_taken_out(dorrit):
     assert dorrit.security.get_user_names_from_group(READERS) == []
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=REPLACE)
 def test_a_user_and_a_group_are_deleted(dorrit):
     assert dorrit.security.delete_user(DORRIT).status_code == 204
     assert not dorrit.security.user_exists(DORRIT)
@@ -240,11 +231,6 @@ def test_a_user_and_a_group_are_deleted_by_plain_requests(dorrit, server):
     assert not dorrit.security.group_exists(READERS)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="POST Users('u')/tm1.Disconnect is answered 404 \"'tm1.Disconnect' is not a property or action of User.\"",
-)
 def test_a_user_is_disconnected(dorrit, server):
     client = sign_in(server, FIRST)
     cookies = client.connection._s.cookies.get_dict()

@@ -25,15 +25,9 @@ LEAVES = ["Yor Ash", "Yor Elm", "Yor Oak", "Yor Fir"]
 EVERY_LEAF = "{TM1FILTERBYLEVEL({TM1SUBSETALL([Yorvane].[Yorvane])}, 0)}"
 OTHER = "Yor Visitor"
 
-READ_BACK = (
-    "server gap: SubsetService.get asks GET .../Subsets('s')?$expand=Hierarchy($select=Dimension,Name),"
-    "Elements($select=Name)&$select=*,Alias (SubsetService.py:52-60); answered 400, code 278, "
-    "'\"Alias\" is not a valid property of type \"Subset\".'"
-)
-PUT_REF = (
-    "server gap: PUT .../Subsets('s')/Elements/$ref with a list of {'@odata.id': ...} "
-    "(SubsetService.update_static_elements, SubsetService.py:296-316; SubsetService.update of a static subset "
-    "goes through it) is answered 400, code 278, \"Unexpected path segment '$ref'.\""
+ALIAS_NOT_KEPT = (
+    "server gap: a subset's alias is not kept. POST .../Subsets with \"Alias\": \"Yor Latin\" is answered 201, and "
+    "GET .../Subsets('s')?...&$select=*,Alias reads \"Alias\": \"\" (keeping it changes what is stored of a subset)"
 )
 SAVE_AS = (
     "server gap: POST .../Subsets('s')/tm1.SaveAs with {Name, MakePrivate, MakeStatic} "
@@ -100,7 +94,6 @@ def test_a_list_of_elements_is_made_a_subset(tm1, yorvane):
     ]
 
 
-@pytest.mark.xfail(strict=True, reason=READ_BACK)
 def test_a_list_subset_is_read_back(tm1, yorvane):
     tm1.subsets.create(Subset("Yor Pick", D, D, elements=["Yor Oak", "Yor Ash"]))
 
@@ -133,7 +126,6 @@ def test_an_mdx_set_is_made_a_subset(tm1, yorvane):
     ]
 
 
-@pytest.mark.xfail(strict=True, reason=READ_BACK)
 def test_an_mdx_subset_is_read_back(tm1, yorvane):
     tm1.subsets.create(Subset("Yor Leaves", D, D, expression=EVERY_LEAF))
 
@@ -211,7 +203,6 @@ def test_a_subset_of_an_element_that_is_not_there_is_refused(tm1, yorvane):
     assert tm1.subsets.get_all_names(D, D) == []
 
 
-@pytest.mark.xfail(strict=True, reason=PUT_REF)
 def test_the_elements_of_a_list_subset_are_replaced(tm1, yorvane):
     tm1.subsets.create(Subset("Yor Pick", D, D, elements=["Yor Oak", "Yor Ash"]))
 
@@ -342,7 +333,7 @@ def test_subsets_belong_to_one_hierarchy(tm1, yorvane):
     assert members(tm1, "Yor Pick") == ["Yor Oak"]
 
 
-@pytest.mark.xfail(strict=True, reason=READ_BACK)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=ALIAS_NOT_KEPT)
 def test_a_subset_shows_its_elements_by_an_alias(tm1, yorvane):
     tm1.elements.create_element_attribute(D, D, ElementAttribute("Yor Latin", "Alias"))
     tm1.cells.write_values("}ElementAttributes_" + D, {("Yor Oak", "Yor Latin"): "Quercus"})

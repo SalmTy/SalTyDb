@@ -20,14 +20,6 @@ pytestmark = pytest.mark.filterwarnings("ignore:Server Service will be moved")
 
 ROW, GAUGE, CUBE = "Zimwick Row", "Zimwick Gauge", "Zimwick Pad"
 
-WITH_RETURN = (
-    "ExecuteProcessWithReturn?$expand=* is answered without ErrorLogFile (it is there with $expand=ErrorLogFile): "
-    "TM1py reads it and raises KeyError"
-)
-DATE_LITERAL = (
-    "a date and time in $filter, as TM1py writes it (TimeStamp ge 2026-12-22T08:00:00Z), is refused "
-    "(400 'Syntax error at position 17 in $filter: Expecting end of input.')"
-)
 SPACED_CODE = (
     "TM1py hands the one statement over as a text where a list of lines is taken, so it arrives with a line "
     "break after every letter; the server reads the first letter as a function name (400 ProcessAborted). "
@@ -181,7 +173,6 @@ def test_the_message_log_is_read_by_level(tm1, mark):
     assert [entry["Message"].split(" process=")[0] for entry in warnings] == [f"{mark} odd"]
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=DATE_LITERAL)
 def test_the_message_log_is_read_by_time(tm1, mark):
     before = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=1)
     log(tm1, ("INFO", mark))
@@ -203,7 +194,6 @@ def test_the_message_log_is_read_by_logger(tm1, mark):
     assert len(entries) == 1
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=WITH_RETURN)
 def test_the_client_writes_to_the_message_log(tm1, mark):
     tm1.message_logs.create_entry("INFO", f"{mark} by create_entry")
     tm1.server.write_to_message_log("WARN", f"{mark} by the server service")
@@ -307,7 +297,6 @@ def test_the_transaction_log_is_read_by_element(pad):
     assert [(entry["Tuple"], entry["NewValue"]) for entry in entries] == [(["Zim B", "Count"], 22)]
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=DATE_LITERAL)
 def test_the_transaction_log_is_read_by_time(pad):
     after = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=1)
     pad.cells.write_value(11, CUBE, ("Zim A", "Count"))
@@ -364,10 +353,6 @@ def test_the_level_of_a_logger_is_set(tm1):
         tm1.connection.PATCH(f"/Loggers('{name}')", json.dumps({"Level": was}))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GET Loggers takes no notice of $filter: every logger comes back whatever is searched for",
-)
 def test_loggers_are_searched_by_name(tm1):
     names = tm1.loggers.get_all_names()
     wanted = [n for n in names if "process" in n.lower()]

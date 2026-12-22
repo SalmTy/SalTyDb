@@ -46,13 +46,6 @@ VALUES = {
     ("Mub All", "Mub Code"): "Everything",
 }
 
-ATTRIBUTE_THROUGH_CONTROL_DIMENSION = (
-    "server gap: TM1py deletes an attribute as an element of the control dimension, "
-    "DELETE Dimensions('}ElementAttributes_d')/Hierarchies('}ElementAttributes_d')/Elements('a') "
-    "(ElementService.delete_element_attribute, ElementService.py:1205-1227); answered 400, code 278, "
-    "'Attribute control dimensions are maintained automatically.'"
-)
-
 
 @pytest.fixture
 def mubbleth(tm1):
@@ -268,14 +261,6 @@ def test_a_set_is_read_with_an_attribute_of_its_members(tm1, mubbleth):
     ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="server gap: TM1py takes the spaces out of an attribute's name in $select "
-    "(ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name,Attributes/MubShade)), "
-    "ElementService.py:1380-1397); the reference server answers under the attribute's own name "
-    "({'Attributes': {'Previous Year': '1989'}} in TM1py's Tests/ElementService_test.py:1248-1257), "
-    "this server with {'MubShade': null}",
-)
 def test_a_set_is_read_with_an_attribute_whose_name_has_a_space(tm1, valued):
     members = tm1.elements.execute_set_mdx(
         "{[Mubbleth].[Mubbleth].[Mub Red]}",
@@ -286,11 +271,6 @@ def test_a_set_is_read_with_an_attribute_whose_name_has_a_space(tm1, valued):
     assert members == [[{"Name": "Mub Red", "Attributes": {"Mub Shade": "dark"}}]]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="server gap: POST .../ElementAttributes with a list of attributes as its body "
-    "(ElementService.add_element_attributes, ElementService.py:1628-1641) is answered 400, code 278, \"'Name' is required.\"",
-)
 def test_several_attributes_are_added_in_one_request(tm1, mubbleth):
     added = [ElementAttribute("Mub Shade", "String"), ElementAttribute("Mub Weight", "Numeric")]
     tm1.elements.add_element_attributes(D, D, added)
@@ -302,7 +282,6 @@ def test_several_attributes_are_added_in_one_request(tm1, mubbleth):
     assert tm1.elements.get_element_attribute_names(D, D) == ["Mub Shade", "Mub Weight", "Mub Code"]
 
 
-@pytest.mark.xfail(strict=True, reason=ATTRIBUTE_THROUGH_CONTROL_DIMENSION)
 def test_an_attribute_is_deleted_with_its_values(tm1, valued):
     tm1.elements.delete_element_attribute(D, D, "Mub Shade")
 

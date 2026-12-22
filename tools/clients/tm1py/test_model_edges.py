@@ -38,14 +38,6 @@ EDGES = {
     ("Dwiz Right", "Dwiz C"): 2,
 }
 
-ARRAY_OF_EDGES = (
-    "server gap: POST .../Hierarchies('h')/Edges with a list of edges as its body (ElementService.add_edges, "
-    "ElementService.py:1483-1489; the only way TM1py adds edges) is answered 400, code 278, \"'ParentName' is required.\""
-)
-EDGE_UNDER_ELEMENT = (
-    "server gap: DELETE .../Elements('p')/Edges(ParentName='p',ComponentName='c') (ElementService.remove_edge, "
-    "ElementService.py:1431-1441) is answered 400, code 278, 'Unsupported key for Edges.'"
-)
 EXPAND_TOO_DEEP = (
     "server gap: remove_edges_under_consolidation reads the members under the consolidation with $expand=Components(...) "
     "nested 99 deep (ElementService.py:1313-1319); answered 400, code 278, '$expand is nested too deeply.'"
@@ -136,7 +128,6 @@ def test_a_weight_is_changed_by_writing_the_hierarchy_back(tm1, dwizzle):
     assert amount(tm1, "Dwiz Top") == 66
 
 
-@pytest.mark.xfail(strict=True, reason=ARRAY_OF_EDGES)
 def test_edges_are_added(tm1, dwizzle):
     tm1.elements.add_edges(D, D, {("Dwiz Left", "Dwiz C"): 1, ("Dwiz Top", "Dwiz A"): 0.25})
 
@@ -153,7 +144,6 @@ def test_edges_are_added(tm1, dwizzle):
     assert edges(tm1)[("Dwiz Left", "Dwiz A")] == 1
 
 
-@pytest.mark.xfail(strict=True, reason=ARRAY_OF_EDGES)
 def test_edges_are_added_through_the_hierarchy_service(tm1, dwizzle):
     # (No hierarchy named: the one of the dimension's name.)
     tm1.hierarchies.add_edges(D, edges={("Dwiz Left", "Dwiz C"): 4})
@@ -162,7 +152,6 @@ def test_edges_are_added_through_the_hierarchy_service(tm1, dwizzle):
     assert amount(tm1, "Dwiz Left") == 34
 
 
-@pytest.mark.xfail(strict=True, reason=EDGE_UNDER_ELEMENT)
 def test_an_edge_is_removed(tm1, dwizzle):
     assert tm1.elements.remove_edge(D, D, "Dwiz Top", "Dwiz Right").status_code == 204
 

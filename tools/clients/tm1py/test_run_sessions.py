@@ -116,12 +116,6 @@ def test_closing_all_sessions_closes_those_of_the_other_users_only(tm1, server):
         tm1.connection.DELETE(f"/Users('{GUEST}')")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="GET ActiveSession/Threads is answered 404 \"'Threads' is not a property or action of Session.\" "
-    "(ActiveSession?$expand=Threads is answered)",
-)
 def test_the_threads_of_the_clients_own_session_are_listed(tm1):
     # The request itself is filtered out by its name; nothing else runs in this session.
     assert tm1.sessions.get_threads_for_current() == []

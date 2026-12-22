@@ -23,11 +23,6 @@ from conftest import connect
 SLOT, GAUGE, CUBE = "Snarfle Slot", "Snarfle Gauge", "Snarfle Tub"
 NIGHTLY = "Snarfle Nightly"
 
-TASKS_EXPAND = (
-    "GET Chores('c')?$expand=Tasks($expand=*,Process($select=Name),Chore($select=Name)) is refused "
-    "(400 \"'*' is not a navigation property of type 'ChoreTask'\"; without the * the same for 'Chore')"
-)
-
 
 @pytest.fixture(scope="module")
 def tub(server):
@@ -189,7 +184,6 @@ def test_a_chore_created_as_active_is_active(tm1):
     tm1.chores.deactivate(NIGHTLY)
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=TASKS_EXPAND)
 def test_a_chore_is_read_back(tm1):
     tm1.chores.create(nightly())
     chore = tm1.chores.get(NIGHTLY)
@@ -204,7 +198,6 @@ def test_a_chore_is_read_back(tm1):
     assert chore.execution_path == {NIGHTLY: ["Snarfle Fill", "Snarfle Bump"]}
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=TASKS_EXPAND)
 def test_all_chores_are_read(tm1):
     tm1.chores.create(nightly())
     other = nightly()
@@ -216,7 +209,6 @@ def test_all_chores_are_read(tm1):
     assert chores["Snarfle Weekly"].frequency.frequency_string == "P07DT00H00M00S"
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=TASKS_EXPAND)
 def test_a_chore_is_changed(tm1):
     tm1.chores.create(nightly())
     chore = tm1.chores.get(NIGHTLY)
@@ -244,7 +236,6 @@ def test_a_chore_is_changed(tm1):
     assert tm1.chores._get_tasks_count(NIGHTLY) == 1
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=TASKS_EXPAND)
 def test_update_or_create_does_either(tm1):
     chore = nightly()
     tm1.chores.update_or_create(chore)
@@ -254,7 +245,6 @@ def test_update_or_create_does_either(tm1):
     assert stored(tm1, NIGHTLY)["ExecutionMode"] == "SingleCommit"
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=TASKS_EXPAND)
 def test_the_start_time_is_set_in_the_time_of_the_server(tm1):
     tm1.chores.create(nightly(active=True))
     tm1.chores.set_local_start_time(NIGHTLY, datetime.datetime(2033, 5, 6, 7, 8, 9))
@@ -266,7 +256,6 @@ def test_the_start_time_is_set_in_the_time_of_the_server(tm1):
     tm1.chores.deactivate(NIGHTLY)
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=TASKS_EXPAND)
 def test_a_chore_that_follows_daylight_saving_is_created(tm1):
     chore = nightly()
     chore.dst_sensitivity = True
@@ -274,11 +263,6 @@ def test_a_chore_that_follows_daylight_saving_is_created(tm1):
     assert stored(tm1, NIGHTLY)["DSTSensitive"] is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=TM1pyRestException,
-    reason="the $filter function replace() is refused (400 'Function replace unknown or currently not supported!')",
-)
 def test_the_chores_that_run_a_process_are_found(tm1):
     tm1.chores.create(nightly())
     assert [chore.name for chore in tm1.chores.search_for_process_name("Snarfle Bump")] == [NIGHTLY]

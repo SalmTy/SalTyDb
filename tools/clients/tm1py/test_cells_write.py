@@ -11,17 +11,12 @@ touches a cell it should not is seen.
 import json
 
 import pytest
-from TM1py.Exceptions import TM1pyRestException, TM1pyTimeout
-
+from TM1py.Exceptions import TM1pyRestException
 from conftest import connect
 from test_cells_cubes import (  # noqa: F401
     COLS,
     CUBE,
     DIMENSIONS,
-    GAP_ASYNC_NO_CONTENT,
-    GAP_COMPACT_ACCEPT,
-    GAP_MEASURES_DIMENSION,
-    GAP_PROCESS_RESULT,
     MEASURE_TYPES,
     MEASURES,
     ROWS,
@@ -48,7 +43,6 @@ GAP_LOGGING_DEFAULT = (
     "touched. The property is stored only on this server (docs/security.md: every change is always logged), "
     "so \"YES\" would be the true answer; whether to say so is the owner's to decide"
 )
-
 
 
 def changed(**cells):
@@ -159,7 +153,6 @@ def test_write_to_an_element_that_does_not_exist_is_refused(model):
     assert leaves(tm1) == SEED
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_COMPACT_ACCEPT)
 def test_write_adding_to_what_is_there(model):
     tm1 = model
     # (TM1py reads the cells in the compact form first, then writes the sums.)
@@ -265,14 +258,12 @@ def test_clear_spread(model):
 # -------------------------------------------------------- through a process
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_MEASURES_DIMENSION)
 def test_write_through_a_process(model):
     tm1 = model
     tm1.cells.write(CUBE, {("Brin C", "Tarv X", "Glem Rate"): 0.25, ("Brin C", "Tarv X", "Glem Note"): "sixth"}, use_ti=True)
     assert leaves(tm1) == changed(C_X_Rate=0.25, C_X_Note="sixth")
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_through_a_process_told_the_measures(model):
     tm1 = model
     cells = {("Brin C", "Tarv X", "Glem Rate"): 0.25, ("Brin C", "Tarv X", "Glem Note"): "sixth"}
@@ -280,7 +271,6 @@ def test_write_through_a_process_told_the_measures(model):
     assert leaves(tm1) == changed(C_X_Rate=0.25, C_X_Note="sixth")
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_through_a_process_adding_to_what_is_there(model):
     tm1 = model
     cells = {("Brin A", "Tarv X", "Glem Units"): 2, ("Brin B", "Tarv Y", "Glem Units"): 4}
@@ -292,7 +282,6 @@ def test_write_through_a_process_adding_to_what_is_there(model):
 
 
 @needs_pandas
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_through_a_file(model):
     tm1 = model
     cells = {("Brin C", "Tarv Y", "Glem Rate"): 6.5, ("Brin C", "Tarv Y", "Glem Note"): "seventh", ("Brin A", "Tarv X", "Glem Units"): 9}
@@ -303,7 +292,6 @@ def test_write_through_a_file(model):
 
 
 @needs_pandas
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_through_a_file_adding_to_what_is_there(model):
     tm1 = model
     tm1.cells.write(CUBE, {("Brin A", "Tarv X", "Glem Units"): 2, ("Brin B", "Tarv Y", "Glem Units"): 4}, use_blob=True, increment=True)
@@ -311,7 +299,6 @@ def test_write_through_a_file_adding_to_what_is_there(model):
 
 
 @needs_pandas
-@pytest.mark.xfail(strict=True, raises=TM1pyRestException, reason=GAP_MEASURES_DIMENSION)
 def test_write_async(model):
     tm1 = model
     cells = {("Brin A", "Tarv Y", "Glem Rate"): 2, ("Brin B", "Tarv Y", "Glem Rate"): 4, ("Brin C", "Tarv Y", "Glem Rate"): 8}
@@ -320,7 +307,6 @@ def test_write_async(model):
 
 
 @needs_pandas
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_write_async_told_the_measures(model):
     tm1 = model
     cells = {("Brin A", "Tarv Y", "Glem Rate"): 2, ("Brin B", "Tarv Y", "Glem Rate"): 4, ("Brin C", "Tarv Y", "Glem Rate"): 8}
@@ -332,7 +318,6 @@ def test_write_async_told_the_measures(model):
 # ------------------------------------------------------------------ clearing
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_clear_with_mdx(model):
     tm1 = model
     mdx = f"SELECT {a_set(ROWS, 'Brin A')} ON 0 FROM [{CUBE}] WHERE ({member(COLS, 'Tarv X')},{member(MEASURES, 'Glem Units')})"
@@ -342,7 +327,6 @@ def test_clear_with_mdx(model):
     assert tm1.views.get_all_names(CUBE) == ([], [])
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=GAP_PROCESS_RESULT)
 def test_clear_by_a_set_for_each_dimension(model):
     tm1 = model
     # Brin A everywhere: its Units, its Rate and its text.
@@ -392,7 +376,6 @@ def test_a_new_cube_says_that_its_changes_are_logged(model):
 # ----------------------------------------------------------------- async mode
 
 
-@pytest.mark.xfail(strict=True, raises=TM1pyTimeout, reason=GAP_ASYNC_NO_CONTENT)
 def test_a_write_in_async_requests_mode(model, server):
     # (The timeout is there so that the scenario ends: TM1py has none of its own.)
     tm1 = connect(server, async_requests_mode=True, timeout=3)

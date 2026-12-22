@@ -102,11 +102,6 @@ def test_a_dimension_is_listed_and_counted_with_its_attribute_dimension(tm1, mad
     assert not [n for n in model_names if n.startswith("}")]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="server gap: GET ModelDimensions()?$select=Name&$top=0&$count (a $count without a value, as "
-    "DimensionService.get_number_of_dimensions sends it) is answered 400, code 278, '$count must be true or false.'",
-)
 def test_the_dimensions_that_are_not_control_dimensions_are_counted(tm1, made):
     name = "Snorbit Lane"
     made.append(("dimension", name))

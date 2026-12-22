@@ -165,7 +165,6 @@ def test_elements_are_filtered_by_type_and_level(tm1, flumpet):
     ]
 
 
-@pytest.mark.xfail(strict=True, reason="server gap: $filter=endswith(tolower(replace(Name,' ','')),'st') on Elements (ElementService._pattern_to_odata) is answered 400, code 278, 'Function replace unknown or currently not supported!'")
 def test_elements_are_filtered_by_a_pattern_of_their_names(tm1, flumpet):
     # (The pattern is matched without case and spaces:
     # tolower(replace(Name,' ','')) in the $filter.)
@@ -335,7 +334,6 @@ def test_deleting_a_consolidation_leaves_its_components(tm1, flumpet):
     assert tm1.elements.get_parents(D, D, "Flum North") == []
 
 
-@pytest.mark.xfail(strict=True, reason='server gap: POST .../Elements with a list of elements as its body (ElementService.add_elements, ElementService.py:1574-1576) is answered 400, code 278, "\'Name\' is required."')
 def test_several_elements_are_added_in_one_request(tm1, flumpet):
     added = [Element("Flum Reef", "Numeric"), Element("Flum Log", "String"), Element("Flum Sea", "Consolidated")]
     assert tm1.elements.add_elements(D, D, added).status_code in (200, 201)
@@ -366,7 +364,6 @@ def test_several_elements_are_deleted_at_once(tm1, flumpet):
     }
 
 
-@pytest.mark.xfail(strict=True, reason='server gap: POST ExecuteProcessWithReturn?$expand=* answers a run without errors as {"ProcessExecuteStatusCode": "CompletedSuccessfully"} with no ErrorLogFile; TM1py reads execution_summary["ErrorLogFile"] (null when there is none) and raises KeyError (ProcessService.py:397)')
 def test_several_elements_are_deleted_by_a_process(tm1, flumpet):
     tm1.elements.delete_elements(D, D, ["Flum South", "Flum Memo"], use_ti=True)
     assert tm1.elements.get_element_names(D, D) == [
@@ -504,7 +501,6 @@ def test_whether_an_element_is_an_ancestor_of_another(tm1, flumpet, method):
     ancestors(tm1, method)
 
 
-@pytest.mark.xfail(strict=True, reason='server gap: POST ExecuteProcessWithReturn?$expand=* answers a run without errors as {"ProcessExecuteStatusCode": "CompletedSuccessfully"} with no ErrorLogFile; TM1py reads execution_summary["ErrorLogFile"] (null when there is none) and raises KeyError (ProcessService.py:397)')
 @pytest.mark.parametrize("method", ["TI", None])
 def test_whether_an_element_is_an_ancestor_of_another_asked_of_a_process(tm1, flumpet, method):
     # (What TM1py does for an administrator when no method is named.)
