@@ -103,7 +103,7 @@ fn consolidations_equal_the_sum_of_rule_leaves() {
     let coords = model.resolve(c, &["i1".into(), "Revenue".into()]).unwrap();
     let err =
         db.execute(vec![Op::WriteCells { cube: "Sales".into(), cells: vec![CellWrite { coords, value: 1.0.into() }] }]);
-    assert!(matches!(err, Err(saltydb_core::Error::RuleApplies(_))), "{err:?}");
+    assert!(matches!(err, Err(saltydb_core::Error::RuleApplies)), "{err:?}");
 }
 
 #[test]

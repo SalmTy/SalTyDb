@@ -40,22 +40,7 @@ pub(crate) fn cell_readable(
 ) -> bool {
     #[cfg(test)]
     tests::READABLE_ASKED.with(|n| n.set(n.get() + 1));
-    if p.admin {
-        return true;
-    }
-    if !p.cube_level(model, cube.name()).can_read() {
-        return false;
-    }
-    let Ok(dims) = model.cube_dimensions(cube) else { return false };
-    if dims.len() != coords.len() {
-        return false;
-    }
-    for (d, &e) in dims.iter().zip(coords) {
-        if !p.element_allows(model, d.name(), e, saltydb_core::security::Level::Read) {
-            return false;
-        }
-    }
-    p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
+    p.cell_access(model, cube, coords).is_ok()
 }
 
 /// Whether `name` names a drill process: `}Drill_` and more, compared as
@@ -126,9 +111,9 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     let model = db.model();
     if segs.len() == 1 {
         if method != "POST" {
-            return Err(Reply::error(405, "278", format!("This resource does not take {method} requests.")));
+            return Err(Reply::not_allowed(method));
         }
-        let body: Value = serde_json::from_slice(body).map_err(|e| bad_request(e.to_string()))?;
+        let body = crate::rest::parse_body(body)?;
         let bind = body
             .get("DrillthroughProcess@odata.bind")
             .and_then(Value::as_str)
@@ -221,7 +206,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let outcome = crate::process::run(db, svc, &process, &json!({ "Parameters": params }))?;
             reply(db, svc, outcome, opts, "../../../", found.relational)
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 

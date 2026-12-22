@@ -254,8 +254,8 @@ fn a_cell_a_rule_gives_is_not_written() {
         let coords = model.resolve(model.cube(ATTRIBUTES).unwrap(), &[e.into(), a.into()]).unwrap();
         db.execute(vec![Op::WriteCells { cube: ATTRIBUTES.into(), cells: vec![CellWrite { coords, value: v }] }])
     };
-    assert!(matches!(put("a", "Code", "y".into()), Err(Error::StringCellUpdate(_))));
-    assert!(matches!(put("All", "Code", "y".into()), Err(Error::RuleApplies(_))));
+    assert!(matches!(put("a", "Code", "y".into()), Err(Error::StringCellUpdate)));
+    assert!(matches!(put("All", "Code", "y".into()), Err(Error::RuleApplies)));
     put("c", "Code", "y".into()).unwrap();
     put("a", "Size", 5.0.into()).unwrap();
     assert_eq!(cell(&db, ATTRIBUTES, "a", "Size"), CellValue::from(5.0));

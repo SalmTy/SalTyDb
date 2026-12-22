@@ -138,7 +138,7 @@ pub use database::{
     ShardWrite, Transaction, WritesAccepted, MOVING_PREFIX,
 };
 pub use dimension::{AttrValue, AttributeKind, Dimension, ElementId, ElementType, Hierarchy};
-pub use error::{Error, Result};
+pub use error::{Denial, Error, Result};
 pub use model::{ElementSpec, Model};
 pub use name::NameKey;
 pub use ops::{CellWrite, Op};

@@ -25,7 +25,7 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
                     continue;
                 }
             }
-            let segs = parse_path(s).map_err(|e| bad_request(e.to_string()))?;
+            let segs = parse_path(s)?;
             let (dname, hname, ename) = match segs.as_slice() {
                 [Segment { name: dn, key: Some(Key::Single(d)) }, Segment { name: hn, key: Some(Key::Single(h)) }, Segment { name: en, key: Some(Key::Single(e)) }]
                     if dn.eq_ignore_ascii_case("Dimensions")
@@ -422,15 +422,17 @@ fn cube_action(
             // is not found, a cell that cell security hides is empty.
             let p = principal();
             if p.masks_values(model, cube.name()) {
-                return Err(Reply::error(400, "65", "ObjectSecurityNoReadRights"));
+                return Err(Error::denied(Denial::NoRead).into());
             }
-            use saltydb_core::security::Level;
-            if let Some((d, &e)) =
-                dims.iter().zip(&coords).find(|(d, &e)| !p.element_allows(model, d.name(), e, Level::Read))
-            {
-                return Err(Error::not_found("Element", d.element_name(e)).into());
-            }
-            let hidden = !p.admin && p.cell_level(model, cube, &coords).is_some_and(|l| !l.can_read());
+            use saltydb_core::security::CellDenial;
+            let hidden = match p.cell_access(model, cube, &coords) {
+                Ok(()) => false,
+                Err(CellDenial::Cell) => true,
+                Err(CellDenial::Element(at)) => {
+                    return Err(Error::not_found("Element", dims[at].element_name(coords[at])).into())
+                }
+                Err(CellDenial::Cube | CellDenial::Arity) => return Err(Error::not_found("Cube", cube.name()).into()),
+            };
             let value = match db.read_cell(model, cube, &coords)? {
                 _ if hidden => Value::String(String::new()),
                 CellValue::Number(n) => num(n),
@@ -559,7 +561,7 @@ fn cube_action(
         // while it stays readable; writers wait).
         "saltydb.movetoshard" => {
             if !principal().can_change_model() {
-                return Err(denied("63", "ObjectSecurityNoAdminRights").into());
+                return Err(Error::denied(Denial::NoAdmin).into());
             }
             let shard =
                 body.get("Shard").and_then(Value::as_u64).ok_or_else(|| bad_request("'Shard' is required"))? as u32;
@@ -722,7 +724,7 @@ pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>
     // refused before any value is looked at (a picklist's, a spread's), as
     // on the reference server.
     if principal().masks_values(model, cube.name()) {
-        return Err(denied("67", "ObjectSecurityNoWriteRights").into());
+        return Err(Error::denied(Denial::NoWrite).into());
     }
     let mut u = CellUpdates::new(&*db, model, cube);
     if cells {
@@ -759,7 +761,7 @@ pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>
         // server reports the cell as not updatable (a direct write reports
         // the rule).
         db.execute(vec![Op::WriteCells { cube: cube.name().into(), cells: writes }]).map_err(|err| match err {
-            saltydb_core::Error::RuleApplies(at) if spread => Reply::from(saltydb_core::Error::NotUpdatable(at)),
+            saltydb_core::Error::RuleApplies if spread => Reply::from(saltydb_core::Error::NotUpdatable),
             other => attribute_write_error(cube, other),
         })?;
     }

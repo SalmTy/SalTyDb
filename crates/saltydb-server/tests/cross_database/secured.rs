@@ -356,6 +356,40 @@ fn cell_and_element_security_are_those_there() {
     assert_eq!((&v[2], &v[6]), (&json!(1), &json!(3)), "{v:?}");
 }
 
+/// A cell of another database's cube named in a query's expression shows
+/// no value to a security administrator there, whose values that cube
+/// masks, as a query of the cube there shows none.
+#[test]
+fn a_cube_masked_there_shows_no_value_to_an_expression_here() {
+    let s = Server::start(&["b", "a"], true);
+    s.ok(
+        "b",
+        "POST",
+        "Users",
+        json!({ "Name": "u", "Password": "p", "Groups@odata.bind": ["Groups('SecurityAdmin')"] }),
+    );
+    s.ok("a", "POST", "Groups", json!({ "Name": "Ga" }));
+    s.ok("a", "POST", "Users", json!({ "Name": "u", "Password": "p", "Groups@odata.bind": ["Groups('Ga')"] }));
+    for db in ["b", "a"] {
+        s.dim(db, "R", "r1", "");
+        s.dim(db, "M", "v", "");
+    }
+    s.cube("b", "C", &["R", "M"]);
+    s.put("b", "C", &[("R", "r1"), ("M", "v")], json!(7));
+    // (Values masked where there is cube security.)
+    s.cube("b", "}CubeSecurity", &["}Cubes", "}Groups"]);
+    s.cube("a", "K", &["R", "M"]);
+    let mdx = "WITH MEMBER [M].[M].[f] AS [b].[C].([R].[R].[r1], [M].[M].[v]) SELECT {[M].[M].[f]} ON 0, {[R].[R].[r1]} ON 1 FROM [K]";
+    let v = ok_u(&s, "a", "POST", "ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": mdx }));
+    assert_eq!(v["Cells"][0]["Value"], Value::Null, "{v}");
+    // (Another user there reads it.)
+    s.ok("b", "POST", "Groups", json!({ "Name": "Gb" }));
+    s.put("b", "}CubeSecurity", &[("}Cubes", "C"), ("}Groups", "Gb")], json!("READ"));
+    s.ok("b", "PATCH", "Users('u')", json!({ "Groups@odata.bind": ["Groups('Gb')"] }));
+    let v = ok_u(&s, "a", "POST", "ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": mdx }));
+    assert_eq!(v["Cells"][0]["Value"], json!(7), "{v}");
+}
+
 /// Attributes a query asks for itself (`DIMENSION PROPERTIES`), and an
 /// element's localized attributes: the other database's.
 #[test]

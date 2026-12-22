@@ -100,8 +100,8 @@ impl<'a> Evaluator<'a> {
         let tv = match self.eval(target, ctx, upto) {
             // `[d].[h].[x].Members` with no member or level x: the reference server's runtime error.
             Err(Error::NotFound { kind: "Element", name: missing }) if lname == "members" => {
-                return Err(Error::Invalid(format!(
-                    "MDX runtime error: Could not execute MDX expression. Error Code:rte100. Error:\"{missing}\""
+                return Err(Error::MdxRuntime(format!(
+                    "Could not execute MDX expression. Error Code:rte100. Error:\"{missing}\""
                 )));
             }
             other => other?,
@@ -121,9 +121,7 @@ impl<'a> Evaluator<'a> {
             }
             // An unknown name (lenient set expressions): the reference server's runtime error.
             ("members", V::Member(None)) => {
-                return Err(Error::Invalid(
-                    "MDX runtime error: Could not execute MDX expression. Error Code:rte100.".into(),
-                ));
+                return Err(Error::MdxRuntime("Could not execute MDX expression. Error Code:rte100.".into()));
             }
             ("members", V::Level(h, d)) => {
                 let s = self.level_members(h, d).into_iter().map(|m| vec![m]).collect();
@@ -206,8 +204,8 @@ impl<'a> Evaluator<'a> {
                         // (A level the hierarchy does not have is an error, as on the
                         // reference server.)
                         if n < 0.0 || n as u32 > deepest {
-                            return Err(Error::Invalid(format!(
-                                "MDX runtime error: Levels({n}): the hierarchy has levels 0 to {deepest}"
+                            return Err(Error::MdxRuntime(format!(
+                                "Levels({n}): the hierarchy has levels 0 to {deepest}"
                             )));
                         }
                         V::Level(h, n as u32)
@@ -644,7 +642,7 @@ impl<'a> Evaluator<'a> {
             return Ok(*hides);
         }
         if !self.filter.cube_readable(target) {
-            return Err(Error::AccessDenied { code: "65", message: "ObjectSecurityNoReadRights".into() });
+            return Err(Error::denied(crate::Denial::NoRead));
         }
         let hides = self.filter.hides_cells(target);
         self.named_cubes.push((at, hides));
@@ -1019,7 +1017,7 @@ impl<'a> Evaluator<'a> {
                 need(1)?;
                 let s = Self::text(&self.eval_scalar(&args[0], ctx)?);
                 let e = crate::mdx::parser::parse_expression(&s)
-                    .map_err(|e| Error::Invalid(format!("MDX runtime error: NAMETOSET: {e}")))?;
+                    .map_err(|e| Error::MdxRuntime(format!("NAMETOSET: {e}")))?;
                 match self.eval(&e, ctx, None)? {
                     V::Member(Some(m)) => V::Set(self.secure(vec![vec![m]], limit)),
                     V::Member(None) => V::Set(vec![]),
@@ -2011,7 +2009,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     format!("{cube}.({text})")
                 };
-                let runtime = |e: Error| Error::Invalid(format!("MDX runtime error: LOOKUPCUBE: {e}"));
+                let runtime = |e: Error| Error::MdxRuntime(format!("LOOKUPCUBE: {e}"));
                 let e = crate::mdx::parser::parse_expression(&src).map_err(runtime)?;
                 self.eval_scalar(&e, ctx).map_err(runtime)?
             }
@@ -2019,8 +2017,7 @@ impl<'a> Evaluator<'a> {
                 need(1)?;
                 let s = Self::text(&self.eval_scalar(&args[0], ctx)?);
                 // Failures inside the string are runtime errors (the reference server code 248).
-                let runtime =
-                    |e: Error| Error::Invalid(format!("MDX runtime error: {}: {e}", name.to_ascii_uppercase()));
+                let runtime = |e: Error| Error::MdxRuntime(format!("{}: {e}", name.to_ascii_uppercase()));
                 let e = crate::mdx::parser::parse_expression(&s).map_err(runtime)?;
                 match self.eval(&e, ctx, limit).map_err(runtime)? {
                     // (Text that names no member is an error, not nothing.)
@@ -2313,7 +2310,7 @@ impl<'a> Evaluator<'a> {
                 let wrong = || Error::invalid("STRTOVALUE: Error in value expression: \"\"  (rte 336)");
                 let e = crate::mdx::parser::parse_expression(&text).map_err(|_| wrong())?;
                 match self.eval_scalar(&e, ctx) {
-                    Err(Error::Invalid(_) | Error::NotFound { .. }) => return Err(wrong()),
+                    Err(Error::Invalid(_) | Error::MdxRuntime(_) | Error::NotFound { .. }) => return Err(wrong()),
                     done => done?,
                 }
             }

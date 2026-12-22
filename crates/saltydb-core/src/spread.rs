@@ -108,7 +108,7 @@ fn spread_failed() -> Error {
 }
 
 fn not_updatable() -> Error {
-    Error::NotUpdatable("Attempt to update a non-updatable cell".into())
+    Error::NotUpdatable
 }
 
 fn consolidation_hold() -> Error {

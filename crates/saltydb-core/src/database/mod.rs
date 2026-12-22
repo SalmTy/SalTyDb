@@ -2044,6 +2044,8 @@ impl Database {
             heir: None,
             refuse: None,
             refused: false,
+            security_closed: false,
+            security_refused: false,
             unstaged: false,
         }
     }

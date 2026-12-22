@@ -66,13 +66,6 @@ fn selected(opts: &QueryOptions) -> String {
     }
 }
 
-fn json_body(body: &[u8]) -> R<Value> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(body).map_err(|e| bad_request(format!("invalid JSON: {e}")))
-}
-
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     let Call { method, segs, opts, body, prefix, .. } = *call;
     let user = principal().user.clone();
@@ -123,7 +116,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 Ok(Reply::json(200, Value::Object(out)))
             }
             "POST" => {
-                let v = json_body(body)?;
+                let v = crate::rest::parse_body(body)?;
                 let name =
                     v.get("Name").and_then(Value::as_str).ok_or_else(|| bad_request("'Name' is required"))?.to_string();
                 db.execute(vec![Op::CreateSandbox { owner: user.clone(), name: name.clone() }])?;
@@ -137,7 +130,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 Ok(Reply::json(201, Value::Object(out))
                     .with_header("Location", format!("{prefix}{}", crate::rest::entity("Sandboxes", &name))))
             }
-            m => Err(Reply::error(405, "278", format!("This resource does not take {m} requests."))),
+            m => Err(Reply::not_allowed(m)),
         };
     };
     let s = model.sandbox(&user, &name).ok_or_else(|| Reply::from(Error::not_found("Sandbox", name.clone())))?.clone();
@@ -162,7 +155,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             Ok(Reply::no_content())
         }
         ("POST", Some(action)) => {
-            let v = json_body(body)?;
+            let v = crate::rest::parse_body(body)?;
             let verb = crate::compat::unqualify(&action.name).unwrap_or_else(|| action.name.to_ascii_lowercase());
             match verb.as_str() {
                 // One transaction: every change reaches the base data, or none,
@@ -227,7 +220,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                                 saltydb_core::database::report_left_out(left_out);
                                 break;
                             }
-                            Err(Error::RuleApplies(_) | Error::StringCellUpdate(_)) if attempt < 16 => {
+                            Err(e) if e.is_rule_race() && attempt < saltydb_core::error::RULE_RACE_ATTEMPTS => {
                                 model = db.model()
                             }
                             Err(e) => return Err(e.into()),
@@ -266,7 +259,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             }
             Ok(Reply::no_content())
         }
-        (m, _) => Err(Reply::error(405, "278", format!("This resource does not take {m} requests."))),
+        (m, _) => Err(Reply::not_allowed(m)),
     }
 }
 

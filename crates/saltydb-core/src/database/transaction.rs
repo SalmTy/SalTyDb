@@ -89,6 +89,10 @@ pub struct Transaction<'a> {
     /// and whether one was asked for.
     pub(super) refuse: Option<fn(&Op) -> bool>,
     pub(super) refused: bool,
+    /// Whether it takes no operation that changes security (see
+    /// [`Self::close_security`]), and whether one was refused.
+    pub(super) security_closed: bool,
+    pub(super) security_refused: bool,
     /// Whether its operations were taken without being staged on its model
     /// (see [`Self::execute_to_commit`]): what staging them refuses is
     /// refused by the commit, before it takes the gate.
@@ -107,6 +111,21 @@ impl<'a> Transaction<'a> {
     /// Whether an operation was refused (see [`Self::refuse`]).
     pub fn refused(&self) -> bool {
         self.refused
+    }
+
+    /// Refuses (`closed`), or takes again, the operations that change
+    /// security (see [`crate::security::touches_security`]): a process
+    /// without security access, whatever function it changes them by.
+    pub fn close_security(&mut self, closed: bool) {
+        self.security_closed = closed;
+        // (A cell written next goes through `execute` again: see `write_one`.)
+        self.last = None;
+    }
+
+    /// Whether an operation was refused since last asked (see
+    /// [`Self::close_security`]).
+    pub fn take_security_refused(&mut self) -> bool {
+        std::mem::take(&mut self.security_refused)
     }
 
     /// Where the waits of the database's transactions are written down.
@@ -325,6 +344,13 @@ impl Transaction<'_> {
         if self.refuse.is_some_and(|which| ops.iter().any(which)) {
             self.refused = true;
             return Err(Error::sign_in_again("A change to users, groups, security or tokens"));
+        }
+        if self.security_closed && ops.iter().any(crate::security::touches_security) {
+            self.security_refused = true;
+            return Err(Error::denied_as(
+                crate::Denial::NoAdmin,
+                "the process has no security access (HasSecurityAccess)",
+            ));
         }
         // (Whatever is staged here may change how the next cell is held.)
         self.last = None;

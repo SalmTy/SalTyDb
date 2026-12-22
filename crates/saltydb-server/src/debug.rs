@@ -59,12 +59,7 @@ pub fn handles(segs: &[Segment]) -> bool {
 
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     let Call { svc, method, segs, opts, body, prefix, .. } = *call;
-    if !principal().admin {
-        return Err(Reply::from(Error::AccessDenied {
-            code: "278",
-            message: "Debugging requires administrator rights.".into(),
-        }));
-    }
+    crate::rest::admin_only(saltydb_core::Denial::Other, "Debugging requires administrator rights.")?;
     if segs[0].name.eq_ignore_ascii_case("Processes") {
         let Some(Key::Single(name)) = &segs[0].key else { return Err(bad_request("a process is required")) };
         let model = db.model();
@@ -122,10 +117,10 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 (_, 2) if segs[1].name.eq_ignore_ascii_case("Breakpoints") => {
                     breakpoints(&s, method, &segs[1].key, body, prefix)
                 }
-                _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+                _ => Err(Reply::not_allowed(method)),
             }
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 
@@ -251,7 +246,7 @@ fn breakpoints(s: &Arc<DebugSession>, method: &str, key: &Option<Key>, body: &[u
             s.remove_breakpoint(old.id);
             Ok(Reply::no_content())
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 

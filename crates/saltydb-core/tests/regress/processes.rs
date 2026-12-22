@@ -99,6 +99,34 @@ fn security_functions_need_their_right() {
     assert!(db.model().user("eve").is_some());
 }
 
+/// Without security access a process changes no membership or right by
+/// any function: a clear of the cube of memberships, a cell put into it,
+/// a group deleted, the cube destroyed each abort the run and leave the
+/// memberships as they were.
+#[test]
+fn no_function_changes_security_without_the_right() {
+    let db = small();
+    let mut p = prolog("AddClient('eve'); AddGroup('Gang');");
+    p.epilog = "AssignClientToGroup('eve', 'Gang');".into();
+    p.has_security_access = true;
+    let o = execute_definition(&db.db, &p, &[], &env(db.dir.path())).unwrap();
+    assert_eq!(o.status, Status::CompletedSuccessfully, "{:?}", lines(&o));
+    let groups = || saltydb_core::security::Principal::for_user(&db.model(), "eve").map(|p| p.groups);
+    assert_eq!(groups(), Some(vec!["Gang".to_string()]));
+    let e = ti::Env { security_access: false, ..env(db.dir.path()) };
+    for code in [
+        "CubeClearData('}ClientGroups');",
+        "CellPutS('', '}ClientGroups', 'eve', 'Gang');",
+        "DimensionElementDeleteDirect('}Groups', 'Gang');",
+        "CubeDestroy('}ClientGroups');",
+    ] {
+        let o = execute_definition(&db.db, &prolog(code), &[], &e).unwrap();
+        assert_ne!(o.status, Status::CompletedSuccessfully, "{code}: {:?}", lines(&o));
+        assert!(lines(&o).iter().any(|l| l.contains("HasSecurityAccess")), "{code}: {:?}", lines(&o));
+        assert_eq!(groups(), Some(vec!["Gang".to_string()]), "{code}");
+    }
+}
+
 /// A process that calls itself stops at the depth allowed, without taking
 /// the server's stack.
 #[test]

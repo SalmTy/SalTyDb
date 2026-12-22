@@ -21,7 +21,7 @@ impl Database {
                 meanwhile(self);
             }
             match self.execute_clustered(resolved, cells_only) {
-                Err(Error::RuleApplies(_) | Error::StringCellUpdate(_)) if attempt < 16 => continue,
+                Err(e) if e.is_rule_race() && attempt < crate::error::RULE_RACE_ATTEMPTS => continue,
                 done => {
                     if done.is_ok() {
                         report_left_out(left);

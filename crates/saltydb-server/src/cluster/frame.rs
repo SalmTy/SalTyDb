@@ -193,7 +193,7 @@ pub(super) fn read_msg_by(s: &mut Wire, deadline: Instant, max: usize) -> Result
 /// whether the peer showed that it knows the secret.
 pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> bool {
     let refuse = |s: &mut Wire| {
-        let _ = write_msg(s, &Msg::Error((&Error::Config("peer authentication failed".into())).into()));
+        let _ = write_msg(s, &Msg::Error(Error::Config("peer authentication failed".into())));
         false
     };
     let member = |node: &str| cluster.config.node(node).is_some() || cluster.membership.read().id_of(node).is_some();
@@ -227,7 +227,7 @@ pub(super) fn introduce(s: &mut Wire, config: &ClusterConfig) -> std::result::Re
     use Introduced::{Refused, Silent};
     let answer = |s: &mut Wire| read_msg(s).map_err(Silent);
     let refused = |m: Msg| match m {
-        Msg::Error(e) => Refused(e.into()),
+        Msg::Error(e) => Refused(e),
         other => Refused(io_err(format!("unexpected handshake reply {other:?}"))),
     };
     let ours = nonce().map_err(Refused)?;

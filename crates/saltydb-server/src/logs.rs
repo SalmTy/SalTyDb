@@ -147,7 +147,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         return loggers(method, segs, body, prefix);
     }
     if method != "GET" || segs.len() != 1 {
-        return Err(Reply::error(405, "278", format!("This resource does not take {method} requests.")));
+        return Err(Reply::not_allowed(method));
     }
     if what == "transactionlogentries" {
         return transaction_entries(db, opts, prefix, count_only);
@@ -545,7 +545,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
         }
         ("PATCH", [s]) if switch_of(s.key_text().unwrap_or_default()).is_some() => {
             let (_, switch) = switch_of(s.key_text().unwrap_or_default()).expect("matched above");
-            let v: Value = serde_json::from_slice(body).map_err(|e| bad_request(e.to_string()))?;
+            let v = crate::rest::parse_body(body)?;
             let level = v
                 .get("Level")
                 .and_then(Value::as_str)
@@ -565,7 +565,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
                 .iter()
                 .find(|n| n.eq_ignore_ascii_case(name))
                 .ok_or_else(|| Reply::error(404, "278", format!("Logger '{name}' does not exist.")))?;
-            let v: Value = serde_json::from_slice(body).map_err(|e| bad_request(e.to_string()))?;
+            let v = crate::rest::parse_body(body)?;
             let level = v
                 .get("Level")
                 .and_then(Value::as_str)
@@ -581,7 +581,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
             (log.set_filter)(&filter).map_err(bad_request)?;
             Ok(Reply::no_content())
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 

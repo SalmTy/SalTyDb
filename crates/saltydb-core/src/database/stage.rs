@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::name::names_equal;
+use crate::Denial;
 
 pub(super) fn dim_mut<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Dimension> {
     let d = dim_mut_keeping_version(model, name)?;
@@ -1732,11 +1733,9 @@ pub(super) fn write_attribute_cells(model: &mut Model, dim: &str, cells: &[CellW
         let dims = model.cube_dims(cube)?;
         for cell in cells.iter().filter(|c| c.coords.len() == 2 && dims[1].element(c.coords[1]).is_some()) {
             if model.rule_applies(cube, &cell.coords)? {
-                let names: Vec<&str> = dims.iter().zip(&cell.coords).map(|(d, &c)| d.element_name(c)).collect();
-                let at = format!("({}) in cube '{}'", names.join(", "), cube.name());
                 // (Text whatever the attribute, as to the rules.)
                 let leaf = dims[0].element_type(cell.coords[0]).is_leaf();
-                return Err(if leaf { Error::StringCellUpdate(at) } else { Error::RuleApplies(at) });
+                return Err(if leaf { Error::StringCellUpdate } else { Error::RuleApplies });
             }
         }
     }
@@ -1778,10 +1777,10 @@ pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
         _ => return Ok(()),
     };
     if model.lock_owner(&LockTarget::Dimension(dim.clone())).is_some() {
-        return Err(Error::AccessDenied {
-            code: "67",
-            message: format!("Dimension '{dim}' is locked: its structure cannot be changed."),
-        });
+        return Err(Error::denied_as(
+            Denial::NoWrite,
+            format!("Dimension '{dim}' is locked: its structure cannot be changed."),
+        ));
     }
     Ok(())
 }
@@ -1790,17 +1789,11 @@ pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
 /// (code 149) fail, for every user.
 pub(super) fn check_cell_locks(model: &Model, cube: &Cube, dims: &[Arc<Dimension>], cells: &[CellWrite]) -> Result<()> {
     if model.lock_owner(&LockTarget::Cube(cube.name().to_string())).is_some() {
-        return Err(Error::AccessDenied {
-            code: "146",
-            message: "The cube is locked: its cells cannot be written.".into(),
-        });
+        return Err(Error::denied(Denial::CubeLocked));
     }
     let locked = locked_elements(model, cube, dims);
     if locked.iter().any(|&(i, e)| cells.iter().any(|c| c.coords.get(i) == Some(&e))) {
-        return Err(Error::AccessDenied {
-            code: "149",
-            message: "An element of the cell is locked: the cell cannot be written.".into(),
-        });
+        return Err(Error::denied_as(Denial::Cell, "An element of the cell is locked: the cell cannot be written."));
     }
     Ok(())
 }
@@ -2036,7 +2029,7 @@ fn validate_cells(
                     };
                     // Process security knows only READ and NONE (the reference server).
                     if read_or_none() && !matches!(text.trim().to_ascii_uppercase().as_str(), "" | "READ" | "NONE") {
-                        return Err(Error::StringCellUpdate(text));
+                        return Err(Error::StringCellUpdate);
                     }
                     if text.len() > crate::value::MAX_STRING_CELL_BYTES {
                         return Err(Error::TypeMismatch(format!(
@@ -2073,12 +2066,10 @@ fn validate_cells(
             Err(e) => return Err(e),
         };
         if rules.map_or(Ok(false), |c| crate::rules::applies(model, &cube, c, &dims, &cell.coords))? {
-            let names: Vec<&str> = dims.iter().zip(&cell.coords).map(|(d, &c)| d.element_name(c)).collect();
-            let at = format!("({}) in cube '{}'", names.join(", "), cube.name());
             return Err(if matches!(value, CellValue::String(_)) {
-                Error::StringCellUpdate(at)
+                Error::StringCellUpdate
             } else {
-                Error::RuleApplies(at)
+                Error::RuleApplies
             });
         }
         Ok(Some(value))

@@ -181,7 +181,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 }
                 ("POST", []) if c.key.is_none() => {
                     may_write()?;
-                    let v: Value = serde_json::from_slice(body).map_err(|e| bad_request(e.to_string()))?;
+                    let v = crate::rest::parse_body(body)?;
                     let ty = v.get("@odata.type").and_then(Value::as_str).unwrap_or_default();
                     if f != "Blobs" || !ty.to_ascii_lowercase().ends_with(".document") {
                         return Err(bad_request(format!(
@@ -248,14 +248,14 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                             }
                             Ok(Reply::no_content())
                         }
-                        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+                        _ => Err(Reply::not_allowed(method)),
                     }
                 }
                 (_, _) if c.key.is_some() => Err(not_found(c.key_text().unwrap_or_default(), "Entry")),
-                _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+                _ => Err(Reply::not_allowed(method)),
             }
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 

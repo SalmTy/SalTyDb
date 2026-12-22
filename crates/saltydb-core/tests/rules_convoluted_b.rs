@@ -437,7 +437,7 @@ fn numbr_of_a_noisy_attribute_drives_the_branch() {
     );
     m.put("Firing", &["Oven-East-1", "Fee"], 99.0);
     let err = m.write("Firing", &["Kiln-North-07", "Fee"], CellValue::Number(1.0));
-    assert!(matches!(err, Err(Error::RuleApplies(_))), "{err:?}");
+    assert!(matches!(err, Err(Error::RuleApplies)), "{err:?}");
     // 20 \ 4 = 5, 10 \ 5 = 2, 34 > 10: 16, STET: 99.
     let want = [5.0, 2.0, 16.0, 99.0];
     for (k, w) in KILNS.iter().zip(want) {
@@ -969,7 +969,7 @@ fn stet_inside_a_db_argument_ends_the_statement() {
     m.put("Shelf", &["i1", "B"], 60.0);
     near(m.n("Shelf", &["All", "B"]), 115.0, "after the write");
     let err = m.write("Shelf", &["i2", "B"], CellValue::Number(1.0));
-    assert!(matches!(err, Err(Error::RuleApplies(_))), "{err:?}");
+    assert!(matches!(err, Err(Error::RuleApplies)), "{err:?}");
     m.put("Shelf", &["i1", "Mark"], 0.0);
     near(m.n("Shelf", &["All", "B"]), 11.0 + 22.0 + 33.0, "flag off");
     m.put("Shelf", &["i2", "Mark"], 1.0);
@@ -1665,7 +1665,7 @@ fn intercompany_eliminations_and_mirror_mismatches() {
     m.put("GL", &["Elim", "pX", "IcRev"], 70.0);
     near(m.n("GL", &["Group", "All Partners", "IcRev"]), 0.0, "external eliminated by hand");
     let err = m.write("GL", &["Elim", "pA", "IcRev"], CellValue::Number(1.0));
-    assert!(matches!(err, Err(Error::RuleApplies(_))), "{err:?}");
+    assert!(matches!(err, Err(Error::RuleApplies)), "{err:?}");
 }
 
 /// Clearing centres mirror their base centre, whose name is the clearing

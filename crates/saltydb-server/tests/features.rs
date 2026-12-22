@@ -3394,6 +3394,15 @@ fn unreadable_dimensions_stay_closed_through_their_cubes() {
     assert_eq!((h["Name"].as_str(), h["Elements"].as_array().map(Vec::len)), (Some("Slipway"), Some(0)), "{}", a.text);
     let h = &v["Axes"][1]["Hierarchies"][0];
     assert_eq!((h["Name"].as_str(), h["Elements"].as_array().map(Vec::len)), (Some("Hoistfee"), Some(2)), "{}", a.text);
+    // Nor as a page of them, nor counted.
+    let id = v["ID"].as_str().unwrap().to_string();
+    let at = |what: &str| format!("Cellsets('{id}')/Axes(0)/Hierarchies('Slipway')/Elements{what}");
+    let a = call(&odile, "GET", &at("?$top=1&$select=Name"), json!({}));
+    assert_eq!((a.status, names(&a).len()), (200, 0), "{}", a.text);
+    let a = call(&odile, "GET", &at("/$count"), json!({}));
+    assert_eq!((a.status, a.text.as_str()), (200, "0"));
+    let a = call(&odile, "GET", &at("?$select=Name"), json!({}));
+    assert_eq!((a.status, names(&a).len()), (200, 0), "{}", a.text);
 }
 
 /// The control cubes that hold the security model are security
@@ -3757,6 +3766,11 @@ fn refused_requests_are_in_the_audit_log() {
     let wren = auth("wren", "a-long-password");
     let a = call(&[("Authorization", wren.as_str())], "POST", "Groups", json!({ "Name": "kites" }));
     assert_eq!(a.status, 400, "{}", a.text);
+    // (Refusals of the processes' and the chores' own, with their codes.)
+    for (path, code) in [("Processes", "63"), ("Chores", "63"), ("ProcessDebugContexts", "278")] {
+        let a = call(&[("Authorization", wren.as_str())], "POST", path, json!({ "Name": "kites" }));
+        assert_eq!((a.status, a.json()["error"]["code"].as_str()), (400, Some(code)), "{path}: {}", a.text);
+    }
     let a = call(
         &[("Authorization", admin.as_str()), (saltydb_server::compat::IMPERSONATE_HEADER, "Admin")],
         "GET",
@@ -3775,7 +3789,9 @@ fn refused_requests_are_in_the_audit_log() {
                 .collect()
         })
         .unwrap_or_default();
-    assert!(lines.iter().any(|l| l == "wren | Refused: POST Groups"), "{lines:#?} {}", a.text);
+    for path in ["Groups", "Processes", "Chores", "ProcessDebugContexts"] {
+        assert!(lines.iter().any(|l| *l == format!("wren | Refused: POST {path}")), "{path}: {lines:#?} {}", a.text);
+    }
     assert!(lines.iter().any(|l| l == "Admin | Refused: act as Admin"), "{lines:#?}");
 }
 

@@ -237,7 +237,7 @@ enum Msg {
     },
     // (Boxed: a result is far larger than any other message.)
     Cellset(Box<WireCellset>),
-    Error(WireError),
+    Error(Error),
     /// How far the catalog of the node asked has got (its leader, as the
     /// node asking knows it).
     CatalogPosition {
@@ -282,7 +282,6 @@ use frame::*;
 pub use net::{Net, NetFactory};
 pub use serve::start;
 use serve::*;
-pub use wire::WireError;
 use wire::*;
 
 // ---------------------------------------------------------------------------
@@ -392,7 +391,6 @@ fn acknowledged_for(m: &openraft::RaftMetrics<TypeConfig>, me: NodeId) -> Option
 }
 
 /// What became of a write proposed to a group.
-#[derive(Clone)]
 enum Proposed {
     Reply(crate::raft::CmdReply),
     NotLeader(Option<NodeId>),
@@ -498,7 +496,16 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
                 let why = format!("an entry of {} writes came back with {} outcomes", to.len(), reply.batch.len());
                 to.iter().for_each(|to| drop(to.send(Proposed::Failed(why.clone()))));
             }
-            other => to.iter().for_each(|to| drop(to.send(other.clone()))),
+            // (No reply: the same for every write of the entry.)
+            other => to.iter().for_each(|to| {
+                drop(to.send(match &other {
+                    Proposed::NotLeader(leader) => Proposed::NotLeader(*leader),
+                    Proposed::TimedOut => Proposed::TimedOut,
+                    Proposed::Discarded => Proposed::Discarded,
+                    Proposed::Failed(why) => Proposed::Failed(why.clone()),
+                    Proposed::Reply(_) => unreachable!("replies are matched above"),
+                }))
+            }),
         }
     }
 }
@@ -1104,7 +1111,7 @@ impl Cluster {
             match reply {
                 Ok(Msg::Error(e)) => {
                     peer.pool.lock().push(s);
-                    return Err(e.into());
+                    return Err(e);
                 }
                 Ok(reply) => {
                     peer.pool.lock().push(s);
@@ -1657,7 +1664,7 @@ impl Cluster {
         };
         match proposed {
             Proposed::Reply(reply) => match reply.error {
-                Some(e) => Err(e.into()),
+                Some(e) => Err(e),
                 None => Ok(Routed::Done(RemoteExecuted { lsn: reply.lsn, catalog_lsn: db.last_lsn() })),
             },
             Proposed::NotLeader(leader) => Ok(Routed::NotLeader(leader)),

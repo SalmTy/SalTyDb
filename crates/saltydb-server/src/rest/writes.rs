@@ -365,7 +365,7 @@ pub(super) fn bind_text(s: &str) -> std::borrow::Cow<'_, str> {
 /// Every `...@odata.bind` is read through this: cube creation read its
 /// dimensions undecoded and took `Sales%20Measure` for the name.
 pub(crate) fn bind_path(s: &str) -> R<Vec<Segment>> {
-    parse_path(&bind_text(s)).map_err(|e| bad_request(e.to_string()))
+    Ok(parse_path(&bind_text(s))?)
 }
 
 /// The element named by a binding (`.../Elements('e')`).
@@ -373,7 +373,7 @@ pub(super) fn bound_element(b: &Value) -> R<String> {
     let s = b.as_str().ok_or_else(|| bad_request("element bindings must be strings"))?;
     let decoded = bind_text(s);
     let s: &str = &decoded;
-    let segs = parse_path(s).map_err(|e| bad_request(e.to_string()))?;
+    let segs = parse_path(s)?;
     match segs.last() {
         Some(Segment { name, key: Some(Key::Single(e)) }) if name.eq_ignore_ascii_case("Elements") => Ok(e.clone()),
         _ => Err(bad_request(format!("invalid element binding '{s}'"))),
@@ -718,7 +718,7 @@ pub(super) fn delete_op(node: &Node) -> R<Op> {
         Node::User(u, _) => Op::DeleteUser { name: u.name.clone() },
         Node::Group(g) => Op::DeleteGroup { name: g.clone() },
         Node::Cube(c, _) => Op::DeleteCube { name: c.name().into() },
-        _ => return Err(Reply::error(405, "278", "This resource does not take DELETE requests.")),
+        _ => return Err(Reply::not_allowed("DELETE")),
     })
 }
 
@@ -995,7 +995,7 @@ pub(super) fn patch_ops(
                 Op::PatchView { cube: c.name().into(), name: v.name.clone(), patch }
             }])
         }
-        _ => Err(Reply::error(405, "278", "This resource does not take PATCH requests.")),
+        _ => Err(Reply::not_allowed("PATCH")),
     }
 }
 
@@ -1098,7 +1098,7 @@ pub(super) fn delete_listed_element(
         Node::Subset(d, h, s, owner @ (SubsetOwner::Public | SubsetOwner::Private)) => (d, h, s, owner),
         Node::Hierarchy(..) if !by_ref => return Ok(None),
         // (An element is deleted from its hierarchy alone.)
-        _ => return Err(Reply::error(405, "278", "This resource does not take DELETE requests.")),
+        _ => return Err(Reply::not_allowed("DELETE")),
     };
     let hh = hier(&d, &h);
     let listed: Vec<String> = match &s.expression {
@@ -1187,11 +1187,11 @@ pub(super) fn check_control_cube_write(
     // written, but for attributes, 144), an element not read is not found.
     let c = model.cube(cube)?;
     if read_only_user(model, &p.user) {
-        return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+        return Err(Error::denied(Denial::ReadOnlyUser));
     }
     let level = p.cube_level(model, c.name());
     if p.masks_values(model, c.name()) {
-        return Err(denied("67", "ObjectSecurityNoWriteRights"));
+        return Err(Error::denied(Denial::NoWrite));
     }
     if !level.can_read() {
         return Err(Error::not_found("Cube", c.name()));
@@ -1215,7 +1215,7 @@ pub(super) fn check_control_cube_write(
         && !c.name().starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX)
         && cells.iter().any(|cell| !saltydb_core::Cube::is_text(&dims, &cell.coords))
     {
-        return Err(denied("144", "No write access to the cube."));
+        return Err(Error::denied(Denial::CubeNoWrite));
     }
     // A writer of `}ClientGroups` writes memberships of `ADMIN` too, as on
     // the reference server (a user makes itself an administrator), but for
@@ -1224,7 +1224,7 @@ pub(super) fn check_control_cube_write(
         read_only = true;
     }
     if read_only {
-        return Err(denied("285", "StringCellUpdateError"));
+        return Err(Error::denied(Denial::StringCell));
     }
     Ok(())
 }

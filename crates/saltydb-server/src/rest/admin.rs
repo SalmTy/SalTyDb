@@ -9,7 +9,7 @@ pub(super) fn api_tokens(u: &saltydb_core::security::UserInfo, call: &Call<'_>) 
     let prefix = call.prefix;
     let p = principal();
     if !u.name.eq_ignore_ascii_case(&p.user) && !p.can_manage_security() {
-        return Err(denied("63", "ObjectSecurityNoAdminRights").into());
+        return Err(Error::denied(Denial::NoAdmin).into());
     }
     let value: Vec<Value> = u.tokens.iter().map(|t| api_token_json(&u.name, t)).collect();
     Ok(Reply::json(
@@ -64,7 +64,7 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
     use saltydb_core::security::{self, Level, Principal};
     let p = principal();
     if !(p.admin || p.can_manage_security()) {
-        return Err(denied("63", "ObjectSecurityNoAdminRights").into());
+        return Err(Error::denied(Denial::NoAdmin).into());
     }
     let rights = |names: Vec<&str>, of: &dyn Fn(&str) -> Level| -> Value {
         let held: Map<String, Value> =
@@ -210,11 +210,11 @@ pub(super) fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) 
     let p = principal();
     let allowed = if name == "saltydb.clusterstatus" { p.can_operate() } else { p.admin };
     if !allowed {
-        return Err(denied("63", "ObjectSecurityNoAdminRights").into());
+        return Err(Error::denied(Denial::NoAdmin).into());
     }
     // (The cluster's status is read, not changed.)
     if name != "saltydb.clusterstatus" && !signed_in_lately(&*db, svc) {
-        return Err(sign_in_again("This action").into());
+        return Err(Error::sign_in_again("This action").into());
     }
     let body = parse_body(body)?;
     if name == "saltydb.forgetuser" {

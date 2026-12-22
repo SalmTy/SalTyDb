@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::dimension::Dimension;
 use crate::model::Model;
 use crate::name::NameKey;
-use crate::{CellValue, ElementId};
+use crate::{CellValue, Denial, ElementId};
 
 /// A user's reservation of a slice of a cube.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,10 +119,12 @@ impl Model {
         }
     }
 
-    /// Why `user` may not write a cell under the cube's reservations: the
-    /// reference server's code 238 (a reservation is required) or 239
-    /// (another user's reservation), or `None`.
-    pub fn reservation_conflict(&self, cube: &str, user: &str, cell: &[&str]) -> Option<&'static str> {
+    /// Why `user` may not write a cell under the cube's reservations: a
+    /// reservation is required, or another user's reservation, or `None`.
+    /// (Cell by cell, by names: the oracle [`ReservationChecker`] is
+    /// tested against.)
+    #[cfg(test)]
+    pub fn reservation_conflict(&self, cube: &str, user: &str, cell: &[&str]) -> Option<Denial> {
         let mode = self.reservation_mode(cube);
         if mode == Mode::Off {
             return None;
@@ -137,13 +139,7 @@ impl Model {
                 other = true;
             }
         }
-        match mode {
-            Mode::Off => None,
-            Mode::Allowed => other.then_some("239"),
-            Mode::Required | Mode::RequiredShared if !own => Some("238"),
-            Mode::Required if other => Some("239"),
-            _ => None,
-        }
+        verdict(mode, own, other)
     }
 
     /// Pre-resolves the cube's active data reservations for `user` so a batch
@@ -248,7 +244,7 @@ pub struct ReservationChecker<'a> {
 impl ReservationChecker<'_> {
     /// The same answer as `Model::reservation_conflict` for the cell.
     #[inline]
-    pub fn conflict(&self, coords: &[ElementId]) -> Option<&'static str> {
+    pub fn conflict(&self, coords: &[ElementId]) -> Option<Denial> {
         let mut own = false;
         let mut other = false;
         for (is_own, matchers) in &self.entries {
@@ -264,13 +260,19 @@ impl ReservationChecker<'_> {
                 }
             }
         }
-        match self.mode {
-            Mode::Off => None,
-            Mode::Allowed => other.then_some("239"),
-            Mode::Required | Mode::RequiredShared if !own => Some("238"),
-            Mode::Required if other => Some("239"),
-            _ => None,
-        }
+        verdict(self.mode, own, other)
+    }
+}
+
+/// Why a cell covered by the user's own reservations (`own`) and by
+/// others' (`other`) may not be written under `mode`.
+fn verdict(mode: Mode, own: bool, other: bool) -> Option<Denial> {
+    match mode {
+        Mode::Off => None,
+        Mode::Allowed => other.then_some(Denial::Reserved),
+        Mode::Required | Mode::RequiredShared if !own => Some(Denial::ReservationNeeded),
+        Mode::Required if other => Some(Denial::Reserved),
+        _ => None,
     }
 }
 
@@ -365,7 +367,7 @@ mod tests {
         ids
     }
 
-    fn conflict(m: &Model, dims: &[Arc<Dimension>], user: &str, coords: &[ElementId]) -> Option<&'static str> {
+    fn conflict(m: &Model, dims: &[Arc<Dimension>], user: &str, coords: &[ElementId]) -> Option<Denial> {
         m.reservation_checker("K", dims, user).and_then(|c| c.conflict(coords))
     }
 
@@ -437,16 +439,16 @@ mod tests {
         let id = |d: usize, n: &str| dims[d].lookup_in(dims[d].default_hierarchy().unwrap(), n).unwrap();
         let (a, c, v, w, y2) = (id(0, "a"), id(0, "c"), id(1, "v"), id(1, "w"), id(2, "y2"));
         assert_eq!(conflict(&m, &dims, "u2", &[a, v, y2]), None, "u2's own reservation, any year");
-        assert_eq!(conflict(&m, &dims, "u1", &[a, v, y2]), Some("238"), "u1 has none");
-        assert_eq!(conflict(&m, &dims, "u2", &[c, v, y2]), Some("238"), "c is not under Tot");
-        assert_eq!(conflict(&m, &dims, "u2", &[a, w, y2]), Some("238"), "w is not v");
+        assert_eq!(conflict(&m, &dims, "u1", &[a, v, y2]), Some(Denial::ReservationNeeded), "u1 has none");
+        assert_eq!(conflict(&m, &dims, "u2", &[c, v, y2]), Some(Denial::ReservationNeeded), "c is not under Tot");
+        assert_eq!(conflict(&m, &dims, "u2", &[a, w, y2]), Some(Denial::ReservationNeeded), "w is not v");
         m.reservations = Arc::new(vec![reservation("u2", &["Tot", "v"]), reservation("u1", &["a"])]);
-        assert_eq!(conflict(&m, &dims, "u1", &[a, v, y2]), Some("239"), "u2's covers it too");
+        assert_eq!(conflict(&m, &dims, "u1", &[a, v, y2]), Some(Denial::Reserved), "u2's covers it too");
         assert_eq!(conflict(&m, &dims, "u1", &[a, w, y2]), None, "only u1's covers it");
         set_mode(&db, "ALLOWED");
         let mut m = (*db.model()).clone();
         m.reservations = Arc::new(vec![reservation("u2", &["Tot"])]);
-        assert_eq!(conflict(&m, &dims, "u1", &[a, w, y2]), Some("239"));
+        assert_eq!(conflict(&m, &dims, "u1", &[a, w, y2]), Some(Denial::Reserved));
         assert_eq!(conflict(&m, &dims, "u1", &[c, w, y2]), None);
     }
 }

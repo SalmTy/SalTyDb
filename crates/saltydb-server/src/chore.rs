@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use saltydb_core::{Database, Error, Op};
+use saltydb_core::{Database, Denial, Error, Op};
 use saltydb_ti::{self as ti, Chore, ChorePatch, ChoreTask, ParamValue};
 
 use crate::odata::{Key, QueryOptions, Segment};
@@ -22,13 +22,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     let Call { svc, method, segs, opts, body, prefix, .. } = *call;
     let model = db.model();
     let who = principal();
-    let admin_only = |code: &'static str| -> R<()> {
-        if principal().admin {
-            Ok(())
-        } else {
-            Err(Reply::error(400, code, "Chores can only be changed by administrators."))
-        }
-    };
+    let admin_only = |denial| crate::rest::admin_only(denial, "Chores can only be changed by administrators.");
     match (method, &segs[0].key, segs.len()) {
         ("GET", None, 1) => {
             // Users outside ADMIN see the chores they may run.
@@ -67,7 +61,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             Ok(Reply::json(200, Value::Object(out)))
         }
         ("POST", None, 1) => {
-            admin_only("63")?;
+            admin_only(Denial::NoAdmin)?;
             let v = parse_body(body)?;
             let chore = parse(&model, &v, None)?;
             if model.chore(&chore.name).is_ok() {
@@ -87,7 +81,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let execute =
                 n == 2 && method == "POST" && crate::compat::unqualify(&segs[1].name).as_deref() == Some("execute");
             if !matches!(method, "GET") && !execute {
-                admin_only(if method == "PATCH" { "67" } else { "63" })?;
+                admin_only(if method == "PATCH" { Denial::NoWrite } else { Denial::NoAdmin })?;
             }
             match (method, n) {
                 ("GET", 1) => {
@@ -186,10 +180,10 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                         )),
                     }
                 }
-                _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+                _ => Err(Reply::not_allowed(method)),
             }
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 

@@ -5,7 +5,7 @@ use saltydb_core::name::names_equal;
 use std::sync::Arc;
 
 use saltydb_core::mdx;
-use saltydb_core::{Error, Op};
+use saltydb_core::{Denial, Error, Op};
 use serde_json::Value;
 
 use crate::cellset::Cellset;
@@ -52,7 +52,7 @@ fn mdx_error(e: Error) -> Reply {
         )
         .retried_if_behind(),
         // Evaluation failures the reference server reports as "Could not execute MDX expression".
-        Error::Invalid(m) if m.starts_with("MDX runtime error") => Reply::error(400, "248", m.clone()),
+        Error::MdxRuntime(m) => Reply::error(400, "248", format!("MDX runtime error: {m}")),
         Error::Invalid(m) => Reply::error(400, "501", m.clone()),
         Error::NotFound { .. } => Reply::error(400, "501", e.to_string()).retried_if_behind(),
         _ => Reply::from(e),
@@ -202,7 +202,7 @@ impl mdx::Databases for OtherDatabases {
         if names_equal(database, &self.own) {
             return Ok(None);
         }
-        let denied = || Error::AccessDenied { code: "65", message: "ObjectSecurityNoReadRights".into() };
+        let denied = || Error::denied(Denial::NoRead);
         let target = (self.resolve)(database).ok_or_else(|| Error::not_found("Database", database))?;
         let identity = crate::auth::identity_in(self.mode, &self.own, &self.identity, &target).ok_or_else(denied)?;
         let model = target.model();
@@ -216,8 +216,11 @@ impl mdx::Databases for OtherDatabases {
             filter: Box::new(ForeignFilter { model: model.clone(), principal: parking_lot::Mutex::new(principal) }),
             model,
             source: Some(target),
+            // (A cube read with its values masked there shows none: see
+            // `Principal::masks_values`.)
             readable: Some(Box::new(move |model, cube, coords| {
-                cells.lock().cell_level(model, cube, coords).is_none_or(|level| level.can_read())
+                let p = cells.lock();
+                !p.masks_values(model, cube.name()) && p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
             })),
         }))
     }
@@ -262,7 +265,7 @@ fn execute_query(
     };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();
     if !crate::rest::principal().cube_level(&model, cube.name()).can_read() {
-        return Err(Reply::error(400, "65", "ObjectSecurityNoReadRights"));
+        return Err(Error::denied(Denial::NoRead).into());
     }
     let others = Arc::new(OtherDatabases {
         own: target.as_ref().map_or_else(|| svc.database.clone(), |t| t.name().to_string()),
@@ -477,7 +480,7 @@ fn update_cellset_as(
                 return Err(code("90", "The value is not valid for this cell."));
             };
             let Some(cell_coords) = cells.coords(ordinal) else {
-                return Err(bad_request("A rule calculates this cell: it cannot be written."));
+                return Err(bad_request(Error::RuleApplies.to_string()));
             };
             if u.get("Value").is_none() {
                 return Err(bad_request(
@@ -485,7 +488,7 @@ fn update_cellset_as(
                 ));
             }
             if masked_cube {
-                return Err(Error::AccessDenied { code: "67", message: "ObjectSecurityNoWriteRights".into() }.into());
+                return Err(Error::denied(Denial::NoWrite).into());
             }
             if read_only_cube {
                 return Err(Reply::error(400, "188", "Attempt to update a non-updatable cell"));
@@ -577,11 +580,8 @@ fn update_cellset_as(
 /// The reference server reports spreading failures on cellsets as code 278 with a message.
 fn spread_error(e: Error) -> Reply {
     match e {
-        Error::TypeMismatch(m) | Error::NotUpdatable(m) | Error::ConsolidationHold(m) | Error::Invalid(m) => {
-            bad_request(m)
-        }
-        Error::RuleApplies(_) => bad_request("A rule calculates this cell: it cannot be written."),
-        Error::SpreadConsolidationRule => bad_request(Error::SpreadConsolidationRule.to_string()),
+        Error::TypeMismatch(m) | Error::ConsolidationHold(m) | Error::Invalid(m) => bad_request(m),
+        Error::RuleApplies | Error::NotUpdatable | Error::SpreadConsolidationRule => bad_request(e.to_string()),
         other => Reply::from(other),
     }
 }
@@ -648,21 +648,16 @@ fn restrict_cells(model: &saltydb_core::Model, result: &mut saltydb_core::mdx::C
             .map(|(at, d)| (at, d.to_string()))
             .collect();
         let overlay = p.overlay(model, cube);
-        let reserved = model.reservation_mode(cube.name()) != saltydb_core::reservation::Mode::Off;
-        let dims = if reserved { model.cube_dimensions(cube).ok() } else { None };
-        if !secured.is_empty() || overlay.is_some() || dims.is_some() {
+        let dims = model.cube_dimensions(cube).unwrap_or_default();
+        let reservations = model.reservation_checker(cube.name(), &dims, &p.user);
+        if !secured.is_empty() || overlay.is_some() || reservations.is_some() {
             for i in 0..n {
                 let Some(k) = result.cells.coords(i) else { continue };
                 let element_read_only = secured.iter().any(|(at, d)| {
                     k.get(*at).is_some_and(|&e| !p.element_allows(model, d, e, saltydb_core::security::Level::Write))
                 });
                 let locked = || overlay.as_ref().is_some_and(|o| o.locked(k));
-                let reservation = || {
-                    dims.as_ref().is_some_and(|dims| {
-                        let names: Vec<&str> = dims.iter().zip(k).map(|(d, &e)| d.element_name(e)).collect();
-                        model.reservation_conflict(cube.name(), &p.user, &names).is_some()
-                    })
-                };
+                let reservation = || reservations.as_ref().is_some_and(|r| r.conflict(k).is_some());
                 if element_read_only || locked() || reservation() {
                     result.cells.restrict(i);
                 }

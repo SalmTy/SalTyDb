@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -12,21 +13,41 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// with the full stop added here ([`sentence_end`]); the REST layer makes a
 /// detail it sends alone a sentence ([`sentence`]). What a caller does
 /// about an error is decided by its variant, never by its text.
-#[derive(Debug, Error)]
+///
+/// The same value on both ends of a connection between nodes (serialized
+/// as it is), so a request answers alike wherever it came in.
+#[derive(Debug, Error, Serialize, Deserialize)]
 pub enum Error {
     /// `kind` is the kind of object (`Dimension`, `Element`, ...: the
     /// collection types of the REST API); `name` the object name as requested.
     #[error("{kind} '{name}' does not exist.")]
-    NotFound { kind: &'static str, name: String },
+    NotFound {
+        #[serde(deserialize_with = "kind")]
+        kind: Kind,
+        name: String,
+    },
 
     #[error("{kind} '{name}' already exists.")]
-    AlreadyExists { kind: &'static str, name: String },
+    AlreadyExists {
+        #[serde(deserialize_with = "kind")]
+        kind: Kind,
+        name: String,
+    },
 
     #[error("'{name}' is not a valid {kind} name.")]
-    InvalidName { kind: &'static str, name: String },
+    InvalidName {
+        #[serde(deserialize_with = "kind")]
+        kind: Kind,
+        name: String,
+    },
 
     #[error("Invalid operation: {}", sentence_end(.0))]
     Invalid(String),
+
+    /// A query's evaluation failed as the reference server's runtime
+    /// errors do (code 248); the text after "MDX runtime error: ".
+    #[error("Invalid operation: MDX runtime error: {}", sentence_end(.0))]
+    MdxRuntime(String),
 
     /// A value cannot be stored in a cell or attribute of another type.
     #[error("Type mismatch: {}", sentence_end(.0))]
@@ -55,27 +76,28 @@ pub enum Error {
 
     /// The cell is calculated by a rule.
     #[error("A rule calculates this cell: it cannot be written.")]
-    RuleApplies(String),
+    RuleApplies,
     #[error("'{0}' is a string element: a consolidation's children are numbers.")]
     TextComponent(String),
 
     /// A string cell cannot be written (e.g. a string rule calculates it).
     #[error("This string cell cannot be written (a rule calculates it).")]
-    StringCellUpdate(String),
+    StringCellUpdate,
 
-    /// Not permitted by object security (the error code clients act on, and
-    /// the text).
+    /// Not permitted by object security: what was refused (the error code
+    /// clients act on) and the text.
     #[error("{message}")]
-    AccessDenied { code: &'static str, message: String },
+    AccessDenied { denial: Denial, message: String },
 
     /// What is asked needs its user to have given their credentials lately
     /// (`Security.ReauthMinutes`): sent again, the request is let through.
-    #[error("sign in again: {0}")]
+    /// (What is asked, as a sentence's subject.)
+    #[error("{0} needs your credentials given lately (Security.ReauthMinutes): send them with the request.")]
     SignInAgain(String),
 
     /// A spreading command cannot update the cell.
     #[error("The spreading reaches a cell that cannot be written.")]
-    NotUpdatable(String),
+    NotUpdatable,
     /// A write conflicts with a consolidation hold (the reference server code 184).
     #[error("{0}")]
     ConsolidationHold(String),
@@ -136,9 +158,102 @@ pub enum Error {
     #[error("Another node: {}", sentence_end(.0))]
     Remote(String),
 
+    /// (Sent to another node as [`Error::Remote`]: see [`Error::sent`].)
     #[error("I/O error: {}", sentence_end(&.0.to_string()))]
+    #[serde(skip)]
     Io(#[from] std::io::Error),
 }
+
+/// What object security refused, with the reference server's error code
+/// ([`Denial::code`]) and the text said unless another is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Denial {
+    /// 63: an administrator's (or the owner's) to do.
+    NoAdmin,
+    /// 64: no `LOCK` right.
+    NoLock,
+    /// 65: no `READ` right.
+    NoRead,
+    /// 67: no `WRITE` right, or the object is locked.
+    NoWrite,
+    /// 144: no write access to the cube.
+    CubeNoWrite,
+    /// 146: the cube is locked.
+    CubeLocked,
+    /// 149: no access to the cell or to an element of it.
+    Cell,
+    /// 179: a read-only user writes no cells.
+    ReadOnlyUser,
+    /// 238: the cell is written only under a data reservation.
+    ReservationNeeded,
+    /// 239: another user reserved the cell.
+    Reserved,
+    /// 285: a cell no one writes (a built-in group's right).
+    StringCell,
+    /// 278: anything else.
+    Other,
+}
+
+impl Denial {
+    /// The error code clients act on.
+    pub fn code(self) -> &'static str {
+        match self {
+            Denial::NoAdmin => "63",
+            Denial::NoLock => "64",
+            Denial::NoRead => "65",
+            Denial::NoWrite => "67",
+            Denial::CubeNoWrite => "144",
+            Denial::CubeLocked => "146",
+            Denial::Cell => "149",
+            Denial::ReadOnlyUser => "179",
+            Denial::ReservationNeeded => "238",
+            Denial::Reserved => "239",
+            Denial::StringCell => "285",
+            Denial::Other => "278",
+        }
+    }
+
+    /// The text said unless another is given.
+    pub fn message(self) -> &'static str {
+        match self {
+            Denial::NoAdmin => "ObjectSecurityNoAdminRights",
+            Denial::NoLock => "ObjectSecurityNoLockRights",
+            Denial::NoRead => "ObjectSecurityNoReadRights",
+            Denial::NoWrite => "ObjectSecurityNoWriteRights",
+            Denial::CubeNoWrite => "No write access to the cube.",
+            Denial::CubeLocked => "The cube is locked: its cells cannot be written.",
+            Denial::Cell => "No write access to the cell.",
+            Denial::ReadOnlyUser => "SystemServerReadOnlyUserCanotWrite",
+            Denial::ReservationNeeded => "The cell can be written only under a data reservation, and none is held.",
+            Denial::Reserved => "The cell is in a region another user has reserved.",
+            Denial::StringCell => "StringCellUpdateError",
+            Denial::Other => "Access denied.",
+        }
+    }
+}
+
+/// A kind of object (an alias: serde would take a `&str` field as borrowed
+/// from what it reads).
+type Kind = &'static str;
+
+/// A kind of object read from another node: the same `&'static str` for
+/// the same text, each text kept once (the kinds are few, and the
+/// connections they come over are of the cluster's own nodes).
+fn kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<&'static str, D::Error> {
+    static KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let text = String::deserialize(d)?;
+    let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = kinds.iter().find(|k| **k == text) {
+        return Ok(k);
+    }
+    let k: &'static str = Box::leak(text.into_boxed_str());
+    kinds.push(k);
+    Ok(k)
+}
+
+/// How many times a publish is worked out again when a rule came to
+/// calculate one of its cells meanwhile (see [`Error::is_rule_race`]).
+pub const RULE_RACE_ATTEMPTS: usize = 16;
 
 impl From<saltydb_store::Error> for Error {
     fn from(e: saltydb_store::Error) -> Self {
@@ -174,9 +289,33 @@ impl Error {
     /// guards, asked for by a session whose user gave their credentials
     /// longer ago.
     pub fn sign_in_again(what: &str) -> Error {
-        Error::SignInAgain(format!(
-            "{what} needs your credentials given lately (Security.ReauthMinutes): send them with the request"
-        ))
+        Error::SignInAgain(what.to_string())
+    }
+
+    /// The error as another node is told it: an I/O error here is another
+    /// node's there (whatever asked may try again), every other as it is.
+    pub fn sent(self) -> Error {
+        match self {
+            Error::Io(e) => Error::Remote(format!("I/O error: {e}")),
+            e => e,
+        }
+    }
+
+    /// Refused by object security, with the denial's own text.
+    pub fn denied(denial: Denial) -> Error {
+        Error::AccessDenied { denial, message: denial.message().to_string() }
+    }
+
+    /// Refused by object security, with another text.
+    pub fn denied_as(denial: Denial, message: impl Into<String>) -> Error {
+        Error::AccessDenied { denial, message: message.into() }
+    }
+
+    /// A write refused because a rule came to calculate its cell between
+    /// the check of a publish and its writes: the publish is worked out
+    /// again (at most [`RULE_RACE_ATTEMPTS`] times).
+    pub fn is_rule_race(&self) -> bool {
+        matches!(self, Error::RuleApplies | Error::StringCellUpdate)
     }
 
     pub fn not_found(kind: &'static str, name: impl Into<String>) -> Self {
@@ -205,6 +344,7 @@ mod tests {
             Error::exists("Element", "Jan"),
             Error::InvalidName { kind: "Cube", name: "a/b".into() },
             Error::Invalid(d()),
+            Error::MdxRuntime(d()),
             Error::TypeMismatch(d()),
             Error::LeafTypeConflict(d()),
             Error::LeafConsolidation(d()),
@@ -212,11 +352,13 @@ mod tests {
             Error::Cycle { parent: "Q1".into(), child: "Year".into() },
             Error::DuplicateEdge { parent: "Q1".into(), child: "Jan".into() },
             Error::ConsolidatedWrite(d()),
-            Error::RuleApplies(d()),
+            Error::RuleApplies,
             Error::TextComponent("Note".into()),
-            Error::StringCellUpdate(d()),
-            Error::AccessDenied { code: "1", message: "Access denied.".into() },
-            Error::NotUpdatable(d()),
+            Error::StringCellUpdate,
+            Error::denied(Denial::Other),
+            Error::denied_as(Denial::Other, "Debugging requires administrator rights."),
+            Error::sign_in_again("This action"),
+            Error::NotUpdatable,
             Error::ConsolidationHold("The cell is held.".into()),
             Error::SpreadConsolidationRule,
             Error::WrongArity { expected: 2, got: 1 },
@@ -244,6 +386,36 @@ mod tests {
             assert!(first.is_uppercase() || first == '\'', "{e:?} does not start as a sentence: {t}");
             assert!(t.ends_with('.') && !t.ends_with(".."), "{e:?} does not end as a sentence: {t}");
         }
+    }
+
+    /// An error read back on another node is the one written: its variant,
+    /// its fields (a kind of object, a denial's code) and its text.
+    #[test]
+    fn every_error_crosses_to_another_node_as_it_is() {
+        let mut every = every_variant();
+        every.push(Error::not_found("Token", "t1"));
+        every.push(Error::exists("Reservation", "r1"));
+        every.push(Error::InvalidName { kind: "Alias", name: "a/b".into() });
+        // (A text of the reference server's, not a sentence.)
+        every.push(Error::denied(Denial::StringCell));
+        for e in every.into_iter().map(Error::sent) {
+            let json = serde_json::to_string(&e).unwrap();
+            let back: Error = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{e:?}"));
+            assert_eq!(back.to_string(), e.to_string());
+            if let (Error::AccessDenied { denial: a, .. }, Error::AccessDenied { denial: b, .. }) = (&back, &e) {
+                assert_eq!(a.code(), b.code());
+            }
+        }
+        let back: Error =
+            serde_json::from_str(&serde_json::to_string(&Error::not_found("Token", "t1")).unwrap()).unwrap();
+        assert!(matches!(back, Error::NotFound { kind: "Token", .. }), "{back:?}");
+    }
+
+    #[test]
+    fn an_io_error_is_sent_as_another_nodes() {
+        let e = Error::Io(std::io::Error::other("disk full")).sent();
+        assert!(matches!(&e, Error::Remote(m) if m == "I/O error: disk full"), "{e:?}");
     }
 
     #[test]

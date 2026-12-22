@@ -127,7 +127,7 @@ fn a_write_is_checked_without_holding_the_elements_under_a_reserved_total() {
     });
     assert_eq!(
         answers,
-        [None, None, Some("238"), Some("238")],
+        [None, None, Some(saltydb_core::Denial::ReservationNeeded), Some(saltydb_core::Denial::ReservationNeeded)],
         "own reservation (leaf and group), another planner's (none of ours), and none at all"
     );
     assert!(bytes < 64 * 1024, "checking one write held {bytes} bytes");

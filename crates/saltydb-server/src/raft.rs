@@ -433,7 +433,7 @@ impl Staged {
         let piece = |dir: &Path, seq: u32| dir.join(format!("{seq:08x}"));
         let refuse = |why: &str| -> std::io::Result<CmdReply> {
             let mut reply = StateMachine::apply_one(db, group, index, None)?;
-            reply.error = Some((&saltydb_core::Error::invalid(why.to_string())).into());
+            reply.error = Some(saltydb_core::Error::invalid(why.to_string()));
             Ok(reply)
         };
         if part.of == 0 || part.seq >= part.of {
@@ -554,10 +554,10 @@ impl Staged {
 
 /// Outcome of applying an entry: the record's LSN, or why the transaction
 /// was rejected (identically on every replica).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CmdReply {
     pub lsn: u64,
-    pub error: Option<crate::cluster::WireError>,
+    pub error: Option<saltydb_core::Error>,
     /// For an entry of several writes: the outcome of each, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batch: Vec<CmdReply>,
@@ -1349,7 +1349,7 @@ impl CmdReply {
     fn of(index: u64, outcome: saltydb_core::Result<u64>) -> CmdReply {
         match outcome {
             Ok(lsn) => CmdReply { lsn, error: None, batch: Vec::new() },
-            Err(e) => CmdReply { lsn: index, error: Some((&e).into()), batch: Vec::new() },
+            Err(e) => CmdReply { lsn: index, error: Some(e.sent()), batch: Vec::new() },
         }
     }
 }

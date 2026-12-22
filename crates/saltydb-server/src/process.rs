@@ -8,7 +8,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
-use saltydb_core::{Database, Error, Op};
+use saltydb_core::{Database, Denial, Error, Op};
 use saltydb_ti::{self as ti, DataSource, ParamValue, Parameter, Process, SourceValue, VarKind, Variable};
 
 use crate::filter::{self, Target};
@@ -178,7 +178,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             Ok(Reply::json(200, Value::Object(out)))
         }
         ("processes", "POST", None, 1) => {
-            require_admin_code("63")?;
+            require_admin_code(Denial::NoAdmin)?;
             let v = parse_body(body)?;
             let p = parse(&v, None)?;
             crate::rest::refuse_signs(&p.name)?;
@@ -199,7 +199,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let changing =
                 matches!(method, "PATCH" | "DELETE") || (n == 2 && segs[1].name.eq_ignore_ascii_case("ErrorLogs"));
             if changing {
-                require_admin_code(if method == "PATCH" { "67" } else { "63" })?;
+                require_admin_code(if method == "PATCH" { Denial::NoWrite } else { Denial::NoAdmin })?;
             }
             match (method, n) {
                 ("GET", 1) => {
@@ -282,7 +282,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                         )),
                     }
                 }
-                _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+                _ => Err(Reply::not_allowed(method)),
             }
         }
         ("executeprocesswithreturn", "POST", None, 1) => {
@@ -330,25 +330,17 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 _ => Err(Reply::error(404, "278", "No such resource.")),
             }
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 
 /// Administrator rights, with the reference server's error code.
-fn require_admin_code(code: &'static str) -> R<()> {
-    if principal().admin {
-        Ok(())
-    } else {
-        Err(Reply::error(400, code, "Processes can only be changed by administrators."))
-    }
+fn require_admin_code(denial: Denial) -> R<()> {
+    crate::rest::admin_only(denial, "Processes can only be changed by administrators.")
 }
 
 fn require_admin() -> R<()> {
-    if principal().admin {
-        Ok(())
-    } else {
-        Err(Reply::from(Error::AccessDenied { code: "278", message: "Processes require administrator rights.".into() }))
-    }
+    crate::rest::admin_only(Denial::Other, "Processes require administrator rights.")
 }
 
 /// Processes by name (case-insensitive), as listed.

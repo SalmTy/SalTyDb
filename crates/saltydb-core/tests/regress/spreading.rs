@@ -249,7 +249,7 @@ fn commands_where_rules_give_every_leaf() {
     for command in ["P300", "S300", "R5", "LS5", "P%50", "GR1:5"] {
         let db = weighted("['v'] = N: 7;");
         let e = refused(spread_at(&db, &["S1", "v"], command, None));
-        assert!(matches!(e, saltydb_core::Error::NotUpdatable(_)), "{command}: {e}");
+        assert!(matches!(e, saltydb_core::Error::NotUpdatable), "{command}: {e}");
     }
     for command in ["C", "LR4"] {
         assert_eq!(spread_to("['v'] = N: 7;", "S1", command), [7.0; 5], "{command}");
@@ -287,7 +287,7 @@ fn commands_refused_at_a_total_or_a_leaf() {
     for command in ["P%50", "P%+50", "S5", "S0", "GR1:5", "SL1:5"] {
         for cells in [&[][..], &[("a", "v", 10.0), ("b", "v", -10.0)]] {
             let e = refused(spread_at(&of(cells), &["S1", "v"], command, None));
-            assert!(matches!(e, saltydb_core::Error::NotUpdatable(_)), "{command}: {e}");
+            assert!(matches!(e, saltydb_core::Error::NotUpdatable), "{command}: {e}");
         }
     }
     let empty = of(&[]);

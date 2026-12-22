@@ -16,7 +16,8 @@ use std::sync::Arc;
 use saltydb_core::dimension::Edge;
 use saltydb_core::error::sentence;
 use saltydb_core::{
-    AttrValue, AttributeKind, CellValue, Cube, Database, Dimension, ElementId, ElementType, Error, Model, NameKey, Op,
+    AttrValue, AttributeKind, CellValue, Cube, Database, Denial, Dimension, ElementId, ElementType, Error, Model,
+    NameKey, Op,
 };
 use serde_json::{json, Map, Value};
 
@@ -148,6 +149,11 @@ impl Reply {
     /// Error body: `{"error":{"code":"278","message":"..."}}`.
     pub fn error(status: u16, code: &str, message: impl Into<String>) -> Reply {
         Reply::json(status, json!({ "error": { "code": code, "message": message.into() } }))
+    }
+
+    /// A method the resource does not take (405).
+    pub(crate) fn not_allowed(method: &str) -> Reply {
+        Reply::error(405, "278", format!("This resource does not take {method} requests."))
     }
 
     /// The same reply, answered again where the node's catalog was behind
@@ -376,8 +382,7 @@ impl Drop for RequestScope {
 pub(crate) fn identity_in(db: &dyn Backend, svc: &Services, target: &Database) -> R<crate::auth::Identity> {
     let mode = db.database().map_or(crate::config::SecurityMode::None, |d| crate::config::security(d).mode);
     let own = db.database().map(|d| d.name().to_string()).unwrap_or_default();
-    crate::auth::identity_in(mode, &own, &svc.identity, target)
-        .ok_or_else(|| Reply::error(400, "65", "ObjectSecurityNoReadRights"))
+    crate::auth::identity_in(mode, &own, &svc.identity, target).ok_or_else(|| Error::denied(Denial::NoRead).into())
 }
 
 /// The caller of the request this thread serves. A thread outside any
@@ -427,10 +432,13 @@ pub(crate) fn signed_in_lately_to(db: &Database, svc: &Services) -> bool {
     }
 }
 
-/// The error for a change or an action `Security.ReauthMinutes` guards,
-/// asked for by a session whose user gave their credentials longer ago.
-pub(crate) fn sign_in_again(what: &str) -> Error {
-    Error::sign_in_again(what)
+/// Refused unless the caller is an administrator: `denial` (with its
+/// code) and `message`.
+pub(crate) fn admin_only(denial: Denial, message: &str) -> R<()> {
+    match principal().admin {
+        true => Ok(()),
+        false => Err(Error::denied_as(denial, message).into()),
+    }
 }
 
 /// `401` with a challenge: a client asks its user for the credentials
@@ -481,10 +489,6 @@ pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
     }
 }
 
-fn denied(code: &'static str, message: &str) -> Error {
-    Error::AccessDenied { code, message: message.into() }
-}
-
 /// `ReadOnlyUser` in `}ClientProperties`: the user writes no cells.
 pub(crate) fn read_only_user(model: &Model, user: &str) -> bool {
     use saltydb_core::security::{CLIENTS, CLIENT_PROPERTIES};
@@ -505,7 +509,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             if saltydb_core::security::is_group_rights_cube(cube)
                 && cells.iter().any(|c| saltydb_core::security::fixed_group_right(model, cube, &c.coords))
             {
-                return Err(denied("285", "StringCellUpdateError"));
+                return Err(Error::denied(Denial::StringCell));
             }
         }
     }
@@ -518,7 +522,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     // security administrator made itself one otherwise.)
     use saltydb_core::security::{Principal, ADMIN};
     let is_admin = |user: &str| Principal::for_user(model, user).is_some_and(|u| u.admin);
-    let admins_only = || denied("63", "ObjectSecurityNoAdminRights");
+    let admins_only = || Error::denied(Denial::NoAdmin);
     // A publish: as the writes and the discard it needs rights for.
     let published = crate::sandbox::checked_as(model, ops);
     let ops = published.as_deref().unwrap_or(ops);
@@ -538,32 +542,21 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 } else {
                     let c = model.cube(cube)?;
                     if read_only_user(model, &p.user) {
-                        return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+                        return Err(Error::denied(Denial::ReadOnlyUser));
                     }
                     // (A cube read masked: as a control cube's, as on the
                     // reference server.)
                     if p.masks_values(model, c.name()) {
-                        return Err(denied("67", "ObjectSecurityNoWriteRights"));
+                        return Err(Error::denied(Denial::NoWrite));
                     }
                     if !p.cube_level(model, c.name()).can_write() {
-                        return Err(denied("144", "No write access to the cube."));
+                        return Err(Error::denied(Denial::CubeNoWrite));
                     }
                     let dims = model.cube_dimensions(c)?;
                     // Data reservations (administrators write anyway, as on the reference server).
                     if let Some(checker) = model.reservation_checker(c.name(), &dims, &p.user) {
-                        for cell in cells {
-                            match checker.conflict(&cell.coords) {
-                                Some("238") => {
-                                    return Err(denied(
-                                        "238",
-                                        "The cell can be written only under a data reservation, and none is held.",
-                                    ))
-                                }
-                                Some(_) => {
-                                    return Err(denied("239", "The cell is in a region another user has reserved."))
-                                }
-                                None => {}
-                            }
+                        if let Some(denial) = cells.iter().find_map(|cell| checker.conflict(&cell.coords)) {
+                            return Err(Error::denied(denial));
                         }
                     }
                     let security = p.cell_security(model, c);
@@ -574,13 +567,16 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                             .is_some_and(|s| !s.allows(&cell.coords, saltydb_core::security::Level::Write))
                             || overlay.as_ref().is_some_and(|o| o.locked(&cell.coords))
                         {
-                            return Err(denied("149", "No write access to the cell."));
+                            return Err(Error::denied(Denial::Cell));
                         }
                         for (d, &e) in dims.iter().zip(&cell.coords) {
                             use saltydb_core::security::Level;
                             if !p.element_allows(model, d.name(), e, Level::Write) {
                                 if p.element_allows(model, d.name(), e, Level::Read) {
-                                    return Err(denied("149", "No write access to an element of the cell."));
+                                    return Err(Error::denied_as(
+                                        Denial::Cell,
+                                        "No write access to an element of the cell.",
+                                    ));
                                 }
                                 return Err(Error::not_found("Element", d.element_name(e)));
                             }
@@ -591,30 +587,24 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             // Annotations: for whoever may read the cell (and is not read-only).
             Op::SetAnnotation { annotation } => {
                 if read_only_user(model, &p.user) {
-                    return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+                    return Err(Error::denied(Denial::ReadOnlyUser));
                 }
-                let Ok(cube) = model.cube(&annotation.cube) else {
-                    return Err(Error::not_found("Cube", annotation.cube.clone()));
-                };
-                if !p.cube_level(model, cube.name()).can_read() {
-                    return Err(Error::not_found("Cube", annotation.cube.clone()));
-                }
-                let dims = model.cube_dimensions(cube)?;
-                if dims.len() != annotation.coords.len() {
-                    return Err(Error::invalid("annotation coordinate count mismatch"));
-                }
-                for (d, &e) in dims.iter().zip(&annotation.coords) {
-                    if !p.element_allows(model, d.name(), e, saltydb_core::security::Level::Read) {
-                        return Err(Error::not_found("Element", d.element_name(e)));
+                use saltydb_core::security::CellDenial;
+                let cube = model.cube(&annotation.cube).map_err(|_| Error::not_found("Cube", &annotation.cube))?;
+                match p.cell_access(model, cube, &annotation.coords) {
+                    Ok(()) => {}
+                    Err(CellDenial::Cube) => return Err(Error::not_found("Cube", &annotation.cube)),
+                    Err(CellDenial::Arity) => return Err(Error::invalid("annotation coordinate count mismatch")),
+                    Err(CellDenial::Element(at)) => {
+                        let d = &model.cube_dimensions(cube)?[at];
+                        return Err(Error::not_found("Element", d.element_name(annotation.coords[at])));
                     }
-                }
-                if p.cell_level(model, cube, &annotation.coords).is_some_and(|l| !l.can_read()) {
-                    return Err(denied("149", "No access to the cell."));
+                    Err(CellDenial::Cell) => return Err(Error::denied_as(Denial::Cell, "No access to the cell.")),
                 }
             }
             Op::DeleteAnnotation { id } => {
                 if read_only_user(model, &p.user) {
-                    return Err(denied("179", "SystemServerReadOnlyUserCanotWrite"));
+                    return Err(Error::denied(Denial::ReadOnlyUser));
                 }
                 if let Some(a) = model.annotations().get(id) {
                     let Ok(cube) = model.cube(&a.cube) else {
@@ -629,7 +619,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             | Op::DeletePrivateView { user, cube, .. }
             | Op::PatchPrivateView { user, cube, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
                 if !p.cube_level(model, cube).can_read() {
                     return Err(Error::not_found("Cube", cube.clone()));
@@ -640,7 +630,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             | Op::AddPrivateSubsetElements { user, dimension, .. }
             | Op::RemovePrivateSubsetElements { user, dimension, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
                 if !p.dimension_level(model, dimension).can_read() {
                     return Err(Error::not_found("Dimension", dimension.clone()));
@@ -662,20 +652,20 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 // by someone else is not taken over.
                 let held = model.lock_owner(target);
                 if held.is_some_and(|h| !h.eq_ignore_ascii_case(&p.user)) {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
                 if owner.is_some() && !level.can_lock() {
-                    return Err(denied("64", "ObjectSecurityNoLockRights"));
+                    return Err(Error::denied(Denial::NoLock));
                 }
             }
             // Sandboxes: their owner's; a write needs what a write to the
             // cube needs, from the owner or a user the sandbox is shared with.
             Op::CreateSandbox { owner, .. } | Op::DeleteSandbox { owner, .. } | Op::ShareSandbox { owner, .. } => {
                 if !owner.eq_ignore_ascii_case(&p.user) {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
                 if matches!(op, Op::CreateSandbox { .. }) && !p.capability(model, "UseSandbox") {
-                    return Err(denied("63", "CapabilityDenied: UseSandbox"));
+                    return Err(Error::denied_as(Denial::NoAdmin, "CapabilityDenied: UseSandbox"));
                 }
             }
             Op::DiscardSandbox { owner, name, .. } => {
@@ -688,7 +678,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     return Err(Error::not_found("Sandbox", name.clone()));
                 }
                 if !p.capability(model, "UseSandbox") {
-                    return Err(denied("63", "CapabilityDenied: UseSandbox"));
+                    return Err(Error::denied_as(Denial::NoAdmin, "CapabilityDenied: UseSandbox"));
                 }
                 if !to_owner.eq_ignore_ascii_case(&p.user) {
                     if is_admin(to_owner) {
@@ -696,13 +686,13 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     }
                     let to = Principal::for_user(model, to_owner).ok_or_else(|| Error::not_found("User", to_owner))?;
                     if !to.capability(model, "UseSandbox") {
-                        return Err(denied("63", "CapabilityDenied: UseSandbox"));
+                        return Err(Error::denied_as(Denial::NoAdmin, "CapabilityDenied: UseSandbox"));
                     }
                 }
             }
             Op::SetHolds { user, cube, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
                 if !p.cube_level(model, cube).can_read() {
                     return Err(Error::not_found("Cube", cube.clone()));
@@ -711,7 +701,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             // A user's own application tokens; anyone's for security admins.
             Op::CreateApiToken { user, .. } | Op::DeleteApiToken { user, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) && (!p.can_manage_security() || is_admin(user)) {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
             }
             // A user's own password and friendly name are theirs to change
@@ -724,7 +714,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             | Op::DeleteGroup { .. }
             | Op::SetUserGroups { .. } => {
                 if !p.can_manage_security() {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
                 let reaches_admins = match op {
                     Op::UpdateUser { name, .. } | Op::DeleteUser { name } => is_admin(name),
@@ -740,7 +730,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             }
             _ => {
                 if !p.can_change_model() {
-                    return Err(denied("63", "ObjectSecurityNoAdminRights"));
+                    return Err(Error::denied(Denial::NoAdmin));
                 }
             }
         }
@@ -754,7 +744,7 @@ impl Backend for Secured<'_> {
     }
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
         if !self.fresh && ops.iter().any(needs_fresh_sign_in) {
-            return Err(sign_in_again("A change to users, groups, security or tokens"));
+            return Err(Error::sign_in_again("A change to users, groups, security or tokens"));
         }
         let model = self.inner.model();
         check_ops(&model, &self.principal, &ops)?;
@@ -856,16 +846,19 @@ impl From<Error> for Reply {
             Error::TextComponent(_) => Reply::error(400, "26", e.to_string()),
             Error::InUse(_) => Reply::error(400, "31", e.to_string()),
             Error::ConsolidatedWrite(_) => Reply::error(400, "148", e.to_string()),
-            Error::RuleApplies(_) => Reply::error(400, "147", e.to_string()),
-            Error::StringCellUpdate(_) => Reply::error(400, "285", e.to_string()),
-            Error::NotUpdatable(_) => Reply::error(400, "188", e.to_string()),
+            Error::RuleApplies => Reply::error(400, "147", e.to_string()),
+            Error::StringCellUpdate => Reply::error(400, "285", e.to_string()),
+            Error::NotUpdatable => Reply::error(400, "188", e.to_string()),
             Error::ConsolidationHold(m) => Reply::error(400, "184", m.clone()),
             Error::SpreadConsolidationRule => Reply::error(400, "185", e.to_string()),
-            Error::AccessDenied { code, message } => Reply { denied: true, ..Reply::error(400, code, message.clone()) },
+            Error::AccessDenied { denial, message } => {
+                Reply { denied: true, ..Reply::error(400, denial.code(), message.clone()) }
+            }
             Error::SignInAgain(_) => sign_in_again_reply(e.to_string()),
             Error::TypeMismatch(m) => Reply::error(400, "143", sentence(m)),
             Error::WrongArity { .. } => Reply::error(400, "500", e.to_string()),
             Error::Invalid(m) => Reply::error(400, "278", sentence(m)),
+            Error::MdxRuntime(m) => Reply::error(400, "278", sentence(&format!("MDX runtime error: {m}"))),
             Error::MemoryLimit(_) | Error::SandboxFull(_) => Reply::error(500, "88", e.to_string()),
             Error::Cancelled => Reply::error(500, "174", e.to_string()),
             Error::LockTimeout(_) | Error::Deadlock(_) => Reply::error(409, "278", e.to_string()),
@@ -881,6 +874,13 @@ impl From<Error> for Reply {
                 Reply::error(500, "500", e.to_string())
             }
         }
+    }
+}
+
+/// A path or query options that are not well formed (400).
+impl From<crate::odata::ODataError> for Reply {
+    fn from(e: crate::odata::ODataError) -> Reply {
+        bad_request(e.to_string())
     }
 }
 
@@ -1430,18 +1430,25 @@ impl Entities<'_> {
 
 fn collection_iter<'a>(model: &'a Model, parent: &'a Option<Node>, name: &str) -> Entities<'a> {
     if let Some(Node::Hierarchy(d, h)) = parent {
-        let p = principal();
-        if name.eq_ignore_ascii_case("elements") && p.dimension_level(model, d.name()).can_read() {
+        if name.eq_ignore_ascii_case("elements") {
             let shared: Arc<str> = h.as_str().into();
             return Entities::Made(Box::new(
-                hier(d, h)
-                    .members()
-                    .filter(move |id| p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read))
-                    .map(move |id| Node::Element(d.clone(), shared.clone(), id)),
+                readable_members(model, d, h).map(move |id| Node::Element(d.clone(), shared.clone(), id)),
             ));
         }
     }
     Entities::Listed(collection_items(model, parent, name))
+}
+
+/// The members of a hierarchy the caller may read: none of a dimension
+/// they may not read (see `Node::nav`).
+fn readable_members<'a>(model: &'a Model, d: &'a Dimension, h: &str) -> impl Iterator<Item = ElementId> + 'a {
+    let p = principal();
+    let readable = p.dimension_level(model, d.name()).can_read();
+    hier(d, h)
+        .members()
+        .take(if readable { usize::MAX } else { 0 })
+        .filter(move |id| p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read))
 }
 
 fn collection_context_path(parent: &Option<Node>, name: &str) -> String {
@@ -1818,7 +1825,7 @@ fn dispatch_inner(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Repl
 }
 
 fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Reply> {
-    let (opts, _params) = QueryOptions::parse_query(req.query).map_err(|e| bad_request(e.to_string()))?;
+    let (opts, _params) = QueryOptions::parse_query(req.query)?;
     // (A path with an empty segment, a double or a trailing slash, names
     // nothing, as on the reference server.)
     let inner = req.path.strip_prefix('/').unwrap_or(req.path);
@@ -1846,13 +1853,13 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
     if let Some((head, last)) = path.rsplit_once('/') {
         let function = crate::compat::unqualify(last).filter(|f| f == "sublist()" || f.starts_with("getpartition("));
         if let Some(f) = function {
-            let segs = parse_path(head).map_err(|e| bad_request(e.to_string()))?;
+            let segs = parse_path(head)?;
             let model = db.model();
             let target = resolve(&model, svc, &segs)?;
             return bound_function(&model, target, &f, req, &opts, &context_prefix(segs.len() + 1));
         }
     }
-    let segs = parse_path(&path).map_err(|e| bad_request(e.to_string()))?;
+    let segs = parse_path(&path)?;
     let prefix = context_prefix(segs.len());
     let call = Call {
         svc,
@@ -2074,7 +2081,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         ("GET", Target2::Action { name, .. }) => {
             Err(bad_request(format!("'{name}' is an action: it is called with POST.")))
         }
-        (m, _) => Err(Reply::error(405, "278", format!("This resource does not take {m} requests."))),
+        (m, _) => Err(Reply::not_allowed(m)),
     }
 }
 
@@ -2086,11 +2093,7 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         // A hierarchy's elements are counted without listing them.
         if let (Some(Node::Hierarchy(d, h)), None) = (&parent, &opts.filter) {
             if name.eq_ignore_ascii_case("elements") {
-                let p = principal();
-                let n = hier(d, h)
-                    .members()
-                    .filter(|id| p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read))
-                    .count();
+                let n = readable_members(model, d, h).count();
                 return Ok(Reply::new(200, Body::Text(n.to_string())));
             }
         }
@@ -2114,12 +2117,9 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         (Some(Node::Hierarchy(d, h)), Some(top))
             if name.eq_ignore_ascii_case("elements") && !count && opts.filter.is_none() && opts.orderby.is_empty() =>
         {
-            let p = principal();
             let shared: Arc<str> = h.as_str().into();
             Some(
-                hier(d, h)
-                    .members()
-                    .filter(|id| p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read))
+                readable_members(model, d, h)
                     .take(opts.skip.unwrap_or(0).saturating_add(top))
                     .map(|id| Node::Element(d.clone(), shared.clone(), id))
                     .collect::<Vec<_>>(),

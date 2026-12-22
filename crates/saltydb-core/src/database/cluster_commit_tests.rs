@@ -1718,7 +1718,7 @@ fn a_cell_a_rule_calculates_is_refused_beside_a_model_change_on_a_cluster_too() 
                 cells: vec![CellWrite { coords, value: CellValue::Number(7.0) }],
             };
             let refused = db.execute(vec![write, Op::CreateDimension { name: "Year".into() }]);
-            assert!(matches!(refused, Err(Error::RuleApplies(_))), "{refused:?}");
+            assert!(matches!(refused, Err(Error::RuleApplies)), "{refused:?}");
             db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
         },
         |db| (units(db, "North"), db.model().dimension("Year").is_ok()),
@@ -1760,7 +1760,7 @@ fn a_cell_a_rule_comes_to_calculate_before_its_shard_prepares_is_refused() {
     flagged(&db);
     before_prepare(|db| flag(db, "North", 1.0));
     let refused = seven_beside_a_change(&db);
-    assert!(matches!(refused, Err(Error::RuleApplies(_))), "{refused:?}");
+    assert!(matches!(refused, Err(Error::RuleApplies)), "{refused:?}");
     assert_eq!(db.prepared_transactions(), 0);
     db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
     assert_eq!((units(&db, "North"), db.model().dimension("Year").is_ok()), (0.0, false));
@@ -1920,7 +1920,7 @@ fn a_plain_write_is_judged_on_the_cube_its_rule_reads_where_that_cube_is_led() {
         }
         let written = db.write_cell("Sales", &["North".into(), "Units".into()], 7.0);
         match there > 0.0 {
-            true => assert!(matches!(written, Err(Error::RuleApplies(_))), "{written:?}"),
+            true => assert!(matches!(written, Err(Error::RuleApplies)), "{written:?}"),
             false => {
                 written.unwrap();
                 assert_eq!(db.routed(|| units(&db, "North")), 7.0);

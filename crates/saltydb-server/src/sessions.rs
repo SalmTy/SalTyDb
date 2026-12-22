@@ -67,10 +67,10 @@ pub fn dispatch(call: &Call<'_>) -> R<Reply> {
                     }
                     Ok(Reply::no_content())
                 }
-                _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+                _ => Err(Reply::not_allowed(method)),
             }
         }
-        _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+        _ => Err(Reply::not_allowed(method)),
     }
 }
 

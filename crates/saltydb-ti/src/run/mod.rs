@@ -394,6 +394,7 @@ fn execute_top(
     if let Some(which) = env.refuse {
         run.tx.refuse(which);
     }
+    run.tx.close_security(!run.security);
     extensions::in_transaction(run.tx.id());
     let outcome = as_user(env, || run.process(process, args));
     let Run { mut tx, child_logs, temporaries, drill, commits, .. } = run;
@@ -506,6 +507,9 @@ type Flow<T> = std::result::Result<T, Signal>;
 
 /// The evaluated arguments of a call.
 type Args = smallvec::SmallVec<[Val; 6]>;
+
+/// Why a process without security access (`HasSecurityAccess`) is aborted.
+const NO_SECURITY_ACCESS: &str = "the process has no security access (HasSecurityAccess)";
 
 /// The longest string a process builds by concatenation (64 MiB): far
 /// beyond any cell, name or file line, short of what takes a server down.
@@ -818,10 +822,17 @@ impl<'db> Run<'db, '_> {
         compiled: Option<Arc<Program>>,
         args: &[(String, ParamValue)],
     ) -> Result<Outcome> {
-        let caller = std::mem::replace(&mut self.security, self.env.security_access || process.has_security_access);
+        let caller = self.set_security(self.env.security_access || process.has_security_access);
         let outcome = self.process_program(process, compiled, args);
-        self.security = caller;
+        self.set_security(caller);
         outcome
+    }
+
+    /// Whether the process running has security access (the operations
+    /// that change security refused without it); the one before.
+    fn set_security(&mut self, on: bool) -> bool {
+        self.tx.close_security(!on);
+        std::mem::replace(&mut self.security, on)
     }
 
     fn process_program(
@@ -1017,6 +1028,9 @@ impl<'db> Run<'db, '_> {
             for op in pending {
                 let _ = self.tx.execute(vec![op]);
             }
+        }
+        if self.tx.take_security_refused() {
+            f.refused.get_or_insert_with(|| NO_SECURITY_ACCESS.to_string());
         }
     }
 

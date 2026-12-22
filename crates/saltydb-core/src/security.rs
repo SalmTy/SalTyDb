@@ -182,6 +182,43 @@ pub fn is_security_cube(cube: &str) -> bool {
             .any(|p| k.starts_with(&p.to_ascii_lowercase()))
 }
 
+/// Whether an operation changes who may do what: users, groups and their
+/// memberships (the elements of `}Clients` and `}Groups` included),
+/// application tokens, and the security cubes (their cells, rules, the
+/// cubes themselves). What a process without security access
+/// (`HasSecurityAccess`) may not do, by whichever function.
+pub fn touches_security(op: &crate::Op) -> bool {
+    use crate::Op;
+    match op {
+        Op::CreateUser { .. }
+        | Op::UpdateUser { .. }
+        | Op::DeleteUser { .. }
+        | Op::SetUserGroups { .. }
+        | Op::CreateGroup { .. }
+        | Op::DeleteGroup { .. }
+        | Op::CreateApiToken { .. }
+        | Op::DeleteApiToken { .. } => true,
+        Op::WriteCells { cube, .. }
+        | Op::SandboxWrite { cube, .. }
+        | Op::IncrementCells { cube, .. }
+        | Op::ClearCube { cube }
+        | Op::SetRules { cube, .. }
+        | Op::CreateCube { name: cube, .. }
+        | Op::DeleteCube { name: cube } => is_security_cube(cube),
+        Op::DeleteDimension { name: dimension }
+        | Op::DeleteHierarchy { dimension, .. }
+        | Op::AddElement { dimension, .. }
+        | Op::DeleteElement { dimension, .. }
+        | Op::DetachElement { dimension, .. }
+        | Op::ReleaseElements { dimension }
+        | Op::ReplaceHierarchy { dimension, .. }
+        | Op::AddEdge { dimension, .. }
+        | Op::DeleteEdge { dimension, .. } => [CLIENTS, GROUPS].iter().any(|d| d.eq_ignore_ascii_case(dimension)),
+        Op::Addressed { op, .. } => touches_security(op),
+        _ => false,
+    }
+}
+
 /// Whether a cell of a cube of group rights (`}CubeSecurity`,
 /// `}ProcessSecurity`, `}ElementSecurity_<dim>`) is the right of one of the
 /// built-in groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,
@@ -413,7 +450,7 @@ impl Principal {
 
     /// May change the model (dimensions, cubes, rules, views...).
     pub fn can_change_model(&self) -> bool {
-        self.admin || self.in_group(DATA_ADMIN)
+        self.admin || self.data_admin
     }
 
     /// May manage users, groups and security cubes.
@@ -582,6 +619,30 @@ impl Principal {
     /// administrators see processes (as in the reference server).
     pub fn process_level(&self, model: &Model, process: &str) -> Level {
         self.listed_level(model, PROCESS_SECURITY, PROCESSES, process)
+    }
+
+    /// Whether the user may read a cell: the cube, each element of the
+    /// cell, then cell security (an administrator every cell).
+    pub fn cell_access(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<(), CellDenial> {
+        if self.admin {
+            return Ok(());
+        }
+        if !self.cube_level(model, cube.name()).can_read() {
+            return Err(CellDenial::Cube);
+        }
+        let dims = model.cube_dimensions(cube).map_err(|_| CellDenial::Arity)?;
+        if dims.len() != coords.len() {
+            return Err(CellDenial::Arity);
+        }
+        if let Some(at) =
+            dims.iter().zip(coords).position(|(d, &e)| !self.element_allows(model, d.name(), e, Level::Read))
+        {
+            return Err(CellDenial::Element(at));
+        }
+        match self.cell_level(model, cube, coords) {
+            Some(l) if !l.can_read() => Err(CellDenial::Cell),
+            _ => Ok(()),
+        }
     }
 
     /// Cell security on a cell: the most permissive level the user's groups
@@ -1110,6 +1171,19 @@ impl Overlay<'_> {
             Err(_) => false,
         }
     }
+}
+
+/// Why a user may not read a cell (see [`Principal::cell_access`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellDenial {
+    /// The cube.
+    Cube,
+    /// The cell names as many elements as the cube has dimensions.
+    Arity,
+    /// The element at that place of the cell.
+    Element(usize),
+    /// Cell security.
+    Cell,
 }
 
 /// MDX member filter enforcing element security.

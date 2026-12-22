@@ -557,7 +557,7 @@ pub(super) fn serve_with_timeout(
         if cluster.stop.load(Ordering::Acquire) {
             return;
         }
-        let reply = handle(&registry, &cluster, msg).unwrap_or_else(|e| Msg::Error((&e).into()));
+        let reply = handle(&registry, &cluster, msg).unwrap_or_else(|e| Msg::Error(e.sent()));
         if write_msg(&mut s, &reply).is_err() {
             return;
         }

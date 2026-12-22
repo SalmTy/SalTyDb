@@ -308,12 +308,7 @@ fn create(db: &mut dyn Backend, body: &[u8]) -> R<Annotation> {
         .into_iter()
         .collect::<Option<_>>()
         .ok_or_else(|| failed("No element specified for at least one of the dimensions in the cube!"))?;
-    if !p.admin && p.cell_level(&model, &cube, &coords).is_some_and(|l| !l.can_read()) {
-        return Err(Reply::from(saltydb_core::Error::AccessDenied {
-            code: "149",
-            message: "No access to the cell.".into(),
-        }));
-    }
+    // (Whether the user may read the cell: see `check_ops`.)
     let annotation = Annotation {
         id: new_id(&model),
         cube: cube.name().to_string(),

@@ -1659,8 +1659,8 @@ impl<'a> Evaluator<'a> {
                 let level = self.level(a.h, self.mdepth(a));
                 // (Both of the first one's hierarchy and level, or nothing.)
                 if a.h != b.h || self.mdepth(a) != self.mdepth(b) {
-                    return Err(Error::invalid(
-                        "MDX runtime error: Member range operator (:) :Members not of same level (rte 180)",
+                    return Err(Error::MdxRuntime(
+                        "Member range operator (:) :Members not of same level (rte 180)".into(),
                     ));
                 }
                 let (ia, ib) = (self.place_in_level(&level, a), self.place_in_level(&level, b));
@@ -1964,20 +1964,22 @@ fn no_object(name: &str) -> Error {
 /// What a calculated cell shows of an error in working it out (`None`: an
 /// error of the query's, or of the server's).
 fn cell_error(e: &Error) -> Option<String> {
-    let Error::Invalid(text) = e else { return None };
-    if let Some(of) = text.strip_prefix("MDX runtime error: ") {
-        let function = of.split(':').next().unwrap_or("");
-        return match function {
-            "STRTOMEMBER" | "STRTOSET" | "STRTOTUPLE" => {
-                Some(format!("{function}: Error in value expression: \"\"  (rte 340)"))
+    match e {
+        Error::MdxRuntime(of) => {
+            let function = of.split(':').next().unwrap_or("");
+            match function {
+                "STRTOMEMBER" | "STRTOSET" | "STRTOTUPLE" => {
+                    Some(format!("{function}: Error in value expression: \"\"  (rte 340)"))
+                }
+                // (A cube the user may not read is the query's error.)
+                "LOOKUPCUBE" if of.contains("ObjectSecurity") => None,
+                "LOOKUPCUBE" => Some("LOOKUPCUBE: Cannot resolve cube context (rte 362)".into()),
+                _ => None,
             }
-            // (A cube the user may not read is the query's error.)
-            "LOOKUPCUBE" if of.contains("ObjectSecurity") => None,
-            "LOOKUPCUBE" => Some("LOOKUPCUBE: Cannot resolve cube context (rte 362)".into()),
-            _ => None,
-        };
+        }
+        Error::Invalid(text) => text.contains("(rte ").then(|| text.clone()),
+        _ => None,
     }
-    (text.contains("(rte ")).then(|| text.clone())
 }
 
 /// The order of two texts in a sort, and in a comparison without
