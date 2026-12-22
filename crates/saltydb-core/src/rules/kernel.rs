@@ -1012,6 +1012,10 @@ pub(super) struct Kernels<'a> {
     /// Totals of more than `SLICE_TOTAL_CELLS` leaves are read with the
     /// others asked for (a grid's totals that statements give), not walked.
     pub(super) slice_totals: bool,
+    /// Rule cells followed through other rule cells before a kernel gives
+    /// up: `KERNEL_DEPTH`, fewer where long chains are left to others (see
+    /// `consolidate::short_chains`).
+    pub(super) most_depth: u32,
     /// Kernels of the same cubes as they are, for kernels of the cubes as
     /// they were: a total nothing was written under is taken from them
     /// (see `Kernel::unchanged_total`).
@@ -1029,6 +1033,7 @@ impl<'a> Kernels<'a> {
             defer,
             deferred: Cell::new(false),
             slice_totals: false,
+            most_depth: KERNEL_DEPTH,
             now: None,
         }
     }
@@ -1041,6 +1046,16 @@ impl<'a> Kernels<'a> {
             to.sums.replace(from.sums.borrow().clone());
         }
         self
+    }
+
+    /// Whether one of them gave up (a chain deeper than `most_depth`).
+    pub(super) fn gave_up(&self) -> bool {
+        self.kernels.iter().any(|k| k.gave_up.get())
+    }
+
+    /// Rule cells of the cube being consolidated worked out so far.
+    pub(super) fn reads(&self) -> u64 {
+        self.kernels[0].reads.get()
     }
 
     /// The value of a numeric leaf cell of the cube being consolidated.
@@ -1079,7 +1094,8 @@ pub(super) struct Kernel<'a> {
     pub(super) chain: std::cell::RefCell<CellMap<f64>>,
     /// Rule cells evaluated (a clock: a cell that read others is remembered).
     pub(super) reads: Cell<u64>,
-    /// A rule led back to itself: nothing more is evaluated here.
+    /// A rule led back to itself, or further down a chain than this kernel
+    /// goes (`Kernels::most_depth`): nothing more is evaluated here.
     pub(super) gave_up: Cell<bool>,
     /// Consolidated cells summed so far (a rule reading a total reads the
     /// same total for every leaf).
@@ -1487,7 +1503,7 @@ impl<'a> Kernel<'a> {
         if self.gave_up.get() {
             return None;
         }
-        if depth > KERNEL_DEPTH {
+        if depth > all.most_depth {
             self.gave_up.set(true);
             return None;
         }
@@ -1752,7 +1768,7 @@ impl<'a> Kernel<'a> {
         if self.gave_up.get() {
             return None;
         }
-        if depth > KERNEL_DEPTH {
+        if depth > all.most_depth {
             self.gave_up.set(true);
             return None;
         }

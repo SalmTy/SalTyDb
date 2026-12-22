@@ -100,12 +100,16 @@ pub mod stats {
         pub kernel_rounds: u64,
         /// Blocks whose leaves were split between threads by series (see
         /// `consolidate::KernelSplit`), and those whose series were too
-        /// few to split that way (split in even chunks instead).
+        /// few to share out evenly: the ends of short chains worked out in
+        /// even chunks first, and only what is left split by series.
         pub kernel_series_splits: u64,
         pub kernel_series_uneven: u64,
-        /// Leaves of those blocks a chain can hold, split by series (the
-        /// others are split in even chunks: see `consolidate::ChainPins`).
+        /// Leaves of those blocks a chain can hold (the others are split
+        /// in even chunks: see `consolidate::ChainPins`).
         pub kernel_series_cells: u64,
+        /// Rule cells of the cube worked out for those leaves: more than
+        /// their chains hold where threads repeat each other's work.
+        pub kernel_series_reads: u64,
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,

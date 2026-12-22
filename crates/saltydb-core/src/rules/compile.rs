@@ -307,7 +307,7 @@ impl Compiled {
 
 /// How the cells of a cube whose rules chain fall into series: the cells
 /// that differ only at `pos` (the period stepped along) and at the positions
-/// in `skip` (those the chained statements pin, as the measure, and `pos`)
+/// in `skip` (those the chained reads name, as the measure, and `pos`)
 /// are of one series, and a chained cell reads only cells of its own series
 /// in its own cube. Only where every chained read keeps the others: a hint
 /// for the work split (`KeySet::series_hash`), never a value's source.
@@ -1671,11 +1671,14 @@ fn mark_chains(out: &mut [CStmt], dims: &[Arc<Dimension>], own: &NameKey) -> Opt
 
 /// The series of chained statements (see `Series`): the one position their
 /// reads of their own cube work out (`Read::Any`, the month before), with
-/// every other position either the cell's own or one the chained statements
-/// pin (their areas: the measure, a version). `None` when the reads step
-/// along two positions, read a named element where no chained statement
-/// pins one (another item's or version's series: `DB('Bal', 'i1', ...)`),
-/// or leave nothing to tell series apart.
+/// every other position either the cell's own or an element named where the
+/// chained statements pin one (their areas: the measure, a version). Only
+/// the stepped position and those named are left out of a series' identity:
+/// a pinned one the reads keep tells series apart as any other (3,000 items
+/// listed in the statements' areas were one series, and one thread's work).
+/// `None` when the reads step along two positions, or read a named element
+/// where no chained statement pins one (another item's or version's series:
+/// `DB('Bal', 'i1', ...)`).
 fn chain_series(out: &[CStmt], reads: &[Vec<Vec<Read>>], arity: usize) -> Option<Series> {
     if arity > 64 {
         return None;
@@ -1689,12 +1692,13 @@ fn chain_series(out: &[CStmt], reads: &[Vec<Vec<Read>>], arity: usize) -> Option
         }
     }
     let mut stepped: Option<usize> = None;
+    let mut named = 0u64;
     for (i, _) in chained() {
         for at in &reads[i] {
             for (p, r) in at.iter().enumerate() {
                 match r {
                     Read::Own => {}
-                    Read::Named(_) if pinned & (1 << p) != 0 => {}
+                    Read::Named(_) if pinned & (1 << p) != 0 => named |= 1 << p,
                     Read::Named(_) => return None,
                     Read::Any if stepped.is_none_or(|s| s == p) => stepped = Some(p),
                     Read::Any => return None,
@@ -1702,13 +1706,7 @@ fn chain_series(out: &[CStmt], reads: &[Vec<Vec<Read>>], arity: usize) -> Option
             }
         }
     }
-    let pos = stepped?;
-    let skip = pinned | 1 << pos;
-    // (Every position skipped: every cell would be of one series.)
-    if (0..arity).all(|p| skip & (1 << p) != 0) {
-        return None;
-    }
-    Some(Series { pos, skip })
+    stepped.map(|pos| Series { pos, skip: named | 1 << pos })
 }
 
 /// Whether a support holds a condition that reads cells (see `at_zero`):

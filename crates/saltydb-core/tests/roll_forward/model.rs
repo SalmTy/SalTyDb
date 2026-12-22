@@ -451,6 +451,12 @@ impl Model {
         self.db.execute(vec![Op::WriteCells { cube: "Bal".into(), cells: vec![cell] }]).unwrap();
     }
 
+    /// Writes a stored cell of any measure (the reference does not follow).
+    pub fn write_stored(&mut self, l: L, measure: &str, v: f64) {
+        let cell = self.write_of(l, measure, v);
+        self.db.execute(vec![Op::WriteCells { cube: "Bal".into(), cells: vec![cell] }]).unwrap();
+    }
+
     fn flow(&self, l: L) -> f64 {
         match self.rules {
             Rules::ThroughTotal => (0..LANES).map(|k| self.moves.get(&(l.i, l.p, k)).copied().unwrap_or(0.0)).sum(),
@@ -796,6 +802,11 @@ impl Model {
     /// compare with `leaf_sum`).
     pub fn set_rules(&self, text: &str) {
         self.db.execute(vec![Op::SetRules { cube: "Bal".into(), rules: Some(text.into()) }]).unwrap();
+    }
+
+    /// Takes the cube's rules away, and what was kept of them.
+    pub fn drop_rules(&self) {
+        self.db.execute(vec![Op::SetRules { cube: "Bal".into(), rules: None }]).unwrap();
     }
 
     /// The sum of the leaves under a cell, each read alone (a leaf's value
