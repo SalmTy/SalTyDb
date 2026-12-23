@@ -630,6 +630,26 @@ mod tests {
             assert_ne!(stored(&set), before, "{extract:?}");
             assert_eq!(read(&stored(&set)), set, "{extract:?}");
         }
+        // A view given a query: an MDX view keeps what it leaves out, a
+        // native one becomes an MDX view as one is made.
+        let patch = super::ViewPatch { mdx: Some("SELECT FROM [C]".into()), ..Default::default() };
+        let axes = super::NativeView {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            titles: Vec::new(),
+            suppress_empty_columns: false,
+            suppress_empty_rows: false,
+            format_string: String::new(),
+            extract: super::ViewExtract::default(),
+        };
+        let kept = super::ViewExtract { skip_calcs: true, ..none };
+        for (kind, extract) in
+            [(super::ViewKind::Mdx { mdx: query.into(), extract: kept }, kept), (super::ViewKind::Native(axes), none)]
+        {
+            let mut view = super::View { name: "V".into(), kind };
+            patch.apply(&mut view).unwrap();
+            assert_eq!(view.kind, super::ViewKind::Mdx { mdx: "SELECT FROM [C]".into(), extract });
+        }
     }
 
     use super::*;

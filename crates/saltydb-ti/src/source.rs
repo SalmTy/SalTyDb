@@ -679,8 +679,7 @@ fn mdx_view_records(
     for from in (0..ruled.len()).step_by(EXTRACT_BLOCK) {
         saltydb_core::cancel::check().map_err(|e| e.to_string())?;
         let to = (from + EXTRACT_BLOCK).min(ruled.len());
-        let at: Vec<usize> =
-            (from..to).filter(|n| !r.cells.is_calculated(*n) && r.cells.coords(*n).is_some()).collect();
+        let at: Vec<usize> = (from..to).filter(|n| r.cells.coords(*n).is_some()).collect();
         let coords: Vec<&[ElementId]> = at.iter().filter_map(|n| r.cells.coords(*n)).collect();
         let given = model.rules_apply(cube, &coords).map_err(|e| e.to_string())?;
         for (n, g) in at.into_iter().zip(given) {
@@ -1436,6 +1435,11 @@ mod tests {
         let refused = super::read_record(&mut reader, &mut buf, b"\"", 0, &mut read).unwrap_err();
         assert!(refused.contains("begins on line 2 is not closed"), "{refused}");
         assert!(read < 70_000, "{read} lines read");
+        // (One that closes before a megabyte is a record, however many lines.)
+        let long = format!("ab\"c\n{}\",z\n", "0123456789abcdef\n".repeat(61_000));
+        let mut reader = std::io::Cursor::new(long.into_bytes());
+        assert_eq!(super::read_record(&mut reader, &mut buf, b"\"", 0, &mut 0), Ok(Some(1)));
+        assert!(buf.len() > 1_030_000 && buf.ends_with(b"\",z"), "{}", buf.len());
     }
 
     use super::*;
