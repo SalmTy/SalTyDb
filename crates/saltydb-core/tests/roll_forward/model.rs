@@ -770,9 +770,14 @@ impl Mode {
     }
 }
 
-/// The settings that split small blocks between threads, and no other.
+/// The settings that split small blocks between threads, and keep the
+/// leaves a total worked out however quick they were (they are kept where
+/// one took long enough by the clock: on a fast machine, or optimised, the
+/// next total then worked them out again, and what was counted differed).
 pub fn small_blocks_on_threads() -> Vec<tuning::Held> {
-    Mode { min_cells: 1, parallel: 2, thread_cells: 8, ..Mode::DEFAULT }.hold()
+    let mut held = Mode { min_cells: 1, parallel: 2, thread_cells: 8, ..Mode::DEFAULT }.hold();
+    held.push(tuning::hold_time(&tuning::KEPT_LEAF_NANOS, 0));
+    held
 }
 
 /// The modes most checks run under: as the server runs, without kernels,
@@ -852,6 +857,8 @@ pub const RIPM: [D; 4] = [D::Region, D::Item, D::Period, D::Measure];
 pub struct Cut {
     pub m: Model,
     pub every: Vec<usize>,
+    /// No balance is stored from this period on.
+    pub until: usize,
     pub listed: bool,
     pub back: bool,
     pub pool: bool,
@@ -873,7 +880,20 @@ impl Cut {
         if !cells.is_empty() {
             m.db.execute(vec![Op::WriteCells { cube: "Bal".into(), cells }]).unwrap();
         }
-        Cut { m, every, listed: false, back: false, pool: false }
+        Cut { m, every, until: usize::MAX, listed: false, back: false, pool: false }
+    }
+
+    /// The same with the balances stored from period `until` on taken away.
+    pub fn until(self, until: usize) -> Cut {
+        let s = &self.m.shape;
+        let at = |i: usize| (0..s.periods).step_by(self.every[i].max(1)).filter(|p| *p >= until);
+        let cells: Vec<CellWrite> = (0..s.items)
+            .filter(|i| self.every[*i] > 0)
+            .flat_map(|i| at(i).map(move |p| (i, p)))
+            .map(|(i, p)| self.m.stored(L { i, p, ..L::default() }, "Flag", 0.0))
+            .collect();
+        self.m.db.execute(vec![Op::WriteCells { cube: "Bal".into(), cells }]).unwrap();
+        Cut { until, ..self }
     }
 
     /// The balance stored at a cut.
@@ -935,7 +955,7 @@ impl Cut {
             let mut balance = 0.0;
             for n in 0..s.periods {
                 let l = L { i, p: if self.back { s.periods - 1 - n } else { n }, ..L::default() };
-                if self.every[i] > 0 && l.p.is_multiple_of(self.every[i]) {
+                if self.every[i] > 0 && l.p < self.until && l.p.is_multiple_of(self.every[i]) {
                     balance = Self::balance(l);
                 }
                 balance += match with {
@@ -991,10 +1011,10 @@ impl Cut {
     }
 }
 
-/// How the chained leaves of a block went: the first leaves of the chunks
-/// tried, the times in even chunks, split by series.
+/// How the chained leaves of a block went: a leaf of each series tried
+/// where the chunks start, the times in even chunks, split by series.
 pub fn way(s: &stats::Stats) -> (u64, u64, u64) {
-    (s.kernel_series_firsts, s.kernel_series_uneven, s.kernel_series_splits)
+    (s.kernel_series_tried, s.kernel_series_uneven, s.kernel_series_splits)
 }
 
 /// The thread counts every shape is read on.
@@ -1213,12 +1233,12 @@ pub fn same(a: f64, b: f64) -> bool {
 }
 
 /// How often the leaves went each way over the reads `every_way` counted:
-/// first slots tried, passes of even chunks, splits by series, and the
+/// a slot of each series tried, passes of even chunks, splits by series, and the
 /// chained cells the chunks handed on.
 pub fn ways(counted: &[(usize, stats::Stats)]) -> (u64, u64, u64, u64) {
     counted.iter().fold((0, 0, 0, 0), |a, (_, s)| {
         (
-            a.0 + s.kernel_series_firsts,
+            a.0 + s.kernel_series_tried,
             a.1 + s.kernel_series_uneven,
             a.2 + s.kernel_series_splits,
             a.3 + s.kernel_series_handed,

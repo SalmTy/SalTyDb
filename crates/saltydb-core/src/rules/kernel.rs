@@ -940,6 +940,13 @@ impl<V: Copy> CellMap<V> {
         };
     }
 
+    pub(super) fn remove(&mut self, k: &CellKey) {
+        match k {
+            CellKey::Packed(p) => self.packed.remove(p),
+            CellKey::Wide(w) => self.wide.remove(w),
+        };
+    }
+
     pub(super) fn len(&self) -> usize {
         self.packed.len() + self.wide.len()
     }
@@ -1052,16 +1059,30 @@ impl<'a> Kernels<'a> {
         self.kernels.iter().any(|k| k.gave_up.get())
     }
 
-    /// The chained cells of the cube being consolidated these worked out,
-    /// for `KernelTables::take_over`: values final when they were, those of
-    /// kernels that gave up later included. None where they are left with
-    /// the cube, which the next kernels find them in (see `Drop`).
-    pub(super) fn hand_over(&self) -> CellMap<f64> {
-        let k = &self.kernels[0];
-        if k.kept.is_some() && !k.gave_up.get() && k.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
-            return CellMap::default();
+    /// Lets kernels that gave up at a cell go on with the next: from here
+    /// on they remember which cells led nowhere (`Kernel::lost`), so what
+    /// reads one of them is given up at once, and the rest is worked out.
+    /// (One circular cell cost every later leaf of its thread: a balance of
+    /// 24,600 periods beside it, whose last hundreds were then read one by
+    /// one from further down than a cell is followed, refused the total.)
+    pub(super) fn go_on(&self) {
+        if self.gave_up() {
+            for k in &self.kernels {
+                k.gave_up.set(false);
+                k.careful.set(true);
+            }
         }
-        k.chain.take()
+    }
+
+    /// The chained cells these worked out, cube by cube, for
+    /// `KernelSet::take_over`: values final when they were, those of
+    /// kernels that gave up later included. None of a cube they are left
+    /// with, which the next kernels find them in (see `Drop`).
+    pub(super) fn hand_over(&self) -> Vec<CellMap<f64>> {
+        let left = |k: &Kernel<'a>| {
+            k.kept.is_some() && !k.gave_up.get() && k.tables.give.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        self.kernels.iter().map(|k| if left(k) { CellMap::default() } else { k.chain.take() }).collect()
     }
 
     /// Rule cells of the cube being consolidated worked out so far.
@@ -1108,6 +1129,16 @@ pub(super) struct Kernel<'a> {
     /// A rule led back to itself, or further down a chain than this kernel
     /// goes (`Kernels::most_depth`): nothing more is evaluated here.
     pub(super) gave_up: Cell<bool>,
+    /// This kernel gave up before and went on (`Kernels::go_on`): the
+    /// cells in `lost` are looked up and noted. Not before: a kernel that
+    /// never gives up pays nothing for it.
+    pub(super) careful: Cell<bool>,
+    /// The rule cells being worked out now, and those given up. One met
+    /// again is circular, or leads to a cell that is or to one too far
+    /// down: given up there and then. (Without them every leaf after a
+    /// circular cell went down to it again, or round and round it as far
+    /// as a kernel goes.)
+    pub(super) lost: std::cell::RefCell<CellMap<()>>,
     /// Consolidated cells summed so far (a rule reading a total reads the
     /// same total for every leaf).
     /// (Keyed as the memo is, not boxed: memory audit 8.)
@@ -1240,12 +1271,21 @@ impl Drop for Kernel<'_> {
     }
 }
 
-impl KernelTables<'_> {
+impl KernelSet<'_> {
     /// Chained cells that kernels handed over (`Kernels::hand_over`), for
-    /// the later ones of the consolidation to find (see `run_chain`).
-    pub(super) fn take_over(&self, chain: CellMap<f64>) {
-        let new = self.run_chain.extend(chain.into_entries());
-        self.run_chain_len.fetch_add(new, std::sync::atomic::Ordering::Relaxed);
+    /// the later ones of the consolidation to find (see
+    /// `KernelTables::run_chain`): those of every cube. (Those of the cube
+    /// consolidated alone: a chain that reads another cube's chain was
+    /// gone on with, and the other's walked again from its first period,
+    /// further than a kernel goes: 26,000 periods on three threads were
+    /// refused after minutes.)
+    pub(super) fn take_over(&self, chains: Vec<CellMap<f64>>) {
+        for (t, chain) in self.tables.iter().zip(chains) {
+            if !chain.is_empty() {
+                let new = t.run_chain.extend(chain.into_entries());
+                t.run_chain_len.fetch_add(new, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -1497,6 +1537,8 @@ impl<'a> Kernel<'a> {
             chain: Default::default(),
             reads: Cell::new(reads),
             gave_up: Cell::new(false),
+            careful: Cell::new(false),
+            lost: Default::default(),
             sums: std::cell::RefCell::new(sums),
             cursors: Default::default(),
             waiting: Default::default(),
@@ -1510,6 +1552,32 @@ impl<'a> Kernel<'a> {
         }
     }
 
+    /// Whether a rule cell is to be worked out: not where this kernel gave
+    /// up, goes no further down, or has the cell among its `lost`.
+    fn begins(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> bool {
+        if self.gave_up.get() {
+            return false;
+        }
+        let mut goes = depth <= all.most_depth;
+        if goes && self.careful.get() {
+            let (key, mut lost) = (self.tables.cell_key(coords), self.lost.borrow_mut());
+            goes = !lost.contains(&key);
+            if goes && lost.len() < KERNEL_MEMO_CELLS {
+                lost.insert(key, ());
+            }
+        }
+        self.gave_up.set(!goes);
+        goes
+    }
+
+    /// The other end of `begins`: a cell worked out, or left to a later
+    /// round, is not lost.
+    fn ends(&self, all: &Kernels<'a>, coords: &[ElementId], worked_out: bool) {
+        if self.careful.get() && (worked_out || all.deferred.get()) {
+            self.lost.borrow_mut().remove(&self.tables.cell_key(coords));
+        }
+    }
+
     /// What the statements for a consolidated cell give, in turn: one gives
     /// its value (`Some(Some(v))`), or (`CONTINUE` past the last, `STET`,
     /// no statement) it is the sum of its leaves (`Some(None)`: a local
@@ -1520,32 +1588,27 @@ impl<'a> Kernel<'a> {
         else {
             return Some(None);
         };
-        if self.gave_up.get() {
+        if !self.begins(all, coords, depth) {
             return None;
         }
-        if depth > all.most_depth {
-            self.gave_up.set(true);
-            return None;
-        }
-        let given = {
+        let given = || {
             let _total = Reset(&self.at_total, self.at_total.replace(true));
-            let mut given = None;
             for s in c.matching(coords) {
                 if !qualifier_applies(&s.qualifier, CellKind::ConsolidatedNumeric) {
                     continue;
                 }
                 let (room, piece) = c.stack_room();
                 match crate::with_stack_of(room, piece, || self.statement(all, &s.expr, coords, depth))? {
-                    Flow::Value(v) => {
-                        given = Some(v);
-                        break;
-                    }
+                    Flow::Value(v) => return Some(Some(v)),
                     Flow::Continue => continue,
                     Flow::Stet => break,
                 }
             }
-            given
+            Some(None)
         };
+        let given = given();
+        self.ends(all, coords, given.is_some());
+        let given = given?;
         if let Some(v) = given {
             self.keep_sum(coords, v);
         }
@@ -1785,13 +1848,6 @@ impl<'a> Kernel<'a> {
             let mut cursors = self.cursors.borrow_mut();
             return Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords));
         };
-        if self.gave_up.get() {
-            return None;
-        }
-        if depth > all.most_depth {
-            self.gave_up.set(true);
-            return None;
-        }
         // (A leaf of a statement over stored cells alone is never
         // remembered: looking for it packed its key and asked two maps and
         // the shared one, under its lock, to find nothing.)
@@ -1831,6 +1887,9 @@ impl<'a> Kernel<'a> {
             all.deferred.set(true);
             return None;
         }
+        if !s.settled && !self.begins(all, coords, depth) {
+            return None;
+        }
         // (Kept by the consolidation asking for it: see `top`.)
         let kept_top = depth == 0 && !s.settled && self.tables.leaves_kept.load(std::sync::atomic::Ordering::Relaxed);
         let before = self.reads.get() + 1;
@@ -1838,7 +1897,7 @@ impl<'a> Kernel<'a> {
         // Chains of rule cells are followed on a stack that grows on the heap.
         let _leaf = Reset(&self.at_total, self.at_total.replace(false));
         // (The statement being evaluated, for the trace.)
-        let failed = Cell::new(s.line);
+        let (failed, settled) = (Cell::new(s.line), s.settled);
         let (room, piece) = self.compiled.map_or((crate::PART_ROOM, crate::PART_PIECE), Compiled::stack_room);
         let v = crate::with_stack_of(room, piece, || {
             // The statements of the cell in turn, as the general evaluation
@@ -1855,6 +1914,9 @@ impl<'a> Kernel<'a> {
             let mut cursors = self.cursors.borrow_mut();
             Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords))
         });
+        if !settled {
+            self.ends(all, coords, v.is_some());
+        }
         if v.is_none() && stats::tracing() && !all.deferred.get() {
             // (The first few: which statements send their leaves to the
             // general evaluation.)

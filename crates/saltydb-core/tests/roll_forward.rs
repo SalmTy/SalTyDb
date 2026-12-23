@@ -410,8 +410,8 @@ fn a_long_sparse_chain_lists_few_sets_and_no_dense_area() {
     }
 }
 
-/// A block of many series on several threads is split by series (by hash
-/// where the period is not the first position, in runs where it is); one of
+/// A block of many series on several threads is split by series (by hash,
+/// also where the period is the first position and a series a run); one of
 /// two series on eight threads or twelve (a thread a series would take it
 /// all) in even chunks first, as far as chains are short, and what is left,
 /// their middles, by series; on two threads or four its two series are a
@@ -438,13 +438,11 @@ fn leaves_are_split_between_threads_by_series_where_there_are_enough() {
                 let total = m.cell("Closing", &[]);
                 assert_eq!(m.read(&[total])[0], m.sum("Closing", &[]), "{what}");
                 let s = stats::take();
-                let hashed = m.shape.pos(D::Period) != Some(0);
                 let got = (s.kernel_series_splits > 0, s.kernel_series_uneven > 0, s.kernel_series_cells > 0);
                 // (By series, in even chunks first, leaves gathered by hash.)
                 let want = match threads {
                     0 => got,
                     1 => (false, false, false),
-                    _ if !hashed => (true, false, false),
                     _ if items == 2 && threads >= 8 => (true, true, true),
                     _ => (true, false, true),
                 };

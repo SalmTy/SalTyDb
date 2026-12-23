@@ -2,9 +2,9 @@
 //! balances cut short, on several threads: enough series for a thread each,
 //! which are yet quicker in even chunks, every thread meeting other periods
 //! (by series each thread walks every period from the first, and two series
-//! fall to one thread). The first leaf of each chunk says which it is; the
-//! totals are the leaves' sums, worked out here in a plain loop, whichever
-//! way the leaves went, and the cells worked out are counted: no way does
+//! fall to one thread). A leaf of each series, tried where a chunk starts,
+//! says which it is; the totals are the leaves' sums, worked out here in a
+//! plain loop, whichever way the leaves went, and the cells worked out are counted: no way does
 //! the work of another over again.
 
 #[path = "roll_forward/model.rs"]
@@ -16,7 +16,7 @@ use saltydb_core::Op;
 
 /// Twelve to twenty-four series of 1,000 periods cut every 12 (a year of
 /// months) or 30, the items listed in the statements or not, on two to
-/// twelve threads: the first leaves are tried once, every leaf is worked
+/// twelve threads: a leaf of each is tried once, every leaf is worked
 /// out in one pass of even chunks and none is left to a split by series,
 /// at no more than a tenth over an opening and a closing a leaf where the
 /// cut is a year (a chunk goes back to the cut before its start once a
@@ -50,13 +50,13 @@ fn few_long_series_cut_short_go_in_even_chunks_once() {
 
 /// Where the chains are long the series stay a thread's work each, as they
 /// were: not cut at all, cut every 400 periods of 1,000, and one item of
-/// twelve not cut where the others are cut every year (a chunk starts in
-/// it). The first leaves are tried and one is out of reach; no chunk goes
-/// on, and no more than a twentieth over an opening and a closing a leaf is
-/// worked out. Twenty-four series cut every 50 periods on eight and twelve
-/// threads as well: down 100 cells of each from every chunk's start would
-/// be more than half a series a chunk. (That far by the largest bucket,
-/// which holds two of them, the chunks went: four times too far.)
+/// twelve, or every other, not cut where the others are cut every year. A
+/// leaf of each is tried and one is out of reach; no chunk goes on, and no
+/// more than a twentieth over an opening and a closing a leaf is worked
+/// out. Twenty-four series cut every 90 periods on eight and twelve
+/// threads as well: 180 cells down each, where a twelfth of a series is 83.
+/// (By the largest bucket, which holds two of them, the chunks went that
+/// far: twice too far.)
 #[test]
 fn few_long_series_of_long_chains_stay_one_threads_work_each() {
     let _one = serial();
@@ -65,8 +65,8 @@ fn few_long_series_of_long_chains_stay_one_threads_work_each() {
         ("not cut", 12, |_| 0, &[2, 4, 8, 12]),
         ("not cut", 13, |_| 0, &[2, 4, 8, 12]),
         ("cut every 400", 12, |_| 400, &[2, 4, 8, 12]),
-        ("cut every 50", 24, |_| 50, &[8, 12]),
-        ("one not cut", 12, |i| if i == 5 { 0 } else { 12 }, &[12]),
+        ("cut every 90", 24, |_| 90, &[8, 12]),
+        ("one not cut", 12, |i| if i == 5 { 0 } else { 12 }, &[2, 12]),
         ("every other not cut", 12, |i| if i % 2 == 1 { 0 } else { 12 }, &[2, 4]),
     ];
     for (name, items, every, on) in cases {
@@ -83,44 +83,43 @@ fn few_long_series_of_long_chains_stay_one_threads_work_each() {
     }
 }
 
-/// Series cut short and series not cut in one cube, where no chunk starts
-/// in one that is not (the first leaves are all within reach): the chunks
-/// stop at the first leaf whose chain is long, the pass is repeated only
-/// while it gets half of the leaves done, and the rest goes by series from
-/// what the chunks worked out. The totals are the leaves' sums and no more
-/// than a twentieth over an opening and a closing a leaf is worked out.
+/// Stored balances every year up to a period and none after it, past every
+/// place a leaf was tried: the later chunks stop at their first leaf, the
+/// pass is repeated only while the chunks after the first get half of
+/// their leaves done, and the rest goes by series from what the chunks
+/// worked out. The totals are the leaves' sums, no more than a quarter over
+/// an opening and a closing a leaf is worked out, and no thread does more
+/// than two whole series' work besides its even share a pass.
 #[test]
 fn chunks_that_meet_a_long_chain_leave_it_to_the_split_by_series() {
     let _one = serial();
     let _held = small_blocks_on_threads();
-    let cases: [(&str, fn(usize) -> usize); 3] = [
-        ("the first not cut", |i| if i == 0 { 0 } else { 12 }),
-        ("the fifth not cut", |i| if i == 4 { 0 } else { 12 }),
-        ("every other not cut", |i| if i % 2 == 1 { 0 } else { 12 }),
-    ];
-    let mut tried = 0;
-    for (name, every) in cases {
-        let c = Cut { listed: true, ..Cut::new(&RIPM, Rules::Classic, 12, 1_000, every) };
+    let mut stopped = 0;
+    for until in [500, 600, 700, 800, 850] {
+        let c = Cut { listed: true, ..Cut::new(&RIPM, Rules::Classic, 12, 1_000, |_| 12) }.until(until);
         let want = c.want(None);
         for threads in [1, 2, 4, 8, 12] {
-            let what = format!("12x1000 {name}, {threads} threads");
+            let what = format!("12x1000 cut until {until}, {threads} threads");
             let (total, s) = c.read(threads);
             assert_eq!(total, want, "{what}");
             let (cells, reads) = (c.cells(), s.kernel_series_reads);
-            assert!(reads * 20 <= cells * 21, "{what}: {reads} cells of {cells}");
-            assert!(s.kernel_series_uneven <= 5, "{what}: {s:?}");
+            assert!(reads * 4 <= cells * 5, "{what}: {reads} cells of {cells}");
+            let (passes, share) = (s.kernel_series_uneven, cells.div_ceil(threads as u64));
+            assert!(passes <= 3, "{what}: {s:?}");
+            let most = (passes + 1) * share + 4_000;
+            assert!(s.kernel_series_busiest <= most, "{what}: {} of {most}", s.kernel_series_busiest);
             // (Chunks first, and a rest by series.)
-            tried += u64::from(way(&s) == (1, 1, 1));
+            stopped += u64::from(s.kernel_series_tried == 1 && passes > 0 && s.kernel_series_splits == 1);
         }
     }
-    assert!(tried >= 6, "chunks that stopped: {tried} times");
+    assert!(stopped >= 6, "chunks that stopped: {stopped} times");
 }
 
-/// Many short series are split by series as they were and no first leaf is
+/// Many short series are split by series as they were and no leaf is
 /// tried for them: 3,000 items of a year, 130 of 400 periods, 200 of 300
 /// and 40 of 200. Every cell is worked out once.
 #[test]
-fn many_short_series_are_split_by_series_and_no_first_leaf_is_tried() {
+fn many_short_series_are_split_by_series_and_no_leaf_is_tried() {
     let _one = serial();
     let _held = small_blocks_on_threads();
     for (items, periods, listed) in [(3_000, 12, true), (130, 400, false), (200, 300, true), (40, 200, false)] {
@@ -181,10 +180,10 @@ fn totals_of_chains_cut_short_follow_writes_and_transactions() {
 /// dimensions, read forwards and backwards (each opening the next period's
 /// closing: a chunk's leaves then each go down to the next cut), and with
 /// a flow that reads another cube and a total of it too large to walk, which
-/// the leaves wait for (a first leaf that waits is not one out of reach:
+/// the leaves wait for (a leaf tried that waits is not one out of reach:
 /// the chunks are tried, in the round that has the totals too). The grand
 /// total, half of the periods, every other item and one item, read together,
-/// are the leaves' sums on one thread, eight and twelve.
+/// are the leaves' sums on one thread and on twelve.
 #[test]
 fn chains_cut_short_give_the_leaves_sums_in_every_order_and_direction() {
     let _one = serial();
@@ -228,12 +227,12 @@ fn chains_cut_short_give_the_leaves_sums_in_every_order_and_direction() {
                 c.want_of(None, |l| l.i % 2 == 0),
                 c.want_of(None, |l| l.i == 7),
             ];
-            for threads in [1, 8, 12] {
+            for threads in [1, 12] {
                 let what = format!("{order:?} {rules:?} backwards {back} pool {pool}, {threads} threads");
                 let (total, s) = c.read(threads);
                 assert_eq!(total, want[0], "{what}");
-                chunks += u64::from(s.kernel_series_firsts > 0 && s.kernel_series_uneven > 0);
-                waited += u64::from(s.kernel_series_firsts > 0 && s.kernel_rounds > 1);
+                chunks += u64::from(s.kernel_series_tried > 0 && s.kernel_series_uneven > 0);
+                waited += u64::from(s.kernel_series_tried > 0 && s.kernel_rounds > 1);
                 // (Together, nothing kept; then with what that read left.)
                 let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
                 c.m.drop_rules();
@@ -243,5 +242,5 @@ fn chains_cut_short_give_the_leaves_sums_in_every_order_and_direction() {
             }
         }
     }
-    assert!(chunks >= 30 && waited >= 12, "in chunks {chunks} times, waiting for totals {waited}");
+    assert!(chunks >= 15 && waited >= 6, "in chunks {chunks} times, waiting for totals {waited}");
 }

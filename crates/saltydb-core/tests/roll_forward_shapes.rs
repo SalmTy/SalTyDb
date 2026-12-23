@@ -173,12 +173,11 @@ fn one_series_around_the_least_a_chunk_goes_down_a_chain() {
     assert!(went.1 > 0 && went.2 > 0 && went.3 > 0, "chunks, a rest by series, cells handed on: {went:?}");
 }
 
-/// Twelve series cut every year of as many periods as make the first leaf
-/// of a chunk worth trying (24 cells down) and of one fewer, and one
-/// series of 767 and of 769 periods on two threads, a sixteenth of whose
-/// chunks is just under those 24 cells and at them.
+/// Twelve series cut every year of as many periods as make a leaf of each
+/// worth trying (24 cells down, a twelfth of the periods) and of one
+/// fewer, and one series of as many, not cut.
 #[test]
-fn series_around_the_shortest_chain_a_first_leaf_is_tried_for() {
+fn series_around_the_shortest_chain_a_leaf_of_each_is_tried_for() {
     let _one = serial();
     let _held = small();
     let mut tried = 0;
@@ -187,8 +186,8 @@ fn series_around_the_shortest_chain_a_first_leaf_is_tried_for() {
         b.cut(|i, p| (p % 12 == 0).then_some((i + p % 7) as f64));
         tried += classic(&b, 1, "", &format!("12 series of {periods} cut every 12")).0;
     }
-    tried += lengths(1, &[767, 769]).0;
-    assert!(tried > 0, "first leaves tried");
+    tried += lengths(1, &[287, 288]).0;
+    assert!(tried > 0, "a leaf of each tried");
 }
 
 /// One series of 1,022, 1,024 and 1,026 cells (511 to 513 periods), and of
@@ -323,6 +322,10 @@ fn a_series_is_gone_on_with_from_what_the_chunks_hand_on() {
     assert_eq!(read_in(&b, &tx.model(), &cell), [within], "3 threads, in a transaction");
     drop(tx);
     assert_eq!(b.lab.read("Bal", &cell), [want], "3 threads, after it");
+    // (As in a total of 262,144 leaves or more: kernels keep what they
+    // worked out to their consolidation.)
+    let _kept = tuning::hold(&tuning::KEEP_GIVEN_CELLS, 0);
+    b.lab.together_on(&[3, 12], "Bal", &rules, &cell, &[want], "10,400 periods, kept to the consolidation");
 }
 
 /// The longest shapes on every thread count: one cell a period around the
@@ -538,7 +541,7 @@ fn rolled_up(tree: impl Fn(&Lab, &mut Tree) -> Vec<&'static str>, what: &str) ->
 fn periods_under_several_roll_ups() {
     let _one = serial();
     let _held = small();
-    let counted = rolled_up(
+    rolled_up(
         |lab, t| {
             for q in 0..12 {
                 t.over(lab, &format!("Q{q}"), q * 20..q * 20 + 20);
@@ -553,9 +556,20 @@ fn periods_under_several_roll_ups() {
         },
         "several roll-ups",
     );
-    // (Half of the series cut, on two threads: the chunks take what they
-    // left again and again, each time from what the last pass handed on.)
-    assert!(counted[1].1.kernel_series_uneven >= 2, "on two threads: {:?}", way(&counted[1].1));
+}
+
+/// One series of 1,500 periods cut every 188: on several threads the
+/// chunks take what they left a second time, from what the first pass
+/// handed on.
+#[test]
+fn chunks_that_take_what_they_left_again() {
+    let _one = serial();
+    let _held = small();
+    let mut b = full(&IPM, 1, 1_500);
+    b.cut(|_, p| (p % 188 == 0).then_some(p as f64 * 0.5));
+    let (cells, want) = classic_cells(&b, 1);
+    let counted = b.lab.every_way("Bal", &b.classic(1, ""), &cells, &want, "cut every 188");
+    assert!(counted.iter().any(|(_, s)| s.kernel_series_uneven > s.kernel_series_splits + 1), "{:?}", ways(&counted));
 }
 
 /// A period under two parents of one total, where it counts twice, and
@@ -891,40 +905,71 @@ fn a_chain_whose_flow_reads_another_cube() {
     b.lab.every_way("Bal", &rules, &cells, &want, "flow of another cube");
 }
 
-/// A chain that adds half of another cube's balance each period, itself
-/// carried forward in that cube: both chains are worked out from nothing
-/// on every thread count.
-#[test]
-fn a_chain_that_reads_a_chain_of_another_cube() {
-    let _one = serial();
-    let _held = small();
-    let b = Bal::new(&IPM, 5, 400);
+/// A cube whose closing adds half of another cube's balance each period,
+/// itself carried forward in that cube: its rules, its own chain read
+/// first or the other's, and what every closing must hold.
+fn through_a_chain_of_another_cube(items: usize, periods: usize) -> (Bal, [String; 2], Vec<Vec<f64>>) {
+    let b = Bal::new(&IPM, items, periods);
     b.lab.cube("Src", &IPM);
-    let mut cells = Vec::new();
-    for i in 0..5 {
-        for p in 0..400 {
-            cells.push((b.leaf(i, p, "Flow"), quarter(i, p + 1_000)));
+    let (mut cells, mut closing) = (Vec::new(), vec![vec![0.0; periods]; items]);
+    for (i, closing) in closing.iter_mut().enumerate() {
+        let (mut source, mut balance) = (0.0, 0.0);
+        for (p, closing) in closing.iter_mut().enumerate() {
+            let flow = quarter(i, p + 1_000);
+            cells.push((b.leaf(i, p, "Flow"), flow));
+            source += flow;
+            balance += source * 0.5;
+            *closing = balance;
         }
     }
     b.lab.write("Src", &cells);
     b.lab.also.lock().unwrap().push(("Src".into(), b.classic(1, "").replace("DB('Bal'", "DB('Src'")));
-    let rules = format!(
-        "['Opening'] = N: IF(DIMIX('Period', !Period) = 1, 0, {});\n\
-         ['Closing'] = N: ['Opening'] + DB('Src', !Item, !Period, 'Closing') * 0.5;\n",
-        b.prev("Closing", 1)
-    );
-    let mut closing = vec![vec![0.0; 400]; 5];
-    for i in 0..5 {
-        let (mut source, mut balance) = (0.0, 0.0);
-        for p in 0..400 {
-            source += quarter(i, p + 1_000);
-            balance += source * 0.5;
-            closing[i][p] = balance;
-        }
-    }
+    let opening = format!("['Opening'] = N: IF(DIMIX('Period', !Period) = 1, 0, {});\n", b.prev("Closing", 1));
+    let half = "DB('Src', !Item, !Period, 'Closing') * 0.5";
+    let rules = [
+        format!("{opening}['Closing'] = N: ['Opening'] + {half};\n"),
+        format!("{opening}['Closing'] = N: {half} + ['Opening'];\n"),
+    ];
+    (b, rules, closing)
+}
+
+/// A chain that reads a chain of another cube: both are worked out from
+/// nothing on every thread count.
+#[test]
+fn a_chain_that_reads_a_chain_of_another_cube() {
+    let _one = serial();
+    let _held = small();
+    let (b, rules, closing) = through_a_chain_of_another_cube(5, 400);
     let cells = [b.total("Closing"), b.cell("i2", "All Period", "Closing"), b.cell("All Item", "p399", "Closing")];
     let want = [sum_all(&closing), closing[2].iter().sum(), closing.iter().map(|c| c[399]).sum()];
-    b.lab.every_way("Bal", &rules, &cells, &want, "a chain of another cube");
+    for rules in &rules {
+        b.lab.every_way("Bal", rules, &cells, &want, "a chain of another cube");
+    }
+}
+
+/// The same with one series of 9,000 periods and kernels that follow a
+/// chain 5,671 cells (26,000 periods at the server's depth), either chain
+/// read first: what the chunks worked out of the other cube's chain is
+/// handed on with the cube's own, so the thread that takes the rest goes
+/// on with both. (With the cube's own alone it walked the other's from its
+/// first period, further than it goes, and the total was refused as
+/// recursive.) The cells worked out are counted, two totals of each cube
+/// to a read: no more than twice one thread's work.
+#[test]
+fn a_long_chain_that_reads_a_long_chain_of_another_cube() {
+    let _one = serial();
+    let _held = shallow(5_671);
+    let (b, rules, closing) = through_a_chain_of_another_cube(1, 9_000);
+    let cells = [b.total("Closing")];
+    let want = [sum_all(&closing)];
+    for rules in &rules {
+        let counted = b.lab.together_on(&[3, 12], "Bal", rules, &cells, &want, "a long chain of another cube");
+        for (threads, s) in counted {
+            assert_eq!((s.kernel_series_uneven, s.kernel_series_splits), (2, 2), "{threads} threads: {s:?}");
+            assert!(s.kernel_series_handed > 0, "{threads} threads: {s:?}");
+            assert!(s.kernel_series_reads <= 2 * 4 * 9_000, "{threads} threads: {} cells", s.kernel_series_reads);
+        }
+    }
 }
 
 /// A step that depends on a stored cell: two periods back where a rate is
@@ -1070,6 +1115,22 @@ fn a_chain_whose_flow_waits_for_a_total_of_another_cube() {
     let cells = [b.total("Closing"), b.cell("i23", "All Period", "Closing")];
     let counted = b.lab.every_way("Bal", &rules, &cells, &[sum_all(&closing), closing[23].iter().sum()], "pool");
     assert!(counted.iter().any(|(_, s)| s.kernel_rounds > 1), "a round that waited for totals");
+    // With a cell of one item that reads itself at the second period, met
+    // before anything is waited for: what only waits for the totals is not
+    // given up with it, and no other item's leaves are read one by one.
+    // The same where the total waited for is read through a rule of a total
+    // of this cube, which every item's flow reads.
+    b.lab.write("Bal", &[(b.leaf(4, 1, "Side"), 1.0)]);
+    let rules = rules.replacen("'Flow'] = N: ", "'Flow'] = N: IF(['Side'] > 0, ['Closing'], 0) + ", 1);
+    let rules = rules.replacen("['Opening'] + ['Flow']", "['Flow'] + ['Opening']", 1);
+    let pool = "DB('Mov', 'All Item', !Period, 'All Lane') * 0.5";
+    let through = rules.replacen(pool, "['All Item', 'Side']", 1) + &format!("['All Item', 'Side'] = C: {pool};\n");
+    let want = [f64::NAN, closing[23].iter().sum()];
+    for (rules, what) in [(rules, "pool, a cell that reads itself"), (through, "pool through a total's rule")] {
+        for (threads, s) in b.lab.together_on(&[1, 3, 12], "Bal", &rules, &cells, &want, what) {
+            assert!(s.kernel_rounds > 1 && s.reads <= 2_000, "{what}, {threads} threads: {s:?}");
+        }
+    }
 }
 
 // What tells one series from another.
@@ -1486,6 +1547,84 @@ fn a_cycle_far_down_a_long_chain_poisons_what_follows_it_alone() {
         ];
         let on = if depth == 256 { &[3, 12][..] } else { &THREADS[..] };
         b.lab.every_way_on(on, "Bal", &rules, &cells, &want, &format!("a cycle far down, kernels {depth} deep"));
+    }
+}
+
+/// Two versions of a balance, each statement naming its version in the
+/// cell it reads, so both are one series to the split: the actual cut by a
+/// stored balance every 12 periods, with a cell at its sixth period that
+/// reads itself, and the plan not cut. The total over both is an error
+/// cell and the plan's totals are its leaves' sums, over 8,000 periods on
+/// five and on twelve threads: a kernel that gives up at the circular
+/// cell goes on with the leaves after it. (It gave up all the rest of its
+/// thread's: the plan's last periods, read one by one from further down
+/// than a leaf alone is followed, refused the total as recursive.) What
+/// is read one by one is the leaves the circular cell leads to alone.
+#[test]
+fn a_cycle_in_one_version_leaves_the_leaves_of_another_to_the_kernels() {
+    let _one = serial();
+    let _held = small();
+    const N: usize = 8_000;
+    let lab = Lab::new();
+    lab.dim_of("Version", &["Actual", "Plan"], ElementType::Numeric);
+    lab.rollup("Version", "Both", &[("Actual".into(), 1.0), ("Plan".into(), 1.0)]);
+    lab.dim("Period", "p", N);
+    lab.all("Period", "p", N);
+    lab.dim_of("Measure", &BAL_MEASURES, ElementType::Numeric);
+    lab.cube("Bal", &["Version", "Period", "Measure"]);
+    let at = |v: &str, p: usize, m: &str| names(&[v, &format!("p{p}"), m]);
+    let (mut cells, mut plan) = (vec![(at("Actual", 5, "Side"), 1.0)], Vec::new());
+    let mut balance = 0.0;
+    for p in 0..N {
+        balance += quarter(1, p);
+        plan.push(balance);
+        cells.push((at("Actual", p, "Flow"), quarter(0, p)));
+        cells.push((at("Plan", p, "Flow"), quarter(1, p)));
+        if p % 12 == 0 {
+            cells.extend([(at("Actual", p, "Flag"), 1.0), (at("Actual", p, "Alt"), 2.0)]);
+        }
+    }
+    lab.write("Bal", &cells);
+    let before = |v: &str| {
+        let last = format!("DB('Bal', '{v}', {}, 'Closing')", Bal::before(1));
+        format!("IF(DIMIX('Period', !Period) = 1, 0, {last})")
+    };
+    let rules = format!(
+        "['Actual', 'Opening'] = N: IF(['Flag'] > 0, ['Alt'], IF(['Side'] > 0, ['Closing'], {}));\n\
+         ['Plan', 'Opening'] = N: {};\n['Closing'] = N: ['Opening'] + ['Flow'];\n",
+        before("Actual"),
+        before("Plan")
+    );
+    let cells = [names(&["Both", "All Period", "Closing"]), names(&["Plan", "All Period", "Closing"])];
+    let want = [f64::NAN, plan.iter().sum()];
+    for (threads, s) in lab.together_on(&[1, 5, 12], "Bal", &rules, &cells, &want, "a cycle in one version") {
+        // (The circular cell's year: 7 closings, and what they read.)
+        assert!(s.reads <= 40, "{threads} threads: {} cells read one by one", s.reads);
+    }
+}
+
+/// A cell that reads itself in every one of 40 items, at its sixth period
+/// of 300, chains not cut: every item's later leaves are error cells, and
+/// the kernels tell so without going round each circle as far as they
+/// follow a chain: the cells they work out are counted, no more than a
+/// few whole descents a thread over what the chains hold.
+#[test]
+fn a_cycle_in_every_series_is_not_gone_round_from_every_leaf() {
+    let _one = serial();
+    let _held = small();
+    let b = full(&IPM, 40, 300);
+    let marks: Vec<(Vec<String>, f64)> = (0..40).map(|i| (b.leaf(i, 5, "Side"), 1.0)).collect();
+    b.lab.write("Bal", &marks);
+    let rules = b.classic(1, "").replace("'Opening'] = N: ", "'Opening'] = N: IF(['Side'] > 0, ['Closing'], ");
+    let rules = rules.replacen(");\n", "));\n", 1);
+    let mut periods = Tree::new("Period", "p", 300);
+    periods.over(&b.lab, "Before", 0..5);
+    let closing = b.closings(1);
+    let cells = [b.total("Closing"), b.cell("All Item", "Before", "Closing")];
+    let want = [f64::NAN, weighed(&closing, &[1.0; 40], periods.w("Before"))];
+    for (threads, s) in b.lab.together_on(&[1, 3, 12], "Bal", &rules, &cells, &want, "a cycle in every series") {
+        let most = 24_000 + 2 * threads as u64 * 16_384;
+        assert!(s.kernel_series_reads <= most, "{threads} threads: {} cells, {most} at most", s.kernel_series_reads);
     }
 }
 
