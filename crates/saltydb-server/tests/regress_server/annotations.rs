@@ -116,3 +116,35 @@ fn notes_respect_element_cell_security_and_read_only_users() {
     assert!(s.by("u1", "PATCH", &format!("Annotations('{id_open}')"), json!({ "Text": "ro" })).status >= 400);
     assert!(s.by("u1", "DELETE", &format!("Annotations('{id_open}')"), Value::Null).status >= 400);
 }
+
+/// Notes posted as a list, as a client that makes several at once sends
+/// them, are all made, each with an ID of its own, and come back as a
+/// list; with one among them that cannot be made, none is.
+#[test]
+fn notes_are_posted_as_a_list() {
+    let s = serve();
+    small(&s);
+    let a = s.post(
+        "Annotations",
+        json!([note("first", &[("A", "a"), ("M", "v")]), note("second", &[("A", "b"), ("M", "w")])]),
+    );
+    assert_eq!(a.status, 201, "{}", a.text);
+    let made = a.body["value"].as_array().unwrap_or_else(|| panic!("{}", a.text));
+    assert_eq!(made.iter().map(|n| n["Text"].as_str().unwrap()).collect::<Vec<_>>(), ["first", "second"]);
+    assert_ne!(made[0]["ID"], made[1]["ID"]);
+    let id = made[1]["ID"].as_str().unwrap();
+    assert_eq!(s.ok("GET", &format!("Annotations('{id}')"), Value::Null)["Text"], "second");
+    assert_eq!(s.get("Annotations/$count").text, "2");
+    // One that names no element of the cube, and one that is no note.
+    for bad in [
+        json!([note("third", &[("A", "c"), ("M", "v")]), note("lost", &[("A", "ghost"), ("M", "v")])]),
+        json!([note("third", &[("A", "c"), ("M", "v")]), "a text"]),
+    ] {
+        let a = s.post("Annotations", bad.clone());
+        assert!(a.status == 400 || a.status == 404, "{bad}: {} {}", a.status, a.text);
+    }
+    assert_eq!(s.get("Annotations/$count").text, "2");
+    // (One alone, as before.)
+    assert_eq!(s.post("Annotations", note("alone", &[("A", "c"), ("M", "v")])).status, 201);
+    assert_eq!(s.get("Annotations/$count").text, "3");
+}

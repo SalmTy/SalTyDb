@@ -131,6 +131,7 @@ pub(crate) fn open(
     vars: &[Val],
     program: &Program,
     env: &Env,
+    strict: bool,
 ) -> Result<Records, String> {
     let kind = kind(process, vars, program).to_ascii_uppercase();
     let name = var_text(vars, program, "DatasourceNameForServer");
@@ -156,27 +157,21 @@ pub(crate) fn open(
             );
             let delim_char = delimiter.chars().next().unwrap_or(',');
             let quote_char = quote.chars().next();
-            let (mut buf, mut line, mut done) = (Vec::new(), 0usize, false);
+            let quote_bytes: Vec<u8> =
+                quote_char.filter(|_| !fixed).map(|q| q.to_string().into_bytes()).unwrap_or_default();
+            let (mut buf, mut read, mut done) = (Vec::new(), 0usize, false);
             Ok(Box::new(std::iter::from_fn(move || {
-                use std::io::BufRead;
                 while !done {
-                    buf.clear();
-                    match reader.read_until(b'\n', &mut buf) {
+                    // A record is told by the line it begins on.
+                    let line = match read_record(&mut reader, &mut buf, &quote_bytes, headers, &mut read) {
                         // (A trailing newline does not make an empty record.)
-                        Ok(0) => break,
-                        Ok(_) => {}
+                        Ok(None) => break,
+                        Ok(Some(line)) => line,
                         Err(e) => {
                             done = true;
-                            return Some(Err(format!("Unable to read data source: {e}")));
+                            return Some(Err(e));
                         }
-                    }
-                    line += 1;
-                    if buf.last() == Some(&b'\n') {
-                        buf.pop();
-                    }
-                    if buf.last() == Some(&b'\r') {
-                        buf.pop();
-                    }
+                    };
                     // (An empty line is no record.)
                     if line <= headers || buf.is_empty() {
                         continue;
@@ -233,12 +228,12 @@ pub(crate) fn open(
             let cube = model.cube(&name).map_err(|_| format!("Cube \"{name}\" Not Found"))?.clone();
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
-                if let saltydb_core::view::ViewKind::Mdx { mdx } = &v.kind {
-                    return Ok(Box::new(mdx_view_records(model, mdx)?.map(Ok)));
+                if let saltydb_core::view::ViewKind::Mdx { mdx, extract } = &v.kind {
+                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract)?.map(Ok)));
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
-            let cells = view_cells(model, &cube, &view, None)?;
+            let cells = view_cells(model, &cube, &view, None, strict)?;
             let dims = model.cube_dimensions(&cube).map_err(|e| e.to_string())?.to_vec();
             // A record's names are built when it is its turn.
             Ok(Box::new(cells.into_iter().enumerate().map(move |(i, (coords, value))| {
@@ -266,7 +261,7 @@ pub(crate) fn open(
                 _ if all => h.members().len(),
                 Some(sub) if sub.expression.is_none() => sub.elements.len(),
                 Some(sub) => {
-                    let members = subset_elements(model, d, sub);
+                    let members = subset_elements(model, d, sub, strict);
                     return Ok(Box::new(members.into_iter().enumerate().map(move |(i, m)| record(i, m))));
                 }
                 None => return Err(format!("Subset \"{subset}\" not found")),
@@ -311,9 +306,99 @@ pub(crate) fn open(
     }
 }
 
-/// Splits a delimited line; quoted fields may contain the delimiter, and a
-/// doubled quote stands for one. (A line without quotes is sliced instead,
-/// see `RecordData::Sliced`.)
+/// The most a record that goes on over lines inside quotes may hold before
+/// the quote closes: a file with a quote that is never closed is refused
+/// and not read whole into one record. (The reference server reads the
+/// rest of such a file into the field; whether it has a limit was not
+/// determined.)
+const QUOTED_RECORD_BYTES: usize = 1 << 20;
+
+/// Reads the lines of one record of a delimited file into `buf`, without
+/// the end of its last line; the line it begins on, counted from 1 (`None`
+/// at the end of the file). `read` counts the lines read.
+///
+/// As the reference server reads a file: a quote character anywhere in a
+/// field, not only at its start, opens a quoted section that runs to the
+/// next quote character, over delimiters and over the ends of lines; so a
+/// record is all the lines up to the one that ends outside such a section
+/// (or the last of the file), and a single quote in a field written
+/// without them (an inch mark) takes the lines that follow into its field
+/// up to the next quote in the file. The end of a line inside a section is
+/// kept as one line feed, also where the file has a carriage return before
+/// it. (A header line is a line here, whatever quotes it holds: the
+/// reference server was not asked.)
+fn read_record(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    quote: &[u8],
+    headers: usize,
+    read: &mut usize,
+) -> Result<Option<usize>, String> {
+    let failed = |e: std::io::Error| format!("Unable to read data source: {e}");
+    buf.clear();
+    if reader.read_until(b'\n', buf).map_err(failed)? == 0 {
+        return Ok(None);
+    }
+    *read += 1;
+    let line = *read;
+    let mut open = line > headers && open_quote(buf, quote);
+    while open {
+        if buf.len() > QUOTED_RECORD_BYTES {
+            return Err(format!(
+                "Unable to read data source: the quoted field that begins on line {line} is not closed."
+            ));
+        }
+        if buf.ends_with(b"\r\n") {
+            buf.truncate(buf.len() - 2);
+            buf.push(b'\n');
+        }
+        // (Each line is looked at once: a line ends no quote character, so
+        // what was read stays as counted.)
+        let from = buf.len();
+        if reader.read_until(b'\n', buf).map_err(failed)? == 0 {
+            break;
+        }
+        *read += 1;
+        open ^= open_quote(&buf[from..], quote);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(line))
+}
+
+/// Whether the lines read end inside a quoted section when they began
+/// outside one: a quote opens or closes one and two in a row inside one
+/// are the character itself, so an odd count of them leaves a section
+/// open (as [`split_delimited`] reads them). No quote character: never.
+fn open_quote(read: &[u8], quote: &[u8]) -> bool {
+    if quote.is_empty() || read.len() < quote.len() {
+        return false;
+    }
+    if let [q] = quote {
+        return read.iter().filter(|b| *b == q).count() % 2 == 1;
+    }
+    let mut count = 0usize;
+    let mut at = 0;
+    while at + quote.len() <= read.len() {
+        if &read[at..at + quote.len()] == quote {
+            count += 1;
+            at += quote.len();
+        } else {
+            at += 1;
+        }
+    }
+    count % 2 == 1
+}
+
+/// Splits a record by its delimiter. A quote character opens or closes a
+/// quoted section wherever it stands in a field; the delimiter inside one
+/// is part of the field, two quote characters in a row inside one stand
+/// for one, and the quote characters that open and close are not kept. (A
+/// line without quotes is sliced instead, see `RecordData::Sliced`.)
 fn split_delimited(line: &str, delim: char, q: Option<char>) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -538,13 +623,24 @@ pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, data: &Re
 /// Records of an MDX view used as a data source, like the reference server's:
 /// one per cell of its cellset, in cellset order (the first axis varying
 /// fastest); fields are the members of the cell's tuple, axis by axis (the
-/// slicer's last), then the value. Zero and consolidated cells are
-/// included (`NON EMPTY` in the query removes empty ones); the view
-/// extract settings do not apply. A record is made when it is its turn,
-/// from the result as it was when the source was opened. (Every record was
-/// made before the first was used: a string a member a cell, hundreds of
-/// bytes a cell beside the result's own twenty.)
-fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Record>, String> {
+/// slicer's last), then the value. Every cell of the cellset is given,
+/// empty and consolidated ones too, but for what the view's settings
+/// leave out (`ex`, the `ViewExtractSkip...Set` functions; an MDX view
+/// starts with none): empty cells, consolidated cells (a string stored at
+/// a consolidated coordinate has a setting of its own, as in a native
+/// view), and the cells a rule gives. The cells are taken out of the
+/// cellset as the query gives it (`NON EMPTY` in the query has removed its
+/// rows and columns before, and no setting brings them back), and a
+/// consolidation keeps the value the cellset has for it, whatever is left
+/// out beneath it. A record is made when it is its turn, from the result
+/// as it was when the source was opened. (Every record was made before the first was used: a string a
+/// member a cell, hundreds of bytes a cell beside the result's own twenty.)
+fn mdx_view_records(
+    model: &Model,
+    cube: &Arc<Cube>,
+    mdx: &str,
+    ex: ViewExtract,
+) -> Result<impl Iterator<Item = Record>, String> {
     // The query's axes, then the slicer axis when there is one.
     let (axes, r) = run_view_mdx(model, mdx)?;
     let slicer: Vec<String> = r.axes[axes..]
@@ -552,7 +648,40 @@ fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Rec
         .filter_map(|a| a.tuples.first())
         .flat_map(|t| t.iter().map(|m| m.name.to_string()).collect::<Vec<_>>())
         .collect();
-    Ok((0..r.cells.len()).map(move |n| {
+    // The cells a rule gives, where those are left out: asked of the
+    // rules a block at a time (a cell a calculated member is part of has
+    // no place in the cube, and no rule).
+    let mut ruled =
+        vec![false; if ex.skip_rule_values && model.cube_rules(cube).is_some() { r.cells.len() } else { 0 }];
+    for from in (0..ruled.len()).step_by(EXTRACT_BLOCK) {
+        saltydb_core::cancel::check().map_err(|e| e.to_string())?;
+        let to = (from + EXTRACT_BLOCK).min(ruled.len());
+        let at: Vec<usize> = (from..to).filter(|n| r.cells.coords(*n).is_some()).collect();
+        let coords: Vec<&[ElementId]> = at.iter().filter_map(|n| r.cells.coords(*n)).collect();
+        let given = model.rules_apply(cube, &coords).map_err(|e| e.to_string())?;
+        for (n, g) in at.into_iter().zip(given) {
+            ruled[n] = g;
+        }
+    }
+    let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
+    let left_out = move |cells: &saltydb_core::mdx::Cells, n: usize| {
+        let Some(cell) = cells.view(n) else { return true };
+        let (empty, string) = match cell.value {
+            saltydb_core::mdx::ValueView::Number(x) => (cell.is_null || x == 0.0, false),
+            saltydb_core::mdx::ValueView::String(t) => (t.is_empty(), !t.is_empty()),
+        };
+        // (A cellset calls no string cell consolidated, wherever it is: its
+        // place says it.)
+        let total = (if string { ex.skip_consolidated_strings } else { ex.skip_calcs })
+            && (cell.consolidated || cells.coords(n).is_some_and(|c| consolidated(&dims, c)));
+        (ex.skip_zeroes && empty) || total || ruled.get(n).copied().unwrap_or(false)
+    };
+    let mut given = 0usize;
+    Ok((0..r.cells.len()).filter_map(move |n| {
+        if left_out(&r.cells, n) {
+            return None;
+        }
+        given += 1;
         let mut values: Vec<Field> = Vec::new();
         let query_axes = &r.axes[..axes];
         for (a, i) in query_axes.iter().zip(tuple_places(query_axes.iter().map(|a| a.tuples.len().max(1)), n)) {
@@ -567,7 +696,7 @@ fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Rec
             Some(CellValue::Number(x)) => Field::Number(x),
             None => Field::Number(0.0),
         });
-        Record { line: n + 1, data: RecordData::Fields(values) }
+        Some(Record { line: given, data: RecordData::Fields(values) })
     }))
 }
 
@@ -719,7 +848,7 @@ const EXTRACT_BLOCK: usize = 1 << 16;
 /// subset that is missing gives none); every live element must be in the
 /// default hierarchy (a leaf of another hierarchy alone holds cells no
 /// view of the default one shows). Control and attribute cubes never.
-pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str) -> bool {
+pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str, strict: bool) -> bool {
     use saltydb_core::view::ViewKind;
     if cube.is_control() || model.calculates(cube) {
         return false;
@@ -745,7 +874,7 @@ pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube,
             return false;
         }
         let listed: rustc_hash::FxHashSet<ElementId> =
-            axis_members(model, e).iter().filter_map(|n| d.try_lookup_in(h, n)).collect();
+            axis_members(model, e, strict).iter().filter_map(|n| d.try_lookup_in(h, n)).collect();
         if !h.members().all(|m| listed.contains(&m)) {
             return false;
         }
@@ -775,6 +904,7 @@ pub(crate) fn view_cells(
     cube: &Arc<Cube>,
     view: &str,
     ex: Option<ViewExtract>,
+    strict: bool,
 ) -> Result<ViewCells, String> {
     use saltydb_core::view::ViewKind;
     let v = model.view(cube, view).map_err(|_| format!("View \"{view}\" not found"))?;
@@ -790,7 +920,7 @@ pub(crate) fn view_cells(
         // (In the order of the elements, each once, whatever the order of
         // the subset: as on the reference server.)
         let mut list: Vec<ElementId> = match entries.iter().find(|e| names_equal(&e.dimension, d.name())) {
-            Some(e) => axis_members(model, e).iter().filter_map(|n| d.try_lookup_in(h, n)).collect(),
+            Some(e) => axis_members(model, e, strict).iter().filter_map(|n| d.try_lookup_in(h, n)).collect(),
             None => h.members().collect(),
         };
         list.sort_by_cached_key(|e| h.index_of(*e));
@@ -1151,6 +1281,150 @@ fn walk(
 
 #[cfg(test)]
 mod tests {
+    /// The records of a delimited text as the source reads them: each
+    /// record's lines, then its fields.
+    fn records_of(text: &str, quote: &str) -> Vec<Vec<String>> {
+        let mut reader = std::io::Cursor::new(text.as_bytes().to_vec());
+        let (mut buf, mut read, mut out) = (Vec::new(), 0usize, Vec::new());
+        while super::read_record(&mut reader, &mut buf, quote.as_bytes(), 0, &mut read).unwrap().is_some() {
+            if !buf.is_empty() {
+                out.push(super::split_delimited(std::str::from_utf8(&buf).unwrap(), ',', quote.chars().next()));
+            }
+        }
+        out
+    }
+
+    /// Lines end inside a quoted section where their quotes are odd in
+    /// number, as the fields are split: two in a row inside a section are
+    /// the character and leave it open; with no quote character nothing is
+    /// ever open; a character of several bytes is counted whole. Where the
+    /// quote stands in its field makes no difference.
+    #[test]
+    fn a_line_ends_inside_a_section_where_its_quotes_are_odd() {
+        let open = |line: &str, quote: &str| super::open_quote(line.as_bytes(), quote.as_bytes());
+        for (line, quote, left_open) in [
+            ("a,\"b\"", "\"", false),
+            ("a,\"b", "\"", true),
+            ("a,\"he said \"\"so\"\"", "\"", true),
+            ("a,\"he said \"\"so\"\"\"", "\"", false),
+            ("", "\"", false),
+            ("a,\"b", "", false),
+            ("a,'b", "\"", false),
+            ("a,\u{ab}b", "\u{ab}", true),
+            ("a,\u{ab}b\u{ab}", "\u{ab}", false),
+            ("a,5\" pipe", "\"", true),
+            ("5\" pipe,b", "\"", true),
+            ("a, \"b", "\"", true),
+            ("a,\"b\",5\" pipe", "\"", true),
+            ("a,5\" by 3\" pipe", "\"", false),
+        ] {
+            assert_eq!(open(line, quote), left_open, "{line:?} with {quote:?}");
+            // As the splitting reads it: an open section takes the delimiter that follows.
+            if !quote.is_empty() {
+                let fields = super::split_delimited(&format!("{line},z"), ',', quote.chars().next());
+                assert_eq!(fields.last().is_some_and(|f| f == "z"), !left_open, "{line:?}: {fields:?}");
+            }
+        }
+    }
+
+    /// Quotes in a delimited text, the quote character the default one:
+    /// every file the reference server was given and the records its data
+    /// procedure saw (each file begins with the line x1,y1,z1, a record of
+    /// its own every time, and ends with a line end). A quote anywhere in
+    /// a field opens a section that runs to the next quote, over
+    /// delimiters and line ends; the quotes are not kept; two in a row
+    /// inside a section are one; a line end inside one is one line feed,
+    /// whatever the file's line ends; the file's last line end is not part
+    /// of a section left open. Each file is read with both kinds of line
+    /// end (the reference server was given both for the first, the second,
+    /// the ninth and the twelfth, and gave the same records; the others it
+    /// was given with a carriage return and a line feed).
+    #[test]
+    fn quotes_in_a_text_source_as_the_reference_server_reads_them() {
+        let own = ["x2", "y2", "z2"];
+        let cases: [(&[&str], &[&[&str]]); 16] = [
+            // One quote inside the first field: the rest of the file is its value.
+            (&["ab\"c,def,g1", "x2,y2,z2", "x3,y3,z3"], &[&["abc,def,g1\nx2,y2,z2\nx3,y3,z3"]]),
+            // A later one closes it: the fields after it, and the next line, are read again.
+            (
+                &["ab\"c,def,g1", "x2,y2,z2", "p\"q,r,s", "x3,y3,z3"],
+                &[&["abc,def,g1\nx2,y2,z2\npq", "r", "s"], &["x3", "y3", "z3"]],
+            ),
+            // Inside the second field.
+            (&["a,b\"c,d", "x2,y2,z2"], &[&["a", "bc,d\nx2,y2,z2"]]),
+            // At the end of a field.
+            (&["abc\",d,e", "x2,y2,z2"], &[&["abc,d,e\nx2,y2,z2"]]),
+            // Two in one field pair up.
+            (&["a\"b\"c,d,e", "x2,y2,z2"], &[&["abc", "d", "e"], &own]),
+            // Two in two fields: the delimiter between them is inside.
+            (&["a\"b,c\"d,e", "x2,y2,z2"], &[&["ab,cd", "e"], &own]),
+            // Inside the last field.
+            (&["a,b,c\"d", "x2,y2,z2"], &[&["a", "b", "cd\nx2,y2,z2"]]),
+            // A field written in quotes, with the delimiter in it.
+            (&["\"a,b\",c,d", "x2,y2,z2"], &[&["a,b", "c", "d"], &own]),
+            // A field that begins with a quote and is never closed.
+            (&["\"abc,d,e", "x2,y2,z2", "x3,y3,z3"], &[&["abc,d,e\nx2,y2,z2\nx3,y3,z3"]]),
+            // Text after the closing quote belongs to the field.
+            (&["\"ab\"cd,e,f", "x2,y2,z2"], &[&["abcd", "e", "f"], &own]),
+            // Two in a row inside a section are one.
+            (&["\"a\"\"b\",c,d", "x2,y2,z2"], &[&["a\"b", "c", "d"], &own]),
+            // A line end inside a section.
+            (&["\"multi", "line\",c,d", "x2,y2,z2"], &[&["multi\nline", "c", "d"], &own]),
+            // One left open, then a field in quotes on the next line: that
+            // field's first quote closes, its second opens.
+            (&["a\"b,c,d", "x2,\"y,2\",z2", "x3,y3,z3"], &[&["ab,c,d\nx2,y", "2,z2\nx3,y3,z3"]]),
+            // The second field in quotes.
+            (&["a,\"b,c\",d", "x2,y2,z2"], &[&["a", "b,c", "d"], &own]),
+            // A space before the opening quote is kept.
+            (&[" \"a,b\",c,d", "x2,y2,z2"], &[&[" a,b", "c", "d"], &own]),
+            // Two in a row outside a section open and close.
+            (&["a\"\"b,c,d", "x2,y2,z2"], &[&["ab", "c", "d"], &own]),
+        ];
+        for (lines, after_the_first) in cases {
+            for end in ["\r\n", "\n"] {
+                let text: String =
+                    std::iter::once("x1,y1,z1").chain(lines.iter().copied()).flat_map(|l| [l, end]).collect();
+                let mut want: Vec<Vec<String>> = vec![vec!["x1".into(), "y1".into(), "z1".into()]];
+                want.extend(after_the_first.iter().map(|r| r.iter().map(|f| f.to_string()).collect()));
+                assert_eq!(records_of(&text, "\""), want, "{lines:?} with {end:?}");
+            }
+        }
+        // (The lengths the reference server counted, a line end one character.)
+        let merged = records_of("x1,y1,z1\r\nab\"c,def,g1\r\nx2,y2,z2\r\nx3,y3,z3\r\n", "\"");
+        assert_eq!(merged[1][0].chars().count(), 28);
+        let closed = records_of("x1,y1,z1\r\nab\"c,def,g1\r\nx2,y2,z2\r\np\"q,r,s\r\nx3,y3,z3\r\n", "\"");
+        assert_eq!(closed[1][0].chars().count(), 22);
+    }
+
+    /// What goes with it, not asked of the reference server: no quote
+    /// character, and every line is a record; a record is told by the
+    /// line it begins on, and the lines of a header are lines whatever
+    /// quotes they hold; a section still open after a megabyte ends the
+    /// reading with the line it began on.
+    #[test]
+    fn a_record_over_lines_counts_its_lines_and_has_an_end() {
+        assert_eq!(records_of("a\"b,c\r\nd,e\r\n", ""), [["a\"b", "c"], ["d", "e"]]);
+        let text = "h\"1,x\r\n\"a\r\nb\",c\r\nd,e\r\n";
+        let mut reader = std::io::Cursor::new(text.as_bytes().to_vec());
+        let (mut buf, mut read, mut begun) = (Vec::new(), 0usize, Vec::new());
+        while let Some(line) = super::read_record(&mut reader, &mut buf, b"\"", 1, &mut read).unwrap() {
+            begun.push((line, String::from_utf8(buf.clone()).unwrap()));
+        }
+        assert_eq!(begun, [(1, "h\"1,x".to_string()), (2, "\"a\nb\",c".to_string()), (4, "d,e".to_string())]);
+        let long = format!("ok,1\nab\"c\n{}", "0123456789abcdef\n".repeat(70_000));
+        let mut reader = std::io::Cursor::new(long.into_bytes());
+        let (mut buf, mut read) = (Vec::new(), 0usize);
+        assert_eq!(super::read_record(&mut reader, &mut buf, b"\"", 0, &mut read), Ok(Some(1)));
+        let refused = super::read_record(&mut reader, &mut buf, b"\"", 0, &mut read).unwrap_err();
+        assert!(refused.contains("begins on line 2 is not closed"), "{refused}");
+        assert!(read < 70_000, "{read} lines read");
+        // (One that closes before a megabyte is a record, however many lines.)
+        let long = format!("ab\"c\n{}\",z\n", "0123456789abcdef\n".repeat(61_000));
+        let mut reader = std::io::Cursor::new(long.into_bytes());
+        assert_eq!(super::read_record(&mut reader, &mut buf, b"\"", 0, &mut 0), Ok(Some(1)));
+        assert!(buf.len() > 1_030_000 && buf.ends_with(b"\",z"), "{}", buf.len());
+    }
+
     use super::*;
 
     /// Cells held by their place in a view come out in the view's order,
@@ -1255,7 +1529,7 @@ mod tests {
         // Zeros kept, consolidated cells left out: the leaves walked, the
         // string at the total in its place.
         let leaves = ViewExtract { skip_zeroes: false, skip_calcs: true, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(leaves)).unwrap());
+        let got = names(view_cells(&model, &cube, "v", Some(leaves), true).unwrap());
         assert_eq!(
             got,
             [
@@ -1268,7 +1542,7 @@ mod tests {
         );
         // Every cell, the total computed.
         let all = ViewExtract { skip_zeroes: true, skip_calcs: false, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(all)).unwrap());
+        let got = names(view_cells(&model, &cube, "v", Some(all), true).unwrap());
         assert_eq!(
             got,
             [

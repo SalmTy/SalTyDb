@@ -64,7 +64,7 @@ Feeders are not on this list: the engine is feederless by design (spec).
 | Audit log | Yes (REST `AuditLogEntries`) | Implemented | Model changes, sign-ins (and refused ones), sign-outs; hash-chained |
 | Logger levels (`tm1s-log.properties`, REST `Loggers`) | Yes | Implemented | Eight loggers of SalTyDB's own |
 | Process error logs | Yes | Implemented | In memory, `Processes.MaxErrorLogs`; `ProcessError_*.log` name instead of `TM1ProcessError_*` |
-| Sessions | Yes | Implemented | `crates/saltydb-server/src/sessions.rs`; JWT cookie `SalTyDBSessionToken` |
+| Sessions | Yes | Implemented | `crates/saltydb-server/src/sessions.rs`; JWT cookie `SalTyDBSessionToken` (`TM1SessionId` with `Server.ReferenceClients`) |
 | Threads / top monitor, cancel | Yes | Implemented | `crates/saltydb-server/src/threads.rs`; lock counts are always 0 and system threads are not listed |
 | Sandboxes | Yes | Implemented | Delta layer (`crates/saltydb-core/src/sandbox.rs`); see Other |
 | `}` control dimensions `}Clients`, `}Groups`, `}Cubes`, `}Dimensions`, `}Processes`, `}Chores`, `}Hierarchies` | Yes | Implemented | `crates/saltydb-core/src/security.rs` |
@@ -90,7 +90,7 @@ Feeders are not on this list: the engine is feederless by design (spec).
 | Alternate hierarchies, shared leaves, automatic `Leaves` | Yes | Implemented | Deleting the default hierarchy is refused (deviation) |
 | Levels; level names from `}HierarchyProperties` | Yes | Implemented | REST `Levels`; `RefreshMdxHierarchy` |
 | Default member | Yes | Implemented | `}HierarchyProperties` `defaultMember`, otherwise the first root |
-| Dimension sort (`SORTELEMENTSTYPE` and the others) | Yes | Implemented | Applied at the next structure change; `DimensionSortOrder` is a no-op |
+| Dimension sort (`SORTELEMENTSTYPE` and the others) | Yes | Implemented | Applied at the next structure change; `DimensionSortOrder` sets the properties and sorts |
 | Numeric, string and alias attributes; values on consolidations | Yes | Implemented | `}ElementAttributes_*` cubes, which take rules |
 | `Caption` attribute | Yes | Implemented | |
 | Localized attributes (`}LocalizedElementAttributes_*`, `AttrSL`/`AttrNL`) | Yes | Not offered (deliberate deviation) | An attribute has one value; the `...L` functions give it; the cell `Language` property is always 1033 |
@@ -211,7 +211,7 @@ The "Implemented" lists come from `crates/saltydb-ti/src/functions.rs`.
 | Cubes: `CubeTimeLastUpdated`, `CubeRuleAppend` | Yes | Implemented | |
 | Cubes: `CubeLockOverride` | Yes | Missing | `CubeSetConnParams` is not a function of the reference server |
 | Cubes: `CubeProcessFeeders` | Yes | Intentionally different | No-op |
-| Dimensions: `DimensionCreate`, `DimensionDestroy`, `DimensionExists`, `DimensionElementInsert`/`Delete`, `DimensionElementComponentAdd`/`Delete` (and `...Direct`), `DimensionDeleteAllElements`, `DimensionElementPrincipalName` | Yes | Implemented | |
+| Dimensions: `DimensionCreate`, `DimensionDestroy`, `DimensionExists`, `DimensionElementInsert`/`Delete`, `DimensionElementComponentAdd`/`Delete` (and `...Direct`), `DimensionDeleteAllElements`, `DimensionDeleteElements`, `HierarchyDeleteElements`, `DimensionElementPrincipalName` | Yes | Implemented | |
 | Dimensions: `DimensionTopElementInsert(Direct)` | Yes | Implemented | A consolidation without children, added at once |
 | Dimensions: `DimensionUpdateDirect` | Yes | Implemented | No effect needed |
 | Element info: `DIMIX`, `DIMNM`, `DIMSIZ`, `DTYPE`, `ELLEV`, `ELPAR(N)`, `ELCOMP(N)`, `ELISANC`, `ELISPAR`, `ELISCOMP`, `ELWEIGHT`, `Element*` per hierarchy | Yes | Implemented | |

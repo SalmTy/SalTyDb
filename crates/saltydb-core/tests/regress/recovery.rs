@@ -224,10 +224,7 @@ fn views_and_their_settings() {
                 Op::CreateView { cube: "C".into(), view: View { name: "N".into(), kind: ViewKind::Native(native) } },
                 Op::CreateView {
                     cube: "C".into(),
-                    view: View {
-                        name: "Q".into(),
-                        kind: ViewKind::Mdx { mdx: "SELECT {[M].[M].[v]} ON 0 FROM [C]".into() },
-                    },
+                    view: View { name: "Q".into(), kind: ViewKind::mdx("SELECT {[M].[M].[v]} ON 0 FROM [C]") },
                 },
             ])
             .unwrap();

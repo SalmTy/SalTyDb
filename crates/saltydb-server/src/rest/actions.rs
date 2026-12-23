@@ -217,7 +217,10 @@ pub(super) fn action(
         return Err(unresolved(name, "View"));
     }
     // (A cellset's `UpdateCells` is read as its body comes: see `dispatch_resource`.)
-    if let Node::Cellset(_) = parent {
+    if let Node::Cellset(cs) = parent {
+        if crate::compat::unqualify(name).as_deref() == Some("update") {
+            return update_cellset_cell(db, model, cs, body);
+        }
         return Err(unresolved(name, "Cellset"));
     }
     // The lock and unlock actions on cubes, dimensions and elements.
@@ -260,6 +263,9 @@ pub(super) fn action(
         };
         db.execute(vec![op])?;
         return Ok(Reply::no_content());
+    }
+    if let (Node::Subset(..), "saveas") = (parent, verb.as_str()) {
+        return super::writes::save_subset_as(db, svc, model, parent, body, opts);
     }
     // `{"Subset": {"Name"?, "Expression" | "Elements@odata.bind"}}`: a subset
     // of the request's session.
@@ -576,6 +582,9 @@ fn cube_action(
     }
 }
 
+/// A reference cell: its cube and its place in it.
+type Referred = (Arc<Cube>, Vec<saltydb_core::ElementId>);
+
 /// Whether a cube's action writes cells from a JSON body of cells
 /// (`UpdateCells`, `Update`): read by [`update_cells`] as it comes.
 pub(super) fn updates_cells(name: &str) -> bool {
@@ -629,7 +638,17 @@ impl<'a> CellUpdates<'a> {
                 return Err(bad_request("An update of the cells has a property it does not take."));
             }
         }
-        let reference = match u.get("ReferenceCell@odata.bind") {
+        let reference = self.reference(u)?;
+        let at = resolve_tuple(model, cube, u)?;
+        self.update_at(at, u, reference)
+    }
+
+    /// The reference cell an update names (`ReferenceCell@odata.bind`, in
+    /// the cube of `ReferenceCube@odata.bind` or the update's own), which
+    /// the caller must be able to read.
+    fn reference(&self, u: &Value) -> R<Option<Referred>> {
+        let (model, cube) = (self.model, self.cube);
+        Ok(match u.get("ReferenceCell@odata.bind") {
             None => None,
             Some(cell) => {
                 let rc = match u.get("ReferenceCube@odata.bind").and_then(Value::as_str) {
@@ -650,9 +669,15 @@ impl<'a> CellUpdates<'a> {
                 let coords = resolve_tuple(model, &rc, &json!({ "Tuple@odata.bind": cell }))?;
                 Some((rc, coords))
             }
-        };
+        })
+    }
+
+    /// The rest of an update, its cell known: the value written or spread
+    /// from `at`, against the reference cell where one is given.
+    fn update_at(&mut self, at: Vec<saltydb_core::ElementId>, u: &Value, reference: Option<Referred>) -> R<()> {
+        let (model, cube) = (self.model, self.cube);
         let reference = reference.as_ref().map(|(c, k)| saltydb_core::spread::Reference { cube: c, coords: k.clone() });
-        let (at, value) = (resolve_tuple(model, cube, u)?, json_to_cell_value(u.get("Value"))?);
+        let value = json_to_cell_value(u.get("Value"))?;
         if u.get("Value").is_none() {
             return Err(bad_request(
                 "Missing properties within Updates parameter. The CubeUpdate complex type requires at least Tuple and Value properties.",
@@ -761,6 +786,60 @@ pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>
             saltydb_core::Error::RuleApplies if spread => Reply::from(saltydb_core::Error::NotUpdatable),
             other => attribute_write_error(cube, other),
         })?;
+    }
+    Ok(Reply::no_content())
+}
+
+/// The update action on `Cellsets('id')`: `{"BeginOrdinal": n, "Value": v}`,
+/// with `ReferenceCell@odata.bind` (and `ReferenceCube@odata.bind`) for a
+/// spread against another cell: the value is written to, or spread from,
+/// the cell of the cellset at that place, as the cube's update-cells action
+/// does at a cell it is given by its elements. The cellset stays as it was.
+fn update_cellset_cell(db: &mut dyn Backend, model: &Model, cs: &Cellset, u: &Value) -> R<Reply> {
+    let obj = u.as_object().ok_or_else(|| bad_request("expected a JSON object"))?;
+    if let Some(other) = obj.keys().find(|k| {
+        !matches!(k.as_str(), "BeginOrdinal" | "Value" | "ReferenceCube@odata.bind" | "ReferenceCell@odata.bind")
+    }) {
+        return Err(bad_request(format!("An update of a cellset does not take '{other}'.")));
+    }
+    if cs.database.is_some() {
+        return Err(bad_request("A cellset of another database's cube is updated by its cells: update-cells."));
+    }
+    let ordinal = match u.get("BeginOrdinal") {
+        None => 0,
+        Some(n) => n.as_u64().ok_or_else(|| bad_request("'BeginOrdinal' is the place of a cell: a whole number"))?,
+    } as usize;
+    let cube = model.cube(&cs.cube)?.clone();
+    if principal().masks_values(model, cube.name()) {
+        return Err(Error::denied(Denial::NoWrite).into());
+    }
+    let at = {
+        let cells = cs.cells.read();
+        if cells.view(ordinal).is_none() {
+            return Err(bad_request("The cellset has no cell at that place."));
+        }
+        let Some(at) = cells.coords(ordinal) else {
+            return Err(bad_request("A calculation of the query gives this cell: it cannot be written."));
+        };
+        at.to_vec()
+    };
+    if !cs.addresses(model, &cube, &at) {
+        return Err(bad_request("The cell is no longer in the cube: run the query again."));
+    }
+    let mut updates = CellUpdates::new(&*db, model, &cube);
+    let reference = match u.get("ReferenceCell@odata.bind") {
+        // (No cell named: no reference.)
+        Some(Value::Array(none)) if none.is_empty() => None,
+        _ => updates.reference(u)?,
+    };
+    updates.update_at(at, u, reference)?;
+    let CellUpdates { writes, hold_ops, .. } = updates;
+    if !hold_ops.is_empty() {
+        db.execute(hold_ops)?;
+    }
+    if !writes.is_empty() {
+        db.execute(vec![Op::WriteCells { cube: cube.name().into(), cells: writes }])
+            .map_err(|err| attribute_write_error(&cube, err))?;
     }
     Ok(Reply::no_content())
 }

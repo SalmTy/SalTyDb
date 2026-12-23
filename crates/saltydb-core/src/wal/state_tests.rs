@@ -284,7 +284,14 @@ pub(crate) fn samples() -> Vec<Op> {
             extract: Default::default(),
         }),
     };
-    let mdx_view = View { name: s("Mdx view"), kind: ViewKind::Mdx { mdx: s("SELECT {} ON 0 FROM [C]") } };
+    let mdx_view = View { name: s("Mdx view"), kind: ViewKind::mdx("SELECT {} ON 0 FROM [C]") };
+    let mdx_view_with_settings = View {
+        name: s("Mdx view for a process"),
+        kind: ViewKind::Mdx {
+            mdx: s("SELECT {} ON 0 FROM [C]"),
+            extract: crate::view::ViewExtract { skip_rule_values: true, ..crate::view::ViewExtract::NONE },
+        },
+    };
     let mut process = crate::ti::Process::new("Load");
     process.prolog = s("x = 1;\r\n");
     let mut chore = crate::ti::Chore::new("Nightly", -5);
@@ -487,6 +494,7 @@ pub(crate) fn samples() -> Vec<Op> {
         },
         Op::DeleteGroup { name: s("Planners") },
         Op::CreateView { cube: s("C"), view: mdx_view },
+        Op::CreateView { cube: s("C"), view: mdx_view_with_settings },
         Op::CreateView { cube: s("C"), view: native },
         Op::DeleteView { cube: s("C"), name: s("Mdx view") },
         Op::PatchView { cube: s("C"), name: s("Native view"), patch: ViewPatch::default() },

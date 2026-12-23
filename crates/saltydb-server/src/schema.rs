@@ -504,10 +504,13 @@ pub const ENTITIES: &[EntityType] = &[
         &[
             p("ServerName", STR),
             p("ProductVersion", STR),
+            p("SalTyDBVersion", STR),
             p("HTTPPortNumber", INT),
             p("UsingSSL", BOOL),
             p("SecurityMode", STR),
             p("Clustered", BOOL),
+            p("AdminHost", STR),
+            p("DataBaseDirectory", STR),
         ],
         &[],
     ),

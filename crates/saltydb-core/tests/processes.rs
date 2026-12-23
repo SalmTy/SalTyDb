@@ -525,6 +525,489 @@ fn view_sources_follow_the_extract_settings() {
     assert_eq!(extract((1, 1, 0)), vec!["a1,v,1", "a1,s,note", "a1,w,10", "a3,v,3", "a3,w,7"]);
 }
 
+/// What a view gives a process, an MDX view as a native one, by the three
+/// settings: the cube the reference server was asked with (four by three:
+/// three stored cells, one leaf a rule gives, three totals, five empty
+/// cells) and every count it gave. Each row sets all three; the records
+/// are held too. An MDX view nobody set anything on gives all twelve, and
+/// its records name the member on the columns first, then the one on the
+/// rows, then the value; a native view's go by the cube's dimensions.
+///
+/// One record differs between the two kinds, here as on the reference
+/// server, by what each kind reads and not copied from it: with rule
+/// values left out and totals kept, the total over the rule's cell is the
+/// cellset's value (11) from the MDX view, and the sum of what is stored
+/// beneath it (0) from the native view.
+#[test]
+fn mdx_and_native_view_sources_follow_the_extract_settings() {
+    use saltydb_core::view::{View, ViewKind};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut c = DatabaseConfig::in_dir("P", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        Database::open(c).unwrap()
+    };
+    let db = open();
+    let add = |d: &str, n: &str, t| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type: t,
+    };
+    let under = |child: &str| Op::AddEdge {
+        dimension: "R".into(),
+        hierarchy: String::new(),
+        parent: "T".into(),
+        child: child.into(),
+        weight: 1.0,
+    };
+    db.execute(vec![
+        Op::CreateDimension { name: "R".into() },
+        add("R", "T", ElementType::Consolidated),
+        add("R", "a", ElementType::Numeric),
+        add("R", "b", ElementType::Numeric),
+        add("R", "c", ElementType::Numeric),
+        under("a"),
+        under("b"),
+        under("c"),
+        Op::CreateDimension { name: "K".into() },
+        add("K", "m1", ElementType::Numeric),
+        add("K", "m2", ElementType::Numeric),
+        add("K", "m3", ElementType::Numeric),
+        Op::CreateCube { name: "Q".into(), dimensions: vec!["R".into(), "K".into()] },
+        Op::SetRules { cube: "Q".into(), rules: Some("['c','m3'] = N: 11;\n".into()) },
+    ])
+    .unwrap();
+    for (r, k, v) in [("a", "m1", 5.0), ("b", "m1", 7.0), ("a", "m2", 3.0)] {
+        db.write_cell("Q", &[ElementSpec::new(r), ElementSpec::new(k)], CellValue::Number(v)).unwrap();
+    }
+    let whole = "SELECT {[K].[K].MEMBERS} ON 0, {[R].[R].MEMBERS} ON 1 FROM [Q]";
+    let some = "{[K].[K].[m2]} ON 0, {[R].[R].[a], [R].[R].[b], [R].[R].[c]} ON 1 FROM [Q]";
+    let mdx_view = |db: &Database, name: &str, mdx: String| {
+        let view = View { name: name.into(), kind: ViewKind::mdx(mdx) };
+        db.execute(vec![Op::CreateView { cube: "Q".into(), view }]).unwrap();
+    };
+    mdx_view(&db, "vm", whole.into());
+    mdx_view(&db, "vp", whole.into());
+    mdx_view(&db, "vs", whole.into());
+    mdx_view(&db, "vsne", whole.replace("{[", "NON EMPTY {["));
+    assert_eq!(run(&db, dir.path(), &prolog("make", "ViewCreate('Q', 'vsn');")).status, Status::CompletedSuccessfully);
+    mdx_view(&db, "vf", format!("SELECT {some}"));
+    mdx_view(&db, "vfne", format!("SELECT NON EMPTY {}", some.replace(" ON 0, ", " ON 0, NON EMPTY ")));
+    assert_eq!(run(&db, dir.path(), &prolog("make", "ViewCreate('Q', 'vn');")).status, Status::CompletedSuccessfully);
+
+    let runs = std::cell::Cell::new(0);
+    // The records a run over the view sees, after this prolog.
+    let read = |db: &Database, view: &str, before: &str| -> (Status, Vec<String>, Vec<String>) {
+        runs.set(runs.get() + 1);
+        let file = format!("out{}.csv", runs.get());
+        let mut p = prolog("x", &format!("n = 0;\n{before}"));
+        p.data_source = DataSource {
+            kind: concat!(name_prefix!(), "CubeView").into(),
+            properties: vec![
+                ("dataSourceNameForServer".into(), SourceValue::Text("Q".into())),
+                ("view".into(), SourceValue::Text(view.into())),
+            ],
+        };
+        let var =
+            |name: &str, kind, position| Variable { name: name.into(), kind, position, start_byte: 0, end_byte: 0 };
+        p.variables =
+            vec![var("v1", VarKind::String, 1), var("v2", VarKind::String, 2), var("vv", VarKind::Numeric, 3)];
+        p.data = format!("AsciiOutput('{file}', v1, v2, NumberToString(vv));");
+        let out = run(db, dir.path(), &p);
+        let text = std::fs::read_to_string(dir.path().join(&file)).unwrap_or_default();
+        let lines = out.log.as_ref().map(|l| l.lines.clone()).unwrap_or_default();
+        (out.status, text.lines().map(|l| l.replace('"', "")).collect(), lines)
+    };
+    let records = |db: &Database, view: &str, before: &str| {
+        let (status, records, lines) = read(db, view, before);
+        assert_eq!(status, Status::CompletedSuccessfully, "{view} after {before}: {lines:?}");
+        records
+    };
+    let set = |view: &str, zeroes: u8, calcs: u8, rules: u8| {
+        format!(
+            "ViewExtractSkipZeroesSet('Q', '{view}', {zeroes});\nViewExtractSkipCalcsSet('Q', '{view}', {calcs});\nViewExtractSkipRuleValuesSet('Q', '{view}', {rules});\n"
+        )
+    };
+    let list = |text: &str| -> Vec<String> { text.split(" | ").map(str::to_string).collect() };
+
+    // The MDX view: the columns' member, the rows' member, the value.
+    let all =
+        "m1,T,12 | m2,T,3 | m3,T,11 | m1,a,5 | m2,a,3 | m3,a,0 | m1,b,7 | m2,b,0 | m3,b,0 | m1,c,0 | m2,c,0 | m3,c,11";
+    // (Nobody set anything on it: every cell.)
+    assert_eq!(records(&db, "vm", ""), list(all));
+    for (zeroes, calcs, rules, count, want) in [
+        (0, 0, 0, 12, all),
+        (1, 0, 0, 7, "m1,T,12 | m2,T,3 | m3,T,11 | m1,a,5 | m2,a,3 | m1,b,7 | m3,c,11"),
+        (0, 1, 0, 9, "m1,a,5 | m2,a,3 | m3,a,0 | m1,b,7 | m2,b,0 | m3,b,0 | m1,c,0 | m2,c,0 | m3,c,11"),
+        (
+            0,
+            0,
+            1,
+            11,
+            "m1,T,12 | m2,T,3 | m3,T,11 | m1,a,5 | m2,a,3 | m3,a,0 | m1,b,7 | m2,b,0 | m3,b,0 | m1,c,0 | m2,c,0",
+        ),
+        (1, 1, 1, 3, "m1,a,5 | m2,a,3 | m1,b,7"),
+    ] {
+        let got = records(&db, "vm", &set("vm", zeroes, calcs, rules));
+        assert_eq!(got.len(), count, "the MDX view with {zeroes}/{calcs}/{rules}: {got:?}");
+        assert_eq!(got, list(want), "the MDX view with {zeroes}/{calcs}/{rules}");
+    }
+
+    // The native view: the cube's dimensions, then the value. One made
+    // by a process starts with empty and consolidated cells left out.
+    assert_eq!(records(&db, "vn", ""), list("a,m1,5 | a,m2,3 | b,m1,7 | c,m3,11"));
+    let all =
+        "T,m1,12 | T,m2,3 | T,m3,11 | a,m1,5 | a,m2,3 | a,m3,0 | b,m1,7 | b,m2,0 | b,m3,0 | c,m1,0 | c,m2,0 | c,m3,11";
+    for (zeroes, calcs, rules, count, want) in [
+        (0, 0, 0, 12, all),
+        (1, 0, 0, 7, "T,m1,12 | T,m2,3 | T,m3,11 | a,m1,5 | a,m2,3 | b,m1,7 | c,m3,11"),
+        (0, 1, 0, 9, "a,m1,5 | a,m2,3 | a,m3,0 | b,m1,7 | b,m2,0 | b,m3,0 | c,m1,0 | c,m2,0 | c,m3,11"),
+        (
+            0,
+            0,
+            1,
+            11,
+            "T,m1,12 | T,m2,3 | T,m3,0 | a,m1,5 | a,m2,3 | a,m3,0 | b,m1,7 | b,m2,0 | b,m3,0 | c,m1,0 | c,m2,0",
+        ),
+        (1, 1, 1, 3, "a,m1,5 | a,m2,3 | b,m1,7"),
+    ] {
+        let got = records(&db, "vn", &set("vn", zeroes, calcs, rules));
+        assert_eq!(got.len(), count, "the native view with {zeroes}/{calcs}/{rules}: {got:?}");
+        assert_eq!(got, list(want), "the native view with {zeroes}/{calcs}/{rules}");
+    }
+
+    // One setting at a time, each run on what the runs before it left (the
+    // order the reference server was asked in, and the records it gave).
+    let one = |view: &str, set: &str| match set.split_at(set.len().min(1)) {
+        ("Z", on) => format!("ViewExtractSkipZeroesSet('Q', '{view}', {on});"),
+        ("C", on) => format!("ViewExtractSkipCalcsSet('Q', '{view}', {on});"),
+        ("R", on) => format!("ViewExtractSkipRuleValuesSet('Q', '{view}', {on});"),
+        _ => String::new(),
+    };
+    let steps = ["", "Z0", "Z1", "C0", "C1", "R0", "R1"];
+    let cells = "m1,T,12 | m2,T,3 | m3,T,11 | m1,a,5 | m2,a,3 | m1,b,7 | m3,c,11";
+    let leaves = "m1,a,5 | m2,a,3 | m1,b,7 | m3,c,11";
+    let stored = "m1,a,5 | m2,a,3 | m1,b,7";
+    let every =
+        "m1,T,12 | m2,T,3 | m3,T,11 | m1,a,5 | m2,a,3 | m3,a,0 | m1,b,7 | m2,b,0 | m3,b,0 | m1,c,0 | m2,c,0 | m3,c,11";
+    for view in ["vs", "vsne"] {
+        for (step, want) in steps.iter().zip([every, every, cells, cells, leaves, leaves, stored]) {
+            assert_eq!(records(&db, view, &one(view, step)), list(want), "{view} after {step}");
+        }
+    }
+    let leaves = "a,m1,5 | a,m2,3 | b,m1,7 | c,m3,11";
+    for (step, want) in steps.iter().zip([
+        leaves,
+        "a,m1,5 | a,m2,3 | a,m3,0 | b,m1,7 | b,m2,0 | b,m3,0 | c,m1,0 | c,m2,0 | c,m3,11",
+        leaves,
+        "T,m1,12 | T,m2,3 | T,m3,11 | a,m1,5 | a,m2,3 | b,m1,7 | c,m3,11",
+        leaves,
+        leaves,
+        "a,m1,5 | a,m2,3 | b,m1,7",
+    ]) {
+        assert_eq!(records(&db, "vsn", &one("vsn", step)), list(want), "the native view after {step}");
+    }
+
+    // NON EMPTY in the query is another matter: it takes rows and columns
+    // out of the cellset, whatever the setting, and the setting takes the
+    // empty cells out of what is left.
+    assert_eq!(records(&db, "vf", ""), list("m2,a,3 | m2,b,0 | m2,c,0"));
+    assert_eq!(records(&db, "vf", "ViewExtractSkipZeroesSet('Q', 'vf', 1);"), list("m2,a,3"));
+    assert_eq!(records(&db, "vf", "ViewExtractSkipZeroesSet('Q', 'vf', 0);"), list("m2,a,3 | m2,b,0 | m2,c,0"));
+    for before in ["", "ViewExtractSkipZeroesSet('Q', 'vfne', 0);", "ViewExtractSkipZeroesSet('Q', 'vfne', 1);"] {
+        assert_eq!(records(&db, "vfne", before), list("m2,a,3"), "NON EMPTY after {before}");
+    }
+    assert_eq!(records(&db, "vfne", "ViewExtractSkipZeroesSet('Q', 'vfne', 0);"), list("m2,a,3"));
+
+    // The setting is the view's: a run that sets nothing reads as the
+    // last one left it, also after the database is opened again (from its
+    // log, and from an image), until a run says otherwise.
+    assert_eq!(records(&db, "vp", "").len(), 12);
+    assert_eq!(records(&db, "vp", "ViewExtractSkipZeroesSet('Q', 'vp', 1);").len(), 7);
+    assert_eq!(records(&db, "vp", "").len(), 7);
+    drop(db);
+    let db = open();
+    assert_eq!(records(&db, "vp", "").len(), 7, "opened again from the log");
+    db.checkpoint().unwrap();
+    drop(db);
+    let db = open();
+    assert_eq!(records(&db, "vp", "").len(), 7, "opened again from an image");
+    // (Another query given to the view leaves the setting with it.)
+    assert_eq!(records(&db, "vp", &format!("ViewMDXSet('Q', 'vp', 'SELECT {some}');")), list("m2,a,3"));
+    assert_eq!(records(&db, "vp", &set("vp", 0, 0, 0)).len(), 3);
+
+    // A view that is not there ends the run in the prolog, as the
+    // reference server's message says it.
+    let (status, records, lines) = read(&db, "vp", "ViewExtractSkipZeroesSet('Q', 'nowhere', 1);");
+    assert_eq!(status, Status::Aborted, "{lines:?}");
+    assert!(records.is_empty(), "{records:?}");
+    assert_eq!(lines, ["Error: Prolog procedure line (2): View \"nowhere\" in cube \"Q\" not found"]);
+}
+
+/// An MDX view as a source, past the first block of cells the rules are
+/// asked about (65,536): the cells a rule gives are left out there too.
+/// The query's slicer is given with each record, after the axes; an error
+/// of a record names it by its number among those given.
+#[test]
+fn an_mdx_view_source_of_many_cells_with_a_slicer() {
+    use saltydb_core::view::{View, ViewKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("P", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (d, count) in [("R", 257), ("K", 256), ("V", 2)] {
+        ops.push(Op::CreateDimension { name: d.into() });
+        ops.extend((1..=count).map(|i| Op::AddElement {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            name: format!("{}{i}", d.to_lowercase()),
+            element_type: ElementType::Numeric,
+        }));
+    }
+    ops.push(Op::CreateCube { name: "Q".into(), dimensions: vec!["R".into(), "K".into(), "V".into()] });
+    ops.push(Op::SetRules { cube: "Q".into(), rules: Some("['r257'] = N: 11;\n".into()) });
+    let view = |name: &str, mdx: &str| Op::CreateView {
+        cube: "Q".into(),
+        view: View { name: name.into(), kind: ViewKind::mdx(mdx) },
+    };
+    ops.push(view("big", "SELECT {[K].[K].MEMBERS} ON 0, {[R].[R].MEMBERS} ON 1 FROM [Q] WHERE ([V].[V].[v2])"));
+    let few =
+        "SELECT {[K].[K].[k1], [K].[K].[k2], [K].[K].[k3]} ON 0, {[R].[R].[r1]} ON 1 FROM [Q] WHERE ([V].[V].[v2])";
+    ops.push(view("few", few));
+    db.execute(ops).unwrap();
+    let at = |r: &str, k: &str| [ElementSpec::new(r), ElementSpec::new(k), ElementSpec::new("v2")];
+    db.write_cell("Q", &at("r1", "k2"), CellValue::Number(4.0)).unwrap();
+    db.write_cell("Q", &at("r1", "k3"), CellValue::Number(5.0)).unwrap();
+    let read = |view: &str, before: &str, data: &str| {
+        let mut p = prolog("x", &format!("n = 0;\n{before}"));
+        p.data_source = DataSource {
+            kind: concat!(name_prefix!(), "CubeView").into(),
+            properties: vec![
+                ("dataSourceNameForServer".into(), SourceValue::Text("Q".into())),
+                ("view".into(), SourceValue::Text(view.into())),
+            ],
+        };
+        p.variables = ["v1", "v2", "v3", "v4"]
+            .iter()
+            .zip(1..)
+            .map(|(name, position)| Variable {
+                name: (*name).into(),
+                kind: VarKind::String,
+                position,
+                start_byte: 0,
+                end_byte: 0,
+            })
+            .collect();
+        p.data = data.into();
+        p.epilog = "AsciiOutput('n.csv', NumberToString(n));".into();
+        let out = run(&db, dir.path(), &p);
+        let n = std::fs::read_to_string(dir.path().join("n.csv")).unwrap().replace('"', "").trim().to_string();
+        (out.log.map(|l| l.lines).unwrap_or_default(), n)
+    };
+    let ruled = "ViewExtractSkipRuleValuesSet('Q', 'big', 1);";
+    assert_eq!(read("big", "", "n = n + 1;"), (vec![], (257 * 256).to_string()));
+    assert_eq!(read("big", ruled, "n = n + 1;"), (vec![], (256 * 256).to_string()));
+    let (_, seen) = read("few", "", "IF(v1 @= 'k2' & v2 @= 'r1' & v3 @= 'v2' & v4 @= '4');\nn = n + 1;\nENDIF;");
+    assert_eq!(seen, "1", "columns, rows, the slicer, the value");
+    // (The second record given, though the third cell.)
+    let skip = "ViewExtractSkipZeroesSet('Q', 'few', 1);";
+    let (log, _) = read("few", skip, "IF(v1 @= 'k3');\nCellPutN(1, 'Q', 'ghost', 'k1', 'v1');\nENDIF;");
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("Data Source line (2)"), "{log:?}");
+}
+
+/// Two kinds of cell of an MDX view the reference server was not asked
+/// about: a total whose parts cancel out is a zero, left out with the
+/// zeroes as a native view leaves it out; and a cell of a calculated
+/// member (left out too where it is zero) has no place in the cube, so no
+/// rule gives it, and the cells beside it are told apart all the same.
+#[test]
+fn totals_of_zero_and_calculated_members_in_an_mdx_view_source() {
+    use saltydb_core::view::{View, ViewKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("P", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let add = |d: &str, n: &str, t| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type: t,
+    };
+    let under = |child: &str, weight| Op::AddEdge {
+        dimension: "R".into(),
+        hierarchy: String::new(),
+        parent: "T".into(),
+        child: child.into(),
+        weight,
+    };
+    let view = |name: &str, mdx: &str| Op::CreateView {
+        cube: "Q".into(),
+        view: View { name: name.into(), kind: ViewKind::mdx(mdx) },
+    };
+    let calculated = "WITH MEMBER [K].[K].[less] AS [K].[K].[m1] - 5 SELECT {[K].[K].[m1], [K].[K].[less], [K].[K].[m2]} ON 0, {[R].[R].MEMBERS} ON 1 FROM [Q]";
+    db.execute(vec![
+        Op::CreateDimension { name: "R".into() },
+        add("R", "T", ElementType::Consolidated),
+        add("R", "a", ElementType::Numeric),
+        add("R", "b", ElementType::Numeric),
+        under("a", 1.0),
+        under("b", -1.0),
+        Op::CreateDimension { name: "K".into() },
+        add("K", "m1", ElementType::Numeric),
+        add("K", "m2", ElementType::Numeric),
+        Op::CreateCube { name: "Q".into(), dimensions: vec!["R".into(), "K".into()] },
+        Op::SetRules { cube: "Q".into(), rules: Some("['m2'] = N: 11;\n".into()) },
+        view("vm", "SELECT {[K].[K].[m1]} ON 0, {[R].[R].MEMBERS} ON 1 FROM [Q]"),
+        view("vc", calculated),
+    ])
+    .unwrap();
+    for r in ["a", "b"] {
+        db.write_cell("Q", &[ElementSpec::new(r), ElementSpec::new("m1")], CellValue::Number(5.0)).unwrap();
+    }
+    assert_eq!(run(&db, dir.path(), &prolog("make", "ViewCreate('Q', 'vn');")).status, Status::CompletedSuccessfully);
+    let check = |view: &str, zeroes: i32, rules: i32, want: &str| {
+        let mut p = prolog(
+            "x",
+            &format!(
+                "ViewExtractSkipZeroesSet('Q', '{view}', {zeroes});\nViewExtractSkipCalcsSet('Q', '{view}', 0);\nViewExtractSkipRuleValuesSet('Q', '{view}', {rules});"
+            ),
+        );
+        p.data_source = DataSource {
+            kind: concat!(name_prefix!(), "CubeView").into(),
+            properties: vec![
+                ("dataSourceNameForServer".into(), SourceValue::Text("Q".into())),
+                ("view".into(), SourceValue::Text(view.into())),
+            ],
+        };
+        p.variables = ["v1", "v2", "v3"]
+            .iter()
+            .zip(1..)
+            .map(|(name, position)| Variable {
+                name: (*name).into(),
+                kind: VarKind::String,
+                position,
+                start_byte: 0,
+                end_byte: 0,
+            })
+            .collect();
+        let file = format!("{view}{zeroes}{rules}.csv");
+        p.data = format!("AsciiOutput('{file}', v1, v2, v3);");
+        assert_eq!(run(&db, dir.path(), &p).status, Status::CompletedSuccessfully);
+        let text = std::fs::read_to_string(dir.path().join(&file)).unwrap();
+        let mut got: Vec<String> = text.lines().map(|l| l.replace('"', "")).collect();
+        got.sort();
+        assert_eq!(got.join(" | "), want, "{view} with zeroes {zeroes} and rules {rules}");
+    };
+    for (view, zeroes, rules, want) in [
+        ("vm", 0, 0, "m1,T,0 | m1,a,5 | m1,b,5"),
+        ("vm", 1, 0, "m1,a,5 | m1,b,5"),
+        // (Of the native view: its rule's cells, left out, are not looked at.)
+        ("vn", 1, 1, "a,m1,5 | b,m1,5"),
+        ("vc", 0, 0, "less,T,-5 | less,a,0 | less,b,0 | m1,T,0 | m1,a,5 | m1,b,5 | m2,T,0 | m2,a,11 | m2,b,11"),
+        ("vc", 0, 1, "less,T,-5 | less,a,0 | less,b,0 | m1,T,0 | m1,a,5 | m1,b,5 | m2,T,0"),
+        ("vc", 1, 1, "less,T,-5 | m1,a,5 | m1,b,5"),
+    ] {
+        check(view, zeroes, rules, want);
+    }
+    // (Where the rules tell a zero they give from an empty cell, it is a
+    // zero all the same.)
+    db.execute(vec![Op::SetRules { cube: "Q".into(), rules: Some("UNDEFVALS;\n['m2'] = N: 0;\n".into()) }]).unwrap();
+    check("vn", 1, 0, "a,m1,5 | b,m1,5");
+    check("vc", 1, 0, "less,T,-5 | m1,a,5 | m1,b,5");
+}
+
+/// A string stored at a consolidated coordinate has a setting of its own
+/// (`ViewExtractSkipConsolidatedStringsSet`), and an MDX view gives it to
+/// a process by the same settings as a native view does.
+#[test]
+fn a_string_at_a_total_follows_its_own_setting_in_both_kinds_of_view() {
+    use saltydb_core::view::{View, ViewKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("P", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let add = |d: &str, n: &str, t| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type: t,
+    };
+    db.execute(vec![
+        Op::CreateDimension { name: "R".into() },
+        add("R", "T", ElementType::Consolidated),
+        add("R", "a", ElementType::Numeric),
+        Op::AddEdge {
+            dimension: "R".into(),
+            hierarchy: String::new(),
+            parent: "T".into(),
+            child: "a".into(),
+            weight: 1.0,
+        },
+        Op::CreateDimension { name: "K".into() },
+        add("K", "note", ElementType::String),
+        add("K", "word", ElementType::String),
+        add("K", "units", ElementType::Numeric),
+        Op::CreateCube { name: "Q".into(), dimensions: vec!["R".into(), "K".into()] },
+        Op::CreateView {
+            cube: "Q".into(),
+            view: View {
+                name: "vm".into(),
+                kind: ViewKind::mdx("SELECT {[R].[R].[T], [R].[R].[a]} ON 0, {[K].[K].MEMBERS} ON 1 FROM [Q]"),
+            },
+        },
+    ])
+    .unwrap();
+    let at = |r: &str, k: &str| [ElementSpec::new(r), ElementSpec::new(k)];
+    db.write_cell("Q", &at("a", "units"), CellValue::Number(4.0)).unwrap();
+    db.write_cell("Q", &at("a", "note"), CellValue::String("leaf".into())).unwrap();
+    db.write_cell("Q", &at("T", "note"), CellValue::String("top".into())).unwrap();
+    assert_eq!(run(&db, dir.path(), &prolog("make", "ViewCreate('Q', 'vn');")).status, Status::CompletedSuccessfully);
+    for (zeroes, calcs, strings, want) in [
+        (1, 0, 0, "T,note,top | T,units,4 | a,note,leaf | a,units,4"),
+        (1, 0, 1, "T,units,4 | a,note,leaf | a,units,4"),
+        (1, 1, 0, "T,note,top | a,note,leaf | a,units,4"),
+        (1, 1, 1, "a,note,leaf | a,units,4"),
+        // (An empty string at a total goes with the totals.)
+        (0, 1, 0, "T,note,top | a,note,leaf | a,units,4 | a,word,"),
+    ] {
+        for view in ["vm", "vn"] {
+            let mut p = prolog(
+                "x",
+                &format!(
+                    "ViewExtractSkipZeroesSet('Q', '{view}', {zeroes});\nViewExtractSkipCalcsSet('Q', '{view}', {calcs});\nViewExtractSkipConsolidatedStringsSet('Q', '{view}', {strings});"
+                ),
+            );
+            p.data_source = DataSource {
+                kind: concat!(name_prefix!(), "CubeView").into(),
+                properties: vec![
+                    ("dataSourceNameForServer".into(), SourceValue::Text("Q".into())),
+                    ("view".into(), SourceValue::Text(view.into())),
+                ],
+            };
+            let var = |name: &str, position| Variable {
+                name: name.into(),
+                kind: VarKind::String,
+                position,
+                start_byte: 0,
+                end_byte: 0,
+            };
+            p.variables = vec![var("v1", 1), var("v2", 2), var("v3", 3)];
+            let file = format!("{view}{zeroes}{calcs}{strings}.csv");
+            p.data = format!("AsciiOutput('{file}', v1, v2, v3);");
+            let out = run(&db, dir.path(), &p);
+            assert_eq!(out.status, Status::CompletedSuccessfully);
+            let text = std::fs::read_to_string(dir.path().join(&file)).unwrap();
+            // (Which cells: the order is each kind's own.)
+            let mut got: Vec<String> = text.lines().map(|l| l.replace('"', "")).collect();
+            got.sort();
+            assert_eq!(got.join(" | "), want, "{view} with {zeroes}/{calcs} and strings {strings}");
+        }
+    }
+}
+
 /// Functions migrated processes use: the exit codes written as calls, a
 /// proportional spread from a consolidation, a hierarchy's sort order (no
 /// effect here), and a view source's value in `NValue`, `SValue` and

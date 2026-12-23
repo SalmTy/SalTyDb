@@ -105,6 +105,59 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     db.execute(vec![Op::DeleteChore { name: chore.name.clone() }])?;
                     Ok(Reply::no_content())
                 }
+                // How many tasks (`Tasks/$count`).
+                ("GET", 2) if call.count_only && is_tasks(&segs[1]) && segs[1].key.is_none() => {
+                    Ok(Reply::new(200, crate::rest::Body::Text(chore.tasks.len().to_string())))
+                }
+                // A task put after the others, one replaced, one taken out
+                // (the ones after it move up): the chore with its tasks so.
+                ("POST" | "PATCH" | "DELETE", 2) if is_tasks(&segs[1]) => {
+                    let mut tasks = chore.tasks.clone();
+                    let at = match (&segs[1].key, method) {
+                        (None, "POST") => None,
+                        (Some(Key::Single(step)), "PATCH" | "DELETE") => Some(
+                            step.parse::<usize>()
+                                .ok()
+                                .filter(|i| *i < tasks.len())
+                                .ok_or_else(|| Reply::from(Error::not_found("ChoreTask", step.clone())))?,
+                        ),
+                        _ => return Err(Reply::not_allowed(method)),
+                    };
+                    let given = match method {
+                        "DELETE" => None,
+                        _ => {
+                            let task = parse_body(body)?;
+                            let mut with = parse(&model, &json!({ "Tasks": [task] }), Some(&chore))?;
+                            with.tasks.pop()
+                        }
+                    };
+                    match (at, given) {
+                        (None, Some(task)) => tasks.push(task),
+                        (Some(i), Some(task)) => tasks[i] = task,
+                        (Some(i), None) => {
+                            tasks.remove(i);
+                        }
+                        (None, None) => {}
+                    }
+                    let step = at.unwrap_or(tasks.len().saturating_sub(1));
+                    let changed = Chore { tasks, ..(*chore).clone() };
+                    db.execute(vec![Op::SetChore { chore: changed.clone() }])?;
+                    match method {
+                        "DELETE" => Ok(Reply::no_content()),
+                        _ => {
+                            let mut out = render_task(
+                                &model,
+                                &changed.name,
+                                step,
+                                &changed.tasks[step],
+                                &QueryOptions::default(),
+                            )?;
+                            let entity = crate::rest::entity("Chores", &changed.name);
+                            prepend_context_map(&mut out, format!("{prefix}$metadata#{entity}/Tasks/$entity"));
+                            Ok(Reply::json(if method == "POST" { 201 } else { 200 }, Value::Object(out)))
+                        }
+                    }
+                }
                 ("GET", 2) if segs[1].name.eq_ignore_ascii_case("Tasks") => {
                     let entity = crate::rest::entity("Chores", &chore.name);
                     match &segs[1].key {
@@ -113,7 +166,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                                 .tasks
                                 .iter()
                                 .enumerate()
-                                .map(|(i, t)| render_task(&model, i, t, opts).map(Value::Object))
+                                .map(|(i, t)| render_task(&model, &chore.name, i, t, opts).map(Value::Object))
                                 .collect::<R<_>>()?;
                             let ctx = format!("{prefix}$metadata#{entity}/Tasks{}", context("ChoreTask", opts, 0));
                             Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })))
@@ -124,7 +177,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                                 .tasks
                                 .get(i)
                                 .ok_or_else(|| Reply::from(Error::not_found("ChoreTask", step.clone())))?;
-                            let mut out = render_task(&model, i, t, opts)?;
+                            let mut out = render_task(&model, &chore.name, i, t, opts)?;
                             let ctx =
                                 format!("{prefix}$metadata#{entity}/Tasks{}/$entity", context("ChoreTask", opts, 0));
                             prepend_context_map(&mut out, ctx);
@@ -185,6 +238,11 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         }
         _ => Err(Reply::not_allowed(method)),
     }
+}
+
+/// `Tasks` of a chore.
+fn is_tasks(seg: &Segment) -> bool {
+    seg.name.eq_ignore_ascii_case("Tasks")
 }
 
 /// Runs a chore as an administrator (startup chores).
@@ -309,9 +367,16 @@ fn context(t: &str, opts: &QueryOptions, depth: usize) -> String {
         items.extend(sel);
     }
     for e in &opts.expand {
-        let target = if e.property.eq_ignore_ascii_case("Tasks") { "ChoreTask" } else { "Process" };
+        let (target, name) = if e.property.eq_ignore_ascii_case("Tasks") || (e.property == "*" && t == "Chore") {
+            ("ChoreTask", "Tasks")
+        } else if e.property.eq_ignore_ascii_case("Chore") {
+            ("Chore", "Chore")
+        } else if e.property == "*" {
+            ("", "*")
+        } else {
+            ("Process", "Process")
+        };
         let inner = context(target, &e.options, depth + 1);
-        let name = if target == "ChoreTask" { "Tasks" } else { "Process" };
         items.push(match (inner.is_empty(), depth) {
             (true, _) => name.to_string(),
             (false, 0) => format!("{name}{inner}"),
@@ -340,12 +405,13 @@ fn render(model: &saltydb_core::Model, c: &Chore, opts: &QueryOptions) -> R<Map<
     out.extend(m);
     let mut out = select_props(out, opts.select.as_deref(), Some(crate::rest::entity("Chores", &c.name)));
     for e in &opts.expand {
-        if e.property.eq_ignore_ascii_case("Tasks") {
+        // (`*`: its one navigation property.)
+        if e.property == "*" || e.property.eq_ignore_ascii_case("Tasks") {
             let tasks = c
                 .tasks
                 .iter()
                 .enumerate()
-                .map(|(i, t)| render_task(model, i, t, &e.options).map(Value::Object))
+                .map(|(i, t)| render_task(model, &c.name, i, t, &e.options).map(Value::Object))
                 .collect::<R<Vec<_>>>()?;
             out.insert("Tasks".into(), Value::Array(tasks));
         } else {
@@ -355,7 +421,13 @@ fn render(model: &saltydb_core::Model, c: &Chore, opts: &QueryOptions) -> R<Map<
     Ok(out)
 }
 
-fn render_task(model: &saltydb_core::Model, step: usize, t: &ChoreTask, opts: &QueryOptions) -> R<Map<String, Value>> {
+fn render_task(
+    model: &saltydb_core::Model,
+    chore: &str,
+    step: usize,
+    t: &ChoreTask,
+    opts: &QueryOptions,
+) -> R<Map<String, Value>> {
     let mut params = t.parameters.clone();
     params.sort_by_key(|(n, _)| n.to_lowercase());
     let mut m = Map::new();
@@ -375,15 +447,33 @@ fn render_task(model: &saltydb_core::Model, step: usize, t: &ChoreTask, opts: &Q
         ),
     );
     let mut out = select_props(m, opts.select.as_deref(), None);
+    // A task's navigation properties: its process and the chore it is of
+    // (`*` is both; one named beside `*` is shown as it is named).
+    let process = |options: &QueryOptions| match model.process(&t.process) {
+        Ok(p) => Value::Object(crate::process::render_selected(p, options)),
+        Err(_) => Value::Null,
+    };
+    let of = |options: &QueryOptions| {
+        let mut m = Map::new();
+        m.insert("Name".into(), chore.into());
+        Value::Object(select_props(m, options.select.as_deref(), None))
+    };
+    let named = |name: &str| opts.expand.iter().any(|e| e.property.eq_ignore_ascii_case(name));
     for e in &opts.expand {
-        if !e.property.eq_ignore_ascii_case("Process") {
+        if e.property == "*" {
+            if !named("Process") {
+                out.insert("Process".into(), process(&e.options));
+            }
+            if !named("Chore") {
+                out.insert("Chore".into(), of(&e.options));
+            }
+        } else if e.property.eq_ignore_ascii_case("Process") {
+            out.insert("Process".into(), process(&e.options));
+        } else if e.property.eq_ignore_ascii_case("Chore") {
+            out.insert("Chore".into(), of(&e.options));
+        } else {
             return Err(bad_request(format!("'{}' is not a navigation property of type 'ChoreTask'", e.property)));
         }
-        let v = match model.process(&t.process) {
-            Ok(p) => Value::Object(crate::process::render_selected(p, &e.options)),
-            Err(_) => Value::Null,
-        };
-        out.insert("Process".into(), v);
     }
     Ok(out)
 }

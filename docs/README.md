@@ -1,8 +1,9 @@
 Catalog and shard logs, checkpoints, crash recovery, event log |
 | [design/sharding.md](design/sharding.md) | Sharding architecture: shards, NUMA placement, consensus, stages S1-S4 |# SalTyDB Documentation
 
-SalTyDB is an in-memory, multidimensional database written in Rust. Clients written for the
-TM1 OData v4 REST API talk to it as they are, and TM1 rules, MDX and processes run on it.
+SalTyDB is an in-memory, multidimensional database written in Rust. It serves the TM1
+OData v4 REST API, and TM1 rules, MDX and processes run on it. Which client programs were run
+with it, with what result, is in [clients.md](clients.md); a program not listed there was not run.
 
 | Document | Contents |
 | --- | --- |
@@ -19,6 +20,7 @@ TM1 OData v4 REST API talk to it as they are, and TM1 rules, MDX and processes r
 | [storage-and-recovery.md](storage-and-recovery.md) | Transaction log, checkpoints, crash recovery, event log |
 | [fault-reports.md](fault-reports.md) | Reports of panics, unclean ends, errors and stalls, kept on disk and sent by email or to a webhook |
 | [tm1-compatibility.md](tm1-compatibility.md) | Compatibility behaviors, error codes, deliberate deviations |
+| [clients.md](clients.md) | The client products SalTyDB was run with (TM1py, RushTI, bedrock, Arc), how, and what does not work |
 | [testing.md](testing.md) | Unit and engine tests, the REST blackbox suite, clusters, load and chaos tests |
 | [roadmap.md](roadmap.md) | What comes next |
 | [changelog.md](changelog.md) | What each milestone brought |

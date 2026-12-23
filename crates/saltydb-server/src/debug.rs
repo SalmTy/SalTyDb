@@ -70,7 +70,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         // (In the sandbox the request names, as an executed run: see
         // `process::run`.)
         let session = start(&database, svc, process, &v, db.sandbox())?;
-        return Ok(Reply::json(201, context_json(&session, &session.snapshot(), opts, prefix)));
+        return Ok(Reply::json(201, context_json(&session, &session.snapshot(), opts, prefix)?));
     }
     let sessions = &svc.debug_sessions;
     match (method, &segs[0].key, segs.len()) {
@@ -80,13 +80,13 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 .lock()
                 .iter()
                 .map(|s| {
-                    let mut v = context_json(s, &s.snapshot(), opts, prefix);
+                    let mut v = context_json(s, &s.snapshot(), opts, prefix)?;
                     if let Some(m) = v.as_object_mut() {
                         m.remove("@odata.context");
                     }
-                    v
+                    Ok(v)
                 })
-                .collect();
+                .collect::<R<_>>()?;
             Ok(Reply::json(
                 200,
                 json!({ "@odata.context": format!("{prefix}$metadata#ProcessDebugContexts"), "value": all }),
@@ -95,7 +95,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         (_, Some(Key::Single(id)), n) => {
             let s = sessions.get(id).ok_or_else(|| Reply::from(Error::not_found("ProcessDebugContext", id.clone())))?;
             match (method, n) {
-                ("GET", 1) => Ok(Reply::json(200, context_json(&s, &s.snapshot(), opts, prefix))),
+                ("GET", 1) => Ok(Reply::json(200, context_json(&s, &s.snapshot(), opts, prefix)?)),
                 ("DELETE", 1) => Err(bad_request("DELETE not supported on this resource!")),
                 ("POST", 2) if segs[1].name.contains('.') => {
                     let cmd = match crate::compat::unqualify(&segs[1].name).as_deref() {
@@ -112,7 +112,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                         }
                     };
                     let state = s.resume(cmd).ok_or_else(|| bad_request("The process is not paused."))?;
-                    Ok(Reply::json(201, context_json(&s, &state, opts, prefix)))
+                    Ok(Reply::json(201, context_json(&s, &state, opts, prefix)?))
                 }
                 (_, 2) if segs[1].name.eq_ignore_ascii_case("Breakpoints") => {
                     breakpoints(&s, method, &segs[1].key, body, prefix)
@@ -196,6 +196,38 @@ fn breakpoints(s: &Arc<DebugSession>, method: &str, key: &Option<Key>, body: &[u
         ("GET", None) => {
             let value: Vec<Value> = s.snapshot().breakpoints.iter().map(breakpoint_json).collect();
             Ok(Reply::json(200, json!({ "@odata.context": base, "value": value })))
+        }
+        // Several at once, as a list: all are added, or none (one that
+        // cannot be read, or an id taken or given twice).
+        ("POST", None) if body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') => {
+            let list = parse_body(body)?;
+            let given = list.as_array().map(Vec::as_slice).unwrap_or_default();
+            let parsed = given.iter().map(|v| parse_breakpoint(v, None)).collect::<R<Vec<Breakpoint>>>()?;
+            let mut taken: Vec<i32> = s.snapshot().breakpoints.iter().map(|b| b.id).collect();
+            for (v, b) in given.iter().zip(&parsed) {
+                if v.get("ID").is_some_and(|x| !x.is_null()) {
+                    if taken.contains(&b.id) {
+                        return Err(Reply::error(
+                            409,
+                            "278",
+                            format!(
+                                "A breakpoint with ID \"{}\" already exists. Failed to create breakpoint.",
+                                id_of(v)
+                            ),
+                        ));
+                    }
+                    taken.push(b.id);
+                }
+            }
+            let mut value = Vec::with_capacity(parsed.len());
+            for (v, b) in given.iter().zip(parsed) {
+                let added = match v.get("ID").is_some_and(|x| !x.is_null()) {
+                    true => s.add_breakpoint_as_given(b).ok_or_else(|| bad_request("The breakpoint was not added."))?,
+                    false => s.add_breakpoint(b),
+                };
+                value.push(breakpoint_json(&added));
+            }
+            Ok(Reply::json(201, json!({ "@odata.context": base, "value": value })))
         }
         ("POST", None) => {
             let v = parse_body(body)?;
@@ -381,7 +413,7 @@ fn context_url(opts: &QueryOptions, depth: usize) -> String {
     }
 }
 
-fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: &str) -> Value {
+fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: &str) -> R<Value> {
     let model_locks: Vec<Value> = if st.status == DebugStatus::Complete {
         Vec::new()
     } else {
@@ -419,7 +451,7 @@ fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: 
                 st.stack
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| {
+                    .map(|(i, f)| -> R<Value> {
                         let mut fm = Map::new();
                         fm.insert("ID".into(), (i + 1).to_string().into());
                         fm.insert("Procedure".into(), f.procedure.as_str().into());
@@ -435,26 +467,36 @@ fn context_json(s: &DebugSession, st: &DebugState, opts: &QueryOptions, prefix: 
                                 }
                                 p
                             } else {
-                                Value::Array(
-                                    f.variables
-                                        .iter()
-                                        .map(|(n, v)| {
-                                            json!({ "Name": n, "Value": match v {
+                                // (Filtered, ordered, paged and selected as
+                                // the expansion asks: a client reads one
+                                // variable by its name so.)
+                                let all = f
+                                    .variables
+                                    .iter()
+                                    .map(|(n, v)| {
+                                        let mut m = Map::new();
+                                        m.insert("Name".into(), n.as_str().into());
+                                        m.insert(
+                                            "Value".into(),
+                                            match v {
                                                 ParamValue::Number(x) => crate::rest::num(*x),
                                                 ParamValue::Text(t) => Value::String(t.clone()),
-                                            } })
-                                        })
-                                        .collect(),
-                                )
+                                            },
+                                        );
+                                        m
+                                    })
+                                    .collect();
+                                let asked = crate::process::query_json(all, fopts)?;
+                                Value::Array(asked.into_iter().map(Value::Object).collect())
                             };
                             fm.insert(fnav.into(), v);
                         }
-                        Value::Object(fm)
+                        Ok(Value::Object(fm))
                     })
-                    .collect(),
+                    .collect::<R<_>>()?,
             ),
         };
         m.insert(nav.into(), v);
     }
-    Value::Object(m)
+    Ok(Value::Object(m))
 }

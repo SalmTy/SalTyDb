@@ -59,7 +59,7 @@ fn private_objects_survive_restart_and_checkpoint() {
             Op::CreateCube { name: "K".into(), dimensions: vec!["R".into(), "M".into()] },
         ])
         .unwrap();
-        let view = View { name: "v".into(), kind: ViewKind::Mdx { mdx: "SELECT {[R].[R].[a]} ON 0 FROM [K]".into() } };
+        let view = View { name: "v".into(), kind: ViewKind::mdx("SELECT {[R].[R].[a]} ON 0 FROM [K]") };
         db.execute(vec![
             Op::CreatePrivateView { user: "u1".into(), cube: "K".into(), view },
             Op::CreatePrivateSubset {

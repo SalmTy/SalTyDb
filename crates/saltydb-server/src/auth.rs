@@ -43,8 +43,20 @@ impl Identity {
     }
 }
 
-/// Name of the session cookie.
+/// Name of the session cookie (with `Server.ReferenceClients`:
+/// [`crate::compat::REFERENCE_SESSION_COOKIE`]; see [`session_cookie`]).
 pub const SESSION_COOKIE: &str = "SalTyDBSessionToken";
+
+/// The name the session cookie is set and read under: the server's own, or,
+/// for clients written for the reference server (`Server.ReferenceClients`),
+/// the one they look for. One name at a time: the other is not read.
+pub fn session_cookie(reference_clients: bool) -> &'static str {
+    if reference_clients {
+        crate::compat::REFERENCE_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
 
 /// Claims of a session token.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -66,6 +78,8 @@ pub struct Sessions {
     timeout: Duration,
     /// How long a session lasts however busy (`Security.SessionMaxHours`).
     lifetime: Option<Duration>,
+    /// The name of the session cookie.
+    cookie: &'static str,
     next: std::sync::atomic::AtomicU64,
     encoding: jsonwebtoken::EncodingKey,
     decoding: jsonwebtoken::DecodingKey,
@@ -102,6 +116,10 @@ struct Open {
     /// opened, and at each request that sent them again
     /// (`Security.ReauthMinutes`).
     proved: HashMap<u64, Instant>,
+    /// What the client that opened a session called itself (see
+    /// `Sessions::name_client`); sessions whose client said nothing have
+    /// no entry.
+    context: HashMap<u64, String>,
     /// When idle sessions were last swept out.
     swept: Instant,
 }
@@ -166,6 +184,7 @@ impl Open {
         self.credential_sids.retain(|sid| map.contains_key(sid));
         self.read_at.retain(|sid, _| map.contains_key(sid));
         self.password_at.retain(|sid, _| map.contains_key(sid));
+        self.context.retain(|sid, _| map.contains_key(sid));
     }
 }
 
@@ -182,7 +201,12 @@ fn past(opened: &HashMap<u64, Instant>, sid: u64, lifetime: Option<Duration>, no
 pub struct SessionInfo {
     pub number: u64,
     pub user: String,
+    /// What the client that opened it called itself ("" when it did not).
+    pub context: String,
 }
+
+/// The most characters kept of what a client calls itself.
+const CONTEXT_MOST: usize = 256;
 
 impl Sessions {
     pub fn new(timeout_minutes: u64) -> Sessions {
@@ -196,6 +220,7 @@ impl Sessions {
                 credential_sids: std::collections::HashSet::new(),
                 read_at: HashMap::new(),
                 password_at: HashMap::new(),
+                context: HashMap::new(),
                 unconfirmed: std::collections::HashSet::new(),
                 opened: HashMap::new(),
                 proved: HashMap::new(),
@@ -203,10 +228,27 @@ impl Sessions {
             }),
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
             lifetime: None,
+            cookie: SESSION_COOKIE,
             next: std::sync::atomic::AtomicU64::new(1),
             encoding: jsonwebtoken::EncodingKey::from_secret(&key).expect("a key of 32 bytes"),
             decoding: jsonwebtoken::DecodingKey::from_secret(&key).expect("a key of 32 bytes"),
         }
+    }
+
+    /// Sessions whose cookie has the name [`session_cookie`] gives.
+    pub fn with_cookie(mut self, reference_clients: bool) -> Sessions {
+        self.cookie = session_cookie(reference_clients);
+        self
+    }
+
+    /// The name of the session cookie.
+    pub fn cookie(&self) -> &'static str {
+        self.cookie
+    }
+
+    /// The session id a request carries, if any.
+    pub fn id_of(&self, headers: &HeaderMap) -> Option<String> {
+        cookie(headers, self.cookie)
     }
 
     /// Sessions that last at most `hours` however busy (0: no limit).
@@ -382,10 +424,39 @@ impl Sessions {
     pub fn list(&self) -> Vec<SessionInfo> {
         let mut open = self.open.lock();
         open.sweep(self.timeout, self.lifetime, Instant::now(), true);
-        let mut out: Vec<SessionInfo> =
-            open.map.iter().map(|(n, (i, _))| SessionInfo { number: *n, user: i.user.clone() }).collect();
+        let mut out: Vec<SessionInfo> = open
+            .map
+            .iter()
+            .map(|(n, (i, _))| SessionInfo {
+                number: *n,
+                user: i.user.clone(),
+                context: open.context.get(n).cloned().unwrap_or_default(),
+            })
+            .collect();
         out.sort_by_key(|s| s.number);
         out
+    }
+
+    /// Keeps what the client that opened a session calls itself (the
+    /// header `compat::SESSION_CONTEXT_HEADER` of the request that opened
+    /// it): shown as the session's `Context`. Its first `CONTEXT_MOST`
+    /// characters, control characters left out; nothing is kept of an
+    /// empty one.
+    fn name_client(&self, token: &str, headers: &HeaderMap) {
+        let Some(text) = headers.get(crate::compat::SESSION_CONTEXT_HEADER).and_then(|v| v.to_str().ok()) else {
+            return;
+        };
+        let text: String = text.trim().chars().filter(|c| !c.is_control()).take(CONTEXT_MOST).collect();
+        let Some((sid, _)) = self.decode(token) else { return };
+        let mut open = self.open.lock();
+        if !text.is_empty() && open.map.contains_key(&sid) {
+            open.context.insert(sid, text);
+        }
+    }
+
+    /// What the client of the session with this number called itself.
+    pub fn context_of(&self, number: u64) -> String {
+        self.open.lock().context.get(&number).cloned().unwrap_or_default()
     }
 
     /// The public number of an open session's token.
@@ -446,6 +517,14 @@ impl Sessions {
     /// Whether a user has an active session (`IsActive`).
     pub fn is_active(&self, user: &str) -> bool {
         self.open.lock().map.values().any(|(i, _)| i.user.eq_ignore_ascii_case(user))
+    }
+
+    /// Ends the sessions of a user on this server, when the user is
+    /// deleted here. (They ended with their next request, and until then
+    /// counted for whoever had the name: a user made again under it was
+    /// shown as signed in, `IsActive`, from the moment they were made.)
+    pub fn close_user(&self, user: &str) {
+        self.open.lock().map.retain(|_, (i, _)| !i.user.eq_ignore_ascii_case(user));
     }
 }
 
@@ -959,11 +1038,6 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-/// The session id a request carries, if any.
-pub fn session_id(headers: &HeaderMap) -> Option<String> {
-    cookie(headers, SESSION_COOKIE)
-}
-
 /// Authenticates a request against a database.
 pub fn authenticate(
     db: &Arc<Database>,
@@ -978,7 +1052,7 @@ pub fn authenticate(
     }
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
     if auth.is_empty() {
-        if let Some(identity) = session_id(headers).and_then(|id| sessions.current(&id, db)) {
+        if let Some(identity) = sessions.id_of(headers).and_then(|id| sessions.current(&id, db)) {
             return Outcome::Allowed { identity, new_session: None };
         }
         return Outcome::Denied(unauthorized(cfg.mode));
@@ -1028,7 +1102,8 @@ pub fn authenticate(
     match identity {
         Some(identity) => {
             // Reuse the client's session when it is still valid.
-            let (new_session, opened) = match session_id(headers).and_then(|id| sessions.get(&id).map(|i| (id, i))) {
+            let (new_session, opened) = match sessions.id_of(headers).and_then(|id| sessions.get(&id).map(|i| (id, i)))
+            {
                 Some((id, existing)) if existing == identity => {
                     sessions.proved(&id);
                     (None, false)
@@ -1038,11 +1113,15 @@ pub fn authenticate(
                     // administrator's token acts as several users).
                     let key = format!("{}\n{}", token_hash(value), identity.user.to_lowercase());
                     let (token, opened) = sessions.for_credential(&key, &identity);
+                    if opened {
+                        sessions.name_client(&token, headers);
+                    }
                     (Some(token), opened)
                 }
                 _ => {
                     let token = sessions.create(identity.clone());
                     sessions.pin_password(&token, &db.model());
+                    sessions.name_client(&token, headers);
                     (Some(token), true)
                 }
             };

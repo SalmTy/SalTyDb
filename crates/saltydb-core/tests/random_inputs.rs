@@ -719,6 +719,10 @@ fn process_functions_given_arguments_at_their_edges() {
                     let n = (min + extra).min(tys.len());
                     args.extend(tys[..n].iter().map(|t| arg(Some(*t), &mut seed)));
                 }
+                ArgSpec::OptionalAnyFrom(tys, min, from) => {
+                    let n = (min + extra).min(tys.len());
+                    args.extend(tys[..n].iter().enumerate().map(|(i, t)| arg((i < from).then_some(*t), &mut seed)));
+                }
                 ArgSpec::Variadic(tys, rest) => {
                     args.extend(tys.iter().map(|t| arg(Some(*t), &mut seed)));
                     args.extend((0..extra).map(|_| arg(rest, &mut seed)));

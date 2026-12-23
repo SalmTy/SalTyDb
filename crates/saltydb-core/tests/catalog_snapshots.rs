@@ -47,7 +47,7 @@ fn user(name: &str) -> Op {
 }
 
 fn mdx_view(name: &str, cube: &str) -> View {
-    View { name: name.into(), kind: ViewKind::Mdx { mdx: format!("SELECT {{[R].[R].[a]}} ON 0 FROM [{cube}]") } }
+    View { name: name.into(), kind: ViewKind::mdx(format!("SELECT {{[R].[R].[a]}} ON 0 FROM [{cube}]")) }
 }
 
 fn subset(name: &str, elements: &[&str]) -> Op {

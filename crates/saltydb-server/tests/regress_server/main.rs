@@ -17,9 +17,14 @@ use serde_json::{json, Value};
 
 mod access;
 mod annotations;
+mod client_calls;
+mod client_calls_more;
+mod client_writes;
 mod databases;
 mod filters;
 mod model;
+mod process_library;
+mod reference_clients;
 mod requests;
 mod runs;
 mod sandboxes;

@@ -253,14 +253,36 @@ fn cube_of(body: &Map<String, Value>) -> Option<String> {
 }
 
 fn create(db: &mut dyn Backend, body: &[u8]) -> R<Annotation> {
-    let body = parse_body(body)?;
+    let annotation = made(&db.model(), parse_body(body)?)?;
+    db.execute(vec![Op::SetAnnotation { annotation: annotation.clone() }])?;
+    Ok(annotation)
+}
+
+/// Annotations posted as a list, as a client that makes several at once
+/// sends them: all are made, or none is. (A list was no payload.)
+fn create_all(db: &mut dyn Backend, items: Vec<Value>) -> R<Vec<Annotation>> {
     let model = db.model();
+    let mut all: Vec<Annotation> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(body) = item else { return Err(bad_request("Invalid JSON payload")) };
+        let mut annotation = made(&model, body)?;
+        while all.iter().any(|a| a.id == annotation.id) {
+            annotation.id = new_id(&model);
+        }
+        all.push(annotation);
+    }
+    db.execute(all.iter().map(|a| Op::SetAnnotation { annotation: a.clone() }).collect())?;
+    Ok(all)
+}
+
+/// The annotation a body asks for, as who asks may make it.
+fn made(model: &Model, body: Map<String, Value>) -> R<Annotation> {
     let p = principal();
     let one_per_dimension =
         "Dimensional context for element annotation can only contain one element for one dimension!";
     let cube_name = cube_of(&body).ok_or_else(|| failed(one_per_dimension))?;
     let cube = match model.cube(&cube_name) {
-        Ok(c) if p.cube_level(&model, c.name()).can_read() => c.clone(),
+        Ok(c) if p.cube_level(model, c.name()).can_read() => c.clone(),
         _ => return Err(failed(format!("User does not have access to cube {cube_name}!"))),
     };
     let dims = model.cube_dimensions(&cube)?;
@@ -284,7 +306,7 @@ fn create(db: &mut dyn Backend, body: &[u8]) -> R<Annotation> {
         let d = &dims[at];
         let h = d.hierarchy(hier).ok_or_else(missing)?;
         let e = d.lookup_in(h, member).map_err(|_| missing())?;
-        if !p.element_allows(&model, d.name(), e, saltydb_core::security::Level::Read) {
+        if !p.element_allows(model, d.name(), e, saltydb_core::security::Level::Read) {
             return Err(missing());
         }
         if coords[at].replace(e).is_some() {
@@ -297,7 +319,7 @@ fn create(db: &mut dyn Backend, body: &[u8]) -> R<Annotation> {
         .ok_or_else(|| failed("No element specified for at least one of the dimensions in the cube!"))?;
     // (Whether the user may read the cell: see `check_ops`.)
     let annotation = Annotation {
-        id: new_id(&model),
+        id: new_id(model),
         cube: cube.name().to_string(),
         coords,
         text: body.get("Text").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -307,7 +329,6 @@ fn create(db: &mut dyn Backend, body: &[u8]) -> R<Annotation> {
         updated_ms: None,
         extra: extra_properties(&body),
     };
-    db.execute(vec![Op::SetAnnotation { annotation: annotation.clone() }])?;
     Ok(annotation)
 }
 
@@ -380,6 +401,16 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 count_only,
             ),
             ("POST", None) => {
+                if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(body) {
+                    let all = create_all(db, items)?;
+                    let model = db.model();
+                    let mut values = Vec::with_capacity(all.len());
+                    for a in &all {
+                        values.push(Value::Object(render(&model, a, &QueryOptions::default())?));
+                    }
+                    let context = format!("{prefix}$metadata#Annotations");
+                    return Ok(Reply::json(201, json!({ "@odata.context": context, "value": values })));
+                }
                 let a = create(db, body)?;
                 let model = db.model();
                 let reply = entity(&model, &a, &QueryOptions::default(), prefix, 201)?;

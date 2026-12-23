@@ -64,7 +64,9 @@ fn written_beside(
         if_match: header("If-Match"),
         if_none_match: header("If-None-Match"),
         plain: false,
+        compact: false,
         unacceptable: false,
+        no_json: false,
     };
     Some((depends_on, group.and_then(Value::as_str).map(String::from), conditions))
 }

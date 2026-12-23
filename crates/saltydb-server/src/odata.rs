@@ -267,7 +267,9 @@ impl QueryOptions {
         }
         if let Some(c) = get("$count") {
             o.count = match c.trim() {
-                "true" => true,
+                // (Named alone, `...&$count`, it is asked for: clients
+                // written for the reference server send it so.)
+                "true" | "" => true,
                 "false" => false,
                 _ => return Err(bad("$count must be true or false")),
             };

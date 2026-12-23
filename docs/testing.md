@@ -232,7 +232,9 @@ engine. A one-line summary is printed (`cargo test -p saltydb-server --test blac
 
 ## Client MDX corpus
 
-`tests/blackbox/08_mdx_client.json` covers the MDX a reporting client generates: view grids (axes, crossjoin groups, `NON EMPTY`/`NonEmpty`, drills, sorts, query-scoped sets,
+`tests/blackbox/08_mdx_client.json` covers MDX of the forms a reporting client generates (the
+queries are made by a generator, not recorded from a client program, and no reporting client was
+run against SalTyDB): view grids (axes, crossjoin groups, `NON EMPTY`/`NonEmpty`, drills, sorts, query-scoped sets,
 `DIMENSION PROPERTIES`, paging), calculated-member operations (aggregation, statistics, ranks,
 differences, percentages, cube joins), subset editor and input select expressions, excel
 export and hand-written page MDX. `tools/mdx-client/generate.mjs` builds the scenario (a
@@ -245,9 +247,27 @@ In oracle scenarios errors compare by code, member unique names without caret pa
 step may carry `"knownGap": "<reason>"` for a documented difference (reported, and failing once
 it passes).
 
+## Client products
+
+The client programs SalTyDB was run with, the results and what does not work are in
+[clients.md](clients.md). Two things keep it true:
+
+* `node tools/clients/run.mjs` runs the clients themselves against a server it starts
+  ([tools/clients/README.md](../tools/clients/README.md)); `.github/workflows/clients.yml` does so
+  once a week and on demand, never on a push.
+* `tests/blackbox/53_scripting_*.json` to `79_scripting_default.json` replay what the clients sent,
+  in every run of the suite, on one node and on a cluster, with no client present: 27 scenarios,
+  5,990 steps (every change, every read of a shape not replayed before, and what the client read
+  after a change). A scenario with `"client": true` runs on a server with `Server.ReferenceClients` on
+  and the engine's own defaults, as the recorded server had; its steps name their `session` (the
+  first signs in, the later ones send its cookie alone). `tools/clients/replay.mjs` writes them
+  from two recordings of a suite and says what it left out and why; they are not blessed by hand.
+  Scenario `78` is no recording: it holds the request shapes a spreadsheet add-in is documented to
+  send, written by hand.
+
 ## Client REST scenario
 
-`tests/blackbox/34_client_rest.json` covers what a reporting client sends besides MDX text: the OData options they shape responses with, the compact
+`tests/blackbox/34_client_rest.json` covers requests of the forms a reporting client sends besides MDX text (made by a generator too; no such client was run): the OData options they shape responses with, the compact
 format, cellset pages and partitions, element sub-lists and parents, subsets and views as the
 client saves them, process runs with their error logs, cell traces, hierarchy editing actions,
 sandboxes, JSON batches and asynchronous requests, plus MDX shapes the MDX scenario leaves out

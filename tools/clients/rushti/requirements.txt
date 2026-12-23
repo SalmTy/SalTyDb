@@ -1,0 +1,29 @@
+# The Python packages of the RushTI client test, on top of those of the TM1py tests
+# (tools/clients/tm1py/requirements.txt, installed first): exact versions, each file by its
+# SHA-256. Resolved for Python 3.12 on Windows (x86-64) and Linux (x86-64, glibc) on 2026-12-22.
+# Installed from, hashes checked, on Windows; the Linux file's hash is the package index's and
+# has not been installed from yet.
+#
+#   <tools>/venv/Scripts/python -m pip install --require-hashes -r tools/clients/tm1py/requirements.txt
+#   <tools>/venv/Scripts/python -m pip install --require-hashes --no-deps -r tools/clients/rushti/requirements.txt
+#
+# --no-deps: on Linux keyring asks for a desktop's secret store (SecretStorage, jeepney and what
+# they pull), which RushTI does not need for a run whose password is in its configuration file.
+
+rushti==2.4.0 \
+    --hash=sha256:3a935da143203a7d9d11d652593f382e10b43536fb946f51727a3be4af37396f
+keyring==25.7.0 \
+    --hash=sha256:be4a0b195f149690c166e850609a477c532ddbfbaed96a404d4e43f8d5e2689f
+chardet==7.7.0 \
+    --hash=sha256:e3fa9ea40e766b26b10360edbb4742cfef9e52728b644b39aae7fa39e89df767 \
+    --hash=sha256:feb66c96264e3e6a9ff0c7318ce0028800b6c18ad07c8000d2404a108d1ef767
+jaraco.classes==3.4.0 \
+    --hash=sha256:f662826b6bed8cace05e7ff873ce0f9283b5c924470fe664fff1c2f00f581790
+jaraco.context==6.1.2 \
+    --hash=sha256:bf8150b79a2d5d91ae48629d8b427a8f7ba0e1097dd6202a9059f29a36379535
+jaraco.functools==4.6.0 \
+    --hash=sha256:99e3dc0060c5cbe8fcd1cdb36258e2a65ca40f1566b2033b12abb1bb44dd3c30
+more-itertools==11.2.1 \
+    --hash=sha256:35a7377edd1dd6608dcb2cdf534ded55ea32d49448875ad042cd3f879fb1ded0
+pywin32-ctypes==0.2.3 ; sys_platform == "win32" \
+    --hash=sha256:8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8

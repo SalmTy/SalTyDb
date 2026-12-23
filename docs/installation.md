@@ -161,8 +161,11 @@ cluster of three nodes, each with its own configuration (`tools/docker/node-*.js
 
 ## Afterwards
 
-* Clients talk to `http://<host>:<port>/api/v1` exactly as to a TM1 server's REST API
-  ([rest-api](rest-api.md), [tm1-compatibility](tm1-compatibility.md)); TM1 MDX, rules and
+* Clients send their requests to `http://<host>:<port>/api/v1`, the paths of the TM1 REST API
+  ([rest-api](rest-api.md); where the answers differ from TM1's is in
+  [tm1-compatibility](tm1-compatibility.md)). A client program written for TM1 may need
+  [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1) on; which programs were
+  run, and what does not work with each, is in [clients](clients.md). TM1 MDX, rules and
   processes run as they are.
 * Change the administrator's password after the first login (`Users('Admin')` PATCH with
   `Password`), and add users and groups ([security](security.md)).

@@ -6,6 +6,14 @@ use saltydb_core::name::names_equal;
 /// (Attribute values per language are not kept: a deliberate deviation.)
 const NO_LANGUAGES: &str = "Attribute values per language are not supported: nothing was written";
 
+/// Whether the optional argument after the attribute's name, of a function
+/// that writes an attribute, names a language. A number there, or after the
+/// language, names none: it is the reference server's flag (asking for an
+/// alias to be made unique), and the attribute is written as without it.
+fn names_a_language(last: Option<&Val>) -> bool {
+    matches!(last, Some(Val::Str(language)) if !language.trim().is_empty())
+}
+
 impl<'db> Run<'db, '_> {
     pub(super) fn call(&mut self, f: &mut Frame<'_>, func: Func, args: &[Expr]) -> Flow<Val> {
         let spec = functions::spec(func);
@@ -429,7 +437,8 @@ impl<'db> Run<'db, '_> {
             | Builtin::DimensionElementComponentAddDirect
             | Builtin::DimensionElementComponentDelete
             | Builtin::DimensionElementComponentDeleteDirect
-            | Builtin::DimensionDeleteAllElements => self.dimension_change(f, spec.op, "", &a[1..], &s(0)),
+            | Builtin::DimensionDeleteAllElements
+            | Builtin::DimensionDeleteElements => self.dimension_change(f, spec.op, "", &a[1..], &s(0)),
             Builtin::HierarchyElementInsert
             | Builtin::HierarchyElementInsertDirect
             | Builtin::HierarchyElementDelete
@@ -438,7 +447,8 @@ impl<'db> Run<'db, '_> {
             | Builtin::HierarchyElementComponentAddDirect
             | Builtin::HierarchyElementComponentDelete
             | Builtin::HierarchyElementComponentDeleteDirect
-            | Builtin::HierarchyDeleteAllElements => {
+            | Builtin::HierarchyDeleteAllElements
+            | Builtin::HierarchyDeleteElements => {
                 let hier = s(1);
                 self.dimension_change(f, spec.op, &hier, &a[2..], &s(0))
             }
@@ -504,7 +514,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::ElementAttrPutS | Builtin::ElementAttrPutN => {
                 let (value, dim, hier, elem, attr) = (&a[0], s(1), s(2), s(3), s(4));
-                if !s(5).trim().is_empty() {
+                if names_a_language(a.get(5)) {
                     return Err(Signal::Minor(NO_LANGUAGES.into()));
                 }
                 self.attr_put(f, value, &dim, &hier, &elem, &attr)
@@ -547,7 +557,7 @@ impl<'db> Run<'db, '_> {
                     // it is.)
                     None => {
                         let model = self.model();
-                        let opts = saltydb_core::mdx::MdxOptions::default();
+                        let opts = set_options(self.strict_names());
                         let set = saltydb_core::mdx::execute_set(&model, &mdx, opts, &saltydb_core::mdx::AllowAll);
                         let first = set.ok().and_then(|r| {
                             r.tuples.first().and_then(|t| t.first().map(|m| m.dimension.name().to_string()))
@@ -598,7 +608,8 @@ impl<'db> Run<'db, '_> {
                     Builtin::HierarchySubsetGetSize | Builtin::HierarchySubsetGetElementName
                 ));
                 let model = self.model();
-                let elements = subset_members_in(&model, &s(0), &hier, &s(1 + at)).map_err(Signal::Minor)?;
+                let elements =
+                    subset_members_in(&model, &s(0), &hier, &s(1 + at), self.strict_names()).map_err(Signal::Minor)?;
                 if matches!(spec.op, Builtin::SubsetGetSize | Builtin::HierarchySubsetGetSize) {
                     Ok(Val::Num(elements.len() as f64))
                 } else {
@@ -1034,12 +1045,18 @@ impl<'db> Run<'db, '_> {
                     }
                 })))
             }
-            // (The sort itself is set with the dimension's properties.)
+            // The sort is written to the dimension's properties, where its
+            // administrator sets it, and the dimension is put in that
+            // order with the procedure's other changes of dimensions. (The
+            // arguments were checked and nothing was done: the dimension
+            // stayed as it was until a property was set by hand and its
+            // structure changed.)
             Builtin::DimensionSortOrder | Builtin::HierarchySortOrder => {
                 let (hier, at) = by_hier(spec.op == Builtin::HierarchySortOrder);
                 let at = at + 1;
                 let model = self.meta(f);
-                hierarchy_of(&model, &s(0), &hier).map_err(|e| Signal::Minor(format!("{e}.")))?;
+                let (d, h) = hierarchy_of(&model, &s(0), &hier).map_err(|e| Signal::Minor(format!("{e}.")))?;
+                let (dimension, own) = (d.name().to_string(), names_equal(h.name(), d.name()));
                 let check = |i: usize, what: &str, names: &[&str]| match s(i) {
                     given if given.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(&given)) => Ok(()),
                     given => Err(Signal::Minor(format!("Invalid {what} \"{given}\"."))),
@@ -1049,7 +1066,55 @@ impl<'db> Run<'db, '_> {
                 check(at + 1, "component sort sense", &senses)?;
                 check(at + 2, "element sort type", &["ByInput", "ByName", "ByLevel", "ByHierarchy"])?;
                 check(at + 3, "element sort sense", &senses)?;
-                void
+                // (A dimension has one order: a hierarchy beside its own
+                // sets none.)
+                if !own {
+                    return void;
+                }
+                // Components' type and sense, then elements': an argument
+                // left empty keeps what the property holds.
+                let mut given: Vec<String> = (0..4).map(|i| s(at + i)).collect();
+                let mut cells = Vec::new();
+                let names = ["SORTCOMPONENTSTYPE", "SORTCOMPONENTSSENSE", "SORTELEMENTSTYPE", "SORTELEMENTSSENSE"];
+                if let Ok(properties) = model.cube(saltydb_core::security::DIMENSION_PROPERTIES) {
+                    for (value, name) in given.iter_mut().zip(names) {
+                        let Some(coords) = dimension_property_cell(&model, &dimension, name) else { continue };
+                        if value.is_empty() {
+                            if let Ok(CellValue::String(held)) = model.read_cell(properties, &coords) {
+                                *value = held.trim().to_string();
+                            }
+                        } else {
+                            cells.push(CellWrite { coords, value: CellValue::String(value.clone()) });
+                        }
+                    }
+                }
+                drop(model);
+                if !cells.is_empty() {
+                    self.tx
+                        .execute(vec![Op::WriteCells {
+                            cube: saltydb_core::security::DIMENSION_PROPERTIES.into(),
+                            cells,
+                        }])
+                        .map_err(|e| Signal::Minor(e.to_string()))?;
+                }
+                let descending = |sense: &str| sense.eq_ignore_ascii_case("Descending");
+                let sort = Op::SortDimension {
+                    dimension,
+                    elements: given[2].clone(),
+                    elements_descending: descending(&given[3]),
+                    components: given[0].clone(),
+                    components_descending: descending(&given[1]),
+                };
+                self.metadata(f, false, sort)
+            }
+            Builtin::Dnlev => {
+                // The number of levels of the dimension's hierarchy (or of
+                // the one named after a colon); none of one that is not there.
+                let model = self.meta(f);
+                Ok(Val::Num(match hierarchy_of(&model, &s(0), "") {
+                    Ok((d, h)) if !h.is_empty() => f64::from(d.levels(h).max() + 1),
+                    _ => 0.0,
+                }))
             }
             Builtin::Dimix
             | Builtin::Dimnm
@@ -1077,7 +1142,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::AttrPutS | Builtin::AttrPutN => {
                 let (value, dim, elem, attr) = (&a[0], s(1), s(2), s(3));
-                if !s(4).trim().is_empty() {
+                if names_a_language(a.get(4)) {
                     return Err(Signal::Minor(NO_LANGUAGES.into()));
                 }
                 self.attr_put(f, value, &dim, "", &elem, &attr)
@@ -1109,7 +1174,7 @@ impl<'db> Run<'db, '_> {
                 ));
                 let model = self.model();
                 let index = matches!(spec.op, Builtin::SubsetElementGetIndex | Builtin::HierarchySubsetElementGetIndex);
-                let members = match subset_members_in(&model, &s(0), &hier, &s(1 + at)) {
+                let members = match subset_members_in(&model, &s(0), &hier, &s(1 + at), self.strict_names()) {
                     Ok(members) => members,
                     // (Nothing is in what is not there.)
                     Err(_) if !index => return void,
@@ -1151,15 +1216,20 @@ impl<'db> Run<'db, '_> {
                 let model = self.model();
                 let (d, h) = hierarchy_of(&model, &s(0), &hier).map_err(Signal::Minor)?;
                 let existing = h.subset(&sub).ok_or_else(|| Signal::Minor(no_subset(&sub, d, h)))?.clone();
+                // (As a value it is 1 where it was done: an error ends the
+                // statement before it has one.)
                 if set == 0.0 && existing.expression.is_none() {
-                    return Ok(Val::Num(0.0));
+                    return Ok(Val::Num(1.0));
                 }
                 let (dimension, hierarchy) = (d.name().to_string(), h.name().to_string());
                 if set != 0.0 {
                     drop(model);
-                    return self.direct(f, vec![Op::SetSubsetAll { dimension, hierarchy, name: existing.name }]);
+                    return self
+                        .direct(f, vec![Op::SetSubsetAll { dimension, hierarchy, name: existing.name }])
+                        .map(|_| Val::Num(1.0));
                 }
-                let elements = subset_members_in(&model, &dimension, &hierarchy, &sub).map_err(Signal::Minor)?;
+                let elements = subset_members_in(&model, &dimension, &hierarchy, &sub, self.strict_names())
+                    .map_err(Signal::Minor)?;
                 let expression = None;
                 self.direct(
                     f,
@@ -1172,6 +1242,7 @@ impl<'db> Run<'db, '_> {
                         Op::CreateSubset { dimension, hierarchy, name: existing.name, expression, elements },
                     ],
                 )
+                .map(|_| Val::Num(1.0))
             }
             Builtin::ViewCreate
             | Builtin::ViewDestroy
@@ -1233,6 +1304,9 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::CubeAttrPutS | Builtin::CubeAttrPutN | Builtin::DimensionAttrPutS | Builtin::DimensionAttrPutN => {
                 let cubes = matches!(spec.op, Builtin::CubeAttrPutS | Builtin::CubeAttrPutN);
+                if names_a_language(a.get(3)) {
+                    return Err(Signal::Minor(NO_LANGUAGES.into()));
+                }
                 let model = self.model();
                 let coords = object_attribute_cell(&model, cubes, &s(1), &s(2))?;
                 let value = match &a[0] {
@@ -1335,7 +1409,8 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::ReturnSqlTableHandle => {
                 let model = self.data_model();
-                let records = source::open(&model, f.process, &f.vars, &f.program, self.env).map_err(Signal::Minor)?;
+                let records = source::open(&model, f.process, &f.vars, &f.program, self.env, self.strict_names())
+                    .map_err(Signal::Minor)?;
                 let mut vars: Vec<&crate::process::Variable> = f.process.variables.iter().collect();
                 vars.sort_by_key(|v| v.position);
                 let columns: Vec<String> = vars.iter().map(|v| v.name.clone()).collect();

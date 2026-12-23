@@ -3,6 +3,12 @@
 //! - `Configuration` and `Server`: which server this is and how it is
 //!   reached: its name, version, port, whether it speaks TLS, how users sign
 //!   in. Anyone signed in reads them (clients show which server they talk to).
+//!   `SalTyDBVersion` is the server's version, and so is `ProductVersion`
+//!   unless `Server.ReferenceClients` is set: it is then the level of the
+//!   reference server's REST API that this build is validated against, in
+//!   the reference server's form (its clients choose their requests by it).
+//!   `AdminHost` is empty (there is none), and `DataBaseDirectory`, the
+//!   database's data folder, is there for operations administrators only.
 //! - `StaticConfiguration`: the configuration file as the server read it at
 //!   start, shaped as the file is (`docs/configuration.md`): `Server`,
 //!   `Logging`, `Reporting`, `Cluster`, and this database's entry of
@@ -13,6 +19,10 @@
 //!   with the same shape changes the settings that can change while the
 //!   server runs (`Server.BatchParallelReads`), until it stops; any other
 //!   setting is named in the refusal, to be changed in the file.
+//!   It also holds the two facts clients ask for when they connect, under the
+//!   names they ask by (`Administration/DisableSandboxing`,
+//!   `Modelling/EnableNewHierarchyCreation`): not settings, what the server
+//!   does. Anyone signed in reads those two.
 //!
 //! The two configuration resources are for operations administrators: they
 //! show paths, addresses and limits.
@@ -36,14 +46,47 @@ pub fn handles(segs: &[Segment]) -> bool {
 /// Who the server is (`Configuration`, `Server`).
 fn identity(db: &dyn Backend, svc: &Services) -> Value {
     let mode = db.database().map_or(SecurityMode::Basic, |d| crate::config::security(d).mode);
-    json!({
+    let mut v = json!({
         "ServerName": svc.database,
-        "ProductVersion": env!("CARGO_PKG_VERSION"),
+        "ProductVersion": if svc.config.server.reference_clients { crate::compat::API_LEVEL } else { env!("CARGO_PKG_VERSION") },
+        "SalTyDBVersion": env!("CARGO_PKG_VERSION"),
         "HTTPPortNumber": svc.http_port,
         "UsingSSL": svc.secure,
         "SecurityMode": mode,
         "Clustered": svc.cluster.is_some(),
-    })
+        // (There is none: clients reach a database by its own address.)
+        "AdminHost": "",
+    });
+    // The database's folder, for those who may read the configuration (a
+    // path of the machine; anyone else is told of no such property).
+    if principal().can_operate() {
+        let folder = db.database().map(|d| d.config().storage.data_directory.to_string_lossy().into_owned());
+        v[DATA_FOLDER] = folder.unwrap_or_default().into();
+    }
+    v
+}
+
+/// The property of `Configuration` that says where the database's data is.
+const DATA_FOLDER: &str = "DataBaseDirectory";
+
+/// What clients ask at connect, under the names they ask by. Neither is a
+/// setting: sandboxes cannot be switched off, and a dimension takes further
+/// hierarchies without anything being switched on.
+const FACTS: [(&str, &str, bool); 2] =
+    [("Administration", "DisableSandboxing", false), ("Modelling", "EnableNewHierarchyCreation", true)];
+
+fn facts() -> Value {
+    let mut all = Map::new();
+    for (section, name, value) in FACTS {
+        all.insert(section.into(), json!({ name: value }));
+    }
+    Value::Object(all)
+}
+
+/// Whether a path below `ActiveConfiguration` is in one of the sections of
+/// `FACTS`.
+fn is_fact(path: &[Segment]) -> bool {
+    path.first().is_some_and(|s| FACTS.iter().any(|(section, ..)| section.eq_ignore_ascii_case(&s.name)))
 }
 
 /// The configuration as the file says it (`active`: with the values in
@@ -83,6 +126,11 @@ fn configuration(db: &dyn Backend, svc: &Services, active: bool) -> R<Value> {
         }
     }
     hide_secrets(&mut v);
+    if active {
+        if let (Some(v), Value::Object(facts)) = (v.as_object_mut(), facts()) {
+            v.extend(facts);
+        }
+    }
     Ok(v)
 }
 
@@ -123,6 +171,9 @@ fn change(db: &dyn Backend, svc: &Services, body: &[u8]) -> R<()> {
     };
     let mut readers = None;
     for (section, settings) in top {
+        if FACTS.iter().any(|(s, ..)| s.eq_ignore_ascii_case(section)) {
+            return Err(bad_request(format!("'{section}' is not a setting: it says what the server does")));
+        }
         let Some(settings) = settings.as_object().filter(|_| section == "Server") else {
             return Err(in_file(section));
         };
@@ -179,15 +230,16 @@ pub fn dispatch(db: &dyn Backend, call: &Call<'_>) -> R<Reply> {
             format!("This resource does not take {method} requests: the server is configured through its configuration file."),
         ));
     }
-    let all = match resource {
-        "Configuration" | "Server" => identity(db, svc),
-        "ActiveConfiguration" => configuration(db, svc, true)?,
-        _ => configuration(db, svc, false)?,
-    };
     // `.../$value`: a value's text.
     let (path, raw) = match segs.last() {
         Some(s) if segs.len() > 1 && s.name == "$value" => (&segs[1..segs.len() - 1], true),
         _ => (&segs[1..], false),
+    };
+    let all = match resource {
+        "Configuration" | "Server" => identity(db, svc),
+        "ActiveConfiguration" if is_fact(path) => facts(),
+        "ActiveConfiguration" => configuration(db, svc, true)?,
+        _ => configuration(db, svc, false)?,
     };
     if path.is_empty() {
         if raw {

@@ -112,7 +112,7 @@ impl<'db> Run<'db, '_> {
         // (A dynamic subset one element is put into or taken out of is a
         // list of those it had, as on the reference server.)
         if matches!(op, Builtin::SubsetElementInsert | Builtin::SubsetElementDelete) && expression.is_some() {
-            elements = subset_elements(&model, d, &sub);
+            elements = subset_elements(&model, d, &sub, self.strict_names());
             expression = None;
         }
         match op {
@@ -175,13 +175,13 @@ impl<'db> Run<'db, '_> {
                 if listed {
                     return Ok(Val::Num(0.0));
                 }
-                elements = subset_elements(&model, d, &sub);
+                elements = subset_elements(&model, d, &sub, self.strict_names());
                 expression = None;
             }
             _ => {
                 // (A set that cannot be worked out, or is of another
                 // dimension, stops the process; one of no members does not.)
-                let opts = saltydb_core::mdx::MdxOptions::default();
+                let opts = super::set_options(self.strict_names());
                 let right = match saltydb_core::mdx::execute_set(&model, &s(2), opts, &saltydb_core::mdx::AllowAll) {
                     Ok(set) => {
                         let first = set.tuples.first().and_then(|t| t.first().map(|m| m.dimension.name().to_string()));
@@ -552,6 +552,23 @@ impl<'db> Run<'db, '_> {
                     Op::DeleteEdge { dimension: d.name().to_string(), hierarchy: hname, parent: s(0), child: s(1) };
                 (direct, vec![op])
             }
+            // The elements a subset of the hierarchy lists (a dynamic one:
+            // those it gives now), deleted as each would be by name.
+            DimensionDeleteElements | HierarchyDeleteElements => {
+                let Some(sub) = h.subset(&s(0)) else {
+                    return minor(super::no_subset(&s(0), &d, h));
+                };
+                let ops = super::subset_elements(&model, &d, sub, self.strict_names())
+                    .into_iter()
+                    .filter_map(|name| d.try_lookup_in(h, &name))
+                    .map(|id| Op::DetachElement {
+                        dimension: d.name().to_string(),
+                        hierarchy: hname.clone(),
+                        name: d.element_name(id).to_string(),
+                    })
+                    .collect();
+                (false, ops)
+            }
             _ => {
                 let ops = h
                     .members()
@@ -744,7 +761,7 @@ impl<'db> Run<'db, '_> {
                 Val::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
                 v => std::borrow::Cow::Owned(v.text()),
             };
-            let id = d.default_hierarchy().and_then(|h| element_named(d, h, &ename)).or_else(|| d.other_leaf(&ename));
+            let id = element_of(d, &ename).or_else(|| d.other_leaf(&ename));
             coords.push(id.ok_or_else(|| self.bad_key(d, &ename))?);
         }
         Ok((cube, dims_rc, coords))
@@ -1042,7 +1059,7 @@ impl<'db> Run<'db, '_> {
                     )));
                 }
                 if !set {
-                    return create(self, f, ViewKind::Mdx { mdx: s(2) }, n(3) != 0.0);
+                    return create(self, f, ViewKind::mdx(s(2)), n(3) != 0.0);
                 }
                 save(self, f, ViewPatch { mdx: Some(s(2)), ..ViewPatch::default() })
             }
@@ -1076,12 +1093,9 @@ impl<'db> Run<'db, '_> {
             | Builtin::ViewExtractSkipCalcsSet
             | Builtin::ViewExtractSkipRuleValuesSet
             | Builtin::ViewExtractSkipConsolidatedStringsSet => {
+                // (Kept with an MDX view as with a native one.)
                 if existing.is_none() {
                     return Err(missing());
-                }
-                // (An MDX view gives its cellset: the settings do not apply.)
-                if native(&existing).is_none() {
-                    return Ok(Val::Num(0.0));
                 }
                 let on = Some(n(2) != 0.0);
                 let mut patch = ViewPatch::default();
@@ -1126,7 +1140,7 @@ impl<'db> Run<'db, '_> {
                     Builtin::ViewRowDimensionSet => (AxisPlace::Rows(place(n(3))), None),
                     Builtin::ViewTitleDimensionSet => (AxisPlace::Titles(TitleElement::Kept), None),
                     Builtin::ViewTitleElementSet => {
-                        let members = axis_members(&model, entry);
+                        let members = axis_members(&model, entry, self.strict_names());
                         let selected = members.get(place(n(3))).cloned();
                         (AxisPlace::Titles(TitleElement::Set(selected)), None)
                     }
@@ -1148,7 +1162,7 @@ impl<'db> Run<'db, '_> {
         let model = self.data_model();
         let cube = &model.cube(cube.name()).map_err(|e| Signal::Minor(e.to_string()))?.clone();
         let query = match model.view(cube, view).map(|v| v.kind.clone()) {
-            Ok(saltydb_core::view::ViewKind::Mdx { mdx }) => Some(mdx),
+            Ok(saltydb_core::view::ViewKind::Mdx { mdx, .. }) => Some(mdx),
             _ => None,
         };
         // (Not in a sandbox, nor with old values logged, a lock anywhere,
@@ -1158,7 +1172,7 @@ impl<'db> Run<'db, '_> {
             && self.working().is_none()
             && !self.tx.database().config().engine.log_old_values
             && !model.has_locks()
-            && source::native_view_covers_entire_unruled_cube(&model, cube, view);
+            && source::native_view_covers_entire_unruled_cube(&model, cube, view, self.strict_names());
         if whole {
             let name = cube.name().to_string();
             drop(model);
@@ -1172,7 +1186,11 @@ impl<'db> Run<'db, '_> {
         };
         let cells: Box<dyn Iterator<Item = (Vec<ElementId>, CellValue)>> = match query {
             Some(mdx) => Box::new(source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?.into_iter()),
-            None => Box::new(source::view_cells(&model, cube, view, Some(extract)).map_err(Signal::Minor)?.into_iter()),
+            None => Box::new(
+                source::view_cells(&model, cube, view, Some(extract), self.strict_names())
+                    .map_err(Signal::Minor)?
+                    .into_iter(),
+            ),
         };
         let writes: Vec<CellWrite> = cells
             .map(|(coords, v)| CellWrite {

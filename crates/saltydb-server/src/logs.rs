@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use saltydb_core::CellValue;
 
-use crate::odata::{QueryOptions, Segment};
+use crate::odata::{Key, QueryOptions, Segment};
 use crate::rest::{bad_request, principal, Backend, Call, Reply, R};
 
 /// Where the server writes its event log, and how its levels change: set
@@ -111,12 +111,40 @@ fn tracing_level(name: &str) -> Option<&'static str> {
     })
 }
 
+/// The level a change of a logger names: by its name, or by its number in
+/// the list of levels as clients of the reference server hold it (0 Fatal,
+/// 1 Error, 2 Warning, 3 Info, 4 Debug, 6 Off; 5, "unknown", is no level to
+/// set), as clients that send an enumeration's value do.
+fn level_sent(v: &Value) -> R<&'static str> {
+    let level = match v.get("Level") {
+        Some(Value::String(name)) => tracing_level(name),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => tracing_level("fatal"),
+            Some(1) => tracing_level("error"),
+            Some(2) => tracing_level("warning"),
+            Some(3) => tracing_level("info"),
+            Some(4) => tracing_level("debug"),
+            Some(6) => tracing_level("off"),
+            _ => None,
+        },
+        _ => None,
+    };
+    level.ok_or_else(|| bad_request("'Level' must be Off, Fatal, Error, Warning, Info or Debug"))
+}
+
 /// Whether a path is a log resource (handled here).
 pub fn handles(segs: &[Segment]) -> bool {
     segs.first().is_some_and(|s| {
         ["transactionlogentries", "auditlogentries", "messagelogentries", "loggers"]
             .contains(&s.name.to_ascii_lowercase().as_str())
+            || is_message_log_function(s)
     })
+}
+
+/// `MessageLog()`: the event log's entries asked for as a function, as
+/// clients of the reference server do; answered as `MessageLogEntries` is.
+fn is_message_log_function(s: &Segment) -> bool {
+    s.name.eq_ignore_ascii_case("MessageLog") && matches!(&s.key, Some(Key::Named(args)) if args.is_empty())
 }
 
 /// Whether the caller runs the whole server: an operator of its default
@@ -143,7 +171,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 "The loggers are the server's: they are set by an operations administrator of its default database.",
             ));
         }
-        return loggers(method, segs, body, prefix);
+        return loggers(method, segs, body, prefix, opts);
     }
     if method != "GET" || segs.len() != 1 {
         return Err(Reply::not_allowed(method));
@@ -172,7 +200,8 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             message_entries(|v| entry_is_for_database(v, &svc.database), |m| gather.offer(m));
         }
     }
-    gather.finish(&format!("{prefix}$metadata#{}", segs[0].name), |_| unreachable!("no bound"))
+    let set = if is_message_log_function(&segs[0]) { "MessageLogEntries" } else { segs[0].name.as_str() };
+    gather.finish(&format!("{prefix}$metadata#{set}"), |_| unreachable!("no bound"))
 }
 
 /// Log entries as they are read: `$filter` is applied to each, and only
@@ -524,11 +553,16 @@ fn logger_json(name: &str) -> Value {
     json!({ "Name": name, "Level": level_name(level) })
 }
 
-fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply> {
+fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str, opts: &QueryOptions) -> R<Reply> {
     match (method, segs) {
         ("GET", [s]) if s.key.is_none() => {
-            let value: Vec<Value> =
-                LOGGERS.iter().chain(SWITCHES.iter().map(|(n, _)| n)).map(|n| logger_json(n)).collect();
+            let all: Vec<Map<String, Value>> = LOGGERS
+                .iter()
+                .chain(SWITCHES.iter().map(|(n, _)| n))
+                .filter_map(|n| logger_json(n).as_object().cloned())
+                .collect();
+            // (Filtered, ordered, paged and selected as any listing.)
+            let value: Vec<Value> = crate::process::query_json(all, opts)?.into_iter().map(Value::Object).collect();
             Ok(Reply::json(200, json!({ "@odata.context": format!("{prefix}$metadata#Loggers"), "value": value })))
         }
         ("GET", [s]) => {
@@ -544,12 +578,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
         }
         ("PATCH", [s]) if switch_of(s.key_text().unwrap_or_default()).is_some() => {
             let (_, switch) = switch_of(s.key_text().unwrap_or_default()).expect("matched above");
-            let v = crate::rest::parse_body(body)?;
-            let level = v
-                .get("Level")
-                .and_then(Value::as_str)
-                .and_then(tracing_level)
-                .ok_or_else(|| bad_request("'Level' must be Off, Fatal, Error, Warning, Info or Debug"))?;
+            let level = level_sent(&crate::rest::parse_body(body)?)?;
             saltydb_core::diagnostics::set(switch, level == "debug" || level == "trace");
             // (Its lines reach the event log whatever its other levels.)
             if let Some(log) = EVENT_LOG.get() {
@@ -564,12 +593,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
                 .iter()
                 .find(|n| n.eq_ignore_ascii_case(name))
                 .ok_or_else(|| Reply::error(404, "278", format!("Logger '{name}' does not exist.")))?;
-            let v = crate::rest::parse_body(body)?;
-            let level = v
-                .get("Level")
-                .and_then(Value::as_str)
-                .and_then(tracing_level)
-                .ok_or_else(|| bad_request("'Level' must be Off, Fatal, Error, Warning, Info or Debug"))?;
+            let level = level_sent(&crate::rest::parse_body(body)?)?;
             let log = EVENT_LOG.get().ok_or_else(|| bad_request("the event log is not running"))?;
             let filter = {
                 let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
@@ -815,6 +839,25 @@ fn replace_text(text: &str, name: &str, stand_in: &str) -> Option<String> {
 #[cfg(test)]
 mod message_tests {
     use super::*;
+
+    /// A logger's level is named, or given by its number in the list
+    /// clients of the reference server hold (0 Fatal ... 4 Debug, 6 Off);
+    /// 5 ("unknown") and anything else is refused.
+    #[test]
+    fn a_level_is_sent_by_name_or_by_number() {
+        let sent = |v: Value| level_sent(&json!({ "Level": v })).ok();
+        assert_eq!(sent(json!("Debug")), Some("debug"));
+        assert_eq!(sent(json!("WARNING")), Some("warn"));
+        let by_number: Vec<Option<&str>> = (0..=7).map(|n| sent(json!(n))).collect();
+        assert_eq!(
+            by_number,
+            [Some("error"), Some("error"), Some("warn"), Some("info"), Some("debug"), None, Some("off"), None]
+        );
+        for bad in [json!(-1), json!(4.5), json!(true), json!(null), json!("Loud"), json!([4])] {
+            assert!(sent(bad.clone()).is_none(), "{bad}");
+        }
+        assert!(level_sent(&json!({})).is_err());
+    }
 
     /// The tests that take `REWRITING`, one at a time (one that prunes
     /// waits for none of them).

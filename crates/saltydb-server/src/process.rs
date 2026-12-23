@@ -1,5 +1,5 @@
 //! Process resources: `Processes`, their execution and compile actions,
-//! unbound `ExecuteProcessWithReturn` / `CompileProcess`, and the process
+//! unbound `ExecuteProcess` / `ExecuteProcessWithReturn` / `CompileProcess`, and the process
 //! error logs (`ErrorLogFiles`, `Processes('p')/ErrorLogs`).
 
 use std::collections::VecDeque;
@@ -150,7 +150,7 @@ impl ErrorLogs {
 /// Whether a path addresses process resources (handled here).
 pub fn handles(segs: &[Segment]) -> bool {
     segs.first().is_some_and(|s| {
-        ["processes", "errorlogfiles", "executeprocesswithreturn", "compileprocess"]
+        ["processes", "errorlogfiles", "executeprocess", "executeprocesswithreturn", "compileprocess"]
             .contains(&s.name.to_ascii_lowercase().as_str())
     })
 }
@@ -197,7 +197,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             }
             let p = model.process(name).map_err(Reply::from)?.clone();
             let changing =
-                matches!(method, "PATCH" | "DELETE") || (n == 2 && segs[1].name.eq_ignore_ascii_case("ErrorLogs"));
+                matches!(method, "PATCH" | "DELETE") || (n >= 2 && segs[1].name.eq_ignore_ascii_case("ErrorLogs"));
             if changing {
                 require_admin_code(if method == "PATCH" { Denial::NoWrite } else { Denial::NoAdmin })?;
             }
@@ -248,14 +248,31 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     db.execute(vec![Op::DeleteProcess { name: p.name.clone() }])?;
                     Ok(Reply::no_content())
                 }
-                ("GET", 2) if segs[1].name.eq_ignore_ascii_case("ErrorLogs") => {
-                    let value: Vec<Value> = svc
+                // One of its error logs by the time it has in the listing:
+                // `ErrorLogs('<timestamp>')/Content` is its text.
+                ("GET", 3)
+                    if segs[1].name.eq_ignore_ascii_case("ErrorLogs")
+                        && segs[1].key.is_some()
+                        && segs[2].name.eq_ignore_ascii_case("Content") =>
+                {
+                    let stamp = segs[1].key_text().unwrap_or_default();
+                    let logs = svc.error_logs.all();
+                    let log = logs
+                        .iter()
+                        .rev()
+                        .find(|f| f.process.eq_ignore_ascii_case(&p.name) && f.timestamp == stamp)
+                        .ok_or_else(|| Reply::from(Error::not_found("ProcessErrorLog", stamp.to_string())))?;
+                    Ok(Reply::new(200, Body::Text(log.content.clone())))
+                }
+                ("GET", 2) if segs[1].name.eq_ignore_ascii_case("ErrorLogs") && segs[1].key.is_none() => {
+                    let all: Vec<Map<String, Value>> = svc
                         .error_logs
                         .all()
                         .iter()
                         .filter(|f| f.process.eq_ignore_ascii_case(&p.name))
-                        .map(|f| json!({ "Timestamp": f.timestamp }))
+                        .filter_map(|f| json!({ "Timestamp": f.timestamp }).as_object().cloned())
                         .collect();
+                    let value: Vec<Value> = query(all, opts)?.into_iter().map(Value::Object).collect();
                     let ctx = format!("{prefix}$metadata#{}/ErrorLogs", crate::rest::entity("Processes", &p.name));
                     Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })))
                 }
@@ -292,6 +309,19 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let p = parse_unbound(def)?;
             let outcome = run(db, svc, &p, &v)?;
             Ok(result_reply(prefix, svc, &outcome, opts))
+        }
+        // (The same run answered as `Execute` answers one that is kept:
+        // nothing, or the error of a run that was aborted or rolled back.)
+        ("executeprocess", "POST", None, 1) => {
+            require_admin()?;
+            let v = parse_body(body)?;
+            let def = v.get("Process").ok_or_else(|| bad_request("'Process' is required"))?;
+            let p = parse_unbound(def)?;
+            let outcome = run(db, svc, &p, &v)?;
+            if let Some(log) = &outcome.log {
+                svc.error_logs.add(log);
+            }
+            execute_reply(&outcome)
         }
         ("compileprocess", "POST", None, 1) => {
             require_admin()?;
@@ -424,7 +454,8 @@ fn result_reply(prefix: &str, svc: &Services, outcome: &ti::Outcome, opts: &Quer
         format!("{prefix}$metadata#{}", crate::compat::type_name("ProcessExecuteResult")).into(),
     );
     out.insert("ProcessExecuteStatusCode".into(), outcome.status.as_str().into());
-    let expanded = opts.expand.iter().any(|e| e.property.eq_ignore_ascii_case("ErrorLogFile"));
+    // (`$expand=*` is every navigation property: the log's file is the one there is.)
+    let expanded = opts.expand.iter().any(|e| e.property == "*" || e.property.eq_ignore_ascii_case("ErrorLogFile"));
     match &outcome.log {
         Some(log) => {
             let name = svc.error_logs.add(log);
@@ -732,6 +763,12 @@ fn patch_of(v: &Value, updated: &Process) -> ti::ProcessPatch {
 /// An unbound process definition (`ExecuteProcessWithReturn`); its name may
 /// be empty.
 fn parse_unbound(v: &Value) -> R<Process> {
+    // (A variable that does not say which field of the source it is: the
+    // reference server refuses the process.)
+    let unplaced = |v: &Value| v.get("Position").is_none_or(Value::is_null);
+    if v.get("Variables").and_then(Value::as_array).is_some_and(|all| all.iter().any(unplaced)) {
+        return Err(Reply::error(400, "114", "A variable of the process has no 'Position'."));
+    }
     let mut with_name = v.clone();
     if let Some(m) = with_name.as_object_mut() {
         if m.get("Name").and_then(Value::as_str).is_none_or(str::is_empty) {
@@ -827,6 +864,17 @@ impl<'a> Target for JsonTarget<'a> {
         let map: &'a Map<String, Value> = self.0;
         match map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))?.1 {
             Value::Array(items) => items.iter().map(|v| v.as_object().map(JsonTarget)).collect(),
+            _ => None,
+        }
+    }
+
+    /// The entries of a list of plain values (the element names of a
+    /// change in the log).
+    fn values(&self, name: &str) -> Option<Vec<crate::filter::Val>> {
+        match self.0.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))?.1 {
+            Value::Array(items) if items.iter().all(|v| !v.is_object() && !v.is_array()) => {
+                Some(items.iter().map(crate::filter::Val::from_json).collect())
+            }
             _ => None,
         }
     }

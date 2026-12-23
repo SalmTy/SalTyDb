@@ -146,7 +146,8 @@ fn async_results_as_json() {
         assert!(a.json().get("@odata.etag").is_none(), "{accept}");
         assert!(a.etag.is_none(), "{accept}");
     }
-    // A failed request keeps its status.
+    // A failed request is fetched with 200 too, its error the body (its
+    // status is in the header `AsyncResult`: see the adversarial tests).
     let failed = send(&base, "GET", "Dimensions('Nope')", &[("Prefer", "respond-async")], Value::Null);
     let location = failed.location.expect("location");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -164,7 +165,8 @@ fn async_results_as_json() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(a.status, 404);
+    assert_eq!(a.status, 200);
+    assert_eq!(a.json()["error"]["code"], "278", "{}", a.text);
     assert!(a.json()["error"]["message"].is_string());
 }
 
@@ -645,20 +647,31 @@ fn configuration_resources() {
     assert_eq!(s, 200);
     assert_eq!(v["@odata.context"], json!("$metadata#Configuration"));
     assert_eq!(v["ServerName"], json!("db"));
-    assert_eq!(v["ProductVersion"], json!(env!("CARGO_PKG_VERSION")));
+    // The server's own version, under both names (what `ProductVersion`
+    // reads with `Server.ReferenceClients`: `regress_server`).
+    let level = env!("CARGO_PKG_VERSION");
+    assert_eq!(v["ProductVersion"], json!(level));
+    assert_eq!(v["SalTyDBVersion"], json!(env!("CARGO_PKG_VERSION")));
     assert_eq!(v["SecurityMode"], json!("None"));
     // Only what the server is: none of another product's placeholders.
     assert!(v.get("DisableSandboxing").is_none() && v.get("ServerCAMURI").is_none(), "{v}");
     let (_, v) = call(&base, "GET", "Configuration?$select=ServerName,ProductVersion", Value::Null);
     assert_eq!(
         v,
-        json!({ "@odata.context": "$metadata#Configuration(ServerName,ProductVersion)", "ServerName": "db", "ProductVersion": env!("CARGO_PKG_VERSION") })
+        json!({ "@odata.context": "$metadata#Configuration(ServerName,ProductVersion)", "ServerName": "db", "ProductVersion": level })
     );
     let (s, v) = call(&base, "GET", "Configuration/ProductVersion", Value::Null);
-    assert_eq!((s, &v["value"]), (200, &json!(env!("CARGO_PKG_VERSION"))));
+    assert_eq!((s, &v["value"]), (200, &json!(level)));
     assert_eq!(v["@odata.context"], json!("../$metadata#Configuration/ProductVersion"));
     let a = send(&base, "GET", "Configuration/ProductVersion/$value", &[], Value::Null);
+    assert_eq!((a.status, a.text.as_str()), (200, level));
+    let a = send(&base, "GET", "Configuration/SalTyDBVersion/$value", &[], Value::Null);
     assert_eq!((a.status, a.text.as_str()), (200, env!("CARGO_PKG_VERSION")));
+    let (s, v) = call(&base, "GET", "Server", Value::Null);
+    assert_eq!(
+        (s, &v["ProductVersion"], &v["SalTyDBVersion"]),
+        (200, &json!(level), &json!(env!("CARGO_PKG_VERSION")))
+    );
     let (s, v) = call(&base, "GET", "Server", Value::Null);
     assert_eq!((s, &v["ServerName"], &v["UsingSSL"]), (200, &json!("db"), &json!(false)));
     // The configuration file's sections, this database's entry as `Database`.
@@ -673,6 +686,28 @@ fn configuration_resources() {
     assert_eq!(v["@odata.context"], json!("../../../$metadata#StaticConfiguration/Database/Storage/SyncMode"));
     let (s, v) = call(&base, "GET", "ActiveConfiguration?$select=Database", Value::Null);
     assert_eq!((s, v.get("Server")), (200, None), "{v}");
+    // What clients ask at connect, by the names they ask by: sandboxes are
+    // not switched off, further hierarchies need nothing switched on.
+    let (s, v) = call(&base, "GET", "ActiveConfiguration/Administration/DisableSandboxing", Value::Null);
+    assert_eq!((s, &v["value"]), (200, &json!(false)), "{v}");
+    assert_eq!(v["@odata.context"], json!("../../$metadata#ActiveConfiguration/Administration/DisableSandboxing"));
+    let (s, v) = call(&base, "GET", "ActiveConfiguration/Modelling/EnableNewHierarchyCreation", Value::Null);
+    assert_eq!((s, &v["value"]), (200, &json!(true)), "{v}");
+    let (s, v) = call(&base, "GET", "ActiveConfiguration", Value::Null);
+    assert_eq!(s, 200);
+    assert_eq!(v["Administration"], json!({ "DisableSandboxing": false }), "{v}");
+    assert_eq!(v["Modelling"], json!({ "EnableNewHierarchyCreation": true }), "{v}");
+    let (s, v) = call(&base, "GET", "ActiveConfiguration/Administration/Nope", Value::Null);
+    assert_eq!(s, 404, "{v}");
+    // They are in the running server's configuration only (the file has no such section), and are not settings.
+    let (s, v) = call(&base, "GET", "StaticConfiguration", Value::Null);
+    assert_eq!((s, v.get("Administration"), v.get("Modelling")), (200, None, None), "{v}");
+    let (s, v) =
+        call(&base, "PATCH", "ActiveConfiguration", json!({ "Administration": { "DisableSandboxing": true } }));
+    assert_eq!(s, 400, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("is not a setting"), "{v}");
+    let (_, v) = call(&base, "GET", "ActiveConfiguration/Administration/DisableSandboxing", Value::Null);
+    assert_eq!(v["value"], json!(false));
     // Unknown settings and changes are refused.
     let (s, _) = call(&base, "GET", "Server?$select=Nope", Value::Null);
     assert_eq!(s, 400);

@@ -43,6 +43,32 @@ fn a_session_of_a_user_deleted_and_made_again_ends() {
     assert_eq!(groups_of(&s, &[("Cookie", &fresh)]), ["ADMIN"]);
 }
 
+/// A user made again under the name of one deleted is not shown as signed
+/// in (`IsActive`) by the session the deleted user left: the sessions of a
+/// user end where the user is deleted, and are listed no longer. (They
+/// ended with their next request, and the new user read as active from
+/// the moment they were made.) Signed in themselves, they are.
+#[test]
+fn a_user_made_again_is_not_active_by_the_session_of_the_one_deleted() {
+    let s = model();
+    let active = || s.ok(D, "GET", "Users('u')?$select=IsActive", Value::Null)["IsActive"].clone();
+    assert_eq!(active(), json!(false));
+    let cookie = s.sign_in(D, "u", "pw");
+    assert_eq!(active(), json!(true));
+    s.ok(D, "DELETE", "Users('u')", Value::Null);
+    s.user(D, "u", &["G"]);
+    assert_eq!(active(), json!(false), "active by the session of the deleted u");
+    let listed = s.ok(D, "GET", "Users?$select=Name&$filter=IsActive eq true", Value::Null);
+    assert!(!names(&listed).contains(&"u".to_string()), "{listed}");
+    let sessions = s.ok(D, "GET", "Sessions?$expand=User($select=Name)", Value::Null);
+    assert!(!sessions.to_string().contains("\"u\""), "the deleted u's session is listed: {sessions}");
+    let fresh = s.sign_in(D, "u", "pw");
+    assert_eq!(active(), json!(true));
+    assert_eq!(who(&s, D, &[("Cookie", &cookie)]).0, 401);
+    assert_eq!(active(), json!(true), "the new session is theirs still");
+    assert_eq!(who(&s, D, &[("Cookie", &fresh)]), (200, json!("u")));
+}
+
 /// The same, where the user was deleted and made again between two
 /// requests of the session, with no request of it in between (nothing saw
 /// the user gone).

@@ -27,6 +27,7 @@ use crate::odata::{parse_path, Key, QueryOptions, Segment};
 use saltydb_core::mdx::{AxisMember, AxisResult, Evaluator};
 
 mod actions;
+mod address;
 mod admin;
 mod body;
 mod cells;
@@ -35,6 +36,8 @@ mod graph;
 mod render;
 mod writes;
 pub(crate) use actions::*;
+pub(crate) use address::names_nothing;
+use address::{resolve, Target2};
 use admin::*;
 pub(crate) use body::*;
 pub(crate) use cells::*;
@@ -926,12 +929,32 @@ pub struct Conditions {
     pub if_none_match: Option<String>,
     /// `Accept: application/json;odata.metadata=none`.
     pub plain: bool,
+    /// `Accept: application/json;<alias>.compact=v0`: the compact format,
+    /// where `$format` does not say.
+    pub compact: bool,
     /// `Accept` names only kinds of content the service does not give
     /// (`text/csv`).
     pub unacceptable: bool,
+    /// `Accept` leaves out JSON (`text/plain`, `application/http`): what
+    /// answers with JSON is not given then (see `answers_with_json`).
+    pub no_json: bool,
 }
 
 impl Conditions {
+    /// Whether the `Accept` values given leave out JSON (none given: any
+    /// content is taken).
+    pub fn no_json<'a>(accept: impl Iterator<Item = &'a str>) -> bool {
+        let mut any = false;
+        for range in accept.flat_map(|value| value.split(',')) {
+            let kind = range.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if ["*/*", "application/*", "application/json"].contains(&kind.as_str()) {
+                return false;
+            }
+            any |= !kind.is_empty();
+        }
+        any
+    }
+
     /// Whether the `Accept` values given leave out every kind of content the
     /// service answers with (none given: any).
     pub fn unacceptable<'a>(accept: impl Iterator<Item = &'a str>) -> bool {
@@ -1231,166 +1254,25 @@ fn hier<'a>(d: &'a Dimension, h: &str) -> &'a saltydb_core::Hierarchy {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-enum Target2 {
-    Collection {
-        parent: Option<Node>,
-        name: String,
-    },
-    Entity(Node),
-    Action {
-        parent: Node,
-        name: String,
-    },
-    /// Unbound action at the service root (`ExecuteMDX`, ...).
-    RootAction(String),
-    /// A native view's `Columns`, `Rows` or `Titles` property.
-    ViewAxis {
-        view: Node,
-        axis: &'static str,
-    },
-    /// A property of an entity (its path in the entity, its value), or the
-    /// value alone (`/$value`).
-    Property {
-        of: Node,
-        path: String,
-        value: Value,
-        raw: bool,
-    },
+/// The dimension of a cube that one of its properties names
+/// (`MEASURES_DIMENSION`, `TIME_DIMENSION`), where its reader may read
+/// it; none if the property is empty or names no dimension of the cube.
+fn cube_dimension(model: &Model, c: &Cube, property: &str) -> Option<Arc<Dimension>> {
+    use saltydb_core::security::{CUBES, CUBE_PROPERTIES};
+    let props = model.cube(CUBE_PROPERTIES).ok()?;
+    let at = [model.control_id(CUBES, c.name())?, model.control_id(CUBE_PROPERTIES, property)?];
+    let named = match model.read_cell(props, &at) {
+        Ok(CellValue::String(s)) if !s.trim().is_empty() => c.dimensions().iter().find(|d| names_equal(d, &s))?,
+        _ => return None,
+    };
+    let d = model.dimension(named).ok()?;
+    principal().dimension_level(model, d.name()).can_read().then(|| d.clone())
 }
 
-fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
-    let mut cur: Option<Target2> = None;
-    for seg in segs {
-        let next = match (&cur, &seg.key) {
-            (None, None)
-                if [
-                    "executemdx",
-                    "executemdxsetexpression",
-                    "saltydb.addnode",
-                    "saltydb.removenode",
-                    "saltydb.rebalance",
-                    "saltydb.backup",
-                    "saltydb.purgedeleted",
-                    "saltydb.forgetuser",
-                    "saltydb.clusterstatus",
-                    "saltydb.accessreview",
-                ]
-                .contains(&seg.name.to_ascii_lowercase().as_str()) =>
-            {
-                Target2::RootAction(seg.name.to_ascii_lowercase())
-            }
-            (None, None) if seg.name.eq_ignore_ascii_case("ActiveUser") => {
-                let p = principal();
-                match user_node(model, &p.user) {
-                    Some(n) => Target2::Entity(n),
-                    None => Target2::Entity(Node::User(
-                        Box::new(saltydb_core::security::UserInfo {
-                            name: p.user.clone(),
-                            friendly_name: p.user.clone(),
-                            enabled: true,
-                            password_hash: None,
-                            tokens: Vec::new(),
-                            password_set_ms: None,
-                            earlier_passwords: Vec::new(),
-                            last_active_ms: 0,
-                        }),
-                        p.groups.clone(),
-                        p.admin,
-                    )),
-                }
-            }
-            (None, None) if seg.name.eq_ignore_ascii_case("ActiveSession") => Target2::Entity(Node::Session),
-            (None, None) => {
-                // (Named as the service names it: `dimensions` is none.)
-                let Some(canonical) = root_collection(&seg.name).filter(|c| *c == seg.name) else {
-                    return Err(unresolved(&seg.name, "EntityContainer"));
-                };
-                Target2::Collection { parent: None, name: canonical.to_string() }
-            }
-            (None, Some(k)) if seg.name.eq_ignore_ascii_case("Cellsets") => {
-                let Key::Single(id) = k else {
-                    return Err(bad_request("expected a cellset id"));
-                };
-                Target2::Entity(Node::Cellset(
-                    svc.cellsets
-                        .get(id, &svc.owner())
-                        .ok_or_else(|| Reply::from(Error::not_found("Cellset", id.clone())))?,
-                ))
-            }
-            (None, Some(Key::Named(none))) if none.is_empty() => match root_function(&seg.name) {
-                Some((function, _)) => Target2::Collection { parent: None, name: function.to_string() },
-                None => return Err(unresolved(&seg.name, "EntityContainer")),
-            },
-            (None, Some(_)) if root_collection(&seg.name).is_some_and(|c| c != seg.name) => {
-                return Err(unresolved(&seg.name, "EntityContainer"));
-            }
-            (None, Some(k)) => Target2::Entity(root_key(model, &seg.name, k)?),
-            (Some(Target2::Entity(n @ Node::View(..))), None) if view_type_cast(&seg.name).is_some() => {
-                Target2::Entity(n.clone())
-            }
-            (Some(Target2::Entity(n @ Node::View(_, v, _))), None)
-                if matches!(v.kind, saltydb_core::view::ViewKind::Native(_)) && axis_name(&seg.name).is_some() =>
-            {
-                Target2::ViewAxis { view: n.clone(), axis: axis_name(&seg.name).unwrap_or_default() }
-            }
-            (Some(Target2::Entity(n)), None) if seg.name.contains('.') => {
-                Target2::Action { parent: n.clone(), name: seg.name.clone() }
-            }
-            (Some(Target2::Entity(n)), None) => {
-                let Some(canonical) = n.nav_props().iter().find(|p| p.eq_ignore_ascii_case(&seg.name)) else {
-                    let props = n.props();
-                    let Some((path, value)) = props.into_iter().find(|(p, _)| *p == seg.name && !p.contains('@'))
-                    else {
-                        return Err(unresolved(&seg.name, n.type_name()));
-                    };
-                    cur = Some(Target2::Property { of: n.clone(), path, value, raw: false });
-                    continue;
-                };
-                // The collections that can be huge are known to be
-                // collections without listing them. (A cellset's cells
-                // were: a node and a share in the cellset for each of a
-                // million cells, 84 MB, for any request of a page of them.)
-                let large = matches!(
-                    (n, canonical.to_ascii_lowercase().as_str()),
-                    (Node::Hierarchy(..), "elements" | "edges")
-                        | (Node::Level(..) | Node::Hierarchy(..), "members")
-                        | (Node::Element(..), "components")
-                        | (Node::Cellset(..), "cells")
-                );
-                if large {
-                    cur = Some(Target2::Collection { parent: Some(n.clone()), name: canonical.to_string() });
-                    continue;
-                }
-                match n.nav(model, canonical) {
-                    Some(Nav::One(one)) => Target2::Entity(one),
-                    Some(Nav::Null(kind)) => return Err(Error::not_found(kind, seg.name.clone()).into()),
-                    Some(Nav::Many(_)) => Target2::Collection { parent: Some(n.clone()), name: canonical.to_string() },
-                    None => return Err(unresolved(&seg.name, n.type_name())),
-                }
-            }
-            (Some(Target2::Entity(n)), Some(k)) => Target2::Entity(n.nav_key(model, &seg.name, k)?),
-            (Some(Target2::Property { of, path, value, raw: false }), None) if seg.name == "$value" => {
-                Target2::Property { of: of.clone(), path: path.clone(), value: value.clone(), raw: true }
-            }
-            // A property of a property: an attribute.
-            (Some(Target2::Property { of, path, value: Value::Object(m), raw: false }), None) => {
-                // (One that is there without a value is null.)
-                let unset = match of {
-                    Node::Element(d, ..) => d.attribute(&seg.name).is_some(),
-                    _ => false,
-                };
-                let value = match m.get(&seg.name) {
-                    Some(v) => v.clone(),
-                    None if unset => Value::Null,
-                    None => return Err(unresolved(&seg.name, path)),
-                };
-                Target2::Property { of: of.clone(), path: format!("{path}/{}", seg.name), value, raw: false }
-            }
-            (Some(_), _) => return Err(bad_request(format!("unexpected path segment '{}'", seg.name))),
-        };
-        cur = Some(next);
-    }
-    cur.ok_or_else(|| unresolved("", "EntityContainer"))
+/// A cube's last dimension, where its reader may read it.
+fn last_dimension(model: &Model, c: &Cube) -> Option<Arc<Dimension>> {
+    let d = model.dimension(c.dimensions().last()?).ok()?;
+    principal().dimension_level(model, d.name()).can_read().then(|| d.clone())
 }
 
 fn collection_items(model: &Model, parent: &Option<Node>, name: &str) -> Vec<Node> {
@@ -1676,7 +1558,9 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
         .ok()
         .and_then(|(_, p)| p.get("$format").map(|f| f.to_ascii_lowercase().replace(' ', "")));
     let metadata_none = format.as_deref().map_or(req.conditions.plain, |f| f.contains("odata.metadata=none"));
-    let compact = format.as_deref().is_some_and(|f| f.contains(&format!("{}.compact=v0", crate::compat::SCHEMA_ALIAS)));
+    let compact = format
+        .as_deref()
+        .map_or(req.conditions.compact, |f| f.contains(&format!("{}.compact=v0", crate::compat::SCHEMA_ALIAS)));
     COMPACT_WRITTEN.with(|c| c.set(false));
     let mut reply = match with_compact(compact, || with_plain(metadata_none || compact, || dispatch_if(db, svc, req))) {
         Ok(r) | Err(r) => r,
@@ -1810,7 +1694,7 @@ fn dispatch_inner(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Repl
 }
 
 fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Reply> {
-    let (opts, _params) = QueryOptions::parse_query(req.query)?;
+    let (opts, params) = QueryOptions::parse_query(req.query)?;
     // (A path with an empty segment, a double or a trailing slash, names
     // nothing, as on the reference server.)
     let inner = req.path.strip_prefix('/').unwrap_or(req.path);
@@ -1819,7 +1703,9 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
     }
     // (Content the service does not give, as on the reference server; a
     // document's own content excepted.)
-    if req.conditions.unacceptable && !req.path.trim_start_matches('/').to_ascii_lowercase().starts_with("contents") {
+    let document = req.path.trim_start_matches('/').to_ascii_lowercase().starts_with("contents");
+    let not_json = req.conditions.no_json && !params.contains_key("$format") && address::answers_with_json(req.path);
+    if !document && (req.conditions.unacceptable || not_json) {
         return Err(bad_request("The content asked for in 'Accept' is not given."));
     }
     let mut path = req.path.trim_matches('/').to_string();
@@ -1891,6 +1777,25 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
     if req.method == "DELETE" {
         if let Some(reply) = writes::delete_listed_element(db, svc, &model, &segs)? {
             return Ok(reply);
+        }
+    }
+    // `DELETE Users('u')/Groups?$id=Groups('g')`: the user taken out of the group.
+    if let ("DELETE", Some(id), [user, Segment { name, key: None }]) = (req.method, params.get("$id"), &segs[..]) {
+        if name.eq_ignore_ascii_case("Groups") {
+            if let Target2::Entity(user @ Node::User(..)) = resolve(&model, svc, std::slice::from_ref(user))? {
+                return writes::leave_group(db, svc, &model, &user, id);
+            }
+        }
+    }
+    // `PUT .../Subsets('s')/Elements/$ref`: the subset's elements replaced
+    // by the ones referred to.
+    if req.method == "PUT" && segs.len() > 2 && segs.last().is_some_and(|s| s.name == "$ref" && s.key.is_none()) {
+        if let Target2::Collection { parent: Some(subset @ Node::Subset(..)), name } =
+            resolve(&model, svc, &segs[..segs.len() - 1])?
+        {
+            if name == "Elements" {
+                return writes::replace_subset_elements(db, &subset, &parse_body(req.body)?);
+            }
         }
     }
     let target = resolve(&model, svc, &segs)?;
@@ -1968,6 +1873,28 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         {
             revoke_api_token(db, &u, &call)
         }
+        // A user's sessions ended, by who runs the server's work.
+        ("POST", Target2::Action { parent: Node::User(u, ..), name })
+            if crate::compat::unqualify(&name).as_deref() == Some("disconnect") =>
+        {
+            if !principal().can_operate() {
+                return Err(Reply::error(403, "63", "ObjectSecurityNoAdminRights"));
+            }
+            let sessions = svc.sessions.as_ref().ok_or_else(|| bad_request("sessions are not available"))?;
+            for s in sessions.list().iter().filter(|s| names_equal(&s.user, &u.name)) {
+                if sessions.close_number(s.number) {
+                    if let Some(database) = db.database() {
+                        database.audit_event(
+                            &svc.identity.user,
+                            "User",
+                            &s.user,
+                            format!("Session {} closed", s.number),
+                        );
+                    }
+                }
+            }
+            Ok(Reply::no_content())
+        }
         ("POST", Target2::Action { parent, name }) => {
             let body = parse_body(req.body)?;
             action(db, svc, &model, &parent, &name, &body, &opts)
@@ -2000,7 +1927,15 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
                     return Err(Reply::error(400, "75", format!("Subset \"{}\" is used by a view.", s.name)));
                 }
             }
+            let user = match &node {
+                Node::User(u, ..) => Some(u.name.clone()),
+                _ => None,
+            };
             db.execute(vec![delete_op(&model, &node)?])?;
+            // (A deleted user's sessions end with the user, on the server asked.)
+            if let (Some(user), Some(sessions)) = (user, svc.sessions.as_ref()) {
+                sessions.close_user(&user);
+            }
             Ok(Reply::no_content())
         }
         // `[{"Ordinal": n, "Value": v}, ...]`
@@ -2180,6 +2115,10 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
         if head == "*" || head.starts_with('@') || head.contains('.') || head == "$ref" {
             continue;
         }
+        // (A subset's alias is not kept: selected, it reads empty.)
+        if matches!(node, Node::Subset(..)) && head.eq_ignore_ascii_case("Alias") {
+            continue;
+        }
         let known = props.keys().any(|k| k.eq_ignore_ascii_case(head))
             || node.nav_props().iter().any(|n| n.eq_ignore_ascii_case(head));
         if !known {
@@ -2217,6 +2156,21 @@ fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
 fn post_create(db: &mut dyn Backend, parent: Option<Node>, name: &str, call: &Call<'_>) -> R<Reply> {
     let Call { prefix, body, .. } = *call;
     let body = parse_body(body)?;
+    // Elements, edges or attributes posted as a list are all made, or none is.
+    if let (Some(items), Some(p @ Node::Hierarchy(..)), "Elements" | "Edges" | "ElementAttributes") =
+        (body.as_array(), &parent, name)
+    {
+        let created = writes::create_listed(db, p, name, items)?;
+        let model = db.model();
+        let p = refresh(&model, p)?;
+        let mut value = Vec::with_capacity(created.len());
+        for key in &created {
+            let node = p.nav_key(&model, name, &created_key(name, key))?;
+            value.push(render_entity(&model, &node, &QueryOptions::default())?);
+        }
+        let context = format!("{prefix}$metadata#{}/{name}", p.context_path());
+        return Ok(Reply::json(201, json!({ "@odata.context": context, "value": value })));
+    }
     let created = create(db, parent.as_ref(), name, &body)?;
     let model = db.model();
     let node = match &parent {

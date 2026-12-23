@@ -1,0 +1,13 @@
+{
+  "description": "The sign-in request of a scripting client's library (as scenario 60 replays it) sent to a server that was not told of such clients: Server.ReferenceClients is off, as it is by default. The session is given under the server's own cookie name and read under that name alone: the cookie's own value sent under the reference server's name is no session. The version read is the server's own, whatever it is in this release: ProductVersion and SalTyDBVersion read the same.",
+  "databases": ["Zorblat"],
+  "security": {"Mode":"Basic","AdminUser":"Admin","AdminPassword":"replay-of-a-client","PasswordMinimumLength":12},
+  "steps": [
+    {"name":"sign in as the client does: the session has the server's own cookie name","method":"GET","path":"/api/v1/Configuration/ProductVersion/$value","headers":{"Authorization":"Basic QWRtaW46cmVwbGF5LW9mLWEtY2xpZW50","Accept":"application/json;odata.metadata=none,text/plain","Content-Type":"application/json; odata.streaming=true; charset=utf-8","TM1-SessionContext":"Client"},"capture":{"token":"cookie"},"expect":{"status":200,"headers":{"Set-Cookie":"$starts:SalTyDBSessionToken="}}},
+    {"name":"the session is read under the server's own cookie name","method":"GET","path":"/api/v1/ActiveUser?$select=Name","headers":{"Authorization":"","Cookie":"SalTyDBSessionToken={{token}}"},"expect":{"status":200,"body":{"@odata.context":"$metadata#Users(Name)/$entity","Name":"Admin"}}},
+    {"name":"the same session sent under the reference server's cookie name is none","method":"GET","path":"/api/v1/ActiveUser?$select=Name","headers":{"Authorization":"","Cookie":"TM1SessionId={{token}}"},"expect":{"status":401}},
+    {"name":"the version read is the server's own","method":"GET","path":"/api/v1/Configuration?$select=SalTyDBVersion","headers":{"Authorization":"Basic QWRtaW46cmVwbGF5LW9mLWEtY2xpZW50"},"capture":{"own":"body:SalTyDBVersion"},"expect":{"status":200}},
+    {"name":"ProductVersion reads the same","method":"GET","path":"/api/v1/Configuration?$select=ProductVersion","headers":{"Authorization":"Basic QWRtaW46cmVwbGF5LW9mLWEtY2xpZW50"},"expect":{"status":200,"body":{"@odata.context":"$metadata#Configuration(ProductVersion)","ProductVersion":"{{own}}"}}},
+    {"name":"the setting reads off","method":"GET","path":"/api/v1/ActiveConfiguration/Server/ReferenceClients","headers":{"Authorization":"Basic QWRtaW46cmVwbGF5LW9mLWEtY2xpZW50"},"expect":{"status":200,"body":{"@odata.context":"../../$metadata#ActiveConfiguration/Server/ReferenceClients","value":false}}}
+  ]
+}

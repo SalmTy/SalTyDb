@@ -15,8 +15,9 @@
 //! ```
 //!
 //! Steps may also carry request `headers`, `expect.headers` (checked by name,
-//! values may use placeholders), `capture` (`{"loc": "header:Location"}`;
-//! later paths and bodies may use `{{loc}}`) and `poll: true` (repeat while
+//! values may use placeholders), `capture` (`{"loc": "header:Location"}`,
+//! or `"cookie"` for the value of the cookie the response sets; later paths,
+//! header values and bodies may use `{{loc}}`) and `poll: true` (repeat while
 //! the response is `202`, for `_async` results). Embedded HTTP messages
 //! (`application/http`) are compared as `{"status", "headers", "body"}`.
 //!
@@ -30,6 +31,17 @@
 //! (by the reference probe, kept outside this repository); it is never blessed from SalTyDB.
 //! Its steps may carry `"knownGap": "<reason>"` for documented differences:
 //! they are reported instead of failing, and fail once they start passing.
+//!
+//! A scenario with `"client": true` replays what a client program written
+//! for the reference server sent to a server started for it (recorded by
+//! `tools/clients`, which also says how the files are made): the server has
+//! `Server.ReferenceClients` on, as such clients need, and the engine's own
+//! defaults, as the recorded server had. Its steps name their `"session"`:
+//! the first step of a session signs in (as the administrator, or with the
+//! step's own `Authorization`), and the later ones send the cookie that
+//! step was given and nothing else, as the client did. A step with
+//! `"oneNode": "<why>"` is held to its body on one node only (on a cluster
+//! to its status): what it reads is kept by the node that made the change.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -169,6 +181,9 @@ async fn run_case(
     let (bless, rebless) = if oracle_reference { (false, false) } else { (bless, rebless) };
     let mut gaps: Vec<String> = Vec::new();
     let case_security = case.get("security").is_some();
+    let replayed_client = case.get("client").and_then(Value::as_bool) == Some(true);
+    // The cookie each session of a replayed client was given.
+    let mut sessions: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let tmp = tempfile::tempdir().unwrap();
     let names: Vec<String> = case
         .get("databases")
@@ -182,8 +197,9 @@ async fn run_case(
                 let mut c = DatabaseConfig::in_dir(n, tmp.path().join(n));
                 c.storage.sync_mode = SyncMode::Never;
                 // (The scenarios' answers are the reference server's: texts
-                // compare without regard to case there.)
-                c.engine.mdx_case_sensitive = false;
+                // compare without regard to case there. A client's recorded
+                // run had the engine's own defaults.)
+                c.engine.mdx_case_sensitive = replayed_client;
                 // Exercise the multi-shard path: cubes spread over three shards,
                 // each with its own worker threads.
                 c.sharding.shards = 3;
@@ -202,6 +218,8 @@ async fn run_case(
             .collect(),
         ..Default::default()
     };
+    let mut config = config;
+    config.server.reference_clients = replayed_client;
     let configs = match cluster_entry {
         None => vec![config],
         Some(_) => {
@@ -252,11 +270,19 @@ async fn run_case(
         let method = step.get("method").and_then(Value::as_str).unwrap_or("GET").to_string();
         let uri = substitute(step.get("path").and_then(Value::as_str).ok_or(format!("{label}: missing path"))?, &vars);
         let poll = step.get("poll").and_then(Value::as_bool) == Some(true);
+        let session = step.get("session").and_then(Value::as_str).map(String::from);
+        let cookie = session.as_ref().and_then(|s| sessions.get(s)).cloned();
         let mut attempts = 0;
         let started = std::time::Instant::now();
         let (status, resp_headers, actual) = loop {
             let body = match step.get("body").map(|b| substitute_json(b, &vars)) {
-                None => Body::empty(),
+                // (Bytes that are no text, as a client uploads a file's.)
+                None => match step.get("bodyBase64").and_then(Value::as_str) {
+                    Some(b) => {
+                        Body::from(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b).unwrap())
+                    }
+                    None => Body::empty(),
+                },
                 Some(Value::String(s)) => Body::from(s),
                 Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
             };
@@ -266,13 +292,19 @@ async fn run_case(
                 .get("headers")
                 .and_then(Value::as_object)
                 .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("Authorization")));
-            if case_security && !own_auth {
+            if let Some(cookie) = &cookie {
+                builder = builder.header("Cookie", cookie.as_str());
+            } else if case_security && !own_auth && !replayed_client {
                 // (admin:blackbox, the scenarios' configured administrator.)
                 builder = builder.header("Authorization", "Basic YWRtaW46YmxhY2tib3g=");
             }
             if let Some(h) = step.get("headers").and_then(Value::as_object) {
                 for (k, v) in h {
-                    builder = builder.header(k.as_str(), v.as_str().unwrap_or_default());
+                    // (A session in being sends its cookie alone.)
+                    if cookie.is_some() && k.eq_ignore_ascii_case("Authorization") {
+                        continue;
+                    }
+                    builder = builder.header(k.as_str(), substitute(v.as_str().unwrap_or_default(), &vars));
                 }
             }
             if step.get("body").is_some() && !step.get("headers").is_some_and(|h| h.get("Content-Type").is_some()) {
@@ -288,7 +320,12 @@ async fn run_case(
                 .collect();
             let ctype = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
             let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-            let actual = decode_body(&ctype, &bytes).map_err(|e| format!("{label}: {e}"))?;
+            // (A file's content is served to a replayed client under the
+            // type it asked for, whatever the file holds: read as text then.)
+            let actual = match decode_body(&ctype, &bytes) {
+                Err(_) if replayed_client => Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+                decoded => decoded.map_err(|e| format!("{label}: {e}"))?,
+            };
             attempts += 1;
             if poll && status == 202 && attempts < 500 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -297,6 +334,11 @@ async fn run_case(
             break (status, headers, actual);
         };
         let elapsed_us = started.elapsed().as_micros() as u64;
+        if let (Some(session), None) = (&session, &cookie) {
+            if let Some((_, given)) = resp_headers.iter().find(|(k, _)| k == "set-cookie") {
+                sessions.insert(session.clone(), given.split(';').next().unwrap_or_default().to_string());
+            }
+        }
         let is_mdx = ["ExecuteMDX", "Cellsets", "MemberSets"].iter().any(|k| uri.contains(k));
         timings.push(serde_json::json!({ "scenario": scenario, "step": i + 1, "name": step.get("name"), "method": method, "path": uri, "micros": elapsed_us, "mdx": is_mdx }));
         if let Some(caps) = step.get("capture").and_then(Value::as_object) {
@@ -314,6 +356,7 @@ async fn run_case(
         }
 
         let known_gap = step.get("knownGap").and_then(Value::as_str).map(String::from);
+        let step_one_node = step.get("oneNode").and_then(Value::as_str).map(String::from);
         let failures_before = failures.len();
         let mut actual = actual;
         let full_error = (status >= 400).then(|| actual.to_string());
@@ -349,7 +392,8 @@ async fn run_case(
             if rebless {
                 expect.as_object_mut().unwrap().remove("body");
             }
-            match expect.get("body") {
+            let body_held = cluster_entry.is_none() || step_one_node.is_none();
+            match expect.get("body").filter(|_| body_held) {
                 Some(want) if !matches(&substitute_json(want, &vars), &actual) => {
                     let want = substitute_json(want, &vars);
                     let differences = common::differences(&want, &actual);
@@ -587,6 +631,33 @@ scenarios! {
     s50_display_info => "50_display_info.json",
     s51_display_info_shapes => "51_display_info_shapes.json",
     s52_display_info_more => "52_display_info_more.json",
+    s53_scripting_cells_cubes => "53_scripting_cells_cubes.json",
+    s54_scripting_cells_dataframes => "54_scripting_cells_dataframes.json",
+    s55_scripting_cells_read => "55_scripting_cells_read.json",
+    s56_scripting_cells_rules => "56_scripting_cells_rules.json",
+    s57_scripting_cells_sandboxes => "57_scripting_cells_sandboxes.json",
+    s58_scripting_cells_views => "58_scripting_cells_views.json",
+    s59_scripting_cells_write => "59_scripting_cells_write.json",
+    s60_scripting_connect => "60_scripting_connect.json",
+    s61_scripting_model_attributes => "61_scripting_model_attributes.json",
+    s62_scripting_model_dimensions => "62_scripting_model_dimensions.json",
+    s63_scripting_model_edges => "63_scripting_model_edges.json",
+    s64_scripting_model_element_security => "64_scripting_model_element_security.json",
+    s65_scripting_model_elements => "65_scripting_model_elements.json",
+    s66_scripting_model_hierarchies => "66_scripting_model_hierarchies.json",
+    s67_scripting_model_subsets => "67_scripting_model_subsets.json",
+    s68_scripting_run_applications => "68_scripting_run_applications.json",
+    s69_scripting_run_chores => "69_scripting_run_chores.json",
+    s70_scripting_run_files => "70_scripting_run_files.json",
+    s71_scripting_run_logs => "71_scripting_run_logs.json",
+    s72_scripting_run_mdx_builder => "72_scripting_run_mdx_builder.json",
+    s73_scripting_run_processes => "73_scripting_run_processes.json",
+    s74_scripting_run_roundtrips => "74_scripting_run_roundtrips.json",
+    s75_scripting_run_security => "75_scripting_run_security.json",
+    s76_scripting_run_sessions => "76_scripting_run_sessions.json",
+    s77_developer_tool_screens => "77_developer_tool_screens.json",
+    s78_documented_addin => "78_documented_addin.json",
+    s79_scripting_default => "79_scripting_default.json",
 }
 
 /// Every scenario file has its tests: a file added to the folder without a

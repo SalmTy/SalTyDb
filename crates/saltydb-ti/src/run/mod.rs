@@ -789,6 +789,12 @@ impl<'db> Run<'db, '_> {
         self.tx.model()
     }
 
+    /// Whether the database takes members by their full names only (see
+    /// [`set_options`]).
+    fn strict_names(&self) -> bool {
+        self.tx.database().config().engine.mdx_strict_names
+    }
+
     /// The sandbox cell functions work in: the active one, while
     /// `UseActiveSandboxProperty` is on.
     fn working(&self) -> Option<&(String, String)> {
@@ -1094,7 +1100,7 @@ impl<'db> Run<'db, '_> {
     fn records(&mut self, f: &mut Frame<'_>, proc: Procedure) -> Step {
         self.begin_procedure(f, proc);
         let model = self.data_model();
-        let records = match source::open(&model, f.process, &f.vars, &f.program, self.env) {
+        let records = match source::open(&model, f.process, &f.vars, &f.program, self.env, self.strict_names()) {
             Ok(r) => r,
             Err(e) => {
                 f.lines.push(format!("Error: Prolog procedure line (0): {e}"));
@@ -1465,6 +1471,15 @@ fn cube_property_cell(model: &Model, cube: &str, prop: &str) -> Option<Vec<Eleme
     Some(vec![model.control_id(CUBES, cube)?, model.control_id(CUBE_PROPERTIES, prop)?])
 }
 
+/// The cell of a dimension's property in the control cube of dimensions'
+/// properties (none in a database that has no such cube, or for a property
+/// or a dimension it does not list).
+fn dimension_property_cell(model: &Model, dimension: &str, prop: &str) -> Option<Vec<ElementId>> {
+    use saltydb_core::security::{DIMENSIONS, DIMENSION_PROPERTIES};
+    model.cube(DIMENSION_PROPERTIES).ok()?;
+    Some(vec![model.control_id(DIMENSIONS, dimension)?, model.control_id(DIMENSION_PROPERTIES, prop)?])
+}
+
 /// Most rows a relational drill returns.
 const DRILL_ROWS: usize = 100_000;
 
@@ -1582,6 +1597,18 @@ fn element_named(d: &Dimension, h: &saltydb_core::dimension::Hierarchy, name: &s
     let (hn, en) = name.split_once(':')?;
     let in_h = if hn.trim().is_empty() { d.default_hierarchy()? } else { d.hierarchy(hn.trim())? };
     d.try_lookup_in(in_h, en.trim())
+}
+
+/// The element of a cell's address: as [`element_named`], and in a
+/// dimension with no hierarchy of its own name by `Hierarchy:Element`
+/// alone. (Such a dimension took no address at all: every write of a
+/// process to its cubes, its attributes among them, was an invalid key.)
+fn element_of(d: &Dimension, name: &str) -> Option<ElementId> {
+    if let Some(h) = d.default_hierarchy() {
+        return element_named(d, h, name);
+    }
+    let (hn, en) = name.split_once(':')?;
+    d.try_lookup_in(d.hierarchy(hn.trim())?, en.trim())
 }
 
 fn element_function(model: &Model, op: Builtin, a: &[Val], hier: Option<&str>) -> Val {
@@ -1744,25 +1771,44 @@ fn wildcard_file_search(pattern: &Path, previous: &str) -> String {
 }
 
 /// Element names of a public subset (dynamic subsets evaluated).
-fn subset_members_in(model: &Model, dim: &str, hier: &str, subset: &str) -> std::result::Result<Vec<String>, String> {
+fn subset_members_in(
+    model: &Model,
+    dim: &str,
+    hier: &str,
+    subset: &str,
+    strict: bool,
+) -> std::result::Result<Vec<String>, String> {
     let (d, h) = hierarchy_of(model, dim, hier)?;
     let sub = h.subset(subset).ok_or_else(|| no_subset(subset, d, h))?;
-    Ok(subset_elements(model, d, sub))
+    Ok(subset_elements(model, d, sub, strict))
+}
+
+/// How a process works a set out: by the database's rule for the names
+/// of members (`Engine.MdxStrictNames`), as a request does. (By the strict
+/// rule whatever the database's: in a database that takes a member named
+/// without its hierarchy, a view made with such names gave a query its
+/// cells and a process no record at all, and no error.)
+fn set_options(strict: bool) -> saltydb_core::mdx::MdxOptions {
+    saltydb_core::mdx::MdxOptions { strict_names: strict, ..Default::default() }
 }
 
 /// The elements of a subset. (One whose set cannot be worked out has none,
 /// nor has one whose set is of another dimension, as on the reference
 /// server.)
-pub(crate) fn subset_elements(model: &Model, d: &Dimension, sub: &saltydb_core::dimension::Subset) -> Vec<String> {
+pub(crate) fn subset_elements(
+    model: &Model,
+    d: &Dimension,
+    sub: &saltydb_core::dimension::Subset,
+    strict: bool,
+) -> Vec<String> {
     let Some(expr) = &sub.expression else { return sub.elements.clone() };
-    set_member_names(model, expr, |dim| names_equal(dim, d.name()))
+    set_member_names(model, expr, strict, |dim| names_equal(dim, d.name()))
 }
 
 /// The names of the first members of a set's tuples, of the dimensions
 /// `keep` keeps (a set that cannot be worked out has none).
-fn set_member_names(model: &Model, expr: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
-    let opts = saltydb_core::mdx::MdxOptions::default();
-    match saltydb_core::mdx::execute_set(model, expr, opts, &saltydb_core::mdx::AllowAll) {
+fn set_member_names(model: &Model, expr: &str, strict: bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    match saltydb_core::mdx::execute_set(model, expr, set_options(strict), &saltydb_core::mdx::AllowAll) {
         Ok(r) => r
             .tuples
             .iter()
@@ -1809,12 +1855,12 @@ fn no_subset(subset: &str, d: &Dimension, h: &saltydb_core::dimension::Hierarchy
 }
 
 /// Element names of a view axis entry.
-pub(crate) fn axis_members(model: &Model, axis: &saltydb_core::view::ViewAxis) -> Vec<String> {
+pub(crate) fn axis_members(model: &Model, axis: &saltydb_core::view::ViewAxis, strict: bool) -> Vec<String> {
     use saltydb_core::view::SubsetRef;
     match &axis.subset {
         SubsetRef::Elements(e) => e.clone(),
-        SubsetRef::Named(n) => subset_members_in(model, &axis.dimension, "", n).unwrap_or_default(),
-        SubsetRef::Expression(x) => set_member_names(model, x, |_| true),
+        SubsetRef::Named(n) => subset_members_in(model, &axis.dimension, "", n, strict).unwrap_or_default(),
+        SubsetRef::Expression(x) => set_member_names(model, x, strict, |_| true),
     }
 }
 
@@ -1829,7 +1875,13 @@ fn expand(s: &str, f: &Frame<'_>) -> Flow<String> {
         match after.find('%') {
             Some(j) => {
                 let name = &after[..j];
-                match f.var(name) {
+                // (A name is found as it is written, and else without its
+                // spaces: `%nPlace 1%` is the variable `nPlace1`.)
+                let found = f.var(name).or_else(|| {
+                    let close: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+                    (close.len() != name.len()).then(|| f.var(&close)).flatten()
+                });
+                match found {
                     Some(Val::Num(n)) => out.push_str(&format!("{n:10.3}")),
                     Some(Val::Str(t)) => out.push_str(&t),
                     None => return Err(Signal::Fatal(format!("Variable \"{name}\" not found"))),

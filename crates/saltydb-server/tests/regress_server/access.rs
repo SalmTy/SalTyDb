@@ -178,13 +178,40 @@ fn an_element_to_read_refuses_the_whole_list() {
 fn a_user_runs_no_unsaved_process() {
     let s = guarded();
     let p = json!({ "Process": { "Name": "x", "PrologProcedure": "CellPutN(1, 'C', 'a', 'v');" } });
-    for path in ["ExecuteProcessWithReturn", "CompileProcess"] {
+    for path in ["ExecuteProcess", "ExecuteProcessWithReturn", "CompileProcess"] {
         assert!(s.by("u1", "POST", path, p.clone()).status >= 400, "{path}");
     }
     assert_eq!(
         read_as(&s, "Admin", "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])").body["Cells"][0]["Value"],
         Value::Null
     );
+}
+
+/// A user who runs nothing of the server reads the two facts clients ask
+/// for when they connect, and no setting of the server.
+#[test]
+fn a_user_reads_what_clients_ask_at_connect_and_no_setting() {
+    let s = guarded();
+    let a = s.by("u1", "GET", "ActiveConfiguration/Administration/DisableSandboxing", Value::Null);
+    assert_eq!((a.status, &a.body["value"]), (200, &json!(false)), "{}", a.text);
+    let a = s.by("u1", "GET", "ActiveConfiguration/Modelling/EnableNewHierarchyCreation", Value::Null);
+    assert_eq!((a.status, &a.body["value"]), (200, &json!(true)), "{}", a.text);
+    let a = s.by("u1", "GET", "ActiveConfiguration/Administration", Value::Null);
+    assert_eq!((a.status, &a.body["value"]), (200, &json!({ "DisableSandboxing": false })), "{}", a.text);
+    for path in [
+        "ActiveConfiguration",
+        "ActiveConfiguration/Server",
+        "ActiveConfiguration/Server/Port",
+        "ActiveConfiguration/Database",
+        "StaticConfiguration",
+        "StaticConfiguration/Administration",
+        "StaticConfiguration/Administration/DisableSandboxing",
+    ] {
+        let a = s.by("u1", "GET", path, Value::Null);
+        assert_eq!(a.status, 403, "{path}: {}", a.text);
+    }
+    let a = s.by("u1", "PATCH", "ActiveConfiguration", json!({ "Administration": { "DisableSandboxing": true } }));
+    assert_eq!(a.status, 403, "{}", a.text);
 }
 
 /// The data administrator changes the model, not the users; the security

@@ -105,9 +105,9 @@ the reference server's message (`Syntax error on or before: ...`, `Variable "x" 
 | Files | `ASCIIOutput`, `TextOutput`, `ASCIIDelete`, `FileExists`, `WildcardFileSearch`, `LogOutput` |
 | Cells | `CellGetN`, `CellGetS`, `CellPutN`, `CellPutS`, `CellIncrementN`, `CellPutProportionalSpread` (over the cell's non-empty leaves; an empty consolidation is a minor error), `CellIsUpdateable`, `UndefinedCellValue` (0), `IsUndefinedCellValue`, `CubeClearData` |
 | Cubes | `CubeCreate`, `CubeDestroy`, `CubeExists`, `CubeDimensionCountGet`, `TABDIM`, `CubeSetIsVirtual` (no effect), `CubeRuleDestroy`, `RuleLoadFromFile`, `CubeRuleAppend` (adds a line to the rules), `CubeTimeLastUpdated` (the last data change as days since 30 Dec 1899, UTC; 0 for no such cube) |
-| Dimensions | `DimensionCreate`, `DimensionDestroy`, `DimensionExists`, `DimensionElementInsert`, `DimensionElementDelete`, `DimensionElementComponentAdd`, `DimensionElementComponentDelete` (each also as `...Direct`), `DimensionDeleteAllElements`, `DimensionElementPrincipalName`, `DimensionTopElementInsert(dim, insertion point, name)` and `HierarchyTopElementInsert(dim, hier, insertion point, name)` (a consolidation without children, added at once; also as `...Direct`), `DimensionUpdateDirect` (no effect: direct changes apply at once) |
+| Dimensions | `DimensionCreate`, `DimensionDestroy`, `DimensionExists`, `DimensionElementInsert`, `DimensionElementDelete`, `DimensionElementComponentAdd`, `DimensionElementComponentDelete` (each also as `...Direct`), `DimensionDeleteAllElements`, `DimensionDeleteElements(dim, subset)` and `HierarchyDeleteElements(dim, hier, subset)` (the elements the subset lists), `DimensionElementPrincipalName`, `DimensionTopElementInsert(dim, insertion point, name)` and `HierarchyTopElementInsert(dim, hier, insertion point, name)` (a consolidation without children, added at once; also as `...Direct`), `DimensionUpdateDirect` (no effect: direct changes apply at once) |
 | Hierarchies | `HierarchyCreate`, `HierarchyDestroy`, `HierarchyExists`, `HierarchyElementInsert`, `HierarchyElementDelete`, `HierarchyElementComponentAdd`, `HierarchyElementComponentDelete` (each also as `...Direct`; of `Leaves`: a leaf of the whole dimension), `HierarchyDeleteAllElements`, `HierarchyElementExists`, `HierarchyContainsAllLeaves`, `HierarchyHasOrphanedLeaves` (1 when a leaf of the hierarchy has no parent in it), `HierarchySubset...` |
-| Elements | `DIMIX`, `DIMNM`, `DIMSIZ`, `DTYPE`, `ELLEV`, `ELPAR`, `ELPARN`, `ELCOMP`, `ELCOMPN`, `ELISANC`, `ELISPAR`, `ELISCOMP`, `ELWEIGHT`, and per hierarchy `ElementIndex`, `ElementName`, `ElementCount`, `ElementType`, `ElementLevel`, `ElementParent`, `ElementParentCount`, `ElementComponent`, `ElementComponentCount`, `ElementIsAncestor`, `ElementIsParent`, `ElementIsComponent`, `ElementWeight` |
+| Elements | `DIMIX`, `DIMNM`, `DIMSIZ`, `DNLEV`, `DTYPE`, `ELLEV`, `ELPAR`, `ELPARN`, `ELCOMP`, `ELCOMPN`, `ELISANC`, `ELISPAR`, `ELISCOMP`, `ELWEIGHT`, and per hierarchy `ElementIndex`, `ElementName`, `ElementCount`, `ElementType`, `ElementLevel`, `ElementParent`, `ElementParentCount`, `ElementComponent`, `ElementComponentCount`, `ElementIsAncestor`, `ElementIsParent`, `ElementIsComponent`, `ElementWeight` |
 | Attributes | `ATTRS`, `ATTRN`, `AttrPutS`, `AttrPutN`, `AttrInsert`, `AttrDelete`, `ElementAttrS`, `ElementAttrN`, `ElementAttrPutS`, `ElementAttrPutN`, `ElementAttrInsert`, `ElementAttrDelete`, `HierarchyElementPrincipalName`; no values per language (a [deliberate deviation](tm1-compatibility.md#deliberate-deviations)): `AttrSL`, `AttrNL`, `ElementAttrSL`, `ElementAttrNL` give the attribute's own value, and `AttrPutS`/`AttrPutN` with a language (`ElementAttrPutS`/`N` likewise) is a minor error that writes nothing; cube and dimension attributes `CubeAttrInsert(previous, name, type)`, `CubeAttrDelete`, `CubeAttrPutS`, `CubeAttrPutN`, `CubeAttrS`, `CubeAttrN` and the same `DimensionAttr...` functions: cells of `}CubeAttributes` (`}Cubes` x `}CubeAttributes`) and `}DimensionAttributes`, created with the first attribute and removed with the last, as on the reference server; REST shows them in the object's `Attributes` |
 | Subsets | `SubsetCreate`, `SubsetCreateByMDX`, `SubsetDestroy`, `SubsetExists`, `SubsetElementInsert`, `SubsetElementDelete`, `SubsetDeleteAllElements`, `SubsetMDXSet`, `SubsetMDXGet`, `SubsetGetSize`, `SubsetGetElementName`, `SubsetElementExists`, `SubsetElementGetIndex`, `SubsetIsAllSet` (every element, as a list: `SubsetMDXGet` then reads empty, as there), and per hierarchy `HierarchySubsetElementDelete`, `HierarchySubsetDeleteAllElements`, `HierarchySubsetElementExists`, `HierarchySubsetElementGetIndex`, `HierarchySubsetIsAllSet`, `HierarchySubsetMDXGet`; `PublishSubset(dim, subset, overwrite)` (a private subset becomes public); `SubsetAliasSet`, `SubsetExpandAboveSet`, `SubsetFormatStyleSet`, `HierarchySubsetAliasSet` change nothing (a subset holds no display settings) |
 | Views | `ViewCreate`, `ViewDestroy`, `ViewExists`, `ViewSubsetAssign`, `ViewColumnDimensionSet`, `ViewRowDimensionSet`, `ViewTitleDimensionSet`, `ViewTitleElementSet`, `ViewSuppressZeroesSet`, `ViewRowSuppressZeroesSet`, `ViewColumnSuppressZeroesSet`, `ViewCreateByMDX`, `ViewMDXSet`, `ViewExtractSkipConsolidatedStringsSet`, `ViewExtractSkipZeroesSet`, `ViewExtractSkipCalcsSet`, `ViewExtractSkipRuleValuesSet`, `PublishView(cube, view, with its private subsets, overwrite)` (a private view becomes public), `ViewZeroOut` |
@@ -124,11 +124,18 @@ the reference server's message (`Syntax error on or before: ...`, `Variable "x" 
 | SalTyDB extensions | Arrays (`ArrayCreateN`, `ArrayPushS`, `ArrayGetN`, ...), `AsyncExecuteProcess`, `JoinAsyncExecuteProcess`, `AsyncExecuteProcessResult`, `ProcessCommit`, `CubeSliceCopy`: see [Extensions](#extensions) |
 | Other | `Sleep(milliseconds)` waits (a minute at most per call); `CubeSetLogChanges('cube', 0 or 1)` and `CubeGetLogChanges('cube')` write and read the cube's `LOGGING` property in `}CubeProperties` (no separate log is kept: see [storage-and-recovery](storage-and-recovery.md)); `SetOutputEscapeDoubleQuote` and `SetOutputCharacterSet` are accepted and change nothing |
 
+`DimensionSortOrder(dimension, components' type, sense, elements' type, sense)` and
+`HierarchySortOrder(dimension, hierarchy, ...)` put the dimension in that order when the
+procedure's changes of dimensions land (an element the procedure adds is sorted with the rest),
+and write the order to the dimension's sort properties in `}DimensionProperties`, where the
+database has that cube (one whose users sign in), so that later changes of the dimension are
+sorted too. An argument left empty keeps what the property holds. A dimension has one order:
+`HierarchySortOrder` for a hierarchy beside the dimension's own checks its arguments and sets
+nothing.
+
 Some functions do nothing, because the reasons for them don't exist in SalTyDB:
 * `SaveDataAll`, `CubeSaveData`, `CubeUnload`: data is always persistent.
 * `CubeProcessFeeders`: rules need no feeders.
-* `DimensionSortOrder`, `HierarchySortOrder`: the sort is set with the `}DimensionProperties`
-  sort properties (the arguments are checked).
 * `SecurityRefresh`: security applies at once.
 * `SetInputCharacterSet`, `SetOutputCharacterSet`: files are UTF-8.
 
@@ -153,8 +160,24 @@ Behaviors worth knowing:
 * **`SubsetCreateByMDX`** takes either a dimension name or the temporary flag as its third
   argument. Without a dimension, it uses that of the set's first member (a set without members
   then aborts the run); with one, the expression is kept as it is.
-* **`Expand('%name%')`** substitutes variables, numbers formatted as `%10.3f`. An unknown
-  variable aborts the run, and a lone `%` is dropped.
+* **`Expand('%name%')`** substitutes variables, numbers formatted as `%10.3f`. A name is found
+  as it is written, and else without its spaces (`%nPlace 1%` is the variable `nPlace1`: process
+  libraries make names of a stem and a number so). An unknown variable aborts the run, and a lone
+  `%` is dropped.
+* **A colon between two texts** is the two with the colon between them: `sHier:sElem` is
+  `sHier | ':' | sElem`, the way a hierarchy's element (or a dimension's hierarchy) is named in
+  one text. It binds as `|` does; a number on either side is refused when the code is compiled.
+* **`DNLEV(dimension)`** is the number of levels of the dimension's hierarchy (of the hierarchy
+  named `'Dimension:Hierarchy'`), 0 of one that is not there.
+* **`SubsetIsAllSet` and `HierarchySubsetIsAllSet`** are also values: 1 where it was done (a
+  subset that is not there is an error, as of the statement).
+* **The functions that write an attribute** (`AttrPutS`, `AttrPutN`, `ElementAttrPutS`,
+  `ElementAttrPutN`) take a number where they take a language, and one after the language: TM1's
+  flag there asks for an alias that is already taken to be made unique. SalTyDB takes the flag
+  and writes the attribute as without it (an alias already taken is refused as ever). A language
+  named there is refused when the process runs, since values per language are not kept; so it is
+  in the fourth place of `CubeAttrPutS`, `CubeAttrPutN`, `DimensionAttrPutS` and
+  `DimensionAttrPutN`. What the flag does on TM1 was not checked against it.
 * **`ASCIIOutput` / `TextOutput`** write quoted fields:
   * the delimiter and quote character are `DatasourceASCIIDelimiter` and
     `DatasourceASCIIQuoteCharacter`;
@@ -168,9 +191,9 @@ Behaviors worth knowing:
 | `DataSource.Type` | Records |
 | --- | --- |
 | `None` | No Metadata or Data pass |
-| `ASCII` | Lines of a text file. Delimited (`asciiDelimiterType: Character`), or `FixedWidth` using each variable's `StartByte`/`EndByte`: bytes counted from 1, the end included, spaces kept. As in TM1, the bytes between two fields that no variable has are a column of their own, which a variable's `Position` counts. Empty lines are passed over. Quoted fields may contain the delimiter. Header lines are skipped. |
+| `ASCII` | Lines of a text file. Delimited (`asciiDelimiterType: Character`), or `FixedWidth` using each variable's `StartByte`/`EndByte`: bytes counted from 1, the end included, spaces kept. As in TM1, the bytes between two fields that no variable has are a column of their own, which a variable's `Position` counts. Empty lines are passed over. The quote character is read as in TM1: wherever it stands in a field, also in the middle of one, it opens a quoted section that runs to the next quote character, over delimiters and over the ends of lines; the record is all of those lines, and errors name the line it begins on. The quote characters that open and close are not kept, two in a row inside a section are one, and the end of a line inside a section is one line feed in the value (also where the file's lines end with CR LF). So one quote character in a field written without quotes (`5" pipe`) takes the following lines into that field up to the next quote character in the file, or to the end of the file, whose last line end is not part of the value: write such a file with its fields quoted and the character doubled, or set `asciiQuoteCharacter` to an empty text. A section still open after a megabyte ends the reading with an error (TM1 reads on). Header lines are skipped. |
 | `TM1CubeView` | The cells of a native view (`dataSourceNameForServer`: cube, `view`): every combination of the view's subsets, in cube dimension order. The variables hold the element names, then the value. Whatever the value variable's type, `NValue` holds a numeric cell's value, `SValue` a string cell's and `Value_Is_String` says which (a numeric value variable reads 0 at a string cell). |
-| `TM1CubeView` (an MDX view) | The cells of the view's cellset, in cellset order (the first axis varying fastest). The variables hold the members of each cell's tuple axis by axis (columns, then rows, then the slicer), then the value. Zero and consolidated cells are included (`NON EMPTY` in the query removes empty cells); the `ViewExtract...` settings do not apply. |
+| `TM1CubeView` (an MDX view) | The cells of the view's cellset, in cellset order (the first axis varying fastest). The variables hold the members of each cell's tuple axis by axis (columns, then rows, then the slicer), then the value. Every cell is given, zero and consolidated ones too, as in TM1, unless a `ViewExtractSkip...Set` function says otherwise: the setting is kept with the view, and a view nobody set it on leaves nothing out. `NON EMPTY` in the query is independent of it: it removes empty rows and columns whatever the setting. |
 | `TM1DimensionSubset` | The elements of a subset (`subset`, or all elements) |
 
 * **File paths.** Relative file names resolve against `Processes.FileDirectory` (default: the
@@ -178,7 +201,8 @@ Behaviors worth knowing:
 * **Numeric fields.** Numeric variables convert with `asciiDecimalSeparator` and
   `asciiThousandSeparator`. A field that does not convert is logged
   (`Cannot convert field number 2, value x to a real number.`), and the record is skipped.
-* **View extraction** skips zeros and consolidations by default. Rule-derived values are
+* **View extraction** skips zeros and consolidations by default from a native view, and nothing
+  from an MDX view. Rule-derived values are
   included unless `ViewExtractSkipRuleValuesSet` says otherwise. The settings are the view's
   (a view one process prepares is read with them by another; a view made over REST has the
   defaults). A cell counts by its value: an empty or zero cell is skipped whether stored or
@@ -190,7 +214,8 @@ Behaviors worth knowing:
   that, and with zeros or consolidations kept, the combinations are walked, up to 20
   million). With consolidations skipped, a string stored at a consolidated coordinate is
   still extracted unless `ViewExtractSkipConsolidatedStringsSet` is 1. With rule values
-  skipped and consolidations kept, a consolidation is the sum of the stored cells beneath it.
+  skipped and consolidations kept, a consolidation of a native view is the sum of the stored
+  cells beneath it; one of an MDX view is the value the query gives, as in TM1.
 * **`ViewZeroOut`** empties the stored leaf cells of the view, numbers and strings (a string
   stored at a consolidated coordinate too); cells a rule gives stay, and a consolidated
   element in the view empties nothing beneath it. The cells are written in one write: a cell

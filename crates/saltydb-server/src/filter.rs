@@ -24,6 +24,9 @@ pub enum Expr {
     Or(Box<Expr>, Box<Expr>),
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// `isof(Type)`: whether the item is of a type; `isof(value, Type)`:
+    /// whether a value is. The type as written, without its namespace.
+    IsOf(Option<Box<Expr>>, String),
     /// `add`, `sub`, `mul`, `div`, `mod`.
     Arith(ArithOp, Box<Expr>, Box<Expr>),
     Lambda {
@@ -32,6 +35,11 @@ pub enum Expr {
         var: String,
         body: Box<Expr>,
     },
+    /// A path or a lambda read through a type (`<alias>.NativeView/Rows`):
+    /// each type with the number of the path's segments before it, and the
+    /// path or lambda without them. What is not of the type has no value
+    /// there (null), and nothing to range over.
+    Cast(Vec<(usize, String)>, Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,6 +157,12 @@ fn tokenize(s: &str) -> Result<Vec<(usize, Tok)>, String> {
                     }
                 }
                 out.push((start, Tok::Str(v)));
+            }
+            // A date and time written bare (`2026-03-01T08:00:00Z`), as
+            // clients of the reference server write it: the text of it.
+            c if c.is_ascii_digit() && chars.get(i + 4) == Some(&'-') && instant_at(&chars[i..]).is_some() => {
+                i += instant_at(&chars[i..]).unwrap_or(1);
+                out.push((start, Tok::Str(chars[start..i].iter().collect())));
             }
             c if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())) => {
                 i += 1;
@@ -400,6 +414,15 @@ impl Parser {
                     // (Known with its arguments counted as it is read, as on the
                     // reference server: also where it would not be worked out.)
                     let name = w.to_ascii_lowercase();
+                    if name == "isof" {
+                        // (Its last argument names a type, and is no path.)
+                        let named = match args.pop() {
+                            Some(Expr::Path(p)) if p.len() == 1 && args.len() <= 1 => type_named(&p[0]),
+                            Some(_) if args.len() <= 1 => return Err(self.err("isof takes the name of a type")),
+                            _ => return Err(format!("Incorrect number of parameters specified to function {w}.")),
+                        };
+                        return Ok(Expr::IsOf(args.pop().map(Box::new), named));
+                    }
                     match arities(&name) {
                         None => return Err(format!("Function {w} unknown or currently not supported!")),
                         Some(n) if !n.contains(&args.len()) => {
@@ -409,7 +432,18 @@ impl Parser {
                     }
                     return Ok(Expr::Call(name, args));
                 }
-                let mut path = vec![w];
+                // A type the path is read as (`<alias>.NativeView/Rows`) is
+                // kept beside the path, with its place in it.
+                let cast = is_cast(&w) && self.peek() == Some(&Tok::Slash);
+                let mut casts = if cast { vec![(0, type_named(&w))] } else { Vec::new() };
+                let through = |casts: Vec<(usize, String)>, read: Expr| {
+                    if casts.is_empty() {
+                        read
+                    } else {
+                        Expr::Cast(casts, Box::new(read))
+                    }
+                };
+                let mut path = if cast { Vec::new() } else { vec![w] };
                 while self.peek() == Some(&Tok::Slash) {
                     self.pos += 1;
                     let Some(Tok::Ident(seg)) = self.next() else {
@@ -422,7 +456,7 @@ impl Parser {
                         if lower == "any" && self.peek() == Some(&Tok::RParen) {
                             self.pos += 1;
                             let body = Box::new(Expr::Lit(Val::Bool(true)));
-                            return Ok(Expr::Lambda { any: true, nav: path, var: String::new(), body });
+                            return Ok(through(casts, Expr::Lambda { any: true, nav: path, var: String::new(), body }));
                         }
                         let Some(Tok::Ident(var)) = self.next() else {
                             return Err(self.err("expecting a lambda variable"));
@@ -430,15 +464,83 @@ impl Parser {
                         self.expect(Tok::Colon, "expecting ':'")?;
                         let body = self.or()?;
                         self.expect(Tok::RParen, "expecting ')'")?;
-                        return Ok(Expr::Lambda { any: lower == "any", nav: path, var, body: Box::new(body) });
+                        let ranged = Expr::Lambda { any: lower == "any", nav: path, var, body: Box::new(body) };
+                        return Ok(through(casts, ranged));
                     }
-                    path.push(seg);
+                    if is_cast(&seg) && self.peek() == Some(&Tok::Slash) {
+                        casts.push((path.len(), type_named(&seg)));
+                    } else {
+                        path.push(seg);
+                    }
                 }
-                Ok(Expr::Path(path))
+                if path.is_empty() {
+                    return Err(self.err("expecting a property name"));
+                }
+                Ok(through(casts, Expr::Path(path)))
             }
             _ => Err(self.err("expecting an expression")),
         }
     }
+}
+
+/// Whether a path segment names a type (`<alias>.NativeView`,
+/// `<namespace>.NativeView`): a qualified name, which no property is.
+fn is_cast(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    [crate::compat::SCHEMA_ALIAS, crate::compat::TYPE_NAMESPACE].iter().any(|q| {
+        lower.strip_prefix(&q.to_ascii_lowercase()).is_some_and(|rest| rest.len() > 1 && rest.starts_with('.'))
+    })
+}
+
+/// The name of a type as `isof` compares it: without its namespace, in
+/// lower case (`Edm.String` -> `string`).
+fn type_named(written: &str) -> String {
+    written.rsplit('.').next().unwrap_or(written).to_ascii_lowercase()
+}
+
+/// How many bytes at the start of `b` are a date and time in UTC,
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]Z`; none if it does not start with one.
+fn instant_len(b: &[u8]) -> Option<usize> {
+    const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd:dd";
+    if b.len() <= SHAPE.len() || b[4] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let fits = SHAPE.iter().zip(b).all(|(s, ch)| match s {
+        b'd' => ch.is_ascii_digit(),
+        other => ch == other,
+    });
+    if !fits {
+        return None;
+    }
+    let mut n = SHAPE.len();
+    if b[n] == b'.' {
+        let digits = b[n + 1..].iter().take_while(|ch| ch.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        n += 1 + digits;
+    }
+    (b.get(n) == Some(&b'Z')).then_some(n + 1)
+}
+
+/// The same of characters (of a filter being read).
+fn instant_at(c: &[char]) -> Option<usize> {
+    let bytes: Vec<u8> = c.iter().take(40).map(|ch| if ch.is_ascii() { *ch as u8 } else { 0 }).collect();
+    instant_len(&bytes)
+}
+
+/// The whole seconds and the fraction's digits of a text that is a date
+/// and time in UTC.
+fn instant(s: &str) -> Option<(&str, &str)> {
+    (instant_len(s.as_bytes()) == Some(s.len())).then(|| (&s[..19], s[19..s.len() - 1].trim_start_matches('.')))
+}
+
+/// Two texts that are both dates and times in UTC, in time order: the
+/// whole seconds, then the fractions as fractions (`...:00.5Z` is after
+/// `...:00Z`, which the order of the texts would not say).
+fn instants(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let ((whole_a, part_a), (whole_b, part_b)) = (instant(a)?, instant(b)?);
+    Some(whole_a.cmp(whole_b).then_with(|| part_a.trim_end_matches('0').cmp(part_b.trim_end_matches('0'))))
 }
 
 pub fn parse(s: &str) -> Result<Expr, String> {
@@ -474,6 +576,17 @@ pub trait Target: Sized {
     /// What a single-valued navigation property leads to (`Some(None)`:
     /// nothing); `None` if it is no such property.
     fn follow(&self, _name: &str) -> Option<Option<Self>> {
+        None
+    }
+    /// The plain values of a collection property (the element names of a
+    /// change): a lambda ranges over them, its variable being the value.
+    /// `None` if it is no such property.
+    fn values(&self, _name: &str) -> Option<Vec<Val>> {
+        None
+    }
+    /// Whether this is of the type named (`isof`; the name without its
+    /// namespace, in lower case). `None`: types are not told apart here.
+    fn is_of(&self, _named: &str) -> Option<bool> {
         None
     }
 }
@@ -517,10 +630,12 @@ pub struct InvalidRequest;
 struct Env<'a, T> {
     it: &'a T,
     vars: Vec<(String, &'a T)>,
+    /// Lambda variables that range over plain values.
+    values: Vec<(String, Val)>,
 }
 
 pub fn evaluate<T: Target>(e: &Expr, it: &T) -> Result<bool, InvalidRequest> {
-    let env = Env { it, vars: Vec::new() };
+    let env = Env { it, vars: Vec::new(), values: Vec::new() };
     match eval(e, &env)? {
         // (A number or text is no condition.)
         Val::Num(_) | Val::Str(_) => Err(InvalidRequest),
@@ -541,6 +656,8 @@ pub fn paths(e: &Expr, f: &mut impl FnMut(&[String])) {
             paths(b, f);
         }
         Expr::Call(_, args) => args.iter().for_each(|a| paths(a, f)),
+        Expr::IsOf(value, _) => value.iter().for_each(|v| paths(v, f)),
+        Expr::Cast(_, read) => paths(read, f),
         Expr::Lambda { nav, body, .. } => {
             f(nav);
             paths(body, f);
@@ -550,7 +667,7 @@ pub fn paths(e: &Expr, f: &mut impl FnMut(&[String])) {
 
 /// Evaluates an expression to a value (used by `$orderby`).
 pub fn evaluate_value<T: Target>(e: &Expr, it: &T) -> Result<Val, InvalidRequest> {
-    let env = Env { it, vars: Vec::new() };
+    let env = Env { it, vars: Vec::new(), values: Vec::new() };
     eval(e, &env)
 }
 
@@ -586,6 +703,10 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
         Expr::Lit(v) => v.clone(),
         Expr::Int(n) => Val::Num(*n),
         Expr::Path(path) => {
+            // (A variable that stands for a plain value, named alone.)
+            if let ([_], Some((_, v))) = (&path[..], env.values.iter().rev().find(|(n, _)| *n == path[0])) {
+                return Ok(v.clone());
+            }
             let (target, rest) = match env.vars.iter().rev().find(|(n, _)| *n == path[0]) {
                 Some((_, t)) => (*t, &path[1..]),
                 None => (env.it, &path[..]),
@@ -594,6 +715,34 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
                 return Err(InvalidRequest);
             }
             path_val(target, rest)?
+        }
+        Expr::Cast(casts, read) => {
+            let path = match &**read {
+                Expr::Path(path) | Expr::Lambda { nav: path, .. } => path,
+                _ => return Err(InvalidRequest),
+            };
+            for (at, named) in casts {
+                if !cast_holds(path, *at, named, env)? {
+                    // (Not of the type: no value, and nothing to range over.)
+                    return Ok(match &**read {
+                        Expr::Lambda { any, .. } => Val::Bool(!*any),
+                        _ => Val::Null,
+                    });
+                }
+            }
+            eval(read, env)?
+        }
+        // (Of the item itself, or of the item a lambda variable stands for.)
+        Expr::IsOf(None, named) => Val::Bool(env.it.is_of(named).ok_or(InvalidRequest)?),
+        Expr::IsOf(Some(value), named) => {
+            let v = eval(value, env)?;
+            Val::Bool(match named.as_str() {
+                "string" => matches!(v, Val::Str(_)),
+                "boolean" => matches!(v, Val::Bool(_)),
+                "double" | "single" | "decimal" => matches!(v, Val::Num(_)),
+                "int32" | "int64" | "int16" | "byte" | "sbyte" => matches!(v, Val::Num(n) if n.fract() == 0.0),
+                _ => return Err(InvalidRequest),
+            })
         }
         Expr::Not(x) => Val::Bool(!eval(x, env)?.truthy()),
         Expr::And(a, b) => Val::Bool(eval(a, env)?.truthy() && eval(b, env)?.truthy()),
@@ -621,12 +770,29 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
             if rest.len() != 1 {
                 return Err(InvalidRequest);
             }
-            let items = target.navigate(&rest[0]).ok_or(InvalidRequest)?;
+            let (items, plain) = match target.navigate(&rest[0]) {
+                Some(items) => (items, Vec::new()),
+                None => (Vec::new(), target.values(&rest[0]).ok_or(InvalidRequest)?),
+            };
             let mut result = !*any;
+            for value in plain {
+                let mut values = env.values.clone();
+                values.push((var.clone(), value));
+                let inner = Env { it: env.it, vars: env.vars.clone(), values };
+                let hit = eval(body, &inner)?.truthy();
+                if *any && hit {
+                    result = true;
+                    break;
+                }
+                if !*any && !hit {
+                    result = false;
+                    break;
+                }
+            }
             for item in &items {
                 let mut vars: Vec<(String, &T)> = env.vars.clone();
                 vars.push((var.clone(), item));
-                let inner = Env { it: env.it, vars };
+                let inner = Env { it: env.it, vars, values: env.values.clone() };
                 let hit = eval(body, &inner)?.truthy();
                 if *any && hit {
                     result = true;
@@ -646,6 +812,27 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
     })
 }
 
+/// Whether what the first `at` segments of a path lead to is of the type
+/// named: the item itself (no segment), the item a lambda variable stands
+/// for, or what single-valued navigation properties lead to from there.
+/// Where types are not told apart, it is.
+fn cast_holds<T: Target>(path: &[String], at: usize, named: &str, env: &Env<'_, T>) -> Result<bool, InvalidRequest> {
+    let (start, mut walked) = match env.vars.iter().rev().find(|(n, _)| at > 0 && path.first() == Some(n)) {
+        Some((_, t)) => (*t, 1),
+        None => (env.it, 0),
+    };
+    let mut held: Option<T> = None;
+    while walked < at {
+        let from = held.as_ref().unwrap_or(start);
+        match from.follow(&path[walked]).ok_or(InvalidRequest)? {
+            Some(next) => held = Some(next),
+            None => return Ok(false),
+        }
+        walked += 1;
+    }
+    Ok(held.as_ref().unwrap_or(start).is_of(named).unwrap_or(true))
+}
+
 /// Whether an expression gives an integer: an integer literal, a property
 /// of an integer type, `length`, `indexof`, a count, and arithmetic of
 /// integers.
@@ -660,6 +847,7 @@ fn integral<T: Target>(e: &Expr, env: &Env<'_, T>) -> bool {
             path_integral(target, rest)
         }
         Expr::Arith(_, a, b) => integral(a, env) && integral(b, env),
+        Expr::Cast(_, read) => integral(read, env),
         Expr::Call(name, _) => matches!(name.as_str(), "length" | "indexof"),
         _ => false,
     }
@@ -669,7 +857,7 @@ fn compare(op: CmpOp, a: &Val, b: &Val) -> bool {
     use std::cmp::Ordering;
     let ord = match (a, b) {
         (Val::Num(x), Val::Num(y)) => x.partial_cmp(y),
-        (Val::Str(x), Val::Str(y)) => Some(x.cmp(y)),
+        (Val::Str(x), Val::Str(y)) => Some(instants(x, y).unwrap_or_else(|| x.cmp(y))),
         (Val::Bool(x), Val::Bool(y)) => Some(x.cmp(y)),
         (Val::Null, Val::Null) => Some(Ordering::Equal),
         _ => None,
@@ -713,6 +901,7 @@ fn arities(name: &str) -> Option<&'static [usize]> {
         "startswith" | "endswith" | "contains" | "substringof" | "indexof" | "concat" => &[2],
         "tolower" | "toupper" | "trim" | "length" => &[1],
         "substring" => &[2, 3],
+        "replace" => &[3],
         _ => return None,
     })
 }
@@ -770,6 +959,12 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
             };
             Val::Str(chars[start..end].iter().collect())
         }
+        // (Every occurrence, as written: the case counts.)
+        "replace" => match (s(&a[0]), s(&a[1]), s(&a[2])) {
+            (Some(x), Some(from), Some(to)) if !from.is_empty() => Val::Str(x.replace(from, to)),
+            (Some(x), Some(_), Some(_)) => Val::Str(x.to_string()),
+            _ => Val::Null,
+        },
         "concat" => match (s(&a[0]), s(&a[1])) {
             (Some(x), Some(y)) => Val::Str(format!("{x}{y}")),
             _ => Val::Null,
@@ -782,6 +977,40 @@ fn call(name: &str, a: &[Val]) -> Result<Val, InvalidRequest> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Dates and times in UTC are ordered as times: a fraction of a second
+    /// is after the whole second, however the texts would be ordered.
+    #[test]
+    fn dates_and_times_are_ordered_as_times() {
+        use std::cmp::Ordering::*;
+        for (a, b, expected) in [
+            ("2026-03-01T08:00:00Z", "2026-03-01T08:00:00.5Z", Less),
+            ("2026-03-01T08:00:00.50Z", "2026-03-01T08:00:00.5Z", Equal),
+            ("2026-03-01T08:00:00.000Z", "2026-03-01T08:00:00Z", Equal),
+            ("2026-03-01T08:00:00.123456Z", "2026-03-01T08:00:00.2Z", Less),
+            ("2026-03-01T08:00:01Z", "2026-03-01T08:00:00.999Z", Greater),
+            ("2025-12-31T23:59:59Z", "2026-01-01T00:00:00Z", Less),
+        ] {
+            assert_eq!(instants(a, b), Some(expected), "{a} {b}");
+            let lit = |t: &str| Val::Str(t.to_string());
+            assert_eq!(compare(CmpOp::Lt, &lit(a), &lit(b)), expected == Less, "{a} {b}");
+            assert_eq!(compare(CmpOp::Ge, &lit(a), &lit(b)), expected != Less, "{a} {b}");
+        }
+        // What is not both: the texts.
+        for (a, b) in
+            [("2026-03-01", "2026-03-01T08:00:00Z"), ("abc", "2026-03-01T08:00:00Z"), ("2026-03-01T08:00:00.Z", "x")]
+        {
+            assert_eq!(instants(a, b), None, "{a} {b}");
+        }
+        // Written bare in a filter, it is its text.
+        assert_eq!(
+            parse("TimeStamp ge 2026-03-01T08:00:00.5Z").unwrap(),
+            parse("TimeStamp ge '2026-03-01T08:00:00.5Z'").unwrap()
+        );
+        assert!(parse("TimeStamp ge 2026-03-01T08:00:00").is_err());
+        // (A date alone is none.)
+        assert!(parse("TimeStamp ge 2026-03-01").is_err());
+    }
 
     /// Filters changed at random (`saltydb_core::garbled_text`, the same on
     /// every run) are parsed or refused: none stops the parser, however

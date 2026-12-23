@@ -449,7 +449,7 @@ impl Node {
                     m.insert("Type".into(), def.kind.as_str().into());
                 }
             }
-            Node::User(u, _, administrator) => {
+            Node::User(u, groups, administrator) => {
                 if keep("Name") {
                     m.insert("Name".into(), u.name.clone().into());
                 }
@@ -460,7 +460,7 @@ impl Node {
                     m.insert("Password".into(), Value::Null);
                 }
                 if keep("Type") {
-                    m.insert("Type".into(), if *administrator { "Admin" } else { "User" }.into());
+                    m.insert("Type".into(), user_type(groups, *administrator).into());
                 }
                 if keep("IsActive") {
                     m.insert("IsActive".into(), user_active(&u.name).into());
@@ -492,7 +492,7 @@ impl Node {
                     m.insert("Attributes".into(), caption(&v.name));
                 }
                 match &v.kind {
-                    ViewKind::Mdx { mdx } => {
+                    ViewKind::Mdx { mdx, .. } => {
                         if keep("MDX") {
                             m.insert("MDX".into(), mdx.clone().into());
                         }
@@ -1053,20 +1053,12 @@ impl Node {
                 Ok(Node::Element(d.clone(), h.as_str().into(), id))
             }
             (Node::Hierarchy(d, h), "edges", Key::Named(_)) => {
-                let (Some(pn), Some(cn)) = (k.named("ParentName"), k.named("ComponentName")) else {
-                    return Err(Error::not_found("Edge", "").into());
-                };
-                let hh = hier(d, h);
-                let readable = |id: ElementId| {
-                    principal().element_allows(model, d.name(), id, saltydb_core::security::Level::Read)
-                };
-                let edge = (|| {
-                    let p = d.try_lookup_in(hh, pn).filter(|p| readable(*p))?;
-                    let c = d.try_lookup_in(hh, cn).filter(|c| readable(*c))?;
-                    hh.children(p).iter().find(|(k, _)| *k == c).map(|&(_, w)| Edge { parent: p, child: c, weight: w })
-                })();
-                edge.map(|e| Node::Edge(d.clone(), h.clone(), e)).ok_or_else(|| Error::not_found("Edge", "").into())
+                edge_named(model, d, h, k).ok_or_else(|| Error::not_found("Edge", "").into())
             }
+            // An element's edge by the same key (its parent is the element).
+            (Node::Element(d, h, id), "edges", Key::Named(_)) => edge_named(model, d, h, k)
+                .filter(|e| matches!(e, Node::Edge(_, _, edge) if edge.parent == *id))
+                .ok_or_else(|| Error::not_found("Edge", "").into()),
             (Node::Hierarchy(d, h), "levels", Key::Single(n)) => {
                 let n: u32 = n
                     .trim()
@@ -1369,11 +1361,14 @@ pub(super) struct FilterNode<'a> {
     /// The node's properties, built when the first of them is read: a
     /// filter or an order over several properties builds them once.
     props: std::cell::OnceCell<Map<String, Value>>,
+    /// An entry of a native view's axis, standing on its subset: all a
+    /// filter reads of one is its `Subset`.
+    entry: bool,
 }
 
 impl<'a> FilterNode<'a> {
     pub(super) fn new(model: &'a Model, node: Node) -> Self {
-        FilterNode { model, node, cells: None, props: std::cell::OnceCell::new() }
+        FilterNode { model, node, cells: None, props: std::cell::OnceCell::new(), entry: false }
     }
 
     pub(super) fn with_cells(
@@ -1381,7 +1376,7 @@ impl<'a> FilterNode<'a> {
         node: Node,
         cells: Option<(&'a Cellset, &'a crate::cellset::Cells)>,
     ) -> Self {
-        FilterNode { model, node, cells, props: std::cell::OnceCell::new() }
+        FilterNode { model, node, cells, props: std::cell::OnceCell::new(), entry: false }
     }
 
     /// A property of a cell, as the cell is rendered (`cell_property`;
@@ -1440,6 +1435,9 @@ impl Target for FilterNode<'_> {
     }
 
     fn property(&self, path: &[String]) -> Option<Value> {
+        if self.entry {
+            return None;
+        }
         // A cell's properties are read where the filter reads them (see
         // `property_val`), never through `Node::props`: that takes the
         // cells' lock the pass already holds, and says no cell has a drill.
@@ -1526,6 +1524,9 @@ impl Target for FilterNode<'_> {
     }
 
     fn follow(&self, name: &str) -> Option<Option<Self>> {
+        if self.entry {
+            return name.eq_ignore_ascii_case("Subset").then(|| Some(FilterNode::new(self.model, self.node.clone())));
+        }
         let canonical = crate::schema::single_navigation(self.node.type_name(), name)?;
         match self.node.nav(self.model, canonical)? {
             Nav::One(node) => Some(Some(FilterNode::new(self.model, node))),
@@ -1534,7 +1535,42 @@ impl Target for FilterNode<'_> {
         }
     }
 
+    fn is_of(&self, named: &str) -> Option<bool> {
+        if self.entry {
+            return None;
+        }
+        Some(match &self.node {
+            // (A view is of its kind, and a view.)
+            Node::View(_, v, _) => match v.kind {
+                saltydb_core::view::ViewKind::Mdx { .. } => matches!(named, "mdxview" | "view"),
+                saltydb_core::view::ViewKind::Native(_) => matches!(named, "nativeview" | "view"),
+            },
+            node => node.type_name().eq_ignore_ascii_case(named),
+        })
+    }
+
     fn navigate(&self, name: &str) -> Option<Vec<Self>> {
+        if self.entry {
+            return None;
+        }
+        // The entries of a native view's axis (an MDX view has none).
+        if let Node::View(c, v, _) = &self.node {
+            if let Some(axis) = ["Rows", "Columns", "Titles"].iter().find(|a| a.eq_ignore_ascii_case(name)) {
+                let saltydb_core::view::ViewKind::Native(n) = &v.kind else { return Some(Vec::new()) };
+                let entries: Vec<&saltydb_core::view::ViewAxis> = match *axis {
+                    "Rows" => n.rows.iter().collect(),
+                    "Columns" => n.columns.iter().collect(),
+                    _ => n.titles.iter().map(|t| &t.axis).collect(),
+                };
+                return Some(
+                    entries
+                        .into_iter()
+                        .filter_map(|e| super::writes::axis_subset_node(self.model, c, v, e).ok())
+                        .map(|node| FilterNode { entry: true, ..FilterNode::new(self.model, node) })
+                        .collect(),
+                );
+            }
+        }
         let canonical = self.node.nav_props().iter().find(|p| p.eq_ignore_ascii_case(name))?;
         match self.node.nav(self.model, canonical)? {
             Nav::Many(items) => Some(items.into_iter().map(|node| FilterNode::new(self.model, node)).collect()),
@@ -1625,12 +1661,45 @@ pub(super) fn api_token_json(user: &str, t: &saltydb_core::security::ApiToken) -
     })
 }
 
+/// A user's `Type`: the administrative group it is in (the first of the
+/// groups of all rights, of security, of data and of operations), else a
+/// plain user. (A member of the data group read `User`: a client that sets
+/// the type with the group read back another than it wrote.)
+fn user_type(groups: &[String], administrator: bool) -> &'static str {
+    use saltydb_core::security::{DATA_ADMIN, OPERATIONS_ADMIN, SECURITY_ADMIN};
+    let member = |g: &str| groups.iter().any(|x| x.eq_ignore_ascii_case(g));
+    if administrator {
+        "Admin"
+    } else if member(SECURITY_ADMIN) {
+        SECURITY_ADMIN
+    } else if member(DATA_ADMIN) {
+        DATA_ADMIN
+    } else if member(OPERATIONS_ADMIN) {
+        OPERATIONS_ADMIN
+    } else {
+        "User"
+    }
+}
+
 /// A user entity with its groups.
 pub(super) fn user_node(model: &Model, name: &str) -> Option<Node> {
     let info = model.user(name)?.clone();
     let (groups, admin) =
         saltydb_core::security::Principal::for_user(model, &info.name).map(|p| (p.groups, p.admin)).unwrap_or_default();
     Some(Node::User(Box::new(info), groups, admin))
+}
+
+/// The edge a key names by its two elements (`Edges(ParentName='p',
+/// ComponentName='c')`), both of which the caller may read.
+fn edge_named(model: &Model, d: &Arc<Dimension>, h: &str, k: &Key) -> Option<Node> {
+    let hh = hier(d, h);
+    let end = |property: &str| {
+        let id = d.try_lookup_in(hh, k.named(property)?)?;
+        principal().element_allows(model, d.name(), id, saltydb_core::security::Level::Read).then_some(id)
+    };
+    let (parent, child) = (end("ParentName")?, end("ComponentName")?);
+    let (_, weight) = *hh.children(parent).iter().find(|(c, _)| *c == child)?;
+    Some(Node::Edge(d.clone(), h.to_string(), Edge { parent, child, weight }))
 }
 
 /// A key given by the name of its property (`Cubes(Name='c')`).

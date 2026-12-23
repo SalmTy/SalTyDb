@@ -741,3 +741,26 @@ fn a_branch_moved_to_another_parent() {
     .unwrap();
     assert_eq!((num(&db, "K", &["P", "v"]), num(&db, "K", &["Q", "v"])), (0.0, 12.0));
 }
+
+/// `HierarchyDeleteElements` and `DimensionDeleteElements` delete the
+/// elements a subset lists (a dynamic one: those it gives then), with
+/// their cells; the other elements stay, and a subset that is not there
+/// is a minor error that deletes nothing.
+#[test]
+fn a_process_deletes_the_elements_of_a_subset() {
+    let db = small();
+    put(&db, "C", &["a", "v"], 1.0);
+    put(&db, "C", &["b", "v"], 2.0);
+    put(&db, "C", &["c", "v"], 4.0);
+    db.execute(vec![subset("A", "Out", None, &["c"]), subset("A", "Dyn", Some("{[A].[A].[a]}"), &[])]).unwrap();
+    assert_eq!(num(&db, "C", &["Tot", "v"]), -1.0);
+    run_ok(&db, "HierarchyDeleteElements('A', 'A', 'Out');");
+    assert_eq!(names(&db, "A", "A"), "Tot a b");
+    assert_eq!(num(&db, "C", &["Tot", "v"]), 3.0);
+    run_ok(&db, "DimensionDeleteElements('A', 'Dyn');");
+    assert_eq!(names(&db, "A", "A"), "Tot b");
+    assert_eq!(num(&db, "C", &["Tot", "v"]), 2.0);
+    let o = run(&db, &prolog("DimensionDeleteElements('A', 'Ghost');"));
+    assert_eq!(o.status, ti::Status::HasMinorErrors, "{:?}", o.log.map(|l| l.lines));
+    assert_eq!(names(&db, "A", "A"), "Tot b");
+}

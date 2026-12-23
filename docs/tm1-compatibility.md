@@ -66,9 +66,19 @@ same error code.
   rejected with `400`. Response `headers` carry `etag`/`location` where applicable and a
   `content-type` for errors and non-JSON results (`text/plain` for `204`).
 * `Prefer: respond-async`: `202` with a `Location` relative to the request URL
-  (`../../_async('id')`) and `Preference-Applied: respond-async`. Results come back as
-  `application/http` and can be read repeatedly; `DELETE` gives `204`, then `410`; unknown ids
-  give `404`. Works for `$batch` too.
+  (`../../_async('id')`) and `Preference-Applied: respond-async`; a result asked for while its
+  request runs is `202` again with `Location: _async('id')` and `Cache: no-cache`. Results come back as
+  `application/http` (no `Accept`, `*/*`, `application/http`), or with `Accept: application/json`
+  or `text/plain` as the request's own response: always `200`, the status the request ended with
+  in `AsyncResult` (`204 No Content`, `201 Created`, `400 Bad Request`), its own headers and
+  body. They can be read repeatedly, in either form; `DELETE` gives `204`, then `410`; unknown ids
+  give `404`. Works for `$batch` too. The `DELETE` of something that is not there is answered
+  `404` at once (seen in TM1 for an element; other methods, and a member of a subset, were not
+  asked, and are taken here with `202`, their result holding the `404`).
+* An `Accept` without JSON (`text/plain`, `application/http`) on a request answered with JSON or
+  with nothing is `400`, and the request does nothing (seen for `ExecuteProcess`).
+* `Cache-Control: no-cache` on every answer but the `204` of a run or a sign-out and the text of a
+  log; `Content-Type: text/plain` on `204`; `Location` of a new cellset.
 
 **MDX and cellsets**
 * `ExecuteMDX` returns `201` with the cellset; the last axis is the slicer, holding every cube
@@ -175,6 +185,14 @@ Commit and rollback permutations, each verified against TM1:
 | `AddClient` then `AssignClientToGroup` in the same procedure | Assignment ignored (the client exists only after the procedure) |
 | Output files (`ASCIIOutput`) | Never rolled back; each procedure's first write starts the file afresh |
 
+A text file as a data source, with the default quote character (16 files read by TM1 and by
+SalTyDB, the same records): a quote character anywhere in a field opens a quoted section that
+runs to the next quote character, over delimiters and line ends; the quote characters are not
+kept, two in a row inside a section are one, and a line end inside a section is one line feed in
+the value, whatever the file's line ends. One quote character in a field written without quotes
+therefore takes the rest of the file into that field, up to the next quote character if there
+is one.
+
 Chores (`16_chores.json`): every task runs even after a failing one; a task's `ProcessError`
 keeps its changes and `ProcessRollback` undoes them; `tm1.Execute` answers `500` when any task
 ended with minor errors, messages, an abort or a rollback (not for `ProcessQuit`); steps are
@@ -187,7 +205,7 @@ it touches, with two-phase commit.
 **Threads and cancellation**: `Threads` lists running requests; `tm1.CancelOperation` makes the
 cancelled request fail with `500` code 174 and rolls a process run back, as in TM1.
 
-**A dashboard client's requests** (`34_client_rest.json`, 172 steps captured from the reference server): the
+**Requests of the forms a dashboard client sends** (`34_client_rest.json`, 172 steps made by a generator, their answers captured from the reference server; no such client was run): the
 compact format (`tm1.compact=v0`) for cellsets, member sets and partitions;
 `odata.metadata=none` without `@odata.id`; `$select` paths (`Attributes/Region`); axes
 filtered by ordinal, members with `Children($count=true;$top=0)` and `Parent`, cells with
@@ -231,12 +249,24 @@ of the engine (`zero_suppression`).
 * Cell security: `NON EMPTY` and `NonEmpty` keep the row of a cell the user may not read (it
   counts by the value it holds; its cells are shown empty). Every expression of a query reads
   such a cell as empty: a `Filter` on its value, a `TopCount` by it, a calculated member over it.
-* A view as a process's data source: empty and consolidated cells are skipped and rule values
-  given unless the `ViewExtractSkip...Set` functions say otherwise, and what they say is kept
+* A native view as a process's data source: empty and consolidated cells are skipped and rule
+  values given unless the `ViewExtractSkip...Set` functions say otherwise, and what they say is kept
   with the view (a view made by another process, or over REST, is read with its own settings).
   With rule values skipped and consolidations kept, a consolidation is the sum of the stored
   cells beneath it. `ViewExtractSkipConsolidatedStringsSet` leaves out the strings stored at
   consolidated coordinates.
+* An MDX view as a process's data source leaves nothing out until a `ViewExtractSkip...Set`
+  function says so; then it leaves out what a native view would, and the setting is kept with the
+  view (a later run that sets nothing reads by it). Asked of TM1 with a cube of 4 by 3 cells (3
+  stored, 1 a rule gives, 3 consolidations, 5 empty), with zeros, consolidations and rule values
+  skipped (1) or not (0): 0/0/0 gives 12 records, 1/0/0 7, 0/1/0 9, 0/0/1 11 and 1/1/1 3, from an
+  MDX view as from a native one, on both servers. With rule values skipped and consolidations
+  kept, the consolidation over the rule's cell comes with the query's value from the MDX view and
+  as the sum of the stored cells from the native view, also on both. `NON EMPTY` in the query is
+  independent of the settings. The fields are the columns' members, the rows', then the value. Not
+  asked of TM1: a string at a consolidated coordinate of an MDX view (given, as from a native
+  view, unless `ViewExtractSkipConsolidatedStringsSet` is 1), and whether giving the view another
+  query keeps its settings (it does here).
 * `ViewZeroOut` empties the stored leaf cells of the view, strings too (one stored at a
   consolidated coordinate included), not what a rule gives; a consolidated element in the view
   empties nothing beneath it. An MDX view is emptied of the leaves it shows.
@@ -283,8 +313,8 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | `MID` in MDX | `400` (not implemented) | Supported | Microsoft MDX; harmless superset |
 | Session subsets | Not in TM1 11 (`tm1.CreateSessionSubset` is `404`) | `tm1.CreateSessionSubset`, `SessionSubsets` | Spec; newer clients use them |
 | Numeric attributes written as 0 | Kept: an element shows 0 where an attribute never written is left out | Cleared, as any cell written with 0; kept and shown as on the reference server with `Engine.KeepNumericAttributeZeros` | An artefact of the reference server's storage |
-| `Configuration`, `Server` | TM1's version, ports, CAM and many other properties | Name, version, HTTP port, TLS, security mode, whether clustered; TM1's other properties are not there | It is another product |
-| `ActiveConfiguration`, `StaticConfiguration` | `tm1s.cfg`'s parameters in TM1's sections (`Administration`, `Modelling`, ...) | SalTyDB's configuration in its file's sections (`Server`, `Logging`, `Reporting`, `Cluster`, `Database`), secrets hidden; `PATCH` changes `Server.BatchParallelReads` | Configured through one JSON file, of another shape |
+| `Configuration`, `Server` | TM1's version, ports, CAM and many other properties | Name, version, HTTP port, TLS, security mode, whether clustered; TM1's other properties are not there. `ProductVersion` is SalTyDB's version; with [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1) it is `11.8.02900.0`, the TM1 REST API level this build is validated against in TM1's form, for clients that choose their requests by it. `SalTyDBVersion` is SalTyDB's version either way | It is another product; a client that reads digits out of the version needs TM1's form |
+| `ActiveConfiguration`, `StaticConfiguration` | `tm1s.cfg`'s parameters in TM1's sections (`Administration`, `Modelling`, ...) | SalTyDB's configuration in its file's sections (`Server`, `Logging`, `Reporting`, `Cluster`, `Database`), secrets hidden, and beside them `Administration/DisableSandboxing` (`false`) and `Modelling/EnableNewHierarchyCreation` (`true`), which clients ask for at connect and which say what the server does; `PATCH` changes `Server.BatchParallelReads` | Configured through one JSON file, of another shape |
 | `$batch` execution | One request after another | Consecutive reads in parallel, same results and order; serial with `Prefer: saltydb.batch=serial` or `Server.BatchParallelReads` 1 | Spec: parallel batches |
 | Feeder traces (`tm1.TraceFeeders`, `tm1.CheckFeeders`) | The cells a cell feeds; the unfed cells | Always empty | The engine needs no feeders: nothing is ever unfed |
 | Totals over rule cells | The sum of the fed cells only | The sum of every leaf | A model can lean on this: a ratio that reads a total (the total of the currencies) gives the same value at every leaf of that dimension, and only the leaf with data is fed, so the total there is the ratio once; here it is the ratio once per leaf (3 currencies: 3 times). Elsewhere the reference server is the one that is wrong (a movement summed over months leaves out every month that went to zero). The statement is taken as written, as the programmed truth; the port lists such statements as rule warnings (`saltydb.RuleWarnings`) to be rewritten as `C:` rules on the total |
@@ -294,6 +324,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | `ServerSandboxesDelete` conditions | Not confirmed: no condition form deleted anything on the reference server | `property:operator:value` (`client`, `sandbox`; `=`, `<>`; wildcards) | Unverified |
 | `NewDateFormatter` | Every ICU locale and time zone | `en_US`, `en_GB`, `de_DE`, `fr_FR` (others as `en_US`); UTC and fixed offsets (a named zone is read as UTC) | No time zone database is bundled |
 | `ExecuteCommand` | Starts the program named on the command line | Runs the command line through `cmd /C` (Windows) or `sh -c`; `Processes.AllowExecuteCommand` can switch it off | Shell built-ins (`copy`, `del`) work as well |
+| A quoted section of a text data source that is never closed | The rest of the file is the field's value (no limit was found) | The same up to a megabyte; past that the reading ends with an error that names the line the section began on | A file with one stray quote character is not read whole into one field |
 | `GetProcessErrorFileDirectory` | The log directory | The process file folder (error logs are kept in memory) | |
 | `FormattedValue` with an element `Format` | Not always the format (`1234.5678` with `#,##0.000` gave `1,234.57`) | The value in the format (`1,234.568`) | `FormatString` is the same on both |
 | `AllowSeparateNandCRules` | A setting, off by default: the first rule statement whose area holds a cell decides, whatever its qualifier (`['x'] = N: 1; ['x'] = C: 5;` leaves the totals to their consolidation) | Always as with the setting on: a statement whose qualifier does not fit the cell is passed over and the next tried (the totals are 5). No setting | One way to select a statement instead of two; the way models with separate `N:` and `C:` statements expect |
@@ -330,6 +361,9 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | Sandbox storage | A copy of changed data per sandbox, loaded and unloaded | A layer of changed cells over the live base data; always loaded (`IsLoaded` true, `IsQueued` false) | Cubes are too large to copy; base changes show through |
 | Deleting a dimension's default hierarchy | Allowed; leaves only `Leaves` | Rejected (400) | Protects the model from an unusable dimension |
 | Service document and `$metadata` | All TM1 entity sets | Only implemented features | Unported features are not advertised |
+| `Connection: keep-alive` on every answer | Sent | Not sent (written in the message of an `_async` result, as TM1 does) | What HTTP/1.1 means without it; it has no place in HTTP/2 |
+| `Content-Length: 0` on `204` | Sent | Not sent | HTTP forbids it (RFC 9110, 8.6) |
+| Type of a process error log's text | `text/plain` | `text/plain; charset=utf-8` | Without it a client may read the text in another character set |
 | Error messages | TM1 wording | SalTyDB's own wording; the same status and error code | Clients act on the status and the code |
 | `$batch` `dependsOn`, `atomicityGroup`, `$<id>` references | Rejected (`400`) | Supported (OData 4.01) | Atomic multi-request transactions |
 | `NON EMPTY` over tuples with calculated members | Decided by the tuple's stored members alone: kept where those hold data, whatever the calculated member gives. A member that is `null` (a spacer) stays beside a stored member with data, and beside another such member; a member that is a constant is dropped beside a stored member without data. On an axis put together from many crossjoins of layered calculated members the columns come and go from run to run: seven different lists of columns in forty runs of one query, three columns that hold values kept in 27 to 33 of them, none of the lists the columns with a value | By the cells' values, the same every time: the columns that hold a value in some row. Spacer members are dropped with the rest of the empty ones, deliberately: reports that put `null` members under `NON EMPTY` as separators lean on the reference server ignoring calculated members there | The reference server's answer is not one answer; the query and its answer without `NON EMPTY` (the same on both servers, cell for cell) are the test `ledger_shape` |
@@ -350,7 +384,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | Processes that call themselves | Allowed (until a stack limit) | Stopped at `Processes.MaxNesting` | Predictable failure |
 | Chore `StartTime` | Server local time with its offset | UTC (`Z`) | Same instant; independent of the host's time zone |
 | `SingleCommit` chores | One commit at the end | Each task commits when it ends | Same final state; other users see tasks' changes earlier |
-| Session cookie | `TM1SessionId`, an opaque id | `SalTyDBSessionToken`, a signed JWT (user, session number, issue time) | Naming convention; self-describing, tamper-evident tokens. Clients return whatever cookie they receive. |
+| Session cookie | `TM1SessionId`, an opaque id | `SalTyDBSessionToken`, a signed JWT (user, session number, issue time); named `TM1SessionId` with [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1) | Naming convention; self-describing, tamper-evident tokens. Most clients return whatever cookie they receive; those that look for TM1's name need the setting. |
 | Locks | Readers and writers block on locks held by processes | Readers never wait and writers never wait for readers (queries read consistent snapshots); a process locks only the cubes it writes; model changes run alongside it; a writer waiting longer than `LockWaitSeconds` fails with `409` | Spec: maximum parallelism |
 | Cancellation message | `TM1UserException: Cancel` | "The work was cancelled." (same code 174) | SalTyDB's own wording |
 | `Threads` locks and system threads | Lock counts, system threads | Lock counts 0; requests and chore runs only | Not tracked |
