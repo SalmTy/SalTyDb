@@ -311,7 +311,7 @@ pub(crate) fn samples() -> Vec<Op> {
             extract: Default::default(),
         }),
     };
-    let mdx_view = View { name: s("Mdx view"), kind: ViewKind::Mdx { mdx: s("SELECT {} ON 0 FROM [C]") } };
+    let mdx_view = View { name: s("Mdx view"), kind: ViewKind::mdx("SELECT {} ON 0 FROM [C]") };
     let mut process = crate::ti::Process::new("Load");
     process.prolog = s("x = 1;\r\n");
     let mut chore = crate::ti::Chore::new("Nightly", -5);

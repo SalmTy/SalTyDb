@@ -23,7 +23,7 @@ from test_cells_cubes import (  # noqa: E402,F401
     leaves,
     model,
 )
-from test_cells_read import GAP_VIEW_EXTRACT_ZEROS, GRID, TITLED  # noqa: E402
+from test_cells_read import GRID, TITLED  # noqa: E402
 from test_cells_views import BY_MDX, NATIVE, views  # noqa: E402,F401
 from test_cells_write import changed  # noqa: E402
 
@@ -145,14 +145,12 @@ def test_execute_mdx_dataframe_async(model):
     ]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=GAP_VIEW_EXTRACT_ZEROS)
 def test_execute_mdx_dataframe_through_a_file(model):
     tm1 = model
     # (TM1py makes a view, has a process write it to a file on the server, and reads the file.)
     frame = tm1.cells.execute_mdx_dataframe(UNITS_AT_X, use_blob=True)
     assert list(frame.columns) == [ROWS, COLS, MEASURES, "Value"]
-    # What the caller asked for: the cells that hold something (skip_zeros is on by default). The
-    # empty cell of Brin C comes back too, as a row with 0.
+    # The cells that hold something (skip_zeros is on by default): the empty cell of Brin C is left out.
     assert rows(frame) == [["Brin A", "Tarv X", "Glem Units", 5.0], ["Brin B", "Tarv X", "Glem Units", 7.0]]
     assert tm1.views.get_all_names(CUBE) == ([], [])
 

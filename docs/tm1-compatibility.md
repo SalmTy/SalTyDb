@@ -245,12 +245,24 @@ of the engine (`zero_suppression`).
 * Cell security: `NON EMPTY` and `NonEmpty` keep the row of a cell the user may not read (it
   counts by the value it holds; its cells are shown empty). Every expression of a query reads
   such a cell as empty: a `Filter` on its value, a `TopCount` by it, a calculated member over it.
-* A view as a process's data source: empty and consolidated cells are skipped and rule values
-  given unless the `ViewExtractSkip...Set` functions say otherwise, and what they say is kept
+* A native view as a process's data source: empty and consolidated cells are skipped and rule
+  values given unless the `ViewExtractSkip...Set` functions say otherwise, and what they say is kept
   with the view (a view made by another process, or over REST, is read with its own settings).
   With rule values skipped and consolidations kept, a consolidation is the sum of the stored
   cells beneath it. `ViewExtractSkipConsolidatedStringsSet` leaves out the strings stored at
   consolidated coordinates.
+* An MDX view as a process's data source leaves nothing out until a `ViewExtractSkip...Set`
+  function says so; then it leaves out what a native view would, and the setting is kept with the
+  view (a later run that sets nothing reads by it). Asked of TM1 with a cube of 4 by 3 cells (3
+  stored, 1 a rule gives, 3 consolidations, 5 empty), with zeros, consolidations and rule values
+  skipped (1) or not (0): 0/0/0 gives 12 records, 1/0/0 7, 0/1/0 9, 0/0/1 11 and 1/1/1 3, from an
+  MDX view as from a native one, on both servers. With rule values skipped and consolidations
+  kept, the consolidation over the rule's cell comes with the query's value from the MDX view and
+  as the sum of the stored cells from the native view, also on both. `NON EMPTY` in the query is
+  independent of the settings. The fields are the columns' members, the rows', then the value. Not
+  asked of TM1: a string at a consolidated coordinate of an MDX view (given, as from a native
+  view, unless `ViewExtractSkipConsolidatedStringsSet` is 1), and whether giving the view another
+  query keeps its settings (it does here).
 * `ViewZeroOut` empties the stored leaf cells of the view, strings too (one stored at a
   consolidated coordinate included), not what a rule gives; a consolidated element in the view
   empties nothing beneath it. An MDX view is emptied of the leaves it shows.

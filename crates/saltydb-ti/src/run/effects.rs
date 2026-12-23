@@ -1128,7 +1128,7 @@ impl<'db> Run<'db, '_> {
                     )));
                 }
                 if !set {
-                    return create(self, f, ViewKind::Mdx { mdx: s(2) }, n(3) != 0.0);
+                    return create(self, f, ViewKind::mdx(s(2)), n(3) != 0.0);
                 }
                 save(self, f, ViewPatch { mdx: Some(s(2)), ..ViewPatch::default() })
             }
@@ -1162,12 +1162,9 @@ impl<'db> Run<'db, '_> {
             | Builtin::ViewExtractSkipCalcsSet
             | Builtin::ViewExtractSkipRuleValuesSet
             | Builtin::ViewExtractSkipConsolidatedStringsSet => {
+                // (Kept with an MDX view as with a native one.)
                 if existing.is_none() {
                     return Err(missing());
-                }
-                // (An MDX view gives its cellset: the settings do not apply.)
-                if native(&existing).is_none() {
-                    return Ok(Val::Num(0.0));
                 }
                 let on = Some(n(2) != 0.0);
                 let mut patch = ViewPatch::default();
@@ -1234,7 +1231,7 @@ impl<'db> Run<'db, '_> {
         let model = self.data_model();
         let cube = &model.cube(cube.name()).map_err(|e| Signal::Minor(e.to_string()))?.clone();
         let query = match model.view(cube, view).map(|v| v.kind.clone()) {
-            Ok(saltydb_core::view::ViewKind::Mdx { mdx }) => Some(mdx),
+            Ok(saltydb_core::view::ViewKind::Mdx { mdx, .. }) => Some(mdx),
             _ => None,
         };
         // (Not in a sandbox, nor with old values logged, a lock anywhere,

@@ -30,7 +30,7 @@ fn native(columns: Vec<ViewAxis>, rows: Vec<ViewAxis>, titles: Vec<ViewTitle>) -
 }
 
 fn mdx_view(name: &str, q: &str) -> View {
-    View { name: name.into(), kind: ViewKind::Mdx { mdx: q.into() } }
+    View { name: name.into(), kind: ViewKind::mdx(q) }
 }
 
 fn put_view(db: &Database, v: View) -> saltydb_core::Result<u64> {

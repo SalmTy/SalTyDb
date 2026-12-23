@@ -425,7 +425,7 @@ fn private_views_and_subsets_are_published() {
     let db = small();
     let private = |name: &str| {
         let mdx = "SELECT {[A].[A].[a]} ON 0 FROM [C]".to_string();
-        let view = View { name: name.into(), kind: ViewKind::Mdx { mdx } };
+        let view = View { name: name.into(), kind: ViewKind::mdx(mdx) };
         db.execute(vec![Op::CreatePrivateView { user: "admin".into(), cube: "C".into(), view }]).unwrap();
     };
     let subset = || {

@@ -20,8 +20,24 @@ pub struct View {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ViewKind {
-    Mdx { mdx: String },
+    Mdx {
+        mdx: String,
+        /// What the view leaves out as a process's data source: nothing
+        /// until a process says so (see [`ViewExtract::NONE`]). Written
+        /// only where something is left out: a view nobody set it on is
+        /// stored as it was before the settings were kept for MDX views.
+        #[serde(default = "ViewExtract::none", skip_serializing_if = "ViewExtract::is_none")]
+        extract: ViewExtract,
+    },
     Native(NativeView),
+}
+
+impl ViewKind {
+    /// An MDX view of this query, as one is made: nothing left out of
+    /// what it gives a process.
+    pub fn mdx(mdx: impl Into<String>) -> ViewKind {
+        ViewKind::Mdx { mdx: mdx.into(), extract: ViewExtract::NONE }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,7 +55,9 @@ pub struct NativeView {
 /// What a view gives when a process reads it as its data source (the
 /// `ViewExtractSkip...Set` functions). The settings are the view's: a view
 /// one process prepares is read with them by another, as on the reference
-/// server.
+/// server. A native view starts with empty and consolidated cells left out
+/// (`default`), an MDX view with nothing left out ([`ViewExtract::NONE`]),
+/// as the reference server's do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewExtract {
     /// Leaves out empty cells (a zero, an empty string).
@@ -51,6 +69,24 @@ pub struct ViewExtract {
     /// Leaves out strings stored at consolidated coordinates (given
     /// otherwise, also when consolidated cells are left out).
     pub skip_consolidated_strings: bool,
+}
+
+impl ViewExtract {
+    /// Nothing left out: what an MDX view starts with.
+    pub const NONE: ViewExtract = ViewExtract {
+        skip_zeroes: false,
+        skip_calcs: false,
+        skip_rule_values: false,
+        skip_consolidated_strings: false,
+    };
+
+    fn none() -> ViewExtract {
+        ViewExtract::NONE
+    }
+
+    fn is_none(&self) -> bool {
+        *self == ViewExtract::NONE
+    }
 }
 
 impl Default for ViewExtract {
@@ -161,7 +197,7 @@ pub struct ViewPatch {
 }
 
 impl ViewPatch {
-    /// Whether the patch gives parts of a native view.
+    /// Whether the patch gives parts only a native view has.
     fn native(&self) -> bool {
         self.columns.is_some()
             || self.rows.is_some()
@@ -169,20 +205,42 @@ impl ViewPatch {
             || self.suppress_empty_columns.is_some()
             || self.suppress_empty_rows.is_some()
             || self.format_string.is_some()
-            || self.skip_zeroes.is_some()
-            || self.skip_calcs.is_some()
-            || self.skip_rule_values.is_some()
-            || self.skip_consolidated_strings.is_some()
             || self.axis_move.is_some()
     }
 
+    /// The settings of a data source the patch gives, put into `x`.
+    fn extract_into(&self, x: &mut ViewExtract) {
+        for (to, given) in [
+            (&mut x.skip_zeroes, self.skip_zeroes),
+            (&mut x.skip_calcs, self.skip_calcs),
+            (&mut x.skip_rule_values, self.skip_rule_values),
+            (&mut x.skip_consolidated_strings, self.skip_consolidated_strings),
+        ] {
+            if let Some(b) = given {
+                *to = b;
+            }
+        }
+    }
+
     /// The given parts put into `v` (parts of a native view into an MDX view,
-    /// or a native view left with no axis, are refused).
+    /// or a native view left with no axis, are refused). What a view leaves
+    /// out as a data source is a part of either kind, and an MDX view
+    /// given another query keeps it.
     pub fn apply(&self, v: &mut View) -> Result<()> {
         if let Some(mdx) = &self.mdx {
-            v.kind = ViewKind::Mdx { mdx: mdx.clone() };
+            let extract = match &v.kind {
+                ViewKind::Mdx { extract, .. } => *extract,
+                ViewKind::Native(_) => ViewExtract::NONE,
+            };
+            v.kind = ViewKind::Mdx { mdx: mdx.clone(), extract };
+        }
+        if let ViewKind::Mdx { extract, .. } = &mut v.kind {
+            self.extract_into(extract);
         }
         if !self.native() {
+            if let ViewKind::Native(n) = &mut v.kind {
+                self.extract_into(&mut n.extract);
+            }
             return Ok(());
         }
         let ViewKind::Native(n) = &mut v.kind else {
@@ -220,17 +278,7 @@ impl ViewPatch {
         if let Some(f) = &self.format_string {
             n.format_string = f.clone();
         }
-        let x = &mut n.extract;
-        for (to, given) in [
-            (&mut x.skip_zeroes, self.skip_zeroes),
-            (&mut x.skip_calcs, self.skip_calcs),
-            (&mut x.skip_rule_values, self.skip_rule_values),
-            (&mut x.skip_consolidated_strings, self.skip_consolidated_strings),
-        ] {
-            if let Some(b) = given {
-                *to = b;
-            }
-        }
+        self.extract_into(&mut n.extract);
         if n.columns.is_empty() && n.rows.is_empty() && n.titles.is_empty() {
             return Err(Error::invalid(format!("View '{}' would have no axis", v.name)));
         }
@@ -546,7 +594,7 @@ impl View {
     /// `ViewAxis::set_mdx`).
     pub fn mdx(&self, cube: &str, public: bool) -> String {
         match &self.kind {
-            ViewKind::Mdx { mdx } => mdx.clone(),
+            ViewKind::Mdx { mdx, .. } => mdx.clone(),
             ViewKind::Native(n) => n.to_mdx(cube, public),
         }
     }
@@ -554,6 +602,36 @@ impl View {
 
 #[cfg(test)]
 mod tests {
+    /// An MDX view is stored with what it leaves out as a data source
+    /// only where it leaves something out: one nobody set anything on is
+    /// the bytes it was before the settings were kept for MDX views, and
+    /// those bytes are read as a view that leaves nothing out. One with a
+    /// setting comes back with it.
+    #[test]
+    fn an_mdx_view_stores_what_it_leaves_out_only_where_it_does() {
+        use ciborium::Value;
+        let text = |t: &str| Value::Text(t.to_string());
+        let query = "SELECT {} ON 0 FROM [C]";
+        let stored = |kind: &super::ViewKind| Value::serialized(kind).unwrap();
+        let read = |v: &Value| v.deserialized::<super::ViewKind>().unwrap();
+        let before = Value::Map(vec![(text("Mdx"), Value::Map(vec![(text("mdx"), text(query))]))]);
+        let plain = super::ViewKind::mdx(query);
+        assert_eq!(stored(&plain), before);
+        assert_eq!(read(&before), plain);
+        assert!(matches!(&plain, super::ViewKind::Mdx { extract, .. } if *extract == super::ViewExtract::NONE));
+        let none = super::ViewExtract::NONE;
+        for extract in [
+            super::ViewExtract { skip_zeroes: true, ..none },
+            super::ViewExtract { skip_calcs: true, ..none },
+            super::ViewExtract { skip_rule_values: true, ..none },
+            super::ViewExtract::default(),
+        ] {
+            let set = super::ViewKind::Mdx { mdx: query.into(), extract };
+            assert_ne!(stored(&set), before, "{extract:?}");
+            assert_eq!(read(&stored(&set)), set, "{extract:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

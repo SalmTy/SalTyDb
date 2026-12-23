@@ -9,7 +9,7 @@ TM1py cannot be started at all. Every run and every replay below has it on, exce
 
 | Client | Version | What was run | Result (2026-12-22, SalTyDB 0.9.0-beta.26) |
 | --- | --- | --- | --- |
-| TM1py | 2.7.0, Python 3.12 | 473 scenarios of our own (`tools/clients/tm1py`) against a server started for the run | 445 pass; 28 are calls SalTyDB does not answer as TM1py needs, each marked with the request and the answer |
+| TM1py | 2.7.0, Python 3.12 | 473 scenarios of our own (`tools/clients/tm1py`) against a server started for the run | 447 pass; 26 are calls SalTyDB does not answer as TM1py needs, each marked with the request and the answer |
 | mdxpy | 1.3.2 | every set function it builds, executed (in the TM1py scenarios, `test_run_mdxpy.py`, 89 scenarios) | all pass |
 | RushTI | 2.4.0 | a task file of 20 tasks of one process with dependencies, in five ranks of four, on four workers (`tools/clients/rushti`) | all 20 ran, none before a task it needed, and several at the same time, never more than the four workers (by the times the processes wrote) |
 | bedrock | 4.1.4 | all 91 processes posted and compiled; one scenario of nine families run and its result checked by hand (`tools/clients/bedrock`) | 91 posted, 88 compile, 9 of 9 scenarios give their result |
@@ -67,18 +67,15 @@ process code, whose forms have tests in `tests/regress_server/process_library.rs
 
 ### TM1py
 
-The 28 marked scenarios are in `tools/clients/tm1py` (`xfail`), each with its reason: among them
+The 26 marked scenarios are in `tools/clients/tm1py` (`xfail`), each with its reason: among them
 applications (the folders of references), what an editor keeps with a process (`UIData`), the
 loggers' names and levels, the message log followed as it grows, `$expand` nested without an end
 under a consolidation, and the description of the API asked for as JSON.
 
-Two of them are a difference in what comes back, not a refusal: `execute_mdx_csv` and
-`execute_mdx_dataframe` with `use_blob=True` leave zeros out by default (`skip_zeros=True`; TM1py
-has a process set `ViewExtractSkipZeroesSet` on a view it makes of the MDX and write the view to a
-file). SalTyDB feeds a process whose source is an MDX view every cell of its cellset
-([processes](processes.md#data-sources)), so the empty cells come back as rows with 0. Without
-`use_blob` the same calls leave them out. What TM1 does with that setting on an MDX view was not
-checked against a TM1 server.
+`execute_mdx_csv` and `execute_mdx_dataframe` with `use_blob=True` leave zeros out by default
+(`skip_zeros=True`), as without `use_blob`: TM1py has a process set `ViewExtractSkipZeroesSet` on a
+view it makes of the MDX and write the view to a file, and the setting applies to an MDX view as it
+does in TM1 ([processes](processes.md#data-sources)).
 
 TM1py's own test suite (1,436 tests written against TM1) is run as a measurement and is no gate
 (`tools/clients/README.md` says how). On 2026-12-22: 893 passed, 188 failed, 291 errors and 64

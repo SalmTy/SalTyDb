@@ -492,7 +492,7 @@ impl Node {
                     m.insert("Attributes".into(), caption(&v.name));
                 }
                 match &v.kind {
-                    ViewKind::Mdx { mdx } => {
+                    ViewKind::Mdx { mdx, .. } => {
                         if keep("MDX") {
                             m.insert("MDX".into(), mdx.clone().into());
                         }

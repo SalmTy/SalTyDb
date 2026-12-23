@@ -2238,7 +2238,7 @@ fn removals_from_subsets_and_view_changes_keep_the_rest_as_it_is_when_they_land(
         let ViewKind::Native(n) = &m.view(c, "V").unwrap().kind else { panic!("a native view") };
         assert_eq!((n.suppress_empty_rows, n.suppress_empty_columns, n.format_string.as_str()), (true, true, "0.0"));
         assert_eq!(n.rows.len(), 1);
-        assert!(matches!(&m.view(c, "Q").unwrap().kind, ViewKind::Mdx { mdx } if mdx.contains("Units")));
+        assert!(matches!(&m.view(c, "Q").unwrap().kind, ViewKind::Mdx { mdx, .. } if mdx.contains("Units")));
     };
     {
         let db = Database::open(cfg(dir.path())).unwrap();
@@ -2313,10 +2313,7 @@ fn removals_from_subsets_and_view_changes_keep_the_rest_as_it_is_when_they_land(
             Op::CreateView { cube: "Sales".into(), view: View { name: "V".into(), kind: ViewKind::Native(native) } },
             Op::CreateView {
                 cube: "Sales".into(),
-                view: View {
-                    name: "Q".into(),
-                    kind: ViewKind::Mdx { mdx: "SELECT {[Measure].[Sales]} ON 0 FROM [Sales]".into() },
-                },
+                view: View { name: "Q".into(), kind: ViewKind::mdx("SELECT {[Measure].[Sales]} ON 0 FROM [Sales]") },
             },
         ])
         .unwrap();
@@ -2443,6 +2440,11 @@ fn subset_changes_at_a_place_and_view_source_settings_land_on_the_object_as_it_i
             (x.skip_zeroes, x.skip_calcs, x.skip_rule_values, x.skip_consolidated_strings),
             (false, true, true, true)
         );
+        let ViewKind::Mdx { extract: x, .. } = &m.view(c, "Q").unwrap().kind else { panic!("an MDX view") };
+        assert_eq!(
+            (x.skip_zeroes, x.skip_calcs, x.skip_rule_values, x.skip_consolidated_strings),
+            (false, true, false, false)
+        );
         assert!(n.suppress_empty_rows);
         assert_eq!(n.rows[0].subset, SubsetRef::Elements(vec!["North".into()]));
     };
@@ -2508,10 +2510,7 @@ fn subset_changes_at_a_place_and_view_source_settings_land_on_the_object_as_it_i
             Op::CreateView { cube: "Sales".into(), view: View { name: "V".into(), kind: ViewKind::Native(native) } },
             Op::CreateView {
                 cube: "Sales".into(),
-                view: View {
-                    name: "Q".into(),
-                    kind: ViewKind::Mdx { mdx: "SELECT {[Measure].[Sales]} ON 0 FROM [Sales]".into() },
-                },
+                view: View { name: "Q".into(), kind: ViewKind::mdx("SELECT {[Measure].[Sales]} ON 0 FROM [Sales]") },
             },
         ])
         .unwrap();
@@ -2521,10 +2520,18 @@ fn subset_changes_at_a_place_and_view_source_settings_land_on_the_object_as_it_i
         db.execute(vec![patch("V", ViewPatch { skip_consolidated_strings: Some(true), ..Default::default() })])
             .unwrap();
         db.execute(vec![patch("V", ViewPatch { skip_calcs: Some(true), ..Default::default() })]).unwrap();
+        // (An MDX view keeps them too, each beside the others; what only a
+        // native view has is refused.)
+        db.execute(vec![patch("Q", ViewPatch { skip_zeroes: Some(true), ..Default::default() })]).unwrap();
+        db.execute(vec![patch("Q", ViewPatch { skip_calcs: Some(true), ..Default::default() })]).unwrap();
+        db.execute(vec![patch("Q", ViewPatch { skip_zeroes: Some(false), ..Default::default() })]).unwrap();
         assert!(
-            db.execute(vec![patch("Q", ViewPatch { skip_zeroes: Some(false), ..Default::default() })]).is_err(),
-            "source settings of an MDX view"
+            db.execute(vec![patch("Q", ViewPatch { suppress_empty_rows: Some(true), ..Default::default() })]).is_err(),
+            "the suppression of an MDX view"
         );
+        // (Refused whole: the setting given with it is not put in.)
+        let both = ViewPatch { skip_calcs: Some(false), suppress_empty_rows: Some(true), ..Default::default() };
+        assert!(db.execute(vec![patch("Q", both)]).is_err());
         db.execute(vec![Op::DeleteElement {
             dimension: "Region".into(),
             hierarchy: String::new(),

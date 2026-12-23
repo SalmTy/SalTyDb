@@ -639,7 +639,7 @@ fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view:
     if ty.ends_with("MDXView") || (ty.is_empty() && body.get("MDX").is_some()) {
         let mdx = str_field(body, "MDX")?.to_string();
         check_view_query(cube, &mdx, "92", "Failed to initialize View by Expression.")?;
-        return Ok(View { name, kind: ViewKind::Mdx { mdx } });
+        return Ok(View { name, kind: ViewKind::mdx(mdx) });
     }
     if !ty.ends_with("NativeView") && !ty.is_empty() {
         return Err(bad_request(format!("unknown view type '{ty}'")));

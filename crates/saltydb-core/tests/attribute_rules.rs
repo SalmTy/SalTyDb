@@ -267,8 +267,7 @@ fn rules_and_views_of_an_attribute_cube_outlive_a_checkpoint() {
     let db = open(dir.path());
     build(&db);
     rules(&db, ATTRIBUTES, "['Code'] = S: 'x' | !Place;");
-    let view =
-        View { name: "V".into(), kind: ViewKind::Mdx { mdx: "SELECT {} ON 0 FROM [}ElementAttributes_Place]".into() } };
+    let view = View { name: "V".into(), kind: ViewKind::mdx("SELECT {} ON 0 FROM [}ElementAttributes_Place]") };
     db.execute(vec![Op::CreateView { cube: ATTRIBUTES.into(), view }]).unwrap();
     db.checkpoint().unwrap();
     db.shutdown().unwrap();

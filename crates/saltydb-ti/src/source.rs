@@ -234,8 +234,8 @@ pub(crate) fn open(
             let cube = model.cube(&name).map_err(|_| format!("Cube \"{name}\" Not Found"))?.clone();
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
-                if let saltydb_core::view::ViewKind::Mdx { mdx } = &v.kind {
-                    return Ok(Box::new(mdx_view_records(model, mdx)?.map(Ok)));
+                if let saltydb_core::view::ViewKind::Mdx { mdx, extract } = &v.kind {
+                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract)?.map(Ok)));
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
@@ -638,13 +638,24 @@ pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, data: &Re
 /// Records of an MDX view used as a data source, like the reference server's:
 /// one per cell of its cellset, in cellset order (the first axis varying
 /// fastest); fields are the members of the cell's tuple, axis by axis (the
-/// slicer's last), then the value. Zero and consolidated cells are
-/// included (`NON EMPTY` in the query removes empty ones); the view
-/// extract settings do not apply. A record is made when it is its turn,
-/// from the result as it was when the source was opened. (Every record was
-/// made before the first was used: a string a member a cell, hundreds of
-/// bytes a cell beside the result's own twenty.)
-fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Record>, String> {
+/// slicer's last), then the value. Every cell of the cellset is given,
+/// empty and consolidated ones too, but for what the view's settings
+/// leave out (`ex`, the `ViewExtractSkip...Set` functions; an MDX view
+/// starts with none): empty cells, consolidated cells (a string stored at
+/// a consolidated coordinate has a setting of its own, as in a native
+/// view), and the cells a rule gives. The cells are taken out of the cellset as the query gives
+/// it (`NON EMPTY` in the query has removed its rows and columns before,
+/// and no setting brings them back), and a consolidation keeps the value
+/// the cellset has for it, whatever is left out beneath it. A record is
+/// made when it is its turn, from the result as it was when the source was
+/// opened. (Every record was made before the first was used: a string a
+/// member a cell, hundreds of bytes a cell beside the result's own twenty.)
+fn mdx_view_records(
+    model: &Model,
+    cube: &Arc<Cube>,
+    mdx: &str,
+    ex: ViewExtract,
+) -> Result<impl Iterator<Item = Record>, String> {
     let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
     let r = saltydb_core::mdx::execute(
         model,
@@ -660,7 +671,41 @@ fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Rec
         .filter_map(|a| a.tuples.first())
         .flat_map(|t| t.iter().map(|m| m.name.to_string()).collect::<Vec<_>>())
         .collect();
-    Ok((0..r.cells.len()).map(move |n| {
+    // The cells a rule gives, where those are left out: asked of the
+    // rules a block at a time (a cell a calculated member is part of has
+    // no place in the cube, and no rule).
+    let mut ruled =
+        vec![false; if ex.skip_rule_values && model.cube_rules(cube).is_some() { r.cells.len() } else { 0 }];
+    for from in (0..ruled.len()).step_by(EXTRACT_BLOCK) {
+        saltydb_core::cancel::check().map_err(|e| e.to_string())?;
+        let to = (from + EXTRACT_BLOCK).min(ruled.len());
+        let at: Vec<usize> =
+            (from..to).filter(|n| !r.cells.is_calculated(*n) && r.cells.coords(*n).is_some()).collect();
+        let coords: Vec<&[ElementId]> = at.iter().filter_map(|n| r.cells.coords(*n)).collect();
+        let given = model.rules_apply(cube, &coords).map_err(|e| e.to_string())?;
+        for (n, g) in at.into_iter().zip(given) {
+            ruled[n] = g;
+        }
+    }
+    let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
+    let left_out = move |cells: &saltydb_core::mdx::Cells, n: usize| {
+        let Some(cell) = cells.view(n) else { return true };
+        let (empty, string) = match cell.value {
+            saltydb_core::mdx::ValueView::Number(x) => (cell.is_null || x == 0.0, false),
+            saltydb_core::mdx::ValueView::String(t) => (t.is_empty(), !t.is_empty()),
+        };
+        // (A cellset calls no string cell consolidated, wherever it is: its
+        // place says it.)
+        let total = (if string { ex.skip_consolidated_strings } else { ex.skip_calcs })
+            && (cell.consolidated || cells.coords(n).is_some_and(|c| consolidated(&dims, c)));
+        (ex.skip_zeroes && empty) || total || ruled.get(n).copied().unwrap_or(false)
+    };
+    let mut given = 0usize;
+    Ok((0..r.cells.len()).filter_map(move |n| {
+        if left_out(&r.cells, n) {
+            return None;
+        }
+        given += 1;
         let mut values: Vec<Field> = Vec::new();
         let mut rest = n;
         for a in &r.axes[..axes] {
@@ -678,7 +723,7 @@ fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Rec
             Some(CellValue::Number(x)) => Field::Number(x),
             None => Field::Number(0.0),
         });
-        Record { line: n + 1, data: RecordData::Fields(values) }
+        Some(Record { line: given, data: RecordData::Fields(values) })
     }))
 }
 

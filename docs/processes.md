@@ -193,7 +193,7 @@ Behaviors worth knowing:
 | `None` | No Metadata or Data pass |
 | `ASCII` | Lines of a text file. Delimited (`asciiDelimiterType: Character`), or `FixedWidth` using each variable's `StartByte`/`EndByte`: bytes counted from 1, the end included, spaces kept. As in TM1, the bytes between two fields that no variable has are a column of their own, which a variable's `Position` counts. Empty lines are passed over. The quote character is read as in TM1: wherever it stands in a field, also in the middle of one, it opens a quoted section that runs to the next quote character, over delimiters and over the ends of lines; the record is all of those lines, and errors name the line it begins on. The quote characters that open and close are not kept, two in a row inside a section are one, and the end of a line inside a section is one line feed in the value (also where the file's lines end with CR LF). So one quote character in a field written without quotes (`5" pipe`) takes the following lines into that field up to the next quote character in the file, or to the end of the file, whose last line end is not part of the value: write such a file with its fields quoted and the character doubled, or set `asciiQuoteCharacter` to an empty text. A section still open after a megabyte ends the reading with an error (TM1 reads on). Header lines are skipped. |
 | `TM1CubeView` | The cells of a native view (`dataSourceNameForServer`: cube, `view`): every combination of the view's subsets, in cube dimension order. The variables hold the element names, then the value. Whatever the value variable's type, `NValue` holds a numeric cell's value, `SValue` a string cell's and `Value_Is_String` says which (a numeric value variable reads 0 at a string cell). |
-| `TM1CubeView` (an MDX view) | The cells of the view's cellset, in cellset order (the first axis varying fastest). The variables hold the members of each cell's tuple axis by axis (columns, then rows, then the slicer), then the value. Zero and consolidated cells are included (`NON EMPTY` in the query removes empty cells); the `ViewExtract...` settings do not apply. |
+| `TM1CubeView` (an MDX view) | The cells of the view's cellset, in cellset order (the first axis varying fastest). The variables hold the members of each cell's tuple axis by axis (columns, then rows, then the slicer), then the value. Every cell is given, zero and consolidated ones too, as in TM1, unless a `ViewExtractSkip...Set` function says otherwise: the setting is kept with the view, and a view nobody set it on leaves nothing out. `NON EMPTY` in the query is independent of it: it removes empty rows and columns whatever the setting. |
 | `TM1DimensionSubset` | The elements of a subset (`subset`, or all elements) |
 
 * **File paths.** Relative file names resolve against `Processes.FileDirectory` (default: the
@@ -201,7 +201,8 @@ Behaviors worth knowing:
 * **Numeric fields.** Numeric variables convert with `asciiDecimalSeparator` and
   `asciiThousandSeparator`. A field that does not convert is logged
   (`Cannot convert field number 2, value x to a real number.`), and the record is skipped.
-* **View extraction** skips zeros and consolidations by default. Rule-derived values are
+* **View extraction** skips zeros and consolidations by default from a native view, and nothing
+  from an MDX view. Rule-derived values are
   included unless `ViewExtractSkipRuleValuesSet` says otherwise. The settings are the view's
   (a view one process prepares is read with them by another; a view made over REST has the
   defaults). A cell counts by its value: an empty or zero cell is skipped whether stored or
@@ -213,7 +214,8 @@ Behaviors worth knowing:
   that, and with zeros or consolidations kept, the combinations are walked, up to 20
   million). With consolidations skipped, a string stored at a consolidated coordinate is
   still extracted unless `ViewExtractSkipConsolidatedStringsSet` is 1. With rule values
-  skipped and consolidations kept, a consolidation is the sum of the stored cells beneath it.
+  skipped and consolidations kept, a consolidation of a native view is the sum of the stored
+  cells beneath it; one of an MDX view is the value the query gives, as in TM1.
 * **`ViewZeroOut`** empties the stored leaf cells of the view, numbers and strings (a string
   stored at a consolidated coordinate too); cells a rule gives stay, and a consolidated
   element in the view empties nothing beneath it. The cells are written in one write: a cell

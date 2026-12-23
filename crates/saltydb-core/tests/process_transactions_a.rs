@@ -1900,7 +1900,7 @@ fn view_axes_all_subsets_and_new_views_of_a_run_keep_what_others_committed_meanw
 
     let theirs = saltydb_core::view::View {
         name: "Later".into(),
-        kind: ViewKind::Mdx { mdx: "SELECT {[Measure].[Units]} ON 0 FROM [Stock]".into() },
+        kind: ViewKind::mdx("SELECT {[Measure].[Units]} ON 0 FROM [Stock]"),
     };
     let made = Op::CreateView { cube: "Stock".into(), view: theirs.clone() };
     let ended = run_while(&db, "ViewCreate('Stock', 'Later');", vec![made]);
