@@ -89,8 +89,8 @@ to 100: 7 bits), which about halves the memory per cell. Each newer run has a Bl
 oldest, which holds most cells, has none: the store's key filter answers for it (also for the
 copies of the cells readers hold, which share it). `POST Cubes('c')/saltydb.StorageAdvice`
 estimates what a cell would take with the dimensions in other orders. Checkpoints are framed images written from the runs (no copy of the
-cube) and read back a frame at a time; their numeric cells are packed the same way, to ten places
-as well (about 4.7 to 5.3 bytes per cell on disk).
+cube) and read back a frame at a time; their numeric cells are packed the same way, those in
+no run yet to four places (about 4.7 to 5.3 bytes per cell on disk).
 
 ## Logs and shards
 
@@ -285,9 +285,8 @@ the model a second time, and no part of it is limited to one 4 GB frame. The ima
 15 (it writes what format 14 wrote less what nothing read: a cube's definition without four
 lists of cells that were always empty, a frame of text cells without two empty lists of numbers,
 a run's reference without the count of its store's runs, a prepared transaction's cells once,
-at their ids, without a name for every position of every cell; the catalog position is in every
-header, and numbers that are not in a run are packed to ten places, as a run's are, where
-they were packed to four). An image of another format is refused, never read. Most of the model
+at their ids, without a name for every position of every cell; and the catalog position is in
+every header). An image of another format is refused, never read. Most of the model
 is CBOR; what there is one of for every element or cell is packed by hand, as the cells are: a dimension's elements (a byte for the type, whether it is alive and
 whether a hierarchy owns it, then the names' lengths and the names), a hierarchy's edges
 (parents and children as differences from the one before, a weight only where one is not 1),

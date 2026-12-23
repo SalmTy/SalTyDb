@@ -108,8 +108,8 @@ fn figures_of_the_image_s_frames() {
     // The recent cells of a cube (no run holds them; 65,536 are sorted into
     // one), as a checkpoint has
     // them: written to a file and forced to the disk, read from it and
-    // loaded. Thirds go as plain numbers, as rates of six places did
-    // where frames were packed to four.
+    // loaded. Thirds and rates of six places go as plain numbers (frames
+    // are packed to four places).
     for (what, value) in [forms()[1], forms()[3], forms()[5]] {
         let mut s = CellStore::new(3, &[100, 1000, 10]);
         for (k, v) in million(value).into_iter().take(60_000) {

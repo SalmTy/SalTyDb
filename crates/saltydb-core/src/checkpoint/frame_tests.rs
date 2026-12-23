@@ -207,9 +207,9 @@ fn numbers_frames_no_writer_writes_are_refused() {
     put_varint(&mut huge, u128::MAX);
     let two = [[0u8].as_slice(), &huge, &huge, &huge, &huge, &[0]].concat();
     refused(&frame(&[0, 2, 2], &two), "ids that overflow summed");
-    // (The widest scale a block has, ten places, is read.)
-    assert_eq!(decode_numbers(&frame(&[0, 1, 1], &[1, 1, 0, 11, 14, 0])).unwrap(), (0, vec![0], vec![7e-10]));
-    refused(&frame(&[0, 1, 1], &[1, 1, 0, 12, 0, 0, 0]), "scale 11");
+    // (The widest scale a block has, four places, is read.)
+    assert_eq!(decode_numbers(&frame(&[0, 1, 1], &[1, 1, 0, 5, 14, 0])).unwrap(), (0, vec![0], vec![7e-4]));
+    refused(&frame(&[0, 1, 1], &[1, 1, 0, 6, 14, 0]), "scale 5");
     refused(&frame(&[0, 1, 1], &[1, 1, 0, 1, 0, 65, 0]), "width 65");
     // Bytes after the last cell.
     let good = encode_numbers(3, 2, &[1, 2, 3, 4], &[1.0, 2.0]);

@@ -5,7 +5,7 @@
 //! after, from the same frame and from later ones), positions left in
 //! stored order, several runs, a key filter, recent cells after runs
 //! (a zero among them masking a run's value), numbers without runs (of
-//! every block kind, and a block at nine places), text only, an empty
+//! every block kind, and a block of nine places, which goes plain), text only, an empty
 //! store and runs under no order.
 //! The model beside the stores holds what an image packs: elements of
 //! every type, a consolidation a second hierarchy owns, weights of every
@@ -100,8 +100,8 @@ pub(super) fn golden_stores() -> Vec<CellStore> {
     let mut c6 = CellStore::new(4, &[2, 4, 2, 2]);
     as_run(&mut c6, &grid(&[2, 4, 2, 2], |i| (i % 7) as f64 + 0.75));
     relaid(&mut c6, vec![vec![1, 0], vec![3, 1, 0, 2], vec![1, 0], vec![]]);
-    // 7: numbers of more than four places and no runs (one block, at
-    // nine places).
+    // 7: numbers of more than four places and no runs (one block of
+    // plain numbers).
     let mut c7 = CellStore::new(1, &[3]);
     for (i, v) in [0.123456789, -1.000000001, 2.5].iter().enumerate() {
         c7.set_number(&[i as ElementId], *v);

@@ -1,7 +1,7 @@
 //! What format 15 of the image writes otherwise than the one before it,
 //! shape by shape: a cells frame (texts alone), a run ref frame (24
 //! bytes), the header (a cube's definition without lists of cells, the
-//! catalog position always), a numbers frame (to ten places) and a
+//! catalog position always) and a
 //! prepared transaction's writes (their cells one block of bytes at ids). Each to the byte, read back from
 //! seeded random contents and written again as the same bytes, refused in
 //! the forms no writer writes (the one before this format's among them),
@@ -240,10 +240,11 @@ fn a_cells_frame_damaged_under_a_right_checksum_is_refused_or_read() {
 
 /// Blocks of seeded random numbers of up to thirteen places, some with a
 /// number no scale holds put in anywhere: the scale a block is written at
-/// is the least of ten places that holds every value (as trying each
+/// is the least, up to four places, that holds every value (as trying each
 /// scale on the whole block finds it), and frames of them read back bit
-/// for bit and are written again as the same bytes. Amounts of five to
-/// ten places take less than the eight bytes a value they took.
+/// for bit and are written again as the same bytes. Amounts of up to four
+/// places take less than half of eight bytes a value; those of more are
+/// plain numbers.
 #[test]
 fn numbers_of_any_places_are_packed_at_the_least_scale_that_holds_them() {
     let mut g = Gen(0x5ca1e);
@@ -282,10 +283,11 @@ fn numbers_of_any_places_are_packed_at_the_least_scale_that_holds_them() {
     }
     assert!(found.iter().all(|&n| n > 0), "a scale never taken: {found:?}");
     let coords: Vec<ElementId> = (0..1280).collect();
-    for places in 5..=10 {
+    for places in 0..=10 {
         let values: Vec<f64> = (0..1280u32).map(|i| f64::from(i * 7919 % 100_000 + 1) / 10f64.powi(places)).collect();
         let bytes = encode_numbers(0, 1, &coords, &values).len();
-        assert!(bytes < 1280 * 4, "{places} places: {bytes} bytes");
+        assert_eq!(bytes < 1280 * 4, places <= 4, "{places} places: {bytes} bytes");
+        assert!(places <= 4 || bytes > 1280 * 8, "{places} places: {bytes} bytes");
     }
 }
 

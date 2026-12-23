@@ -50,8 +50,8 @@
 //! frame's own bit widths per dimension) and stores the difference from the
 //! previous cell's (cells come in key order, so differences are small); values
 //! are packed per block of 128 as scaled integers (whole multiples of
-//! 10^-scale, to ten places) at the bits the block needs, like runs in
-//! memory.
+//! 10^-scale, to four places) at the bits the block needs, like runs in
+//! memory (whose blocks go to ten).
 //! Images are written and read a frame at a time, so neither side holds a
 //! cube's cells twice, nor the model: a dimension is written from where it
 //! lies and made from its pieces as they are read. Files are written to a temporary name, fsynced, then
@@ -815,11 +815,13 @@ fn unzigzag(v: u128) -> i128 {
     ((v >> 1) as i128) ^ -((v & 1) as i128)
 }
 
-/// The scales a numbers frame's value blocks are written at: those a
-/// run's blocks are, 0 to 10 places. (To four: a block with one rate or
-/// share of five places and more went as plain numbers, eight bytes a
-/// value, where the run it was read into packs it.)
-const SCALES: usize = POW10.len();
+/// The scales a numbers frame's value blocks are written at: 0 to 4
+/// places. A block with a value of more goes as plain numbers, eight bytes
+/// a value, where a run's block is packed to ten. (To ten here as well,
+/// rates of six places took half the bytes, and a database of 1,000 cubes
+/// with 990 of them each opened 3 to 5% slower with its files in the
+/// system's cache: not taken.)
+const SCALES: usize = 5;
 
 /// The least scale every value of a block is an exact multiple of
 /// 10^-scale at, and the block's range there. A value a scale does not
