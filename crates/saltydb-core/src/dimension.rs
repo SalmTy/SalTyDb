@@ -1900,7 +1900,7 @@ fn in_pieces<T>(items: impl Iterator<Item = T>, mut emit: impl FnMut(Vec<T>) -> 
 /// attribute values (by the attribute's place among `Start`'s). The
 /// pieces that hold something of every element are written packed
 /// (`checkpoint::pieces`), the others as CBOR.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum DimensionPiece {
     Start {
         name: String,

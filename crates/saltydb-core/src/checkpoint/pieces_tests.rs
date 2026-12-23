@@ -32,7 +32,7 @@ fn said(entries: &[ElementEntry]) -> Said {
 
 fn elements_back(buf: &[u8]) -> Vec<ElementEntry> {
     match pieces::decode(buf) {
-        Ok(Piece::Dimension(DimensionPiece::Elements(e))) => e,
+        Ok(Packed::Dimension(DimensionPiece::Elements(e))) => e,
         Ok(_) => panic!("another piece"),
         Err(e) => panic!("{e}"),
     }
@@ -40,7 +40,7 @@ fn elements_back(buf: &[u8]) -> Vec<ElementEntry> {
 
 fn edges_back(buf: &[u8]) -> Vec<(ElementId, ElementId, f64)> {
     match pieces::decode(buf) {
-        Ok(Piece::Dimension(DimensionPiece::Edges(e))) => e,
+        Ok(Packed::Dimension(DimensionPiece::Edges(e))) => e,
         Ok(_) => panic!("another piece"),
         Err(e) => panic!("{e}"),
     }
@@ -48,7 +48,7 @@ fn edges_back(buf: &[u8]) -> Vec<(ElementId, ElementId, f64)> {
 
 fn values_back(buf: &[u8]) -> (u32, Vec<(ElementId, AttrValue)>) {
     match pieces::decode(buf) {
-        Ok(Piece::Dimension(DimensionPiece::AttrValues(a, v))) => (a, v),
+        Ok(Packed::Dimension(DimensionPiece::AttrValues(a, v))) => (a, v),
         Ok(_) => panic!("another piece"),
         Err(e) => panic!("{e}"),
     }
@@ -56,7 +56,7 @@ fn values_back(buf: &[u8]) -> (u32, Vec<(ElementId, AttrValue)>) {
 
 fn cells_back(buf: &[u8]) -> (String, Vec<CellWrite>) {
     match pieces::decode(buf) {
-        Ok(Piece::SandboxCells(cube, cells)) => (cube, cells),
+        Ok(Packed::SandboxCells(cube, cells)) => (cube, cells),
         Ok(_) => panic!("another piece"),
         Err(e) => panic!("{e}"),
     }
@@ -667,12 +667,12 @@ fn samples() -> Vec<Vec<u8>> {
 /// What a piece reads as, to compare two readings by.
 fn reading(buf: &[u8]) -> Result<String> {
     Ok(match pieces::decode(buf)? {
-        Piece::Dimension(DimensionPiece::Elements(e)) => format!("{:?}", said(&e)),
-        Piece::Dimension(DimensionPiece::Edges(e)) => {
+        Packed::Dimension(DimensionPiece::Elements(e)) => format!("{:?}", said(&e)),
+        Packed::Dimension(DimensionPiece::Edges(e)) => {
             format!("{:?}", e.iter().map(|e| (e.0, e.1, e.2.to_bits())).collect::<Vec<_>>())
         }
-        Piece::Dimension(DimensionPiece::AttrValues(a, v)) => format!("{a} {:?}", bits(&v)),
-        Piece::SandboxCells(cube, cells) => format!("{cube} {:?}", cell_bits(&cells)),
+        Packed::Dimension(DimensionPiece::AttrValues(a, v)) => format!("{a} {:?}", bits(&v)),
+        Packed::SandboxCells(cube, cells) => format!("{cube} {:?}", cell_bits(&cells)),
         _ => panic!("no packed piece"),
     })
 }
@@ -680,10 +680,10 @@ fn reading(buf: &[u8]) -> Result<String> {
 /// The piece the writers make of what `buf` reads as (`None`: refused).
 fn written_again(buf: &[u8]) -> Option<Vec<u8>> {
     Some(match pieces::decode(buf).ok()? {
-        Piece::Dimension(DimensionPiece::Elements(e)) => pieces::elements(&e),
-        Piece::Dimension(DimensionPiece::Edges(e)) => pieces::edges(&e),
-        Piece::Dimension(DimensionPiece::AttrValues(a, v)) => pieces::attr_values(a, &v),
-        Piece::SandboxCells(cube, cells) => {
+        Packed::Dimension(DimensionPiece::Elements(e)) => pieces::elements(&e),
+        Packed::Dimension(DimensionPiece::Edges(e)) => pieces::edges(&e),
+        Packed::Dimension(DimensionPiece::AttrValues(a, v)) => pieces::attr_values(a, &v),
+        Packed::SandboxCells(cube, cells) => {
             let out = cell_pieces(&cube, &cells);
             // (Cells of several classes, or none: no one piece.)
             match out.len() {

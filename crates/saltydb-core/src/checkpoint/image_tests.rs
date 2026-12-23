@@ -23,10 +23,6 @@ pub(super) fn bare_header(arities: &[usize]) -> CheckpointData {
             .map(|(i, &a)| CubeSnapshot {
                 name: format!("Cube {i}"),
                 dimensions: (0..a).map(|p| format!("P{p}")).collect(),
-                numeric_coords: Vec::new(),
-                numeric_values: Vec::new(),
-                text_coords: Vec::new(),
-                text_values: Vec::new(),
                 created_ms: 0,
                 data_updated_ms: 0,
                 shard: 0,
@@ -105,8 +101,8 @@ pub(super) fn load(image: &[u8], runs: Option<&Path>, caps: &[Vec<usize>]) -> Re
 }
 
 /// A decoded cube's cells applied in their order (a zero removes).
-fn applied(s: &CubeSnapshot) -> Cells {
-    let arity = s.dimensions.len().max(1);
+fn applied(s: &CubeCells) -> Cells {
+    let arity = s.arity.max(1);
     let mut numbers = BTreeMap::new();
     for (k, v) in s.numeric_coords.chunks(arity).zip(&s.numeric_values) {
         if *v == 0.0 {
@@ -120,6 +116,18 @@ fn applied(s: &CubeSnapshot) -> Cells {
         texts.insert(k.to_vec(), v.clone());
     }
     (numbers.into_iter().collect(), texts.into_iter().collect())
+}
+
+/// A cells frame's payload as read.
+pub(super) fn text_cells(buf: &[u8]) -> TextCells<Vec<ElementId>, Vec<String>> {
+    ciborium::from_reader(buf).unwrap()
+}
+
+/// The payload of a cells frame of these texts.
+pub(super) fn text_frame(cube: u32, coords: Vec<ElementId>, values: Vec<String>) -> Vec<u8> {
+    let mut b = Vec::new();
+    ciborium::into_writer(&TextCells { cube, coords, values }, &mut b).unwrap();
+    b
 }
 
 /// The entries of a layout frame: `None` for a table written in it, the
@@ -591,8 +599,8 @@ fn image_of_shapes(shapes: &[Shape], dir: Option<&Path>, next: &std::sync::atomi
         assert_eq!(second, image, "{shapes:?}");
         assert_eq!(again.used_files(), files.used_files());
     } else {
-        let decoded = decode(&image[..]).unwrap();
-        for (i, (s, c)) in stores.iter().zip(&decoded.cubes).enumerate() {
+        let decoded = decode_cells(&image[..]).unwrap().1;
+        for (i, (s, c)) in stores.iter().zip(&decoded).enumerate() {
             assert_eq!(cells_of(s), applied(c), "{shapes:?}: cube {i} decoded");
         }
         // The stores loaded write the same image again.
@@ -672,8 +680,8 @@ fn cells_at_the_size_of_a_frame_are_cut_where_the_format_says() {
             .into_iter()
             .filter(|(k, _)| matches!(*k, NUMBERS | CELLS))
             .map(|(k, b)| match k {
-                NUMBERS => (k, decode_numbers(&b).unwrap().numeric_values.len()),
-                _ => (k, ciborium::from_reader::<CellChunk, _>(&b[..]).unwrap().text_values.len()),
+                NUMBERS => (k, decode_numbers(&b).unwrap().2.len()),
+                _ => (k, text_cells(&b).values.len()),
             })
             .collect();
         assert_eq!(got, said, "{numbers} numbers, {texts} texts");
@@ -767,12 +775,12 @@ fn frames_out_of_their_order_are_refused_with_what_is_wrong() {
     assert!(load(&none, None, &caps).err().unwrap().to_string().contains("no header"));
     // Only the header: the model, no cells.
     let only = image_of(&[header.clone(), (END, end_of(1))]);
-    let d = decode(&only[..]).unwrap();
+    let (d, cells) = decode_cells(&only[..]).unwrap();
     assert_eq!(d.decisions, vec![("tx".to_string(), false)]);
-    assert!(d.cubes.iter().all(|c| c.numeric_values.is_empty()));
+    assert!(cells.iter().all(|c| c.numeric_values.is_empty() && c.text_values.is_empty()));
     // Run and filter files: not outside a checkpoint, not when missing.
     let mut runref = Vec::new();
-    for x in [0u32, 0, 1] {
+    for x in [0u32, 0] {
         put_u32(&mut runref, x);
     }
     put_u64(&mut runref, 77);
@@ -807,7 +815,7 @@ fn frames_out_of_their_order_are_refused_with_what_is_wrong() {
 #[test]
 fn pieces_of_the_model_out_of_their_order_are_refused() {
     let header = frames_of(&image_of_header(&bare_header(&[])))[0].clone();
-    let piece = |p: &PieceOut| {
+    let piece = |p: &Piece| {
         let mut b = Vec::new();
         ciborium::into_writer(p, &mut b).unwrap();
         (CATALOG, b)
@@ -829,7 +837,12 @@ fn pieces_of_the_model_out_of_their_order_are_refused() {
     assert_eq!(cells_of_cube.len(), 1);
     let cells = read(cells_of_cube.clone());
     assert!(cells.err().unwrap().to_string().contains("cells before their sandbox"));
-    let sandbox = |name: &'static str| PieceOut::Sandbox { name, owner: "Ann", shared_with: &[], revision: 4 };
+    let sandbox = |name: &'static str| Piece::Sandbox {
+        name: name.into(),
+        owner: "Ann".into(),
+        shared_with: Cow::Borrowed(&[]),
+        revision: 4,
+    };
     let two = read(vec![piece(&sandbox("One")), piece(&sandbox("Two")), cells_of_cube[0].clone()]).unwrap();
     let names: Vec<&str> = two.sandboxes.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["One", "Two"]);
@@ -901,13 +914,7 @@ pub(super) fn damaged_read(image: &[u8], caps: &[Vec<usize>], model: &[u8], cell
         }
     }
     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        decode(image).map(|mut d| {
-            let got: Vec<Cells> = d.cubes.iter().map(applied).collect();
-            for c in &mut d.cubes {
-                (c.numeric_coords, c.numeric_values, c.text_coords, c.text_values) = Default::default();
-            }
-            (model_bytes(&d), got)
-        })
+        decode_cells(image).map(|(d, cells)| (model_bytes(&d), cells.iter().map(applied).collect::<Vec<Cells>>()))
     }));
     match decoded {
         Err(_) => Some("a panic decoding".into()),
@@ -959,9 +966,9 @@ fn an_image_cut_or_flipped_anywhere_is_refused_or_unchanged() {
 
 // ----- images kept in the tests -----
 
-/// The images of format 14 (written by this release's build: see
-/// `this_release_writes_the_images_of_format_14`).
-const FORMAT_14: &str = "format-14";
+/// The images of format 15 (written by this release's build: see
+/// `this_release_writes_the_images_of_format_15`).
+const FORMAT: &str = "format-15";
 
 fn fixture(folder: &str, name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/checkpoint/testdata").join(folder).join(name)
@@ -970,7 +977,7 @@ fn fixture(folder: &str, name: &str) -> PathBuf {
 /// The cells of the golden stores as the release that wrote the fixtures
 /// held them (one line a cube).
 fn fixture_cells() -> Vec<String> {
-    fs::read_to_string(fixture(FORMAT_14, "cells.txt")).unwrap().lines().map(str::to_string).collect()
+    fs::read_to_string(fixture(FORMAT, "cells.txt")).unwrap().lines().map(str::to_string).collect()
 }
 
 /// The data folder of a fixture checkpoint, copied to `dir`.
@@ -985,54 +992,53 @@ fn fixture_folder(folder: &str, dir: &Path) -> PathBuf {
     image
 }
 
-/// Images that say format 13 (the kept images with the version before
-/// this one in its place: a version is read before anything else of an
-/// image) are refused as of another version, by the reader and by a
-/// database opening on the checkpoint, which leaves the folder as it
-/// was: no format is read but the one written.
+/// Images that say another format (the kept images with the version
+/// before this one, an older one or the next in its place: a version is
+/// read before anything else of an image) are refused as of another
+/// version, by the reader and by a database opening on the checkpoint,
+/// which leaves the folder as it was: no format is read but the one
+/// written.
 #[test]
-fn images_of_format_13_are_refused() {
-    let mut catalog = fs::read(fixture(FORMAT_14, "catalog.sdimg")).unwrap();
-    catalog[8..12].copy_from_slice(&13u32.to_le_bytes());
-    let dir = tempfile::tempdir().unwrap();
-    let path = fixture_folder(FORMAT_14, dir.path());
-    let mut image = fs::read(&path).unwrap();
-    image[8..12].copy_from_slice(&13u32.to_le_bytes());
-    fs::write(&path, &image).unwrap();
-    let before = fs::read(&path).unwrap();
-    let e = decode(&catalog[..]).err().expect("refused");
-    assert!(e.to_string().contains("unsupported image version 13"), "{e}");
-    assert!(e.to_string().contains(&format!("this one reads image version {VERSION}")), "{e}");
-    let e = load(&catalog, None, &[]).err().expect("refused");
-    assert!(e.to_string().contains("unsupported image version 13"), "{e}");
-    assert!(of_another_version(&path));
-    let e = crate::Database::open(crate::DatabaseConfig::in_dir("Golden", dir.path())).expect_err("refused");
-    assert!(e.to_string().contains("unsupported image version 13"), "{e}");
-    assert!(fs::read(&path).unwrap() == before, "the checkpoint left as it was");
-    assert_eq!(fs::read_dir(dir.path().join("runs")).unwrap().count(), 9, "its files left");
+fn images_of_another_format_are_refused() {
+    assert_eq!(VERSION, 15, "the format before this one is the first of those refused here");
+    for other in [14u32, 13, VERSION + 1] {
+        let mut catalog = fs::read(fixture(FORMAT, "catalog.sdimg")).unwrap();
+        catalog[8..12].copy_from_slice(&other.to_le_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture_folder(FORMAT, dir.path());
+        let mut image = fs::read(&path).unwrap();
+        image[8..12].copy_from_slice(&other.to_le_bytes());
+        fs::write(&path, &image).unwrap();
+        let before = fs::read(&path).unwrap();
+        let said = format!("unsupported image version {other}");
+        let e = decode(&catalog[..]).err().expect("refused");
+        assert!(e.to_string().contains(&said), "{e}");
+        assert!(e.to_string().contains(&format!("this one reads image version {VERSION}")), "{e}");
+        let e = load(&catalog, None, &[]).err().expect("refused");
+        assert!(e.to_string().contains(&said), "{e}");
+        assert!(of_another_version(&path));
+        let e = crate::Database::open(crate::DatabaseConfig::in_dir("Golden", dir.path())).expect_err("refused");
+        assert!(e.to_string().contains(&said), "{e}");
+        assert!(fs::read(&path).unwrap() == before, "the checkpoint left as it was");
+        assert_eq!(fs::read_dir(dir.path().join("runs")).unwrap().count(), 9, "its files left");
+    }
 }
 
-/// The images of format 14 kept in the tests (a checkpoint with run and
+/// The images of format 15 kept in the tests (a checkpoint with run and
 /// filter files, and a catalog image of run frames; dimensions with
 /// elements of every type, owned consolidations, weights of every form,
 /// attribute values that are text and numbers, and a sandbox's numbers
 /// and text, all packed) are read as written: the same model and cells,
 /// its layout frames referring to tables of the same frame, and a
-/// database opens on the checkpoint with every cube's cells. Should the
-/// format's version change, they are refused as of another version
-/// instead.
+/// database opens on the checkpoint with every cube's cells. (A change
+/// of the format brings its version and these images with it: see
+/// `this_release_writes_the_images_of_format_15`.)
 #[test]
-fn images_of_format_14_are_read_as_written() {
-    let catalog = fs::read(fixture(FORMAT_14, "catalog.sdimg")).unwrap();
+fn images_of_format_15_are_read_as_written() {
+    assert_eq!(fs::read(fixture(FORMAT, "catalog.sdimg")).unwrap()[8..12], VERSION.to_le_bytes());
+    let catalog = fs::read(fixture(FORMAT, "catalog.sdimg")).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = fixture_folder(FORMAT_14, dir.path());
-    if VERSION != 14 {
-        let e = decode(&catalog[..]).err().expect("refused");
-        assert!(e.to_string().contains("unsupported image version 14"), "{e}");
-        let e = crate::Database::open(crate::DatabaseConfig::in_dir("Golden", dir.path())).expect_err("refused");
-        assert!(e.to_string().contains("unsupported image version 14"), "{e}");
-        return;
-    }
+    let path = fixture_folder(FORMAT, dir.path());
     let lines = fixture_cells();
     let stores = golden_model::golden_stores();
     let caps: Vec<Vec<usize>> = golden_model::CAPS.iter().map(|c| c.to_vec()).collect();
@@ -1055,10 +1061,9 @@ fn images_of_format_14_are_read_as_written() {
     assert!(within >= 2, "{within} references within a frame");
     assert_eq!(packed.into_iter().collect::<Vec<_>>(), ["AttrValues", "Edges", "Elements", "SandboxCells"]);
     // The catalog image: decoded, and loaded.
-    let mut d = decode(&catalog[..]).unwrap();
-    for (i, c) in d.cubes.iter_mut().enumerate() {
+    let (d, cells) = decode_cells(&catalog[..]).unwrap();
+    for (i, c) in cells.iter().enumerate() {
         assert_eq!(format!("{:?}", applied(c)), lines[i], "cube {i} decoded");
-        (c.numeric_coords, c.numeric_values, c.text_coords, c.text_values) = Default::default();
     }
     assert_eq!(model_bytes(&d), model_bytes(&header));
     assert_eq!(golden_model::golden_said(&d), golden_model::golden_said(&header));
@@ -1084,18 +1089,15 @@ fn images_of_format_14_are_read_as_written() {
     }
 }
 
-/// This release writes the golden model as the images of format 14 kept
+/// This release writes the golden model as the images of format 15 kept
 /// in the tests, byte for byte (the catalog image, the checkpoint, its
 /// run and filter files): the format has not changed under its version.
-/// A change to what an image holds without a new version fails here;
-/// with one, the fixtures are refused (see above) and this compares
-/// nothing. (The fixtures are written by this test, run once with
-/// `SALTYDB_WRITE_FIXTURES` set, by the build that brings a format in.)
+/// A change to what an image holds fails here: it takes a new version,
+/// and new fixtures with it. (The fixtures are written by this test, run
+/// once with `SALTYDB_WRITE_FIXTURES` set, by the build that brings a
+/// format in.)
 #[test]
-fn this_release_writes_the_images_of_format_14() {
-    if VERSION != 14 {
-        return;
-    }
+fn this_release_writes_the_images_of_format_15() {
     let stores = golden_model::golden_stores();
     let header = golden_model::golden_header(&stores);
     let refs: Vec<&CellStore> = stores.iter().collect();
@@ -1112,7 +1114,7 @@ fn this_release_writes_the_images_of_format_14() {
         .collect();
     ours.sort();
     if std::env::var_os("SALTYDB_WRITE_FIXTURES").is_some() {
-        let to = fixture(FORMAT_14, "");
+        let to = fixture(FORMAT, "");
         let _ = fs::remove_dir_all(&to);
         fs::create_dir_all(to.join("runs")).unwrap();
         fs::write(to.join("catalog.sdimg"), &catalog).unwrap();
@@ -1127,11 +1129,11 @@ fn this_release_writes_the_images_of_format_14() {
     for (i, s) in stores.iter().enumerate() {
         assert_eq!(format!("{:?}", cells_of(s)), lines[i], "the golden stores hold cube {i}'s cells");
     }
-    assert!(catalog == fs::read(fixture(FORMAT_14, "catalog.sdimg")).unwrap(), "the catalog image differs");
+    assert!(catalog == fs::read(fixture(FORMAT, "catalog.sdimg")).unwrap(), "the catalog image differs");
     assert!(
-        fs::read(&path).unwrap() == fs::read(fixture(FORMAT_14, path.file_name().unwrap().to_str().unwrap())).unwrap()
+        fs::read(&path).unwrap() == fs::read(fixture(FORMAT, path.file_name().unwrap().to_str().unwrap())).unwrap()
     );
-    let mut names: Vec<String> = fs::read_dir(fixture(FORMAT_14, "runs"))
+    let mut names: Vec<String> = fs::read_dir(fixture(FORMAT, "runs"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -1139,7 +1141,7 @@ fn this_release_writes_the_images_of_format_14() {
     assert_eq!(ours, names);
     for n in &names {
         let a = fs::read(runs_dir(dir.path()).join(n)).unwrap();
-        assert!(a == fs::read(fixture(FORMAT_14, "runs").join(n)).unwrap(), "{n} differs");
+        assert!(a == fs::read(fixture(FORMAT, "runs").join(n)).unwrap(), "{n} differs");
     }
 }
 
@@ -1229,8 +1231,8 @@ fn the_model_s_pieces_at_the_size_of_a_frame_read_back_as_written() {
         let count = |name: &str| frames.iter().filter(|(k, b)| *k == CATALOG && piece_name(b) == name).count();
         let said = n.div_ceil(1024);
         assert_eq!((count("Users"), count("Annotations"), count("Chores")), (said, said, said), "{n}");
-        let catalog_lsn_written = frames[0].1.windows(11).any(|w| w == b"catalog_lsn");
-        assert_eq!(catalog_lsn_written, h.catalog_lsn != 0);
+        // (Whatever it is: an image that was no shard's snapshot left it out.)
+        assert!(frames[0].1.windows(11).any(|w| w == b"catalog_lsn"), "{n}: the catalog position written");
         let d = decode(&image[..]).unwrap();
         assert_eq!(d.catalog_lsn, h.catalog_lsn);
         assert_eq!(d.users.len(), n);
@@ -1355,15 +1357,8 @@ fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
     let header = bare_header(&[2]);
     let head = frames_of(&image_of_header(&header))[0].clone();
     let cells = |coords: Vec<ElementId>, values: Vec<&str>| {
-        let c = CellChunk {
-            cube: 0,
-            text_coords: coords,
-            text_values: values.into_iter().map(str::to_string).collect(),
-            ..Default::default()
-        };
-        let mut b = Vec::new();
-        ciborium::into_writer(&c, &mut b).unwrap();
-        (CELLS, b)
+        let values: Vec<String> = values.into_iter().map(str::to_string).collect();
+        (CELLS, text_frame(0, coords, values))
     };
     let image = |frames: Vec<(u8, Vec<u8>)>| {
         let mut f = vec![head.clone()];
@@ -1373,37 +1368,32 @@ fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
         image_of(&f)
     };
     let good = image(vec![cells(vec![1, 2, 3, 4], vec!["a", "b"])]);
-    assert_eq!(applied(&decode(&good[..]).unwrap().cubes[0]).1.len(), 2);
+    assert_eq!(applied(&decode_cells(&good[..]).unwrap().1[0]).1.len(), 2);
     let lined_up = image(vec![cells(vec![1, 2, 3], vec!["a"]), cells(vec![4], vec!["b"])]);
     let e = decode(&lined_up[..]).err().expect("refused");
     assert!(e.to_string().contains("malformed cell data"), "{e}");
     assert!(load(&lined_up, None, &[vec![5, 5]]).err().unwrap().to_string().contains("malformed cell data"));
-    // A checkpoint with two such frames (of texts, of numbers): the
+    // A checkpoint with two such frames (of texts; of numbers, whose
+    // frames say for themselves how many ids a cell has: two of another
+    // count than the cube's positions, six ids for three values): the
     // database is not opened, and the folder is left as it is (a restore
     // checks each frame as decoding does; the cells after a frame's last
     // whole cell were dropped).
-    if VERSION == 14 {
+    {
         for numeric in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let path = fixture_folder(FORMAT_14, dir.path());
+            let path = fixture_folder(FORMAT, dir.path());
             let mut frames = frames_of(&fs::read(&path).unwrap());
             let at = frames
                 .iter()
-                .position(|(k, b)| *k == CELLS && ciborium::from_reader::<CellChunk, _>(&b[..]).unwrap().cube == 0)
+                .position(|(k, b)| *k == CELLS && text_cells(b).cube == 0)
                 .expect("a cells frame of cube 0");
-            let chunk = |coords: Vec<ElementId>, n: usize| {
-                let mut c = CellChunk { cube: 0, ..Default::default() };
-                if numeric {
-                    (c.numeric_coords, c.numeric_values) = (coords, vec![7.5; n]);
-                } else {
-                    (c.text_coords, c.text_values) = (coords, vec!["zwei".to_string(); n]);
-                }
-                let mut b = Vec::new();
-                ciborium::into_writer(&c, &mut b).unwrap();
-                (CELLS, b)
+            let chunk = |coords: Vec<ElementId>, n: usize| match numeric {
+                true => (NUMBERS, encode_numbers(0, coords.len() / n, &coords, &vec![7.5; n])),
+                false => (CELLS, text_frame(0, coords, vec!["zwei".to_string(); n])),
             };
-            frames[at] = chunk(vec![2, 2, 2, 1, 1], 2);
-            frames.insert(at + 1, chunk(vec![1], 0));
+            frames[at] = chunk(if numeric { vec![2, 2, 2, 1] } else { vec![2, 2, 2, 1, 1] }, 2);
+            frames.insert(at + 1, chunk(if numeric { vec![1, 1] } else { vec![1] }, 1));
             let end = frames.len() - 1;
             frames[end] = (END, end_of(end as u64));
             fs::write(&path, image_of(&frames)).unwrap();
@@ -1428,7 +1418,7 @@ fn a_cells_frame_whose_coordinates_are_not_its_values_is_refused() {
 /// A sandbox's cells of a cube as frames give them: per frame, its cube,
 /// how many cells, and how many of them text.
 fn sandbox_cells_frame(buf: &[u8]) -> (String, usize, usize) {
-    let Piece::SandboxCells(cube, cells) = pieces::decode(buf).unwrap() else { panic!("cells") };
+    let Packed::SandboxCells(cube, cells) = pieces::decode(buf).unwrap() else { panic!("cells") };
     let texts = cells.iter().filter(|c| matches!(c.value, crate::value::CellValue::String(_))).count();
     (cube, cells.len(), texts)
 }

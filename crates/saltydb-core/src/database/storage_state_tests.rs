@@ -15,6 +15,7 @@
 //! the shape 0.9.0-beta.24 and beta.25 wrote and their reader refused).
 
 use super::*;
+use crate::ops::NamedCells;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -103,6 +104,26 @@ fn shared_cells(g: &mut Gen, n: usize, value: f64) -> Vec<(Vec<String>, CellValu
         .collect()
 }
 
+/// The writes a shard keeps of a transaction over shards, of every form:
+/// numbers of Shared (one no scale holds, one a single holds, a zero), a
+/// text at its text element, and an increment as a second list.
+fn prepared_writes(db: &Database) -> Vec<NamedCells> {
+    let at = |names: [&str; 4]| ids(db, "Shared", &names.map(String::from));
+    let cell = |names: [&str; 4], value: CellValue| CellWrite { coords: at(names), value };
+    let set = [
+        cell(["a1", "b1", "c1", "d0"], CellValue::Number(1.0 / 3.0)),
+        cell(["a2", "b1", "c39", "d2"], CellValue::Number(0.5)),
+        cell(["a3", "b0", "c0", "d1"], CellValue::Number(0.0)),
+        cell(["a1", "b2", "c3", "note"], CellValue::String("kept".into())),
+    ];
+    let add = [cell(["a39", "b39", "c39", "d2"], CellValue::Number(-2.25))];
+    let model = db.model();
+    vec![
+        twophase::named(&model, "Shared", &set, false).unwrap(),
+        twophase::named(&model, "Shared", &add, true).unwrap(),
+    ]
+}
+
 /// A database with no checkpoint whose Shared cube holds two runs keyed
 /// under positions 0 and 2 sharing one order and 1 and 3 left in stored
 /// order, a key filter, recent cells after them (a zero masking a run's
@@ -143,13 +164,14 @@ fn loaded(dir: &Path) -> Arc<Database> {
 }
 
 /// What a database holds: every cube's stored cells, and its two-phase
-/// transactions (prepared, by id and shard with the cells written; the
-/// decisions; those awaiting shards' acknowledgements; how many were
-/// let go).
+/// transactions (prepared, by id and shard with all a shard keeps of
+/// one: its writes' cubes, cells by id with their values, whether they
+/// add, what each id meant, and when it was prepared; the decisions;
+/// those awaiting shards' acknowledgements; how many were let go).
 #[derive(Debug, PartialEq, Clone)]
 struct State {
     cells: BTreeMap<String, Vec<(Vec<ElementId>, String)>>,
-    prepared: Vec<(String, u32, usize)>,
+    prepared: Vec<(String, u32, String)>,
     decisions: Vec<(String, bool)>,
     awaiting: Vec<(String, Vec<u32>)>,
     dropped: u64,
@@ -176,11 +198,7 @@ impl State {
         decisions.sort();
         State {
             cells,
-            prepared: model
-                .prepared
-                .iter()
-                .map(|((t, s), p)| (t.clone(), *s, p.writes.iter().map(|w| w.cells.len()).sum()))
-                .collect(),
+            prepared: model.prepared.iter().map(|((t, s), p)| (t.clone(), *s, format!("{p:?}"))).collect(),
             decisions,
             awaiting: model.awaiting.iter().map(|(t, s)| (t.clone(), s.clone())).collect(),
             dropped: model.decisions_dropped,
@@ -522,12 +540,20 @@ fn a_crash_at_every_step_of_installing_a_shard_snapshot_opens_as_before_or_after
     write(&source, "Shared", shared_cells(&mut Gen(11), 30, 3.0));
     let shard = source.model().cube("Shared").unwrap().shard();
     let (manifest, parts) = (dir.path().join("manifest"), dir.path().join("parts"));
+    // A transaction over shards the shard has prepared: the snapshot
+    // holds its writes (numbers, a text, an increment; what each id
+    // meant), and the node that installs it keeps them.
+    let next = source.applied_lsn(Some(shard)) + 1;
+    let prepare = Op::PrepareTx { txid: "T-kept".into(), shard, writes: prepared_writes(&source) };
+    source.apply_shard_tx(shard, next, 5_000, &[prepare]).unwrap().unwrap();
     let lsn = source.write_shard_snapshot(shard, &manifest, &parts).unwrap();
+    assert!(checkpoint::snapshot_catalog_lsn(&manifest).unwrap() > 0, "the catalog position it was taken at");
     let data = dir.path().join("replica");
     let replica = Database::open(config(&data)).unwrap();
     let (catalog_lsn, image) = source.write_catalog_image(Vec::new()).unwrap();
     replica.install_catalog_image(catalog_lsn, &image[..]).unwrap();
     let before = State::of(&replica);
+    assert!(before.prepared.is_empty(), "a catalog's image holds no shard's prepared writes");
     let (installed, states) = crash_states(&data, &dir.path().join("crashes"), || {
         replica.install_shard_snapshot(shard, lsn, &manifest, &parts)
     });
@@ -536,6 +562,11 @@ fn a_crash_at_every_step_of_installing_a_shard_snapshot_opens_as_before_or_after
     let of_source = State::of(&source);
     assert_eq!(after.cells["Shared"], of_source.cells["Shared"], "the snapshot's cells");
     assert_ne!(before.cells["Shared"], after.cells["Shared"]);
+    assert_eq!(after.prepared, of_source.prepared, "the snapshot's prepared writes");
+    assert_eq!((after.prepared.len(), after.prepared[0].0.as_str()), (1, "T-kept"));
+    for part in ["since_ms: 5", "add: true", "String(\"kept\")", "name: \"note\"", "element_type: String"] {
+        assert!(after.prepared[0].2.contains(part), "{part} in {:?}", after.prepared);
+    }
     let steps = steps(&states);
     for step in ["unnamed files listed", "snapshot part taken", "image named", "unnamed list removed"] {
         assert!(steps.contains(&step), "no step {step}: {steps:?}");
@@ -780,18 +811,23 @@ fn a_two_phase_transaction_after_every_step_with_a_checkpoint_after_any_reads_ba
         write(&db, "Plain", vec![(vec!["a1".into(), "b1".into()], CellValue::Number(2.0))]);
         let shard = db.model().cube("Plain").unwrap().shard();
         let txid = twophase::new_txid(db.name());
-        let at = ids(&db, "Plain", &["a1".into(), "b1".into()]);
+        let at = |a: &str, b: &str| ids(&db, "Plain", &[a.into(), b.into()]);
+        // (Writes of every form a prepare keeps: several cells, one no
+        // scale holds, and an increment in a list of its own.)
+        let set = [
+            CellWrite { coords: at("a1", "b1"), value: CellValue::Number(9.0) },
+            CellWrite { coords: at("a2", "b39"), value: CellValue::Number(1.0 / 3.0) },
+        ];
+        let add = [CellWrite { coords: at("a3", "b3"), value: CellValue::Number(0.25) }];
         let step = |db: &Database, s: TxStep| match s {
             TxStep::Prepare => {
-                let writes = vec![twophase::named(
-                    &db.model(),
-                    "Plain",
-                    &[CellWrite { coords: at.clone(), value: CellValue::Number(9.0) }],
-                    false,
-                )
-                .unwrap()];
+                let model = db.model();
+                let writes = vec![
+                    twophase::named(&model, "Plain", &set, false).unwrap(),
+                    twophase::named(&model, "Plain", &add, true).unwrap(),
+                ];
                 let next = db.applied_lsn(Some(shard)) + 1;
-                db.apply_shard_tx(shard, next, 0, &[Op::PrepareTx { txid: txid.clone(), shard, writes }])
+                db.apply_shard_tx(shard, next, 7_000, &[Op::PrepareTx { txid: txid.clone(), shard, writes }])
                     .unwrap()
                     .unwrap();
             }
@@ -822,6 +858,11 @@ fn a_two_phase_transaction_after_every_step_with_a_checkpoint_after_any_reads_ba
         let want = State::of(&db);
         // Where it stands, as each step leaves it.
         assert_eq!(want.prepared.len(), usize::from((1..3).contains(&taken)), "{what}");
+        if let Some((_, _, kept)) = want.prepared.first() {
+            for part in ["since_ms: 7", "add: true", "0.3333333333333333", "name: \"b39\""] {
+                assert!(kept.contains(part), "{what}: {part} in {kept}");
+            }
+        }
         assert_eq!(want.decisions.len(), usize::from(taken >= 2), "{what}");
         assert_eq!(want.awaiting.len(), usize::from(taken == 2 || taken == 3), "{what}");
         db.shutdown().unwrap();
@@ -834,6 +875,10 @@ fn a_two_phase_transaction_after_every_step_with_a_checkpoint_after_any_reads_ba
         let end = State::of(&db);
         let value = db.read_cell("Plain", &["a1".into(), "b1".into()]).unwrap();
         assert_eq!(value, CellValue::Number(if commit { 9.0 } else { 2.0 }), "{what}");
+        let third = db.read_cell("Plain", &["a2".into(), "b39".into()]).unwrap();
+        assert_eq!(third, CellValue::Number(if commit { 1.0 / 3.0 } else { 0.0 }), "{what}");
+        let added = db.read_cell("Plain", &["a3".into(), "b3".into()]).unwrap();
+        assert_eq!(added, CellValue::Number(if commit { 0.25 } else { 0.0 }), "{what}");
         assert!(end.prepared.is_empty() && end.awaiting.is_empty() && end.decisions.len() == 1, "{what}: {end:?}");
         db.shutdown().unwrap();
         drop(db);

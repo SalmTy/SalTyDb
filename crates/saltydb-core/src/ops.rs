@@ -655,21 +655,24 @@ impl<'de> Deserialize<'de> for CellWrite {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NamedCells {
     pub cube: String,
-    pub cells: Vec<(Vec<String>, CellValue)>,
+    /// The cells, each at the ids its elements had where the writes were
+    /// staged: an id is followed through [`NamedCells::meant`], so two
+    /// elements of one name (consolidations of two hierarchies) stay two.
+    /// One block of bytes, as the cells of a write are ([`cell_frame`]).
+    /// (Each cell was written with its elements' names as well, a text a
+    /// position a cell, which nothing read: the names are in `meant`,
+    /// once an element.)
+    #[serde(with = "cell_frame")]
+    pub cells: Vec<CellWrite>,
     /// Whether the values are added to the cells (see [`Op::IncrementCells`]).
     pub add: bool,
-    /// Per dimension, each element the names stand for, with its type and
-    /// hierarchy where the writes were staged: a name is taken for the
-    /// element of that name, type and hierarchy, as [`Op::Addressed`]
-    /// follows its ids (a cell of a leaf another writer made a
-    /// consolidation is left out). One list a dimension of the cube: the
-    /// writes of a list of another length are left out whole.
+    /// Per dimension, each element the cells' ids stand for, with its
+    /// name, type and hierarchy where the writes were staged: an id is
+    /// taken for the element of that name, type and hierarchy, as
+    /// [`Op::Addressed`] follows its ids (a cell of a leaf another writer
+    /// made a consolidation is left out). One list a dimension of the
+    /// cube: the writes of a list of another length are left out whole.
     pub meant: Vec<Vec<AddressedElement>>,
-    /// Per cell, the ids its names stood for where the writes were staged:
-    /// each is followed through [`NamedCells::meant`] by id, so two
-    /// elements of one name (consolidations of two hierarchies) stay two.
-    /// One a cell.
-    pub coords: Vec<Vec<ElementId>>,
 }
 
 /// An edge of [`Op::ReplaceHierarchy`]: parent, child, weight.
@@ -1349,15 +1352,15 @@ mod cell_write_tests {
             CellWrite { coords: vec![], value: CellValue::String(String::new()) },
         ];
         let op = Op::WriteCells { cube: "C".into(), cells: cells.clone() };
-        let mut bytes = Vec::new();
-        ciborium::into_writer(&op, &mut bytes).unwrap();
-        assert_eq!(ciborium::from_reader::<Op, _>(&bytes[..]).unwrap(), op);
         // By itself a cell is a pair.
         for cell in &cells {
             let mut bytes = Vec::new();
             ciborium::into_writer(cell, &mut bytes).unwrap();
             assert_eq!(&ciborium::from_reader::<CellWrite, _>(&bytes[..]).unwrap(), cell);
         }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&op, &mut bytes).unwrap();
+        assert_eq!(ciborium::from_reader::<Op, _>(&bytes[..]).unwrap(), op);
     }
 
     /// Numbers that are whole multiples of a power of ten up to 10^-10 are
@@ -1421,15 +1424,15 @@ mod cell_write_tests {
 
     /// The cells of a write are one block of bytes in the logs' format: read
     /// back as they were; smaller than a list of pairs, and a frame cut
-    /// short or changed is refused.
-    #[test]
-    fn the_cells_of_a_write_are_a_frame_in_the_logs() {
         /// `Op::WriteCells` with its cells as a list of pairs (to compare
         /// sizes).
         #[derive(Serialize)]
         enum Before {
             WriteCells { cube: String, cells: Vec<CellWrite> },
         }
+    /// short or changed is refused.
+    #[test]
+    fn the_cells_of_a_write_are_a_frame_in_the_logs() {
         let mixed = vec![
             CellWrite { coords: vec![3, 70_000, 0, 12], value: CellValue::Number(1234.5) },
             CellWrite { coords: vec![1, 2], value: CellValue::Number(-0.0) },

@@ -4,12 +4,13 @@
 //! of one cube share (each written once in its layout frame and referred to
 //! after, from the same frame and from later ones), positions left in
 //! stored order, several runs, a key filter, recent cells after runs
-//! (a zero among them masking a run's value), numbers without runs, text
-//! only, an empty store and runs under no order.
+//! (a zero among them masking a run's value), numbers without runs (of
+//! every block kind, and a block at nine places), text only, an empty
+//! store and runs under no order.
 //! The model beside the stores holds what an image packs: elements of
 //! every type, a consolidation a second hierarchy owns, weights of every
-//! form, attribute values that are text, numbers and both, and a
-//! sandbox's numbers and text.
+//! form, attribute values that are text, numbers and both, a sandbox's
+//! numbers and text, and a prepared transaction's writes.
 
 use super::*;
 use crate::dimension::{AttrValue, AttributeKind};
@@ -99,12 +100,18 @@ pub(super) fn golden_stores() -> Vec<CellStore> {
     let mut c6 = CellStore::new(4, &[2, 4, 2, 2]);
     as_run(&mut c6, &grid(&[2, 4, 2, 2], |i| (i % 7) as f64 + 0.75));
     relaid(&mut c6, vec![vec![1, 0], vec![3, 1, 0, 2], vec![1, 0], vec![]]);
-    vec![c0, c1, c2, c3, c4, c5, c6]
+    // 7: numbers of more than four places and no runs (one block, at
+    // nine places).
+    let mut c7 = CellStore::new(1, &[3]);
+    for (i, v) in [0.123456789, -1.000000001, 2.5].iter().enumerate() {
+        c7.set_number(&[i as ElementId], *v);
+    }
+    vec![c0, c1, c2, c3, c4, c5, c6, c7]
 }
 
 /// The positions' capacities of the golden stores (each position has a
 /// dimension of its own in the header, of that many elements).
-pub(super) const CAPS: [&[usize]; 7] = [&[3, 5, 3], &[3, 4], &[40, 3], &[4], &[2], &[4, 4], &[2, 4, 2, 2]];
+pub(super) const CAPS: [&[usize]; 8] = [&[3, 5, 3], &[3, 4], &[40, 3], &[4], &[2], &[4, 4], &[2, 4, 2, 2], &[3]];
 
 /// The header of the golden images: a fixed model (no clock in it) whose
 /// cubes' dimensions hold every element their cells name, so that a
@@ -159,10 +166,6 @@ pub(super) fn golden_header(stores: &[CellStore]) -> CheckpointData {
         cubes.push(CubeSnapshot {
             name: format!("Fixture cube {i}"),
             dimensions: names,
-            numeric_coords: Vec::new(),
-            numeric_values: Vec::new(),
-            text_coords: Vec::new(),
-            text_values: Vec::new(),
             created_ms: 1_000 + i as u64,
             data_updated_ms: 2_000 + i as u64,
             shard: 0,
@@ -182,23 +185,46 @@ pub(super) fn golden_header(stores: &[CellStore]) -> CheckpointData {
     );
     sandbox.write_kept("Fixture cube 3", vec![number(&[3], 0.1)]);
     sandbox.set_revision(7);
+    // A transaction a shard has prepared: writes of numbers and a text,
+    // and an increment; what an id meant with and without a hierarchy.
+    let meant = |id: ElementId, name: &str, hierarchy: Option<&str>| crate::ops::AddressedElement {
+        id,
+        name: name.into(),
+        element_type: crate::dimension::ElementType::Numeric,
+        hierarchy: hierarchy.map(str::to_string),
+    };
+    let set = crate::ops::NamedCells {
+        cube: "Fixture cube 1".into(),
+        cells: vec![number(&[0, 1], 0.1), CellWrite { coords: vec![2, 3], value: CellValue::String("held".into()) }],
+        add: false,
+        meant: vec![vec![meant(0, "e0", None), meant(2, "e2", None)], vec![meant(1, "e1", None), meant(3, "e3", None)]],
+    };
+    let add = crate::ops::NamedCells {
+        cube: "Fixture cube 3".into(),
+        cells: vec![number(&[4], -2.0)],
+        add: true,
+        meant: vec![vec![meant(4, "All", Some("fixture c3 p0"))]],
+    };
+    let prepared = PreparedTx { shard: 0, writes: vec![set, add], since_ms: 3_000 };
     CheckpointData {
         sandboxes: vec![Arc::new(sandbox)],
+        prepared: vec![("tx-prepared".into(), prepared)],
         decisions: vec![("tx-fixture".into(), true)],
         decisions_dropped: 5,
         lsn: 42,
         dimensions,
         cubes,
         shard_lsns: vec![(0, 42)],
+        catalog_lsn: 41,
         ..Default::default()
     }
 }
 
 /// What the golden model's packed pieces say, bit for bit: every element
 /// (name, type, owner, alive), edge (the weight's bits), attribute value
-/// and sandbox cell.
+/// and sandbox cell; and its prepared transaction and catalog position.
 pub(super) fn golden_said(d: &CheckpointData) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = vec![format!("{:?} at {}", d.prepared, d.catalog_lsn)];
     for dim in &d.dimensions {
         dim.pieces(&mut |p| {
             out.push(match p {

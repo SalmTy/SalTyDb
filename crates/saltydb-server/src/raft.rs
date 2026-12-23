@@ -739,7 +739,9 @@ fn write_kept(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result
 /// in the file `format`. A folder of another version is refused, not
 /// read (see `check_format`). (5: a frame of the log holds its entry's
 /// log id before the entry's payload, and the id is not in the CBOR. 6:
-/// an entry's command is one of a write, a batch of writes or a piece.)
+/// an entry's command is one of a write, a batch of writes or a piece,
+/// and the writes a shard prepares for a transaction hold their cells as
+/// one frame at their ids, without the elements' names.)
 const FORMAT_FILE: &str = "format";
 const FORMAT: u32 = 6;
 

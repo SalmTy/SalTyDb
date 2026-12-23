@@ -1027,3 +1027,75 @@ fn a_log_whose_last_entry_is_no_entry_is_refused_where_it_is_opened() {
     assert!(log.read_range(3, 4).is_err() && log.read_range(1, 5).is_err());
     assert_eq!(log.read_range(4, 5).unwrap().len(), 1);
 }
+
+/// A shard group's entries of transactions over shards (a prepare keeps
+/// the writes: their cells one block of bytes at ids, numbers and texts,
+/// with what each id meant; then the commit) are found again as they
+/// were appended, by a log opened again; and the log cut at every byte
+/// after its first entry opens with its whole entries, read as appended.
+#[test]
+fn entries_of_prepared_writes_are_found_again_and_cut_anywhere_the_log_opens_with_its_whole_entries() {
+    use saltydb_core::ops::{AddressedElement, NamedCells};
+    use saltydb_core::ElementType;
+    let meant = |id: u32, name: String, hierarchy: Option<&str>| AddressedElement {
+        id,
+        name,
+        element_type: if hierarchy.is_some() { ElementType::Consolidated } else { ElementType::Numeric },
+        hierarchy: hierarchy.map(str::to_string),
+    };
+    let writes = |n: u32| {
+        let cells = (0..n)
+            .map(|i| CellWrite {
+                coords: vec![i, 70_000],
+                value: match i % 3 {
+                    2 => CellValue::String(format!("note {i} \u{e9}")),
+                    _ => CellValue::Number(f64::from(i) / 3.0),
+                },
+            })
+            .collect();
+        let set = NamedCells {
+            cube: "Sales".into(),
+            cells,
+            add: false,
+            meant: vec![
+                (0..n).map(|i| meant(i, format!("e{i}"), None)).collect(),
+                vec![meant(70_000, "Total \u{e9}".into(), Some("alt"))],
+            ],
+        };
+        let add = NamedCells {
+            cube: "Sales".into(),
+            cells: vec![CellWrite { coords: vec![1, 2], value: CellValue::Number(-0.5) }],
+            add: true,
+            meant: vec![vec![meant(1, "e1".into(), None)], vec![meant(2, "v".into(), None)]],
+        };
+        vec![set, add]
+    };
+    let prepare = |index: u64, n: u32| {
+        let ops = vec![Op::PrepareTx { txid: format!("T-{index}"), shard: 1, writes: writes(n) }];
+        let shard = Some(ShardWrite { catalog_lsn: 7, incarnations: Vec::new() });
+        at(1, index, Cmd::Write(Change { timestamp_us: 5 + index, ops, shard, user: Some("ann".into()) }))
+    };
+    let commit = |index: u64| at(1, index, cmd(6, vec![Op::CommitTx { txid: format!("T-{}", index - 1), shard: 1 }]));
+    let all = vec![prepare(1, 4), commit(2), prepare(3, 0), prepare(4, 40), commit(5)];
+    let dir = tempfile::tempdir().unwrap();
+    open(dir.path()).append_entries(all.clone()).unwrap();
+    same(&open(dir.path()).read_range(0, u64::MAX).unwrap(), &all);
+    let path = dir.path().join(LOG_FILE);
+    let bytes = std::fs::read(&path).unwrap();
+    let frames = frames(&bytes);
+    assert_eq!(frames.len(), 5);
+    // (No name a position a cell: the 40 cells of the fourth entry take
+    // less than their elements' names once and 12 bytes a cell.)
+    assert!(frames[3].1 < 40 * (12 + 60), "{} bytes for 40 cells", frames[3].1);
+    for len in frames[1].0..=bytes.len() {
+        std::fs::write(&path, &bytes[..len]).unwrap();
+        let whole = frames.iter().filter(|(at, n)| at + n <= len).count();
+        let end = frames.get(whole).map_or(bytes.len(), |f| f.0);
+        let log = open(dir.path());
+        let ids: Vec<u64> = (1..=whole as u64).collect();
+        assert_eq!(state(&log), (ids, end as u64, Some(all[whole - 1].log_id), None), "cut at {len}");
+        if len % 16 == 0 || len == end + 1 || len == bytes.len() {
+            same(&log.read_range(0, u64::MAX).unwrap(), &all[..whole]);
+        }
+    }
+}

@@ -101,7 +101,9 @@ Both research passes are summarized here. Product details come from public docum
    freed when the last reader drops them. Prior values are needed only for small cubes.
 7. **Checkpoints** write runs as they are packed (run frames: a range of blocks copied, no
    cell decoded, with the Bloom filter, zone map and key filter) followed by the write buffer
-   as cells; loading appends the blocks and indexes back without a pass over the keys.
+   as cells (numbers frames: keys as differences, values per block of 128 at the least of ten
+   decimal scales that holds them, as a run's blocks are); loading appends the blocks and
+   indexes back without a pass over the keys.
    A shard's consensus snapshot refers to the same run files under names of its own and
    ships them as they are. Each run is written once, to a file of its own;
    a checkpoint refers to the files of the runs still held, writes the new runs, the key filter

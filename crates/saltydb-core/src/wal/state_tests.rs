@@ -309,10 +309,18 @@ pub(crate) fn samples() -> Vec<Op> {
     };
     let named = NamedCells {
         cube: s("C"),
-        cells: vec![(vec![s("a"), s("b")], CellValue::Number(2.0)), (vec![s("a"), s("c")], CellValue::String(s("t")))],
+        cells: vec![
+            CellWrite { coords: vec![1, 2], value: CellValue::Number(2.0) },
+            CellWrite { coords: vec![1, 3], value: CellValue::String(s("t")) },
+        ],
         add: false,
-        meant: vec![Vec::new(), Vec::new()],
-        coords: vec![vec![1, 2], vec![1, 3]],
+        meant: vec![
+            vec![AddressedElement { id: 1, name: s("a"), element_type: ElementType::Numeric, hierarchy: None }],
+            vec![
+                AddressedElement { id: 2, name: s("b"), element_type: ElementType::Numeric, hierarchy: None },
+                AddressedElement { id: 3, name: s("c"), element_type: ElementType::String, hierarchy: Some(s("H")) },
+            ],
+        ],
     };
     let membership = crate::config::ClusterMembership {
         nodes: vec![crate::config::MemberNode { id: 1, name: s("n1"), address: s("10.0.0.1:9000") }],
@@ -1621,5 +1629,57 @@ fn a_log_read_from_nothing_that_does_not_start_at_its_first_record_is_refused() 
             let got: Vec<LogRecord> = std::iter::from_fn(|| after.next_record().unwrap()).collect();
             assert_eq!(bytes_of(&got), bytes_of(&records), "{what}, after {}", first - 1);
         }
+    }
+}
+
+// ----- a shard's prepared writes -----
+
+/// The writes a shard keeps of transactions over shards (their cells one
+/// block of bytes at ids, with what each id meant), of seeded random
+/// contents: logged and read back as written, to the byte; and a log of
+/// a prepare, its commit and a second prepare cut at every byte and
+/// changed at every byte reads as its whole records, as any log does.
+#[test]
+fn a_log_of_prepared_writes_reads_back_as_written_and_cut_or_changed_as_its_whole_records() {
+    use crate::checkpoint::format_tests::{random_writes, Gen};
+    let mut g = Gen(0x0007_c0de);
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Wal::open(dir.path(), 1, SyncMode::Never, 1 << 16).unwrap();
+    let mut ops = Vec::new();
+    for round in 0..60u32 {
+        let writes = (0..1 + g.below(3)).map(|_| random_writes(&mut g)).collect();
+        let op = Op::PrepareTx { txid: format!("T-{round}"), shard: round % 3, writes };
+        wal.append_deferred(std::slice::from_ref(&op)).unwrap();
+        ops.push(op);
+    }
+    drop(wal);
+    assert!(list_segments(dir.path()).unwrap().len() > 1, "over several segments");
+    let records = read(dir.path(), 0).unwrap();
+    assert_eq!(records.len(), ops.len());
+    for (r, op) in records.iter().zip(&ops) {
+        assert_eq!(r.ops, std::slice::from_ref(op));
+        assert_eq!(cbor(&r.ops), cbor(&[op]));
+    }
+    assert_eq!(payloads_in(dir.path()), bytes_of(&records));
+    // By hand: a prepare, its commit, a prepare of two lists of writes.
+    let few = |g: &mut Gen| loop {
+        let w = random_writes(g);
+        if (1..5).contains(&w.cells.len()) {
+            break w;
+        }
+    };
+    let prepare = |txid: &str, writes: Vec<NamedCells>| Op::PrepareTx { txid: txid.into(), shard: 1, writes };
+    let records = vec![
+        LogRecord { ops: vec![prepare("T-a", vec![few(&mut g)])], catalog_lsn: 3, ..shaped(1, 0) },
+        LogRecord { ops: vec![Op::CommitTx { txid: "T-a".into(), shard: 1 }], ..shaped(2, 1) },
+        LogRecord { ops: vec![prepare("T-b", vec![few(&mut g), few(&mut g)])], ..shaped(3, 2) },
+    ];
+    let len = segment_of(&records).0.len();
+    for cut in 0..=len {
+        check_cut(dir.path(), &[], &records, cut, "prepared writes");
+    }
+    let log = vec![(1, records)];
+    for at in 0..len {
+        check_changed(dir.path(), &log, 0, at, [0x55, 0xA2, 0xFF][at % 3]);
     }
 }

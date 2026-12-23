@@ -158,14 +158,14 @@ pub(super) fn is_data(op: &Op) -> bool {
     op.cell_writes().is_some_and(|(cube, _)| is_data_cube(cube))
 }
 
-/// Applies a prepared transaction's writes. A name is taken for the element
-/// of that name, type and hierarchy it stood for where the writes were
+/// Applies a prepared transaction's writes. An id is taken for the element
+/// of the name, type and hierarchy it stood for where the writes were
 /// staged (see [`NamedCells::meant`]), as a commit on one node follows its
 /// cells. Cells whose elements no longer exist so, or that no longer take
 /// the value, are dropped the same way on every replica, and so are writes
-/// that do not say what their names meant (one list a dimension, one place
-/// a cell). Whether a rule gives a cell its value or a lock holds it is not
-/// asked: the shard's leader asked it as it took the prepare (see
+/// that do not say what their ids meant (one list a dimension). Whether a
+/// rule gives a cell its value or a lock holds it is not asked: the shard's
+/// leader asked it as it took the prepare (see
 /// [`Database::validate_prepared`]), and a replica that has rules or a lock
 /// set since before it applies the commit keeps the cells as the others do
 /// (see `validate_writes_as`).
@@ -185,53 +185,48 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
     Ok(())
 }
 
-/// The cells of `w` at the elements of `model` their names stood for
+/// The cells of `w` at the elements of `model` their ids stood for
 /// where the writes were staged (see [`stage_commit`]): those of an element
 /// that no longer exists so are left out. `None`: the cube is gone, or
-/// the writes do not say what their names meant.
+/// the writes do not say what their ids meant.
 fn followed_here(model: &Model, w: &NamedCells) -> Option<(Arc<Cube>, Vec<CellWrite>)> {
     let c = model.cube(&w.cube).ok()?.clone();
     let dims = model.cube_dimensions(&c).ok()?;
-    if w.meant.len() != dims.len() || w.coords.len() != w.cells.len() {
+    if w.meant.len() != dims.len() {
         return None;
     }
     // Per dimension, each element meant where the writes were staged and
     // its element here.
     let meant = transaction::meant_ids(&w.meant, &dims);
     let mut cells = Vec::with_capacity(w.cells.len());
-    'cells: for ((names, value), at) in w.cells.iter().zip(&w.coords) {
-        if names.len() != dims.len() || at.len() != dims.len() {
+    'cells: for cell in &w.cells {
+        if cell.coords.len() != dims.len() {
             continue;
         }
-        let mut coords = Vec::with_capacity(names.len());
-        for (k, id) in at.iter().enumerate() {
+        let mut coords = Vec::with_capacity(dims.len());
+        for (k, id) in cell.coords.iter().enumerate() {
             match meant[k].get(id).copied().flatten() {
                 Some(id) => coords.push(id),
                 None => continue 'cells,
             }
         }
-        cells.push(CellWrite { coords, value: value.clone() });
+        cells.push(CellWrite { coords, value: cell.value.clone() });
     }
     Some((c, cells))
 }
 
-/// Cell writes of a cube by element names, from ids of `model`, with what
-/// each name meant there (see [`NamedCells::meant`]).
+/// Cell writes of a cube at ids of `model`, with what each id meant
+/// there: its element's name, type and hierarchy (see
+/// [`NamedCells::meant`]).
 pub(super) fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<NamedCells> {
     let c = model.cube(cube)?;
     let dims = model.cube_dimensions(c)?;
     let mut seen: Vec<rustc_hash::FxHashSet<ElementId>> = vec![Default::default(); dims.len()];
     let mut meant: Vec<Vec<AddressedElement>> = vec![Vec::new(); dims.len()];
-    let coords = cells.iter().map(|w| w.coords.to_vec()).collect();
-    let cells = cells
-        .iter()
-        .map(|w| {
-            transaction::addressed_elements(&dims, &w.coords, &mut seen, &mut meant);
-            let names = dims.iter().zip(&w.coords).map(|(d, &id)| d.element_name(id).to_string()).collect();
-            (names, w.value.clone())
-        })
-        .collect();
-    Ok(NamedCells { cube: c.name().to_string(), cells, add, meant, coords })
+    for w in cells {
+        transaction::addressed_elements(&dims, &w.coords, &mut seen, &mut meant);
+    }
+    Ok(NamedCells { cube: c.name().to_string(), cells: cells.to_vec(), add, meant })
 }
 
 pub(super) fn new_txid(db: &str) -> String {

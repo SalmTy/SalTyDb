@@ -54,7 +54,7 @@
 
 use std::sync::Arc;
 
-use super::Piece;
+use super::Packed;
 use crate::dimension::{AttrValue, DimensionPiece, ElementEntry, ElementId, ElementType};
 use crate::name::{NameKey, Owner};
 use crate::ops::cell_frame::{put_varint as put, varint_len, zigzag};
@@ -603,14 +603,14 @@ pub(super) fn sandbox_cells(cube: &str, cells: &[CellWrite], mut emit: impl FnMu
 // ----- reading -----
 
 /// The piece a packed frame holds.
-pub(super) fn decode(buf: &[u8]) -> Result<Piece> {
+pub(super) fn decode(buf: &[u8]) -> Result<Packed> {
     let mut r = In { buf, pos: 0 };
     let piece = match r.u8()? {
-        ELEMENTS => Piece::Dimension(DimensionPiece::Elements(read_elements(&mut r)?)),
-        EDGES => Piece::Dimension(DimensionPiece::Edges(read_edges(&mut r)?)),
+        ELEMENTS => Packed::Dimension(DimensionPiece::Elements(read_elements(&mut r)?)),
+        EDGES => Packed::Dimension(DimensionPiece::Edges(read_edges(&mut r)?)),
         VALUES => {
             let (attribute, values) = read_attr_values(&mut r)?;
-            Piece::Dimension(DimensionPiece::AttrValues(attribute, values))
+            Packed::Dimension(DimensionPiece::AttrValues(attribute, values))
         }
         CELLS => {
             let cube = r.text()?.to_string();
@@ -621,7 +621,7 @@ pub(super) fn decode(buf: &[u8]) -> Result<Piece> {
             if cells.iter().any(|c| class(&c.value) != of) {
                 return Err(bad("holds cells of two classes"));
             }
-            Piece::SandboxCells(cube, cells)
+            Packed::SandboxCells(cube, cells)
         }
         other => return Err(bad(&format!("of an unknown kind ({other})"))),
     };

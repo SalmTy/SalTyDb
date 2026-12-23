@@ -634,6 +634,12 @@ impl Loader {
             each_cell(&f.keys, &f.values, &codec, |k, v| self.push_cell(k, v));
             return Ok(());
         }
+        // (A run file is a whole run: each number comes once. A file given
+        // under the number of a run before it took that run's place, and
+        // the store read without the cells of the run it replaced.)
+        if (run as usize) < self.loaded.len() {
+            return Err(crate::Error::Stored(format!("sorted run {run} given twice")));
+        }
         *self.slot(run, live)? = LoadedRun { keys: f.keys, values: f.values, zones: f.zones, bloom: f.bloom, file };
         Ok(())
     }

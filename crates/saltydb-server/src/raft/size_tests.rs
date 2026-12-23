@@ -45,10 +45,9 @@ fn writes_into_sandboxes_holds_and_prepared_writes_weigh_their_cells() {
         shard: 0,
         writes: vec![NamedCells {
             cube: "Wide".into(),
-            cells: (0..N).map(|i| (vec![format!("e{i}"), "v".into()], CellValue::Number(1.0))).collect(),
+            cells: (0..N).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::Number(1.0) }).collect(),
             add: false,
             meant: Vec::new(),
-            coords: Vec::new(),
         }],
     };
     for (what, op) in [("sandbox", sandbox), ("holds", holds), ("prepared", prepared)] {

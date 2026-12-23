@@ -40,12 +40,14 @@ use crate::ops::Op;
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"SDTXLOG\0";
-/// The one version read: a log of another is refused. (6: control cubes
-/// are listed in `}Cubes` as they are made, so a record replayed puts the
-/// elements of `}Cubes` where it found them only in a log of its own
-/// version: the cells of `}CubeSecurity` a record writes name them by
-/// their place.)
-const VERSION: u32 = 6;
+/// The one version read: a log of another is refused. (7: the writes a
+/// shard keeps for a transaction over shards hold their cells as one
+/// block of bytes at the ids they were staged at, without a name a
+/// position a cell. 6: control cubes are listed in `}Cubes` as they are
+/// made, so a record replayed puts the elements of `}Cubes` where it
+/// found them only in a log of its own version: the cells of
+/// `}CubeSecurity` a record writes name them by their place.)
+const VERSION: u32 = 7;
 const HEADER_LEN: u64 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

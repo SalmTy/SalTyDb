@@ -2102,10 +2102,6 @@ pub(super) fn cube_definition(model: &Model, cube: &Cube) -> CubeSnapshot {
     CubeSnapshot {
         name: cube.name().to_string(),
         dimensions: cube.dimensions().to_vec(),
-        numeric_coords: Vec::new(),
-        numeric_values: Vec::new(),
-        text_coords: Vec::new(),
-        text_values: Vec::new(),
         created_ms: cube.created_ms(),
         data_updated_ms: cube.data_updated_ms(),
         shard: cube.shard(),

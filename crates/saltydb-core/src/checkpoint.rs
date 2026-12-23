@@ -3,8 +3,8 @@
 //! ```text
 //! file   := "SDCKPT\0\0" version:u32le frame* end
 //! frame  := kind:u8 len:u32le crc32:u32le payload
-//! kinds  := 1 header  (CBOR: the positions the image stands at, the cube definitions
-//!                      without cells, locks and reservations)
+//! kinds  := 1 header  (CBOR: the positions the image stands at, the catalog's
+//!                      among them, the cube definitions, locks and reservations)
 //!           10 catalog (CBOR: a piece of the model, after the header: some users,
 //!                      a process, a sandbox, the start of a dimension, a
 //!                      hierarchy or 64Ki of its members, ...)
@@ -13,11 +13,15 @@
 //!                      of a dimension's elements, of a hierarchy's edges, of
 //!                      an attribute's values or of a sandbox's cells; see
 //!                      `pieces`)
-//!           2 cells   (CBOR: up to 64Ki cells of one cube, by header position)
+//!           2 cells   (CBOR: up to 64Ki text cells of one cube, by header
+//!                      position: the cube, the cells' ids one after the
+//!                      other, the texts)
 //!           3 end     (CBOR: number of frames before it)
 //!           4 numbers (binary: up to 64Ki numeric cells of one cube, packed)
 //!           5 run     (binary: a range of blocks of one sorted run, as packed in memory)
-//!           6 run ref (binary: a sorted run held in a run file)
+//!           6 run ref (binary, 24 bytes: a sorted run held in a run file; the
+//!                      cube, the run's number, the file's id, the store's
+//!                      stored cell count)
 //!           8 layout  (binary: the element order a store's runs are keyed under, each
 //!                      position's table written once an image and referred to after)
 //!           9 filter ref (binary: a store's key filter held in a filter file)
@@ -45,14 +49,16 @@
 //! A numbers frame packs each cell's coordinates into one integer (the
 //! frame's own bit widths per dimension) and stores the difference from the
 //! previous cell's (cells come in key order, so differences are small); values
-//! are packed per block of 128 as scaled integers at the bits the block needs,
-//! like runs in memory.
+//! are packed per block of 128 as scaled integers (whole multiples of
+//! 10^-scale, to ten places) at the bits the block needs, like runs in
+//! memory.
 //! Images are written and read a frame at a time, so neither side holds a
 //! cube's cells twice, nor the model: a dimension is written from where it
 //! lies and made from its pieces as they are read. Files are written to a temporary name, fsynced, then
 //! atomically renamed to `checkpoint-<lsn>.sdcp`. Consensus snapshots use
 //! the same format.
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -68,7 +74,7 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
 /// The one version read: a data directory of another is refused (and its
 /// key filters, which are read through it).
-const VERSION: u32 = 14;
+const VERSION: u32 = 15;
 const HEADER: u8 = 1;
 const CELLS: u8 = 2;
 const END: u8 = 3;
@@ -82,6 +88,9 @@ const COUNT: u8 = 11;
 const PACKED: u8 = 12;
 /// Cells per cells frame.
 const CHUNK: usize = 1 << 16;
+/// The bytes of a run ref frame: the cube, the run's number among the
+/// store's, the run file's id and the store's stored cell count.
+const RUNREF_LEN: usize = 24;
 
 /// In a layout frame, a table written before in the image follows: its
 /// number among the image's tables.
@@ -163,32 +172,46 @@ impl TablesIn {
     }
 }
 
-/// Cells of one cube (by its position among the header's cubes).
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// What a frame of an image gives of one cube (by its position among the
+/// header's cubes).
+#[derive(Debug)]
 pub(crate) struct CellChunk {
     pub cube: u32,
-    pub numeric_coords: Vec<ElementId>,
-    pub numeric_values: Vec<f64>,
-    pub text_coords: Vec<ElementId>,
-    pub text_values: Vec<String>,
-    /// A run frame instead of cells.
-    #[serde(skip)]
-    pub run: Option<crate::store::RunFrame>,
-    /// The store's key filter (keys counted, words, the file it came from)
-    /// instead of cells.
-    #[serde(skip)]
-    pub filter: Option<(u64, Vec<u64>, u64)>,
-    /// A sorted run mapped from its run file instead of cells.
-    #[serde(skip)]
-    pub run_file: Option<RunRef>,
+    pub what: Chunk,
+}
+
+/// What a frame gives of a cube's cells: the one thing its kind holds.
+/// (It was one structure of every kind's fields, all but one left empty,
+/// and a cells frame wrote the empty lists of numbers beside its texts.)
+#[derive(Debug)]
+pub(crate) enum Chunk {
+    /// Numeric cells: as many ids a cell as the cube has positions, one
+    /// after the other, and the cells' values (a zero removes).
+    Numbers { coords: Vec<ElementId>, values: Vec<f64> },
+    /// Text cells, their ids likewise.
+    Texts { coords: Vec<ElementId>, values: Vec<String> },
+    /// A range of blocks of a sorted run.
+    Run(crate::store::RunFrame),
+    /// A sorted run mapped from its run file.
+    RunFile(RunRef),
+    /// The store's key filter: the keys counted, its words, the file it
+    /// came from.
+    Filter { keys: u64, words: Vec<u64>, file: u64 },
     /// The element order the store's runs are keyed under (it precedes
-    /// them) instead of cells.
-    #[serde(skip)]
-    pub layout: Option<std::sync::Arc<crate::store::Layout>>,
-    /// How many numeric cells the cube's numbers frames that follow hold,
-    /// instead of cells.
-    #[serde(skip)]
-    pub count: Option<u64>,
+    /// them).
+    Layout(std::sync::Arc<crate::store::Layout>),
+    /// How many numeric cells the cube's numbers frames that follow hold.
+    Count(u64),
+}
+
+/// A cells frame: text cells of one cube, as many ids a cell as the cube
+/// has positions. Written from where the cells lie and read into lists of
+/// its own.
+#[derive(Serialize, Deserialize)]
+struct TextCells<C, V> {
+    cube: u32,
+    coords: C,
+    values: V,
 }
 
 impl CellChunk {
@@ -196,31 +219,31 @@ impl CellChunk {
     /// image, as an error names it).
     pub(crate) fn load_into(self, store: &mut crate::store::Loader, what: &str) -> Result<()> {
         let arity = store.arity().max(1);
-        if self.numeric_coords.len() != self.numeric_values.len() * arity
-            || self.text_coords.len() != self.text_values.len() * arity
-        {
-            return Err(Error::Stored(format!("{what}: malformed cell data")));
-        }
-        if let Some(count) = self.count {
-            store.expect_numbers(count);
-        } else if let Some(layout) = self.layout {
-            store.set_layout(layout);
-        } else if let Some(run) = self.run {
-            store.push_run_frame(run)?;
-        } else if let Some(r) = self.run_file {
-            store.push_run_file(r.run, r.live, r.file, r.data)?;
-        } else if let Some((keys, words, file)) = self.filter {
-            store.push_filter_file(keys, words, file);
-        } else {
-            for (k, v) in self.numeric_coords.chunks_exact(arity).zip(self.numeric_values) {
-                if v == 0.0 {
-                    store.push_removal(k);
-                } else {
-                    store.push_number(k, v);
+        let lined_up = |ids: usize, values: usize| match ids == values * arity {
+            true => Ok(()),
+            false => Err(Error::Stored(format!("{what}: malformed cell data"))),
+        };
+        match self.what {
+            Chunk::Count(count) => store.expect_numbers(count),
+            Chunk::Layout(layout) => store.set_layout(layout),
+            Chunk::Run(run) => store.push_run_frame(run)?,
+            Chunk::RunFile(r) => store.push_run_file(r.run, r.live, r.file, r.data)?,
+            Chunk::Filter { keys, words, file } => store.push_filter_file(keys, words, file),
+            Chunk::Numbers { coords, values } => {
+                lined_up(coords.len(), values.len())?;
+                for (k, v) in coords.chunks_exact(arity).zip(values) {
+                    if v == 0.0 {
+                        store.push_removal(k);
+                    } else {
+                        store.push_number(k, v);
+                    }
                 }
             }
-            for (k, v) in self.text_coords.chunks_exact(arity).zip(&self.text_values) {
-                store.push_text(k, v);
+            Chunk::Texts { coords, values } => {
+                lined_up(coords.len(), values.len())?;
+                for (k, v) in coords.chunks_exact(arity).zip(&values) {
+                    store.push_text(k, v);
+                }
             }
         }
         Ok(())
@@ -739,7 +762,7 @@ fn decode_run(buf: &[u8]) -> Result<CellChunk> {
         filter_keys,
         file: 0,
     };
-    Ok(CellChunk { cube, run: Some(frame), ..Default::default() })
+    Ok(CellChunk { cube, what: Chunk::Run(frame) })
 }
 
 fn frame<W: Write>(w: &mut W, kind: u8, payload: &impl Serialize) -> Result<()> {
@@ -792,12 +815,32 @@ fn unzigzag(v: u128) -> i128 {
     ((v >> 1) as i128) ^ -((v & 1) as i128)
 }
 
-/// The scales a numbers frame's value blocks are written at (0 to 4).
-const SCALES: usize = 5;
+/// The scales a numbers frame's value blocks are written at: those a
+/// run's blocks are, 0 to 10 places. (To four: a block with one rate or
+/// share of five places and more went as plain numbers, eight bytes a
+/// value, where the run it was read into packs it.)
+const SCALES: usize = POW10.len();
 
-/// The scale and range of a block whose values are exact multiples of 10^-scale.
+/// The least scale every value of a block is an exact multiple of
+/// 10^-scale at, and the block's range there. A value a scale does not
+/// hold is held by none below the least that holds it, so the next scale
+/// tried is that one: a block with a value no scale holds is found at
+/// that value, not after trying every scale on the values before it.
 fn scaled(block: &[f64]) -> Option<(usize, i64, i64)> {
-    (0..SCALES).find_map(|s| crate::store::scaled_block(block, s).map(|(lo, hi)| (s, lo, hi)))
+    let mut scale = 0;
+    'scales: loop {
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for &v in block {
+            match crate::store::scaled_value(v, scale) {
+                Some(i) => (lo, hi) = (lo.min(i), hi.max(i)),
+                None => {
+                    scale = (scale + 1..SCALES).find(|s| crate::store::scaled_value(v, *s).is_some())?;
+                    continue 'scales;
+                }
+            }
+        }
+        return Some((scale, lo, hi));
+    }
 }
 
 /// Encodes numeric cells (`arity` ids per cell, in the store's key order).
@@ -872,7 +915,9 @@ fn encode_numbers(cube: u32, arity: usize, coords: &[ElementId], values: &[f64])
     out
 }
 
-fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
+/// The cells of a numbers frame: their cube, their ids one after the
+/// other and their values.
+fn decode_numbers(buf: &[u8]) -> Result<(u32, Vec<ElementId>, Vec<f64>)> {
     let bad = || Error::Stored("numbers frame truncated".into());
     let mut pos = 0usize;
     // (What no writer writes is a damaged frame, said as one, not taken as
@@ -959,7 +1004,7 @@ fn decode_numbers(buf: &[u8]) -> Result<CellChunk> {
     if pos != buf.len() {
         return Err(Error::Stored("numbers frame: bytes after its cells".into()));
     }
-    Ok(CellChunk { cube, numeric_coords: coords, numeric_values: values, ..Default::default() })
+    Ok((cube, coords, values))
 }
 
 /// Writes an image: the header, then each store's cells (`stores[i]`
@@ -979,39 +1024,6 @@ pub(crate) fn write_image<W: Write>(
     let mut tables = TablesOut::default();
     for (i, store) in stores.iter().enumerate() {
         let arity = store.arity();
-        let mut chunk = CellChunk { cube: i as u32, ..Default::default() };
-        let mut failed: Option<Error> = None;
-        let flush = |chunk: &mut CellChunk, w: &mut W, frames: &mut u64| -> Result<()> {
-            if !chunk.numeric_values.is_empty() {
-                frame_bytes(
-                    w,
-                    NUMBERS,
-                    &encode_numbers(chunk.cube, arity, &chunk.numeric_coords, &chunk.numeric_values),
-                )?;
-                *frames += 1;
-            }
-            if !chunk.text_values.is_empty() {
-                let text = CellChunk {
-                    cube: chunk.cube,
-                    text_coords: std::mem::take(&mut chunk.text_coords),
-                    text_values: std::mem::take(&mut chunk.text_values),
-                    ..Default::default()
-                };
-                frame(w, CELLS, &text)?;
-                *frames += 1;
-            }
-            *chunk = CellChunk { cube: i as u32, ..Default::default() };
-            Ok(())
-        };
-        let push_number = |k: &[ElementId], v: f64, chunk: &mut CellChunk, w: &mut W, frames: &mut u64| {
-            chunk.numeric_coords.extend_from_slice(k);
-            chunk.numeric_values.push(v);
-            if chunk.numeric_values.len() >= CHUNK {
-                flush(chunk, w, frames)
-            } else {
-                Ok(())
-            }
-        };
         // The element order the runs are keyed under goes before them.
         if let Some(layout) = store.layout().filter(|_| store.image_runs() > 0) {
             frame_bytes(&mut w, LAYOUT, &tables.frame(i as u32, layout))?;
@@ -1023,10 +1035,9 @@ pub(crate) fn write_image<W: Write>(
                 let runs = store.image_runs();
                 for r in 0..runs {
                     let id = files.file_of(store, r)?;
-                    let mut out = Vec::with_capacity(28);
+                    let mut out = Vec::with_capacity(RUNREF_LEN);
                     put_u32(&mut out, i as u32);
                     put_u32(&mut out, r as u32);
-                    put_u32(&mut out, runs as u32);
                     put_u64(&mut out, id);
                     put_u64(&mut out, store.numeric_len() as u64);
                     frame_bytes(&mut w, RUNREF, &out)?;
@@ -1058,11 +1069,29 @@ pub(crate) fn write_image<W: Write>(
             frame_bytes(&mut w, COUNT, &out)?;
             frames += 1;
         }
+        // The numbers, a frame for every `CHUNK` of them, then the texts
+        // likewise: the cells of one frame are held at a time.
+        let mut failed: Option<Error> = None;
+        let (mut coords, mut values): (Vec<ElementId>, Vec<f64>) = (Vec::new(), Vec::new());
+        let numbers = |coords: &mut Vec<ElementId>, values: &mut Vec<f64>, w: &mut W, frames: &mut u64| {
+            if values.is_empty() {
+                return Ok(());
+            }
+            frame_bytes(w, NUMBERS, &encode_numbers(i as u32, arity, coords, values))?;
+            *frames += 1;
+            coords.clear();
+            values.clear();
+            Ok(())
+        };
         let mut written = 0usize;
         let mut number = |k: &[ElementId], v| {
             written += 1;
             if failed.is_none() {
-                failed = push_number(k, v, &mut chunk, &mut w, &mut frames).err();
+                coords.extend_from_slice(k);
+                values.push(v);
+                if values.len() >= CHUNK {
+                    failed = numbers(&mut coords, &mut values, &mut w, &mut frames).err();
+                }
             }
         };
         if as_runs {
@@ -1071,23 +1100,35 @@ pub(crate) fn write_image<W: Write>(
             store.for_each_number(&mut number);
         }
         debug_assert_eq!(written, count, "the numbers of cube {i}");
-        store.for_each_text(|k, v| {
-            if failed.is_some() {
-                return;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        numbers(&mut coords, &mut values, &mut w, &mut frames)?;
+        let mut failed: Option<Error> = None;
+        let mut values: Vec<String> = Vec::new();
+        let texts = |coords: &mut Vec<ElementId>, values: &mut Vec<String>, w: &mut W, frames: &mut u64| {
+            if values.is_empty() {
+                return Ok(());
             }
-            chunk.text_coords.extend_from_slice(k);
-            chunk.text_values.push(v.to_string());
-            if chunk.text_values.len() >= CHUNK {
-                if let Err(e) = flush(&mut chunk, &mut w, &mut frames) {
-                    failed = Some(e);
+            frame(w, CELLS, &TextCells { cube: i as u32, coords: &coords[..], values: &values[..] })?;
+            *frames += 1;
+            coords.clear();
+            values.clear();
+            Ok(())
+        };
+        store.for_each_text(|k, v| {
+            if failed.is_none() {
+                coords.extend_from_slice(k);
+                values.push(v.to_string());
+                if values.len() >= CHUNK {
+                    failed = texts(&mut coords, &mut values, &mut w, &mut frames).err();
                 }
             }
         });
         if let Some(e) = failed {
             return Err(e);
         }
-        flush(&mut chunk, &mut w, &mut frames)?;
-        debug_assert!(arity == 0 || chunk.numeric_coords.len().is_multiple_of(arity.max(1)));
+        texts(&mut coords, &mut values, &mut w, &mut frames)?;
     }
     frame(&mut w, END, &frames)?;
     if let Some(files) = files {
@@ -1180,20 +1221,31 @@ pub(crate) fn read_image<R: Read>(
             PACKED => {
                 let catalog =
                     catalog.as_mut().ok_or_else(|| Error::Stored("image: a piece of the model out of place".into()))?;
-                catalog.add(pieces::decode(&buf)?)?;
+                catalog.add_packed(pieces::decode(&buf)?)?;
             }
-            CELLS => on_cells(whole(&buf)?)?,
-            NUMBERS => on_cells(decode_numbers(&buf)?)?,
+            CELLS => {
+                let TextCells::<Vec<ElementId>, Vec<String>> { cube, coords, values } = whole(&buf)?;
+                // (A writer makes a frame of the texts there are, of no
+                // more than a frame holds.)
+                if values.is_empty() || values.len() > CHUNK {
+                    return Err(Error::Stored(format!("image: a cells frame of {} cells", values.len())));
+                }
+                on_cells(CellChunk { cube, what: Chunk::Texts { coords, values } })?
+            }
+            NUMBERS => {
+                let (cube, coords, values) = decode_numbers(&buf)?;
+                on_cells(CellChunk { cube, what: Chunk::Numbers { coords, values } })?
+            }
             RUN => on_cells(decode_run(&buf)?)?,
             RUNREF => {
-                let mut c = sized(28)?;
-                let (cube, run, _count) = (c.u32()?, c.u32()?, c.u32()?);
+                let mut c = sized(RUNREF_LEN)?;
+                let (cube, run) = (c.u32()?, c.u32()?);
                 let (file, live) = (c.u64()?, c.u64()?);
                 let (dir, ids) = runs.ok_or_else(|| Error::Stored("image: a run file outside a checkpoint".into()))?;
                 let file = local_file(ids, file)?;
                 // The file mapped as this store's run number `run`.
                 let data = crate::store::open_run_file(&run_file_path(dir, file))?;
-                on_cells(CellChunk { cube, run_file: Some(RunRef { run, live, file, data }), ..Default::default() })?;
+                on_cells(CellChunk { cube, what: Chunk::RunFile(RunRef { run, live, file, data }) })?;
             }
             FILTERREF => {
                 let mut c = sized(12)?;
@@ -1202,16 +1254,16 @@ pub(crate) fn read_image<R: Read>(
                     runs.ok_or_else(|| Error::Stored("image: a filter file outside a checkpoint".into()))?;
                 let file = local_file(ids, file)?;
                 let (keys, words) = read_filter_file(&filter_file_path(dir, file))?;
-                on_cells(CellChunk { cube, filter: Some((keys, words, file)), ..Default::default() })?;
+                on_cells(CellChunk { cube, what: Chunk::Filter { keys, words, file } })?;
             }
             COUNT => {
                 let mut c = sized(12)?;
                 let (cube, count) = (c.u32()?, c.u64()?);
-                on_cells(CellChunk { cube, count: Some(count), ..Default::default() })?;
+                on_cells(CellChunk { cube, what: Chunk::Count(count) })?;
             }
             LAYOUT => {
                 let (cube, layout) = tables.frame(&buf)?;
-                on_cells(CellChunk { cube, layout: Some(layout), ..Default::default() })?;
+                on_cells(CellChunk { cube, what: Chunk::Layout(layout) })?;
             }
             END => {
                 let count: u64 = whole(&buf)?;
@@ -1555,7 +1607,7 @@ pub(crate) fn remove_unnamed(dir: &Path, has_checkpoint: bool) -> Result<Vec<Str
 }
 
 /// The catalog LSN a shard's snapshot was taken at (see
-/// `CheckpointData::catalog_lsn`; 0 for one that does not say).
+/// `CheckpointData::catalog_lsn`: every image's header says one).
 pub(crate) fn snapshot_catalog_lsn(manifest: &Path) -> Result<u64> {
     let layout = snapshot_layout(manifest)?
         .ok_or_else(|| Error::Stored(format!("snapshot {}: not a shard snapshot", manifest.display())))?;
@@ -1577,7 +1629,6 @@ pub(crate) fn snapshot_catalog_lsn(manifest: &Path) -> Result<u64> {
     /// The header's field read here (the others are read with the image).
     #[derive(Deserialize)]
     struct HeadLsn {
-        #[serde(default)]
         catalog_lsn: u64,
     }
     let head: HeadLsn = ciborium::from_reader(&buf[..]).map_err(|e| Error::Stored(format!("image decode: {e}")))?;
@@ -1592,15 +1643,10 @@ pub(crate) fn snapshot_image(path: &Path, layout: &SnapshotLayout) -> Result<imp
     Ok(BufReader::with_capacity(1 << 20, f.take(layout.image)))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CubeSnapshot {
     pub name: String,
     pub dimensions: Vec<String>,
-    /// Flattened coordinates, `dimensions.len()` ids per cell.
-    pub numeric_coords: Vec<ElementId>,
-    pub numeric_values: Vec<f64>,
-    pub text_coords: Vec<ElementId>,
-    pub text_values: Vec<String>,
     pub created_ms: u64,
     pub data_updated_ms: u64,
     /// Shard owning the cube.
@@ -1671,87 +1717,74 @@ pub(crate) struct CheckpointData {
     pub catalog_lsn: u64,
 }
 
-/// The header frame as written: what is small of the model.
-#[derive(Serialize)]
-struct HeadOut<'a> {
+/// The header frame: what is small of the model. One type written and
+/// read: written from where the model lies (every part borrowed), read
+/// into parts of its own.
+#[derive(Serialize, Deserialize)]
+struct Head<'a> {
     lsn: u64,
-    shard_lsns: &'a [(u32, u64)],
-    cluster: &'a Option<crate::config::ClusterMembership>,
-    decisions: &'a [(String, bool)],
-    awaiting: &'a [(String, Vec<u32>)],
-    decisions_dropped: u64,
-    locks: &'a [(crate::ops::LockTarget, String)],
-    reservations: &'a [crate::reservation::Reservation],
-    cubes: &'a [CubeSnapshot],
-    attribute_cubes: &'a [CubeSnapshot],
-    #[serde(skip_serializing_if = "is_zero")]
-    catalog_lsn: u64,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
-}
-
-/// The header frame as read (the fields of `HeadOut`).
-#[derive(Deserialize)]
-struct Head {
-    lsn: u64,
-    shard_lsns: Vec<(u32, u64)>,
+    shard_lsns: Cow<'a, [(u32, u64)]>,
     #[serde(deserialize_with = "crate::stored::required")]
-    cluster: Option<crate::config::ClusterMembership>,
-    decisions: Vec<(String, bool)>,
-    awaiting: Vec<(String, Vec<u32>)>,
+    cluster: Option<Cow<'a, crate::config::ClusterMembership>>,
+    decisions: Cow<'a, [(String, bool)]>,
+    awaiting: Cow<'a, [(String, Vec<u32>)]>,
     decisions_dropped: u64,
-    locks: Vec<(crate::ops::LockTarget, String)>,
-    reservations: Vec<crate::reservation::Reservation>,
-    cubes: Vec<CubeSnapshot>,
-    attribute_cubes: Vec<CubeSnapshot>,
-    #[serde(default)]
+    locks: Cow<'a, [(crate::ops::LockTarget, String)]>,
+    reservations: Cow<'a, [crate::reservation::Reservation]>,
+    cubes: Cow<'a, [CubeSnapshot]>,
+    attribute_cubes: Cow<'a, [CubeSnapshot]>,
+    /// (Every image says it: 0 where it is no shard's snapshot.)
     catalog_lsn: u64,
 }
 
-/// A catalog frame as written: a piece of the model.
-#[derive(Serialize)]
-enum PieceOut<'a> {
-    Users(&'a [crate::security::UserInfo]),
-    Annotations(&'a [Arc<crate::annotation::Annotation>]),
-    /// A sandbox; its cells follow.
-    Sandbox {
-        name: &'a str,
-        owner: &'a str,
-        shared_with: &'a [String],
-        revision: u64,
-    },
-    PrivateViews(&'a (String, String, Vec<crate::view::View>)),
-    PrivateSubsets(&'a (String, String, String, Vec<crate::dimension::Subset>)),
-    Holds(&'a (String, String, crate::spread::Holds)),
-    Process(&'a crate::ti::Process),
-    Chores(&'a [Arc<crate::ti::Chore>]),
-    Prepared(&'a (String, PreparedTx)),
-    Dimension(&'a DimensionPiece),
+impl<'a> Head<'a> {
+    /// The header of the model `d`.
+    fn of(d: &'a CheckpointData) -> Self {
+        Head {
+            lsn: d.lsn,
+            shard_lsns: Cow::Borrowed(&d.shard_lsns),
+            cluster: d.cluster.as_ref().map(Cow::Borrowed),
+            decisions: Cow::Borrowed(&d.decisions),
+            awaiting: Cow::Borrowed(&d.awaiting),
+            decisions_dropped: d.decisions_dropped,
+            locks: Cow::Borrowed(&d.locks),
+            reservations: Cow::Borrowed(&d.reservations),
+            cubes: Cow::Borrowed(&d.cubes),
+            attribute_cubes: Cow::Borrowed(&d.attribute_cubes),
+            catalog_lsn: d.catalog_lsn,
+        }
+    }
 }
 
-/// A catalog frame as read (the variants of `PieceOut`), or a packed
-/// frame: cells of the sandbox before, in a cube, and the pieces of a
-/// dimension that CBOR does not hold.
-#[derive(Deserialize)]
-enum Piece {
-    Users(Vec<crate::security::UserInfo>),
-    Annotations(Vec<Arc<crate::annotation::Annotation>>),
+/// A catalog frame: a piece of the model. One type written and read, as
+/// the header is.
+#[derive(Serialize, Deserialize)]
+enum Piece<'a> {
+    Users(Cow<'a, [crate::security::UserInfo]>),
+    Annotations(Cow<'a, [Arc<crate::annotation::Annotation>]>),
+    /// A sandbox; its cells follow, packed.
     Sandbox {
-        name: String,
-        owner: String,
-        shared_with: Vec<String>,
+        name: Cow<'a, str>,
+        owner: Cow<'a, str>,
+        shared_with: Cow<'a, [String]>,
         revision: u64,
     },
-    #[serde(skip)]
+    PrivateViews(Cow<'a, (String, String, Vec<crate::view::View>)>),
+    PrivateSubsets(Cow<'a, (String, String, String, Vec<crate::dimension::Subset>)>),
+    Holds(Cow<'a, (String, String, crate::spread::Holds)>),
+    Process(Cow<'a, crate::ti::Process>),
+    Chores(Cow<'a, [Arc<crate::ti::Chore>]>),
+    Prepared(Cow<'a, (String, PreparedTx)>),
+    /// A piece of a dimension that is not packed: its start, a
+    /// hierarchy's, a hierarchy's members.
+    Dimension(Cow<'a, DimensionPiece>),
+}
+
+/// What a packed frame holds (see `pieces`): cells of the sandbox before,
+/// in a cube, or a piece of a dimension that holds something of every
+/// element.
+pub(crate) enum Packed {
     SandboxCells(String, Vec<crate::ops::CellWrite>),
-    PrivateViews((String, String, Vec<crate::view::View>)),
-    PrivateSubsets((String, String, String, Vec<crate::dimension::Subset>)),
-    Holds((String, String, crate::spread::Holds)),
-    Process(Arc<crate::ti::Process>),
-    Chores(Vec<Arc<crate::ti::Chore>>),
-    Prepared((String, PreparedTx)),
     Dimension(DimensionPiece),
 }
 
@@ -1760,24 +1793,11 @@ const SMALL_ITEMS: usize = 1024;
 
 /// Writes the header and the model's pieces.
 fn write_catalog<W: Write>(w: &mut W, d: &CheckpointData, frames: &mut u64) -> Result<()> {
-    let head = HeadOut {
-        lsn: d.lsn,
-        shard_lsns: &d.shard_lsns,
-        cluster: &d.cluster,
-        decisions: &d.decisions,
-        awaiting: &d.awaiting,
-        decisions_dropped: d.decisions_dropped,
-        locks: &d.locks,
-        reservations: &d.reservations,
-        cubes: &d.cubes,
-        attribute_cubes: &d.attribute_cubes,
-        catalog_lsn: d.catalog_lsn,
-    };
-    frame(w, HEADER, &head)?;
+    frame(w, HEADER, &Head::of(d))?;
     *frames += 1;
     // (One writer of frames: the pieces come from closures of their own.)
     let out = std::cell::RefCell::new((w, frames));
-    let put = |piece: PieceOut| -> Result<()> {
+    let put = |piece: Piece| -> Result<()> {
         let (w, frames) = &mut *out.borrow_mut();
         **frames += 1;
         frame(w, CATALOG, &piece)
@@ -1788,39 +1808,44 @@ fn write_catalog<W: Write>(w: &mut W, d: &CheckpointData, frames: &mut u64) -> R
         frame_bytes(w, PACKED, buf)
     };
     for users in d.users.chunks(SMALL_ITEMS) {
-        put(PieceOut::Users(users))?;
+        put(Piece::Users(Cow::Borrowed(users)))?;
     }
     for annotations in d.annotations.chunks(SMALL_ITEMS) {
-        put(PieceOut::Annotations(annotations))?;
+        put(Piece::Annotations(Cow::Borrowed(annotations)))?;
     }
     for s in &d.sandboxes {
-        put(PieceOut::Sandbox { name: &s.name, owner: &s.owner, shared_with: &s.shared_with, revision: s.revision() })?;
+        put(Piece::Sandbox {
+            name: Cow::Borrowed(&s.name),
+            owner: Cow::Borrowed(&s.owner),
+            shared_with: Cow::Borrowed(&s.shared_with),
+            revision: s.revision(),
+        })?;
         s.each_cube_changes(CHUNK, |cube, cells| pieces::sandbox_cells(cube, cells, packed))?;
     }
     for v in &d.private_views {
-        put(PieceOut::PrivateViews(v))?;
+        put(Piece::PrivateViews(Cow::Borrowed(v)))?;
     }
     for s in &d.private_subsets {
-        put(PieceOut::PrivateSubsets(s))?;
+        put(Piece::PrivateSubsets(Cow::Borrowed(s)))?;
     }
     for h in &d.holds {
-        put(PieceOut::Holds(h))?;
+        put(Piece::Holds(Cow::Borrowed(h)))?;
     }
     for p in &d.processes {
-        put(PieceOut::Process(p))?;
+        put(Piece::Process(Cow::Borrowed(p)))?;
     }
     for chores in d.chores.chunks(SMALL_ITEMS) {
-        put(PieceOut::Chores(chores))?;
+        put(Piece::Chores(Cow::Borrowed(chores)))?;
     }
     for p in &d.prepared {
-        put(PieceOut::Prepared(p))?;
+        put(Piece::Prepared(Cow::Borrowed(p)))?;
     }
     for dimension in &d.dimensions {
         dimension.pieces(&mut |piece| match &piece {
             DimensionPiece::Elements(entries) => packed(&pieces::elements(entries)),
             DimensionPiece::Edges(edges) => packed(&pieces::edges(edges)),
             DimensionPiece::AttrValues(attribute, values) => packed(&pieces::attr_values(*attribute, values)),
-            _ => put(PieceOut::Dimension(&piece)),
+            _ => put(Piece::Dimension(Cow::Borrowed(&piece))),
         })?;
     }
     Ok(())
@@ -1838,16 +1863,16 @@ impl Assembling {
     fn new(head: Head) -> Self {
         Assembling {
             data: CheckpointData {
-                locks: head.locks,
-                reservations: head.reservations,
-                decisions: head.decisions,
-                awaiting: head.awaiting,
+                locks: head.locks.into_owned(),
+                reservations: head.reservations.into_owned(),
+                decisions: head.decisions.into_owned(),
+                awaiting: head.awaiting.into_owned(),
                 decisions_dropped: head.decisions_dropped,
-                cluster: head.cluster,
+                cluster: head.cluster.map(Cow::into_owned),
                 lsn: head.lsn,
-                cubes: head.cubes,
-                attribute_cubes: head.attribute_cubes,
-                shard_lsns: head.shard_lsns,
+                cubes: head.cubes.into_owned(),
+                attribute_cubes: head.attribute_cubes.into_owned(),
+                shard_lsns: head.shard_lsns.into_owned(),
                 catalog_lsn: head.catalog_lsn,
                 ..Default::default()
             },
@@ -1858,37 +1883,51 @@ impl Assembling {
 
     fn add(&mut self, piece: Piece) -> Result<()> {
         match piece {
-            Piece::Users(users) => self.data.users.extend(users),
-            Piece::Annotations(annotations) => self.data.annotations.extend(annotations),
+            Piece::Users(users) => self.data.users.extend(users.into_owned()),
+            Piece::Annotations(annotations) => self.data.annotations.extend(annotations.into_owned()),
             Piece::Sandbox { name, owner, shared_with, revision } => {
                 self.close_sandbox();
                 let mut sandbox = crate::sandbox::Sandbox::new(&owner, &name);
-                sandbox.shared_with = shared_with;
+                sandbox.shared_with = shared_with.into_owned();
                 self.sandbox = Some((sandbox, revision));
             }
-            Piece::SandboxCells(cube, cells) => {
+            Piece::PrivateViews(views) => self.data.private_views.push(views.into_owned()),
+            Piece::PrivateSubsets(subsets) => self.data.private_subsets.push(subsets.into_owned()),
+            Piece::Holds(holds) => self.data.holds.push(holds.into_owned()),
+            Piece::Process(process) => self.data.processes.push(Arc::new(process.into_owned())),
+            Piece::Chores(chores) => self.data.chores.extend(chores.into_owned()),
+            Piece::Prepared(prepared) => self.data.prepared.push(prepared.into_owned()),
+            Piece::Dimension(piece) => self.add_to_dimension(piece.into_owned())?,
+        }
+        Ok(())
+    }
+
+    fn add_packed(&mut self, piece: Packed) -> Result<()> {
+        match piece {
+            Packed::SandboxCells(cube, cells) => {
                 let (sandbox, _) =
                     self.sandbox.as_mut().ok_or_else(|| Error::Stored("image: cells before their sandbox".into()))?;
                 // (An image holds each cell of a sandbox's cube once.)
                 sandbox.write_kept(&cube, cells);
+                Ok(())
             }
-            Piece::PrivateViews(views) => self.data.private_views.push(views),
-            Piece::PrivateSubsets(subsets) => self.data.private_subsets.push(subsets),
-            Piece::Holds(holds) => self.data.holds.push(holds),
-            Piece::Process(process) => self.data.processes.push(process),
-            Piece::Chores(chores) => self.data.chores.extend(chores),
-            Piece::Prepared(prepared) => self.data.prepared.push(prepared),
-            Piece::Dimension(DimensionPiece::Start { name, attributes }) => {
+            Packed::Dimension(piece) => self.add_to_dimension(piece),
+        }
+    }
+
+    fn add_to_dimension(&mut self, piece: DimensionPiece) -> Result<()> {
+        match piece {
+            DimensionPiece::Start { name, attributes } => {
                 self.close_dimension();
                 self.dimension = Some(DimensionBuilder::new(name, attributes));
+                Ok(())
             }
-            Piece::Dimension(piece) => self
+            piece => self
                 .dimension
                 .as_mut()
                 .ok_or_else(|| Error::Stored("image: a piece before its dimension".into()))?
-                .add(piece)?,
+                .add(piece),
         }
-        Ok(())
     }
 
     fn close_sandbox(&mut self) {
@@ -1965,17 +2004,36 @@ pub(crate) fn write(
     Ok(final_path)
 }
 
-/// An image read back with every cube's cells in its snapshot.
+/// The cells an image holds of one cube, in the order they are applied
+/// (tests): the ids of each one after the other.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct CubeCells {
+    pub arity: usize,
+    pub numeric_coords: Vec<ElementId>,
+    pub numeric_values: Vec<f64>,
+    pub text_coords: Vec<ElementId>,
+    pub text_values: Vec<String>,
+}
+
+/// An image read back: its model.
 #[cfg(test)]
 pub(crate) fn decode(r: impl Read) -> Result<CheckpointData> {
+    decode_cells(r).map(|(data, _)| data)
+}
+
+/// An image read back: its model, and every cube's cells.
+#[cfg(test)]
+pub(crate) fn decode_cells(r: impl Read) -> Result<(CheckpointData, Vec<CubeCells>)> {
     let mut data: Option<CheckpointData> = None;
-    let cubes = std::cell::RefCell::new(Vec::<CubeSnapshot>::new());
+    let cubes = std::cell::RefCell::new(Vec::<CubeCells>::new());
     let mut layouts = std::collections::HashMap::new();
     read_image(
         r,
         None,
-        |mut h| {
-            *cubes.borrow_mut() = std::mem::take(&mut h.cubes);
+        |h| {
+            let of = |c: &CubeSnapshot| CubeCells { arity: c.dimensions.len(), ..Default::default() };
+            *cubes.borrow_mut() = h.cubes.iter().map(of).collect();
             data = Some(h);
             Ok(())
         },
@@ -1984,34 +2042,38 @@ pub(crate) fn decode(r: impl Read) -> Result<CheckpointData> {
             let s = cubes.get_mut(c.cube as usize).ok_or_else(|| Error::Stored("image: unknown cube".into()))?;
             // (Each frame's coordinates are its own values': two frames that
             // were not lined up again, and were read as other cells.)
-            let arity = s.dimensions.len().max(1);
-            if c.numeric_coords.len() != c.numeric_values.len() * arity
-                || c.text_coords.len() != c.text_values.len() * arity
-            {
-                return Err(Error::Stored("image: malformed cell data".into()));
-            }
+            let arity = s.arity.max(1);
+            let lined_up = |ids: usize, values: usize| match ids == values * arity {
+                true => Ok(()),
+                false => Err(Error::Stored("image: malformed cell data".into())),
+            };
             // A run's cells in the order they are applied: runs oldest
             // first, then the cells after them (zeros remove).
-            if let Some(layout) = c.layout {
-                layouts.insert(c.cube, layout);
-                return Ok(());
-            }
-            if let Some(run) = &c.run {
-                run.for_each_cell(layouts.get(&c.cube), |k, v| {
+            match c.what {
+                Chunk::Layout(layout) => {
+                    layouts.insert(c.cube, layout);
+                }
+                Chunk::Run(run) => run.for_each_cell(layouts.get(&c.cube), |k, v| {
                     s.numeric_coords.extend_from_slice(k);
                     s.numeric_values.push(v);
-                })?;
+                })?,
+                Chunk::Numbers { coords, values } => {
+                    lined_up(coords.len(), values.len())?;
+                    s.numeric_coords.extend(coords);
+                    s.numeric_values.extend(values);
+                }
+                Chunk::Texts { coords, values } => {
+                    lined_up(coords.len(), values.len())?;
+                    s.text_coords.extend(coords);
+                    s.text_values.extend(values);
+                }
+                Chunk::RunFile(_) | Chunk::Filter { .. } | Chunk::Count(_) => {}
             }
-            s.numeric_coords.extend(c.numeric_coords);
-            s.numeric_values.extend(c.numeric_values);
-            s.text_coords.extend(c.text_coords);
-            s.text_values.extend(c.text_values);
             Ok(())
         },
     )?;
-    let mut data = data.ok_or_else(|| Error::Stored("image: no header".into()))?;
-    data.cubes = cubes.into_inner();
-    Ok(data)
+    let data = data.ok_or_else(|| Error::Stored("image: no header".into()))?;
+    Ok((data, cubes.into_inner()))
 }
 
 /// Reads a checkpoint file a frame at a time.
@@ -2122,11 +2184,11 @@ mod numbers_tests {
 
     fn round_trip(arity: usize, coords: Vec<ElementId>, values: Vec<f64>) -> usize {
         let bytes = encode_numbers(7, arity, &coords, &values);
-        let chunk = decode_numbers(&bytes).unwrap();
-        assert_eq!(chunk.cube, 7);
-        assert_eq!(chunk.numeric_coords, coords);
-        assert_eq!(chunk.numeric_values.len(), values.len());
-        for (a, b) in chunk.numeric_values.iter().zip(&values) {
+        let (cube, read, numbers) = decode_numbers(&bytes).unwrap();
+        assert_eq!(cube, 7);
+        assert_eq!(read, coords);
+        assert_eq!(numbers.len(), values.len());
+        for (a, b) in numbers.iter().zip(&values) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
         bytes.len()
@@ -2193,10 +2255,6 @@ mod stored_fields_tests {
         let cube = super::CubeSnapshot {
             name: "C".into(),
             dimensions: vec!["A".into()],
-            numeric_coords: Vec::new(),
-            numeric_values: Vec::new(),
-            text_coords: Vec::new(),
-            text_values: Vec::new(),
             created_ms: 1,
             data_updated_ms: 2,
             shard: 0,
@@ -2208,8 +2266,6 @@ mod stored_fields_tests {
         for field in ["created_ms", "data_updated_ms", "shard", "views"] {
             assert!(refused_without(&cube, field), "CubeSnapshot.{field}");
         }
-        let sandbox = crate::sandbox::SandboxSnapshot { revision: 3, ..Default::default() };
-        assert!(refused_without(&sandbox, "revision"), "SandboxSnapshot.revision");
         let view = crate::view::NativeView {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -2226,14 +2282,8 @@ mod stored_fields_tests {
         );
         let record = crate::wal::LogRecord::new(1, 1, Vec::new(), 0);
         assert!(refused_without(&record, "catalog_lsn"), "LogRecord.catalog_lsn");
-        let named = crate::ops::NamedCells {
-            cube: "C".into(),
-            cells: Vec::new(),
-            add: false,
-            meant: Vec::new(),
-            coords: Vec::new(),
-        };
-        for field in ["add", "meant", "coords"] {
+        let named = crate::ops::NamedCells { cube: "C".into(), cells: Vec::new(), add: false, meant: Vec::new() };
+        for field in ["cube", "cells", "add", "meant"] {
             assert!(refused_without(&named, field), "NamedCells.{field}");
         }
     }
@@ -2241,21 +2291,32 @@ mod stored_fields_tests {
     /// cluster (as null): one without them is refused.
     #[test]
     fn a_header_without_its_cluster_is_refused() {
-        let head = super::HeadOut {
-            lsn: 1,
-            shard_lsns: &[],
-            cluster: &None,
-            decisions: &[],
-            awaiting: &[],
-            decisions_dropped: 0,
-            locks: &[],
-            reservations: &[],
-            cubes: &[],
-            attribute_cubes: &[],
-            catalog_lsn: 0,
-        };
+        let data = super::CheckpointData { lsn: 1, ..Default::default() };
+        let head = super::Head::of(&data);
         let (nulls, read) = crate::stored::testing::nulls_and_not_refused::<super::Head>(&head);
         assert_eq!((nulls, read), (vec!["cluster".to_string()], Vec::new()));
+        // Nor is one read without any other of its fields: the catalog
+        // position among them, which an image that was no shard's
+        // snapshot left out.
+        let fields = [
+            "lsn",
+            "shard_lsns",
+            "cluster",
+            "decisions",
+            "awaiting",
+            "decisions_dropped",
+            "locks",
+            "reservations",
+            "cubes",
+            "attribute_cubes",
+            "catalog_lsn",
+        ];
+        let ciborium::Value::Map(written) = ciborium::Value::serialized(&head).unwrap() else { panic!("a map") };
+        let names: Vec<&str> = written.iter().map(|(k, _)| k.as_text().unwrap()).collect();
+        assert_eq!(names, fields, "the header's fields, in the order written");
+        for field in fields {
+            assert!(refused_without(&head, field), "Head.{field}");
+        }
     }
 }
 
@@ -2272,3 +2333,9 @@ mod image_tests;
 
 #[cfg(test)]
 mod frame_tests;
+
+#[cfg(test)]
+pub(crate) mod format_tests;
+
+#[cfg(test)]
+mod figures_tests;

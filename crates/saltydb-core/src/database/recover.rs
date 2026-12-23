@@ -263,14 +263,6 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
         }
     };
     for cs in data.cubes {
-        // (Cells come in frames of their own, after the header.)
-        if !cs.numeric_coords.is_empty()
-            || !cs.numeric_values.is_empty()
-            || !cs.text_coords.is_empty()
-            || !cs.text_values.is_empty()
-        {
-            return Err(Error::Stored(format!("checkpoint: malformed cell data for cube '{}'", cs.name)));
-        }
         let caps = model.capacities(&cs.dimensions)?;
         let shard = cs.shard;
         let (name, dims, moved) = (cs.name, cs.dimensions, cs.moved);

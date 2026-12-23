@@ -635,10 +635,10 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A log of another version (format 5, written before control cubes were
-/// listed in `}Cubes` as they are made) is refused
-/// when the database opens, not read, with an error that says so (formats
-/// are not kept across versions in the beta).
+/// A log of another version (format 6, whose prepared writes held a name
+/// a position a cell) is refused when the database opens, not read, with
+/// an error that says so (formats are not kept across versions in the
+/// beta).
 #[test]
 fn a_log_of_another_version_is_refused() {
     let db = small();
@@ -654,8 +654,8 @@ fn a_log_of_another_version_is_refused() {
                 changed += as_other(&path);
             } else if path.extension().is_some_and(|x| x == "sdtl") {
                 let mut bytes = std::fs::read(&path).unwrap();
-                assert_eq!(bytes[8..12], 6u32.to_le_bytes());
-                bytes[8] = 5;
+                assert_eq!(bytes[8..12], 7u32.to_le_bytes());
+                bytes[8] = 6;
                 std::fs::write(&path, bytes).unwrap();
                 changed += 1;
             }
@@ -667,11 +667,11 @@ fn a_log_of_another_version_is_refused() {
         Ok(_) => panic!("a log of another version was read"),
         Err(e) => e.to_string(),
     };
-    assert!(refused.contains("unsupported log version 5"), "{refused}");
+    assert!(refused.contains("unsupported log version 6"), "{refused}");
     assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
 }
 
-/// A checkpoint of another version (format 13, its elements, edges, attribute values and sandbox cells CBOR) is
+/// A checkpoint of another version (format 14, the one before this) is
 /// refused when the database opens, not read, with an error that says so
 /// rather than one of a damaged file.
 #[test]
@@ -687,8 +687,8 @@ fn a_checkpoint_of_another_version_is_refused() {
         let path = e.path();
         if path.extension().is_some_and(|x| x == "sdcp") {
             let mut bytes = std::fs::read(&path).unwrap();
-            assert_eq!(bytes[8..12], 14u32.to_le_bytes());
-            bytes[8] = 13;
+            assert_eq!(bytes[8..12], 15u32.to_le_bytes());
+            bytes[8] = 14;
             std::fs::write(&path, bytes).unwrap();
             changed += 1;
         }
@@ -698,7 +698,7 @@ fn a_checkpoint_of_another_version_is_refused() {
         Ok(_) => panic!("a checkpoint of another version was read"),
         Err(e) => e.to_string(),
     };
-    assert!(refused.contains("unsupported image version 13"), "{refused}");
+    assert!(refused.contains("unsupported image version 14"), "{refused}");
     assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
     assert!(!refused.contains("from a backup"), "{refused}");
 }

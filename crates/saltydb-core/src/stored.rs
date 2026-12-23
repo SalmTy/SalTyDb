@@ -125,10 +125,6 @@ mod tests {
         let cube = crate::checkpoint::CubeSnapshot {
             name: s(),
             dimensions: vec![s()],
-            numeric_coords: Vec::new(),
-            numeric_values: Vec::new(),
-            text_coords: Vec::new(),
-            text_values: Vec::new(),
             created_ms: 1,
             data_updated_ms: 2,
             shard: 0,

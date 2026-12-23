@@ -52,11 +52,13 @@ All data lives in memory. Durability comes from **transaction logs** plus period
 
 A transaction that spans consensus groups (model changes and cell writes, or cells of several
 shards) commits in three steps:
-1. **Prepare**: each shard group logs the transaction's writes to its cubes (by element names,
-   with the type and hierarchy each element had where the transaction wrote it) and keeps them
-   without applying them. The shard's leader first refuses what a write of the cells is refused
-   for (a cell a rule calculates, a lock, a total, a value the cell cannot take), on its model and
-   data as it takes the prepare; the replicas, and the commit, do not ask again.
+1. **Prepare**: each shard group logs the transaction's writes to its cubes (the cells at the
+   ids their elements had where the transaction wrote them, as one frame of cells, and once for
+   each of those elements its name, type and hierarchy there, by which a node finds the element
+   it has under that name) and keeps them without applying them. The shard's leader first refuses
+   what a write of the cells is refused for (a cell a rule calculates, a lock, a total, a value
+   the cell cannot take), on its model and data as it takes the prepare; the replicas, and the
+   commit, do not ask again.
 2. **Decide**: the catalog group logs the model changes together with the commit decision in one
    entry. That entry is the commit point.
 3. **Commit**: each shard group logs a commit record that applies the prepared writes, in that
@@ -87,8 +89,8 @@ to 100: 7 bits), which about halves the memory per cell. Each newer run has a Bl
 oldest, which holds most cells, has none: the store's key filter answers for it (also for the
 copies of the cells readers hold, which share it). `POST Cubes('c')/saltydb.StorageAdvice`
 estimates what a cell would take with the dimensions in other orders. Checkpoints are framed images written from the runs (no copy of the
-cube) and read back a frame at a time; their numeric cells are packed the same way (about 4.7 to
-5.3 bytes per cell on disk).
+cube) and read back a frame at a time; their numeric cells are packed the same way, to ten places
+as well (about 4.7 to 5.3 bytes per cell on disk).
 
 ## Logs and shards
 
@@ -209,8 +211,9 @@ record  := length:u32le  crc32:u32le  payload[length]
 payload := CBOR { lsn, timestamp_us, ops: [operation...], catalog_lsn }
 ```
 
-The record and its operations are CBOR. The cells of a cell write (`WriteCells`, `IncrementCells`, a sandbox write) are
-one CBOR byte string holding a frame of their own, the same in the log, in the files of a large
+The log's version is 7 (a log of another version is refused). The record and its operations are
+CBOR. The cells of a cell write (`WriteCells`, `IncrementCells`, a sandbox write, the writes a
+shard keeps of a transaction over shards) are one CBOR byte string holding a frame of their own, the same in the log, in the files of a large
 transaction and between the nodes of a cluster:
 
 ```text
@@ -279,8 +282,13 @@ written a piece at a time from where it lies (a dimension goes as pieces of at m
 elements, members, edges or attribute values; a sandbox's cells likewise) and is made from
 those pieces as they are read, so neither a checkpoint nor the opening of a database holds
 the model a second time, and no part of it is limited to one 4 GB frame. The image format is
-14. Most of the model is CBOR; what there is one of for every element or cell is packed by
-hand, as the cells are: a dimension's elements (a byte for the type, whether it is alive and
+15 (it writes what format 14 wrote less what nothing read: a cube's definition without four
+lists of cells that were always empty, a frame of text cells without two empty lists of numbers,
+a run's reference without the count of its store's runs, a prepared transaction's cells once,
+at their ids, without a name for every position of every cell; the catalog position is in every
+header, and numbers that are not in a run are packed to ten places, as a run's are, where
+they were packed to four). An image of another format is refused, never read. Most of the model
+is CBOR; what there is one of for every element or cell is packed by hand, as the cells are: a dimension's elements (a byte for the type, whether it is alive and
 whether a hierarchy owns it, then the names' lengths and the names), a hierarchy's edges
 (parents and children as differences from the one before, a weight only where one is not 1),
 an attribute's values (the ids as differences, then the texts, or the numbers as the log's

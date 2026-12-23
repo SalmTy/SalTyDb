@@ -424,6 +424,9 @@ fn cells_at_an_element_made_a_total_since_are_left_out_alone() {
 fn named_cells(db: &Db, cube: &str, cells: Vec<(Vec<String>, CellValue)>) -> saltydb_core::ops::NamedCells {
     let at = |names: &[String]| ids(db, cube, &names.iter().map(String::as_str).collect::<Vec<_>>());
     let coords: Vec<Vec<saltydb_core::ElementId>> = cells.iter().map(|(names, _)| at(names)).collect();
+    let written = |((_, value), ids): (&(Vec<String>, CellValue), &Vec<saltydb_core::ElementId>)| {
+        saltydb_core::CellWrite { coords: ids.clone(), value: value.clone() }
+    };
     let mut meant: Vec<Vec<saltydb_core::ops::AddressedElement>> = vec![Vec::new(); coords[0].len()];
     for ((names, _), ids) in cells.iter().zip(&coords) {
         for (k, (name, &id)) in names.iter().zip(ids).enumerate() {
@@ -437,13 +440,13 @@ fn named_cells(db: &Db, cube: &str, cells: Vec<(Vec<String>, CellValue)>) -> sal
             }
         }
     }
-    saltydb_core::ops::NamedCells { cube: cube.into(), cells, add: false, meant, coords }
+    let cells = cells.iter().zip(&coords).map(written).collect();
+    saltydb_core::ops::NamedCells { cube: cube.into(), cells, add: false, meant }
 }
 
-/// The writes of a transaction over shards that do not say what their names
-/// meant (no list of elements, no places of cells) are left out on commit,
-/// as on every replica: names alone are not looked up. (They were looked
-/// up in any hierarchy, a way kept for writes logged before the lists.)
+/// The writes of a transaction over shards that do not say what their ids
+/// meant (no list of elements) are left out on commit, as on every
+/// replica: an id alone is not taken for the element that has it here.
 #[test]
 fn writes_that_do_not_say_what_their_names_meant_are_left_out() {
     for bare in [false, true] {
@@ -452,7 +455,6 @@ fn writes_that_do_not_say_what_their_names_meant_are_left_out() {
         let mut writes = named_cells(&lead.db, "C", vec![named(["a", "v"], 5.0), named(["b", "w"], 7.0)]);
         if bare {
             writes.meant.clear();
-            writes.coords.clear();
         }
         for ops in [
             vec![Op::PrepareTx { txid: "t1".into(), shard: 0, writes: vec![writes.clone()] }],
@@ -465,4 +467,50 @@ fn writes_that_do_not_say_what_their_names_meant_are_left_out() {
         let held = lead.db.model().cube("C").unwrap().stored_cells_page(0, 100).unwrap().len();
         assert_eq!(held, if bare { 0 } else { 2 }, "bare {bare}");
     }
+}
+
+/// A prepared write's cells are at the ids their elements had where the
+/// writes were staged, and each id is followed through what it meant
+/// there: staged at ids no element has here (or another element has),
+/// the cells land at the elements of those names here. A cell of another
+/// count of ids than the cube has positions is left out alone, and so is
+/// one at an id the writes do not say the meaning of.
+#[test]
+fn a_prepared_write_is_followed_by_what_its_ids_meant_where_it_was_staged() {
+    use saltydb_core::ops::{AddressedElement, NamedCells};
+    use saltydb_core::CellWrite;
+    let mut lead = Lead::new();
+    let here = ids(&lead.db, "C", &["a", "v"]);
+    let meant = |id: u32, name: &str| AddressedElement {
+        id,
+        name: name.into(),
+        element_type: saltydb_core::ElementType::Numeric,
+        hierarchy: None,
+    };
+    // Where they were staged, `a` was 900, `b` was `a`'s id here, `v` 700.
+    let cell = |coords: &[u32], v: f64| CellWrite { coords: coords.to_vec(), value: CellValue::Number(v) };
+    let writes = NamedCells {
+        cube: "C".into(),
+        cells: vec![
+            cell(&[900, 700], 5.0),
+            cell(&[here[0], 700], 7.0),
+            cell(&[900], 11.0),
+            cell(&[900, 700, 700], 13.0),
+            cell(&[901, 700], 17.0),
+        ],
+        add: false,
+        meant: vec![vec![meant(900, "a"), meant(here[0], "b")], vec![meant(700, "v")]],
+    };
+    for ops in [
+        vec![Op::PrepareTx { txid: "t1".into(), shard: 0, writes: vec![writes.clone()] }],
+        vec![Op::CommitTx { txid: "t1".into(), shard: 0 }],
+    ] {
+        let write = ShardWrite { catalog_lsn: lead.db.last_lsn(), incarnations: Vec::new() };
+        let (lsn, at) = (lead.db.applied_lsn(Some(0)) + 1, lead.tick());
+        lead.db.apply_shard_entry(0, lsn, at, &write, &ops).unwrap().unwrap();
+    }
+    assert_eq!(num(&lead.db, "C", &["a", "v"]), 5.0, "staged at 900, here at a's id");
+    assert_eq!(num(&lead.db, "C", &["b", "v"]), 7.0, "staged at a's id here, which meant b there");
+    let held = lead.db.model().cube("C").unwrap().stored_cells_page(0, 100).unwrap().len();
+    assert_eq!(held, 2, "the cells of one id, of three and at an id of no meaning are left out");
 }

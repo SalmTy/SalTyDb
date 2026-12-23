@@ -18,8 +18,10 @@ use super::*;
 /// * 2: the cells of messages as columns of bytes, a page of a cube as one
 ///   block (lists before).
 /// * 3: an error as the engine's own error (a struct of a kind and a
-///   text before), a refusal in a handshake as its own message, and a
-///   command of a consensus entry as one of a write, a batch or a piece.
+///   text before), a refusal in a handshake as its own message, a command
+///   of a consensus entry as one of a write, a batch or a piece, and the
+///   cells of a prepared transaction as one frame at their ids (a name a
+///   position a cell before).
 pub(super) const WIRE_VERSION: u32 = 3;
 
 /// What a connection between nodes begins with, before the version. (Read

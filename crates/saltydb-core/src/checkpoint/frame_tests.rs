@@ -10,12 +10,13 @@ use super::*;
 /// Encodes, decodes and encodes again: the cells encoded, the same bytes.
 fn round(cube: u32, arity: usize, coords: &[ElementId], values: &[f64]) -> Vec<u8> {
     let bytes = encode_numbers(cube, arity, coords, values);
-    let c = decode_numbers(&bytes).unwrap_or_else(|e| panic!("arity {arity}, {} cells: {e}", values.len()));
-    assert_eq!(c.cube, cube);
-    assert_eq!(c.numeric_coords, coords, "arity {arity}");
+    let (of, ids, numbers) =
+        decode_numbers(&bytes).unwrap_or_else(|e| panic!("arity {arity}, {} cells: {e}", values.len()));
+    assert_eq!(of, cube);
+    assert_eq!(ids, coords, "arity {arity}");
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    assert_eq!(bits(&c.numeric_values), bits(values), "arity {arity}");
-    assert_eq!(encode_numbers(cube, arity, &c.numeric_coords, &c.numeric_values), bytes, "encoded again");
+    assert_eq!(bits(&numbers), bits(values), "arity {arity}");
+    assert_eq!(encode_numbers(cube, arity, &ids, &numbers), bytes, "encoded again");
     bytes
 }
 
@@ -32,8 +33,7 @@ fn packed_flag(bytes: &[u8]) -> u8 {
 /// `width` packed (no ids but 0..n).
 fn block_kinds(arity: usize, coords: &[ElementId], values: &[f64]) -> Vec<u8> {
     let bytes = encode_numbers(0, arity, coords, values);
-    let c = decode_numbers(&bytes).unwrap();
-    assert_eq!(c.numeric_values.len(), values.len());
+    assert_eq!(decode_numbers(&bytes).unwrap().2.len(), values.len());
     // Walk the frame as the decoder does, noting each block's kind.
     let mut pos = 0;
     get_varint(&bytes, &mut pos).unwrap();
@@ -171,7 +171,7 @@ fn numbers_frames_at_every_boundary_of_their_encoding_round_trip() {
 #[test]
 fn numbers_frames_no_writer_writes_are_refused() {
     let refused = |b: &[u8], what: &str| {
-        let r = std::panic::catch_unwind(|| decode_numbers(b).map(|c| c.numeric_values.len()));
+        let r = std::panic::catch_unwind(|| decode_numbers(b).map(|c| c.2.len()));
         assert!(matches!(r, Ok(Err(_))), "{what}: {r:?}");
     };
     let frame = |head: &[u128], rest: &[u8]| {
@@ -189,8 +189,7 @@ fn numbers_frames_no_writer_writes_are_refused() {
     refused(&frame(&[0, 4, 1], &[1, 32, 32, 32, 32, 2, 0]), "128 bits packed");
     // (127 bits, the most a writer packs, are read.)
     let most = frame(&[0, 4, 1], &[[1u8, 32, 32, 32, 31, 2, 0].as_slice(), &1.5f64.to_le_bytes()].concat());
-    let cells = decode_numbers(&most).unwrap();
-    assert_eq!((cells.numeric_coords, cells.numeric_values), (vec![1, 0, 0, 0], vec![1.5]));
+    assert_eq!(decode_numbers(&most).unwrap(), (0, vec![1, 0, 0, 0], vec![1.5]));
     refused(&frame(&[0, 1, 1 << 60], &[1, 1, 2]), "more cells than bytes");
     refused(&frame(&[0, 1 << 40, 0], &[0]), "more positions than bytes");
     refused(&frame(&[0, 1 << 62, 1 << 62], &[0]), "more of both than memory");
@@ -206,7 +205,9 @@ fn numbers_frames_no_writer_writes_are_refused() {
     put_varint(&mut huge, u128::MAX);
     let two = [[0u8].as_slice(), &huge, &huge, &huge, &huge, &[0]].concat();
     refused(&frame(&[0, 2, 2], &two), "ids that overflow summed");
-    refused(&frame(&[0, 1, 1], &[1, 1, 0, 6, 0, 0, 0]), "scale 5");
+    // (The widest scale a block has, ten places, is read.)
+    assert_eq!(decode_numbers(&frame(&[0, 1, 1], &[1, 1, 0, 11, 14, 0])).unwrap(), (0, vec![0], vec![7e-10]));
+    refused(&frame(&[0, 1, 1], &[1, 1, 0, 12, 0, 0, 0]), "scale 11");
     refused(&frame(&[0, 1, 1], &[1, 1, 0, 1, 0, 65, 0]), "width 65");
     // Bytes after the last cell.
     let good = encode_numbers(3, 2, &[1, 2, 3, 4], &[1.0, 2.0]);
@@ -286,7 +287,7 @@ fn every_frame_cut_or_damaged_under_a_right_checksum_is_refused_or_read() {
     }
     // Run, filter and count references and layouts of any other length.
     let header = frames[0].clone();
-    for (kind, len) in [(RUNREF, 28usize), (FILTERREF, 12), (COUNT, 12)] {
+    for (kind, len) in [(RUNREF, RUNREF_LEN), (FILTERREF, 12), (COUNT, 12)] {
         for l in [len - 1, len + 1] {
             let f = vec![header.clone(), (kind, vec![0; l]), (END, end_of(2))];
             let dir = tempfile::tempdir().unwrap();

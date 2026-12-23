@@ -374,7 +374,10 @@ node left on another release stays out of the cluster until it runs the same one
   connections. Messages: `Execute` (transaction on the catalog or a shard owner), `ReadCells`,
   `ExecuteMdx` (pushdown), lock and two-phase-commit messages, and the Raft messages of each
   consensus group (the catalog is a Raft group of its own; transactions over several shards
-  commit by two-phase commit). See the `Msg` enum in `server/src/cluster/mod.rs`.
+  commit by two-phase commit: a shard's prepare carries the transaction's cells as one frame
+  of cells at the ids their elements had on the node that ran it, and once for each element
+  its name, type and hierarchy there, by which every replica finds its own element). See the
+  `Msg` enum in `server/src/cluster/mod.rs`.
 * The engine routes in `Database::execute` through the `Remote` trait; MDX reads foreign cubes
   through `CellSource`. A grid's cells are read from another node in batches; a rule batch that
   reads cubes led elsewhere (`DB()`) is evaluated once with those cells reading as empty while
