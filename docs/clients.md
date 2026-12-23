@@ -81,11 +81,11 @@ file). SalTyDB feeds a process whose source is an MDX view every cell of its cel
 checked against a TM1 server.
 
 TM1py's own test suite (1,436 tests written against TM1) is run as a measurement and is no gate
-(`tools/clients/README.md` says how). On 2026-12-22: 846 passed, 185 failed, 342 errors and 63
-skipped with the driver's settings. One of its files (`ProcessService_test`, 51 tests) makes a
-subset in a dimension it picks by chance, and its setup fails when the pick is an attribute
-control dimension, where SalTyDB refuses subsets: run again alone, 47 of its tests passed, which
-makes 893, the count of the run before. With `Engine.MdxStrictNames` off and no minimum length of
+(`tools/clients/README.md` says how). On 2026-12-22: 893 passed, 188 failed, 291 errors and 64
+skipped with the driver's settings. A run earlier that day gave 846: one of its files
+(`ProcessService_test`, 51 tests) makes a subset in a dimension it picks by chance, and its setup
+fails when the pick is an attribute control dimension, where SalTyDB refuses subsets (47 of its
+tests pass otherwise). With `Engine.MdxStrictNames` off and no minimum length of
 passwords (the suite writes `[Dimension].[Element]` and uses short passwords): 986 passed, 95
 failed, 291 errors, 64 skipped. The largest causes of what does not pass: process code TM1py sends
 with a line break after every character (243 tests of one file), applications (42), and a
