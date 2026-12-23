@@ -3,10 +3,10 @@
 Twenty tasks of one process, in five ranks of four; a task of a rank needs
 tasks of the rank before, and the last needs its whole rank. The process
 looks whether the tasks it needs are done, waits a second, and writes that
-it is done itself: what it wrote says, afterwards, whether every task ran,
-and whether any ran before one it needed. Twenty waits of a second by four
-workers take far less than twenty seconds, or the workers did not run
-beside each other.
+it is done itself, with the time it began and ended: what it wrote says,
+afterwards, whether every task ran, whether any ran before one it needed,
+and whether the workers ran beside each other (tasks whose times overlap;
+not the time the whole run took, which is the machine's load as much).
 
 The server is the one tools/clients/run.mjs started (conftest.py of the
 TM1py scenarios says what it must have on).
@@ -17,7 +17,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 
 import pytest
 from TM1py import TM1Service
@@ -28,10 +27,12 @@ TASKS = "Trundle Task"
 FACTS = "Trundle Fact"
 PROCESS = "Trundle Step"
 INSTANCE = "zorblat-run"
+FACT_NAMES = ["Done", "Early", "Needs", "Began", "Ended"]
 RANKS, WIDE = 5, 4
 WORKERS = 4
 
 PROLOG = f"""
+nBegan = NOW;
 nEarly = 0;
 sRest = pNeeds;
 WHILE(LONG(sRest) > 0);
@@ -54,6 +55,8 @@ EPILOG = f"""
 CellPutN(1, '{CUBE}', pTask, 'Done');
 CellPutN(nEarly, '{CUBE}', pTask, 'Early');
 CellPutN(LONG(pNeeds), '{CUBE}', pTask, 'Needs');
+CellPutN(nBegan, '{CUBE}', pTask, 'Began');
+CellPutN(NOW, '{CUBE}', pTask, 'Ended');
 """
 
 
@@ -111,7 +114,7 @@ def model(tm1):
 
     clear()
     names = [n for n, _ in tasks()]
-    for dimension, elements in ((TASKS, names), (FACTS, ["Done", "Early", "Needs"])):
+    for dimension, elements in ((TASKS, names), (FACTS, FACT_NAMES)):
         hierarchy = Hierarchy(name=dimension, dimension_name=dimension, elements=[Element(e, "Numeric") for e in elements])
         tm1.dimensions.create(Dimension(name=dimension, hierarchies=[hierarchy]))
     tm1.cubes.create(Cube(CUBE, [TASKS, FACTS]))
@@ -155,9 +158,11 @@ def test_twenty_tasks_with_dependencies_run_on_four_workers(tm1, model, tmp_path
     command = [sys.executable, "-I", "-c", "from rushti.cli import main; main()"]
     command += ["run", "--tasks", str(task_file), "--max-workers", str(WORKERS), "--result", str(result)]
     command += ["--config", str(config), "--no-checkpoint"]
-    began = time.monotonic()
-    ran = subprocess.run(command, cwd=tmp_path, env={**os.environ, "RUSHTI_DIR": str(tmp_path)}, capture_output=True, text=True, timeout=300)
-    took = time.monotonic() - began
+    try:
+        ran = subprocess.run(command, cwd=tmp_path, env={**os.environ, "RUSHTI_DIR": str(tmp_path)}, capture_output=True, text=True, timeout=300)
+    finally:
+        # (The password does not outlive the run, wherever the folder is.)
+        config.unlink()
     said = (ran.stdout + ran.stderr)[-3000:]
     assert ran.returncode == 0, said
 
@@ -171,13 +176,24 @@ def test_twenty_tasks_with_dependencies_run_on_four_workers(tm1, model, tmp_path
     # each with the parameters of its own line.
     cells = tm1.cells.execute_mdx_values(f"SELECT {{[{FACTS}].[{FACTS}].Members}} ON 0, {{[{TASKS}].[{TASKS}].Members}} ON 1 FROM [{CUBE}]")
     cells = [c or 0 for c in cells]
-    wrote = {name: cells[3 * i : 3 * i + 3] for i, (name, _) in enumerate(tasks())}
+    facts = len(FACT_NAMES)
+    wrote = {name: cells[facts * i : facts * i + facts] for i, (name, _) in enumerate(tasks())}
     for name, needs in tasks():
-        done, early, length = wrote[name]
+        done, early, length, began, ended = wrote[name]
         assert done == 1, f"{name} did not run: {wrote}"
         assert early == 0, f"{name} ran before {early} of the tasks it needs: {wrote}"
         assert length == len(",".join(needs)), f"{name} was not given its own parameters: {wrote}"
 
-    # Twenty waits of a second: one after another is 20 s and more. Five
-    # ranks of four on four workers is 5 s and what RushTI needs to start.
-    assert took < 16, f"the tasks took {took:.1f} s: the workers did not run beside each other"
+        # (A day is 1; the wait of a second is in it.)
+        assert ended - began >= 0.9 / 86400, f"{name} did not wait its second: {wrote}"
+
+    # The workers ran beside each other: at some moment four tasks were
+    # running (the first rank needs nothing and there are four workers), and
+    # never more than the workers. By the times the processes wrote, not by
+    # how long the run took.
+    moments = sorted([(w[3], 1) for w in wrote.values()] + [(w[4], -1) for w in wrote.values()])
+    running = most = 0
+    for _, step in moments:
+        running += step
+        most = max(most, running)
+    assert 2 <= most <= WORKERS, f"at most {most} tasks ran at a time: {wrote}"

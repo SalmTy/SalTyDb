@@ -26,7 +26,8 @@ database fails to recover, startup is aborted rather than serving partial data.
 | `/{Database}/api/v1/...` | The named database (name is case-insensitive) |
 | `/api/v1/...` | `Server.DefaultDatabase`, or the first configured database |
 
-The unprefixed form keeps existing TM1 REST clients working unchanged.
+The unprefixed form is the path a client written for TM1 sends, which has no place for a
+database's name. (Which such clients were run with SalTyDB is in [clients.md](clients.md).)
 
 ## Across databases
 

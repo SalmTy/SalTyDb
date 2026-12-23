@@ -1,7 +1,8 @@
 # SalTyDB
 
-An in-memory, multidimensional database. Clients written for the TM1 OData v4 REST API talk to
-it as they are, and TM1 rules, MDX and processes run on it.
+An in-memory, multidimensional database. It serves the TM1 OData v4 REST API, and TM1 rules, MDX
+and processes run on it. Which client programs were run with it, with what result and with which
+setting, is in [docs/clients.md](docs/clients.md); a program not listed there was not run.
 
 Start with [INSTALL.md](INSTALL.md): configuring, securing and starting the server, and
 registering it to start with the machine.
@@ -27,6 +28,7 @@ registering it to start with the machine.
 | [docs/storage-and-recovery.md](docs/storage-and-recovery.md) | The write-ahead log, checkpoints, crash recovery, the event log |
 | [docs/fault-reports.md](docs/fault-reports.md) | Reports of faults, kept on disk and sent by email or to a webhook |
 | [docs/tm1-compatibility.md](docs/tm1-compatibility.md) | Compatibility behaviors, error codes, deliberate differences |
+| [docs/clients.md](docs/clients.md) | The client products the server was run with, how, and what does not work with each |
 
 ## Notices
 

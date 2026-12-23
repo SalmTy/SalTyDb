@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { causes, posted, processes } from './bedrock/run.mjs';
 import { asking, given, MARK, record, recorded, redact } from './record.mjs';
-import { binary, CLIENTS, configuration, DATABASE, environment, MODEL, NOTHING_RAN, options, outcome, seed, toolsFolder, venvPython } from './run.mjs';
+import { EventEmitter } from 'node:events';
+import { binary, CLIENTS, configuration, DATABASE, environment, interruption, MODEL, NOTHING_RAN, options, outcome, seed, suiteArgs, toolsFolder, venvPython } from './run.mjs';
 
 test('a client that is absent is not run, and that is a failure only when it is required', () => {
   const absent = { tm1py: { absent: 'no Python' } };
@@ -103,6 +104,36 @@ test('a client is absent when there is no Python, or the Python cannot import it
   const present = CLIENTS.tm1py.program({ python: 'py', probe: () => undefined });
   assert.equal(present.command, 'py');
   assert.deepEqual(present.args.slice(0, 4), ['-I', '-B', '-m', 'pytest']);
+});
+
+test('a pytest suite keeps its temporary files in the folder of the run, which is removed', () => {
+  // (pytest's own choice is the system's temporary folder, kept for three
+  // runs: a configuration a suite wrote for its client, with the run's
+  // password, stayed there.)
+  const python = { command: 'python', args: ['-m', 'pytest', 'suite'], pytest: true };
+  assert.deepEqual(suiteArgs('rushti', python, join('tmp', 'run')), ['-m', 'pytest', 'suite', '--basetemp', join('tmp', 'run', 'pytest-rushti')]);
+  assert.deepEqual(python.args, ['-m', 'pytest', 'suite']);
+  assert.deepEqual(suiteArgs('bedrock', { command: 'node', args: ['run.mjs', 'file'] }, 'run'), ['run.mjs', 'file']);
+  // Both suites of pytest are told so, and the one that is no pytest is not.
+  const found = { python: 'python', probe: () => undefined, tools: 'tools', exists: () => true };
+  assert.equal(CLIENTS.tm1py.program(found).pytest, true);
+  assert.equal(CLIENTS.rushti.program(found).pytest, true);
+  assert.equal(CLIENTS.bedrock.program(found).pytest, undefined);
+});
+
+test('the driver is told when it is asked to end, by the first signal that comes, and stops listening when done', async () => {
+  const proc = new EventEmitter();
+  const asked = interruption(proc);
+  for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) assert.equal(proc.listenerCount(s), 1, s);
+  let came;
+  asked.interrupted.then((s) => { came = s; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(came, undefined);
+  proc.emit('SIGTERM');
+  proc.emit('SIGINT');
+  assert.equal(await asked.interrupted, 'SIGTERM');
+  asked.done();
+  for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) assert.equal(proc.listenerCount(s), 0, s);
 });
 
 test('the server is configured for these clients, on this machine only, with one database that asks for a password', () => {

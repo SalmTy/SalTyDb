@@ -300,7 +300,17 @@ def test_execute_mdx_csv_read_as_a_stream(model):
     assert got.split("\r\n") == ["Brindlow,Glemmick,Value", "Brin A,Glem Units,5", "Brin A,Glem Note,hello", "Brin Total,Glem Units,12"]
 
 
+GAP_VIEW_EXTRACT_ZEROS = (
+    "a difference from what TM1py asks for: with use_blob=True TM1py leaves zeros out by default "
+    "(skip_zeros=True) and has its process set ViewExtractSkipZeroesSet on the view it makes of the MDX; "
+    "SalTyDB feeds a process whose source is an MDX view every cell of its cellset (docs/processes.md: the "
+    "ViewExtract settings apply to native views), so the empty cell comes back as a row with 0. "
+    "NOT ESTABLISHED what TM1 does here: it was not checked against a TM1 server"
+)
+
+
 @needs_pandas
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=GAP_VIEW_EXTRACT_ZEROS)
 def test_execute_mdx_csv_through_a_file(model):
     tm1 = model
     # (TM1py makes a view, has a process write it to a file on the server, and reads the file.)
@@ -309,17 +319,14 @@ def test_execute_mdx_csv_through_a_file(model):
         f"{a_set(MEASURES, 'Glem Units')} ON COLUMNS FROM [{CUBE}]"
     )
     got = tm1.cells.execute_mdx_csv(mdx, use_blob=True)
-    # The empty cell is there too: a process whose source is an MDX view is fed every cell of its
-    # cellset (docs/processes.md: the ViewExtract settings apply to native views; NON EMPTY in the
-    # query takes empty cells out). TM1py sets ViewExtractSkipZeroesSet for it all the same; whether
-    # TM1 then leaves the cell out was not checked against a TM1 server.
-    assert got.split("\r\n")[:4] == [
+    # What the caller asked for: the cells that hold something (skip_zeros is on by default). The
+    # empty cell of Brin C comes back too, as a row with 0.
+    assert got.split("\r\n")[:3] == [
         '"Brindlow","Tarvesh","Glemmick","Value"',
         '"Brin A","Tarv X","Glem Units","5"',
         '"Brin B","Tarv X","Glem Units","7"',
-        '"Brin C","Tarv X","Glem Units","0"',
     ]
-    assert got.count("\r\n") == 4
+    assert got.count("\r\n") == 3
     assert tm1.views.get_all_names(CUBE) == ([], [])
 
 

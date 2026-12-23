@@ -76,7 +76,7 @@ Copy-Item "config/saltydb.example.json" (Join-Path $stage "config")
 # docs folder also holds what is written for its developers (the roadmap,
 # test instructions, design notes and audits), and its README is theirs.
 $documents = "installation", "configuration", "multi-tenancy", "rest-api", "mdx", "data-model", "rules", "processes",
-    "security", "storage-and-recovery", "fault-reports", "tm1-compatibility"
+    "security", "storage-and-recovery", "fault-reports", "tm1-compatibility", "clients"
 New-Item -ItemType Directory -Force (Join-Path $stage "docs") | Out-Null
 foreach ($d in $documents) {
     $file = "docs/$d.md"

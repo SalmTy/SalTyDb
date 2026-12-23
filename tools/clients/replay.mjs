@@ -29,8 +29,11 @@
 // taken out) and its status. A scenario of the suite that sends no shape
 // not seen before, and changes nothing but what it makes and deletes
 // itself, is left out whole. Of the others, every request that is not a GET
-// is kept (they make the state the later ones read), and every GET of a
-// shape not seen before. What is written:
+// is kept (they make the state the later ones read), every GET of a shape
+// not seen before, and the GETs that follow a change, up to the next
+// change, each shape once: they are what the client read back of what it
+// wrote, and without them a change is held to its status alone (a handler
+// that kept the first of three elements passed). What is written:
 // method, path, the headers a server reads (`Accept`, `Content-Type`,
 // `Prefer`, the session's context), the body, the status and the answer's
 // body. The name of the client program is taken out of every text.
@@ -172,6 +175,16 @@ export function selfContained(entries) {
   return [...made.values()].every(Boolean);
 }
 
+/// Whether a request that was answered changed what later requests read:
+/// not a GET, not refused, and not one of those that change nothing (a
+/// sign-out, a query, the deleting of a cellset).
+export function changes(e) {
+  if (e.method === 'GET' || e.status >= 400) return false;
+  const p = decoded(e.path).split('?')[0].replace(/^\/api\/v1\//, '');
+  if (e.method === 'POST' && /^ActiveSession\/tm1\.Close$|^ExecuteMDX(SetExpression)?$|\/Views\('(?:[^']|'')*'\)\/tm1\.Execute$/.test(p)) return false;
+  return !(e.method === 'DELETE' && /^Cellsets\('[^']*'\)$/.test(p));
+}
+
 /// The names in quotes and the keys in brackets of a request's path.
 function literals(path) {
   const d = decoded(path);
@@ -253,6 +266,8 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
   const shapes = new Set();
   const sessions = new Map(); // digest -> { label, user }
   const passwords = new Map(); // user -> password, as the requests set it
+  const earlier = new Map(); // user -> the password before a request changed it
+  let choreMade = false; // whether a request of this group has made a chore
   const captured = []; // { value (first run), name }
   const stepOf = new Map(); // a recorded request -> its step, kept or not
   const place = new Map(); // a step -> where it was in the recording
@@ -292,6 +307,7 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
       continue;
     }
     const pending = []; // steps of this test not kept so far, for a capture to bring back
+    let readBack; // the shapes read since the test's last change; none before its first
     for (const [i, e] of one.entries.entries()) {
       const other = two.entries[i];
       const s = shape(e);
@@ -307,8 +323,12 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
         left.push({ test: one.test, why: `a request in a session no recorded request opened (${s})` });
         continue;
       } else if (e.user !== undefined) {
-        const password = e.user.toLowerCase() === 'admin' ? PASSWORD : passwords.get(e.user.toLowerCase());
         const refused = e.status === 401;
+        // (The recording holds no password. A sign-in that was refused after
+        // the user's password was changed is taken for one with the password
+        // of before: with the new one the replay would sign in, and leave a
+        // session the recorded run never had.)
+        const password = e.user.toLowerCase() === 'admin' ? PASSWORD : ((refused && earlier.get(e.user.toLowerCase())) || passwords.get(e.user.toLowerCase()));
         if (password === undefined && !refused) {
           left.push({ test: one.test, why: `a request of user ${e.user}, whose password no recorded request set` });
           continue;
@@ -330,7 +350,13 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
         // (A password a request sets is the one its user signs in with later.)
         for (const u of [parsed].flat()) {
           const name = u && typeof u === 'object' ? (u.Name ?? decoded(e.path).match(/Users\('((?:[^']|'')*)'\)$/)?.[1]) : undefined;
-          if (name && typeof u.Password === 'string' && /\/Users(\(|$)/.test(decoded(e.path).split('?')[0])) passwords.set(String(name).toLowerCase(), u.Password);
+          if (name && typeof u.Password === 'string' && /\/Users(\(|$)/.test(decoded(e.path).split('?')[0])) {
+            const user = String(name).toLowerCase();
+            // (A user made, also again under a name: no password of before. A password changed: the one it was.)
+            if (e.method === 'POST') earlier.delete(user);
+            else if (passwords.has(user) && passwords.get(user) !== u.Password) earlier.set(user, passwords.get(user));
+            passwords.set(user, u.Password);
+          }
         }
       }
       // Values of the server's making that the request uses: captured where they came.
@@ -383,6 +409,14 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
       if (surroundings === 'status') delete step.expect.body;
       if (surroundings === 'oneNode') step.oneNode = 'the audit log is read from the node that made the change';
       if (surroundings === 'names' && step.expect.body !== undefined) step.expect.body = names(step.expect.body);
+      // The dimension of the chores is made with a database's first chore
+      // and stays: the recorded server had it from an earlier file of the
+      // suite, and a server that replays this file alone has it only once
+      // this file has made a chore.
+      if (e.method === 'POST' && e.status < 300 && /^\/api\/v1\/Chores$/.test(decoded(e.path).split('?')[0])) choreMade = true;
+      if (e.method === 'GET' && !choreMade && /^\/api\/v1\/Dimensions$/.test(decoded(e.path).split('?')[0]) && Array.isArray(step.expect.body?.value)) {
+        step.expect.body = { ...step.expect.body, value: step.expect.body.value.filter((d) => d?.Name !== '}Chores') };
+      }
       // An asynchronous result still being made is asked for again by the runner.
       if (e.method === 'GET' && /\/_async\(/.test(decoded(e.path))) {
         if (e.status === 202) continue;
@@ -390,7 +424,11 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
       }
       const fresh = !seen.has(all) && !shapes.has(all);
       shapes.add(all);
-      if (e.method !== 'GET' || fresh || e.sessionSet) keep(step); // (a sign-in always: its session's later requests need it)
+      if (changes(e)) readBack = new Set();
+      // (What the client read after a change, each shape once until the next.)
+      const back = e.method === 'GET' && readBack !== undefined && !readBack.has(all);
+      if (back) readBack.add(all);
+      if (e.method !== 'GET' || fresh || back || e.sessionSet) keep(step); // (a sign-in always: its session's later requests need it)
       else pending.push(step);
     }
   }
@@ -439,14 +477,14 @@ function basic(user, password) {
 export function file(group, steps, what, open = false) {
   if (open) {
     return {
-      description: `Requests ${what} sent while it was walked by hand (${group.replace(/_/g, ' ')}), replayed in the order it sent them: every request that changes something and every read of a shape not replayed before, each with the answer the program was given by this server (recorded through tools/clients/record.mjs and written by tools/clients/replay.mjs; see tools/clients/README.md). The server asked for no sign-in, as the recorded one.`,
+      description: `Requests ${what} sent while it was walked by hand (${group.replace(/_/g, ' ')}), replayed in the order it sent them: every request that changes something, every read of a shape not replayed before and what was read after a change (each shape once until the next change), each with the answer the program was given by this server (recorded through tools/clients/record.mjs and written by tools/clients/replay.mjs; see tools/clients/README.md). The server asked for no sign-in, as the recorded one.`,
       client: true,
       databases: [DATABASE],
       steps,
     };
   }
   return {
-    description: `Requests ${what} sent in its scenarios of ${group.replace(/_/g, ' ')}, replayed in the order it sent them: every request that changes something and every read of a shape not replayed before, each with the answer the client was given by this server and took (recorded with tools/clients/run.mjs --record and written by tools/clients/replay.mjs; see tools/clients/README.md). What differed between two recorded runs is "$any".`,
+    description: `Requests ${what} sent in its scenarios of ${group.replace(/_/g, ' ')}, replayed in the order it sent them: every request that changes something, every read of a shape not replayed before and what was read after a change (each shape once until the next change), each with the answer the client was given by this server and took (recorded with tools/clients/run.mjs --record and written by tools/clients/replay.mjs; see tools/clients/README.md). What differed between two recorded runs is "$any".`,
     client: true,
     databases: [DATABASE],
     security: { Mode: 'Basic', AdminUser: 'Admin', AdminPassword: PASSWORD, PasswordMinimumLength: 12 },

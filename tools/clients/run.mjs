@@ -10,6 +10,11 @@
 // run, `Server.ReferenceClients` on), starts the server, waits until it
 // answers, puts a small model into the database, runs each client's suite,
 // then stops the server it started (no other process) and removes the folder.
+// A suite's own temporary files (pytest's, which hold what a suite wrote for
+// its client: a configuration with the run's password) are in that folder
+// too. Interrupted (Ctrl+C, or a signal to end, as a cancelled job sends),
+// it stops the suite and the server and removes the folder all the same; a
+// driver that is killed outright cannot, and leaves the folder.
 //
 // `Server.ReferenceClients` is on because the clients need it: they read a
 // TM1 version number out of `Configuration/ProductVersion` and look for the
@@ -70,7 +75,7 @@ export const CLIENTS = {
       if (missing) return { absent: `${python} cannot import TM1py and pytest (${missing}): pip install -r tools/clients/tm1py/requirements.txt` };
       // (-I: the interpreter takes no code from the folder it is run in;
       // -B and no cache: nothing is written into the repository.)
-      return { command: python, args: ['-I', '-B', '-m', 'pytest', '-p', 'no:cacheprovider', '-q', join(here, 'tm1py')] };
+      return { command: python, args: ['-I', '-B', '-m', 'pytest', '-p', 'no:cacheprovider', '-q', join(here, 'tm1py')], pytest: true };
     },
   },
   rushti: {
@@ -79,7 +84,7 @@ export const CLIENTS = {
       if (!python) return { absent: 'no Python: give --python, or --tools <folder> with a venv in it (tools/clients/README.md)' };
       const missing = probe(python, ['-I', '-c', 'import rushti.cli, TM1py, pytest']);
       if (missing) return { absent: `${python} cannot import rushti, TM1py and pytest (${missing}): pip install -r tools/clients/rushti/requirements.txt` };
-      return { command: python, args: ['-I', '-B', '-m', 'pytest', '-p', 'no:cacheprovider', '-q', join(here, 'rushti')] };
+      return { command: python, args: ['-I', '-B', '-m', 'pytest', '-p', 'no:cacheprovider', '-q', join(here, 'rushti')], pytest: true };
     },
   },
   bedrock: {
@@ -249,6 +254,25 @@ export function outcome(results, required = []) {
   return { lines, status };
 }
 
+/// The arguments a suite is run with: pytest keeps its temporary folders
+/// (three runs of them, in the system's) unless told where, so it is told
+/// the run's own folder, which is removed with what a suite wrote there.
+export function suiteArgs(name, program, folder) {
+  return program.pytest ? [...program.args, '--basetemp', join(folder, `pytest-${name}`)] : program.args;
+}
+
+/// The signals that ask the driver to end (Ctrl+C, a cancelled job, a closed
+/// console). `interrupted` resolves with the name of the first that comes;
+/// `done()` stops listening.
+export function interruption(proc = process) {
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'];
+  let came;
+  const interrupted = new Promise((r) => { came = r; });
+  const listeners = signals.map((s) => [s, () => came(s)]);
+  for (const [s, l] of listeners) proc.on(s, l);
+  return { interrupted, done: () => { for (const [s, l] of listeners) proc.removeListener(s, l); } };
+}
+
 /// A port of this machine nothing listens on at the moment.
 function freePort() {
   return new Promise((done, failed) => {
@@ -316,6 +340,10 @@ async function main() {
   server.once('error', (e) => { exited = e.message; });
 
   let proxy;
+  // (From here on there is something to stop and to remove.)
+  const asked = interruption();
+  let interruptedBy;
+  asked.interrupted.then((signal) => { interruptedBy = signal; });
   try {
     const authorization = `Basic ${Buffer.from(`Admin:${password}`).toString('base64')}`;
     const api = `http://127.0.0.1:${port}/api/v1`;
@@ -351,19 +379,26 @@ async function main() {
     // (Where a suite says that a scenario begins, for the recording to be cut by.)
     if (proxy) env.SALTYDB_CLIENT_MARK = `http://127.0.0.1:${clientPort}${MARK}`;
     for (const [name, p] of Object.entries(programs)) {
+      if (interruptedBy) {
+        results[name] = { failed: `not run: interrupted (${interruptedBy})` };
+        continue;
+      }
       console.log(`\n== ${name}: ${CLIENTS[name].title}`);
       const done = await new Promise((resolved) => {
-        const child = spawn(p.command, p.args, { env, cwd: folder, stdio: 'inherit', windowsHide: true });
+        const child = spawn(p.command, suiteArgs(name, p, folder), { env, cwd: folder, stdio: 'inherit', windowsHide: true });
         child.once('error', (e) => resolved({ failed: e.message }));
         child.once('exit', (code, signal) => resolved(code === 0 ? { passed: true } : { failed: `exit status ${code ?? signal}` }));
+        // (Only the suite started above, by its handle.)
+        asked.interrupted.then(() => child.kill());
       });
       // (Any status but 0 is a failure: pytest's 5, "no test found", too.)
-      results[name] = exited !== undefined ? { failed: `the server ended during the suite (${exited})` } : done;
+      results[name] = interruptedBy ? { failed: `interrupted (${interruptedBy})` } : exited !== undefined ? { failed: `the server ended during the suite (${exited})` } : done;
     }
   } catch (e) {
     console.log(`FAILED: ${e.message}`);
     for (const name of Object.keys(programs)) results[name] ??= { failed: 'the server was not ready' };
   } finally {
+    asked.done();
     if (proxy) await proxy.close();
     // Only the process started above, by the handle it was started with.
     if (exited === undefined) {

@@ -32,7 +32,12 @@ is off by default. The driver's server has it on. Without it TM1py cannot be con
   `target/debug`. `--build` builds the release binary first (`SALTYDB_CARGO_FLAGS` adds arguments).
 * A free port of this machine, a new temporary folder with the configuration and the data, one
   database (`Zorblat`), Basic sign-in, the administrator `Admin` with a password made for the run
-  (never printed). The folder is removed afterwards (`--keep` leaves it).
+  (never printed). The folder is removed afterwards (`--keep` leaves it). pytest's temporary
+  folders are inside it (`--basetemp`), so what a suite writes for its client goes with it.
+* Interrupted (Ctrl+C, or the signal a cancelled job sends), it stops the suite and the server and
+  removes the folder all the same. A driver that is killed outright cannot: its folder stays in the
+  system's temporary folder (`saltydb-clients-*`, with the configuration and the data) and is to be
+  removed by hand.
 * The suites are told where the server is through `SALTYDB_CLIENT_ADDRESS`, `_PORT`, `_BASE_URL`,
   `_USER`, `_PASSWORD`, `_DATABASE`, `_CUBE`, `_DIMENSIONS`.
 * It stops the server it started and no other process.
@@ -55,8 +60,9 @@ node tools/clients/replay.mjs <first.jsonl> <second.jsonl> --out crates/saltydb-
 
 turns two recordings of the TM1py scenarios into the replay scenarios of the server's own test
 suite (`53_scripting_*.json` onward): the requests in the order they were sent, each with the
-answer TM1py was given, without TM1py's name. Two recordings, because what differs between them
-is not expected. It prints, and writes into the summary, what it left out and why. After a new
+answer TM1py was given, without TM1py's name: every request that changes something, every read of
+a shape not replayed before, and what TM1py read after a change, each shape once up to the next
+change. Two recordings, because what differs between them is not expected. It prints, and writes into the summary, what it left out and why. After a new
 recording the files are written again (the old ones deleted first), and the list of scenarios in
 `tests/blackbox.rs` follows the files. See [docs/clients.md](../../docs/clients.md) for what the
 replays hold and do not hold.
@@ -120,9 +126,11 @@ prints the counts and the failures by cause. `relaxed` starts the server with
 on top of TM1py's packages. `rushti/test_tasks.py` makes a cube and a process, writes a task file
 of 20 tasks with dependencies (five ranks of four; the last task needs its whole rank), runs
 `rushti run --max-workers 4` on it and checks, from what the process wrote, that every task ran,
-that none ran before a task it needed, and, by the time taken (each task waits a second), that the
-workers ran beside each other. RushTI's own files of the run (its configuration with the run's
-password, its logs) are in the test's temporary folder.
+that none ran before a task it needed, and, by the times each task wrote when it began and ended
+(each waits a second), that several ran at the same time and never more than the workers. It does
+not measure how long the run took: that is the machine's load as much as the workers. RushTI's
+configuration with the run's password is deleted when RushTI has ended; its other files of the
+run (its logs) are in the test's temporary folder, inside the driver's.
 
 ### bedrock
 

@@ -187,7 +187,7 @@ it touches, with two-phase commit.
 **Threads and cancellation**: `Threads` lists running requests; `tm1.CancelOperation` makes the
 cancelled request fail with `500` code 174 and rolls a process run back, as in TM1.
 
-**A dashboard client's requests** (`34_client_rest.json`, 172 steps captured from the reference server): the
+**Requests of the forms a dashboard client sends** (`34_client_rest.json`, 172 steps made by a generator, their answers captured from the reference server; no such client was run): the
 compact format (`tm1.compact=v0`) for cellsets, member sets and partitions;
 `odata.metadata=none` without `@odata.id`; `$select` paths (`Attributes/Region`); axes
 filtered by ordinal, members with `Children($count=true;$top=0)` and `Parent`, cells with

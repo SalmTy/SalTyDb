@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { scenarios as bedrockScenarios } from './bedrock/run.mjs';
-import { expected, located, PASSWORD, scenario, selfContained, shape, tests, unnamed, whereIs, whole } from './replay.mjs';
+import { changes, expected, located, PASSWORD, scenario, selfContained, shape, tests, unnamed, whereIs, whole } from './replay.mjs';
 
 const entry = (n, method, path, status, more = {}) => ({ n, method, path, status, headers: { accept: 'application/json' }, answerHeaders: { 'content-type': 'application/json' }, answer: {}, ...more });
 const answered = (body) => ({ answer: { body: JSON.stringify(body) } });
@@ -90,6 +90,87 @@ test('a group becomes steps: sessions, captured values, reads of new shapes only
   const other = run('bbbbbbbbbbbbbbbb', 'three');
   other[0].entries.pop();
   assert.match(scenario(run('aaaaaaaaaaaaaaaa', 'one'), other).left[0].why, /did not send the same requests \(6 and 5/);
+});
+
+test('what a client reads after a change is kept, each shape once until the next change', () => {
+  // (Of the reads of a shape seen before only the first was kept: three
+  // changes of a subset's elements were held to their status alone, and a
+  // handler that kept the first of the elements passed the replay.)
+  const elements = (n, names) => entry(n, 'GET', "/api/v1/Dimensions('D')/Hierarchies('D')/Subsets('s')/Elements?$select=Name", 200, answered({ value: names.map((Name) => ({ Name })) }));
+  const put = (n) => entry(n, 'PUT', "/api/v1/Dimensions('D')/Hierarchies('D')/Subsets('s')/Elements/$ref", 204, { body: '[]' });
+  const run = () => [
+    {
+      group: 'g',
+      test: 'one',
+      entries: [
+        elements(1, []), // a new shape: kept
+        elements(2, []), // seen, and nothing changed since: left out
+        put(3),
+        elements(4, ['a', 'b']), // read back: kept
+        elements(5, ['a', 'b']), // again, with no change between: left out
+        entry(6, 'GET', '/api/v1/Cubes', 200, answered({ value: [] })), // another shape after the change: kept
+        entry(7, 'POST', '/api/v1/ExecuteMDX', 201, { body: '{"MDX":"SELECT"}', ...answered({ Cells: [] }) }), // changes nothing
+        elements(8, ['a', 'b']), // so this is still a repeat: left out
+        put(9),
+        elements(10, ['c']), // read back after the next change: kept
+        entry(11, 'DELETE', "/api/v1/Dimensions('D')/Hierarchies('D')/Subsets('s')", 400), // refused: no change
+        elements(12, ['c']), // left out
+      ],
+    },
+  ];
+  const { steps } = scenario(run(), run(), new Set(), { open: true });
+  const own = steps.filter((s) => !s.name.startsWith('model:'));
+  assert.deepEqual(own.map((s) => `${s.method} ${s.expect.status} ${JSON.stringify(s.expect.body?.value?.map((v) => v.Name))}`), [
+    'GET 200 []', 'PUT 204 undefined', 'GET 200 ["a","b"]', 'GET 200 []', 'POST 201 undefined', 'PUT 204 undefined', 'GET 200 ["c"]', 'DELETE 400 undefined',
+  ]);
+  // What counts as a change.
+  assert.equal(changes(put(1)), true);
+  assert.equal(changes(elements(1, [])), false);
+  assert.equal(changes(entry(1, 'POST', '/api/v1/ExecuteMDX?$expand=Cells', 201)), false);
+  assert.equal(changes(entry(1, 'POST', "/api/v1/Cubes('c')/Views('v')/tm1.Execute", 201)), false);
+  assert.equal(changes(entry(1, 'POST', '/api/v1/ActiveSession/tm1.Close', 204)), false);
+  assert.equal(changes(entry(1, 'DELETE', "/api/v1/Cellsets('abc')", 204)), false);
+  assert.equal(changes(entry(1, 'PATCH', "/api/v1/Cellsets('abc')/Cells", 204)), true);
+  assert.equal(changes(entry(1, 'POST', "/api/v1/Processes('p')/tm1.ExecuteWithReturn", 201)), true);
+  assert.equal(changes(entry(1, 'POST', '/api/v1/Dimensions', 400)), false);
+});
+
+test('a sign-in refused after a password was changed is replayed with the password of before', () => {
+  const sign = (n, user, status) => entry(n, 'GET', '/api/v1/Configuration/ProductVersion/$value', status, { user, ...(status === 200 ? { sessionSet: `s${n}`, answerHeaders: { 'content-type': 'text/plain', 'set-cookie': ['TM1SessionId=(set); Path=/'] } } : {}), answer: { body: status === 200 ? '11.8' : '' } });
+  const run = () => [
+    {
+      group: 'g',
+      test: 'one',
+      entries: [
+        entry(1, 'POST', '/api/v1/Users', 201, { body: JSON.stringify({ Name: 'Dorrit', Password: 'first-password' }) }),
+        sign(2, 'Dorrit', 200),
+        entry(3, 'PATCH', "/api/v1/Users('Dorrit')", 200, { body: JSON.stringify({ Password: 'second-password' }) }),
+        sign(4, 'Dorrit', 401), // with the old one
+        sign(5, 'Dorrit', 200), // with the new one
+        entry(6, 'DELETE', "/api/v1/Users('Dorrit')", 204),
+        entry(7, 'POST', '/api/v1/Users', 201, { body: JSON.stringify({ Name: 'Dorrit', Password: 'third-password' }) }),
+        entry(8, 'PATCH', "/api/v1/Users('Dorrit')", 200, { body: JSON.stringify({ Enabled: false }) }),
+        sign(9, 'Dorrit', 401), // made again and disabled: no password of before, the one it has
+      ],
+    },
+  ];
+  const { steps } = scenario(run(), run(), new Set(), { open: false });
+  const sent = steps.filter((s) => s.path.endsWith('ProductVersion/$value')).map((s) => [Buffer.from(s.headers.Authorization.slice(6), 'base64').toString(), s.expect.status]);
+  assert.deepEqual(sent, [['Dorrit:first-password', 200], ['Dorrit:first-password', 401], ['Dorrit:second-password', 200], ['Dorrit:third-password', 401]]);
+});
+
+test('the dimension of the chores is expected in a list of dimensions only once the file has made a chore', () => {
+  const list = (n) => entry(n, 'GET', '/api/v1/Dimensions?$select=Name', 200, answered({ value: [{ Name: 'Quindle' }, { Name: '}Chores' }] }));
+  const run = () => [
+    {
+      group: 'g',
+      test: 'one',
+      entries: [list(1), entry(2, 'POST', '/api/v1/Chores', 201, { body: '{"Name":"c"}' }), list(3)],
+    },
+  ];
+  const { steps } = scenario(run(), run(), new Set(), { open: true });
+  const lists = steps.filter((s) => s.path.startsWith('/api/v1/Dimensions?')).map((s) => s.expect.body.value.map((d) => d.Name));
+  assert.deepEqual(lists, [['Quindle'], ['Quindle', '}Chores']]);
 });
 
 test('bedrock: a scenario marked as not yet giving its result fails on the day it does', async () => {

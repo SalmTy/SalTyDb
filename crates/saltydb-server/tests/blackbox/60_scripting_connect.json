@@ -1,5 +1,5 @@
 {
-  "description": "Requests a scripting client's library sent in its scenarios of connect, replayed in the order it sent them: every request that changes something and every read of a shape not replayed before, each with the answer the client was given by this server and took (recorded with tools/clients/run.mjs --record and written by tools/clients/replay.mjs; see tools/clients/README.md). What differed between two recorded runs is \"$any\".",
+  "description": "Requests a scripting client's library sent in its scenarios of connect, replayed in the order it sent them: every request that changes something, every read of a shape not replayed before and what was read after a change (each shape once until the next change), each with the answer the client was given by this server and took (recorded with tools/clients/run.mjs --record and written by tools/clients/replay.mjs; see tools/clients/README.md). What differed between two recorded runs is \"$any\".",
   "client": true,
   "databases": [
     "Zorblat"

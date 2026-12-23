@@ -81,6 +81,13 @@ feature of TM1 11.8 that SalTyDB does not have is answered as before.
   differ still serve, but a client would be told one version by one node and another by the next.
 * Clients that only return the cookie they are given and do not read the version (browsers, most
   HTTP libraries) work with either value.
+* With the setting on, the cookie has the name a TM1 server on the same host gives its own.
+  A browser keeps cookies by host, not by port: a program in a browser that talks to a TM1 server
+  and to SalTyDB at the same host name (a migration side by side) sends each the other's
+  cookie, and each sign-in replaces the other's session. Give the two different host names, or
+  leave the setting off for that program. Programs that keep their own cookies for each
+  connection (a script, a tool that asks through its own server) are not affected. (Worked out
+  from how cookies are kept; not run with two servers.)
 
 ### HTTPS
 
