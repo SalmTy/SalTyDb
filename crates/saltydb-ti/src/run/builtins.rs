@@ -762,12 +762,16 @@ impl<'db> Run<'db, '_> {
                 else {
                     return void;
                 };
-                if model.control_id(saltydb_core::security::GROUPS, &s(1)).is_none() {
-                    return void;
-                }
-                groups.retain(|g| !g.eq_ignore_ascii_case(&s(1)));
+                // (The group as the model finds it, whatever the spelling:
+                // the client's groups are told by their own names.)
+                let named = model
+                    .dimension(saltydb_core::security::GROUPS)
+                    .ok()
+                    .and_then(|gd| Some(gd.element_name(gd.lookup_default(&s(1))?).to_string()));
+                let Some(group) = named else { return void };
+                groups.retain(|g| *g != group);
                 if spec.op == Builtin::AssignClientToGroup {
-                    groups.push(s(1));
+                    groups.push(group);
                 }
                 self.direct(f, vec![Op::SetUserGroups { user: s(0), groups }])
             }
@@ -914,7 +918,7 @@ impl<'db> Run<'db, '_> {
                 // The built-in groups' element rights are fixed (element
                 // security does not reach them): a right put for one is not
                 // written, as on the reference server (no error either).
-                if saltydb_core::security::is_builtin_group(&group) {
+                if saltydb_core::security::builtin_group_named(&model, &group).is_some() {
                     return Ok(Val::Num(0.0));
                 }
                 let cube = format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name());
@@ -1023,7 +1027,7 @@ impl<'db> Run<'db, '_> {
                     }
                 })();
                 Ok(Val::Str(stored.unwrap_or_else(|| {
-                    if group.eq_ignore_ascii_case(saltydb_core::security::ADMIN) {
+                    if saltydb_core::security::is_admin_group(&model, &group) {
                         "ADMIN".into()
                     } else {
                         "WRITE".into()

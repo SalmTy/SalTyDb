@@ -14,10 +14,7 @@ pub const MAX_RECORD: u32 = 1 << 30;
 /// where it was worked out already. A payload longer than [`MAX_RECORD`]
 /// is refused (`InvalidInput`), nothing written.
 pub fn put_frame(out: &mut impl Write, parts: &[&[u8]], crc: Option<u32>) -> io::Result<()> {
-    let len = u32::try_from(parts.iter().map(|p| p.len()).sum::<usize>())
-        .ok()
-        .filter(|l| *l <= MAX_RECORD)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too large for one frame"))?;
+    let len = frame_len(parts.iter().map(|p| p.len()).sum::<usize>())?;
     let crc = crc.unwrap_or_else(|| {
         let mut h = crc32fast::Hasher::new();
         for p in parts {
@@ -31,6 +28,36 @@ pub fn put_frame(out: &mut impl Write, parts: &[&[u8]], crc: Option<u32>) -> io:
         out.write_all(p)?;
     }
     Ok(())
+}
+
+/// The length of a payload as a frame says it, or the refusal of one
+/// longer than [`MAX_RECORD`].
+fn frame_len(payload: usize) -> io::Result<u32> {
+    u32::try_from(payload)
+        .ok()
+        .filter(|l| *l <= MAX_RECORD)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too large for one frame"))
+}
+
+/// Writes one frame at the end of `out` whose payload `write` puts there
+/// itself (where it goes: it is not written out apart and copied), and
+/// gives the payload's length. A payload that `write` fails on, or one
+/// longer than [`MAX_RECORD`] (`InvalidInput`), leaves `out` as it was.
+pub fn put_frame_with(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<usize> {
+    let at = out.len();
+    out.extend_from_slice(&[0; 8]);
+    match write(out).and_then(|()| frame_len(out.len() - at - 8)) {
+        Ok(len) => {
+            let crc = crc32fast::hash(&out[at + 8..]);
+            out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+            out[at + 4..at + 8].copy_from_slice(&crc.to_le_bytes());
+            Ok(len as usize)
+        }
+        Err(e) => {
+            out.truncate(at);
+            Err(e)
+        }
+    }
 }
 
 /// What [`read_frame`] found.
@@ -180,5 +207,30 @@ mod tests {
         let too_long: Vec<&[u8]> = vec![&mib; (MAX_RECORD as usize >> 20) + 1];
         let refused = put_frame(&mut Vec::new(), &too_long, None).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(frame_len(MAX_RECORD as usize + 1).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(frame_len(MAX_RECORD as usize).unwrap(), MAX_RECORD);
+    }
+
+    /// A frame whose payload is written where it goes is the frame of
+    /// that payload given whole, after what the buffer held; a payload
+    /// that cannot be written leaves the buffer as it was.
+    #[test]
+    fn a_frame_written_in_place_is_the_frame_of_its_payload() {
+        let mut whole = b"before".to_vec();
+        put_frame(&mut whole, &[b"ab", b"cdef"], None).unwrap();
+        let mut placed = b"before".to_vec();
+        let n = put_frame_with(&mut placed, |out| {
+            out.extend_from_slice(b"ab");
+            out.extend_from_slice(b"cdef");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((n, &placed), (6, &whole));
+        let e = put_frame_with(&mut placed, |out| {
+            out.extend_from_slice(b"half");
+            Err(io::Error::other("no more"))
+        })
+        .unwrap_err();
+        assert_eq!((e.to_string().as_str(), &placed), ("no more", &whole));
     }
 }

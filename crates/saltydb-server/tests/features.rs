@@ -2181,10 +2181,28 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     for (who, groups) in [
         ("keeper", json!(["Groups('ADMIN')", "Groups('SecurityAdmin')"])),
         ("kim", json!(["Groups('ADMIN')"])),
+        // (The group spelled as the model finds it all the same.)
+        ("keeper", json!(["Groups('AD MIN')", "Groups('SecurityAdmin')"])),
+        ("kim", json!(["Groups('a d m i n')"])),
         ("boss", json!([])),
     ] {
         refused(call(&keeper, "PATCH", &format!("Users('{who}')"), json!({ "Groups@odata.bind": groups })), who);
     }
+    refused(
+        call(
+            &keeper,
+            "POST",
+            "Users",
+            json!({ "Name": "lee", "Password": "a-long-password", "Groups@odata.bind": ["Groups('A D M I N')"] }),
+        ),
+        "a new administrator",
+    );
+    // (No group of that spelling is found to delete.)
+    let a = call(&keeper, "DELETE", "Groups('AD MIN')", Value::Null);
+    assert!(a.status >= 400, "the group deleted: {} {}", a.status, a.text);
+    assert_eq!(call(&admin, "GET", "Groups('ADMIN')", Value::Null).status, 200);
+    let v = call(&admin, "GET", "Users('keeper')?$expand=Groups", Value::Null).json();
+    assert_eq!(v["Groups"].as_array().map(Vec::len), Some(1), "{v}");
     refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Password": "mine now, all of it" })), "password");
     refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Enabled": false })), "disable");
     refused(call(&keeper, "POST", "Users('boss')/saltydb.CreateApiToken", json!({ "Name": "t" })), "token");
@@ -4318,6 +4336,10 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             "CellPutS('DataAdmin', '}ClientGroups', 'ana', 'DataAdmin');",
             "AssignClientToGroup('ana', 'DataAdmin');",
             "DimensionElementDelete('}Groups', 'DataAdmin');",
+            // (Named with spaces: the cube and the dimension all the same.)
+            "CubeDestroy(' }ClientGroups');",
+            "DimensionElementDelete('} Groups', 'DataAdmin');",
+            "AttrInsert('}Clients', '', 'Nick', 'A');",
         ] {
             let a =
                 with_session("POST", "ExecuteProcessWithReturn", json!({ "Process": { "PrologProcedure": prolog } }));

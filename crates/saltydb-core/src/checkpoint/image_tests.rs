@@ -957,9 +957,8 @@ fn an_image_cut_or_flipped_anywhere_is_refused_or_unchanged() {
     assert!(wrongs.is_empty(), "{} of {} bytes: {:#?}", wrongs.len(), image.len(), &wrongs[..wrongs.len().min(20)]);
 }
 
-// ----- images earlier releases wrote -----
+// ----- images kept in the tests -----
 
-const BETA_25: &str = "0.9.0-beta.25";
 /// The images of format 14 (written by this release's build: see
 /// `this_release_writes_the_images_of_format_14`).
 const FORMAT_14: &str = "format-14";
@@ -986,18 +985,20 @@ fn fixture_folder(folder: &str, dir: &Path) -> PathBuf {
     image
 }
 
-/// The images 0.9.0-beta.25 wrote (format 13: a checkpoint with run and
-/// filter files, and a catalog image of run frames; their elements,
-/// edges, attribute values and sandbox cells CBOR) are refused as of
-/// another version, by the reader and by a database opening on the
-/// checkpoint, which leaves the folder as it was: no format is read but
-/// the one written.
+/// Images that say format 13 (the kept images with the version before
+/// this one in its place: a version is read before anything else of an
+/// image) are refused as of another version, by the reader and by a
+/// database opening on the checkpoint, which leaves the folder as it
+/// was: no format is read but the one written.
 #[test]
-fn images_written_by_0_9_0_beta_25_are_refused() {
-    let catalog = fs::read(fixture(BETA_25, "catalog.sdimg")).unwrap();
-    assert_eq!(catalog[8..12], 13u32.to_le_bytes());
+fn images_of_format_13_are_refused() {
+    let mut catalog = fs::read(fixture(FORMAT_14, "catalog.sdimg")).unwrap();
+    catalog[8..12].copy_from_slice(&13u32.to_le_bytes());
     let dir = tempfile::tempdir().unwrap();
-    let path = fixture_folder(BETA_25, dir.path());
+    let path = fixture_folder(FORMAT_14, dir.path());
+    let mut image = fs::read(&path).unwrap();
+    image[8..12].copy_from_slice(&13u32.to_le_bytes());
+    fs::write(&path, &image).unwrap();
     let before = fs::read(&path).unwrap();
     let e = decode(&catalog[..]).err().expect("refused");
     assert!(e.to_string().contains("unsupported image version 13"), "{e}");

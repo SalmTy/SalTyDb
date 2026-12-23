@@ -60,7 +60,11 @@ impl Cube {
         keys: impl Iterator<Item = &'k [ElementId]>,
         read: impl Fn(&StoreView<'_>, &[ElementId]) -> T,
     ) -> Vec<T> {
-        let mut out = Vec::with_capacity(keys.size_hint().0);
+        // (Room for all at once: the most there may be, which for the
+        // numbers of an overlay is their count unless some were taken out,
+        // where the least is none.)
+        let (least, most) = keys.size_hint();
+        let mut out = Vec::with_capacity(most.unwrap_or(least));
         let mut keys = keys.peekable();
         while keys.peek().is_some() {
             self.with_view(None, |v| out.extend(keys.by_ref().take(STORED_NOW_PART).map(|k| read(v, k))));
@@ -583,5 +587,29 @@ impl Cube {
             *v = later.get(k).copied().unwrap_or_else(|| cells.store.get_number(k));
         }
         Some(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Overlay;
+
+    /// What an overlay's cells hold now is read into room made once: the
+    /// numbers' vector grew by doubling from nothing (13 times for 10,000
+    /// cells, to room for 16,384), each time a copy of what was read.
+    #[test]
+    fn what_an_overlays_cells_hold_is_read_into_room_made_once() {
+        let cube = Cube::new("A", vec!["r".into(), "c".into()], &[10_000, 8], 1, 0);
+        let mut cells = Overlay::default();
+        for r in 0..10_000u32 {
+            cells.put(&[r, 0], &CellValue::Number(1.0));
+        }
+        for r in 0..5u32 {
+            cells.put(&[r, 7], &CellValue::String("t".into()));
+        }
+        let (numbers, texts) = cube.stored_now_of(&cells);
+        assert_eq!((numbers.len(), texts.len()), (10_000, 5));
+        assert_eq!((numbers.capacity(), texts.capacity()), (10_000, 5));
     }
 }

@@ -17,7 +17,10 @@ use super::*;
 /// * 1: the version itself.
 /// * 2: the cells of messages as columns of bytes, a page of a cube as one
 ///   block (lists before).
-pub(super) const WIRE_VERSION: u32 = 2;
+/// * 3: an error as the engine's own error (a struct of a kind and a
+///   text before), a refusal in a handshake as its own message, and a
+///   command of a consensus entry as one of a write, a batch or a piece.
+pub(super) const WIRE_VERSION: u32 = 3;
 
 /// What a connection between nodes begins with, before the version. (Read
 /// as the length of a frame, as a release from before the version read
@@ -174,14 +177,14 @@ impl Refused {
     /// for a request that waited for another's attempt which failed (its
     /// error); otherwise the caller connects, holding the turn it is
     /// given when it is the one to find the version out.
-    pub(super) fn turn(&self, now: impl Fn() -> Instant) -> Result<Option<Turn<'_>>> {
-        let tries = match self.standing(now()) {
+    pub(super) fn turn(&self) -> Result<Option<Turn<'_>>> {
+        let tries = match self.standing(Instant::now()) {
             Standing::Held(e) => return Err(e),
             Standing::Open => return Ok(None),
             Standing::Unknown(tries) => tries,
         };
         let first = self.first.lock();
-        match self.standing(now()) {
+        match self.standing(Instant::now()) {
             Standing::Held(e) => Err(e),
             Standing::Open => Ok(None),
             Standing::Unknown(since) if since != tries => Err(io_err(&self.known.lock().failed)),
@@ -280,11 +283,8 @@ impl Turned {
 pub(super) fn drain(s: &mut Wire, deadline: Instant) {
     let until = deadline.min(Instant::now() + Duration::from_secs(1));
     let (mut buf, mut total) = ([0u8; 1024], 0usize);
+    let mut s = ByDeadline(s, until);
     while total <= MAX_HELLO {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
-            return;
-        }
         match s.read(&mut buf) {
             Ok(0) | Err(_) => return,
             Ok(n) => total += n,

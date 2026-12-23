@@ -339,7 +339,7 @@ nothing else:
   with the number refused since the last). It reads what the other node still sends for up to
   a second before it closes, so that the version it told arrives.
 * The node connecting fails the request with the same message (`node b (10.0.0.2:7101) speaks
-  wire version 3 and this node speaks wire version 2: nodes of different releases do not talk
+  wire version 4 and this node speaks wire version 3: nodes of different releases do not talk
   to each other. Run the same release on every node (a cluster is upgraded all at once).`) and
   writes it to its event log once a minute for that node. It does not connect to that node again
   for 5 seconds; requests for it fail at once meanwhile, with the message and no connection.
@@ -355,7 +355,7 @@ nothing else:
   about nodes of another version, so that neither keeps the other out of the log), and a node
   that reaches it has the connection closed before a version is told. That error names the
   ordinary causes first (`the node closed the connection before it told its wire version (this
-  node speaks wire version 2): it is restarting or has no room for another connection, or it
+  node speaks wire version 3): it is restarting or has no room for another connection, or it
   runs a release from before nodes told theirs`): a node of this release that is restarting or
   full closes the same way. A node that accepts the connection and sends nothing in time is
   said to be busy or frozen, with no word of releases (one from before the version closes at

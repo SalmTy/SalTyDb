@@ -788,7 +788,7 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             })?;
         }
         Op::DeleteGroup { name } => {
-            if crate::security::is_builtin_group(name) {
+            if crate::security::builtin_group_named(model, name).is_some() {
                 return Err(Error::invalid(format!("the built-in group '{name}' cannot be deleted")));
             }
             stage(

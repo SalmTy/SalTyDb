@@ -890,3 +890,113 @@ fn times_to_the_second_and_the_microsecond() {
     assert_eq!(iso_us(1_700_000_000_826_123), "2023-11-14T22:13:20.826123Z");
     assert_eq!(iso_us(7), "1970-01-01T00:00:00.000007Z");
 }
+
+/// The group of the administrators is `ADMIN` at the gate however a
+/// request spells it, as the model finds it: with other case, with
+/// spaces, by an alias of its element. (The gate compared the name as
+/// written, case ignored: a security administrator put itself, or anyone,
+/// into `AD MIN`, which the model found as `ADMIN`.) The engine refuses
+/// to delete a built-in group by any of these names too.
+#[test]
+fn the_administrators_group_is_known_at_the_gate_however_it_is_spelled() {
+    use saltydb_core::dimension::{AttrValue, AttributeKind};
+    use saltydb_core::security::{Principal, GROUPS};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = saltydb_core::DatabaseConfig::in_dir("gate", dir.path());
+    c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let user =
+        |name: &str| Op::CreateUser { name: name.into(), friendly_name: None, password_hash: None, enabled: true };
+    let groups = |user: &str, groups: &[&str]| Op::SetUserGroups {
+        user: user.into(),
+        groups: groups.iter().map(|g| g.to_string()).collect(),
+    };
+    Database::execute(
+        &db,
+        vec![
+            user("sec"),
+            user("kim"),
+            groups("sec", &["SecurityAdmin"]),
+            Op::CreateGroup { name: "Stevedores".into() },
+            Op::AddAttribute { dimension: GROUPS.into(), name: "Nick".into(), kind: AttributeKind::Alias },
+            Op::SetAttribute {
+                dimension: GROUPS.into(),
+                hierarchy: String::new(),
+                element: "ADMIN".into(),
+                attribute: "Nick".into(),
+                value: Some(AttrValue::Text("Bosses".into())),
+            },
+        ],
+    )
+    .unwrap();
+    let model = db.model();
+    let p = Principal::for_user(&model, "sec").unwrap();
+    assert!(!p.admin && p.can_manage_security());
+    for spelled in ["ADMIN", "admin", "AD MIN", "A d m i n", " ADMIN", "Bosses", "bos ses"] {
+        for who in ["sec", "kim"] {
+            let op = groups(who, &["SecurityAdmin", spelled]);
+            assert!(check_ops(&model, &p, std::slice::from_ref(&op)).is_err(), "{who} into '{spelled}'");
+        }
+        let delete = Op::DeleteGroup { name: spelled.into() };
+        assert!(check_ops(&model, &p, std::slice::from_ref(&delete)).is_err(), "'{spelled}' deleted");
+        let e = Database::execute(&db, vec![delete]).unwrap_err().to_string();
+        assert!(e.contains("built-in group"), "'{spelled}': {e}");
+    }
+    // What a security administrator may: groups that are not the administrators'.
+    check_ops(&model, &p, &[groups("kim", &["Stevedores", "Security Admin"])]).unwrap();
+    check_ops(&model, &p, &[Op::DeleteGroup { name: "Steve dores".into() }]).unwrap();
+    // Made a member by any spelling (an administrator's doing), a user is one.
+    Database::execute(&db, vec![groups("kim", &["a d m i n"])]).unwrap();
+    assert!(Principal::for_user(&db.model(), "kim").unwrap().admin);
+    assert!(!Principal::for_user(&db.model(), "sec").unwrap().admin);
+}
+
+/// What needs credentials given lately (`Security.ReauthMinutes`) is
+/// known however an operation spells its cube or dimension, as the model
+/// finds it. (A process's `CubeDestroy(' }ClientGroups')` passed the gate
+/// in a session of old credentials, and deleted the memberships.) The
+/// hierarchies and attributes of the users' and groups' dimensions and
+/// their attribute cubes are guarded as well: an alias of a user is a
+/// name it signs in by.
+#[test]
+fn what_needs_credentials_given_lately_is_known_however_it_is_spelled() {
+    use saltydb_core::dimension::AttributeKind;
+    let rules = |cube: &str| Op::SetRules { cube: cube.into(), rules: None };
+    for cube in [
+        "}ClientGroups",
+        " }ClientGroups",
+        "} Client Groups",
+        "}cubesecurity",
+        "} PickList_Region",
+        " }PickList_Region",
+    ] {
+        assert!(needs_fresh_sign_in(&Op::DeleteCube { name: cube.into() }), "{cube}");
+        assert!(needs_fresh_sign_in(&Op::ClearCube { cube: cube.into() }), "{cube}");
+        assert!(needs_fresh_sign_in(&rules(cube)), "{cube}");
+    }
+    for cube in ["}ElementAttributes_}Clients", "} Element Attributes_} groups"] {
+        assert!(needs_fresh_sign_in(&Op::ClearCube { cube: cube.into() }), "{cube}");
+    }
+    for cube in ["Sales", "}ElementAttributes_Region", "} Element Attributes_Region", " }elementattributes_Region"] {
+        assert!(!needs_fresh_sign_in(&Op::ClearCube { cube: cube.into() }), "{cube}");
+        assert!(!needs_fresh_sign_in(&rules(cube)), "{cube}");
+    }
+    let alias = |dimension: &str| Op::AddAttribute {
+        dimension: dimension.into(),
+        name: "Nick".into(),
+        kind: AttributeKind::Alias,
+    };
+    for dimension in ["}Groups", "} Groups", " }cli ents"] {
+        assert!(needs_fresh_sign_in(&Op::DeleteDimension { name: dimension.into() }), "{dimension}");
+        assert!(needs_fresh_sign_in(&Op::ReleaseElements { dimension: dimension.into() }), "{dimension}");
+        assert!(needs_fresh_sign_in(&alias(dimension)), "{dimension}");
+    }
+    assert!(!needs_fresh_sign_in(&Op::DeleteDimension { name: "Region".into() }));
+    assert!(!needs_fresh_sign_in(&alias("Region")));
+    // A token given up is not guarded, sent as it is or with what its ids meant.
+    let given_up = Op::DeleteApiToken { user: "ana".into(), id: "t".into() };
+    assert!(!needs_fresh_sign_in(&given_up));
+    assert!(!needs_fresh_sign_in(&Op::Addressed { meant: Vec::new(), op: Box::new(given_up) }));
+    let spaced = Op::Addressed { meant: Vec::new(), op: Box::new(Op::ClearCube { cube: " }ClientGroups".into() }) };
+    assert!(needs_fresh_sign_in(&spaced));
+}

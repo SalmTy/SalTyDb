@@ -55,7 +55,7 @@ use serde::de::{DeserializeSeed, Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserializer, Serialize, Serializer};
 
-use crate::ops::cell_frame::{self, scaled, varint_len, zigzag, MAX_SCALE, POW10};
+use crate::ops::cell_frame::{self, put_varint_at as put_varint, scaled, varint_len, zigzag, MAX_SCALE, POW10};
 use crate::ops::CellWrite;
 use crate::value::CellValue;
 
@@ -107,16 +107,6 @@ impl Serialize for Bytes<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(self.0)
     }
-}
-
-fn put_varint(buf: &mut [u8], at: &mut usize, mut v: u64) {
-    while v >= 0x80 {
-        buf[*at] = (v as u8) | 0x80;
-        *at += 1;
-        v >>= 7;
-    }
-    buf[*at] = v as u8;
-    *at += 1;
 }
 
 fn get_varint(buf: &[u8], at: &mut usize) -> Result<u64, &'static str> {

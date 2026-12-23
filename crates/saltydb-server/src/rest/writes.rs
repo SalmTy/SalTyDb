@@ -826,7 +826,7 @@ pub(super) fn patch_ops(
                 if body.get("Enabled").and_then(Value::as_bool) == Some(false) {
                     return Err(Reply::error(400, "67", "Cannot enable or disable an admin or security admin."));
                 }
-                let in_admin = |gs: &[String]| gs.iter().any(|g| g.eq_ignore_ascii_case(saltydb_core::security::ADMIN));
+                let in_admin = |gs: &[String]| gs.iter().any(|g| saltydb_core::security::is_admin_group(model, g));
                 if group_binds(body)?.is_some_and(|gs| !in_admin(&gs)) && in_admin(current) {
                     return Err(Reply::error(
                         400,

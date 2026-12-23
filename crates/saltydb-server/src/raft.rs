@@ -38,7 +38,7 @@ use openraft::type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf,
 use openraft::{BasicNode, EntryPayload};
 use parking_lot::Mutex;
 use saltydb_core::config::SyncMode;
-use saltydb_core::framing::{frame_after, put_frame, read_frame, Frame};
+use saltydb_core::framing::{frame_after, put_frame_with, read_frame, Frame};
 use saltydb_core::fsutil::{rename_over, sync_dir, write_durably};
 use saltydb_core::{Database, Op, ShardWrite};
 
@@ -134,8 +134,22 @@ impl<'de> Deserialize<'de> for Bytes {
 
 /// Most bytes of a command one entry holds.
 pub const PART_BYTES: usize = 512 << 10;
-/// Commands of fewer operations and cells than this are not measured.
+/// Commands of fewer operations and cells than this are not cut.
 const PART_WEIGHT: usize = 2_000;
+/// Most bytes of a command that goes as one entry: what a frame of the
+/// log and of a message between nodes holds, less room for what is
+/// written around the command there.
+pub const ENTRY_BYTES: usize = saltydb_core::framing::MAX_RECORD as usize - (1 << 20);
+
+/// A command that is not cut into pieces (see [`Cmd::into_pieces`]).
+#[derive(Debug)]
+pub enum Whole {
+    /// It goes as one entry, and is given back.
+    Entry(Cmd),
+    /// It is refused: of few operations and cells, and of these bytes,
+    /// more than an entry holds ([`ENTRY_BYTES`]).
+    TooLarge(usize),
+}
 /// How long after its first piece a command's last one may come (by the
 /// times the entries carry).
 const PART_TTL_US: u64 = 3_600_000_000;
@@ -172,8 +186,35 @@ impl Cmd {
         }
     }
 
-    /// The command as pieces of at most `max` bytes each, when it is
-    /// larger than that (`Err`: it goes as one entry, and is given back).
+    /// At least the bytes of a command that is cell writes alone: the
+    /// cubes' names, and a cell's ids and its number or text. `None`: it
+    /// holds another operation, whose bytes only writing it out tells.
+    fn cells_alone(&self) -> Option<usize> {
+        let of = |c: &Change| {
+            c.ops.iter().try_fold(0usize, |sum, op| {
+                let (cube, cells) = op.cell_writes()?;
+                let held = cells.iter().map(|c| {
+                    5 * c.coords.len() + 9 + if let saltydb_core::CellValue::String(s) = &c.value { s.len() } else { 0 }
+                });
+                Some(sum + cube.len() + held.sum::<usize>())
+            })
+        };
+        match self {
+            Cmd::Write(c) => of(c),
+            Cmd::Batch { writes, .. } => writes.iter().try_fold(0usize, |sum, c| Some(sum + of(c)?)),
+            Cmd::Part(_) => None,
+        }
+    }
+
+    /// The command as pieces of at most `max` bytes each, when it is of
+    /// many operations or cells and larger than that. `Err`: it is not
+    /// cut, and goes as one entry or, of few operations and cells and more
+    /// than `entry` bytes, is refused here, where it is proposed. (Such a
+    /// command, a text of more than a gigabyte in one operation, reached
+    /// the log, which refused to append it: an error the consensus
+    /// library stops the group for.) A command of cell writes alone whose
+    /// cells come to less than half of that is not written out to be
+    /// counted; any other of few operations is, once.
     ///
     /// The pieces are written out as they are taken, not all at once: the
     /// command is written out once to count its bytes (how many pieces
@@ -183,20 +224,27 @@ impl Cmd {
     /// while its pieces were proposed one by one.
     // (The command given back as it is, not boxed: it is moved on at once.)
     #[allow(clippy::result_large_err)]
-    pub fn into_pieces(self, max: usize) -> std::result::Result<Pieces, Cmd> {
+    pub fn into_pieces(self, max: usize, entry: usize) -> std::result::Result<Pieces, Whole> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let max = max.max(1);
-        if matches!(self, Cmd::Part(_)) || self.weight() < PART_WEIGHT.min(max) {
-            return Err(self);
+        if matches!(self, Cmd::Part(_)) {
+            return Err(Whole::Entry(self));
+        }
+        let light = self.weight() < PART_WEIGHT.min(max);
+        if light && self.cells_alone().is_some_and(|bytes| bytes < entry / 2) {
+            return Err(Whole::Entry(self));
         }
         let mut counted = CountingWriter::sink();
         if ciborium::into_writer(&self, &mut counted).is_err() {
-            return Err(self);
+            return Err(Whole::Entry(self));
+        }
+        if light {
+            return Err(if counted.n > entry { Whole::TooLarge(counted.n) } else { Whole::Entry(self) });
         }
         let of = counted.n.div_ceil(max);
-        let Ok(of) = u32::try_from(of) else { return Err(self) };
+        let Ok(of) = u32::try_from(of) else { return Err(Whole::TooLarge(counted.n)) };
         if of <= 1 {
-            return Err(self);
+            return Err(Whole::Entry(self));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         let id = now.rotate_left(20)
@@ -267,7 +315,7 @@ impl Cmd {
     /// [`Self::into_pieces`], all of them at once.
     #[cfg(test)]
     pub fn pieces(&self, max: usize) -> Option<Vec<Cmd>> {
-        self.clone().into_pieces(max).ok().map(Iterator::collect)
+        self.clone().into_pieces(max, ENTRY_BYTES).ok().map(Iterator::collect)
     }
 }
 
@@ -690,10 +738,10 @@ fn write_kept(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result
 /// vote, the snapshot's metadata as the consensus library writes them),
 /// in the file `format`. A folder of another version is refused, not
 /// read (see `check_format`). (5: a frame of the log holds its entry's
-/// log id before the entry's payload, and the id is not in the CBOR; an
-/// entry's command is one of a write, a batch of writes or a piece.)
+/// log id before the entry's payload, and the id is not in the CBOR. 6:
+/// an entry's command is one of a write, a batch of writes or a piece.)
 const FORMAT_FILE: &str = "format";
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 
 mod frame;
 use frame::{checked_id, content_at, entry_of, follows, id_bytes, id_of, unreadable, ID_BYTES};
@@ -936,7 +984,7 @@ impl LogStore {
                 return Err(unreadable(&path, pos, &format!("a frame of {n} bytes holds no entry")));
             }
             let id = id_of(&buf);
-            let last = last_log_id.filter(|_| !offsets.is_empty()).map(|l: LogId| (l.index, l.leader_id.term));
+            let last = last_log_id.map(|l: LogId| (l.index, l.leader_id.term));
             follows(last, (id.index, id.leader_id.term)).map_err(|why| unreadable(&path, pos, &why))?;
             offsets.push((id.index, pos, 8 + n));
             last_log_id = Some(id);
@@ -1197,7 +1245,6 @@ impl LogStore {
     fn append_entries(&self, entries: impl IntoIterator<Item = Entry>) -> std::io::Result<()> {
         let mut inner = self.inner.lock();
         let mut buf = Vec::new();
-        let mut payload = Vec::new();
         let mut frames = Vec::new();
         let mut appended = Vec::new();
         let mut last = inner.offsets.last().map(|l| l.0).zip(inner.last_log_id.map(|l| l.leader_id.term));
@@ -1208,10 +1255,12 @@ impl LogStore {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, why)
             })?;
             last = Some((e.log_id.index, e.log_id.leader_id.term));
-            payload.clear();
-            ciborium::into_writer(&e.payload, &mut payload).map_err(io)?;
-            put_frame(&mut buf, &[&id_bytes(&e.log_id), &payload], None)?;
-            frames.push((e.log_id, (ID_BYTES + payload.len()) as u64));
+            // (Written where it goes: the length and the checksum after.)
+            let n = put_frame_with(&mut buf, |buf| {
+                buf.extend_from_slice(&id_bytes(&e.log_id));
+                ciborium::into_writer(&e.payload, buf).map_err(io)
+            })?;
+            frames.push((e.log_id, n as u64));
             appended.push(e);
         }
         inner.file.write_all(&buf)?;
@@ -1770,6 +1819,9 @@ mod staged_tests;
 mod log_tests;
 
 #[cfg(test)]
+mod size_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1849,8 +1901,9 @@ mod tests {
         std::fs::remove_file(dir.path().join(FORMAT_FILE)).unwrap();
         refused(dir.path(), "1");
         assert!(!dir.path().join(FORMAT_FILE).exists(), "a refused folder is not marked");
-        // Another mark: the version before this one's commands, and a later one.
-        for was in [4, FORMAT + 1] {
+        // Another mark: the versions before this one's commands (the last
+        // with the log this one made, frames as they are now), and a later one.
+        for was in [4, 5, FORMAT + 1] {
             std::fs::write(dir.path().join(FORMAT_FILE), format!("{was}\n")).unwrap();
             refused(dir.path(), &was.to_string());
         }
@@ -2320,7 +2373,7 @@ mod tests {
         let cmd = write_cmd(5, ops);
         let mut whole = Vec::new();
         ciborium::into_writer(&cmd, &mut whole).unwrap();
-        let mut pieces = cmd.clone().into_pieces(4_096).expect("larger than a piece");
+        let mut pieces = cmd.clone().into_pieces(4_096, ENTRY_BYTES).expect("larger than a piece");
         let of = pieces.of();
         assert!(of > 50 && of == whole.len().div_ceil(4_096));
         let first = pieces.next().unwrap();
@@ -2336,78 +2389,9 @@ mod tests {
         }
         assert!(seen == of && together == whole);
         // Given up after one: the rest are not written.
-        let mut pieces = cmd.into_pieces(4_096).expect("larger than a piece");
+        let mut pieces = cmd.into_pieces(4_096, ENTRY_BYTES).expect("larger than a piece");
         pieces.next().unwrap();
         drop(pieces);
-    }
-
-    /// A transaction's write sent to the catalog with what its ids meant
-    /// weighs its cells, as the write does by itself: a large one is cut
-    /// into pieces. (It weighed one operation, and went as one entry
-    /// whatever its size.)
-    #[test]
-    fn a_write_sent_with_what_its_ids_meant_weighs_its_cells() {
-        use saltydb_core::{CellValue, CellWrite};
-        let cells: Vec<CellWrite> =
-            (0..5_000).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::String(format!("c{i}")) }).collect();
-        let write = Op::WriteCells { cube: "}ElementAttributes_Wide".into(), cells };
-        let cmd = |op: Op| write_cmd(1, vec![op]);
-        let alone = cmd(write.clone());
-        let addressed = cmd(Op::Addressed { meant: Vec::new(), op: Box::new(write) });
-        assert_eq!(addressed.weight(), alone.weight());
-        assert!(addressed.pieces(4_096).is_some());
-    }
-
-    /// Writes into a sandbox, holds and a shard's prepared writes weigh
-    /// their cells, and a write sent with what its ids meant those too: a
-    /// large one is cut into pieces. (They weighed one operation each, and
-    /// went as one entry whatever their size.)
-    #[test]
-    fn writes_into_sandboxes_holds_and_prepared_writes_weigh_their_cells() {
-        use saltydb_core::ops::{AddressedElement, NamedCells};
-        use saltydb_core::{CellValue, CellWrite, ElementType};
-        const N: u32 = 5_000;
-        let cmd = |op: Op| write_cmd(1, vec![op]);
-        let cells: Vec<CellWrite> =
-            (0..N).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::Number(f64::from(i)) }).collect();
-        let sandbox =
-            Op::SandboxWrite { owner: "ann".into(), name: "S".into(), cube: "Wide".into(), cells: cells.clone() };
-        let holds = Op::SetHolds {
-            user: "ann".into(),
-            cube: "Wide".into(),
-            change: saltydb_core::spread::HoldChange {
-                action: saltydb_core::spread::HoldAction::Hold,
-                cells: cells.iter().map(|c| c.coords.clone()).collect(),
-            },
-        };
-        let prepared = Op::PrepareTx {
-            txid: "t".into(),
-            shard: 0,
-            writes: vec![NamedCells {
-                cube: "Wide".into(),
-                cells: (0..N).map(|i| (vec![format!("e{i}"), "v".into()], CellValue::Number(1.0))).collect(),
-                add: false,
-                meant: Vec::new(),
-                coords: Vec::new(),
-            }],
-        };
-        for (what, op) in [("sandbox", sandbox), ("holds", holds), ("prepared", prepared)] {
-            let c = cmd(op);
-            assert_eq!(c.weight(), 1 + N as usize, "{what}");
-            assert!(c.pieces(4_096).is_some());
-        }
-        let element = |i: u32| AddressedElement {
-            id: i,
-            name: format!("e{i}"),
-            element_type: ElementType::Numeric,
-            hierarchy: None,
-        };
-        let meant = vec![(0..N).map(element).collect(), Vec::new()];
-        let one = vec![CellWrite { coords: vec![0, 0], value: CellValue::Number(1.0) }];
-        let write = Op::SandboxWrite { owner: "ann".into(), name: "S".into(), cube: "Wide".into(), cells: one };
-        let c = cmd(Op::Addressed { meant, op: Box::new(write) });
-        assert_eq!(c.weight(), 2 + N as usize);
-        assert!(c.pieces(4_096).is_some());
     }
 
     /// Reads served from the in-memory tail match the file after appends,

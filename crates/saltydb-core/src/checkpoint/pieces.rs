@@ -57,6 +57,7 @@ use std::sync::Arc;
 use super::Piece;
 use crate::dimension::{AttrValue, DimensionPiece, ElementEntry, ElementId, ElementType};
 use crate::name::{NameKey, Owner};
+use crate::ops::cell_frame::{put_varint as put, varint_len, zigzag};
 use crate::ops::{cell_frame, CellWrite};
 use crate::value::CellValue;
 use crate::{Error, Result};
@@ -78,22 +79,6 @@ const CHILDREN_PLAIN: u8 = 4;
 
 fn bad(what: &str) -> Error {
     Error::Stored(format!("image: a packed piece {what}"))
-}
-
-fn put(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn zigzag(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
-}
-
-fn varint_len(v: u64) -> usize {
-    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
 }
 
 /// Writes ids, each as its difference from the one before it.

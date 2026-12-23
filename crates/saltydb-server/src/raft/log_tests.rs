@@ -773,7 +773,6 @@ fn bytes_after_an_entrys_payload_make_the_frame_no_entry() {
 /// entry, and of several the same bytes are the same index again.)
 #[test]
 fn a_folder_of_the_format_before_is_refused() {
-    assert_eq!(FORMAT, 5);
     let dir = tempfile::tempdir().unwrap();
     let old: Vec<u8> = (1..=3).flat_map(|i| frame(&written(&mixed(1, i)))).collect();
     std::fs::write(dir.path().join(LOG_FILE), &old).unwrap();
@@ -784,22 +783,24 @@ fn a_folder_of_the_format_before_is_refused() {
     assert!(
         text.contains(&dir.path().display().to_string())
             && text.contains("of format 4 ")
-            && text.contains("reads format 5"),
+            && text.contains(&format!("reads format {FORMAT}")),
         "{text}"
     );
     assert!(std::fs::read(dir.path().join(LOG_FILE)).unwrap() == old, "the log is left as it is");
     assert_eq!(std::fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap(), "4\n");
     // The same log under this format's mark: its frames begin alike, so
     // the second is the first's index again.
-    std::fs::write(dir.path().join(FORMAT_FILE), "5\n").unwrap();
-    let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("entries of format 4 were taken as format 5");
+    std::fs::write(dir.path().join(FORMAT_FILE), format!("{FORMAT}\n")).unwrap();
+    let why =
+        LogStore::open(dir.path(), SyncMode::Never).err().expect("entries of format 4 were taken as this format's");
     assert!(why.to_string().contains("follows entry"), "{why}");
     assert!(std::fs::read(dir.path().join(LOG_FILE)).unwrap() == old, "the log is left as it is");
     // One such frame alone has an index, and is no entry: the log's
     // last entry is read where the log is opened.
     for i in 1..=3 {
         std::fs::write(dir.path().join(LOG_FILE), frame(&written(&mixed(1, i)))).unwrap();
-        let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("an entry of format 4 as one of format 5");
+        let why =
+            LogStore::open(dir.path(), SyncMode::Never).err().expect("an entry of format 4 as one of this format");
         assert!(why.to_string().contains("the log's last entry"), "{why}");
         assert!(entry_of(&written(&mixed(1, i))).is_err());
     }

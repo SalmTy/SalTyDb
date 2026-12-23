@@ -157,7 +157,7 @@ pub(crate) mod cell_frame {
         }
     }
 
-    fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
         while v >= 0x80 {
             out.push((v as u8) | 0x80);
             v >>= 7;
@@ -187,7 +187,7 @@ pub(crate) mod cell_frame {
     }
 
     /// Writes a varint at `at` of a buffer sized for it.
-    fn put_varint_at(buf: &mut [u8], at: &mut usize, mut v: u64) {
+    pub(crate) fn put_varint_at(buf: &mut [u8], at: &mut usize, mut v: u64) {
         while v >= 0x80 {
             buf[*at] = (v as u8) | 0x80;
             *at += 1;

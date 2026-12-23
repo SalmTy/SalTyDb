@@ -36,11 +36,11 @@ fn config(me: usize, dir: &Path, peer_ports: &[u16]) -> Config {
         // (One copy of every shard: the two cubes are led by different nodes.)
         replicas: 1,
         snapshot_every_entries: 0,
-        snapshot_after_log_mb: 0,
+        snapshot_after_log_mb: 64,
         log_entries_to_keep: 1000,
         listen: None,
         follower_reads: true,
-        election_timeout_ms: 0,
+        election_timeout_ms: 250,
         allow_unencrypted: false,
         tls: None,
         nodes: (0..IDS.len())
@@ -119,10 +119,15 @@ fn best(runs: usize, mut f: impl FnMut()) -> Duration {
 
 #[test]
 fn what_a_read_and_a_move_across_nodes_cost() {
+    // (In every run of the tests: the nodes' configuration is one a node
+    // starts with.)
+    let dir = tempfile::tempdir().unwrap();
+    for me in 0..IDS.len() {
+        config(me, dir.path(), &[7101, 7102, 7103]).validate().expect("the nodes' configuration");
+    }
     if std::env::var_os("SALTYDB_WIRE_SIZES").is_none() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     let peer_ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
     let nodes: Vec<Node> = (0..3).map(|i| start(&rt, i, dir.path(), &peer_ports)).collect();

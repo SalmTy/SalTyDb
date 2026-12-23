@@ -127,6 +127,31 @@ fn no_function_changes_security_without_the_right() {
     }
 }
 
+/// A client is taken out of the group a process names however the name
+/// is spelled, as the model finds it, and put into one once: the group
+/// was compared as written, case ignored, so `RemoveClientFromGroup` of
+/// `'Ga ng'` left the client in `Gang` and said nothing.
+#[test]
+fn a_clients_group_is_the_one_the_model_finds_by_the_name() {
+    let db = small();
+    let run = |code: &str| {
+        let mut p = prolog(code);
+        p.has_security_access = true;
+        let o = execute_definition(&db.db, &p, &[], &env(db.dir.path())).unwrap();
+        assert_eq!(o.status, Status::CompletedSuccessfully, "{code}: {:?}", lines(&o));
+    };
+    let groups = || saltydb_core::security::Principal::for_user(&db.model(), "eve").map(|p| p.groups);
+    run("AddClient('eve'); AddGroup('Gang'); AddGroup('Crew');");
+    run("AssignClientToGroup('eve', 'ga ng'); AssignClientToGroup('eve', 'Crew');");
+    assert_eq!(groups(), Some(vec!["Gang".to_string(), "Crew".to_string()]));
+    run("AssignClientToGroup('eve', 'G ANG');");
+    assert_eq!(groups(), Some(vec!["Gang".to_string(), "Crew".to_string()]));
+    run("RemoveClientFromGroup('eve', 'Ga ng');");
+    assert_eq!(groups(), Some(vec!["Crew".to_string()]));
+    run("RemoveClientFromGroup('eve', 'Nobody');");
+    assert_eq!(groups(), Some(vec!["Crew".to_string()]));
+}
+
 /// The refusal holds after a commit in the run's middle (the transaction
 /// that goes on is as closed as the one that ended), whatever spelling
 /// the name is given in (names resolve with case and spaces ignored), and

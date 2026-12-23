@@ -155,7 +155,7 @@ pub(super) fn nonce() -> Vec<u8> {
 
 /// A connection whose every read ends by the deadline: each waits only
 /// as long as is left, and none begins once it has passed.
-struct ByDeadline<'a>(&'a mut Wire, Instant);
+pub(super) struct ByDeadline<'a>(pub(super) &'a mut Wire, pub(super) Instant);
 
 impl Read for ByDeadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -209,6 +209,11 @@ impl Hello {
             Hello::Error(_) => "Error",
         }
     }
+}
+
+/// Writes one message of a handshake.
+pub(super) fn write_hello(s: &mut Wire, msg: &Hello) -> Result<()> {
+    write_frame(s, msg, WHOLE_FRAME)
 }
 
 /// One message of a handshake, read with `read`. The error outside:
@@ -274,7 +279,7 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
         return false;
     }
     let refuse = |s: &mut Wire| {
-        let _ = write_msg(s, &Msg::Error(Error::Config("peer authentication failed".into())));
+        let _ = write_hello(s, &Hello::Error(Refusal::Config("peer authentication failed".into())));
         false
     };
     let member = |node: &str| cluster.config.node(node).is_some() || cluster.membership.read().id_of(node).is_some();
@@ -284,7 +289,7 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
         Ok(Ok(Hello::Greet { node, nonce: theirs })) if member(&node) && theirs.len() == 32 && s.names(&node) => {
             let ours = nonce();
             let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours).as_ref().to_vec();
-            if write_msg(s, &Msg::Prove { nonce: ours.clone(), mac }).is_err() {
+            if write_hello(s, &Hello::Prove { nonce: ours.clone(), mac }).is_err() {
                 return false;
             }
             match read_hello_by(s, deadline) {
@@ -294,7 +299,7 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
                     if let Some(peer) = cluster.peers.read().get(&node) {
                         peer.wire.clear();
                     }
-                    write_msg(s, &Msg::Ok).is_ok()
+                    write_hello(s, &Hello::Ok).is_ok()
                 }
                 Ok(_) => refuse(s),
                 Err(_) => false,
@@ -324,7 +329,7 @@ pub(super) fn introduce_as(s: &mut Wire, config: &ClusterConfig, version: u32) -
     };
     let ours = nonce();
     s.write_all(&opening(version)).map_err(|e| Silent(io_err(e)))?;
-    write_msg(s, &Msg::Greet { node: config.node_id.clone(), nonce: ours.clone() }).map_err(Silent)?;
+    write_hello(s, &Hello::Greet { node: config.node_id.clone(), nonce: ours.clone() }).map_err(Silent)?;
     let mut told = [0u8; 8];
     s.read_exact(&mut told).map_err(|e| Silent(io_err(untold(version, &e))))?;
     match version_of(&told) {
@@ -344,7 +349,7 @@ pub(super) fn introduce_as(s: &mut Wire, config: &ClusterConfig, version: u32) -
         other => return Err(refused(other)),
     };
     let mac = proof(&config.secret, CLIENT_ROLE, &config.node_id, &theirs, &ours).as_ref().to_vec();
-    write_msg(s, &Msg::Proof { mac }).map_err(Silent)?;
+    write_hello(s, &Hello::Proof { mac }).map_err(Silent)?;
     match answer(s)? {
         Hello::Ok => Ok(()),
         other => Err(refused(other)),

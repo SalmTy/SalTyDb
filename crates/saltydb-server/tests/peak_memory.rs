@@ -708,7 +708,8 @@ fn a_large_commands_pieces_are_held_a_few_at_a_time() {
         ciborium::into_writer(&make(), &mut encoded).unwrap();
         let encoded = encoded.len();
         let ((of, bytes), peak) = least_peak(|| {
-            let pieces = make().into_pieces(PART_BYTES).expect("larger than a piece");
+            let pieces =
+                make().into_pieces(PART_BYTES, saltydb_server::raft::ENTRY_BYTES).expect("larger than a piece");
             let of = pieces.of();
             let bytes: usize = pieces
                 .map(|p| match p {

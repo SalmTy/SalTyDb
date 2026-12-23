@@ -56,22 +56,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Msg {
-    /// The handshake: the connecting node names itself and sends a nonce;
-    /// the node it reaches answers `Prove`, the connecting node `Proof`,
-    /// and the secret itself never travels (security M3).
-    Greet {
-        node: String,
-        nonce: Vec<u8>,
-    },
-    /// The reached node's nonce, and its proof that it knows the secret.
-    Prove {
-        nonce: Vec<u8>,
-        mac: Vec<u8>,
-    },
-    /// The connecting node's proof that it knows the secret.
-    Proof {
-        mac: Vec<u8>,
-    },
     Ok,
     Append {
         db: String,
@@ -450,9 +434,16 @@ const BATCH_CELLS: usize = 100_000;
 /// command too large for one entry goes as pieces, an entry each (see
 /// `raft::Part`): it is applied with the last, whose answer is its own.
 async fn propose(raft: Raft, cmd: Cmd) -> Proposed {
-    let mut pieces = match cmd.into_pieces(crate::raft::PART_BYTES) {
+    use crate::raft::{Whole, ENTRY_BYTES, PART_BYTES};
+    let mut pieces = match cmd.into_pieces(PART_BYTES, ENTRY_BYTES) {
         Ok(pieces) => pieces,
-        Err(cmd) => return propose_entry(&raft, cmd, WRITE_TIMEOUT).await,
+        Err(Whole::Entry(cmd)) => return propose_entry(&raft, cmd, WRITE_TIMEOUT).await,
+        // (Not proposed: the log takes no entry of that size.)
+        Err(Whole::TooLarge(bytes)) => {
+            return Proposed::Failed(format!(
+                "the change is {bytes} bytes written out, more than the {ENTRY_BYTES} one entry of the consensus log holds: make it as several changes"
+            ))
+        }
     };
     let of = pieces.of();
     let mut outcome = Proposed::Failed("a command of no pieces".into());
@@ -994,7 +985,7 @@ impl Cluster {
         // (A node of another wire version is not asked again at once, and
         // one whose version is not known is asked by one request at a
         // time: the others made meanwhile get what that one found.)
-        let turn = peer.wire.turn(Instant::now)?;
+        let turn = peer.wire.turn()?;
         let reached = self.reach(peer);
         if let (Some(turn), Err(e)) = (&turn, &reached) {
             turn.failed(e);

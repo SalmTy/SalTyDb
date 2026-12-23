@@ -430,11 +430,17 @@ pub(crate) fn sign_in_again_reply(message: String) -> Reply {
     r
 }
 
-/// The changes `Security.ReauthMinutes` guards: users, groups and their
-/// memberships (the elements of `}Clients` and `}Groups` included),
-/// application tokens made, and the cells of the control cubes (rights,
-/// memberships, client properties), the attribute cubes excepted.
+/// The changes `Security.ReauthMinutes` guards: what changes who may do
+/// what (`security::touches_security`: users, groups and their
+/// memberships, the elements, hierarchies and attributes of `}Clients`
+/// and `}Groups`, the security cubes), a token given up excepted, and
+/// the cells and rules of every other control cube, the attribute cubes
+/// excepted. Names are compared as the model finds them (case and spaces
+/// ignored): an operation names its cube or dimension as its writer
+/// spelled it.
 pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
+    use saltydb_core::cube::ATTRIBUTES_PREFIX;
+    use saltydb_core::name::with_key;
     match op {
         Op::CreateUser { .. }
         | Op::UpdateUser { .. }
@@ -451,22 +457,19 @@ pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
         | Op::SetRules { cube, .. }
         // (Deleted, a control cube's rights and memberships go as a clear
         // takes them.)
-        | Op::DeleteCube { name: cube } => cube.starts_with('}') && !cube.starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX),
+        | Op::DeleteCube { name: cube }
+            if with_key(cube, |k| k.starts_with('}') && !with_key(ATTRIBUTES_PREFIX, |p| k.starts_with(p))) =>
+        {
+            true
+        }
+        // (Given up, not made.)
+        Op::DeleteApiToken { .. } => false,
+        Op::Addressed { op, .. } => needs_fresh_sign_in(op),
         // (The elements of `}Clients` and `}Groups` are the users and the
         // groups: one deleted takes the user's or the group's memberships
-        // with it, as `DeleteGroup` does.)
-        Op::DeleteDimension { name: dimension }
-        | Op::DeleteHierarchy { dimension, .. }
-        | Op::AddElement { dimension, .. }
-        | Op::DeleteElement { dimension, .. }
-        | Op::DetachElement { dimension, .. }
-        | Op::ReleaseElements { dimension }
-        | Op::ReplaceHierarchy { dimension, .. } => {
-            use saltydb_core::security::{CLIENTS, GROUPS};
-            [CLIENTS, GROUPS].iter().any(|d| d.eq_ignore_ascii_case(dimension))
-        }
-        Op::Addressed { op, .. } => needs_fresh_sign_in(op),
-        _ => false,
+        // with it, as `DeleteGroup` does; an alias of a user is a name it
+        // signs in by.)
+        op => saltydb_core::security::touches_security(op),
     }
 }
 
@@ -501,7 +504,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     // they are when it acts as another user: who is one, an administrator's
     // password, tokens and account are an administrator's to change. (A
     // security administrator made itself one otherwise.)
-    use saltydb_core::security::{Principal, ADMIN};
+    use saltydb_core::security::{is_admin_group, Principal};
     let is_admin = |user: &str| Principal::for_user(model, user).is_some_and(|u| u.admin);
     let admins_only = || Error::denied(Denial::NoAdmin);
     // A publish: as the writes and the discard it needs rights for.
@@ -709,9 +712,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     // (The configured administrator is one as it is made.)
                     Op::CreateUser { name, .. } => model.is_admin_user(name),
                     Op::SetUserGroups { user, groups } => {
-                        is_admin(user) || groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN))
+                        is_admin(user) || groups.iter().any(|g| is_admin_group(model, g))
                     }
-                    Op::DeleteGroup { name } => name.eq_ignore_ascii_case(ADMIN),
+                    Op::DeleteGroup { name } => is_admin_group(model, name),
                     _ => false,
                 };
                 if reaches_admins {

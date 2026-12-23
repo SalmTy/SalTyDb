@@ -161,6 +161,25 @@ pub fn is_builtin_group(name: &str) -> bool {
     DEFAULT_GROUPS.iter().any(|g| crate::name::names_equal(g, name))
 }
 
+/// The built-in group a name means in a model, if it means one: by the
+/// name itself, or as the model finds the element of `}Groups` (an alias
+/// of it too). A group is named in a request as its writer spells it,
+/// and found by the model whatever the case and the spaces: what decides
+/// on the name decides as the model finds it.
+pub fn builtin_group_named(model: &Model, name: &str) -> Option<&'static str> {
+    let own = |n: &str| DEFAULT_GROUPS.iter().copied().find(|g| crate::name::names_equal(g, n));
+    own(name).or_else(|| {
+        let groups = model.dimension(GROUPS).ok()?;
+        own(groups.element_name(groups.lookup_default(name)?))
+    })
+}
+
+/// Whether a name means the group `ADMIN` in a model (see
+/// [`builtin_group_named`]).
+pub fn is_admin_group(model: &Model, name: &str) -> bool {
+    builtin_group_named(model, name) == Some(ADMIN)
+}
+
 /// Whether a control cube holds the security model: memberships, users'
 /// properties, and the rights of groups on objects, elements and cells
 /// (compared as names are: case and spaces ignored).
@@ -470,7 +489,7 @@ impl Principal {
         // The configured administrator is one whatever its groups, as the
         // reference server's built-in `Admin` is outside `ADMIN` (a
         // writer of `}ClientGroups` may empty `ADMIN`).
-        let admin = groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN)) || model.is_admin_user(&name);
+        let admin = groups.iter().any(|g| crate::name::names_equal(g, ADMIN)) || model.is_admin_user(&name);
         Some(Principal::new(name, groups, admin))
     }
 

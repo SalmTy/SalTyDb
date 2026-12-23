@@ -189,7 +189,6 @@ fn unframed(frame: &[u8]) -> Result<Msg> {
 #[test]
 fn the_cells_of_messages_go_as_columns_and_lists_are_refused() {
     use saltydb_core::CellWrite;
-    assert_eq!(WIRE_VERSION, 2, "the wire version of cells as columns");
     let number = |i: usize| match i % 7 {
         0 => 0.0,
         1 => -0.0,
@@ -583,9 +582,9 @@ fn the_secret_is_proven_not_sent() {
         s.read_exact(&mut told).unwrap();
         assert_eq!(version_of(&told), Some(WIRE_VERSION));
         s.write_all(&opening(WIRE_VERSION)).unwrap();
-        let greet = read_msg(&mut s).unwrap();
+        let greet = read_hello(&mut s).unwrap().unwrap();
         heard.push(format!("{greet:?}"));
-        write_msg(&mut s, &Msg::Prove { nonce: vec![7; 32], mac: vec![0; 32] }).unwrap();
+        write_hello(&mut s, &Hello::Prove { nonce: vec![7; 32], mac: vec![0; 32] }).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         let mut rest = Vec::new();
         let _ = s.read_to_end(&mut rest);
@@ -1112,7 +1111,7 @@ fn the_opening_of_a_connection_is_a_mark_and_the_version() {
     }
     assert!(u32::from_le_bytes(*b"SDBW") as usize > MAX_FRAME, "an earlier release refuses it as a frame");
     let mut frame = Vec::new();
-    write_frame(&mut frame, &Msg::Greet { node: "b".into(), nonce: vec![0; 32] }, usize::MAX).unwrap();
+    write_frame(&mut frame, &Hello::Greet { node: "b".into(), nonce: vec![0; 32] }, usize::MAX).unwrap();
     assert_eq!(version_of(frame[..8].try_into().unwrap()), None, "a frame is no opening");
     assert_eq!(version_of(b"sDBW\x01\0\0\0"), None);
     // (Every byte of the mark counts.)
@@ -1169,7 +1168,7 @@ fn a_node_that_tells_no_wire_version_is_refused() {
     let old = std::thread::spawn(move || {
         let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        write_msg(&mut s, &Msg::Greet { node: "b".into(), nonce: vec![1; 32] }).unwrap();
+        write_hello(&mut s, &Hello::Greet { node: "b".into(), nonce: vec![1; 32] }).unwrap();
         let mut answer = Vec::new();
         let _ = s.read_to_end(&mut answer);
         answer
@@ -1536,7 +1535,7 @@ fn a_node_of_another_wire_version_is_told_the_version_every_time() {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut sent = opening(WIRE_VERSION).to_vec();
-    write_frame(&mut sent, &Msg::Greet { node: "b".into(), nonce: vec![1; 32] }, usize::MAX).unwrap();
+    write_frame(&mut sent, &Hello::Greet { node: "b".into(), nonce: vec![1; 32] }, usize::MAX).unwrap();
     s.write_all(&sent).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let mut told = [0u8; 8];
@@ -1641,7 +1640,7 @@ fn a_node_of_this_wire_version_is_connected_to_by_many_at_once() {
     for made in connected_at_once(&a, 8) {
         made.unwrap();
     }
-    assert!(peer.wire.open() && peer.wire.turn(Instant::now).unwrap().is_none());
+    assert!(peer.wire.open() && peer.wire.turn().unwrap().is_none());
     assert_eq!(b.reached(), 8);
     // Known: four at once (one after another, none would be answered).
     gate.store(true, Ordering::Release);
@@ -1677,14 +1676,14 @@ fn a_node_that_could_not_be_reached_is_asked_its_wire_version_again_by_one() {
     assert!(a.connect(&peer).is_ok() && peer.wire.open());
     b.closes.store(true, Ordering::Release);
     assert!(a.connect(&peer).is_err());
-    assert!(!peer.wire.open() && peer.wire.turn(Instant::now).unwrap().is_some());
+    assert!(!peer.wire.open() && peer.wire.turn().unwrap().is_some());
     // Nor when nothing listens at its address.
     b.closes.store(false, Ordering::Release);
     assert!(a.connect(&peer).is_ok() && peer.wire.open());
     b.stop();
     let e = a.connect(&peer).map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("unreachable"), "{e}");
-    assert!(!peer.wire.open() && peer.wire.turn(Instant::now).unwrap().is_some());
+    assert!(!peer.wire.open() && peer.wire.turn().unwrap().is_some());
     // (A refusal noted is kept through it.)
     let refused = Refused::default();
     refused.refuse(Instant::now(), "b", "10.0.0.2:7101", 3, 2);
@@ -1703,7 +1702,7 @@ fn answering(reply: Vec<u8>) -> std::result::Result<(), Introduced> {
         let mut told = [0u8; 8];
         s.read_exact(&mut told).unwrap();
         s.write_all(&opening(WIRE_VERSION)).unwrap();
-        assert_eq!(read_msg(&mut s).unwrap().kind(), "Greet");
+        assert_eq!(read_hello(&mut s).unwrap().unwrap().kind(), "Greet");
         let _ = s.write_all(&reply);
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _ = s.read_to_end(&mut Vec::new());
@@ -1727,13 +1726,7 @@ fn answering(reply: Vec<u8>) -> std::result::Result<(), Introduced> {
 fn a_handshake_reads_its_own_messages_and_no_other() {
     // The handshake's messages are read as they are written.
     let hello = |msg: &Msg| ciborium::from_reader::<Hello, _>(&framed(msg)[4..]);
-    for msg in [
-        Msg::Greet { node: "b".into(), nonce: vec![7; 32] },
-        Msg::Prove { nonce: vec![8; 32], mac: vec![9; 32] },
-        Msg::Proof { mac: vec![1; 32] },
-        Msg::Ok,
-        Msg::Error(Error::Config("refused".into())),
-    ] {
+    for msg in [Msg::Ok, Msg::Error(Error::Config("refused".into()))] {
         let read = hello(&msg).unwrap_or_else(|e| panic!("{}: {e}", msg.kind()));
         assert_eq!(framed(&read), framed(&msg), "{}", msg.kind());
         assert_eq!(read.kind(), msg.kind());
@@ -1788,7 +1781,7 @@ fn a_handshake_reads_its_own_messages_and_no_other() {
     most.resize(4 + MAX_HELLO, 0);
     assert!(refused(most).contains("no message of a handshake"));
     // A message of the handshake out of its turn: named, and no more.
-    let e = refused(framed(&Msg::Greet { node: "x".repeat(50_000), nonce: vec![7; 32] }));
+    let e = refused(framed(&Hello::Greet { node: "x".repeat(50_000), nonce: vec![7; 32] }));
     assert!(e.contains("unexpected handshake reply Greet") && e.len() < 300, "{} bytes: {:.300}", e.len(), e);
     // An error in place of an answer: the one a handshake is refused
     // with is told, and any other is no message of a handshake.
