@@ -996,3 +996,392 @@ impl Cut {
 pub fn way(s: &stats::Stats) -> (u64, u64, u64) {
     (s.kernel_series_firsts, s.kernel_series_uneven, s.kernel_series_splits)
 }
+
+/// The thread counts every shape is read on.
+pub const THREADS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 12];
+
+/// Names as owned strings.
+pub fn names(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|p| p.to_string()).collect()
+}
+
+/// A database a test builds freely: dimensions, roll-ups with weights,
+/// cubes, rules and stored cells, read together or one cell at a time.
+/// What its cells must hold is worked out by the test, in a plain loop
+/// over what it stored.
+pub struct Lab {
+    pub db: std::sync::Arc<Database>,
+    _dir: tempfile::TempDir,
+    /// Other cubes and their rules, set anew whenever `every_way` sets
+    /// those of the cube it reads.
+    pub also: Mutex<Vec<(String, String)>>,
+}
+
+impl Default for Lab {
+    fn default() -> Lab {
+        Lab::new()
+    }
+}
+
+impl Lab {
+    pub fn new() -> Lab {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DatabaseConfig::in_dir("Shapes", dir.path());
+        cfg.storage.sync_mode = SyncMode::Never;
+        Lab { db: Database::open(cfg).unwrap(), _dir: dir, also: Default::default() }
+    }
+
+    pub fn run(&self, ops: Vec<Op>) {
+        self.db.execute(ops).unwrap();
+    }
+
+    /// A dimension of numeric leaves `tag0..`, in that order.
+    pub fn dim(&self, name: &str, tag: &str, n: usize) {
+        let mut ops = vec![Op::CreateDimension { name: name.into() }];
+        ops.extend((0..n).map(|k| Self::add(name, &format!("{tag}{k}"), ElementType::Numeric)));
+        self.run(ops);
+    }
+
+    /// A dimension of the leaves named, of one type.
+    pub fn dim_of(&self, name: &str, leaves: &[&str], etype: ElementType) {
+        let mut ops = vec![Op::CreateDimension { name: name.into() }];
+        ops.extend(leaves.iter().map(|l| Self::add(name, l, etype)));
+        self.run(ops);
+    }
+
+    fn add(dim: &str, name: &str, etype: ElementType) -> Op {
+        Op::AddElement { dimension: dim.into(), hierarchy: String::new(), name: name.into(), element_type: etype }
+    }
+
+    pub fn element(&self, dim: &str, name: &str, etype: ElementType) {
+        self.run(vec![Self::add(dim, name, etype)]);
+    }
+
+    /// A consolidation (made here) over children with their weights.
+    pub fn rollup(&self, dim: &str, parent: &str, children: &[(String, f64)]) {
+        let mut ops = vec![Self::add(dim, parent, ElementType::Consolidated)];
+        ops.extend(children.iter().map(|(c, w)| Op::AddEdge {
+            dimension: dim.into(),
+            hierarchy: String::new(),
+            parent: parent.into(),
+            child: c.clone(),
+            weight: *w,
+        }));
+        self.run(ops);
+    }
+
+    /// The consolidation `All <dim>` over the leaves `tag0..` at weight 1.
+    pub fn all(&self, dim: &str, tag: &str, n: usize) {
+        let children: Vec<(String, f64)> = (0..n).map(|k| (format!("{tag}{k}"), 1.0)).collect();
+        self.rollup(dim, &format!("All {dim}"), &children);
+    }
+
+    pub fn cube(&self, name: &str, dims: &[&str]) {
+        self.run(vec![Op::CreateCube { name: name.into(), dimensions: names(dims) }]);
+    }
+
+    /// The cube's rules set anew: nothing an earlier read worked out is kept.
+    pub fn rules(&self, cube: &str, text: &str) {
+        for (other, rules) in self.also.lock().unwrap().iter() {
+            self.run(vec![Op::SetRules { cube: other.clone(), rules: None }]);
+            self.run(vec![Op::SetRules { cube: other.clone(), rules: Some(rules.clone()) }]);
+        }
+        self.run(vec![Op::SetRules { cube: cube.into(), rules: None }]);
+        self.run(vec![Op::SetRules { cube: cube.into(), rules: Some(text.into()) }]);
+    }
+
+    pub fn coords(&self, cube: &str, cell: &[String]) -> Vec<u32> {
+        let model = self.db.model();
+        let specs: Vec<ElementSpec> = cell.iter().map(ElementSpec::new).collect();
+        model.resolve(model.cube(cube).unwrap(), &specs).unwrap()
+    }
+
+    pub fn cell_write(&self, cube: &str, cell: &[String], value: impl Into<CellValue>) -> CellWrite {
+        CellWrite { coords: self.coords(cube, cell), value: value.into() }
+    }
+
+    /// Stores numbers, in the order given.
+    pub fn write(&self, cube: &str, cells: &[(Vec<String>, f64)]) {
+        let cells = cells.iter().map(|(c, v)| self.cell_write(cube, c, *v)).collect();
+        self.run(vec![Op::WriteCells { cube: cube.into(), cells }]);
+    }
+
+    /// Cells read together, as a query reads them; the error's text if the
+    /// read is refused.
+    pub fn try_read(&self, cube: &str, cells: &[Vec<String>]) -> Result<Vec<f64>, String> {
+        let coords: Vec<Vec<u32>> = cells.iter().map(|c| self.coords(cube, c)).collect();
+        let refs: Vec<&[u32]> = coords.iter().map(Vec::as_slice).collect();
+        let model = self.db.model();
+        let values = model.read_many(model.cube(cube).unwrap(), &refs).map_err(|e| e.to_string())?;
+        Ok(values.into_iter().map(number).collect())
+    }
+
+    pub fn read(&self, cube: &str, cells: &[Vec<String>]) -> Vec<f64> {
+        self.try_read(cube, cells).unwrap_or_else(|e| panic!("{cells:?}: {e}"))
+    }
+
+    /// A cell read alone.
+    pub fn try_one(&self, cube: &str, cell: &[String]) -> Result<f64, String> {
+        let specs: Vec<ElementSpec> = cell.iter().map(ElementSpec::new).collect();
+        self.db.read_cell(cube, &specs).map(number).map_err(|e| e.to_string())
+    }
+
+    pub fn one(&self, cube: &str, cell: &[String]) -> f64 {
+        self.try_one(cube, cell).unwrap_or_else(|e| panic!("{cell:?}: {e}"))
+    }
+
+    /// `cells` read together on each of `THREADS`, the rules set anew before
+    /// each read, and once more each cell alone: every one must be what
+    /// `want` says, bit for bit (a NaN where it says one: an error cell).
+    /// Gives what each read together counted.
+    pub fn every_way(
+        &self,
+        cube: &str,
+        rules: &str,
+        cells: &[Vec<String>],
+        want: &[f64],
+        what: &str,
+    ) -> Vec<(usize, stats::Stats)> {
+        self.every_way_on(&THREADS, cube, rules, cells, want, what)
+    }
+
+    /// `every_way` on the thread counts given.
+    pub fn every_way_on(
+        &self,
+        on: &[usize],
+        cube: &str,
+        rules: &str,
+        cells: &[Vec<String>],
+        want: &[f64],
+        what: &str,
+    ) -> Vec<(usize, stats::Stats)> {
+        let counted = self.together_on(on, cube, rules, cells, want, what);
+        let _threads = tuning::hold(&tuning::KERNEL_THREADS, *on.last().expect("a thread count"));
+        self.rules(cube, rules);
+        for (cell, want) in cells.iter().zip(want) {
+            let got = self.try_one(cube, cell).unwrap_or_else(|e| panic!("{what}, alone {cell:?}: {e}"));
+            assert!(same(got, *want), "{what}, alone: {cell:?} is {got}, not {want}");
+        }
+        counted
+    }
+
+    /// `cells` read together on each of the thread counts given, the rules
+    /// set anew before each read. What each read counted (shown with
+    /// `SHAPES_SHOW` set: how the leaves went).
+    pub fn together_on(
+        &self,
+        on: &[usize],
+        cube: &str,
+        rules: &str,
+        cells: &[Vec<String>],
+        want: &[f64],
+        what: &str,
+    ) -> Vec<(usize, stats::Stats)> {
+        assert_eq!(cells.len(), want.len(), "{what}");
+        let mut counted = Vec::new();
+        for &threads in on {
+            let _threads = tuning::hold(&tuning::KERNEL_THREADS, threads);
+            self.rules(cube, rules);
+            stats::take();
+            let got = self.try_read(cube, cells).unwrap_or_else(|e| panic!("{what}, {threads} threads: {e}"));
+            counted.push((threads, stats::take()));
+            if std::env::var_os("SHAPES_SHOW").is_some() {
+                let s = &counted[counted.len() - 1].1;
+                println!("{what}, {threads} threads: {:?}, {} handed on", way(s), s.kernel_series_handed);
+            }
+            for ((cell, got), want) in cells.iter().zip(&got).zip(want) {
+                assert!(same(*got, *want), "{what}, {threads} threads together: {cell:?} is {got}, not {want}");
+            }
+        }
+        counted
+    }
+
+    /// Leaves read one at a time, each from rules set anew (nothing an
+    /// earlier read worked out helps the next), against `want`.
+    pub fn alone(&self, cube: &str, rules: &str, cells: &[Vec<String>], want: &[f64], what: &str) {
+        for (cell, want) in cells.iter().zip(want) {
+            self.rules(cube, rules);
+            let got = self.try_one(cube, cell).unwrap_or_else(|e| panic!("{what}, alone {cell:?}: {e}"));
+            assert!(same(got, *want), "{what}, alone from nothing: {cell:?} is {got}, not {want}");
+        }
+    }
+}
+
+/// The same number, or both an error cell (NaN).
+pub fn same(a: f64, b: f64) -> bool {
+    a == b || a.is_nan() && b.is_nan()
+}
+
+/// How often the leaves went each way over the reads `every_way` counted:
+/// first slots tried, passes of even chunks, splits by series, and the
+/// chained cells the chunks handed on.
+pub fn ways(counted: &[(usize, stats::Stats)]) -> (u64, u64, u64, u64) {
+    counted.iter().fold((0, 0, 0, 0), |a, (_, s)| {
+        (
+            a.0 + s.kernel_series_firsts,
+            a.1 + s.kernel_series_uneven,
+            a.2 + s.kernel_series_splits,
+            a.3 + s.kernel_series_handed,
+        )
+    })
+}
+
+/// The measures of `Bal`: the first six of `MEASURES`, and three more for
+/// the tests that chain more than one balance.
+pub const BAL_MEASURES: [&str; 9] = ["Opening", "Flow", "Closing", "Alt", "Side", "Flag", "Second", "Third", "Rate"];
+
+/// A cube `Bal` of items `i0..`, periods `p0..` and `BAL_MEASURES`, in any
+/// order, with `All Item` and `All Period`, the flows and the balances it
+/// stores kept here as plain numbers for the tests' own sums. A balance
+/// stored at an item's period (`Flag` 1 there and the balance in `Alt`) is
+/// where `classic` starts the chain again.
+pub struct Bal {
+    pub lab: Lab,
+    pub order: Vec<&'static str>,
+    pub items: usize,
+    pub periods: usize,
+    /// By item, then period; 0 where none is stored.
+    pub flows: Vec<Vec<f64>>,
+    pub cuts: Vec<Vec<Option<f64>>>,
+}
+
+impl Bal {
+    pub fn new(order: &[&'static str], items: usize, periods: usize) -> Bal {
+        let lab = Lab::new();
+        for d in order {
+            match *d {
+                "Item" => {
+                    lab.dim("Item", "i", items);
+                    lab.all("Item", "i", items);
+                }
+                "Period" => {
+                    lab.dim("Period", "p", periods);
+                    lab.all("Period", "p", periods);
+                }
+                "Measure" => lab.dim_of("Measure", &BAL_MEASURES, ElementType::Numeric),
+                other => panic!("no dimension {other}"),
+            }
+        }
+        lab.cube("Bal", order);
+        Bal {
+            lab,
+            order: order.to_vec(),
+            items,
+            periods,
+            flows: vec![vec![0.0; periods]; items],
+            cuts: vec![vec![None; periods]; items],
+        }
+    }
+
+    /// The names of a cell, in the cube's order (a cube without items takes
+    /// none).
+    pub fn cell(&self, item: &str, period: &str, measure: &str) -> Vec<String> {
+        self.order
+            .iter()
+            .map(|d| match *d {
+                "Item" => item.to_string(),
+                "Period" => period.to_string(),
+                _ => measure.to_string(),
+            })
+            .collect()
+    }
+
+    pub fn leaf(&self, i: usize, p: usize, measure: &str) -> Vec<String> {
+        self.cell(&format!("i{i}"), &format!("p{p}"), measure)
+    }
+
+    /// The grand total of a measure.
+    pub fn total(&self, measure: &str) -> Vec<String> {
+        self.cell("All Item", "All Period", measure)
+    }
+
+    /// A `DB('Bal', ...)` with the arguments given, in the cube's order.
+    pub fn db(&self, item: &str, period: &str, measure: &str) -> String {
+        format!("DB('Bal', {})", self.cell(item, period, measure).join(", "))
+    }
+
+    /// The period `back` before the cell's, as the rules write it.
+    pub fn before(back: usize) -> String {
+        format!("DIMNM('Period', DIMIX('Period', !Period) - {back})")
+    }
+
+    /// The same cell's measure `back` periods before.
+    pub fn prev(&self, measure: &str, back: usize) -> String {
+        self.db("!Item", &Self::before(back), &format!("'{measure}'"))
+    }
+
+    /// Stores a flow at every leaf where `f` gives one other than 0.
+    pub fn flow(&mut self, f: impl Fn(usize, usize) -> f64) {
+        let mut cells = Vec::new();
+        for i in 0..self.items {
+            for p in 0..self.periods {
+                let v = f(i, p);
+                self.flows[i][p] = v;
+                if v != 0.0 {
+                    cells.push((self.leaf(i, p, "Flow"), v));
+                }
+            }
+        }
+        self.lab.write("Bal", &cells);
+    }
+
+    /// Stores a balance wherever `f` gives one.
+    pub fn cut(&mut self, f: impl Fn(usize, usize) -> Option<f64>) {
+        let mut cells = Vec::new();
+        for i in 0..self.items {
+            for p in 0..self.periods {
+                if let Some(b) = f(i, p) {
+                    self.cuts[i][p] = Some(b);
+                    cells.push((self.leaf(i, p, "Flag"), 1.0));
+                    cells.push((self.leaf(i, p, "Alt"), b));
+                }
+            }
+        }
+        self.lab.write("Bal", &cells);
+    }
+
+    /// Opening is the stored balance where there is one, else the closing
+    /// `step` periods before (0 in the first `step`); closing adds the flow.
+    /// `area`: what the two statements name besides their measure (`"{'i0',
+    /// 'i1'}, "`, or nothing).
+    pub fn classic(&self, step: usize, area: &str) -> String {
+        format!(
+            "[{area}'Opening'] = N: IF(['Flag'] > 0, ['Alt'], IF(DIMIX('Period', !Period) <= {step}, 0, {}));\n\
+             [{area}'Closing'] = N: ['Opening'] + ['Flow'];\n",
+            self.prev("Closing", step)
+        )
+    }
+
+    /// What `classic` must give for every opening and every closing, in a
+    /// plain loop: by item, then period.
+    pub fn balances(&self, step: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        let mut opening = vec![vec![0.0; self.periods]; self.items];
+        let mut closing = opening.clone();
+        for i in 0..self.items {
+            for p in 0..self.periods {
+                opening[i][p] = match self.cuts[i][p] {
+                    Some(b) => b,
+                    None if p < step => 0.0,
+                    None => closing[i][p - step],
+                };
+                closing[i][p] = opening[i][p] + self.flows[i][p];
+            }
+        }
+        (opening, closing)
+    }
+
+    pub fn closings(&self, step: usize) -> Vec<Vec<f64>> {
+        self.balances(step).1
+    }
+}
+
+/// A flow for item `i` at period `p`: a small multiple of a quarter, some
+/// of them negative, the same every run.
+pub fn quarter(i: usize, p: usize) -> f64 {
+    (mix((i as u64) << 32 | p as u64) % 17) as f64 * 0.25 - 1.5
+}
+
+/// The sum of every number of a table.
+pub fn sum_all(table: &[Vec<f64>]) -> f64 {
+    table.iter().flatten().sum()
+}

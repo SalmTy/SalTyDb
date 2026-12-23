@@ -1046,7 +1046,11 @@ impl Compiler<'_> {
                     let (p, ids) = self.elem_ref(r, line)?;
                     // (A dimension named twice: its last element is read,
                     // as on the reference server, which takes such a
-                    // reference where it refuses such an area.)
+                    // reference where it refuses such an area. Kept once:
+                    // with both, the element not read could say the cell is
+                    // no rule's (see `mark_plain_cells`), and a leaf's
+                    // `['Flow', 'Opening']` was the opening as stored.)
+                    subst.retain(|(q, _)| *q != p);
                     subst.push((p, ids[0]));
                 }
                 CExpr::Cell(subst, CellRef::default())
