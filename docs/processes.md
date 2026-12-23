@@ -173,8 +173,8 @@ Behaviors worth knowing:
 | `TM1CubeView` (an MDX view) | The cells of the view's cellset, in cellset order (the first axis varying fastest). The variables hold the members of each cell's tuple axis by axis (columns, then rows, then the slicer), then the value. Zero and consolidated cells are included (`NON EMPTY` in the query removes empty cells); the `ViewExtract...` settings do not apply. |
 | `TM1DimensionSubset` | The elements of a subset (`subset`, or all elements) |
 
-* **File paths.** Relative file names resolve against `Processes.FileDirectory` (an absolute
-  path; default: the data directory).
+* **File paths.** Relative file names resolve against `Processes.FileDirectory` (default: the
+  data directory).
 * **Numeric fields.** Numeric variables convert with `asciiDecimalSeparator` and
   `asciiThousandSeparator`. A field that does not convert is logged
   (`Cannot convert field number 2, value x to a real number.`), and the record is skipped.

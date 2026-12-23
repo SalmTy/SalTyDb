@@ -100,8 +100,7 @@ impl Default for StorageConfig {
 #[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
 pub struct ProcessConfig {
     /// Folder that relative file names of processes (data sources,
-    /// `ASCIIOutput`) resolve against. Default: the data directory. An
-    /// absolute path: a relative one is refused ([`absolute_path`]).
+    /// `ASCIIOutput`) resolve against. Default: the data directory.
     pub file_directory: Option<PathBuf>,
     /// Deepest nesting of `ExecuteProcess` calls.
     pub max_nesting: usize,
@@ -375,27 +374,6 @@ impl Default for ShardingConfig {
     }
 }
 
-/// Refuses a path setting given as a relative path, where no folder is the
-/// one it would be relative to for everyone who reads it (the configuration
-/// file's, the working directory's or the data directory's): the setting,
-/// the value and what is needed are said. On Windows a path without its
-/// drive (`\files`) or without the root after it (`C:files`) is relative
-/// too; `\\server\share\files` is absolute.
-pub fn absolute_path(database: &str, setting: &str, path: &std::path::Path) -> Result<()> {
-    if path.is_absolute() {
-        return Ok(());
-    }
-    let form = if cfg!(windows) {
-        r"the whole path with its drive, as C:\folder\files, or \\server\share\files"
-    } else {
-        "the whole path from the root, as /folder/files"
-    };
-    Err(Error::Config(format!(
-        "database '{database}': {setting} '{}' is a relative path: an absolute path is needed ({form})",
-        path.display()
-    )))
-}
-
 impl DatabaseConfig {
     /// A database storing its files under `dir` (handy for tests).
     pub fn in_dir(name: &str, dir: impl Into<PathBuf>) -> Self {
@@ -437,9 +415,6 @@ impl DatabaseConfig {
             if value == 0 {
                 return Err(Error::Config(format!("{setting} must be at least 1")));
             }
-        }
-        if let Some(dir) = &self.processes.file_directory {
-            absolute_path(&self.name, "Processes.FileDirectory", dir)?;
         }
         if self.security.password_history > MOST_PASSWORDS_REMEMBERED {
             return Err(Error::Config(format!("Security.PasswordHistory is at most {MOST_PASSWORDS_REMEMBERED}")));

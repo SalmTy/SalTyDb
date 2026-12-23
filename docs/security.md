@@ -121,7 +121,7 @@ next start, and the one named before an ordinary user (an administrator only whi
 
 ### OAuth / OIDC
 
-* Tokens are verified against the provider's JSON Web Key Set (`JwksUrl`, or `JwksFile` offline, an absolute path).
+* Tokens are verified against the provider's JSON Web Key Set (`JwksUrl`, or `JwksFile` offline).
   Unknown key ids trigger one refetch, so key rotation works; the keys are fetched again at
   most every 30 seconds (anyone can send a token naming an unknown key), so a token signed with
   a key rotated in within 30 seconds of such a fetch is refused until then.
