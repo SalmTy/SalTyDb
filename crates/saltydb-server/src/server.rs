@@ -725,38 +725,35 @@ fn cross_site(method: &str, headers: &HeaderMap, allowed: &[String]) -> bool {
 /// Answers a request. Over HTTPS every answer says to come back over HTTPS
 /// only, for a year (`Strict-Transport-Security`: a browser that was sent
 /// to the server in the clear once is not sent there in the clear again).
-async fn handle(state: State<Arc<Registry>>, req: Request<AxumBody>) -> Response<AxumBody> {
-    let secure = state.0.secure_cookies();
-    let mut response = handle_request(state, req).await;
-    if secure {
+///
+/// (What this holds while a request is answered is one block of memory a
+/// request, with a copy of the request for every `async fn` it is handed on
+/// to: `respond` is lent its head and given its body.)
+async fn handle(State(registry): State<Arc<Registry>>, req: Request<AxumBody>) -> Response<AxumBody> {
+    let (head, body) = req.into_parts();
+    let mut access = Access { started: Instant::now(), user: String::new(), client: None };
+    let response = respond(&registry, &head, body, &mut access).await;
+    let mut response = log_response(response, head.method.as_str(), head.uri.path(), &access);
+    if registry.secure_cookies() {
         response.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     }
     response
 }
 
-async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<AxumBody>) -> Response<AxumBody> {
-    let method = req.method().as_str().to_string();
-    let raw_path = req.uri().path().to_string();
-    let mut access = Access { started: Instant::now(), user: String::new(), client: None };
-    let response = respond(&registry, req, &method, &raw_path, &mut access).await;
-    log_response(response, &method, &raw_path, &access)
-}
-
 /// The response to a request; `access` is told who asked.
 async fn respond(
     registry: &Arc<Registry>,
-    req: Request<AxumBody>,
-    method: &str,
-    raw_path: &str,
+    head: &axum::http::request::Parts,
+    body: AxumBody,
     access: &mut Access,
 ) -> Response<AxumBody> {
-    let query = req.uri().query().map(str::to_string);
-    let headers = req.headers().clone();
-    let peer = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>().map(|c| c.0 .0.ip());
-    let peer = peer.map(|p| client_address(p, &headers, &registry.trusted_proxies));
+    let (method, raw_path, headers) = (head.method.as_str(), head.uri.path(), &head.headers);
+    let query = head.uri.query().map(str::to_string);
+    let peer = head.extensions.get::<axum::extract::ConnectInfo<crate::tls::Peer>>().map(|c| c.0 .0.ip());
+    let peer = peer.map(|p| client_address(p, headers, &registry.trusted_proxies));
     access.client = peer;
     let coding = if registry.config.server.compress_responses {
-        response_coding(&headers, registry.config.server.brotli_quality)
+        response_coding(headers, registry.config.server.brotli_quality)
     } else {
         None
     };
@@ -778,8 +775,7 @@ async fn respond(
     // A page of another site may not change anything here in its visitor's
     // name (a browser sends the visitor's session, or reaches a server
     // without security at all, with whatever a page asks it to send).
-    let body = req.into_body();
-    if cross_site(method, &headers, &registry.allowed_origins) {
+    if cross_site(method, headers, &registry.allowed_origins) {
         let refused = Reply::error(403, "278", "A request from a page of another site (its Origin) is refused.");
         return discarding(body, response_of(refused)).await;
     }
@@ -794,7 +790,7 @@ async fn respond(
                 // Who asks, before anything of the request is taken in (a
                 // caller without credentials does not get its body held:
                 // it is thrown away as it is read, see `discarding`).
-                let (identity, new_session) = match authenticate(hosted, &headers, peer).await {
+                let (identity, new_session) = match authenticate(hosted, headers, peer).await {
                     crate::auth::Outcome::Allowed { identity, new_session } => (identity, new_session),
                     crate::auth::Outcome::Denied(reply) => return discarding(body, response_of(reply)).await,
                 };
@@ -851,10 +847,10 @@ async fn respond(
                         }
                     },
                 };
-                let session = new_session.clone().or_else(|| crate::auth::session_id(&headers));
+                let session = new_session.clone().or_else(|| crate::auth::session_id(headers));
                 let mut response = if let Some(id) = async_id(resource) {
                     let asker = Asker { user: &identity.user, principal: principal_of(&hosted.db, &identity.user) };
-                    hosted.jobs.respond(method, &id, raw_path, json_accepted(&headers), &asker, coding)
+                    hosted.jobs.respond(method, &id, raw_path, json_accepted(headers), &asker, coding)
                 } else {
                     // (The slashes of the address as sent, after `api/v1`:
                     // a client resolves the `Location` of a job by those,
@@ -872,19 +868,19 @@ async fn respond(
                         upload,
                         _held: held,
                         max_batch: registry.config.server.max_batch_requests,
-                        batch_parallel: prefers_batch(&headers),
+                        batch_parallel: prefers_batch(headers),
                         identity,
                         session,
                         conditions: rest::Conditions {
-                            if_match: joined(&headers, header::IF_MATCH),
-                            if_none_match: joined(&headers, header::IF_NONE_MATCH),
-                            plain: json_accepted(&headers) == Some(true),
+                            if_match: joined(headers, header::IF_MATCH),
+                            if_none_match: joined(headers, header::IF_NONE_MATCH),
+                            plain: json_accepted(headers) == Some(true),
                             unacceptable: rest::Conditions::unacceptable(
                                 headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok()),
                             ),
                         },
                     };
-                    if prefers_async(&headers) {
+                    if prefers_async(headers) {
                         hosted.jobs.start(work, depth)
                     } else {
                         // Engine calls may block (fsync, large scans): keep

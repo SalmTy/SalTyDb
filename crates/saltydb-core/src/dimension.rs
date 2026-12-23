@@ -983,8 +983,9 @@ impl Hierarchy {
         })
     }
 
-    /// Members in hierarchy order.
-    pub fn members(&self) -> impl ExactSizeIterator<Item = ElementId> + '_ {
+    /// Members in hierarchy order. (The type is told so that a caller can
+    /// go through no members, its default, by the same code.)
+    pub fn members(&self) -> std::iter::Copied<std::slice::Iter<'_, ElementId>> {
         self.members.iter().copied()
     }
 

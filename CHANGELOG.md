@@ -52,6 +52,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Less memory
 
+- REST: the block of memory a request takes while it is answered is 1,984 bytes, where it was 2,208 before the pass over the code above and 2,696 after it (the pass handed the request on whole through one step more, which kept a copy). The request's method, path and headers are read where they came, not copied: five allocations a request fewer. Listing a hierarchy's elements runs no counter beside the list, which the same pass had added (about 12 instructions an element, 0.1% to 0.8% of such a request). Test: `server::tests` `a_request_is_not_copied_on_its_way_to_its_response`.
 - Cluster: a catalog image installed on a node that is behind is read a frame at a time into the control cubes' stores, as a checkpoint is; the control cubes' cells were first read whole into lists of their own, then written into new stores cell by cell (a control cube of a million cells: 115 MB held at most over what was held before and 0.5 to 1.2 s, now 16.5 MB and 50 ms). Test: `regress recovery::a_checkpointed_model_lists_the_cubes_it_listed`; the catalog image tests.
 
 ### Fixed

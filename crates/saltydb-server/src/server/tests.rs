@@ -123,6 +123,23 @@ fn finished_async_results_past_their_memory_are_let_go_oldest_first() {
     assert_eq!(keep(Reply::json(200, serde_json::json!({ "a": 1 }))).bytes.len(), 7);
 }
 
+/// The block of memory made for a request holds what `respond` holds and
+/// less than three requests more: it as it came, its head, and what the log
+/// tells. (Another `async fn` on the way, given the request whole, held it
+/// twice more.)
+#[test]
+fn a_request_is_not_copied_on_its_way_to_its_response() {
+    fn arrived<F>(_: impl Fn(State<Arc<Registry>>, Request<AxumBody>) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    type Head = axum::http::request::Parts;
+    fn responding<'a, F>(_: impl Fn(&'a Arc<Registry>, &'a Head, AxumBody, &'a mut Access) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let (whole, inner, request) = (arrived(handle), responding(respond), std::mem::size_of::<Request<AxumBody>>());
+    assert!(whole < inner + 3 * request, "{whole} bytes for {inner} and a request of {request}");
+}
+
 #[tokio::test]
 async fn a_body_that_stops_arriving_ends_its_request() {
     let idle = Some(Duration::from_millis(50));

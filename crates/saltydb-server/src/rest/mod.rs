@@ -1444,11 +1444,11 @@ fn collection_iter<'a>(model: &'a Model, parent: &'a Option<Node>, name: &str) -
 /// they may not read (see `Node::nav`).
 fn readable_members<'a>(model: &'a Model, d: &'a Dimension, h: &str) -> impl Iterator<Item = ElementId> + 'a {
     let p = principal();
-    let readable = p.dimension_level(model, d.name()).can_read();
-    hier(d, h)
-        .members()
-        .take(if readable { usize::MAX } else { 0 })
-        .filter(move |id| p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read))
+    let members = match p.dimension_level(model, d.name()).can_read() {
+        true => hier(d, h).members(),
+        false => Default::default(),
+    };
+    members.filter(move |id| p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read))
 }
 
 fn collection_context_path(parent: &Option<Node>, name: &str) -> String {
