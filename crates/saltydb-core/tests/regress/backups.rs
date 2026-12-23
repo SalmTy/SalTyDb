@@ -326,6 +326,51 @@ fn a_backup_goes_outside_the_data_folder_into_an_empty_one() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The documents of a database whose `FileDirectory` is its data folder
+/// are in its backups however the configuration spells the folder, and
+/// those of a folder of its own are not. (The paths were compared as
+/// written: by another spelling the backup was taken without the
+/// documents, and said nothing.)
+#[test]
+fn a_backup_holds_the_documents_of_the_data_folder_however_it_is_spelled() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    std::fs::create_dir_all(home.join("sub")).unwrap();
+    std::fs::create_dir_all(home.join("data").join("files")).unwrap();
+    std::fs::write(home.join("data").join("one.blb"), b"a document").unwrap();
+    std::fs::write(home.join("data").join("files").join("two.blb"), b"another").unwrap();
+    let whole = home.join("data").canonicalize().unwrap();
+    let up = Path::new("..").join(home.file_name().unwrap()).join("data");
+    let documents = |spelled: &Path, taken: usize| {
+        let mut c = config(&home.join("data"));
+        c.processes.file_directory = Some(home.join(spelled));
+        let db = Database::open(c).unwrap();
+        let to = home.join(format!("backup-{taken}"));
+        db.backup_into(&to).unwrap();
+        verify_backup(&to).unwrap();
+        std::fs::read_dir(&to)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".blb"))
+            .collect::<Vec<_>>()
+    };
+    let mut same: Vec<&Path> = ["data", "./data", "data/", "sub/../data", "not-there/../data"].map(Path::new).to_vec();
+    same.extend([up.as_path(), whole.as_path()]);
+    if cfg!(windows) {
+        same.push(Path::new("DATA"));
+    } else {
+        // (A folder that is not there there is no way back from.)
+        same.retain(|p| !p.starts_with("not-there"));
+    }
+    for (i, spelled) in same.iter().enumerate() {
+        assert_eq!(documents(spelled, i), ["one.blb"], "{}", spelled.display());
+    }
+    for (i, other) in ["data/files", "sub", "nowhere"].iter().enumerate() {
+        assert!(documents(Path::new(other), 100 + i).is_empty(), "{other}");
+    }
+}
+
 /// Backups into the configured folder: each in a folder of its own, the
 /// oldest removed beyond the number kept.
 #[test]

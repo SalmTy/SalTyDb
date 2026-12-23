@@ -5,7 +5,7 @@ SalTyDB is configured by a single JSON file, passed with `--config <path>` or th
 
 * Every section and field is optional; omitted values use the defaults below.
 * Unknown fields are rejected at startup, so typos are reported instead of silently ignored.
-* Relative paths are resolved against the directory that contains the config file (every path setting: data, backup, log, report and process file folders, certificate, key, secret and JWKS files).
+* Relative paths are resolved against the directory that contains the config file (every path setting: data, backup, log, report and process file folders, certificate, key, secret and JWKS files), never against the folder the server was started in. On Windows `C:files` (a drive and no `\` after it) is relative too: to the config file's directory where that is on the drive named, else to the root of that drive.
 * A setting given a value it cannot take (a count or a time of 0 where at least 1 is needed, a number out of its range) stops the start with the setting named; it is not taken as some other value.
 
 Environment: `SALTYDB_NO_SIMD=1` makes the engine unpack stored cells with portable code

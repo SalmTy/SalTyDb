@@ -1283,11 +1283,12 @@ impl Config {
         Ok(())
     }
 
-    /// Resolves relative paths against the directory containing the config file.
+    /// Resolves relative paths against the directory containing the config
+    /// file (see [`under`] for a path with a drive and no root).
     pub fn resolve_paths(&mut self, base: &Path) {
         let rebase = |p: &mut PathBuf| {
             if p.is_relative() {
-                *p = base.join(&*p);
+                *p = under(base, p);
             }
         };
         let server = &mut self.server;
@@ -1312,6 +1313,33 @@ impl Config {
                 [&mut tls.certificate_file, &mut tls.key_file, &mut tls.ca_file].into_iter().for_each(rebase);
             }
         }
+    }
+}
+
+/// The path a relative one of the configuration is, `base` being the
+/// folder of its file. On Windows a path can name a drive and no root
+/// after it (`C:files`), which the system reads from whatever folder is the
+/// process's on that drive, and which `join` leaves as it is: it is `base`'s
+/// where it names `base`'s drive, and from the root of the drive it names
+/// where that is another (no folder of the configuration's is there).
+fn under(base: &Path, path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let drive = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(x)) => match x.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(named) = drive(path) else { return base.join(path) };
+    let rest: PathBuf = path.components().skip(1).collect();
+    // (A configuration file given without its folder, or by a relative
+    // one, is on the drive the server was started on.)
+    let whole = std::env::current_dir().unwrap_or_default().join(base);
+    if drive(&whole) == Some(named) {
+        whole.join(rest)
+    } else {
+        PathBuf::from(format!("{}:\\", char::from(named))).join(rest)
     }
 }
 
@@ -1793,7 +1821,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!((threads(0), threads(16), threads(2048)), (16, 16, 2048));
     }
 
-    /// A process's \`FileDirectory\` and a local \`JwksFile\` given as relative
+    /// A process's `FileDirectory` and a local `JwksFile` given as relative
     /// paths are the configuration file's folder's, as the data directory
     /// is; the documents are kept, and backed up, in that folder.
     #[test]
@@ -1817,9 +1845,65 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!(cfg.databases[1].engine().file_directory(), base.join("other"));
     }
 
+    /// The forms Windows has of a path: one with a drive and no root after it
+    /// is the configuration's folder's where that is on the drive, else from
+    /// the root of the drive it names, never from the folder the process
+    /// happens to be in; one from the root is so on the configuration's drive
+    /// or share; a whole one is kept as given. Every path setting is read by
+    /// the one rule.
+    #[test]
+    #[cfg(windows)]
+    fn paths_of_every_form_are_found_without_the_working_directory() {
+        let read = |base: &str, path: &str| {
+            let at = serde_json::to_string(path).unwrap();
+            let mut cfg = Config::from_json(&format!(
+                r#"{{"Logging":{{"Directory":{at}}},"Databases":[{{"Name":"d",
+                    "Storage":{{"DataDirectory":{at},"BackupDirectory":{at}}},
+                    "Processes":{{"FileDirectory":{at}}},"Security":{{"OAuth":{{"JwksFile":{at}}}}}}}]}}"#
+            ))
+            .unwrap();
+            cfg.resolve_paths(Path::new(base));
+            let d = &cfg.databases[0];
+            let found = d.processes.file_directory.clone().unwrap();
+            assert_eq!(d.security.oauth.as_ref().unwrap().jwks_file.as_ref(), Some(&found));
+            assert_eq!((&d.storage.data_directory, &cfg.logging.directory), (&found, &found));
+            assert_eq!(d.storage.backup_directory.as_ref(), Some(&found));
+            found
+        };
+        for (base, path, found) in [
+            (r"C:\etc\db", "files", r"C:\etc\db\files"),
+            (r"C:\etc\db", "./files", r"C:\etc\db\files"),
+            (r"C:\etc\db", r"..\files", r"C:\etc\db\..\files"),
+            (r"C:\etc\db", "C:files", r"C:\etc\db\files"),
+            (r"C:\etc\db", "c:sub/files", r"C:\etc\db\sub\files"),
+            (r"C:\etc\db", r"C:..\files", r"C:\etc\db\..\files"),
+            (r"C:\etc\db", "C:", r"C:\etc\db"),
+            (r"\\?\C:\etc\db", "C:files", r"\\?\C:\etc\db\files"),
+            (r"C:\etc\db", "D:files", r"D:\files"),
+            (r"C:\etc\db", "D:", r"D:\"),
+            (r"\\server\share\db", "C:files", r"C:\files"),
+            (r"\\server\share\db", "files", r"\\server\share\db\files"),
+            (r"C:\etc\db", r"\files", r"C:\files"),
+            (r"\\server\share\db", "/files", r"\\server\share\files"),
+            (r"C:\etc\db", "E:/files", r"E:\files"),
+            (r"C:\etc\db", r"\\server\share\files", r"\\server\share\files"),
+            (r"C:\etc\db", r"\\?\D:\files", r"\\?\D:\files"),
+        ] {
+            assert_eq!(read(base, path), Path::new(found), "{path} beside a configuration in {base}");
+        }
+        // A configuration file named without its folder: the folder the
+        // server was started in.
+        let here = std::env::current_dir().unwrap();
+        let letter = here.to_str().unwrap().chars().next().unwrap();
+        assert_eq!(read("", &format!("{letter}:files")), here.join("files"));
+        assert_eq!(read("conf", &format!("{letter}:files")), here.join("conf").join("files"));
+        let other = if letter.eq_ignore_ascii_case(&'Q') { 'R' } else { 'Q' };
+        assert_eq!(read("", &format!("{other}:files")), PathBuf::from(format!(r"{other}:\files")));
+    }
+
     /// One reading of a host, for the address the server listens on, the
     /// cluster's addresses and a webhook's: IPv6 in brackets or not, any
-    /// case of \`localhost\`, a user before the host passed over.
+    /// case of `localhost`, a user before the host passed over.
     #[test]
     fn hosts_are_read_one_way() {
         for local in ["127.0.0.1", "127.0.0.9", "::1", "[::1]", "localhost", "LocalHost", " [::1] ", "[localhost]"] {
@@ -1856,7 +1940,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert!(said.contains("reached from other machines: anyone") && !said.contains("  "), "{said}");
     }
 
-    /// What \`ActiveConfiguration\` shows of a database is the configuration
+    /// What `ActiveConfiguration` shows of a database is the configuration
     /// it was opened with, as the server opened it: the shards it is spread
     /// over in a cluster, not the file's.
     #[test]

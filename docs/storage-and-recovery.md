@@ -423,8 +423,9 @@ own: the database as of one log position, whole.
 
 * **What it holds.** An image written the way a checkpoint is (the model, every cube's recent
   cells, sandboxes, users), the run and key-filter files the image refers to, the audit log, the
-  documents kept in the data folder (`*.blb`; a `Processes.FileDirectory` of their own is
-  backed up as the folder it is), and `backup.json`: the position, the version that wrote it, and
+  documents kept in the data folder (`*.blb`, where `Processes.FileDirectory` is left out or
+  names the data folder, however it is spelled; a folder of their own is backed up as the folder
+  it is), and `backup.json`: the position, the version that wrote it, and
   the length and CRC-32 of every file. It holds no log and no consensus state.
 * **What it costs.** Writers wait only while the cubes' stores are taken, as for a checkpoint.
   Checkpoints wait while the image is written and the files it refers to are given other names

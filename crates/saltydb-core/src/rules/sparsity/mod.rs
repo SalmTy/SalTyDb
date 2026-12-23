@@ -822,7 +822,7 @@ pub(super) mod expand_tests {
                 }
             }
             assert_eq!(runs.flat(), KeySet::from_flat(arity, plain).flat(), "arity {arity}");
-            // And through \`expand\`, which takes the runs.
+            // And through `expand`, which takes the runs.
             assert_eq!(expand(&src, &[1], &region, true, None).expect("listed").flat(), runs.flat());
         }
     }

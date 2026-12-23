@@ -171,9 +171,10 @@ impl Database {
                 let (bytes, crc32) = hash_synced(&copy)?;
                 files.push(BackupFile { path: file_name(&copy), bytes, crc32 });
             }
-            // Documents kept in the data folder (a \`FileDirectory\` of
-            // their own is backed up as the folder it is).
-            if self.config.file_directory() == dir {
+            // Documents kept in the data folder (a `FileDirectory` of
+            // their own is backed up as the folder it is). The folder is
+            // what counts, not how the configuration spells it.
+            if real_path(self.config.file_directory()) == real_path(&dir) {
                 for e in fs::read_dir(&dir)?.flatten() {
                     let path = e.path();
                     if path.extension().is_some_and(|x| x == "blb") && path.is_file() {
@@ -261,35 +262,42 @@ impl Database {
     }
 }
 
+/// The folder a path names, however it is spelled (through `..`, a link,
+/// letters of another case where the system takes them for the same), to
+/// compare two by. The folder and the folders above it may not exist yet:
+/// the real path of the longest start of it that does, and the rest after
+/// it, each `..` taking a folder back.
+fn real_path(p: &Path) -> PathBuf {
+    if let Ok(real) = p.canonicalize() {
+        return real;
+    }
+    let p = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
+    // (On Windows a real path is written `\\?\` first: one not made real
+    // does not compare with it.)
+    let parts: Vec<std::path::Component> = p.components().collect();
+    let Some((real, kept)) = (1..=parts.len()).rev().find_map(|n| {
+        let start: PathBuf = parts[..n].iter().collect();
+        start.canonicalize().ok().map(|real| (real, n))
+    }) else {
+        return p;
+    };
+    let mut out = real;
+    for &part in &parts[kept..] {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Refuses a folder that is not empty, or that lies inside the data folder
 /// (or holds it).
 fn check_target(dir: &Path, to: &Path) -> Result<()> {
-    let full = |p: &Path| -> PathBuf {
-        let p = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
-        // (The folder and the folders above it may not exist yet: the real
-        // path of the longest start of it that does, and the rest after it,
-        // each `..` taking a folder back. On Windows a real path is written
-        // `\\?\` first: one not made real does not compare with it.)
-        let parts: Vec<std::path::Component> = p.components().collect();
-        let Some((real, kept)) = (0..=parts.len()).rev().find_map(|n| {
-            let start: PathBuf = parts[..n].iter().collect();
-            (n > 0).then(|| start.canonicalize().ok()).flatten().map(|real| (real, n))
-        }) else {
-            return p.clone();
-        };
-        let mut out = real;
-        for &part in &parts[kept..] {
-            match part {
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => out.push(other),
-            }
-        }
-        out
-    };
-    let (dir, to) = (dir.canonicalize().unwrap_or_else(|_| full(dir)), full(to));
+    let (dir, to) = (real_path(dir), real_path(to));
     if to.starts_with(&dir) || dir.starts_with(&to) {
         return Err(Error::invalid(format!(
             "a backup is written outside the data folder ({} and {})",

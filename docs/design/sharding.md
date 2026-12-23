@@ -328,11 +328,11 @@ dense by design). Only a node that has shown the cluster's secret can send eithe
 
 **Wire version.** Every connection between nodes begins with eight bytes each way, in a form no
 release changes: the mark `SDBW` and the wire version as a 32-bit number, low byte first. The
-wire version (2) names everything that follows (the handshake's messages, the frames and every
-message in them) and goes up by one with any change to them. It is told first on the one
-handshake that every link between nodes shares: consensus messages, snapshots sent a piece at a
-time, forwarded requests, cells and cube moves. Two nodes of different wire versions exchange
-nothing else:
+wire version (3 in this release) names everything that follows (the handshake's messages, the
+frames and every message in them) and goes up by one with any change to them. It is told first
+on the one handshake that every link between nodes shares: consensus messages, snapshots sent a
+piece at a time, forwarded requests, cells and cube moves. Two nodes of different wire versions
+exchange nothing else:
 
 * The node reached tells its own version, closes the connection and writes a warning to its
   event log that names both versions and where the connection came from (one line a minute,

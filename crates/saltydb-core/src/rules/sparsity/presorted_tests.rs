@@ -103,7 +103,7 @@ fn shape(h: &mut u64, arity: usize, big_ids: bool, check: bool, aligned: bool) -
     let (out, presorted) = listed(&src, &free, &region, check, usize::MAX);
     let want = plain(&src, &free, &region, check);
     assert_eq!(out.as_ref(), Some(&want), "arity {arity} free {free:?} check {check} aligned {aligned}");
-    // (Strictly increasing in the store's order: \`PartialEq\` is by order.)
+    // (Strictly increasing in the store's order: `PartialEq` is by order.)
     let keys: Vec<Vec<ElementId>> = want.iter().map(|k| k.to_vec()).collect();
     assert!(keys.windows(2).all(|w| crate::rules::keyset::key_cmp(&w[0], &w[1]) == std::cmp::Ordering::Less));
     // (One combination a seed is listed plainly: in order anyway.)

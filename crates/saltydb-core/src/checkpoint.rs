@@ -915,6 +915,18 @@ fn encode_numbers(cube: u32, arity: usize, coords: &[ElementId], values: &[f64])
     out
 }
 
+/// The cube a numbers frame is of and the positions it gives each cell, as
+/// its first bytes say. They are held to the cube's own before the cells
+/// are read: a position where every id is 0 takes no bytes of a cell, so
+/// a frame of a megabyte can say a million positions for each of many
+/// cells, and room for their ids was made before they were read.
+fn numbers_of(buf: &[u8]) -> Result<(u32, u128)> {
+    let mut pos = 0;
+    let cube = u32::try_from(get_varint(buf, &mut pos)?)
+        .map_err(|_| Error::Stored("numbers frame: no cube's position".into()))?;
+    Ok((cube, get_varint(buf, &mut pos)?))
+}
+
 /// The cells of a numbers frame: their cube, their ids one after the
 /// other and their values.
 fn decode_numbers(buf: &[u8]) -> Result<(u32, Vec<ElementId>, Vec<f64>)> {
@@ -923,12 +935,14 @@ fn decode_numbers(buf: &[u8]) -> Result<(u32, Vec<ElementId>, Vec<f64>)> {
     // (What no writer writes is a damaged frame, said as one, not taken as
     // something else: a count of cells or positions past the frame's
     // bytes (each cell takes one at least, and each position of a packed
-    // frame), with no room made for it; a position wider than an id, or
-    // packed keys wider than a key; a key or an id out of its range.)
+    // frame) or more cells than a frame is given, with no room made for
+    // it; a position wider than an id, or packed keys wider than a key; a
+    // key or an id out of its range. The positions are the cube's: see
+    // `numbers_of`.)
     let at_most = |v: u128, most: usize| usize::try_from(v).ok().filter(|v| *v <= most).ok_or_else(bad);
     let cube = u32::try_from(get_varint(buf, &mut pos)?).map_err(|_| bad())?;
     let arity = at_most(get_varint(buf, &mut pos)?, buf.len())?;
-    let n = at_most(get_varint(buf, &mut pos)?, buf.len())?;
+    let n = at_most(get_varint(buf, &mut pos)?, buf.len().min(CHUNK))?;
     let packed = *buf.get(pos).ok_or_else(bad)? == 1;
     pos += 1;
     let mut coords = Vec::with_capacity(n * arity);
@@ -1171,6 +1185,8 @@ pub(crate) fn read_image<R: Read>(
     let mut on_header = Some(on_header);
     let mut catalog: Option<Assembling> = None;
     let mut tables = TablesIn::default();
+    // The positions of each of the header's cubes.
+    let mut arities: Vec<u128> = Vec::new();
     // The model goes to the caller when its last piece is in: before the
     // first frame of cells.
     fn deliver<F: FnOnce(CheckpointData) -> Result<()>>(
@@ -1211,7 +1227,9 @@ pub(crate) fn read_image<R: Read>(
                 if catalog.is_some() || on_header.is_none() {
                     return Err(Error::Stored("image: two headers".into()));
                 }
-                catalog = Some(Assembling::new(whole(&buf)?));
+                let head: Head = whole(&buf)?;
+                arities = head.cubes.iter().map(|c| c.dimensions.len() as u128).collect();
+                catalog = Some(Assembling::new(head));
             }
             CATALOG => {
                 let catalog =
@@ -1233,6 +1251,16 @@ pub(crate) fn read_image<R: Read>(
                 on_cells(CellChunk { cube, what: Chunk::Texts { coords, values } })?
             }
             NUMBERS => {
+                let (cube, arity) = numbers_of(&buf)?;
+                match arities.get(cube as usize) {
+                    Some(own) if *own == arity => {}
+                    Some(own) => {
+                        return Err(Error::Stored(format!(
+                            "image: malformed cell data (a numbers frame of {arity} positions for a cube of {own})"
+                        )))
+                    }
+                    None => return Err(Error::Stored("image: cells of an unknown cube".into())),
+                }
                 let (cube, coords, values) = decode_numbers(&buf)?;
                 on_cells(CellChunk { cube, what: Chunk::Numbers { coords, values } })?
             }

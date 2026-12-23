@@ -4,8 +4,10 @@
 //! (what a writer never writes, or a disk returns with its checksum
 //! made right): refused or read, never a panic.
 
-use super::image_tests::{end_of, frames_of, image_of, load, small_image};
+use super::image_tests::{bare_header, end_of, frames_of, image_of, load, small_image};
 use super::*;
+use crate::store::CellStore;
+use crate::test_alloc::peak_of;
 
 /// Encodes, decodes and encodes again: the cells encoded, the same bytes.
 fn round(cube: u32, arity: usize, coords: &[ElementId], values: &[f64]) -> Vec<u8> {
@@ -223,6 +225,54 @@ fn numbers_frames_no_writer_writes_are_refused() {
         Ok::<_, ()>(())
     })
     .unwrap();
+}
+
+/// A numbers frame that says more positions than its cube has, or more
+/// cells than a frame is given, its checksum right, is refused before room
+/// is made for them. (A frame of a megabyte whose positions take no bits
+/// said a million cells of a million positions: four terabytes were asked
+/// for, and the process ended.) A frame of as many cells as a frame is
+/// given, all but one position of them 0, is read.
+#[test]
+fn numbers_frames_that_say_more_than_they_can_hold_are_refused_without_room_made() {
+    let frame = |cube: u128, arity: usize, n: usize| {
+        let mut b = Vec::new();
+        for x in [cube, arity as u128, n as u128] {
+            put_varint(&mut b, x);
+        }
+        b.push(1);
+        b.resize(1_000_100, 0);
+        b
+    };
+    let image = |numbers: Vec<u8>| {
+        let header =
+            frames_of(&write_image(Vec::new(), &bare_header(&[3]), &[&CellStore::new(3, &[4, 4, 4])], None).unwrap());
+        image_of(&[header[0].clone(), (NUMBERS, numbers), (END, end_of(2))])
+    };
+    let caps = [vec![4, 4, 4]];
+    let loaded = |numbers: Vec<u8>| {
+        let image = image(numbers);
+        let (r, room) = peak_of(|| load(&image, None, &caps).map(|_| ()).map_err(|e| e.to_string()));
+        // (The frame itself is held.)
+        assert!(room < 3 << 20, "{room} bytes held");
+        r
+    };
+    let e = loaded(frame(0, 1_000_000, 1_000_000)).unwrap_err();
+    assert!(e.contains("a numbers frame of 1000000 positions for a cube of 3"), "{e}");
+    for (cube, arity, n) in [(0, 1_000_000, 1000), (0, 4, 10), (0, 2, 10), (0, 0, 10)] {
+        let e = loaded(frame(cube, arity, n)).unwrap_err();
+        assert!(e.contains(&format!("of {arity} positions for a cube of 3")), "{e}");
+    }
+    for cube in [1, u128::from(u32::MAX), 1 << 32] {
+        assert!(loaded(frame(cube, 3, 10)).is_err(), "cube {cube}");
+    }
+    assert!(loaded(frame(0, 3, 1_000_000)).is_err());
+    // The most cells a frame is given, and one more.
+    for (n, read) in [(CHUNK, true), (CHUNK + 1, false)] {
+        let coords: Vec<ElementId> = (0..n as u32).flat_map(|i| [0, i, 0]).collect();
+        let bytes = encode_numbers(0, 3, &coords, &vec![1.0; n]);
+        assert_eq!(decode_numbers(&bytes).is_ok_and(|c| c.1 == coords), read, "{n} cells");
+    }
 }
 
 /// Each frame of a small image (header, model piece, layout, runs, count,
