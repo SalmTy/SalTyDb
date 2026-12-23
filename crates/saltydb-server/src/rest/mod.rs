@@ -391,8 +391,8 @@ pub(crate) fn principal() -> std::rc::Rc<saltydb_core::security::Principal> {
     })
 }
 
-fn user_active(user: &str, password_hash: Option<&str>) -> bool {
-    SESSIONS.with(|s| s.borrow().as_ref().is_some_and(|s| s.is_active(user, password_hash)))
+fn user_active(user: &str) -> bool {
+    SESSIONS.with(|s| s.borrow().as_ref().is_some_and(|s| s.is_active(user)))
         || principal().user.eq_ignore_ascii_case(user)
 }
 
@@ -2148,7 +2148,15 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
                     return Err(Reply::error(400, "75", format!("Subset \"{}\" is used by a view.", s.name)));
                 }
             }
+            let user = match &node {
+                Node::User(u, ..) => Some(u.name.clone()),
+                _ => None,
+            };
             db.execute(vec![delete_op(&model, &node)?])?;
+            // (A deleted user's sessions end with the user, on the server asked.)
+            if let (Some(user), Some(sessions)) = (user, svc.sessions.as_ref()) {
+                sessions.close_user(&user);
+            }
             Ok(Reply::no_content())
         }
         // `[{"Ordinal": n, "Value": v}, ...]`

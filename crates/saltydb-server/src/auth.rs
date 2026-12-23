@@ -513,30 +513,24 @@ impl Sessions {
         }
     }
 
-    /// Whether a user has an active session (`IsActive`): one opened for
-    /// the user as they are now, by the password it knows them by
-    /// (`password_hash`: the user's now). A session of a user deleted
-    /// since, or whose password another changed, is kept until its next
-    /// request ends it and is no session of the user: one made again under
-    /// the name of a deleted user was shown as signed in by it.
-    pub fn is_active(&self, user: &str, password_hash: Option<&str>) -> bool {
-        let now = print_of(password_hash);
-        let open = self.open.lock();
-        open.map.iter().any(|(sid, (i, _))| {
-            i.user.eq_ignore_ascii_case(user) && open.password_at.get(sid).is_none_or(|known| *known == now)
-        })
+    /// Whether a user has an active session (`IsActive`).
+    pub fn is_active(&self, user: &str) -> bool {
+        self.open.lock().map.values().any(|(i, _)| i.user.eq_ignore_ascii_case(user))
+    }
+
+    /// Ends the sessions of a user on this server, when the user is
+    /// deleted here. (They ended with their next request, and until then
+    /// counted for whoever had the name: a user made again under it was
+    /// shown as signed in, `IsActive`, from the moment they were made.)
+    pub fn close_user(&self, user: &str) {
+        self.open.lock().map.retain(|_, (i, _)| !i.user.eq_ignore_ascii_case(user));
     }
 }
 
 /// A fingerprint of a user's password hash (0 without one).
 fn password_print(model: &saltydb_core::Model, user: &str) -> u64 {
-    print_of(model.user(user).and_then(|u| u.password_hash.as_deref()))
-}
-
-/// A fingerprint of a password hash (0 of none).
-fn print_of(hash: Option<&str>) -> u64 {
     use std::hash::{Hash, Hasher};
-    let Some(hash) = hash else { return 0 };
+    let Some(hash) = model.user(user).and_then(|u| u.password_hash.as_deref()) else { return 0 };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     hash.hash(&mut h);
     h.finish() | 1
@@ -1756,9 +1750,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(60));
             assert!(s.get(&token).is_some());
         }
-        assert!(s.is_active("KIM", None) && !s.is_active("lee", None));
+        assert!(s.is_active("KIM") && !s.is_active("lee"));
         s.close(&token);
-        assert!(s.get(&token).is_none() && !s.is_active("kim", None));
+        assert!(s.get(&token).is_none() && !s.is_active("kim"));
     }
 
     #[test]

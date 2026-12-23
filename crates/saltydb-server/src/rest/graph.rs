@@ -463,7 +463,7 @@ impl Node {
                     m.insert("Type".into(), user_type(groups, *administrator).into());
                 }
                 if keep("IsActive") {
-                    m.insert("IsActive".into(), user_active(&u.name, u.password_hash.as_deref()).into());
+                    m.insert("IsActive".into(), user_active(&u.name).into());
                 }
                 if keep("Enabled") {
                     m.insert("Enabled".into(), u.enabled.into());

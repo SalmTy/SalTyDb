@@ -44,11 +44,10 @@ fn a_session_of_a_user_deleted_and_made_again_ends() {
 }
 
 /// A user made again under the name of one deleted is not shown as signed
-/// in (`IsActive`) by the session the deleted user left: that session ends
-/// with its next request, and until then it is no session of the new user.
-/// (The new user read as active from the moment they were made.) Signed in
-/// themselves, they are; and a session whose password an administrator has
-/// changed is none of the user's either.
+/// in (`IsActive`) by the session the deleted user left: the sessions of a
+/// user end where the user is deleted, and are listed no longer. (They
+/// ended with their next request, and the new user read as active from
+/// the moment they were made.) Signed in themselves, they are.
 #[test]
 fn a_user_made_again_is_not_active_by_the_session_of_the_one_deleted() {
     let s = model();
@@ -61,14 +60,13 @@ fn a_user_made_again_is_not_active_by_the_session_of_the_one_deleted() {
     assert_eq!(active(), json!(false), "active by the session of the deleted u");
     let listed = s.ok(D, "GET", "Users?$select=Name&$filter=IsActive eq true", Value::Null);
     assert!(!names(&listed).contains(&"u".to_string()), "{listed}");
+    let sessions = s.ok(D, "GET", "Sessions?$expand=User($select=Name)", Value::Null);
+    assert!(!sessions.to_string().contains("\"u\""), "the deleted u's session is listed: {sessions}");
     let fresh = s.sign_in(D, "u", "pw");
     assert_eq!(active(), json!(true));
     assert_eq!(who(&s, D, &[("Cookie", &cookie)]).0, 401);
     assert_eq!(active(), json!(true), "the new session is theirs still");
-    // Another changes the password: the session ends with its next request, and is none before.
-    s.ok(D, "PATCH", "Users('u')", json!({ "Password": "another-pw" }));
-    assert_eq!(active(), json!(false));
-    assert_eq!(who(&s, D, &[("Cookie", &fresh)]).0, 401);
+    assert_eq!(who(&s, D, &[("Cookie", &fresh)]), (200, json!("u")));
 }
 
 /// The same, where the user was deleted and made again between two

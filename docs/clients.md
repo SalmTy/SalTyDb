@@ -21,7 +21,7 @@ Not run:
 | --- | --- | --- |
 | Planning Analytics for Microsoft Excel | no Excel and no add-in here, and by its documentation it connects through Planning Analytics Workspace, not to a database | requests of the shapes it is documented to send are answered (below); that is all that is known |
 | Planning Analytics Workspace | not available here | by its documentation it finds databases through an admin host, which SalTyDB does not have. Not tried |
-| Reporting and BI tools (Power BI and others), and any program not named on this page | not run | nothing |
+| Reporting and BI tools, and any program not named on this page | not run | nothing |
 | Architect, Perspectives and other programs of TM1's own protocol | cannot connect | they do not speak REST |
 | A client that signs in only through CAM or integrated Windows login | cannot sign in | SalTyDB has Basic sign-in, application tokens and OAuth 2.0 / OpenID Connect tokens |
 

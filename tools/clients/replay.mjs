@@ -267,7 +267,7 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
   const sessions = new Map(); // digest -> { label, user }
   const passwords = new Map(); // user -> password, as the requests set it
   const earlier = new Map(); // user -> the password before a request changed it
-  let choreMade = false; // whether a request of this group has made a chore
+  let choreMade = false; // whether a request of this group has made a chore or a process
   const captured = []; // { value (first run), name }
   const stepOf = new Map(); // a recorded request -> its step, kept or not
   const place = new Map(); // a step -> where it was in the recording
@@ -410,10 +410,10 @@ export function scenario(first, second, seen = new Set(), { open = false, leave 
       if (surroundings === 'oneNode') step.oneNode = 'the audit log is read from the node that made the change';
       if (surroundings === 'names' && step.expect.body !== undefined) step.expect.body = names(step.expect.body);
       // The dimension of the chores is made with a database's first chore
-      // and stays: the recorded server had it from an earlier file of the
-      // suite, and a server that replays this file alone has it only once
-      // this file has made a chore.
-      if (e.method === 'POST' && e.status < 300 && /^\/api\/v1\/Chores$/.test(decoded(e.path).split('?')[0])) choreMade = true;
+      // or process and stays: the recorded server had it from an earlier
+      // file of the suite, and a server that replays this file alone has it
+      // only once this file has made one.
+      if (e.method === 'POST' && e.status < 300 && /^\/api\/v1\/(Chores|Processes)$/.test(decoded(e.path).split('?')[0])) choreMade = true;
       if (e.method === 'GET' && !choreMade && /^\/api\/v1\/Dimensions$/.test(decoded(e.path).split('?')[0]) && Array.isArray(step.expect.body?.value)) {
         step.expect.body = { ...step.expect.body, value: step.expect.body.value.filter((d) => d?.Name !== '}Chores') };
       }

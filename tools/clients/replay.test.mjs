@@ -159,18 +159,23 @@ test('a sign-in refused after a password was changed is replayed with the passwo
   assert.deepEqual(sent, [['Dorrit:first-password', 200], ['Dorrit:first-password', 401], ['Dorrit:second-password', 200], ['Dorrit:third-password', 401]]);
 });
 
-test('the dimension of the chores is expected in a list of dimensions only once the file has made a chore', () => {
+test('the dimension of the chores is expected in a list of dimensions only once the file has made a chore or a process', () => {
   const list = (n) => entry(n, 'GET', '/api/v1/Dimensions?$select=Name', 200, answered({ value: [{ Name: 'Quindle' }, { Name: '}Chores' }] }));
-  const run = () => [
+  const run = (made) => [
     {
       group: 'g',
       test: 'one',
-      entries: [list(1), entry(2, 'POST', '/api/v1/Chores', 201, { body: '{"Name":"c"}' }), list(3)],
+      entries: [list(1), entry(2, 'POST', `/api/v1/${made}`, 201, { body: '{"Name":"c"}' }), list(3)],
     },
   ];
-  const { steps } = scenario(run(), run(), new Set(), { open: true });
-  const lists = steps.filter((s) => s.path.startsWith('/api/v1/Dimensions?')).map((s) => s.expect.body.value.map((d) => d.Name));
-  assert.deepEqual(lists, [['Quindle'], ['Quindle', '}Chores']]);
+  for (const made of ['Chores', 'Processes']) {
+    const { steps } = scenario(run(made), run(made), new Set(), { open: true });
+    const lists = steps.filter((s) => s.path.startsWith('/api/v1/Dimensions?')).map((s) => s.expect.body.value.map((d) => d.Name));
+    assert.deepEqual(lists, [['Quindle'], ['Quindle', '}Chores']], made);
+  }
+  // (A refused one made nothing.)
+  const refused = () => [{ group: 'g', test: 'one', entries: [entry(1, 'POST', '/api/v1/Processes', 400, { body: '{"Name":"c"}' }), list(2)] }];
+  assert.deepEqual(scenario(refused(), refused(), new Set(), { open: true }).steps.at(-1).expect.body.value.map((d) => d.Name), ['Quindle']);
 });
 
 test('bedrock: a scenario marked as not yet giving its result fails on the day it does', async () => {

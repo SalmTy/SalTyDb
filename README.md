@@ -348,8 +348,7 @@ Not run, and nothing is claimed of them:
 
 * **Planning Analytics Workspace.** By its documentation it finds databases through an admin
   host, which SalTyDB does not have. It was not tried.
-* **Reporting and BI tools** (Power BI and the like), and every other program that is not in the
-  table.
+* **Reporting and BI tools**, and every other program that is not in the table.
 
 Programs that speak TM1's own protocol and not REST, such as Architect and Perspectives, cannot
 connect. Neither can a client that signs in only through CAM or integrated Windows login.
