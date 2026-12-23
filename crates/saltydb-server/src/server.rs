@@ -535,7 +535,8 @@ fn strip_api(p: &str) -> Option<&str> {
 /// How an `_async` result is wanted: `None` as the embedded HTTP message
 /// (the default), `Some(plain)` when `Accept` asks for `application/json`:
 /// then the finished request's own response is the answer, and `plain`
-/// (`odata.metadata=none`) leaves the entity tags out of it.
+/// (`odata.metadata=none`) leaves the entity tags out of it. (See
+/// `own_response_accepted` for the other type that asks for it.)
 fn json_accepted(headers: &HeaderMap) -> Option<bool> {
     let mut wanted = None;
     for value in headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok()) {
@@ -549,6 +550,21 @@ fn json_accepted(headers: &HeaderMap) -> Option<bool> {
         }
     }
     wanted
+}
+
+/// How an `_async` result is fetched: as `json_accepted` says, and as the
+/// finished request's own response for `text/plain` too (the reference
+/// server gives the message for no `Accept`, `*/*` and `application/http`,
+/// and the response itself for `application/json` and `text/plain`; what
+/// it gives for other types was not asked of it, and they get the message).
+fn own_response_accepted(headers: &HeaderMap) -> Option<bool> {
+    let text = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|range| range.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("text/plain")));
+    json_accepted(headers).or(text.then_some(false))
 }
 
 /// Whether `Accept` asks for JSON in the compact format
@@ -869,7 +885,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 let session = new_session.clone().or_else(|| hosted.sessions.id_of(&headers));
                 let mut response = if let Some(id) = async_id(resource) {
                     let asker = Asker { user: &identity.user, principal: principal_of(&hosted.db, &identity.user) };
-                    hosted.jobs.respond(&method, &id, &raw_path, json_accepted(&headers), &asker, coding)
+                    hosted.jobs.respond(&method, &id, &raw_path, own_response_accepted(&headers), &asker, coding)
                 } else {
                     // (The slashes of the address as sent, after `api/v1`:
                     // a client resolves the `Location` of a job by those,
@@ -1316,12 +1332,23 @@ impl std::io::Write for ChannelWriter {
 }
 
 /// A finished request's own response as the answer to fetching its
-/// result: a success is `200 OK` whatever the request's own status was.
+/// result, as the reference server gives it: the answer is `200 OK`
+/// whatever the request's own status was, a failure too, and that status
+/// is told in the header `AsyncResult` (`204 No Content`, `201 Created`,
+/// `400 Bad Request`); the headers and the body are the request's own.
+/// One without content says the type the reference server gives it.
 fn fetched(mut resp: Response<AxumBody>) -> Response<AxumBody> {
-    // (One without content too: a client that waits for `200` would wait
-    // for ever on the `204` of a delete.)
-    if resp.status().is_success() {
-        *resp.status_mut() = StatusCode::OK;
+    // (A client that waits for `200` would wait for ever on the `204` of
+    // a delete, and reads how the request ended from the header.)
+    let own = resp.status();
+    *resp.status_mut() = StatusCode::OK;
+    let said = format!("{} {}", own.as_u16(), own.canonical_reason().unwrap_or(""));
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(said.trim_end()) {
+        h.insert("AsyncResult", v);
+    }
+    if !h.contains_key(header::CONTENT_TYPE) {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     }
     resp
 }

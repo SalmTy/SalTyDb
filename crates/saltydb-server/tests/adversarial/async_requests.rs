@@ -860,7 +860,8 @@ fn a_write_with_an_unacceptable_accept() {
 
 /// The form of a result follows the `Accept` of the request that asks for
 /// it: the message (`application/http`) unless JSON is named, in whatever
-/// case, among whatever else.
+/// case, among whatever else, or plain text (for which the reference
+/// server gives the request's own response too).
 #[test]
 fn the_form_of_a_result_follows_accept() {
     let s = small_server();
@@ -875,6 +876,8 @@ fn the_form_of_a_result_follows_accept() {
         ("text/json", "application/http"),
         ("application/*", "application/http"),
         ("APPLICATION/JSON", "application/json"),
+        ("text/plain", "application/json"),
+        ("Text/Plain;q=0.5, image/png", "application/json"),
         ("application/json , */*", "application/json"),
         ("text/plain;q=0.5, application/json;q=0.1", "application/json"),
         ("application/json;odata.metadata=full;odata.streaming=true;IEEE754Compatible=false", "application/json"),
@@ -893,6 +896,153 @@ fn the_form_of_a_result_follows_accept() {
     let r = call(&s, "GET", &at, &[("Accept", "text/plain"), ("accept", "application/json;odata.metadata=none")], None);
     assert_eq!(r.kind(), "application/json");
     assert!(r.json().get("@odata.etag").is_none() && r.header("ETag").is_none(), "{}", r.text());
+}
+
+/// The answers of a request answered later, as the reference server was
+/// seen to give them, header by header: the 202 at once; the 202 of a
+/// result asked for while its request runs; the result fetched as JSON,
+/// always 200 with the request's own status in `AsyncResult` and its own
+/// headers and body (a request without content, one with a body, one that
+/// made something, one that failed); the result fetched as the message;
+/// either form of the same result, by the `Accept` of each fetch, as
+/// often as asked; and an id nobody was given.
+#[test]
+fn a_result_as_the_reference_server_gives_it() {
+    let s = small_server();
+    let made = s.post("Dimensions", dimension("Zed", "e1 e2 e3", ""));
+    assert_eq!(made.status, 201, "{}", made.text);
+    let plain_202 = |r: &Resp, what: &str| {
+        assert_eq!(r.status, 202, "{what}: {}", r.text());
+        assert_eq!(r.header("Content-Type"), Some("text/plain"), "{what}");
+        assert_eq!(r.header("Content-Length"), Some("0"), "{what}");
+        assert_eq!(r.header("OData-Version"), Some("4.0"), "{what}");
+        assert!(r.body.is_empty(), "{what}: {}", r.text());
+    };
+    let id_in = |location: &str| {
+        let id = location.split("_async('").nth(1).and_then(|r| r.strip_suffix("')")).unwrap_or_default().to_string();
+        assert!(!id.is_empty(), "{location}");
+        id
+    };
+
+    // The 202 at once: no content, the result's place relative to the
+    // address asked (two levels up from an element), the preference said.
+    let element = "Dimensions('Zed')/Hierarchies('Zed')/Elements('e1')";
+    let started = call(&s, "DELETE", element, &[JSON, ASYNC], None);
+    plain_202(&started, "a delete");
+    assert_eq!(started.header("Preference-Applied"), Some("respond-async"));
+    let location = started.header("Location").unwrap().to_string();
+    assert_eq!(location, format!("../../_async('{}')", id_in(&location)));
+    let deleted = result_at(element, &started);
+    let run = r#"{"Process":{"PrologProcedure":"n = 1;"}}"#;
+    let started = call(&s, "POST", "ExecuteProcess", &[JSON, ASYNC], Some(run));
+    plain_202(&started, "a run");
+    let location = started.header("Location").unwrap().to_string();
+    assert_eq!(location, format!("_async('{}')", id_in(&location)));
+    assert_eq!(started.header("Preference-Applied"), Some("respond-async"));
+    let ran = result_at("ExecuteProcess", &started);
+
+    // Asked for while its request runs: 202 again, naming itself from
+    // where it is, and no preference said.
+    let g = gate(&s, "Gate", 7);
+    let waiting = begin(&s, "POST", &g.run, &[JSON], Some("{}"));
+    for headers in [vec![JSON], vec![]] {
+        let r = call(&s, "GET", &waiting, &headers, None);
+        plain_202(&r, "a result not there yet");
+        assert_eq!(r.header("Location"), Some(format!("_async('{}')", id_of(&waiting)).as_str()));
+        assert_eq!(r.header("Preference-Applied"), None);
+        assert_eq!(r.header("AsyncResult"), None);
+    }
+    g.open();
+
+    // Fetched as JSON, a request without content (at once it is 204):
+    // 200, its status in the header, plain text of no length, no body.
+    // The same each time it is asked for, and without metadata.
+    assert_eq!(call(&s, "POST", "ExecuteProcess", &[JSON], Some(run)).status, 204);
+    for at in [&deleted, &ran] {
+        for accept in [JSON, JSON, ("Accept", "application/json;odata.metadata=none")] {
+            let r = finish(&s, at, &[accept]);
+            assert_eq!(r.status, 200, "{at}: {}", r.text());
+            assert_eq!(r.header("AsyncResult"), Some("204 No Content"), "{at}");
+            assert_eq!(r.header("Content-Type"), Some("text/plain"), "{at}");
+            assert_eq!(r.header("Content-Length"), Some("0"), "{at}");
+            assert_eq!(r.header("OData-Version"), Some("4.0"), "{at}");
+            assert!(r.body.is_empty(), "{at}: {}", r.text());
+        }
+    }
+    let gone = call(&s, "GET", element, &[JSON], None);
+    assert_eq!(gone.status, 404, "the element was deleted: {}", gone.text());
+
+    // A request with a body (200 at once): 200 and 200, the type, the
+    // entity tag and the body of the answer given at once.
+    let now = call(&s, "GET", "Dimensions('A')?$select=Name", &[JSON], None);
+    assert_eq!(now.status, 200, "{}", now.text());
+    let read = begin(&s, "GET", "Dimensions('A')?$select=Name", &[JSON], None);
+    for _ in 0..2 {
+        let r = finish(&s, &read, &[JSON]);
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.header("AsyncResult"), Some("200 OK"));
+        assert_eq!(r.kind(), "application/json");
+        assert_eq!(r.header("Content-Type"), now.header("Content-Type"));
+        assert!(r.header("ETag").is_some() && r.header("ETag") == now.header("ETag"), "{:?}", r.headers);
+        assert_eq!(r.text(), now.text());
+        assert_eq!(r.header("Content-Length"), Some(now.body.len().to_string().as_str()));
+    }
+
+    // A request that made something (201 at once): 200, and 201 in the header.
+    let r = finish(&s, &waiting, &[JSON]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.header("AsyncResult"), Some("201 Created"));
+    assert_eq!(r.kind(), "application/json");
+    assert_eq!(r.json()["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{}", r.text());
+
+    // One that failed: 200 all the same, its status in the header and its
+    // error the body. (Asked for as plain text, as the reference server
+    // was: the request's own response, not the message.)
+    let failed = begin(&s, "GET", "Dimensions('Nowhere')", &[JSON], None);
+    for accept in [JSON, ("Accept", "text/plain")] {
+        let r = finish(&s, &failed, &[accept]);
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.header("AsyncResult"), Some("404 Not Found"));
+        assert_eq!(r.kind(), "application/json");
+        assert_eq!(r.json()["error"]["code"], "278", "{}", r.text());
+    }
+
+    // Fetched as the message (no `Accept`, any type, the message's own):
+    // 200, binary, no status in a header; the body is the whole answer.
+    for accept in [None, Some(("Accept", "*/*")), Some(("Accept", "application/http"))] {
+        let headers: Vec<(&str, &str)> = accept.into_iter().collect();
+        let r = finish(&s, &ran, &headers);
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.header("Content-Type"), Some("application/http"));
+        assert_eq!(r.header("Content-Transfer-Encoding"), Some("binary"));
+        assert_eq!(r.header("OData-Version"), Some("4.0"));
+        assert_eq!(r.header("AsyncResult"), None);
+        assert_eq!(
+            r.text(),
+            "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nOData-Version: 4.0\r\n\r\n"
+        );
+        assert_eq!(r.header("Content-Length"), Some(r.body.len().to_string().as_str()));
+    }
+    let message = finish(&s, &read, &[]);
+    assert!(message.text().starts_with("HTTP/1.1 200 OK\r\n"), "{}", message.text());
+    assert!(message.text().ends_with(&format!("\r\n\r\n{}", now.text())), "{}", message.text());
+    let inner = embedded(&message);
+    assert_eq!(inner.header("Content-Type"), now.header("Content-Type"));
+    assert_eq!(inner.header("ETag"), now.header("ETag"));
+    assert_eq!(inner.header("Content-Length"), Some(now.body.len().to_string().as_str()));
+    assert!(finish(&s, &waiting, &[]).text().starts_with("HTTP/1.1 201 Created\r\n"));
+    assert!(finish(&s, &failed, &[]).text().starts_with("HTTP/1.1 404 Not Found\r\n"));
+    // (And as JSON again after the message: the form is each fetch's.)
+    assert_eq!(finish(&s, &ran, &[JSON]).header("AsyncResult"), Some("204 No Content"));
+
+    // An id nobody was given.
+    let unknown = call(&s, "GET", "_async('zzzznotanid')", &[JSON], None);
+    assert_eq!(unknown.status, 404, "{}", unknown.text());
+    assert_eq!(
+        unknown.json(),
+        json!({ "error": { "code": "278", "message": "Resource '/api/v1/_async('zzzznotanid')' not found" } })
+    );
+    assert_eq!(unknown.header("AsyncResult"), None);
 }
 
 /// JSON refused outright (`application/json;q=0`) beside the message
@@ -1516,10 +1666,12 @@ fn results_hold_the_answers_given_at_once() {
         // (Read again: the same bytes.)
         assert_eq!(call(&s, "GET", &at, &[], None).body, message.body, "{what}");
         let as_json = finish(&s, &at, &[JSON]);
-        // (A success is fetched with 200 whatever its own status was, one without content too:
-        // a client that polls for 200 would wait for ever on 204.)
-        let expected = if (200..300).contains(&now.status) { 200 } else { now.status };
-        assert_eq!(as_json.status, expected, "{what}: as JSON");
+        // (Fetched with 200 whatever its own status was, a failure too and one without
+        // content: a client that polls for 200 would wait for ever on 204. The status the
+        // request ended with is in the header.)
+        assert_eq!(as_json.status, 200, "{what}: as JSON");
+        let told = as_json.header("AsyncResult").unwrap_or_default();
+        assert_eq!(told.split(' ').next(), Some(now.status.to_string().as_str()), "{what}: as JSON says {told}");
         assert_eq!(as_json.body, now.body, "{what}: as JSON");
         if now.status != 204 {
             assert_eq!(as_json.header("Content-Type"), now.header("Content-Type"), "{what}: as JSON");
@@ -1578,7 +1730,9 @@ fn a_server_side_failure_later_as_at_once() {
     let at = begin(&s, "POST", "ExecuteMDX", &[], Some(query));
     same(&now, &embedded(&finish(&s, &at, &[])), "the query");
     let as_json = finish(&s, &at, &[JSON]);
-    assert_eq!((as_json.status, as_json.json()), (500, now.json()));
+    // (As JSON the result is 200 and says the 500 in its header.)
+    assert_eq!((as_json.status, as_json.json()), (200, now.json()));
+    assert_eq!(as_json.header("AsyncResult"), Some("500 Internal Server Error"));
     alive(&s);
 }
 

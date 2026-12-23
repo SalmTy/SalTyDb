@@ -146,7 +146,8 @@ fn async_results_as_json() {
         assert!(a.json().get("@odata.etag").is_none(), "{accept}");
         assert!(a.etag.is_none(), "{accept}");
     }
-    // A failed request keeps its status.
+    // A failed request is fetched with 200 too, its error the body (its
+    // status is in the header `AsyncResult`: see the adversarial tests).
     let failed = send(&base, "GET", "Dimensions('Nope')", &[("Prefer", "respond-async")], Value::Null);
     let location = failed.location.expect("location");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -164,7 +165,8 @@ fn async_results_as_json() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(a.status, 404);
+    assert_eq!(a.status, 200);
+    assert_eq!(a.json()["error"]["code"], "278", "{}", a.text);
     assert!(a.json()["error"]["message"].is_string());
 }
 

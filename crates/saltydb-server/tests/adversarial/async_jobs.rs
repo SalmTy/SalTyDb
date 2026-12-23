@@ -146,6 +146,21 @@ fn json_result(s: &Server, job: &str, headers: &[(&str, &str)]) -> Got {
     result(s, job, &all)
 }
 
+/// The status a request ended with, as its result fetched as JSON tells
+/// it: the result itself is always 200 and names the status in
+/// `AsyncResult`. An answer that is no result (a request refused at once,
+/// a result that is gone or nobody's) has no such header: its own status.
+#[track_caller]
+fn ended(a: &Got) -> u16 {
+    match a.header("AsyncResult") {
+        Some(told) => {
+            assert_eq!(a.status, 200, "a result fetched as JSON is 200 ({told}): {}", a.text);
+            told.split(' ').next().and_then(|code| code.parse().ok()).unwrap_or_else(|| panic!("AsyncResult: {told}"))
+        }
+        None => a.status,
+    }
+}
+
 /// A server of one database `db`, its settings as `tune` leaves them.
 fn server(tune: impl FnOnce(&mut Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
@@ -439,7 +454,7 @@ fn a_batch_past_the_limit_sent_async_is_refused_whole() {
         }
         _ => started,
     };
-    assert!((400..500).contains(&refused.status), "{} {}", refused.status, refused.text);
+    assert!((400..500).contains(&ended(&refused)), "{} {}", refused.status, refused.text);
     assert_eq!(cell(&s, "a", "v"), Value::Null);
 }
 
@@ -508,7 +523,7 @@ fn batches_that_cannot_be_read_sent_async_fail_as_the_clients_error() {
             202 => json_result(&s, &resolve(&url_of(&s, "$batch"), started.header("Location").unwrap()), &[]),
             _ => started,
         };
-        assert!((400..500).contains(&a.status), "{content_type} {body:?}: {} {}", a.status, a.text);
+        assert!((400..500).contains(&ended(&a)), "{content_type} {body:?}: {} {}", a.status, a.text);
         assert!(a.body["error"].is_object(), "{content_type} {body:?}: {}", a.text);
     }
     until(10, "no thread of a batch is left", || running(&s, &[], "$batch").is_empty());
@@ -733,7 +748,7 @@ fn a_job_is_cancelled_by_an_administrator_and_by_no_other_user() {
     assert_eq!(cancelled.status, 204, "{}", cancelled.text);
     // (The gate stays shut: the run ends by the cancellation alone.)
     let a = json_result(&s, &job, &[("Authorization", &bo)]);
-    assert_eq!((a.status, a.code()), (500, "174"), "{}", a.text);
+    assert_eq!((ended(&a), a.code()), (500, "174"), "{}", a.text);
     assert!(!all_or_nothing(&s, &admin), "a cancelled run was applied");
     assert!(running(&s, &admin, "Gate").is_empty());
 }
@@ -863,7 +878,7 @@ fn a_cancelled_job_has_the_cancellation_as_its_result() {
     assert!(cancel_thread(&s, "Gate", 20), "no thread of the job to cancel");
     for _ in 0..3 {
         let a = json_result(&s, &job, &[]);
-        assert_eq!((a.status, a.code()), (500, "174"), "{}", a.text);
+        assert_eq!((ended(&a), a.code()), (500, "174"), "{}", a.text);
     }
     let a = result(&s, &job, &[]);
     assert_eq!(a.status, 200, "{}", a.text);
@@ -1024,7 +1039,7 @@ fn a_job_waiting_for_a_lock_is_cancelled_without_the_holder() {
     assert!(cancel_thread(&s, "Want", 20));
     // (Still held: the gate is shut.)
     let a = json_result(&s, &want, &[]);
-    assert_eq!((a.status, a.code()), (500, "174"), "{}", a.text);
+    assert_eq!((ended(&a), a.code()), (500, "174"), "{}", a.text);
     assert_eq!(call(&s, "GET", &hold, &[], &Value::Null).status, 202);
     assert_eq!(running(&s, &[], "Hold").len(), 1);
     assert_eq!(cell(&s, "a", "v"), Value::Null);
@@ -1059,7 +1074,7 @@ fn a_user_at_their_share_of_requests_still_reads_and_deletes_their_jobs() {
         assert_eq!(a.status, 204, "{}", a.text);
     }
     let a = json_result(&s, &jobs[1], &[("Authorization", &bo)]);
-    assert_eq!((a.status, a.code()), (500, "174"), "{}", a.text);
+    assert_eq!((ended(&a), a.code()), (500, "174"), "{}", a.text);
     assert_eq!(call(&s, "GET", &jobs[0], &[("Authorization", &bo)], &Value::Null).status, 410);
 }
 
@@ -1095,7 +1110,7 @@ fn a_user_at_their_share_of_requests_can_cancel_their_own_jobs() {
     }
     for job in jobs {
         let a = json_result(&s, &job, &[("Authorization", &bo)]);
-        assert_eq!((a.status, a.code()), (500, "174"), "{}", a.text);
+        assert_eq!((ended(&a), a.code()), (500, "174"), "{}", a.text);
     }
 }
 
@@ -1447,10 +1462,10 @@ fn failed_jobs_keep_their_errors_and_give_their_places_back() {
     }
     for (what, job) in &jobs {
         let a = json_result(&s, job, &[]);
-        assert!((400..500).contains(&a.status), "{what}: {} {}", a.status, a.text);
+        assert!((400..500).contains(&ended(&a)), "{what}: {} {}", a.status, a.text);
         assert!(a.body["error"]["message"].is_string(), "{what}: {}", a.text);
         let e = result(&s, job, &[]);
-        assert_eq!((e.status, embedded(&e.text).0), (200, a.status), "{what}: {}", e.text);
+        assert_eq!((e.status, embedded(&e.text).0), (200, ended(&a)), "{what}: {}", e.text);
     }
     assert_eq!(call(&s, "GET", "Cubes", &[LATER], &Value::Null).status, 503);
     until(10, "no thread is left", || running(&s, &[], "").len() <= 1);
@@ -1784,7 +1799,7 @@ fn a_job_cancelled_by_the_stop_of_the_server_leaves_nothing() {
     s.registry.cancel_running();
     until(20, "the run ends", || running(&s, &[], "Gate").is_empty());
     let a = json_result(&s, &job, &[]);
-    assert_eq!((a.status, a.code()), (500, "174"), "{}", a.text);
+    assert_eq!((ended(&a), a.code()), (500, "174"), "{}", a.text);
     let id = job.rsplit('/').next().unwrap().to_string();
     let s = within(60, "the restart", move || s.restart());
     assert!(!all_or_nothing(&s, &[]), "a cancelled run was applied");

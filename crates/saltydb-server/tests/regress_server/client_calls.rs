@@ -224,8 +224,9 @@ fn fetched(s: &Server, method: &str, path: &str) -> Answer {
 }
 
 /// The result of a request that succeeded without content is fetched with
-/// `200`, as any that succeeded: a client that waits for `200` or `201`
-/// would wait for ever on `204`.
+/// `200`, as any result is: a client that waits for `200` or `201` would
+/// wait for ever on `204`. How the request ended is in `AsyncResult`, for
+/// one that failed too (the client reads the status out of it).
 #[test]
 fn a_result_without_content_is_fetched_with_200() {
     let s = serve();
@@ -233,11 +234,14 @@ fn a_result_without_content_is_fetched_with_200() {
     s.ok("POST", "Dimensions", dimension("Spare", "x", ""));
     let a = fetched(&s, "DELETE", "Dimensions('Spare')");
     assert_eq!((a.status, a.text.as_str()), (200, ""));
+    assert_eq!(a.header("AsyncResult"), Some("204 No Content"));
     assert_eq!(s.get("Dimensions('Spare')").status, 404);
-    // One with content, and one that failed, as before.
+    // One with content, and one that failed.
     let a = fetched(&s, "GET", "Dimensions('A')?$select=Name");
     assert_eq!((a.status, &a.body["Name"]), (200, &json!("A")));
-    assert_eq!(fetched(&s, "DELETE", "Dimensions('Spare')").status, 404);
+    assert_eq!(a.header("AsyncResult"), Some("200 OK"));
+    let a = fetched(&s, "DELETE", "Dimensions('Spare')");
+    assert_eq!((a.status, a.header("AsyncResult"), a.code()), (200, Some("404 Not Found"), "278"), "{}", a.text);
 }
 
 /// The compact format is asked for in `Accept` as in `$format`; `$format`

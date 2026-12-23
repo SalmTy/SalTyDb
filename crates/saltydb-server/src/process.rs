@@ -1,5 +1,5 @@
 //! Process resources: `Processes`, their execution and compile actions,
-//! unbound `ExecuteProcessWithReturn` / `CompileProcess`, and the process
+//! unbound `ExecuteProcess` / `ExecuteProcessWithReturn` / `CompileProcess`, and the process
 //! error logs (`ErrorLogFiles`, `Processes('p')/ErrorLogs`).
 
 use std::collections::VecDeque;
@@ -150,7 +150,7 @@ impl ErrorLogs {
 /// Whether a path addresses process resources (handled here).
 pub fn handles(segs: &[Segment]) -> bool {
     segs.first().is_some_and(|s| {
-        ["processes", "errorlogfiles", "executeprocesswithreturn", "compileprocess"]
+        ["processes", "errorlogfiles", "executeprocess", "executeprocesswithreturn", "compileprocess"]
             .contains(&s.name.to_ascii_lowercase().as_str())
     })
 }
@@ -306,6 +306,19 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let p = parse_unbound(def)?;
             let outcome = run(db, svc, &p, &v)?;
             Ok(result_reply(prefix, svc, &outcome, opts))
+        }
+        // (The same run answered as `Execute` answers one that is kept:
+        // nothing, or the error of a run that was aborted or rolled back.)
+        ("executeprocess", "POST", None, 1) => {
+            require_admin()?;
+            let v = parse_body(body)?;
+            let def = v.get("Process").ok_or_else(|| bad_request("'Process' is required"))?;
+            let p = parse_unbound(def)?;
+            let outcome = run(db, svc, &p, &v)?;
+            if let Some(log) = &outcome.log {
+                svc.error_logs.add(log);
+            }
+            execute_reply(&outcome)
         }
         ("compileprocess", "POST", None, 1) => {
             require_admin()?;

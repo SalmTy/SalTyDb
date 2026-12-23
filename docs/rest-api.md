@@ -542,7 +542,7 @@ the reference server, so a process reads it as a file.
 | `GET Processes('p')?$expand=ErrorLogs($select=Timestamp;$top=1)` | The process with the error logs of its runs |
 | `POST Processes('p')/tm1.Execute` | Run, `204` |
 | `POST Processes('p')/tm1.Compile` | The first compile error (`Procedure`, `LineNumber`, `Message`), or an empty list |
-| `POST ExecuteProcessWithReturn`, `POST CompileProcess` | The same for an unsaved definition: `{"Process": {...}, "Parameters": [...]}` |
+| `POST ExecuteProcess`, `POST ExecuteProcessWithReturn`, `POST CompileProcess` | The same for an unsaved definition: `{"Process": {...}, "Parameters": [...]}` |
 | `GET Processes('p')/ErrorLogs` | Timestamps of the process's error logs (`$filter`, `$orderby`, `$top`, `$skip`) |
 | `GET Processes('p')/ErrorLogs('<Timestamp>')/Content` | The text of that error log |
 | `GET ErrorLogFiles`, `GET ErrorLogFiles('f')/Content` | Error log files and their text |
@@ -649,13 +649,14 @@ Preference-Applied: respond-async
 
 | Request | Result |
 | --- | --- |
-| `GET _async('id')` | `202` while running; then `200` with `Content-Type: application/http` whose body is the complete original response (status line, headers, body) |
-| `GET _async('id')` with `Accept: application/json` | `202` while running; then the original response itself: its headers and its JSON body, with `200` when the request succeeded (as in TM1, whatever its own success status was) and its own status when it failed. Parameters of the media type are allowed (`application/json;charset=utf-8`). With `odata.metadata=none` among them (`application/json;charset=utf-8;odata.metadata=none`) the body and headers come without entity tags. |
+| `GET _async('id')` (no `Accept`, `*/*` or `application/http`) | `202` while running (`Content-Type: text/plain`, no content, `Location: _async('id')`); then `200` with `Content-Type: application/http` and `Content-Transfer-Encoding: binary`, whose body is the complete original response (status line, headers, body) |
+| `GET _async('id')` with `Accept: application/json` (or `text/plain`) | `202` while running; then the original response itself, as in TM1: always `200`, with the status the request ended with in the header `AsyncResult` (`AsyncResult: 204 No Content`, `201 Created`, `404 Not Found`), and the request's own headers and body. A request that failed is `200` too: read `AsyncResult` to tell. One that answered without content has `Content-Type: text/plain` and `Content-Length: 0`. Parameters of the media type are allowed (`application/json;charset=utf-8`). With `odata.metadata=none` among them (`application/json;charset=utf-8;odata.metadata=none`) the body and headers come without entity tags. |
 | `DELETE _async('id')` | `204`; the result is discarded and later reads get `410 Gone`. A request still running goes on to its end (its changes are made) and holds its place among `MaxAsyncJobs` until then; cancel it through `Threads` to end it sooner |
 | unknown id | `404` |
 
 The `Location` is relative to the address the request was sent to, by its slashes as sent (a
-`/` inside a quoted key counts, as a client resolving it counts it). Results can be read
+`/` inside a quoted key counts, as a client resolving it counts it). The form of a result is
+chosen by the `Accept` of each request for it, not by the request that started it. Results can be read
 repeatedly and are kept for `Server.AsyncResultRetentionSeconds` from when their request ended;
 read after that they answer `404`. At most `Server.MaxAsyncJobs` requests may be pending or
 retained at a time per database. A result is its sender's: a user made later under the name of
