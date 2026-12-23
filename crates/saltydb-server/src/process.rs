@@ -768,6 +768,12 @@ fn patch_of(v: &Value, updated: &Process) -> ti::ProcessPatch {
 /// An unbound process definition (`ExecuteProcessWithReturn`); its name may
 /// be empty.
 fn parse_unbound(v: &Value) -> R<Process> {
+    // (A variable that does not say which field of the source it is: the
+    // reference server refuses the process.)
+    let unplaced = |v: &Value| v.get("Position").is_none_or(Value::is_null);
+    if v.get("Variables").and_then(Value::as_array).is_some_and(|all| all.iter().any(unplaced)) {
+        return Err(Reply::error(400, "114", "A variable of the process has no 'Position'."));
+    }
     let mut with_name = v.clone();
     if let Some(m) = with_name.as_object_mut() {
         if m.get("Name").and_then(Value::as_str).is_none_or(str::is_empty) {

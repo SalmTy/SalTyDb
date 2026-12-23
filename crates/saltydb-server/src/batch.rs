@@ -105,6 +105,7 @@ fn written_beside(
         plain: false,
         compact: false,
         unacceptable: false,
+        no_json: false,
     };
     Some((depends_on, group.and_then(Value::as_str).map(String::from), conditions))
 }

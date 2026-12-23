@@ -240,7 +240,7 @@ fn a_result_without_content_is_fetched_with_200() {
     let a = fetched(&s, "GET", "Dimensions('A')?$select=Name");
     assert_eq!((a.status, &a.body["Name"]), (200, &json!("A")));
     assert_eq!(a.header("AsyncResult"), Some("200 OK"));
-    let a = fetched(&s, "DELETE", "Dimensions('Spare')");
+    let a = fetched(&s, "GET", "Dimensions('Spare')");
     assert_eq!((a.status, a.header("AsyncResult"), a.code()), (200, Some("404 Not Found"), "278"), "{}", a.text);
 }
 

@@ -178,7 +178,7 @@ fn an_element_to_read_refuses_the_whole_list() {
 fn a_user_runs_no_unsaved_process() {
     let s = guarded();
     let p = json!({ "Process": { "Name": "x", "PrologProcedure": "CellPutN(1, 'C', 'a', 'v');" } });
-    for path in ["ExecuteProcessWithReturn", "CompileProcess"] {
+    for path in ["ExecuteProcess", "ExecuteProcessWithReturn", "CompileProcess"] {
         assert!(s.by("u1", "POST", path, p.clone()).status >= 400, "{path}");
     }
     assert_eq!(

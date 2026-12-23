@@ -72,9 +72,13 @@ same error code.
   or `text/plain` as the request's own response: always `200`, the status the request ended with
   in `AsyncResult` (`204 No Content`, `201 Created`, `400 Bad Request`), its own headers and
   body. They can be read repeatedly, in either form; `DELETE` gives `204`, then `410`; unknown ids
-  give `404`. Works for `$batch` too. One thing TM1 does is not done: a request whose address
-  names something that is not there is taken (`202`) and its result holds the `404`, where TM1
-  answers `404` at once (seen for the `DELETE` of an element).
+  give `404`. Works for `$batch` too. The `DELETE` of something that is not there is answered
+  `404` at once (seen in TM1 for an element; other methods, and a member of a subset, were not
+  asked, and are taken here with `202`, their result holding the `404`).
+* An `Accept` without JSON (`text/plain`, `application/http`) on a request answered with JSON or
+  with nothing is `400`, and the request does nothing (seen for `ExecuteProcess`).
+* `Cache-Control: no-cache` on every answer but the `204` of a run or a sign-out and the text of a
+  log; `Content-Type: text/plain` on `204`; `Location` of a new cellset.
 
 **MDX and cellsets**
 * `ExecuteMDX` returns `201` with the cellset; the last axis is the slicer, holding every cube
@@ -357,6 +361,9 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | Sandbox storage | A copy of changed data per sandbox, loaded and unloaded | A layer of changed cells over the live base data; always loaded (`IsLoaded` true, `IsQueued` false) | Cubes are too large to copy; base changes show through |
 | Deleting a dimension's default hierarchy | Allowed; leaves only `Leaves` | Rejected (400) | Protects the model from an unusable dimension |
 | Service document and `$metadata` | All TM1 entity sets | Only implemented features | Unported features are not advertised |
+| `Connection: keep-alive` on every answer | Sent | Not sent (written in the message of an `_async` result, as TM1 does) | What HTTP/1.1 means without it; it has no place in HTTP/2 |
+| `Content-Length: 0` on `204` | Sent | Not sent | HTTP forbids it (RFC 9110, 8.6) |
+| Type of a process error log's text | `text/plain` | `text/plain; charset=utf-8` | Without it a client may read the text in another character set |
 | Error messages | TM1 wording | SalTyDB's own wording; the same status and error code | Clients act on the status and the code |
 | `$batch` `dependsOn`, `atomicityGroup`, `$<id>` references | Rejected (`400`) | Supported (OData 4.01) | Atomic multi-request transactions |
 | `NON EMPTY` over tuples with calculated members | Decided by the tuple's stored members alone: kept where those hold data, whatever the calculated member gives. A member that is `null` (a spacer) stays beside a stored member with data, and beside another such member; a member that is a constant is dropped beside a stored member without data. On an axis put together from many crossjoins of layered calculated members the columns come and go from run to run: seven different lists of columns in forty runs of one query, three columns that hold values kept in 27 to 33 of them, none of the lists the columns with a value | By the cells' values, the same every time: the columns that hold a value in some row. Spacer members are dropped with the rest of the empty ones, deliberately: reports that put `null` members under `NON EMPTY` as separators lean on the reference server ignoring calculated members there | The reference server's answer is not one answer; the query and its answer without `NON EMPTY` (the same on both servers, cell for cell) are the test `ledger_shape` |

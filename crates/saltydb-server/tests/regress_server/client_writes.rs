@@ -190,6 +190,58 @@ fn a_quote_inside_a_field_opens_a_section_to_the_next_quote() {
     assert_eq!(cell(&s, "c", "s"), "two\nlines");
 }
 
+/// A process sent with the request whose variables do not say which field
+/// they are is refused, as on the reference server (code 114), and does
+/// not run; with their positions it reads a native view made over REST as
+/// one is made: empty cells and totals left out until a process says
+/// otherwise.
+#[test]
+fn a_variable_without_a_position_is_refused_and_a_view_made_over_rest_leaves_out() {
+    let s = serve();
+    small(&s);
+    s.ok("POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update("a", "v", 5));
+    let axis = |d: &str| {
+        json!([{ "Subset": { "Hierarchy@odata.bind": format!("Dimensions('{d}')/Hierarchies('{d}')"),
+            "Expression": format!("{{[{d}].[{d}].Members}}") } }])
+    };
+    let kind = format!("{SCHEMA_ALIAS}.NativeView");
+    s.ok(
+        "POST",
+        "Cubes('C')/Views",
+        json!({ "@odata.type": kind, "Name": "N", "Columns": axis("M"), "Rows": axis("A"),
+            "SuppressEmptyColumns": false, "SuppressEmptyRows": false }),
+    );
+    let process = |variables: Value, prolog: &str| {
+        json!({ "Process": { "PrologProcedure": format!("n = 0;\n{prolog}"), "DataProcedure": "n = n + 1;",
+            "EpilogProcedure": "CellPutN(n, 'C', 'b', 'v');", "Variables": variables,
+            "DataSource": { "Type": "VIEW", "dataSourceNameForServer": "C", "view": "N" } } })
+    };
+    let bare = json!([{ "Name": "v1", "Type": "String" }, { "Name": "v2", "Type": "String" }]);
+    let null = json!([{ "Name": "v1", "Type": "String", "Position": null }]);
+    let one = json!([{ "Name": "v1", "Type": "String", "Position": 1 }, { "Name": "v2", "Type": "String" }]);
+    for path in ["ExecuteProcess", "ExecuteProcessWithReturn"] {
+        for variables in [&bare, &null, &one] {
+            let a = s.post(path, process(variables.clone(), ""));
+            assert_eq!((a.status, a.code()), (400, "114"), "{path} {variables}: {}", a.text);
+        }
+    }
+    assert_eq!(cell(&s, "b", "v"), Value::Null, "nothing ran");
+    let placed = json!([{ "Name": "v1", "Type": "String", "Position": 1, "StartByte": 0, "EndByte": 0 }]);
+    let a = s.post("ExecuteProcess", process(placed.clone(), ""));
+    assert_eq!(a.status, 204, "{}", a.text);
+    assert_eq!(cell(&s, "b", "v"), 1.0, "the one stored leaf");
+    let every = "ViewExtractSkipZeroesSet('C', 'N', 0);\nViewExtractSkipCalcsSet('C', 'N', 0);";
+    let a = s.post("ExecuteProcess", process(placed, every));
+    assert_eq!(a.status, 204, "{}", a.text);
+    assert!(cell(&s, "b", "v").as_f64().unwrap() > 4.0, "every cell of the view");
+    // A run that fails answers with its error, and its log is there to read.
+    let logs = || s.ok("GET", "ErrorLogFiles", Value::Null)["value"].as_array().unwrap().len();
+    let before = logs();
+    let a = s.post("ExecuteProcess", process(json!([]), "ProcessError;"));
+    assert!(a.status >= 400 && a.body["error"]["message"].is_string(), "{} {}", a.status, a.text);
+    assert_eq!(logs(), before + 1, "the failed run's log");
+}
+
 /// A process sets the order of a dimension: its elements and the
 /// components of its consolidations are put in it when the procedure's
 /// changes land, an element the procedure adds among them. The order is

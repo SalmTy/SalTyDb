@@ -94,6 +94,9 @@ pub(crate) fn execute_mdx_text(
             *c = format!("{prefix}{c}");
         }
     }
+    for (_, at) in reply.headers.iter_mut().filter(|(k, _)| *k == "Location") {
+        *at = format!("{prefix}{at}");
+    }
     Ok(reply)
 }
 
@@ -355,12 +358,14 @@ fn execute_query(
         crate::batch::made_in_change_set(&cellset.id);
     }
     let context = format!("$metadata#Cellsets{}/$entity", select_expand_context("Cellset", opts, 0));
+    // (Made, so it says where it is, as on the reference server.)
+    let place = crate::rest::entity("Cellsets", &cellset.id);
     if let Some(reply) = crate::rest::stream_cellset(&model, &cellset, opts, context.clone(), 201)? {
-        return Ok(reply);
+        return Ok(reply.with_header("Location", place));
     }
     let mut v = render_entity(&model, &Node::Cellset(cellset), opts)?;
     prepend_context(&mut v, context);
-    Ok(Reply::json(201, v))
+    Ok(Reply::json(201, v).with_header("Location", place))
 }
 
 /// The updates of a cellset's cells: `{"Updates":[{"Ordinal":0,"Value":5}]}`

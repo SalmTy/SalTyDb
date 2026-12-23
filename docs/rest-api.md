@@ -637,6 +637,18 @@ SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
   nothing in the group is applied: the failing request keeps its error and the others get `424`.
   Cell values written in the group become readable once it commits.
 
+## Headers of answers
+
+* An `Accept` that leaves JSON out (`text/plain`, `application/http`) is refused with `400` before
+  the request does anything, where the answer is JSON or empty, as in TM1 (a process asked for so
+  does not run). `$metadata`, `/$count`, `/$value` and a document's or log's `Content` are given;
+  `$format` stands before the header. No `Accept`, `*/*` and `application/*` take JSON.
+* `Cache-Control: no-cache` is on every answer but those of an action without content (a run of
+  `ExecuteProcess`, a sign-out), and of text and documents.
+* `204` has `Content-Type: text/plain`.
+* A query's or view's new cellset says where it is: `Location: Cellsets('id')`, relative to the
+  address asked (`../../Cellsets('id')` for a view's `Execute`).
+
 ## Asynchronous requests
 
 Any request (including `$batch`) sent with `Prefer: respond-async` returns immediately:
@@ -656,7 +668,8 @@ Preference-Applied: respond-async
 
 The `Location` is relative to the address the request was sent to, by its slashes as sent (a
 `/` inside a quoted key counts, as a client resolving it counts it). The form of a result is
-chosen by the `Accept` of each request for it, not by the request that started it. Results can be read
+chosen by the `Accept` of each request for it, not by the request that started it. A request to delete
+something that is not there (in `Dimensions` or `Cubes`, found by its name; not a member of a subset) is answered `404` at once, as in TM1. Results can be read
 repeatedly and are kept for `Server.AsyncResultRetentionSeconds` from when their request ended;
 read after that they answer `404`. At most `Server.MaxAsyncJobs` requests may be pending or
 retained at a time per database. A result is its sender's: a user made later under the name of

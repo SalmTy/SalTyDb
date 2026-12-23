@@ -653,7 +653,18 @@ impl Work {
         }
     }
 
+    /// Whether this deletes something the model does not hold.
+    fn deletes_nothing(&self) -> bool {
+        self.method == "DELETE" && rest::names_nothing(&self.hosted.db, &self.services(), &self.resource)
+    }
+
+    /// Runs the request; its answer says that it is not to be kept.
     fn run(self) -> Reply {
+        let method = self.method.clone();
+        not_kept(self.run_listed(), &method)
+    }
+
+    fn run_listed(self) -> Reply {
         // Listed in `Threads` while it runs; cancellation reaches the work
         // through this thread's token.
         let session = self.session.as_deref().and_then(|s| self.hosted.sessions.number(s));
@@ -911,12 +922,17 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                             if_none_match: joined(&headers, header::IF_NONE_MATCH),
                             plain: json_accepted(&headers) == Some(true),
                             compact: compact_accepted(&headers),
+                            no_json: rest::Conditions::no_json(
+                                headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok()),
+                            ),
                             unacceptable: rest::Conditions::unacceptable(
                                 headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok()),
                             ),
                         },
                     };
-                    if prefers_async(&headers) {
+                    // (Something to delete that is not there is answered at
+                    // once, as on the reference server.)
+                    if prefers_async(&headers) && !work.deletes_nothing() {
                         hosted.jobs.start(work, depth)
                     } else {
                         // Engine calls may block (fsync, large scans): keep
@@ -1336,7 +1352,6 @@ impl std::io::Write for ChannelWriter {
 /// whatever the request's own status was, a failure too, and that status
 /// is told in the header `AsyncResult` (`204 No Content`, `201 Created`,
 /// `400 Bad Request`); the headers and the body are the request's own.
-/// One without content says the type the reference server gives it.
 fn fetched(mut resp: Response<AxumBody>) -> Response<AxumBody> {
     // (A client that waits for `200` would wait for ever on the `204` of
     // a delete, and reads how the request ended from the header.)
@@ -1347,10 +1362,25 @@ fn fetched(mut resp: Response<AxumBody>) -> Response<AxumBody> {
     if let Ok(v) = HeaderValue::from_str(said.trim_end()) {
         h.insert("AsyncResult", v);
     }
-    if !h.contains_key(header::CONTENT_TYPE) {
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    }
     resp
+}
+
+const NOT_KEPT: HeaderValue = HeaderValue::from_static("no-cache");
+
+/// An answer with `Cache-Control: no-cache`, as the reference server gives
+/// it: all but an action's that has no content (a run, a sign-out) and
+/// content that is not JSON (a log's text).
+fn not_kept(mut reply: Reply, method: &str) -> Reply {
+    use crate::rest::Body;
+    let without = match &reply.body {
+        Body::Empty => method == "POST",
+        Body::Text(_) | Body::Xml(_) | Body::Bytes(_) => true,
+        Body::Json(_) | Body::Stream(_) => false,
+    };
+    if !without {
+        reply.headers.insert(0, ("Cache-Control", "no-cache".into()));
+    }
+    reply
 }
 
 /// A response without a body, as the asynchronous-request resources give.
@@ -1363,8 +1393,11 @@ fn empty_response(status: StatusCode) -> Response<AxumBody> {
     resp
 }
 
+/// A refusal as a response.
 fn response_of(reply: Reply) -> Response<AxumBody> {
-    response_with(reply, None)
+    let mut resp = response_with(reply, None);
+    resp.headers_mut().insert(header::CACHE_CONTROL, NOT_KEPT);
+    resp
 }
 
 /// How a response is compressed.
@@ -1586,6 +1619,10 @@ fn headed(
             h.insert(*k, v);
         }
     }
+    // (No content has a type too, as on the reference server.)
+    if status == StatusCode::NO_CONTENT && !h.contains_key(header::CONTENT_TYPE) {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    }
     resp
 }
 
@@ -1802,20 +1839,33 @@ fn http_head(kept: &Kept) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or(""));
     // (A reply that names its own type, as JSON without metadata does, is
     // sent with that type alone, as the answer given at once is.)
-    let own = kept.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Type")).map(|(_, v)| v.as_str());
-    match own.or(kept.content_type) {
-        Some(ct) => {
-            let ct: String = ct.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-            out.push_str(&format!("Content-Length: {}\r\nContent-Type: {ct}\r\n", kept.bytes.len()));
-            for (k, v) in kept.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("Content-Type")) {
-                // (A header is one line: no value starts another.)
-                let v: String = v.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-                out.push_str(&format!("{k}: {v}\r\n"));
-            }
-        }
-        None => out.push_str("Content-Type: text/plain\r\nContent-Length: 0\r\n"),
+    let own = |name: &str| kept.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let mut line = |k: &str, v: &str| {
+        // (A header is one line: no value starts another.)
+        let v: String = v.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+        out.push_str(&format!("{k}: {v}\r\n"));
+    };
+    // (In the order the reference server writes them. Its message says
+    // `Connection` too, though it is no connection's.)
+    let content_type = own("Content-Type").or(kept.content_type);
+    if content_type.is_none() {
+        line("Content-Type", "text/plain");
     }
-    out.push_str("OData-Version: 4.0\r\n\r\n");
+    line("Content-Length", &kept.bytes.len().to_string());
+    line("Connection", "keep-alive");
+    if let Some(v) = own("Cache-Control") {
+        line("Cache-Control", v);
+    }
+    if let Some(v) = content_type {
+        line("Content-Type", v);
+    }
+    for (k, v) in &kept.headers {
+        if !["Content-Type", "Cache-Control"].iter().any(|written| k.eq_ignore_ascii_case(written)) {
+            line(k, v);
+        }
+    }
+    line("OData-Version", "4.0");
+    out.push_str("\r\n");
     out.into_bytes()
 }
 
@@ -2112,6 +2162,7 @@ impl AsyncJobs {
         let h = resp.headers_mut();
         h.insert(header::LOCATION, HeaderValue::from_str(&format!("{prefix}_async('{id}')")).expect("ascii id"));
         h.insert("Preference-Applied", HeaderValue::from_static("respond-async"));
+        h.insert(header::CACHE_CONTROL, NOT_KEPT);
         resp
     }
 
@@ -2165,7 +2216,9 @@ impl AsyncJobs {
                 // place until then.)
                 job.state = JobState::Deleted;
                 job.bytes = 0;
-                return empty_response(StatusCode::NO_CONTENT);
+                let mut resp = empty_response(StatusCode::NO_CONTENT);
+                resp.headers_mut().insert(header::CACHE_CONTROL, NOT_KEPT);
+                return resp;
             }
             (m, _) => return response_of(Reply::error(405, "278", format!("{m} not allowed on _async resources."))),
         };
@@ -2204,6 +2257,7 @@ impl AsyncJobs {
                 }
                 h.insert("Content-Transfer-Encoding", HeaderValue::from_static("binary"));
                 h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/http"));
+                h.insert(header::CACHE_CONTROL, NOT_KEPT);
                 h.insert("OData-Version", HeaderValue::from_static("4.0"));
                 resp
             }
