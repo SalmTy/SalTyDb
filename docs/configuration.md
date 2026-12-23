@@ -5,7 +5,7 @@ SalTyDB is configured by a single JSON file, passed with `--config <path>` or th
 
 * Every section and field is optional; omitted values use the defaults below.
 * Unknown fields are rejected at startup, so typos are reported instead of silently ignored.
-* Relative paths are resolved against the directory that contains the config file (every path setting: data, backup, log, report and process file folders, certificate, key, secret and JWKS files).
+* Relative paths are resolved against the directory that contains the config file (the data, backup, log and report folders, the certificate, key and secret files). Two settings take an absolute path only, `Processes.FileDirectory` and `Security.OAuth.JwksFile`: a relative one stops the start with the database, the setting and the value named. On Windows an absolute path has its drive and the root after it (`C:\files` or `C:/files`) or is a share's (`\\server\share\files`); `\files` and `C:files` are relative. (JSON writes each backslash twice: `"C:\\files"`.)
 * A setting given a value it cannot take (a count or a time of 0 where at least 1 is needed, a number out of its range) stops the start with the setting named; it is not taken as some other value.
 
 Environment: `SALTYDB_NO_SIMD=1` makes the engine unpack stored cells with portable code
@@ -158,7 +158,7 @@ An array with one entry per hosted database (at least one). See [multi-tenancy.m
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `FileDirectory` | the data directory | Folder that relative file names of processes (data sources, `ASCIIOutput`) resolve against, and where the documents (`Contents('Blobs')`) are kept. Relative to the configuration file. |
+| `FileDirectory` | the data directory | Folder that relative file names of processes (data sources, `ASCIIOutput`) resolve against, and where the documents (`Contents('Blobs')`) are kept. An absolute path: a relative one is refused when the configuration is read. |
 | `MaxNesting` | `64` | Deepest nesting of `ExecuteProcess` calls. |
 | `MaxErrorLogs` | `1000` | Process error logs kept in memory (oldest dropped first). |
 | `DebugTimeoutSeconds` | `600` | A paused debugging session idle this long (at least 1 s) is aborted and rolled back (a paused run keeps the cubes it wrote locked). |
@@ -194,7 +194,7 @@ Authentication and object security. See [security.md](security.md).
 | `OAuth.Audience` | `""` | The `aud` claim a token must carry. Must be set, like `Issuer`: without the two, any token signed by a key of the set would sign in (at a provider of many tenants, any tenant's). |
 | `OAuth.Algorithms` | `["RS256", "ES256"]` | The signature algorithms a token may be signed with. Symmetric ones (`HS256`, ...) are never taken. |
 | `OAuth.JwksUrl` | | URL of the provider's JSON Web Key Set. |
-| `OAuth.JwksFile` | | Local JWKS file, instead of `JwksUrl`. Relative to the configuration file. |
+| `OAuth.JwksFile` | | Local JWKS file, instead of `JwksUrl`. An absolute path: a relative one is refused when the configuration is read. |
 | `OAuth.UsernameClaim` | `"sub"` | Claim holding the user name (falls back to `sub`). The subject is the claim a provider never lets change; a readable name (`preferred_username`, `email`) is one some providers let their users change. |
 | `OAuth.GroupsClaim` | `"groups"` | Claim holding group names; groups that exist in `}Groups` apply. |
 | `OAuth.AutoCreateUsers` | `true` | Create unknown users on their first request. |

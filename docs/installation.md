@@ -47,7 +47,8 @@ of this repository or its releases.
    }
    ```
 
-   Relative paths are the configuration file's folder's. Make the administrator's password hash
+   Relative paths are the configuration file's folder's (`Processes.FileDirectory` and
+   `Security.OAuth.JwksFile` take absolute paths only). Make the administrator's password hash
    with `saltydb --hash-password` (it reads the password from its input), so the file holds no
    password. `Security.Mode` `None` makes every request an administrator: keep it to a private
    trial bound to `127.0.0.1` (the server refuses it on other addresses without

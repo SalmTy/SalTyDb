@@ -99,6 +99,9 @@ impl DatabaseConfig {
                 self.name
             )));
         }
+        if let Some(file) = self.security.oauth.as_ref().and_then(|o| o.jwks_file.as_deref()) {
+            saltydb_core::config::absolute_path(&self.name, "Security.OAuth.JwksFile", file)?;
+        }
         // A token is this provider's, and meant for this server, by its
         // issuer and audience: without them any token signed by a key of
         // the set signs in (with a provider of many tenants, any tenant's).
@@ -296,8 +299,7 @@ pub struct OAuthConfig {
     /// JSON Web Key Set URL (fetched at start and when an unknown key id
     /// appears).
     pub jwks_url: Option<String>,
-    /// Or a local JWKS file (relative paths are the configuration file's
-    /// folder's).
+    /// Or a local JWKS file (an absolute path: a relative one is refused).
     pub jwks_file: Option<PathBuf>,
     /// Claim holding the user name (the token's `sub` where it has none).
     /// `sub` by default: the subject is the one a provider never lets
@@ -1283,7 +1285,9 @@ impl Config {
         Ok(())
     }
 
-    /// Resolves relative paths against the directory containing the config file.
+    /// Resolves relative paths against the directory containing the config
+    /// file. (`Processes.FileDirectory` and `Security.OAuth.JwksFile` are
+    /// absolute when the configuration is read: see [`DatabaseConfig::validate`].)
     pub fn resolve_paths(&mut self, base: &Path) {
         let rebase = |p: &mut PathBuf| {
             if p.is_relative() {
@@ -1298,8 +1302,6 @@ impl Config {
         for db in &mut self.databases {
             rebase(&mut db.storage.data_directory);
             db.storage.backup_directory.iter_mut().for_each(rebase);
-            db.processes.file_directory.iter_mut().for_each(rebase);
-            db.security.oauth.iter_mut().filter_map(|o| o.jwks_file.as_mut()).for_each(rebase);
         }
         rebase(&mut self.logging.directory);
         let reporting = &mut self.reporting;
@@ -1611,8 +1613,31 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
     /// A password hash as `saltydb --hash-password` writes one (its form).
     const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA";
 
+    /// An absolute path as JSON writes it, on the system the tests run on.
+    #[cfg(windows)]
+    macro_rules! absolute_json {
+        ($name:literal) => {
+            concat!(r"C:\\", $name)
+        };
+    }
+    #[cfg(not(windows))]
+    macro_rules! absolute_json {
+        ($name:literal) => {
+            concat!("/", $name)
+        };
+    }
+
+    /// The same path as the configuration holds it.
+    fn absolute(name: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) { format!(r"C:\{name}") } else { format!("/{name}") })
+    }
+
     /// A database's `Security` section with every key given.
-    const SECURITY_GIVEN: &str = r#"{"Mode":"Mixed","AdminUser":"Root","AdminPassword":"","AdminPasswordHash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA","SessionTimeoutMinutes":7,"SessionMaxHours":3,"PasswordChangeNeedsCurrent":true,"OAuth":{"Issuer":"https://id.example.org","Audience":"api://db","JwksUrl":"https://id.example.org/keys","JwksFile":"keys.json","UsernameClaim":"email","GroupsClaim":"realm.roles","AutoCreateUsers":false,"Algorithms":["ES256"],"AdministratorGroupsFromToken":true},"PasswordMinimumLength":9,"PasswordDenyCommon":true,"MaximumLoginAttempts":4,"PasswordMaxAgeDays":90,"PasswordHistory":5,"MaxInactiveDays":30,"ReauthMinutes":15,"HideUnknownMembers":true,"SecurityCubesByRights":false,"TrustUsersOf":["other"]}"#;
+    const SECURITY_GIVEN: &str = concat!(
+        r#"{"Mode":"Mixed","AdminUser":"Root","AdminPassword":"","AdminPasswordHash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA","SessionTimeoutMinutes":7,"SessionMaxHours":3,"PasswordChangeNeedsCurrent":true,"OAuth":{"Issuer":"https://id.example.org","Audience":"api://db","JwksUrl":"https://id.example.org/keys","JwksFile":""#,
+        absolute_json!("keys.json"),
+        r#"","UsernameClaim":"email","GroupsClaim":"realm.roles","AutoCreateUsers":false,"Algorithms":["ES256"],"AdministratorGroupsFromToken":true},"PasswordMinimumLength":9,"PasswordDenyCommon":true,"MaximumLoginAttempts":4,"PasswordMaxAgeDays":90,"PasswordHistory":5,"MaxInactiveDays":30,"ReauthMinutes":15,"HideUnknownMembers":true,"SecurityCubesByRights":false,"TrustUsersOf":["other"]}"#
+    );
 
     /// The section as the defaults write it.
     const SECURITY_DEFAULT: &str = r#"{"Mode":"None","AdminUser":"Admin","AdminPassword":"","AdminPasswordHash":"","SessionTimeoutMinutes":60,"SessionMaxHours":0,"PasswordChangeNeedsCurrent":false,"OAuth":null,"PasswordMinimumLength":12,"PasswordDenyCommon":false,"MaximumLoginAttempts":0,"PasswordMaxAgeDays":0,"PasswordHistory":0,"MaxInactiveDays":0,"ReauthMinutes":0,"HideUnknownMembers":false,"SecurityCubesByRights":true,"TrustUsersOf":[]}"#;
@@ -1642,7 +1667,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         let o = s.oauth.as_ref().unwrap();
         assert_eq!((o.issuer.as_str(), o.audience.as_str()), ("https://id.example.org", "api://db"));
         assert_eq!(o.jwks_url.as_deref(), Some("https://id.example.org/keys"));
-        assert_eq!(o.jwks_file.as_deref(), Some(Path::new("keys.json")));
+        assert_eq!(o.jwks_file, Some(absolute("keys.json")));
         assert_eq!((o.username_claim.as_str(), o.groups_claim.as_str()), ("email", "realm.roles"));
         assert!(!o.auto_create_users && o.administrator_groups_from_token);
         assert_eq!(o.algorithms, ["ES256"]);
@@ -1793,28 +1818,66 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!((threads(0), threads(16), threads(2048)), (16, 16, 2048));
     }
 
-    /// A process's \`FileDirectory\` and a local \`JwksFile\` given as relative
-    /// paths are the configuration file's folder's, as the data directory
-    /// is; the documents are kept, and backed up, in that folder.
+    /// A process's `FileDirectory` and a local `JwksFile` are absolute paths:
+    /// a relative one is refused when the configuration is read, by its
+    /// setting and its value (it was the working directory's, which a
+    /// service does not choose), in every form a system reads as relative.
+    /// Whole paths are kept as given; without a `FileDirectory` the data
+    /// directory is the folder, wherever the configuration's folder puts it.
     #[test]
-    fn relative_file_directory_and_jwks_file_are_the_configuration_folders() {
-        let mut cfg = Config::from_json(
-            r#"{"Databases":[{"Name":"d","Storage":{"DataDirectory":"data"},"Processes":{"FileDirectory":"files"},
-                "Security":{"OAuth":{"JwksFile":"keys/jwks.json"}}},
-                {"Name":"e","Storage":{"DataDirectory":"other"}}]}"#,
-        )
-        .unwrap();
-        let base = Path::new("/etc/saltydb");
-        cfg.resolve_paths(base);
-        let d = &cfg.databases[0];
-        assert_eq!(d.processes.file_directory.as_deref(), Some(base.join("files").as_path()));
-        assert_eq!(
-            d.security.oauth.as_ref().unwrap().jwks_file.as_deref(),
-            Some(base.join("keys/jwks.json").as_path())
-        );
-        assert_eq!(d.engine().file_directory(), base.join("files"));
-        // Without one: the data directory.
-        assert_eq!(cfg.databases[1].engine().file_directory(), base.join("other"));
+    fn a_relative_file_directory_or_jwks_file_is_refused() {
+        let read = |processes: &str, oauth: &str| {
+            Config::from_json(&format!(
+                r#"{{"Databases":[{{"Name":"d","Storage":{{"DataDirectory":"data"}},"Processes":{{{processes}}},
+                    "Security":{{"OAuth":{{{oauth}}}}}}},
+                    {{"Name":"e","Storage":{{"DataDirectory":"other"}}}}]}}"#
+            ))
+        };
+        let in_json = |path: &str| serde_json::to_string(path).unwrap();
+        // (Relative wherever the tests run, then what only this system reads so.)
+        let mut relative = vec!["files", "./files", "../files", "sub/files", "", "."];
+        if cfg!(windows) {
+            relative.extend([r"\files", "/files", "C:files", "C:", r"..\files"]);
+        } else {
+            relative.extend([r"C:\files", r"\\server\share\files"]);
+        }
+        for path in relative {
+            for (setting, processes, oauth) in [
+                ("Processes.FileDirectory", format!(r#""FileDirectory":{}"#, in_json(path)), String::new()),
+                ("Security.OAuth.JwksFile", String::new(), format!(r#""JwksFile":{}"#, in_json(path))),
+            ] {
+                let refused = read(&processes, &oauth).map(|_| ()).unwrap_err().to_string();
+                assert!(
+                    refused.contains(&format!("database 'd': {setting} '{path}' is a relative path"))
+                        && refused.contains("an absolute path is needed"),
+                    "{path:?}: {refused}"
+                );
+            }
+        }
+        // The engine refuses the folder as the server does (a database opened without it).
+        let mut engine = saltydb_core::DatabaseConfig::in_dir("d", absolute("data"));
+        engine.processes.file_directory = Some("files".into());
+        assert!(engine.validate().is_err_and(|e| e.to_string().contains("Processes.FileDirectory 'files'")));
+        engine.processes.file_directory = Some(absolute("files"));
+        engine.validate().unwrap();
+
+        let mut whole = vec![absolute("files")];
+        if cfg!(windows) {
+            whole.extend([r"\\server\share\files", "C:/files", r"\\?\C:\files"].map(PathBuf::from));
+        }
+        let base = absolute("etc");
+        for path in whole {
+            let at = in_json(path.to_str().unwrap());
+            let mut cfg = read(&format!(r#""FileDirectory":{at}"#), &format!(r#""JwksFile":{at}"#)).unwrap();
+            cfg.resolve_paths(&base);
+            let d = &cfg.databases[0];
+            assert_eq!(d.processes.file_directory.as_ref(), Some(&path));
+            assert_eq!(d.security.oauth.as_ref().unwrap().jwks_file.as_ref(), Some(&path));
+            assert_eq!(d.engine().file_directory(), path);
+            // Without one: the data directory.
+            assert_eq!(cfg.databases[1].processes.file_directory, None);
+            assert_eq!(cfg.databases[1].engine().file_directory(), base.join("other"));
+        }
     }
 
     /// One reading of a host, for the address the server listens on, the
