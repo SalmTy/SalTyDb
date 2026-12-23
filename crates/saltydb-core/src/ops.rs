@@ -8,11 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::dimension::{AttrValue, AttributeKind, ElementId, ElementType};
 use crate::value::CellValue;
 
-/// A cell and the value written to it. By itself it is written as a pair,
-/// `[coordinates, value]`, the value a bare number or string (as a map with
-/// its field names and the value's kind spelled out each took about twice
-/// the bytes). The cells of a write in the logs and between nodes are one
-/// block of bytes: see [`cell_frame`].
+/// A cell and the value written to it. It has no form of its own in the
+/// logs, the images or between nodes: the cells of a write are one block of
+/// bytes (see [`cell_frame`]), those of messages columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellWrite {
     pub coords: Vec<ElementId>,
@@ -26,19 +24,6 @@ impl CellWrite {
         let texts =
             cells.texts().map(|(k, s)| CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
         numbers.chain(texts)
-    }
-}
-
-impl Serialize for CellWrite {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeTuple;
-        let mut pair = serializer.serialize_tuple(2)?;
-        pair.serialize_element(&self.coords)?;
-        match &self.value {
-            CellValue::Number(n) => pair.serialize_element(n)?,
-            CellValue::String(s) => pair.serialize_element(s)?,
-        }
-        pair.end()
     }
 }
 
@@ -600,58 +585,9 @@ impl Serialize for TxOps<'_> {
     }
 }
 
-/// A cell value as a bare number or string.
-struct BareValue(CellValue);
-
-impl<'de> Deserialize<'de> for BareValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = BareValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a number or a string")
-            }
-            fn visit_f64<E>(self, v: f64) -> Result<BareValue, E> {
-                Ok(BareValue(CellValue::Number(v)))
-            }
-            fn visit_i64<E>(self, v: i64) -> Result<BareValue, E> {
-                Ok(BareValue(CellValue::Number(v as f64)))
-            }
-            fn visit_u64<E>(self, v: u64) -> Result<BareValue, E> {
-                Ok(BareValue(CellValue::Number(v as f64)))
-            }
-            fn visit_str<E>(self, v: &str) -> Result<BareValue, E> {
-                Ok(BareValue(CellValue::String(v.to_string())))
-            }
-            fn visit_string<E>(self, v: String) -> Result<BareValue, E> {
-                Ok(BareValue(CellValue::String(v)))
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for CellWrite {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = CellWrite;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a cell write")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<CellWrite, A::Error> {
-                use serde::de::Error;
-                let coords = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
-                let BareValue(value) = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
-                Ok(CellWrite { coords, value })
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-/// Cell writes of one cube addressed by element names (prepared two-phase
-/// transactions: element ids may only exist once the catalog commits).
+/// Cell writes of one cube with the names of the elements they address
+/// (prepared two-phase transactions: an element's id may only exist once
+/// the catalog commits, and may be another's where the writes land).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NamedCells {
     pub cube: String,
@@ -1337,6 +1273,31 @@ impl Op {
     }
 }
 
+/// A cell as a pair of its ids and its value, the value a bare number or
+/// text: the form the cells of logs, images and messages had before they
+/// were frames (tests: what a frame saves, and that a list of these is
+/// refused where a frame is read).
+#[cfg(test)]
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Pair(Vec<ElementId>, Bare);
+
+#[cfg(test)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Bare {
+    Number(f64),
+    Text(String),
+}
+
+#[cfg(test)]
+pub(crate) fn pairs(cells: &[CellWrite]) -> Vec<Pair> {
+    let bare = |v: &CellValue| match v {
+        CellValue::Number(n) => Bare::Number(*n),
+        CellValue::String(s) => Bare::Text(s.clone()),
+    };
+    cells.iter().map(|c| Pair(c.coords.clone(), bare(&c.value))).collect()
+}
+
 #[cfg(test)]
 mod cell_write_tests {
     use super::*;
@@ -1352,12 +1313,6 @@ mod cell_write_tests {
             CellWrite { coords: vec![], value: CellValue::String(String::new()) },
         ];
         let op = Op::WriteCells { cube: "C".into(), cells: cells.clone() };
-        // By itself a cell is a pair.
-        for cell in &cells {
-            let mut bytes = Vec::new();
-            ciborium::into_writer(cell, &mut bytes).unwrap();
-            assert_eq!(&ciborium::from_reader::<CellWrite, _>(&bytes[..]).unwrap(), cell);
-        }
         let mut bytes = Vec::new();
         ciborium::into_writer(&op, &mut bytes).unwrap();
         assert_eq!(ciborium::from_reader::<Op, _>(&bytes[..]).unwrap(), op);
@@ -1424,12 +1379,6 @@ mod cell_write_tests {
 
     /// The cells of a write are one block of bytes in the logs' format: read
     /// back as they were; smaller than a list of pairs, and a frame cut
-        /// `Op::WriteCells` with its cells as a list of pairs (to compare
-        /// sizes).
-        #[derive(Serialize)]
-        enum Before {
-            WriteCells { cube: String, cells: Vec<CellWrite> },
-        }
     /// short or changed is refused.
     #[test]
     fn the_cells_of_a_write_are_a_frame_in_the_logs() {
@@ -1470,15 +1419,11 @@ mod cell_write_tests {
                 assert_eq!(ciborium::from_reader::<Op, _>(&bytes[..]).unwrap(), op);
             }
         }
-        let (mut new, mut old) = (Vec::new(), Vec::new());
-        ciborium::into_writer(&Op::WriteCells { cube: "C".into(), cells: load.clone() }, &mut new).unwrap();
-        ciborium::into_writer(&Before::WriteCells { cube: "C".into(), cells: load.clone() }, &mut old).unwrap();
-        println!(
-            "a cell write of four coordinates: {} bytes in a frame, {} as a pair",
-            new.len() / 1000,
-            old.len() / 1000
-        );
-        assert!(new.len() < old.len(), "{} against {}", new.len(), old.len());
+        // (A cell of four positions and a number an f32 holds: ids of one or
+        // two bytes, and four for the value.)
+        let mut logged = Vec::new();
+        ciborium::into_writer(&Op::WriteCells { cube: "C".into(), cells: load.clone() }, &mut logged).unwrap();
+        assert!(logged.len() < 11 * load.len(), "{} bytes for {} cells", logged.len(), load.len());
         // Damage is told, not read as cells.
         let frame = cell_frame::encode(&load);
         assert!(cell_frame::decode(&frame[..frame.len() - 1]).is_err());

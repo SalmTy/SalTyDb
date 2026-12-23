@@ -730,7 +730,7 @@ fn a_page_of_cells_is_a_column_of_their_frames() {
         let frames: Vec<Vec<u8>> = page.chunks(PIECE).map(cell_frame::encode).collect();
         assert_eq!(parts[1..], frames.iter().map(|f| Value::Bytes(f.clone())).collect::<Vec<_>>()[..]);
         // As a list of pairs, as a page was written first: refused.
-        assert!(read::<Page>(&cbor(page)).is_err(), "a page of {} cells as a list", page.len());
+        assert!(read::<Page>(&cbor(&crate::ops::pairs(page))).is_err(), "a page of {} cells as a list", page.len());
         // As one block of all its cells, as it was written next: refused.
         assert!(read::<Page>(&cbor(&Value::Bytes(cell_frame::encode(page)))).is_err());
         // Cut short on the way.
@@ -785,12 +785,8 @@ fn a_page_of_cells_is_a_column_of_their_frames() {
     // bytes of a list of pairs.
     let amounts: Vec<CellWrite> =
         (0..5000).map(|i| CellWrite { value: CellValue::Number(cents(i)), ..cell(i) }).collect();
-    let (paged, list) = (cbor(&Page(amounts.clone())).len(), cbor(&amounts).len());
+    let (paged, list) = (cbor(&Page(amounts.clone())).len(), cbor(&crate::ops::pairs(&amounts)).len());
     assert!(paged * 3 < list * 2, "{paged} bytes as a page, {list} as a list");
-    // People read a list.
-    let json = serde_json::to_string(&Page(amounts[..2].to_vec())).unwrap();
-    assert!(json.starts_with("[[["), "{json}");
-    same_cells(&serde_json::from_str::<Page>(&json).unwrap().0, &amounts[..2]);
 }
 
 /// A page is written a piece of its cells at a time and read so: the

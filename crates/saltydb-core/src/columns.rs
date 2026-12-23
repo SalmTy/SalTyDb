@@ -841,9 +841,6 @@ pub mod cells {
     use super::*;
 
     pub fn serialize<S: Serializer>(v: &[CellWrite], s: S) -> Result<S::Ok, S::Error> {
-        if s.is_human_readable() {
-            return v.serialize(s);
-        }
         write_column(s, v.len(), &mut Vec::new(), |from, items, buf: &mut Vec<u8>| {
             *buf = cell_frame::encode(&v[from..from + items]);
             buf.len()
@@ -864,9 +861,6 @@ pub mod cells {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<CellWrite>, D::Error> {
-        if d.is_human_readable() {
-            return serde::Deserialize::deserialize(d);
-        }
         let out = std::cell::RefCell::new(Vec::new());
         d.deserialize_seq(Column {
             begin: |count: usize| out.borrow_mut().reserve(room::<CellWrite>(count)),

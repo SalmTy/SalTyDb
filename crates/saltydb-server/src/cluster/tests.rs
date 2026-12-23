@@ -155,7 +155,16 @@ enum Listed {
     CellsAt { cells: Vec<CellValue>, positions: Vec<(u32, u64)> },
     LeavesAt { leaves: ListedLeaves, positions: Vec<(u32, u64)> },
     ReadCells { db: String, cube: String, coords: ListedPlaces, sandbox: Option<(String, String, u64)>, catalog: u64 },
-    CellPage(Vec<saltydb_core::CellWrite>),
+    CellPage(Vec<(Vec<ElementId>, ciborium::Value)>),
+}
+
+/// A page's cells as pairs of their ids and a bare number or text.
+fn listed_page(cells: &[saltydb_core::CellWrite]) -> Vec<(Vec<ElementId>, ciborium::Value)> {
+    let bare = |v: &CellValue| match v {
+        CellValue::Number(n) => ciborium::Value::Float(*n),
+        CellValue::String(s) => ciborium::Value::Text(s.clone()),
+    };
+    cells.iter().map(|c| (c.coords.clone(), bare(&c.value))).collect()
 }
 
 #[derive(Serialize)]
@@ -283,7 +292,7 @@ fn the_cells_of_messages_go_as_columns_and_lists_are_refused() {
             }
             other => panic!("{}", other.kind()),
         }
-        assert!(unframed(&framed(&Listed::CellPage(page))).is_err(), "a page of {count} listed");
+        assert!(unframed(&framed(&Listed::CellPage(listed_page(&page)))).is_err(), "a page of {count} listed");
     }
     // What they take: amounts in cents, 20,000 of them.
     let cents = |i: usize| ((i * 7919) % 10_000_000) as f64 / 100.0;

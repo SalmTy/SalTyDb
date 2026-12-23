@@ -227,7 +227,7 @@ fn catalog(m: &Model) -> Vec<String> {
         out.push(format!("user {name} {friendly} {enabled} {hash:?} {tokens:?} {earlier:?}"));
     }
     for s in m.sandboxes() {
-        out.push(format!("sandbox {:?}", s.snapshot()));
+        out.push(format!("sandbox {} {} {:?} {} {:?}", s.name, s.owner, s.shared_with, s.revision(), s.changes()));
     }
     for p in m.processes() {
         out.push(format!("process {p:?}"));
@@ -325,8 +325,8 @@ fn changed(m: &Model, what: &str) {
     assert_eq!(m.user("ann").unwrap().friendly_name, "Ann Other", "{what}");
     let sandboxes: Vec<(String, String)> = m.sandboxes().map(|s| (s.owner.clone(), s.name.clone())).collect();
     assert_eq!(sandboxes, [("ann".to_string(), "S1".to_string()), ("cid".into(), "S3".into())], "{what}");
-    let s1 = m.sandbox("ann", "S1").unwrap().snapshot();
-    assert_eq!((s1.shared_with, s1.revision, s1.cubes[0].1.len()), (vec!["cid".to_string()], 2, 2), "{what}");
+    let s1 = m.sandbox("ann", "S1").unwrap();
+    assert_eq!((&s1.shared_with[..], s1.revision(), s1.changed_cells()), (&["cid".to_string()][..], 2, 2), "{what}");
     let names = |vs: Vec<Arc<View>>| vs.iter().map(|v| v.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(m.views(&k)), ["V2"], "{what}");
     assert_eq!(names(m.private_views("cid", &k)), ["PV2"], "{what}");

@@ -49,7 +49,6 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
-use serde::{Deserialize, Serialize};
 
 use crate::cube::{CellKind, Cube};
 use crate::dimension::{Dimension, ElementId};
@@ -171,17 +170,6 @@ struct Built {
     stamp: u64,
 }
 
-/// A sandbox as checkpoints store it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SandboxSnapshot {
-    pub name: String,
-    pub owner: String,
-    pub shared_with: Vec<String>,
-    /// The changed cells per cube (each cell once, with its latest value).
-    pub cubes: Vec<(String, Vec<CellWrite>)>,
-    pub revision: u64,
-}
-
 impl Sandbox {
     pub fn new(owner: &str, name: &str) -> Sandbox {
         Sandbox {
@@ -290,29 +278,6 @@ impl Sandbox {
             }
         }
         Ok(())
-    }
-
-    pub fn snapshot(&self) -> SandboxSnapshot {
-        let state = self.contents();
-        SandboxSnapshot {
-            name: self.name.clone(),
-            owner: self.owner.clone(),
-            shared_with: self.shared_with.clone(),
-            cubes: Self::changes_in(&state),
-            revision: state.revision,
-        }
-    }
-
-    /// A sandbox as a snapshot has it (its cells were checked when they
-    /// were written).
-    pub fn restore(s: SandboxSnapshot) -> Sandbox {
-        let mut sandbox = Sandbox::new(&s.owner, &s.name);
-        sandbox.shared_with = s.shared_with;
-        for (cube, cells) in s.cubes {
-            sandbox.write_kept(&cube, cells);
-        }
-        sandbox.set_revision(s.revision);
-        sandbox
     }
 
     /// A copy for another user (or under another name): the same changes,
@@ -905,7 +870,10 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].1, vec![w(&[1, 2], 5.0), w(&[1, 3], 2.0)]);
         assert_eq!(s.changed_cells(), 2);
-        let back = Sandbox::restore(s.snapshot());
+        let back = Sandbox::new("ann", "plan");
+        for (cube, cells) in s.changes() {
+            back.write_kept(&cube, cells);
+        }
         assert_eq!(back.changes(), s.changes());
     }
 

@@ -623,7 +623,7 @@ fn sandbox_cells_pieces_are_never_larger_than_their_cbor() {
             // name and the list of pairs.)
             let cbor = cbor(&ciborium::Value::Map(vec![(
                 ciborium::Value::Text("SandboxCells".into()),
-                ciborium::Value::serialized(&("Cube", &cells[..n])).unwrap(),
+                ciborium::Value::serialized(&("Cube", crate::ops::pairs(&cells[..n]))).unwrap(),
             )]))
             .len();
             // (Each frame has a head of nine bytes, the one of format
@@ -1000,7 +1000,7 @@ fn a_piece_takes_no_more_room_to_read_than_its_cbor_did() {
         .map(|i| CellWrite { coords: vec![i % 12, i / 12, 3], value: CellValue::Number(f64::from(i % 1000) / 100.0) })
         .collect();
     let piece = cell_pieces("Sales plan", &cells).remove(0);
-    let (now, before) = (read(&piece), was(Was::SandboxCells("Sales plan".into(), cells)));
+    let (now, before) = (read(&piece), was(Was::SandboxCells("Sales plan".into(), crate::ops::pairs(&cells))));
     println!("ROOM\ta sandbox's cells\t{before}\t{now}");
     assert!(now <= before, "a sandbox's cells: {now} bytes, {before} as CBOR");
 }
@@ -1213,7 +1213,7 @@ fn an_image_of_packed_pieces_with_a_kind_or_a_bit_changed_is_refused() {
 #[derive(Serialize, Deserialize)]
 enum Was {
     Dimension(WasDimension),
-    SandboxCells(String, Vec<CellWrite>),
+    SandboxCells(String, Vec<crate::ops::Pair>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1342,7 +1342,7 @@ fn figures_of_the_packed_pieces() {
             }
         })
         .collect();
-    let was = Was::SandboxCells("Sales plan".into(), cells.clone());
+    let was = Was::SandboxCells("Sales plan".into(), crate::ops::pairs(&cells));
     row_timed("sandbox cells cents", was, 1_218_533, &|| cell_pieces("Sales plan", &cells), &|| handed_on(&cells));
     let mixed: Vec<CellWrite> = (0..n as u32)
         .map(|i| CellWrite {
@@ -1350,13 +1350,13 @@ fn figures_of_the_packed_pieces() {
             value: if i % 10 == 0 { CellValue::String(format!("note {i}")) } else { CellValue::Number(i as f64) },
         })
         .collect();
-    let was = Was::SandboxCells("Sales plan".into(), mixed.clone());
+    let was = Was::SandboxCells("Sales plan".into(), crate::ops::pairs(&mixed));
     row_timed("sandbox cells mixed", was, 874_976, &|| cell_pieces("Sales plan", &mixed), &|| handed_on(&mixed));
     // (Whole numbers, all of one class: one piece.)
     let whole: Vec<CellWrite> = (0..n as u32)
         .map(|i| CellWrite { coords: vec![i % 12, i / 12, 3, 7], value: CellValue::Number(i as f64) })
         .collect();
-    let was = Was::SandboxCells("Sales plan".into(), whole.clone());
+    let was = Was::SandboxCells("Sales plan".into(), crate::ops::pairs(&whole));
     let was_bytes = cbor(&was).len();
     row_timed("sandbox cells whole", was, was_bytes, &|| cell_pieces("Sales plan", &whole), &|| handed_on(&whole));
     // A whole image of the dimension and the sandbox: written and read.
