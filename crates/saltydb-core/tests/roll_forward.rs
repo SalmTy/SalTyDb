@@ -411,7 +411,8 @@ fn a_long_sparse_chain_lists_few_sets_and_no_dense_area() {
 }
 
 /// A block of many series on several threads is split by series (by hash,
-/// also where the period is the first position and a series a run); one of
+/// or in runs where the period is the first position and they are short
+/// against a thread's share); one of
 /// two series on eight threads or twelve (a thread a series would take it
 /// all) in even chunks first, as far as chains are short, and what is left,
 /// their middles, by series; on two threads or four its two series are a
@@ -444,7 +445,10 @@ fn leaves_are_split_between_threads_by_series_where_there_are_enough() {
                     0 => got,
                     1 => (false, false, false),
                     _ if items == 2 && threads >= 8 => (true, true, true),
-                    _ => (true, false, true),
+                    _ => {
+                        let runs = m.shape.pos(D::Period) == Some(0) && items * periods / threads / 4 > periods;
+                        (true, false, !runs)
+                    }
                 };
                 assert_eq!(got, want, "{what}: {s:?}");
                 m.check(true, 20, &what);

@@ -509,9 +509,9 @@ fn chained_leaves_among_ten_times_as_many_no_chain_holds() {
 }
 
 /// The period first among the dimensions: a series is a run of leaves, and
-/// the threads take whole series as in any other order. (On two threads in
-/// two even chunks: the second starts where a series does.) Every cell once
-/// but for the slots tried.
+/// the threads take whole series as in any other order: runs of them where
+/// they are short against a thread's share, on two threads and on four.
+/// Every cell once but for the slots tried.
 #[test]
 fn the_period_first_gives_each_thread_whole_series() {
     let mut w = Work::start();
@@ -1013,8 +1013,8 @@ const BOUNDS: &[(&str, usize, (u64, u64, u64), u64, u64)] = &[
     ("2 of 4,000, handed on, a tenth", 12, (0, 1, 1), 1957, 602),
     ("5 of 1,600, depth by series", 12, (0, 1, 1), 1310, 345),
     ("1 of 1,500 cut 188", 12, (0, 2, 0), 1528, 175),
-    ("period first, 24 of 300", 2, (1, 1, 0), 1022, 517),
-    ("period first, 24 of 300", 4, (1, 1, 0), 1024, 259),
+    ("period first, 24 of 300", 2, (0, 0, 1), 1019, 515),
+    ("period first, 24 of 300", 4, (0, 0, 1), 1019, 258),
     ("period first, 24 of 300", 8, (1, 1, 0), 1024, 130),
     ("period first, 24 of 300", 12, (1, 1, 0), 1024, 87),
     ("13 series of 3,000", 12, (1, 0, 1), 1040, 162),
@@ -1107,11 +1107,11 @@ const BOUNDS: &[(&str, usize, (u64, u64, u64), u64, u64)] = &[
     ("period first, 2 of 2,000 cut 12", 4, (1, 1, 0), 1024, 260),
     ("period first, 2 of 2,000 cut 12", 8, (0, 1, 0), 1027, 131),
     ("period first, 2 of 2,000 cut 12", 12, (0, 1, 0), 1035, 89),
-    ("period first, 12 of 400 cut 12", 2, (1, 1, 0), 1022, 517),
+    ("period first, 12 of 400 cut 12", 2, (0, 0, 1), 1020, 515),
     ("period first, 12 of 400 cut 12", 4, (1, 1, 0), 1022, 259),
     ("period first, 12 of 400 cut 12", 8, (1, 1, 0), 1031, 133),
     ("period first, 12 of 400 cut 12", 12, (1, 1, 0), 1023, 87),
-    ("period first, 12 listed of 400 cut 12", 2, (1, 1, 0), 1022, 517),
+    ("period first, 12 listed of 400 cut 12", 2, (0, 0, 1), 1020, 515),
     ("period first, 12 listed of 400 cut 12", 4, (1, 1, 0), 1022, 259),
     ("period first, 12 listed of 400 cut 12", 8, (1, 1, 0), 1031, 133),
     ("period first, 12 listed of 400 cut 12", 12, (1, 1, 0), 1023, 87),

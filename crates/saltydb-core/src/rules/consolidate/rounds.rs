@@ -90,6 +90,12 @@ pub(in crate::rules) enum KernelSplit<'f> {
     /// series are few and long and a slot of each shows their chains cut
     /// short (see `a_slot_of_each`).
     Series(&'f (dyn Fn(usize) -> Option<usize> + Sync)),
+    /// The same where a series is a run of consecutive slots (the stepped
+    /// position is the first): `end(i, most)` is where the run slot `i` is
+    /// in ends, or `most` if it goes on past it. Where the runs are short
+    /// against a thread's share, contiguous chunks of whole runs, with
+    /// nothing gathered (see `ranges_of_runs`).
+    Runs(&'f (dyn Fn(usize) -> Option<usize> + Sync), &'f (dyn Fn(usize, usize) -> usize + Sync)),
 }
 
 /// `0..total` in even ranges for `threads` threads, as (start, length):
@@ -97,6 +103,39 @@ pub(in crate::rules) enum KernelSplit<'f> {
 fn even_ranges(total: usize, threads: usize) -> Vec<(usize, usize)> {
     let per = total.div_ceil(threads.max(1)).max(1);
     (0..total).step_by(per).map(|from| (from, per.min(total - from))).collect()
+}
+
+/// `even_ranges` with each end moved on past the run it falls in (`end` of
+/// `KernelSplit::Runs`), so that every run is one thread's. `None` where
+/// one of those runs goes on for more than a quarter of a share: too few
+/// for the threads to have about the same. (Gathered by series like the
+/// others, 3,000 runs of a year took an eighth longer, 200 of 3,000 periods
+/// a tenth.)
+fn ranges_of_runs(
+    total: usize,
+    threads: usize,
+    end: &(dyn Fn(usize, usize) -> usize + Sync),
+) -> Option<Vec<(usize, usize)>> {
+    let mut ranges = even_ranges(total, threads);
+    let most = ranges.first()?.1 / 4;
+    let mut from = 0;
+    for range in &mut ranges {
+        let mut to = range.0 + range.1;
+        if to < total {
+            let past = (to + most).min(total);
+            let run = end(to, past);
+            if run == past {
+                return None;
+            }
+            // (Between two runs already: it stays there.)
+            if end(to - 1, past) != to {
+                to = run;
+            }
+        }
+        *range = (from, to - from);
+        from = to;
+    }
+    Some(ranges)
 }
 
 /// Buckets of `series_buckets` a thread: with one a thread, a few series
@@ -405,6 +444,7 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     *slot = each(&kernel, from + n);
                 }
             }
+            kernel.reads()
         };
         {
             // The cores other scans and kernels leave free (see
@@ -413,7 +453,13 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
             let threads = busy.as_ref().map_or(1, |b| {
                 tuning::kernel_threads().unwrap_or(b.0).min(slots.len() / tuning::kernel_thread_cells()).max(1)
             });
-            if let (KernelSplit::Series(series), true) = (&split, threads > 1) {
+            let runs = match split {
+                KernelSplit::Runs(_, end) if threads > 1 => ranges_of_runs(slots.len(), threads, end),
+                _ => None,
+            };
+            if let (KernelSplit::Series(series) | KernelSplit::Runs(series, _), true, None) =
+                (&split, threads > 1, &runs)
+            {
                 // The slots no chain holds in even chunks, the chained ones
                 // gathered with their series' hash.
                 let mut chained: Vec<Chained> = crate::par::scope(|s| {
@@ -504,19 +550,26 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     });
                 }
             } else if threads > 1 {
-                crate::par::scope(|s| {
+                let whole_runs = runs.is_some();
+                let ranges = runs.unwrap_or_else(|| even_ranges(slots.len(), threads));
+                let loads: Vec<u64> = crate::par::scope(|s| {
                     let mut rest = &mut *slots;
                     let mut workers = Vec::with_capacity(threads);
-                    for (from, len) in even_ranges(rest.len(), threads) {
+                    for (from, len) in ranges {
                         let (chunk, after) = rest.split_at_mut(len);
                         rest = after;
                         let part = &part;
                         workers.push(crate::par::spawn(s, move || part(from, chunk)));
                     }
-                    for w in workers {
-                        w.join().expect("kernel thread");
-                    }
+                    workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
                 });
+                if whole_runs {
+                    stats::bump(|s| {
+                        s.kernel_series_splits += 1;
+                        s.kernel_series_reads += loads.iter().sum::<u64>();
+                        s.kernel_series_busiest += loads.iter().max().copied().unwrap_or(0);
+                    });
+                }
             } else {
                 part(0, slots);
             }
@@ -577,7 +630,12 @@ pub(in crate::rules) fn leaf_values(
             let s = compiled.series()?;
             pins.holds(&keys.key(block.start + i)).then(|| keys.series_hash(block.start + i, s.skip) as usize)
         };
+        let run_end = |i: usize, most: usize| {
+            let skip = compiled.series().map_or(0, |s| s.skip);
+            series_end(keys, block.start, skip, i + 1, block.len(), most)
+        };
         let split = match compiled.series() {
+            Some(s) if s.pos == 0 => KernelSplit::Runs(&series, &run_end),
             Some(_) => KernelSplit::Series(&series),
             None => KernelSplit::Contiguous,
         };
@@ -731,6 +789,39 @@ mod tests {
         }
         assert_eq!(even_ranges(10, 3), vec![(0, 4), (4, 4), (8, 2)]);
         assert_eq!(even_ranges(10, 1), vec![(0, 10)]);
+    }
+
+    /// Whole runs for threads: the ranges tile the slots, each ends where a
+    /// run does and none is a quarter over a share; and where the runs are
+    /// long against a share (one of a few series, also where every even end
+    /// falls between two of them) there are none.
+    #[test]
+    fn ranges_of_runs_hold_whole_runs_or_are_none() {
+        for (runs, len, threads, some) in [
+            (3_000, 12, 12, true),
+            (200, 3_000, 12, true),
+            (200, 300, 8, true),
+            (50, 100, 12, true),
+            (40, 100, 12, false),
+            (24, 4_000, 12, false),
+            (13, 3_000, 12, false),
+            (1, 40_000, 2, false),
+            (2, 100, 2, false),
+        ] {
+            let total = runs * len;
+            let end = |i: usize, most: usize| ((i / len + 1) * len).min(total).min(most);
+            let ranges = ranges_of_runs(total, threads, &end);
+            assert_eq!(ranges.is_some(), some, "{runs} of {len} on {threads}: {ranges:?}");
+            let share = total.div_ceil(threads);
+            let mut at = 0;
+            for (from, n) in ranges.unwrap_or_default() {
+                assert_eq!(from, at);
+                at += n;
+                assert!(at % len == 0 && n > 0 && 4 * n <= 5 * share, "{runs} of {len} on {threads}: {n}");
+            }
+            assert!(at == total || !some);
+        }
+        assert_eq!(ranges_of_runs(0, 4, &|i, _| i), None);
     }
 
     /// Buckets by hash hold each chained slot once, in slot order; slots
