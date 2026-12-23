@@ -391,8 +391,8 @@ pub(crate) fn principal() -> std::rc::Rc<saltydb_core::security::Principal> {
     })
 }
 
-fn user_active(user: &str) -> bool {
-    SESSIONS.with(|s| s.borrow().as_ref().is_some_and(|s| s.is_active(user)))
+fn user_active(user: &str, password_hash: Option<&str>) -> bool {
+    SESSIONS.with(|s| s.borrow().as_ref().is_some_and(|s| s.is_active(user, password_hash)))
         || principal().user.eq_ignore_ascii_case(user)
 }
 
