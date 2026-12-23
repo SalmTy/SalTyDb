@@ -2150,6 +2150,8 @@ impl AsyncJobs {
                 let mut resp = empty_response(StatusCode::ACCEPTED);
                 resp.headers_mut()
                     .insert(header::LOCATION, HeaderValue::from_str(&format!("_async('{id}')")).expect("ascii id"));
+                // (The name the reference server gives this header.)
+                resp.headers_mut().insert("Cache", HeaderValue::from_static("no-cache"));
                 return resp;
             }
             ("GET", JobState::Done(reply)) => reply.clone(),

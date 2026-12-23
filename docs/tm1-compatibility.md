@@ -67,14 +67,14 @@ same error code.
   `content-type` for errors and non-JSON results (`text/plain` for `204`).
 * `Prefer: respond-async`: `202` with a `Location` relative to the request URL
   (`../../_async('id')`) and `Preference-Applied: respond-async`; a result asked for while its
-  request runs is `202` again with `Location: _async('id')`. Results come back as
+  request runs is `202` again with `Location: _async('id')` and `Cache: no-cache`. Results come back as
   `application/http` (no `Accept`, `*/*`, `application/http`), or with `Accept: application/json`
   or `text/plain` as the request's own response: always `200`, the status the request ended with
   in `AsyncResult` (`204 No Content`, `201 Created`, `400 Bad Request`), its own headers and
   body. They can be read repeatedly, in either form; `DELETE` gives `204`, then `410`; unknown ids
-  give `404`. Works for `$batch` too. Two things TM1 does are not done: a request whose address
+  give `404`. Works for `$batch` too. One thing TM1 does is not done: a request whose address
   names something that is not there is taken (`202`) and its result holds the `404`, where TM1
-  answers `404` at once; and the `202` of a result still running has no `Cache: no-cache` header.
+  answers `404` at once (seen for the `DELETE` of an element).
 
 **MDX and cellsets**
 * `ExecuteMDX` returns `201` with the cellset; the last axis is the slicer, holding every cube

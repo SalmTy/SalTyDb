@@ -258,7 +258,7 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 
 | | |
 | --- | --- |
-| **3377 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 118,000 lines of integration tests beside the unit tests in the code |
+| **3383 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 118,000 lines of integration tests beside the unit tests in the code |
 | **11,051 REST contract steps** | 79 blackbox scenarios replayed request by request against a fresh server, each step with its expected status and 8,098 of them with an exact expected body too (most of the others are changes answered without content); 44 of the scenarios (4,785 steps) have expectations recorded from the reference server, not from SalTyDB, and 27 (5,990 steps) are what [client products](#tested-with-client-programs) sent, or in one case are documented to send, with the answers SalTyDB gave those clients |
 | **16 comparison models** | whole synthetic models built the same on the reference server and here, their answers compared one by one: a planning model, a generated stress model, a supply chain, a loan book of cohorts, a hotel's nights and bookings, a subscription business, an electricity network settled meter by meter, an insurer's claims reserved by development triangles, three built around the rules of a ledger and its cash-flow metrics, and five around asset, lease, reconciliation and tax rules. Each audit pass adds a new one |
 | **Crash and recovery** | torn log tails, failed writes after the cells went in, checkpoints interrupted half way, damaged files, recovery from the log and from checkpoints, verified backups taken under concurrent writes |

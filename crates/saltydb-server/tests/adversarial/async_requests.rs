@@ -949,6 +949,7 @@ fn a_result_as_the_reference_server_gives_it() {
         let r = call(&s, "GET", &waiting, &headers, None);
         plain_202(&r, "a result not there yet");
         assert_eq!(r.header("Location"), Some(format!("_async('{}')", id_of(&waiting)).as_str()));
+        assert_eq!(r.header("Cache"), Some("no-cache"));
         assert_eq!(r.header("Preference-Applied"), None);
         assert_eq!(r.header("AsyncResult"), None);
     }
