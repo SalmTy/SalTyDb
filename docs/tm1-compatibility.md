@@ -175,6 +175,14 @@ Commit and rollback permutations, each verified against TM1:
 | `AddClient` then `AssignClientToGroup` in the same procedure | Assignment ignored (the client exists only after the procedure) |
 | Output files (`ASCIIOutput`) | Never rolled back; each procedure's first write starts the file afresh |
 
+A text file as a data source, with the default quote character (16 files read by TM1 and by
+SalTyDB, the same records): a quote character anywhere in a field opens a quoted section that
+runs to the next quote character, over delimiters and line ends; the quote characters are not
+kept, two in a row inside a section are one, and a line end inside a section is one line feed in
+the value, whatever the file's line ends. One quote character in a field written without quotes
+therefore takes the rest of the file into that field, up to the next quote character if there
+is one.
+
 Chores (`16_chores.json`): every task runs even after a failing one; a task's `ProcessError`
 keeps its changes and `ProcessRollback` undoes them; `tm1.Execute` answers `500` when any task
 ended with minor errors, messages, an abort or a rollback (not for `ProcessQuit`); steps are
@@ -294,6 +302,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | `ServerSandboxesDelete` conditions | Not confirmed: no condition form deleted anything on the reference server | `property:operator:value` (`client`, `sandbox`; `=`, `<>`; wildcards) | Unverified |
 | `NewDateFormatter` | Every ICU locale and time zone | `en_US`, `en_GB`, `de_DE`, `fr_FR` (others as `en_US`); UTC and fixed offsets (a named zone is read as UTC) | No time zone database is bundled |
 | `ExecuteCommand` | Starts the program named on the command line | Runs the command line through `cmd /C` (Windows) or `sh -c`; `Processes.AllowExecuteCommand` can switch it off | Shell built-ins (`copy`, `del`) work as well |
+| A quoted section of a text data source that is never closed | The rest of the file is the field's value (no limit was found) | The same up to a megabyte; past that the reading ends with an error that names the line the section began on | A file with one stray quote character is not read whole into one field |
 | `GetProcessErrorFileDirectory` | The log directory | The process file folder (error logs are kept in memory) | |
 | `FormattedValue` with an element `Format` | Not always the format (`1234.5678` with `#,##0.000` gave `1,234.57`) | The value in the format (`1,234.568`) | `FormatString` is the same on both |
 | `AllowSeparateNandCRules` | A setting, off by default: the first rule statement whose area holds a cell decides, whatever its qualifier (`['x'] = N: 1; ['x'] = C: 5;` leaves the totals to their consolidation) | Always as with the setting on: a statement whose qualifier does not fit the cell is passed over and the next tried (the totals are 5). No setting | One way to select a statement instead of two; the way models with separate `N:` and `C:` statements expect |

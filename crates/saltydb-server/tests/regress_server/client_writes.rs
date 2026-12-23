@@ -140,7 +140,8 @@ fn a_process_reads_a_text_with_a_line_break_from_a_file() {
     assert!(log.contains("Data Source line (7)") && log.contains("ghost"), "{log}");
     assert_eq!(cell(&s, "a", "s"), "first\nsecond");
     assert_eq!(cell(&s, "b", "s"), "plain");
-    assert_eq!(cell(&s, "c", "s"), "said \"so\"\r\n\r\nand, left");
+    // (A line end inside the quotes is one line feed, whatever the file's.)
+    assert_eq!(cell(&s, "c", "s"), "said \"so\"\n\nand, left");
     // Never closed: refused at a megabyte, with the line the field begins on.
     put_doc(&format!("\"b\",\"closed\"\r\n\"a\",\"open\r\n{}", "0123456789abcdef0123456789abcdef\r\n".repeat(40_000)));
     let (status, log) = load();
@@ -152,13 +153,13 @@ fn a_process_reads_a_text_with_a_line_break_from_a_file() {
 }
 
 /// A quote inside a field that was written without quotes (an inch mark)
-/// opens no field that goes on over lines: each line stays a record of its
-/// own, as before fields went on over line breaks. (Three such lines were
-/// read as one record, the cells of the other two left empty, and the run
-/// said it had completed.) A field that begins with the quote still goes
-/// on, in the same file.
+/// opens a quoted section as one at the start of a field does, as on the
+/// reference server: the section runs to the next quote in the file, over
+/// delimiters and line ends (each one line feed in the value), and neither
+/// quote is kept. The line after the closing one is a record of its own
+/// again, and a field written in quotes over two lines is read as before.
 #[test]
-fn a_quote_inside_an_unquoted_field_keeps_its_line_a_record() {
+fn a_quote_inside_a_field_opens_a_section_to_the_next_quote() {
     let s = serve();
     small(&s);
     s.ok(
@@ -170,7 +171,7 @@ fn a_quote_inside_an_unquoted_field_keeps_its_line_a_record() {
         "PUT",
         "Contents('Blobs')/Contents('in.csv')/Content",
         &[("Content-Type", "application/octet-stream")],
-        Some("a,5\" pipe\r\nb,plain\r\nc,\"two\r\nlines\"\r\n"),
+        Some("a,5\" pipe\r\nb,plain\r\nc,3\" rod,x\r\nb,after\r\nc,\"two\r\nlines\"\r\n"),
     );
     assert!(a.status < 300, "{}", a.text);
     let (status, log) = run_unbound(
@@ -182,9 +183,11 @@ fn a_quote_inside_an_unquoted_field_keeps_its_line_a_record() {
                 { "Name": "vT", "Type": "String", "Position": 2, "StartByte": 0, "EndByte": 0 }] }),
     );
     assert_eq!(status, "CompletedSuccessfully", "{log}");
-    assert_eq!(cell(&s, "a", "s"), "5 pipe");
-    assert_eq!(cell(&s, "b", "s"), "plain");
-    assert_eq!(cell(&s, "c", "s"), "two\r\nlines");
+    // (Lines 1 to 3 are one record: a, the section with what follows the
+    // closing quote, x.)
+    assert_eq!(cell(&s, "a", "s"), "5 pipe\nb,plain\nc,3 rod");
+    assert_eq!(cell(&s, "b", "s"), "after");
+    assert_eq!(cell(&s, "c", "s"), "two\nlines");
 }
 
 /// A process sets the order of a dimension: its elements and the
