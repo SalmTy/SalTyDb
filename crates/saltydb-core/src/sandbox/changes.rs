@@ -323,7 +323,12 @@ impl ChangesAsOf {
 
     /// Whether anyone but the overlay cube this is of may ask.
     pub(super) fn others(&self) -> bool {
-        self.line.state.lock().holders > 1
+        let others = self.line.state.lock().holders > 1;
+        #[cfg(test)]
+        if let Some(meanwhile) = AFTER_OTHERS.with(|h| h.borrow_mut().take()) {
+            meanwhile();
+        }
+        others
     }
 
     /// The overlay cube these are of goes: its cells are listed where
@@ -548,6 +553,8 @@ impl<'a> Leaving<'a> {
 thread_local! {
     /// Times every changed cell of a cube was gone through (tests).
     pub(super) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Run once, right after it was looked whether anyone may ask (tests).
+    static AFTER_OTHERS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[inline]
@@ -849,6 +856,35 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// A query that ends while a write is on its way, right after the write
+    /// found nobody who may ask, is told the cells changed as it read them:
+    /// also where the overlay it read had left a locked cell out.
+    #[test]
+    fn a_query_that_ends_as_a_write_begins() {
+        for locked in [true, false] {
+            let (_dir, db) = db(12);
+            write(&db, vec![number(3, 5.0), number(4, 5.0)]);
+            if locked {
+                let target = LockTarget::Element { dimension: "Bay".into(), element: "b3".into() };
+                db.execute(vec![Op::SetLock { target, owner: Some("bob".into()) }]).unwrap();
+            }
+            let cube = read(&db);
+            let want = sorted(&cube.sandbox_changes());
+            assert_eq!(want.len(), if locked { 1 } else { 2 });
+            let ended = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let to = ended.clone();
+            AFTER_OTHERS.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || *to.borrow_mut() = cube.sandbox_state().cloned()));
+            });
+            write(&db, vec![number(6, 5.0)]);
+            let state = ended.borrow_mut().take().expect("asked for during the write");
+            assert_eq!(sorted(&state.cells().unwrap()), want, "locked {locked}, after the write");
+            read(&db);
+            write(&db, vec![number(7, 5.0)]);
+            assert_eq!(sorted(&state.cells().unwrap()), want, "locked {locked}, later");
+        }
     }
 
     /// What is kept for one query while the same cells are changed and

@@ -740,8 +740,13 @@ impl Built {
         cells: &'a [(Box<[ElementId]>, CellValue)],
     ) -> Option<changes::Leaving<'a>> {
         let (.., cube) = self.cube.as_ref()?;
-        let asked = cube.sandbox_state().is_some_and(ChangesAsOf::others);
-        if asked && !Arc::ptr_eq(&cube.overlay_cells(), kept) {
+        if !Arc::ptr_eq(&cube.overlay_cells(), kept) {
+            // (Not carried on from, whoever comes to ask from here on: a
+            // query that has read the overlay may do so at any time, and
+            // is told by the overlay, or by what is listed as it goes.)
+            if !cube.sandbox_state().is_some_and(ChangesAsOf::others) {
+                self.cube = None;
+            }
             return None;
         }
         let (.., cube) = self.cube.take()?;
