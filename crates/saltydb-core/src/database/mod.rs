@@ -1945,8 +1945,9 @@ impl Database {
                 // made a consolidation, an element deleted): the catalog is
                 // caught up and the cells are resolved again on it, once,
                 // and those that no longer stand so are left out, as one
-                // node leaves them out. (The run failed whole.)
-                Err(e) if !matches!(e, Error::Cluster { .. }) => {
+                // node leaves them out. (The run failed whole.) Not one that
+                // was made in part: its increments would count twice.
+                Err(e) if !matches!(e, Error::Cluster { .. }) && !e.to_string().contains(PARTLY) => {
                     if let Some(remote) = self.remote.read().clone() {
                         remote.follow_catalog(self.name());
                     }
@@ -2355,6 +2356,9 @@ pub const MOVING_PREFIX: &str = "Moving_~";
 const MOVED_RETRY_FOR: Duration = Duration::from_secs(5);
 /// Says, in an error, that a cube left the shard a write was waiting on.
 const MOVED: &str = "moved to another shard";
+/// Says, in an error, that the rest of a write was made: it is not to be
+/// sent again whole.
+const PARTLY: &str = "its cells were not written, those of the other cubes were";
 
 thread_local! {
     /// The transaction whose writes the current thread commits through the

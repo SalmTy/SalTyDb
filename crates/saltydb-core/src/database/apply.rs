@@ -328,7 +328,7 @@ impl Database {
                 Error::invalid(format!("cube '{cube}' {MOVED}"))
             } else {
                 Error::invalid(format!(
-                    "cube '{cube}' left the shard while the write was applied: its cells were not written, those of the other cubes were"
+                    "cube '{cube}' left the shard while the write was applied: {PARTLY}"
                 ))
             }
         });

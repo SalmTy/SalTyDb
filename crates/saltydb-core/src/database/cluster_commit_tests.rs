@@ -2155,3 +2155,56 @@ fn the_administrators_stay_on_a_cluster() {
     }
     db.execute(vec![delete(crate::security::GROUPS, "Crew")]).unwrap();
 }
+
+/// The leader of shard 0 as cube `Costs` leaves the shard while a write is
+/// applied: the cells of the other cube are written, and the write is
+/// answered so, with the catalog moved on.
+struct LeftMeanwhile {
+    node: OneNode,
+    left: AtomicBool,
+}
+
+impl Remote for LeftMeanwhile {
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        if shard.is_none() || self.left.swap(true, Ordering::AcqRel) {
+            return self.node.execute_as(database, shard, ops, holder);
+        }
+        let of_sales = |op: &Op| op.cell_writes().is_some_and(|(c, _)| c == "Sales");
+        let (sales, costs): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(of_sales);
+        assert_eq!((sales.len(), costs.len()), (1, 1));
+        self.node.execute_as(database, shard, sales, holder)?;
+        self.node.execute_as(database, None, vec![Op::CreateDimension { name: "Moved".into() }], holder)?;
+        Err(Error::invalid(format!("cube 'Costs' left the shard while the write was applied: {PARTLY}")))
+    }
+    forward!(node: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
+}
+
+/// A run that adds to cells of two cubes of a shard, one of which leaves the
+/// shard as the write is applied, is told so: the other cube's cells were
+/// added to, once. (The catalog had moved on, by the move itself, so all of
+/// it was sent again: the other cube's cells were added to twice, and the
+/// run was answered as made.)
+#[test]
+fn a_run_written_in_part_is_not_sent_again_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let dimensions = |db: &Database| -> Vec<String> {
+        let model = db.model();
+        let dims = model.cube_dimensions(model.cube("Sales").unwrap()).unwrap();
+        dims.iter().map(|d| d.name().to_string()).collect()
+    };
+    db.execute(vec![Op::CreateCube { name: "Costs".into(), dimensions: dimensions(&db) }]).unwrap();
+    let left = Arc::new(LeftMeanwhile {
+        node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) },
+        left: AtomicBool::new(false),
+    });
+    db.set_remote(left.clone());
+    let mut t = db.begin();
+    for cube in ["Sales", "Costs"] {
+        let coords = at(&t, cube, &["South", "Units"]);
+        t.write_one(cube, coords, CellValue::Number(5.0), true).unwrap();
+    }
+    let e = t.commit().unwrap_err().to_string();
+    assert!(left.left.load(Ordering::Acquire) && e.contains("those of the other cubes were"), "{e}");
+    assert_eq!(units(&db, "South"), 5.0, "added to twice");
+}
