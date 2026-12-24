@@ -184,8 +184,8 @@ Why it is faster:
 
 Every figure above comes from tests in this repository or from the measurement tools beside it;
 timings are wall-clock on a 6-core laptop and vary by 25–30% from run to run. The performance
-baseline (`tools/perf`) re-runs 75 measurement tests, tracks 1,959 figures and fails a change
-that does more than 10% more work on any of its 680 work counters.
+baseline (`tools/perf`) re-runs 75 measurement tests, tracks 2,027 figures and fails a change
+that does more than 10% more work on any of its 748 work counters.
 
 ## TM1 and SalTyDB
 
@@ -258,7 +258,7 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 
 | | |
 | --- | --- |
-| **3432 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 118,000 lines of integration tests beside the unit tests in the code |
+| **3600 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 129,000 lines of integration tests beside the unit tests in the code |
 | **11,051 REST contract steps** | 79 blackbox scenarios replayed request by request against a fresh server, each step with its expected status and 8,098 of them with an exact expected body too (most of the others are changes answered without content); 44 of the scenarios (4,785 steps) have expectations recorded from the reference server, not from SalTyDB, and 27 (5,990 steps) are what [client products](#tested-with-client-programs) sent, or in one case are documented to send, with the answers SalTyDB gave those clients |
 | **16 comparison models** | whole synthetic models built the same on the reference server and here, their answers compared one by one: a planning model, a generated stress model, a supply chain, a loan book of cohorts, a hotel's nights and bookings, a subscription business, an electricity network settled meter by meter, an insurer's claims reserved by development triangles, three built around the rules of a ledger and its cash-flow metrics, and five around asset, lease, reconciliation and tax rules. Each audit pass adds a new one |
 | **Crash and recovery** | torn log tails, failed writes after the cells went in, checkpoints interrupted half way, damaged files, recovery from the log and from checkpoints, verified backups taken under concurrent writes |
@@ -325,8 +325,10 @@ taken on the terms in [CONTRIBUTING.md](CONTRIBUTING.md), which keep both licens
 
 ## Tested with client programs
 
-SalTyDB 0.9.0-beta.26 was run with these client products on 2026-12-22. Each row says what was
-run, not more: "tested with" is not "certified" or "supported by", and a product that has no row
+The release after 0.9.0-beta.26 was run with these client products before it came out: TM1py, mdxpy,
+RushTI and bedrock on 2026-12-24, Arc and TM1py's own test suite with an earlier state of it on
+2026-12-22 (0.9.0-beta.26 itself does not have the setting below). Each row says what was run, not
+more: "tested with" is not "certified" or "supported by", and a product that has no row
 was not run. [docs/clients.md](docs/clients.md) has the details and everything that does not work.
 
 These clients were written for TM1: they read a TM1 version number from the server and look for

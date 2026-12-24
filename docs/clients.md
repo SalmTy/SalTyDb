@@ -7,7 +7,11 @@ The clients below were written for TM1. They need `"ReferenceClients": true` in 
 ([configuration](configuration.md#clients-written-for-tm1)): it is off by default, and without it
 TM1py cannot be started at all. Every run and every replay below has it on, except where said.
 
-| Client | Version | What was run | Result (2026-12-22, SalTyDB 0.9.0-beta.26) |
+The runs are of the release after 0.9.0-beta.26, before it came out (0.9.0-beta.26 does not have the
+setting): TM1py, mdxpy, RushTI and bedrock on 2026-12-24, Arc with an earlier state of it on
+2026-12-22.
+
+| Client | Version | What was run | Result |
 | --- | --- | --- | --- |
 | TM1py | 2.7.0, Python 3.12 | 473 scenarios of our own (`tools/clients/tm1py`) against a server started for the run | 447 pass; 26 are calls SalTyDB does not answer as TM1py needs, each marked with the request and the answer |
 | mdxpy | 1.3.2 | every set function it builds, executed (in the TM1py scenarios, `test_run_mdxpy.py`, 89 scenarios) | all pass |

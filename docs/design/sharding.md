@@ -283,7 +283,7 @@ the connection as it is encoded, its length counted by encoding it once before. 
 result goes as its columns (`mdx::Cells`), and cells' places as one block of ids with a width.
 Nodes of different versions do not talk to each other: a cluster is upgraded all at once.
 
-**Cells as columns of bytes (wire version 2).** The numbers a message carries by the thousand
+**Cells as columns of bytes.** The numbers a message carries by the thousand
 are not CBOR lists (read back a number at a time, each found by its kind: 15 to 25 ms for
 100,000) but columns inside the CBOR message: the values of cells read (`CellsAt`), the places
 asked for (`ReadCells`), leaves (`LeavesAt`), and the columns of a result (its numbers, ids,

@@ -282,11 +282,8 @@ written a piece at a time from where it lies (a dimension goes as pieces of at m
 elements, members, edges or attribute values; a sandbox's cells likewise) and is made from
 those pieces as they are read, so neither a checkpoint nor the opening of a database holds
 the model a second time, and no part of it is limited to one 4 GB frame. The image format is
-15 (it writes what format 14 wrote less what nothing read: a cube's definition without four
-lists of cells that were always empty, a frame of text cells without two empty lists of numbers,
-a run's reference without the count of its store's runs, a prepared transaction's cells once,
-at their ids, without a name for every position of every cell; and the catalog position is in
-every header). An image of another format is refused, never read. Most of the model
+15 (a prepared transaction's cells stand there once, at their ids, without a name for every
+position of every cell, and the catalog position is in every header). An image of another format is refused, never read. Most of the model
 is CBOR; what there is one of for every element or cell is packed by hand, as the cells are: a dimension's elements (a byte for the type, whether it is alive and
 whether a hierarchy owns it, then the names' lengths and the names), a hierarchy's edges
 (parents and children as differences from the one before, a weight only where one is not 1),
