@@ -101,12 +101,31 @@ pub mod stats {
         pub kernel_rounds: u64,
         /// Blocks whose leaves were split between threads by series (see
         /// `consolidate::KernelSplit`), and those whose series were too
-        /// few to split that way (split in even chunks instead).
+        /// few to share out evenly: worked out in even chunks first (once
+        /// for each time), and only what is left split by series.
         pub kernel_series_splits: u64,
         pub kernel_series_uneven: u64,
-        /// Leaves of those blocks a chain can hold, split by series (the
-        /// others are split in even chunks: see `consolidate::ChainPins`).
+        /// Blocks of few long series of each of which a slot was tried, to
+        /// see whether their chains are cut short (see
+        /// `consolidate::rounds`: `a_slot_of_each`).
+        pub kernel_series_tried: u64,
+        /// Leaves of those blocks a chain can hold (the others are split
+        /// in even chunks: see `consolidate::ChainPins`).
         pub kernel_series_cells: u64,
+        /// Rule cells of the cube worked out for those leaves: more than
+        /// their chains hold where threads repeat each other's work.
+        pub kernel_series_reads: u64,
+        /// Of those, the most one thread had to work out: for each pass
+        /// over the chained leaves of a block (a slot of each series, the
+        /// even chunks each time, the split by series) the cells of its
+        /// fullest thread, added up. A chunk is a thread's; of the split by
+        /// series, whose buckets the threads take as they finish one, what
+        /// the fullest holds when each bucket in turn goes to the thread
+        /// with the least so far (what it comes to on idle processors).
+        pub kernel_series_busiest: u64,
+        /// Chained cells the even chunks handed over to the threads that
+        /// took what they left (`consolidate::rounds`: `chunks_of_chains`).
+        pub kernel_series_handed: u64,
         /// Sub-expressions kernels had the general evaluation work out
         /// (`Kernel::foreign`).
         pub kernel_foreign: u64,
@@ -385,6 +404,15 @@ pub mod tuning {
 
     pub(super) fn kernel_threads() -> Option<usize> {
         Some(KERNEL_THREADS.load(Ordering::Relaxed)).filter(|n| *n > 0)
+    }
+
+    /// Rule cells a kernel follows through other rule cells before it gives
+    /// up (`KERNEL_DEPTH`; tests lower it so that series of a few thousand
+    /// periods are as deep to a kernel as those of tens of thousands).
+    pub static KERNEL_DEPTH_CELLS: AtomicUsize = AtomicUsize::new(super::kernel::KERNEL_DEPTH as usize);
+
+    pub(super) fn kernel_depth() -> u32 {
+        KERNEL_DEPTH_CELLS.load(Ordering::Relaxed).min(super::kernel::KERNEL_DEPTH as usize) as u32
     }
 
     /// Leaves from which kernels leave the cells they worked out to the
