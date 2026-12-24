@@ -107,6 +107,9 @@ pub struct Cube {
     /// The dimension versions the store's element order was last checked
     /// against (see [`Cube::relayout_if_due`]).
     layout_checked: Arc<Mutex<Vec<u64>>>,
+    /// Of a sandbox's overlay: which cells the sandbox changed, for a
+    /// reader who asks once the overlay may be gone.
+    sandbox_state: Option<Arc<crate::sandbox::ChangesAsOf>>,
     /// A background thread is storing the cells under a new element order.
     relaying: Arc<std::sync::atomic::AtomicBool>,
     /// What the last rule kernel over this cube worked out, for the next
@@ -187,7 +190,11 @@ impl Drop for Cube {
     /// database left its key sets there until others pushed them out:
     /// memory audit 3). Noted here, let go of later: this may run under
     /// one of those caches' locks.
+    /// (A sandbox's overlay leaves what may still be asked of it.)
     fn drop(&mut self) {
+        if let Some(state) = &self.sandbox_state {
+            state.overlay_goes(self);
+        }
         crate::rules::cube_dropped(self.instance);
     }
 }
@@ -688,6 +695,7 @@ impl Cube {
             slices: Mutex::new(crate::slice::SliceCache::default()),
             merging: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             layout_checked: Arc::new(Mutex::new(Vec::new())),
+            sandbox_state: None,
             relaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             kernel_cells: Mutex::new(None),
             kernel_held: std::sync::atomic::AtomicBool::new(false),
@@ -2031,28 +2039,44 @@ impl Cube {
 
     /// A sandbox's overlay: a private copy of `base` that reads `cells`
     /// over `frozen` (see [`Self::frozen_cells`]). The cells are the
-    /// sandbox's own, shared, not copied.
-    pub(crate) fn sandbox_overlay(base: &Arc<Cube>, frozen: Arc<CellStore>, cells: Arc<Overlay>) -> Cube {
-        let c = Cube::private_copy(base);
-        {
-            let mut to = c.store.write();
-            to.overlay = cells;
-            to.frozen = Some(frozen);
-        }
-        c
+    /// sandbox's own, shared, not copied. `state`: the moment it is of,
+    /// where it is one there was an overlay of before.
+    pub(crate) fn sandbox_overlay(
+        base: &Arc<Cube>,
+        frozen: Arc<CellStore>,
+        cells: Arc<Overlay>,
+        state: Option<Arc<crate::sandbox::ChangesAsOf>>,
+    ) -> Arc<Cube> {
+        Arc::new_cyclic(|this| {
+            let mut c = Cube::private_copy(base);
+            {
+                let mut to = c.store.write();
+                to.overlay = cells;
+                to.frozen = Some(frozen);
+            }
+            c.sandbox_state = Some(state.unwrap_or_else(|| Arc::new(crate::sandbox::ChangesAsOf::of(this.clone()))));
+            c
+        })
+    }
+
+    /// Which cells the sandbox changed, of a sandbox's overlay (`None` of
+    /// any other cube): held by a reader who may ask later.
+    pub fn sandbox_state(&self) -> Option<&Arc<crate::sandbox::ChangesAsOf>> {
+        self.sandbox_state.as_ref()
+    }
+
+    /// The cells written over the base, of a transaction's or a sandbox's
+    /// cube (shared).
+    pub(crate) fn overlay_cells(&self) -> Arc<Overlay> {
+        self.store.read().overlay.clone()
     }
 
     /// The cells a sandbox's overlay cube shows otherwise than the base it
     /// lies over (as the base is for a read through it), each once; none
-    /// of any other cube. A cell written back to the base's value is not
-    /// one (the reference server marks it so), nor one the base has come to
-    /// hold since it was written.
-    pub fn sandbox_changes(&self) -> Vec<Box<[ElementId]>> {
+    /// of any other cube (see `sandbox::changes`).
+    pub(crate) fn sandbox_changes(&self) -> crate::sandbox::Keys {
         let cells = self.store.read();
-        let Some(frozen) = &cells.frozen else { return Vec::new() };
-        let numbers = cells.overlay.numbers().filter(|(k, n)| frozen.get_number(k) != *n).map(|(k, _)| k.into());
-        let texts = cells.overlay.texts().filter(|(k, t)| frozen.get_text(k) != *t).map(|(k, _)| k.into());
-        numbers.chain(texts).collect()
+        cells.frozen.as_ref().map(|frozen| crate::sandbox::changed(&cells.overlay, frozen)).unwrap_or_default()
     }
 
     /// A transaction-private cube that shows none of the cube's cells (the

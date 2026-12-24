@@ -921,3 +921,90 @@ fn a_query_that_shows_values_alone_leaves_the_write_checks_to_a_reader_of_them()
         assert_eq!(updateables(&json!({ "value": body["Cells"] })), want, "{who}: shown by the query");
     }
 }
+
+/// A query through a sandbox that shows values alone does not look for the
+/// cells changed there (each went through every changed cell of the cube):
+/// the first reader of `Updateable` marks them, after other properties were
+/// read or not, by a listing, a page, a cell alone or `$filter`, and gives
+/// what the sandbox had changed when the query ran, whatever has been
+/// written into it or into the cube since, published, taken away with the
+/// sandbox, or deleted with the cube.
+#[test]
+fn the_cells_changed_in_a_sandbox_are_marked_by_the_first_reader_as_of_the_query() {
+    let s = model();
+    let registry = s.registry.clone();
+    let pending =
+        |id: &str| saltydb_server::testkit::cellset_sandbox_pending(&registry, "db", id).expect("the cellset");
+    admin(&s, "POST", "Sandboxes", json!({ "Name": "sb", "IncludeInSandboxDimension": false }));
+    write_in(&s, "Admin", "sb", &[(0, "m1", json!(7)), (1, "mS", json!("hello")), (2, "m5", json!(7))]);
+    // As of the query: r1 m1 and the totals over it, a text, r4 m5.
+    let mut want = admin_expected();
+    for (r, m) in [(0, "m1"), (0, "mT"), (0, "mT2"), (1, "mS"), (2, "m5"), (3, "m1"), (3, "mT"), (3, "mT2")] {
+        want[at(r, m)] |= CHANGED;
+    }
+    let shown = |select: &str| -> (String, Value) {
+        let path = format!("ExecuteMDX?$expand=Cells($select={select})&!sandbox=sb");
+        let r = admin(&s, "POST", &path, json!({ "MDX": mdx() }));
+        (r.body["ID"].as_str().unwrap().to_string(), r.body)
+    };
+    let cells = |id: &str, query: &str| get(&s, "Admin", &format!("Cellsets('{id}')/Cells?{query}"));
+    let all = |id: &str| updateables(&cells(id, "$select=Updateable"));
+    let values = || (0..9).map(|_| shown("Value").0).collect::<Vec<String>>();
+    let kept = values();
+    for id in &kept {
+        assert!(pending(id), "marked for values alone");
+    }
+    // Other properties leave them; the first `Updateable` marks them.
+    let (id, _) = shown("Ordinal,Value,FormattedValue,RuleDerived,HasPicklist");
+    cells(&id, "$select=RuleDerived,HasPicklist,Consolidated&$filter=RuleDerived");
+    assert!(pending(&id), "marked for other properties");
+    assert_eq!(all(&id), want, "after other properties");
+    assert!(!pending(&id));
+    let (id, body) = shown("Value,Updateable");
+    assert_eq!(updateables(&json!({ "value": body["Cells"] })), want, "shown by the query");
+    assert!(!pending(&id));
+    // First readers at once.
+    let (id, _) = shown("Value");
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert_eq!(all(&id), want, "readers at once"));
+        }
+    });
+    // Later writes of the sandbox (one back to the base's value) and of the
+    // cube (one the sandbox's value).
+    write_in(&s, "Admin", "sb", &[(1, "m1", json!(3)), (2, "m5", json!(0)), (0, "mS", json!("later"))]);
+    let base = |r: &str, m: &str, v: Value| {
+        let path = format!("Cubes('Q')/{SCHEMA_ALIAS}.Update");
+        admin(&s, "POST", &path, json!({ "Cells": [{ "Tuple": [r, m] }], "Value": v }));
+    };
+    base("r1", "m1", json!(7));
+    base("r2", "mS", json!("hello"));
+    assert_eq!(all(&kept[0]), want, "after later writes");
+    let page = updateables(&cells(&kept[1], "$select=Updateable&$skip=14&$top=20"));
+    assert_eq!(page, want[14..34], "a page after later writes");
+    assert_eq!(all(&kept[1]), want, "every cell after a page");
+    let now = all(&shown("Value").0);
+    assert_ne!(now, want, "a query made since");
+    assert_eq!((now[at(0, "m1")], now[at(1, "m1")]), (PLAIN, PLAIN | CHANGED));
+    // Published, written again and taken away.
+    admin(&s, "POST", &format!("Sandboxes('sb')/{SCHEMA_ALIAS}.Publish"), json!({}));
+    assert_eq!(all(&kept[2]), want, "after a publish");
+    write_in(&s, "Admin", "sb", &[(2, "mS", json!("later"))]);
+    let changed = cells(&kept[3], "$filter=(Updateable div 16) mod 2 eq 1&$select=Ordinal");
+    let changed: Vec<u64> =
+        changed["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+    let expected: Vec<u64> = (0..want.len() as u64).filter(|&i| want[i as usize] & CHANGED != 0).collect();
+    assert_eq!(changed, expected, "$filter after a publish");
+    let k = at(3, "mT");
+    let one = get(&s, "Admin", &format!("Cellsets('{}')/Cells({k})?$select=Updateable", kept[4]));
+    assert_eq!(one["Updateable"].as_u64(), Some(want[k]), "a cell alone");
+    admin(&s, "DELETE", "Sandboxes('sb')", Value::Null);
+    assert_eq!(all(&kept[5]), want, "after the sandbox was deleted");
+    assert!(pending(&kept[6]));
+    admin(&s, "DELETE", "Cubes('Q')", Value::Null);
+    let marked: Vec<bool> = all(&kept[6]).iter().map(|u| u & CHANGED != 0).collect();
+    // (No cube any more says which cells are a rule's.)
+    for (k, w) in want.iter().enumerate().filter(|(_, w)| **w & 0x1000_0000 == 0) {
+        assert_eq!(marked[k], w & CHANGED != 0, "cell {k} after the cube was deleted");
+    }
+}

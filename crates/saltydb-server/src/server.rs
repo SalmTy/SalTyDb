@@ -440,6 +440,15 @@ impl Registry {
         hosted.cellsets.find(id).map(|c| c.writes_pending())
     }
 
+    /// Whether cellset `id` of database `db` has the cells changed in the
+    /// sandbox it was read through still to mark (`None`: no such
+    /// cellset): see `testkit`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn cellset_sandbox_pending(&self, db: &str, id: &str) -> Option<bool> {
+        let hosted = self.databases.get(&NameKey::new(db))?;
+        hosted.cellsets.find(id).map(|c| c.sandbox_pending())
+    }
+
     /// Per axis of cellset `id` of database `db`, whether its
     /// `DisplayInfo` and `DisplayInfoAbove` were worked out: see
     /// `testkit`.

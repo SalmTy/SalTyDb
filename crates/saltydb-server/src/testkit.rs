@@ -72,6 +72,14 @@ pub fn cellset_writes_pending(registry: &Registry, db: &str, id: &str) -> Option
     registry.cellset_writes_pending(db, id)
 }
 
+/// Whether cellset `id` of database `db` has the cells changed in the
+/// sandbox it was read through still to mark (`None`: no such cellset):
+/// a request that showed values alone leaves them to a reader of
+/// `Updateable`.
+pub fn cellset_sandbox_pending(registry: &Registry, db: &str, id: &str) -> Option<bool> {
+    registry.cellset_sandbox_pending(db, id)
+}
+
 /// Per axis of cellset `id` of database `db`, whether its `DisplayInfo`
 /// and `DisplayInfoAbove` were worked out (`None`: no such cellset): each
 /// is left to a request that shows it.

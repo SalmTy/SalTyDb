@@ -7,6 +7,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ## Unreleased
 
 - Queries with large axes (crossjoins, zero-suppressed rows) no longer work out `DisplayInfo` and `DisplayInfoAbove` of every member: each is worked out for a request that shows it, once a cellset, and is that of the query. Since 0.9.0-beta.26 both were worked out for every axis, which made such queries 10 to 35% slower. Where they are shown, runs of leaves and an inner set repeated under every outer member take less work. (A query answered by another node of a cluster still works both out, to send them with the axes.)
+- Queries through a sandbox that show values alone no longer look for the cells changed there: the first reader of `Updateable` does, and is told what the sandbox had changed when the query ran, whatever was written, published or discarded since. Since 0.9.0-beta.26 every query through a sandbox went through all its changed cells of the cube (repeated totals took 4.6 ms where they took 0.3).
 
 ## 0.9.0-beta.27
 
