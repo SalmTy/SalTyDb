@@ -465,7 +465,7 @@ fn an_axis_travels_as_its_members_and_rows() {
                     .iter()
                     .map(|t| {
                         t.iter()
-                            .map(|m| (m.unique_name.to_string(), m.ordinal, m.display_info, m.display_info_above))
+                            .map(|m| (m.unique_name.to_string(), m.ordinal, m.display_info(), m.display_info_above()))
                             .collect()
                     })
                     .collect()
@@ -506,8 +506,8 @@ fn an_axis_travels_as_its_members_and_rows() {
                                 unique_name: (&*m.unique_name).into(),
                                 ordinal: m.ordinal,
                                 weight: m.weight,
-                                display_info: m.display_info,
-                                display_info_above: m.display_info_above,
+                                display_info: m.display_info(),
+                                display_info_above: m.display_info_above(),
                                 attributes_only: None,
                             })
                             .collect()

@@ -2,6 +2,9 @@
 //! (the cells of a whole result are columns: see `mdx::cells`), and the
 //! flags of cells worked out when asked for.
 
+use std::sync::OnceLock;
+
+use super::display::ShownMembers;
 use super::*;
 
 /// Result member as reported in cellset axes.
@@ -30,31 +33,61 @@ pub struct AxisResult {
 /// The tuples of an axis: each member that is on it once, and the tuples
 /// as rows of where their members are. (A vector per tuple of members of
 /// 120 bytes each was most of what a long axis took: 885,000 rows of two
-/// members held 230 MB, 21 MB now.)
+/// members held 230 MB, 21 MB now.) Copies, and the first few tuples of an
+/// axis (`head`), share them.
 #[derive(Debug, Clone, Default)]
 pub struct Tuples {
-    members: Vec<AxisMember>,
-    /// `width` a tuple.
-    places: Vec<Place>,
-    width: usize,
+    rows: Arc<Rows>,
     /// (A tuple may have no members.)
     len: usize,
 }
 
-/// A member in a tuple, and the display flags it has there.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Place {
-    pub(super) member: u32,
-    pub(super) info: u32,
-    pub(super) above: u32,
+/// What the tuples of an axis are held as (see [`Tuples`]).
+#[derive(Debug, Clone, Default)]
+struct Rows {
+    members: Vec<AxisMember>,
+    /// The members of the tuples, `width` a tuple.
+    places: Vec<u32>,
+    width: usize,
+    /// `DisplayInfo` and `DisplayInfoAbove` at every place: each worked
+    /// out by its first reader, from `shown`. (Every axis of every query
+    /// worked both out, and few requests show either: a tenth to a third
+    /// of a query with a large axis.)
+    info: OnceLock<Vec<u32>>,
+    above: OnceLock<Vec<u32>>,
+    /// What they are worked out from (`None`: they came with the axis).
+    shown: Option<ShownMembers>,
+}
+
+impl Rows {
+    fn flags(&self, above: bool) -> &[u32] {
+        let kept = if above { &self.above } else { &self.info };
+        kept.get_or_init(|| match &self.shown {
+            Some(shown) => shown.flags(&self.places, self.width, above),
+            None => vec![0; self.places.len()],
+        })
+    }
 }
 
 /// A member as a tuple of an axis holds it.
 #[derive(Debug, Clone, Copy)]
 pub struct TupleMember<'a> {
     pub member: &'a AxisMember,
-    pub display_info: i64,
-    pub display_info_above: i64,
+    rows: &'a Rows,
+    place: usize,
+}
+
+impl TupleMember<'_> {
+    /// Its `DisplayInfo` there (the first asked for on an axis works out
+    /// the whole axis's).
+    pub fn display_info(&self) -> i64 {
+        self.rows.flags(false)[self.place].into()
+    }
+
+    /// Its `DisplayInfoAbove` there (likewise).
+    pub fn display_info_above(&self) -> i64 {
+        self.rows.flags(true)[self.place].into()
+    }
 }
 
 impl std::ops::Deref for TupleMember<'_> {
@@ -67,24 +100,23 @@ impl std::ops::Deref for TupleMember<'_> {
 /// A tuple of an axis.
 #[derive(Debug, Clone, Copy)]
 pub struct TupleRef<'a> {
-    members: &'a [AxisMember],
-    places: &'a [Place],
+    rows: &'a Rows,
+    row: usize,
 }
 
 impl<'a> TupleRef<'a> {
     pub fn len(&self) -> usize {
-        self.places.len()
+        self.rows.width
     }
 
     pub fn is_empty(&self) -> bool {
-        self.places.is_empty()
+        self.rows.width == 0
     }
 
     pub fn get(&self, i: usize) -> Option<TupleMember<'a>> {
-        self.places.get(i).map(|p| TupleMember {
-            member: &self.members[p.member as usize],
-            display_info: p.info.into(),
-            display_info_above: p.above.into(),
+        (i < self.rows.width).then(|| {
+            let place = self.row * self.rows.width + i;
+            TupleMember { member: &self.rows.members[self.rows.places[place] as usize], rows: self.rows, place }
         })
     }
 
@@ -94,26 +126,34 @@ impl<'a> TupleRef<'a> {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = TupleMember<'a>> + use<'a> {
         let this = *self;
-        (0..this.places.len()).map(move |i| this.get(i).expect("within the tuple"))
+        (0..this.len()).map(move |i| this.get(i).expect("within the tuple"))
     }
 
     pub fn iter_indexed(&self) -> impl ExactSizeIterator<Item = (usize, TupleMember<'a>)> + use<'a> {
-        let this = *self;
-        (0..this.places.len()).map(move |i| (this.places[i].member as usize, this.get(i).expect("within the tuple")))
+        self.iter().map(|m| (m.rows.places[m.place] as usize, m))
     }
 }
 
 impl std::ops::Index<usize> for TupleRef<'_> {
     type Output = AxisMember;
     fn index(&self, i: usize) -> &AxisMember {
-        &self.members[self.places[i].member as usize]
+        assert!(i < self.rows.width, "member {i} of a tuple of {}", self.rows.width);
+        &self.rows.members[self.rows.places[self.row * self.rows.width + i] as usize]
     }
 }
 
 impl Tuples {
-    pub(super) fn of(members: Vec<AxisMember>, places: Vec<Place>, width: usize, len: usize) -> Tuples {
+    pub(super) fn of(
+        members: Vec<AxisMember>,
+        places: Vec<u32>,
+        width: usize,
+        len: usize,
+        shown: ShownMembers,
+    ) -> Tuples {
         debug_assert_eq!(places.len(), width * len);
-        Tuples { members, places, width, len }
+        let shown = Some(shown);
+        let rows = Rows { members, places, width, info: OnceLock::new(), above: OnceLock::new(), shown };
+        Tuples { rows: Arc::new(rows), len }
     }
 
     pub fn len(&self) -> usize {
@@ -125,8 +165,7 @@ impl Tuples {
     }
 
     pub fn get(&self, i: usize) -> Option<TupleRef<'_>> {
-        (i < self.len)
-            .then(|| TupleRef { members: &self.members, places: &self.places[i * self.width..(i + 1) * self.width] })
+        (i < self.len).then(|| TupleRef { rows: &self.rows, row: i })
     }
 
     /// The tuple at `i`, which there is.
@@ -142,40 +181,52 @@ impl Tuples {
         (0..self.len).map(|i| self.at(i))
     }
 
-    /// The first `n` tuples.
+    /// The first `n` tuples, as they are on this axis.
     pub fn head(&self, n: usize) -> Tuples {
-        let len = n.min(self.len);
-        Tuples {
-            members: self.members.clone(),
-            places: self.places[..len * self.width].to_vec(),
-            width: self.width,
-            len,
-        }
+        Tuples { rows: self.rows.clone(), len: n.min(self.len) }
     }
 
     /// The members that are on the axis, each once.
     pub fn members(&self) -> &[AxisMember] {
-        &self.members
+        &self.rows.members
     }
 
     pub(super) fn members_mut(&mut self) -> &mut [AxisMember] {
-        &mut self.members
+        &mut Arc::make_mut(&mut self.rows).members
     }
 
-    /// About the memory they take.
+    /// About the memory they take, with the display flags of every place
+    /// whether they are worked out yet or not: an axis takes no more than
+    /// it was counted at once they are asked for.
     pub fn bytes(&self) -> usize {
+        let rows = &*self.rows;
         let names = |m: &AxisMember| m.name.len() + m.unique_name.len();
-        std::mem::size_of_val(&self.places[..])
-            + std::mem::size_of_val(&self.members[..])
-            + self.members.iter().map(names).sum::<usize>()
+        rows.places.len() * AXIS_PLACE_BYTES
+            + std::mem::size_of_val(&rows.members[..])
+            + rows.members.iter().map(names).sum::<usize>()
+            + rows.shown.as_ref().map_or(0, ShownMembers::bytes)
+    }
+
+    /// Whether `DisplayInfo` and `DisplayInfoAbove` of the axis have been
+    /// worked out (or came with it).
+    pub fn display_flags_known(&self) -> (bool, bool) {
+        (self.rows.info.get().is_some(), self.rows.above.get().is_some())
+    }
+
+    /// For every place of every tuple, in order, the index of its member
+    /// in [`Self::members`]: `width` (the first given) a tuple.
+    pub fn member_places(&self) -> (usize, &[u32]) {
+        (self.rows.width, &self.rows.places[..self.len * self.rows.width])
     }
 
     /// The axis as it is held, for sending it as it is: the width of a
     /// tuple, the number of tuples, and for every place of every tuple, in
     /// order, the index of its member in [`Self::members`] and the two
-    /// display flags it has there.
+    /// display flags it has there (worked out here where they were not).
     pub fn places(&self) -> (usize, usize, impl ExactSizeIterator<Item = (u32, u32, u32)> + '_) {
-        (self.width, self.len, self.places.iter().map(|p| (p.member, p.info, p.above)))
+        let (width, members) = self.member_places();
+        let (info, above) = (self.rows.flags(false), self.rows.flags(true));
+        (width, self.len, members.iter().enumerate().map(move |(i, &m)| (m, info[i], above[i])))
     }
 
     /// An axis from what [`Self::members`] and [`Self::places`] gave.
@@ -185,16 +236,28 @@ impl Tuples {
         members: Vec<AxisMember>,
         width: usize,
         len: usize,
-        places: impl IntoIterator<Item = (u32, u32, u32)>,
+        given: impl IntoIterator<Item = (u32, u32, u32)>,
     ) -> Option<Tuples> {
-        let places: Vec<Place> =
-            places.into_iter().map(|(member, info, above)| Place { member, info, above }).collect();
-        if width.checked_mul(len) != Some(places.len()) || places.iter().any(|p| p.member as usize >= members.len()) {
+        let given = given.into_iter();
+        let room = given.size_hint().0;
+        let (mut places, mut info, mut above) =
+            (Vec::with_capacity(room), Vec::with_capacity(room), Vec::with_capacity(room));
+        for (m, i, a) in given {
+            places.push(m);
+            info.push(i);
+            above.push(a);
+        }
+        if width.checked_mul(len) != Some(places.len()) || places.iter().any(|p| *p as usize >= members.len()) {
             return None;
         }
-        Some(Tuples { members, places, width, len })
+        let rows = Rows { members, places, width, info: info.into(), above: above.into(), shown: None };
+        Some(Tuples { rows: Arc::new(rows), len })
     }
 }
+
+/// What a place of a tuple takes: its member, and its two display flags
+/// once asked for.
+pub(super) const AXIS_PLACE_BYTES: usize = 12;
 
 impl<'a> IntoIterator for &'a Tuples {
     type Item = TupleRef<'a>;

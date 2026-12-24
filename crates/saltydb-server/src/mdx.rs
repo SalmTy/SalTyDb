@@ -809,17 +809,9 @@ fn page_consolidated(cs: &Cellset) -> (Vec<bool>, Vec<bool>) {
                     .iter()
                     .map(|m| m.element.is_some_and(|e| !m.dimension.element_type(e).is_leaf()))
                     .collect();
-                let (width, len, mut places) = a.tuples.places();
-                (0..len)
-                    .map(|_| {
-                        let mut any = false;
-                        for _ in 0..width {
-                            if let Some((m, _, _)) = places.next() {
-                                any |= member_cons[m as usize];
-                            }
-                        }
-                        any
-                    })
+                let (width, places) = a.tuples.member_places();
+                (0..a.tuples.len())
+                    .map(|t| places[t * width..(t + 1) * width].iter().any(|m| member_cons[*m as usize]))
                     .collect()
             }
         }

@@ -692,6 +692,7 @@ struct Calc {
     format: Option<String>,
 }
 
+mod display;
 mod names;
 mod result;
 mod values;

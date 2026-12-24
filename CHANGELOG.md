@@ -6,6 +6,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+- Queries with large axes (crossjoins, zero-suppressed rows) no longer work out `DisplayInfo` and `DisplayInfoAbove` of every member: each is worked out for a request that shows it, once a cellset, and is that of the query. Since 0.9.0-beta.26 both were worked out for every axis, which made such queries 10 to 35% slower. Where they are shown, runs of leaves and an inner set repeated under every outer member take less work. (A query answered by another node of a cluster still works both out, to send them with the axes.)
+
 ## 0.9.0-beta.27
 
 **Before upgrading:** a data folder made by 0.9.0-beta.26 or earlier does not open with this version (checkpoint format 15, log version 7). Make the data folder again with this version.

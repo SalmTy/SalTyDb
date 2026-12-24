@@ -289,8 +289,10 @@ impl<'a> Evaluator<'a> {
         let mut bytes = 0usize;
         for a in axes {
             let width = a.first().map_or(0, Vec::len);
-            // (The tuples, and the places of their members in the result.)
-            bytes = bytes.saturating_add(memory::tuples(a.len(), width)).saturating_add(a.len() * width * 12);
+            // (The tuples, and the places of their members in the result, with their display flags.)
+            bytes = bytes
+                .saturating_add(memory::tuples(a.len(), width))
+                .saturating_add(a.len() * width * result::AXIS_PLACE_BYTES);
         }
         if let Some(cells) = product(axes).filter(|n| *n <= self.opts.max_cells.min(MAX_SET_TUPLES)) {
             bytes = bytes.saturating_add(memory::cells(cells, self.dims.len()));

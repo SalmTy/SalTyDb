@@ -441,8 +441,8 @@ pub(super) fn tuple_members(tuple: saltydb_core::mdx::TupleRef<'_>, opts: &Query
             put(wanted[4], "IsPlaceholder", &|| false.into());
             put(wanted[5], "Weight", &|| num(mem.weight));
             put(wanted[6], "Attributes", &|| member_attributes(&mem));
-            put(wanted[7], "DisplayInfo", &|| mem.display_info.into());
-            put(wanted[8], "DisplayInfoAbove", &|| mem.display_info_above.into());
+            put(wanted[7], "DisplayInfo", &|| mem.display_info().into());
+            put(wanted[8], "DisplayInfoAbove", &|| mem.display_info_above().into());
             Value::Object(m)
         })
         .collect();
@@ -597,12 +597,12 @@ fn write_member_display(
 ) -> std::io::Result<()> {
     if wanted[7] {
         w.write_all(if has_fields { b",\"DisplayInfo\":" } else { b"\"DisplayInfo\":" })?;
-        w.write_all(itoa::Buffer::new().format(mem.display_info).as_bytes())?;
+        w.write_all(itoa::Buffer::new().format(mem.display_info()).as_bytes())?;
         has_fields = true;
     }
     if wanted[8] {
         w.write_all(if has_fields { b",\"DisplayInfoAbove\":" } else { b"\"DisplayInfoAbove\":" })?;
-        w.write_all(itoa::Buffer::new().format(mem.display_info_above).as_bytes())?;
+        w.write_all(itoa::Buffer::new().format(mem.display_info_above()).as_bytes())?;
     }
     w.write_all(b"}")
 }
