@@ -59,6 +59,8 @@ use crate::store::{CellStore, Overlay};
 use crate::value::CellValue;
 
 mod changes;
+#[cfg(test)]
+mod freed_tests;
 pub use changes::ChangesAsOf;
 pub(crate) use changes::{changed, Keys};
 
@@ -117,6 +119,7 @@ impl Clone for Sandbox {
 struct Seen {
     base_generation: u64,
     overlays: u64,
+    /// (It holds no sandbox: the sandbox it is kept in would hold itself.)
     model: Arc<Model>,
 }
 
@@ -440,7 +443,8 @@ impl Sandbox {
     /// overlays over the model's cubes; everything else is the model's.
     /// Changes that do not fit the model read through (an older one, one a
     /// transaction stages) and cells locked are left out of what it shows
-    /// (and stay in the sandbox).
+    /// (and stay in the sandbox). The model given has no sandboxes: who
+    /// looks one up asks the model read through.
     pub fn view(&self, model: &Arc<Model>) -> Arc<Model> {
         // (The overlays are brought up to date without the sandbox's lock:
         // its writers do not wait for a reader's overlay.)
@@ -469,6 +473,10 @@ impl Sandbox {
         for (key, cube) in overlays {
             m.cubes.insert(key, cube);
         }
+        // (The model is kept in this sandbox: with the sandboxes in it, each
+        // one read held itself, and stayed with its cells and a whole model
+        // once it was discarded, published or deleted.)
+        m.sandboxes = Arc::default();
         let m = Arc::new(m);
         *seen = Some(Seen { base_generation: model.generation, overlays: stamp, model: m.clone() });
         m
