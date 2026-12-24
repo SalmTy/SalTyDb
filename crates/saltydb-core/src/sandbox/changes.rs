@@ -887,6 +887,23 @@ mod tests {
         }
     }
 
+    /// The sandboxes of a node given a catalog image go with the model
+    /// before, and what is then kept for the cellsets read through them is
+    /// in the count the sandboxes of the new model have.
+    #[test]
+    fn a_catalog_image_keeps_the_count() {
+        let (_dir, db) = db(600);
+        write(&db, (0..500).map(|b| number(b, 5.0)).collect());
+        let before = ask_later(&db);
+        let (lsn, image) = db.write_catalog_image(Vec::new()).unwrap();
+        db.install_catalog_image(lsn, &image[..]).unwrap();
+        let after = ask_later(&db);
+        assert_eq!(before.cells().unwrap().len(), 500);
+        assert!(before.held() == 500 && after.kept_bytes().get() >= 500 * 8, "{}", after.kept_bytes().get());
+        drop(before);
+        assert_eq!(after.kept_bytes().get(), 0);
+    }
+
     /// What is kept for one query while the same cells are changed and
     /// changed back, over and over, is what differs now, not what was
     /// written: whatever queries come and go meanwhile, and in one cell a
