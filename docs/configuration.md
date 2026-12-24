@@ -66,7 +66,7 @@ server answer as those clients expect:
 
 | | `ReferenceClients` off (default) | on |
 | --- | --- | --- |
-| `Configuration/ProductVersion`, `Server/ProductVersion` | SalTyDB's version (such as `0.9.0-beta.26`) | `11.8.02900.0`: the level of TM1's REST API this build of SalTyDB is validated against, in TM1's form. It is below 12, so clients use the requests of TM1 11. It is fixed by the build, not a value to set |
+| `Configuration/ProductVersion`, `Server/ProductVersion` | SalTyDB's version (such as `0.9.0-beta.27`) | `11.8.02900.0`: the level of TM1's REST API this build of SalTyDB is validated against, in TM1's form. It is below 12, so clients use the requests of TM1 11. It is fixed by the build, not a value to set |
 | `Configuration/SalTyDBVersion` | SalTyDB's version | SalTyDB's version |
 | Session cookie | `SalTyDBSessionToken` | `TM1SessionId` (the value is SalTyDB's signed token either way) |
 

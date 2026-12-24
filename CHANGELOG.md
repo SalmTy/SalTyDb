@@ -6,6 +6,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.27
+
 **Before upgrading:** a data folder made by 0.9.0-beta.26 or earlier does not open with this version (checkpoint format 15, log version 7). Make the data folder again with this version.
 
 **Before upgrading:** the nodes of a cluster tell each other a wire version (3) first on every connection, and a node of 0.9.0-beta.26 or earlier tells none: it and a node of this version refuse each other. Stop every node of a cluster, install this version on each, and start them (a cluster is upgraded all at once).
@@ -141,6 +143,13 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Reads: a cell of an attribute cube with rules, asked for by an element id its dimension does not have, is not found, as in every other cube; only the length of its address was checked. Test: `attribute_rules::an_unknown_element_of_an_attribute_cube_with_rules_is_not_found`.
 - Rules: a reference that names a dimension twice read its cell as stored, not as its rule gives it, where the element it does not read lies outside the area of every statement for leaves: with `['Closing'] = N: ['Flow', 'Opening'] + ['Flow']` and a rule for the opening, a closing read alone was its own flow, and a total held one step of each chain (1,408.75 where the leaves hold 91,130.5, 4 items of 300 periods), with kernels and without. The reference keeps the element it reads alone. Test `roll_forward_shapes` `a_position_named_twice_in_a_chains_references`.
 - Rules: a cell that leads back to itself no longer sends every later leaf of its thread to be read one by one: the kernel goes on with the next, and remembers which cells led nowhere. (An error cell in a total over it, as before.) Tests `roll_forward_shapes` `a_cycle_in_one_version_leaves_the_leaves_of_another_to_the_kernels`, `a_cycle_beside_the_chains_leaves_the_leaves_after_it_to_the_kernels` and `a_cycle_in_every_series_is_not_gone_round_from_every_leaf`.
+
+### Known slowdowns
+
+Two, both there since 0.9.0-beta.26 and not made worse here; the answers are right, and a later release takes them back:
+
+- Reading a cellset in a sandbox that holds many changed cells: every query marks the cells the sandbox changed, also where only values are asked for. With 20,000 changed cells, totals read again take about 5 ms where they took 0.3 ms, and a million cells start to arrive after 73 ms, not 52.
+- Large axes (a crossjoin of two dimensions, a long zero-suppressed axis) take 10 to 35% longer: the corrected `DisplayInfo` flags cost more to work out.
 
 ## 0.9.0-beta.26
 

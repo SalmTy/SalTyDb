@@ -7,7 +7,7 @@ The clients below were written for TM1. They need `"ReferenceClients": true` in 
 ([configuration](configuration.md#clients-written-for-tm1)): it is off by default, and without it
 TM1py cannot be started at all. Every run and every replay below has it on, except where said.
 
-The runs are of the release after 0.9.0-beta.26, before it came out (0.9.0-beta.26 does not have the
+The runs are of 0.9.0-beta.27, before it came out (0.9.0-beta.26 and earlier do not have the
 setting): TM1py, mdxpy, RushTI and bedrock on 2026-12-24, Arc with an earlier state of it on
 2026-12-22.
 

@@ -11,7 +11,7 @@
 [![Sponsor](https://img.shields.io/badge/sponsor-SalmTy-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/SalmTy)
 
 **A TM1-compatible, in-memory OLAP database, written in Rust: no feeders, consistent snapshots,
-clustering, and 38× faster over a warm query workload than a leading commercial in-memory OLAP
+clustering, and 41× faster over a warm query workload than a leading commercial in-memory OLAP
 server ([measured below](#performance)).**
 
 SalTyDB serves the TM1 OData v4 REST API. [Which client programs were run with it, with what
@@ -109,22 +109,22 @@ alternating.
 
 | 171 requests (147 MDX queries, 14 long axes, 10 metadata reads) | Reference server | SalTyDB | |
 | --- | --- | --- | --- |
-| First run, every request | 51.3 s | 9.3 s | **5.5× faster** |
-| Warm (best of two more runs) | 35.5 s | 0.9 s | **38× faster**; faster on 155 of 171 requests, the other 16 tied at 1–2 ms |
-| Writing an input cell | 7–59 ms | 2–5 ms | **3.5–12× faster** |
-| Sales total read right after that write (through rules) | 2.0–2.1 s | 8–9 ms | **220–250× faster** |
-| KPI total read right after that write (rules over the ledger) | 1.6 s | 27–49 ms | **33–58× faster** |
-| Memory after the run (private bytes) | 3,267 MB | 598 MB | **82% less** |
-| Peak working set | 2,862 MB | 807 MB | **72% less** |
+| First run, every request | 59.7 s | 10.8 s | **5.5× faster** |
+| Warm (best of two more runs) | 43.7 s | 1.1 s | **41× faster**; faster on 163 of 171 requests, the other 8 tied at 1–2 ms |
+| Writing an input cell | 14–77 ms | 3–4 ms | **5–19× faster** |
+| Sales total read right after that write (through rules) | 2.9 s | 10–33 ms | **90–290× faster** |
+| KPI total read right after that write (rules over the ledger) | 1.9–2.0 s | 40–49 ms | **41–49× faster** |
+| Memory after the run (private bytes) | 3,271 MB | 710 MB | **78% less** |
+| Peak working set | 2,862 MB | 918 MB | **68% less** |
 
-Measured 2026-12-19 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11, SalTyDB started
+Measured 2026-12-24 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11, SalTyDB started
 fresh on a fresh port, the reference server as it had been running since 2026-12-17 (its peak
 working set is from before the run). Where the answers differ, the reference server is the one
 that is off: totals over rule cells that its feeders do not reach (1,791 cells of one payroll
 query), zero-suppressed rows its feeders reach that hold nothing or miss that hold values, and
 sums taken in another order (the 16th significant digit). SalTyDB is still behind on the first
-read of six of the 171 shapes (the slowest: a zero-suppressed crossjoin of 70,821 ledger tuples,
-0.7 s there against 1.5 s here), and ahead on every one of them warm.
+read of 11 of the 171 shapes (the slowest: a zero-suppressed crossjoin of 70,821 ledger tuples,
+0.9 s there against 1.7 s here), and ahead or level on every one of them warm.
 
 Other server activities on the same two servers and the same model (both warm; everything
 written was put back):
@@ -132,22 +132,22 @@ written was put back):
 | Activity | Reference server | SalTyDB | |
 | --- | --- | --- | --- |
 | Start to the first answer | 20 s | 2.8 s | **7× faster** |
-| Writing 1,000 cells in one request | 0.36–0.39 s | 25–29 ms | **13–16× faster** |
-| Writing 10,000 cells in one request | 3.7–3.9 s | 93–97 ms | **40× faster** |
-| Sales, ledger and KPI totals read after those 10,000 cells changed | 4.4–4.6 s | 0.60–0.93 s | **5–7× faster** |
-| A process looping a million times | 0.41–0.43 s | 0.11 s | **4× faster** |
-| A process doing 200,000 string operations | 0.20 s | 0.09 s | **2.1–2.3× faster** |
-| A process reading cells one at a time | 0.90–0.93 s | 0.67–0.68 s | **1.3–1.4× faster** |
-| A process reading and writing cells one at a time | 0.57–0.62 s | 0.27–0.29 s | **2.1× faster** |
-| The same totals read in a sandbox after a write in it | 4.8 s | 1.2 s | **4× faster** |
-| Creating a dimension of 20,000 elements | 1.6–1.7 s | 87–95 ms | **17–19× faster** |
-| The totals read after an element was added to a dimension in use | 4.5–4.6 s | 0.71–0.87 s | **5–6× faster** |
-| The totals read after a cube's rules were saved again unchanged (SalTyDB sees the same rules and keeps its totals) | 4.3 s | 3.6–4.3 ms | **1,000–1,200× faster** |
-| Eight sessions reading those totals, nobody writing | 9–11 reads/s | 1,940–1,980 reads/s | **180–220× more** |
-| The same eight beside a session writing a cell 50 times: median read | 1.2–1.6 s | 10–11 ms | **130–150× faster** |
+| Writing 1,000 cells in one request | 0.42–0.45 s | 17–21 ms | **20–26× faster** |
+| Writing 10,000 cells in one request | 4.3–4.4 s | 103–112 ms | **39–42× faster** |
+| Sales, ledger and KPI totals read after those 10,000 cells changed | 5.3–5.4 s | 0.83–1.01 s | **5–6× faster** |
+| A process looping a million times | 0.47 s | 0.12–0.13 s | **4× faster** |
+| A process doing 200,000 string operations | 0.23–0.24 s | 0.10–0.11 s | **2.2× faster** |
+| A process reading cells one at a time | 1.1 s | 0.65–0.66 s | **1.6× faster** |
+| A process reading and writing cells one at a time | 0.65–0.70 s | 0.31–0.32 s | **2.1–2.2× faster** |
+| The same totals read in a sandbox after a write in it | 5.7–5.9 s | 1.3–1.4 s | **4× faster** |
+| Creating a dimension of 20,000 elements | 1.7–1.8 s | 99–104 ms | **17–18× faster** |
+| The totals read after an element was added to a dimension in use | 5.4–5.5 s | 0.94–0.97 s | **6× faster** |
+| The totals read after a cube's rules were saved again unchanged (SalTyDB sees the same rules and keeps its totals) | 5.4–6.4 s | 4.0–4.2 ms | **1,300–1,500× faster** |
+| Eight sessions reading those totals, nobody writing | 7.3–7.5 reads/s | 1,550–1,590 reads/s | **210× more** |
+| The same eight beside a session writing a cell 50 times: median read | 1.7–1.8 s | 9.5–10 ms | **180× faster** |
 
-Measured 2026-12-17, each figure twice (the readers three times). The reference server's start
-time is the one its own log gives for its last start.
+Measured 2026-12-24, each figure twice; the start to the first answer 2026-12-17, the reference
+server's as its own log gives it for its last start.
 
 On a second, generated stress model (measured 2026-11; ragged hierarchies 7 levels deep, elements under 12 parents,
 weights from 1e-12 to 1e9, billions of rule-derived cells, a cube where every cell is calculated):
@@ -325,9 +325,9 @@ taken on the terms in [CONTRIBUTING.md](CONTRIBUTING.md), which keep both licens
 
 ## Tested with client programs
 
-The release after 0.9.0-beta.26 was run with these client products before it came out: TM1py, mdxpy,
+0.9.0-beta.27 was run with these client products before it came out: TM1py, mdxpy,
 RushTI and bedrock on 2026-12-24, Arc and TM1py's own test suite with an earlier state of it on
-2026-12-22 (0.9.0-beta.26 itself does not have the setting below). Each row says what was run, not
+2026-12-22 (0.9.0-beta.26 and earlier do not have the setting below). Each row says what was run, not
 more: "tested with" is not "certified" or "supported by", and a product that has no row
 was not run. [docs/clients.md](docs/clients.md) has the details and everything that does not work.
 
