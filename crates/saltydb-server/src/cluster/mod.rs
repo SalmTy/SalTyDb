@@ -261,7 +261,7 @@ enum Msg {
         db: String,
         group: Group,
     },
-    Voters(Option<Vec<NodeId>>),
+    Voters(Option<(LogId, Vec<NodeId>)>),
 }
 
 mod frame;
@@ -560,6 +560,10 @@ pub struct Cluster {
     /// The logs of the groups started (told first when the node stops: see
     /// `LogStore::stop`).
     logs: Mutex<HashMap<(String, Group), LogStore>>,
+    /// Per group started here, what its member's state machine still works
+    /// with (see `StateMachine::working`): dead once nothing of the member
+    /// touches the group's files any more.
+    working: Mutex<HashMap<(String, Group), Weak<()>>>,
     /// The snapshot each group is receiving from its leader (one a group:
     /// a transfer begun gives up the one before it).
     receiving: Mutex<HashMap<(String, Group), Transfer>>,
@@ -688,6 +692,7 @@ impl Cluster {
             handle,
             groups: RwLock::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
+            working: Mutex::new(HashMap::new()),
             receiving: Mutex::new(HashMap::new()),
             starting: Mutex::new(()),
             proposers: Mutex::new(HashMap::new()),
@@ -772,6 +777,12 @@ impl Cluster {
             return Err(Error::invalid(format!("node '{name}' is in the cluster already")));
         }
         let id = m.nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        // (A node removed before had the number: see `forgotten`.)
+        if let Some(behind) = self.forgotten(id) {
+            return Err(io_err(format!(
+                "{behind} still counts node {id}, which was removed, among its members: it has yet to hear of the change. Add the node once it has"
+            )));
+        }
         m.nodes.push(MemberNode { id, name: name.into(), address: address.into() });
         let want = self.config.replica_count().min(m.nodes.len());
         for s in m.shards.iter_mut() {
@@ -819,7 +830,66 @@ impl Cluster {
                 }
             }
         }
-        self.reshape(m)
+        self.reshape(m)?;
+        if let Some(behind) = self.forgotten(id) {
+            tracing::warn!(node = %name, "{behind} has yet to hear that the node was removed");
+        }
+        Ok(())
+    }
+
+    /// Waits until no node that can be reached counts node `id`, which is
+    /// not of the cluster, among the voters of a group; the first member
+    /// that still does when the time is over. A node added gets the number
+    /// of one removed before, and starts with empty logs: a member that was
+    /// behind when that one was removed asks it for its vote as one of the
+    /// members it knows, and has a majority of them with its own. (It led
+    /// the group against the members that had gone on: entries they had
+    /// committed were gone, and their groups stopped on finding them gone.)
+    fn forgotten(&self, id: NodeId) -> Option<String> {
+        let registry = self.serving()?;
+        let m = self.membership();
+        let started = Instant::now();
+        for db in registry.databases() {
+            for group in std::iter::once(None).chain((0..m.shards.len() as u32).map(Some)) {
+                for n in self.members(group).into_iter().filter(|n| *n != id) {
+                    loop {
+                        let voters = if n == self.me {
+                            if self.raft(db.name(), group).is_none() {
+                                break;
+                            }
+                            Ok(self.committed_voters(db.name(), group))
+                        } else {
+                            let msg = Msg::GroupVoters { db: db.name().into(), group };
+                            let name = self.node_name(n)?;
+                            self.call(&name, &msg, true, Wait::For(CATALOG_ASK)).map(|m| match m {
+                                Msg::Voters(v) => v,
+                                _ => None,
+                            })
+                        };
+                        let limit = match &voters {
+                            Ok(Some((_, voters))) if !voters.contains(&id) => break,
+                            Ok(_) => WRITE_TIMEOUT,
+                            // (One that is down is not waited for.)
+                            Err(_) => CATALOG_ASK,
+                        };
+                        if started.elapsed() >= limit {
+                            match voters {
+                                Ok(Some(_)) => {
+                                    let node = self.node_name(n).unwrap_or_else(|| n.to_string());
+                                    return Some(format!(
+                                        "the member of {} on node {node}",
+                                        group_name(db.name(), group)
+                                    ));
+                                }
+                                _ => break,
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Brings every consensus group and every catalog to a membership: the
@@ -878,10 +948,20 @@ impl Cluster {
                     return Err(io_err(format!("cannot add node {id} to {}: {e}", group_name(database, group))))
                 }
                 Err(_) => {
+                    // (How far each member got, and whether this node
+                    // still leads the group.)
+                    let m = raft.metrics();
+                    let m = m.borrow_watched();
                     return Err(io_err(format!(
-                        "node {id} did not catch up with {} in time",
-                        group_name(database, group)
-                    )))
+                        "node {id} did not catch up with {} in time (leader {:?}, term {}, committed {:?}, last {:?}, membership {:?}, replication {:?})",
+                        group_name(database, group),
+                        m.current_leader,
+                        m.current_term,
+                        m.last_applied,
+                        m.last_log_index,
+                        m.membership_config.membership(),
+                        m.replication
+                    )));
                 }
             }
         }
@@ -958,6 +1038,40 @@ impl Cluster {
     #[cfg(feature = "test-support")]
     pub fn hold_retirement(&self, held: bool) {
         self.retire_held.store(held, Ordering::Release);
+    }
+
+    /// What this node's member of each group is at, a line each: its state,
+    /// term, leader, log, snapshot, members and, on the leader, how far each
+    /// member got (tests: said where a wait for the nodes runs out).
+    #[cfg(feature = "test-support")]
+    pub fn consensus_report(&self, db: &str) -> String {
+        use std::fmt::Write as _;
+        let mut groups: Vec<Group> =
+            self.groups.read().keys().filter(|(d, _)| d == db).map(|(_, group)| *group).collect();
+        groups.sort();
+        let mut out = String::new();
+        for group in groups {
+            let Some(raft) = self.raft(db, group) else { continue };
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            let _ = writeln!(
+                out,
+                "{}: {:?} term {} leader {:?} last {:?} applied {:?} snapshot {:?} purged {:?} acknowledged {:?} replication {:?} members {:?} running {:?}",
+                group_name(db, group),
+                m.state,
+                m.current_term,
+                m.current_leader,
+                m.last_log_index,
+                m.last_applied,
+                m.snapshot,
+                m.purged,
+                acknowledged_for(&m, self.me),
+                m.replication,
+                m.membership_config,
+                m.running_state,
+            );
+        }
+        out
     }
 
     /// The node's TLS, when the cluster has it (read once; an error is one
@@ -1378,24 +1492,34 @@ impl Cluster {
     }
 
     /// The voters of a group as this node's member last applied its
-    /// members (see `Msg::GroupVoters`).
-    fn committed_voters(&self, db: &str, group: Group) -> Option<Vec<NodeId>> {
+    /// members, with the entry that made them so (see `Msg::GroupVoters`).
+    fn committed_voters(&self, db: &str, group: Group) -> Option<(LogId, Vec<NodeId>)> {
         let raft = self.raft(db, group)?;
         let m = raft.metrics();
         let m = m.borrow_watched();
-        members_applied(&m).then(|| m.membership_config.membership().voter_ids().collect())
+        let config = &m.membership_config;
+        let at = (*config.log_id()).filter(|_| members_applied(&m))?;
+        Some((at, config.membership().voter_ids().collect()))
     }
 
     /// Whether a member of a group the catalog places it on has applied
     /// members of the group that leave this node out: what a member here
     /// that never heard of the change learns from the others (its leader
     /// went on to the members without it before it had the joint ones
-    /// committed, and sent it nothing more).
+    /// committed, and sent it nothing more). Only members that came after
+    /// those the member here knows count: another node's may be from before
+    /// this one was taken in. (Every answer counted: a node that had yet to
+    /// hear that the shard was placed back here left this one out, whose
+    /// member shut down as a voter, or the leader, of the group. With one
+    /// member fewer than it counted on, the group elected a node that was
+    /// behind, and entries it had committed were gone.)
     fn left_out_by_the_others(&self, db: &str, group: Group) -> bool {
+        let known = self.raft(db, group).and_then(|raft| *raft.metrics().borrow_watched().membership_config.log_id());
         let msg = Msg::GroupVoters { db: db.to_string(), group };
         self.members(group).into_iter().filter(|n| *n != self.me).any(|n| {
             let asked = self.node_name(n).map(|name| self.call(&name, &msg, true, Wait::For(CATALOG_ASK)));
-            matches!(asked, Some(Ok(Msg::Voters(Some(voters)))) if !voters.contains(&self.me))
+            matches!(asked, Some(Ok(Msg::Voters(Some((at, voters)))))
+                if Some(at) > known && !voters.contains(&self.me))
         })
     }
 

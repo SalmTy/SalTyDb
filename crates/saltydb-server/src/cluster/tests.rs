@@ -879,6 +879,193 @@ fn one_node_with_a_cube(dir: &std::path::Path) -> (Arc<crate::server::Registry>,
     (registry, cluster, db)
 }
 
+/// A member of a group that was shut down while it applied an entry is
+/// not started again before that entry is done with: the consensus library
+/// ends a member without waiting for what it has begun to apply, and the
+/// member started beside it on the same files found one of the other's
+/// gone, on which its group stopped on the node for good (a node that
+/// joined the cluster again never caught up with a shard). It starts once
+/// the entry is applied, and goes on after it. (Here the entry waits for a
+/// catalog change that is made last.)
+#[test]
+fn a_group_shut_down_while_it_applies_an_entry_is_started_again_only_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, db) = one_node_with_a_cube(dir.path());
+    let key = ("P".to_string(), Some(0));
+    let raft = cluster.raft("P", Some(0)).unwrap();
+    // (The leader's own first entry, after the members'.)
+    wait_for(|| db.applied_lsn(Some(0)) == 1);
+    let before = 1;
+    let needs = db.last_lsn() + 1;
+    let write = Change {
+        timestamp_us: 1,
+        ops: Vec::new(),
+        shard: Some(saltydb_core::ShardWrite { catalog_lsn: needs, incarnations: Vec::new() }),
+        user: None,
+    };
+    let r = raft.clone();
+    cluster.handle.spawn(async move {
+        let _ = r.client_write(Cmd::Write(write)).await;
+    });
+    // (Committed: this node is the group's only member. Its state machine
+    // has the entry, or is about to.)
+    wait_for(|| raft.metrics().borrow_watched().last_log_index == Some(before + 1));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(db.applied_lsn(Some(0)), before, "the entry waits for the catalog");
+
+    // Shut down as a member that left its group is (`retire_if_removed`).
+    cluster.groups.write().remove(&key);
+    cluster.logs.lock().remove(&key).unwrap().stop();
+    cluster.run(async move { raft.shutdown().await }).unwrap().unwrap();
+    for _ in 0..3 {
+        let e = start_group(&cluster, &db, Some(0), false).expect_err("started beside the member before it");
+        assert!(e.to_string().contains("still being shut down"), "{e}");
+        // (Nor for a message of its leader's.)
+        assert!(raft_for(&cluster, "P", Some(0)).is_err());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The catalog change it waits for: it is applied, and the group starts.
+    db.execute(vec![saltydb_core::Op::CreateDimension { name: "Late".into() }]).unwrap();
+    wait_for(|| start_group(&cluster, &db, Some(0), false).is_ok());
+    assert_eq!(db.applied_lsn(Some(0)), before + 1);
+    wait_for(|| cluster.raft("P", Some(0)).is_some_and(|raft| cluster.is_leader(&raft)));
+    wait_for(|| db.applied_lsn(Some(0)) > before + 1);
+    assert!(cluster.raft("P", Some(0)).unwrap().metrics().borrow_watched().running_state.is_ok());
+    drop(registry);
+}
+
+/// A member of a group the catalog places elsewhere is shut down for the
+/// members another node has only where those came after the ones it knows
+/// itself: a node that is behind answers with members from before this one
+/// was taken in, and the member, the group's leader here, shut down on
+/// them (the shard had just been placed back on it, and was placed
+/// elsewhere again).
+#[test]
+fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
+    let mine = cluster.config().local_shards()[0];
+    let db = registry.get("P").unwrap().clone();
+    start_group(&cluster, &db, Some(mine), true).unwrap();
+    let raft = cluster.raft("P", Some(mine)).unwrap();
+    wait_for(|| cluster.is_leader(&raft) && db.applied_lsn(Some(mine)) == 1);
+    // Its members are entry 0 of the group's log: give it later ones.
+    let r = raft.clone();
+    cluster.run(async move { r.add_learner(9, openraft::BasicNode::default(), false).await }).unwrap().unwrap();
+    let known = raft.metrics().borrow_watched().membership_config.log_id().unwrap();
+    assert!(known.index >= 2, "{known:?}");
+
+    // Node b: its members of the group leave node a out, and are of
+    // before those a knows, then of after.
+    let behind = Arc::new(AtomicBool::new(true));
+    let (told, later) = (behind.clone(), known.index + 1);
+    let answering = node_b_answering(move |asked| match asked {
+        Msg::GroupVoters { .. } => {
+            let index = if told.load(Ordering::Acquire) { 0 } else { later };
+            Msg::Voters(Some((LogId { leader_id: known.leader_id, index }, vec![2, 3])))
+        }
+        _ => Msg::Ok,
+    });
+    let address = answering.peers.read().get("b").unwrap().address.clone();
+    let mut m = cluster.membership();
+    m.nodes.iter_mut().find(|n| n.name == "b").unwrap().address = address;
+    m.shards[mine as usize] = vec![2];
+    assert!(!cluster.left_out_by_the_others("P", Some(mine)), "no member of the group but this node's");
+    cluster.apply_membership(&m);
+    assert!(!cluster.left_out_by_the_others("P", Some(mine)), "left out by members of before its own");
+    // (The thread that retires it asks every second.)
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(cluster.is_leader(&raft) && cluster.raft("P", Some(mine)).is_some(), "shut down");
+
+    behind.store(false, Ordering::Release);
+    wait_for(|| cluster.raft("P", Some(mine)).is_none());
+    drop(registry);
+}
+
+/// A node is added only once no member of a group counts the one removed
+/// before it, whose number it is given: a member that was behind made it
+/// vote for it, with its empty log, and led the group without what the
+/// others had committed. Waited for while that member can be asked; one
+/// that cannot be reached is not.
+#[test]
+fn a_node_is_added_once_the_one_removed_before_it_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
+    let mine = cluster.config().local_shards()[0];
+    start_group(&cluster, registry.get("P").unwrap(), Some(mine), true).unwrap();
+    // Node b: its members of the groups count node 3 still, until told.
+    let heard = Arc::new(AtomicBool::new(false));
+    let told = heard.clone();
+    let answering = node_b_answering(move |asked| match asked {
+        Msg::GroupVoters { .. } => {
+            let voters = if told.load(Ordering::Acquire) { vec![1, 2] } else { vec![1, 2, 3] };
+            Msg::Voters(Some((LogId { leader_id: crate::raft::leader(1, 2), index: 4 }, voters)))
+        }
+        _ => Msg::Ok,
+    });
+    let mut m = cluster.membership();
+    m.nodes[1].address = answering.peers.read().get("b").unwrap().address.clone();
+    cluster.apply_membership(&m);
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| cluster.forgotten(3));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!waiting.is_finished(), "a member that counts the node removed is not waited for");
+        heard.store(true, Ordering::Release);
+        assert_eq!(waiting.join().unwrap(), None);
+    });
+    // One that does not hear of it: the node is not added.
+    heard.store(false, Ordering::Release);
+    let e = cluster.add_node("d", "127.0.0.1:3").unwrap_err().to_string();
+    assert!(e.contains("still counts node 3") && e.contains("on node b"), "{e}");
+    assert_eq!(cluster.membership().nodes.len(), 2);
+    // One that is down is passed over.
+    m.nodes[1].address = "127.0.0.1:1".into();
+    cluster.apply_membership(&m);
+    let began = Instant::now();
+    assert_eq!(cluster.forgotten(3), None);
+    assert!(began.elapsed() < Duration::from_secs(8), "waited {:?}", began.elapsed());
+    drop(registry);
+}
+
+/// A node the catalog has left out of the cluster is still let in by the
+/// others: it leads its groups until each has committed the change, and
+/// brings the nodes that take its shards over up to date first. (Refused
+/// from the moment the catalog had the change, a leader that had no
+/// connection open to such a node could not open one, and `RemoveNode`
+/// gave up with "did not catch up".) A node that was never of the cluster
+/// is refused, with the secret too.
+#[test]
+fn a_node_on_its_way_out_is_let_in_until_it_is_gone() {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    let reached = Cluster::new(handshake_config("a", SECRET));
+    let let_in = |name: &str| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reached = reached.clone();
+        let t = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            admit(&mut Wire::Plain(s), &reached, Instant::now() + HANDSHAKE_DEADLINE)
+        });
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut from = handshake_config("b", SECRET);
+        from.node_id = name.into();
+        let introduced = introduce(&mut s, &from).is_ok();
+        assert_eq!(t.join().unwrap(), introduced);
+        introduced
+    };
+    assert!(!let_in("d"), "a node the cluster never had");
+    let without = reached.membership();
+    let mut with = without.clone();
+    with.nodes.push(MemberNode { id: 3, name: "d".into(), address: "127.0.0.1:3".into() });
+    reached.apply_membership(&with);
+    assert!(let_in("d"));
+    reached.apply_membership(&without);
+    assert!(let_in("d"), "a node on its way out is refused");
+    assert!(!let_in("e"));
+}
+
 /// A cube given up at a node that has come to lead the cube's shard and
 /// has yet to take up what the leaders before it granted is given up once
 /// that is done: the ownership was taken up afterwards, from the node that

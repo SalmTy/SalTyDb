@@ -328,7 +328,7 @@ dense by design). Only a node that has shown the cluster's secret can send eithe
 
 **Wire version.** Every connection between nodes begins with eight bytes each way, in a form no
 release changes: the mark `SDBW` and the wire version as a 32-bit number, low byte first. The
-wire version (3 in this release) names everything that follows (the handshake's messages, the
+wire version (4 in this release) names everything that follows (the handshake's messages, the
 frames and every message in them) and goes up by one with any change to them. It is told first
 on the one handshake that every link between nodes shares: consensus messages, snapshots sent a
 piece at a time, forwarded requests, cells and cube moves. Two nodes of different wire versions
@@ -339,7 +339,7 @@ exchange nothing else:
   with the number refused since the last). It reads what the other node still sends for up to
   a second before it closes, so that the version it told arrives.
 * The node connecting fails the request with the same message (`node b (10.0.0.2:7101) speaks
-  wire version 4 and this node speaks wire version 3: nodes of different releases do not talk
+  wire version 5 and this node speaks wire version 4: nodes of different releases do not talk
   to each other. Run the same release on every node (a cluster is upgraded all at once).`) and
   writes it to its event log once a minute for that node. It does not connect to that node again
   for 5 seconds; requests for it fail at once meanwhile, with the message and no connection.
@@ -355,7 +355,7 @@ exchange nothing else:
   about nodes of another version, so that neither keeps the other out of the log), and a node
   that reaches it has the connection closed before a version is told. That error names the
   ordinary causes first (`the node closed the connection before it told its wire version (this
-  node speaks wire version 3): it is restarting or has no room for another connection, or it
+  node speaks wire version 4): it is restarting or has no room for another connection, or it
   runs a release from before nodes told theirs`): a node of this release that is restarting or
   full closes the same way. A node that accepts the connection and sends nothing in time is
   said to be busy or frozen, with no word of releases (one from before the version closes at
@@ -431,7 +431,12 @@ node left on another release stays out of the cluster until it runs the same one
   holds about as many as the others; each group change adds it as a learner first and makes
   it a voter once it has caught up, so quorums hold throughout. `POST /saltydb.RemoveNode
   {"Id"}`: the shards the node held get another replica first, then it leaves every group
-  (a leaving leader is still addressed until the change commits) and its process can stop.
+  (a leaving leader is still addressed, and let in by the others, until the change commits) and
+  its process can stop. A node added gets the number of one removed before it, and its logs are
+  empty: both wait (15 seconds at most) until no member of a group that can be reached counts
+  that number among its voters any more, else a member that was behind could have the new
+  node's vote and lead without what the others had committed; `AddNode` is refused (`503`)
+  while one does.
   A node that gave a shard up keeps a stale copy that no read is served from; its member of
   the shard's group is shut down once the group has committed the change and the catalog
   places the shard elsewhere (a follower voted out, which hears nothing from the group once
@@ -445,7 +450,9 @@ node left on another release stays out of the cluster until it runs the same one
   members the catalog names for the group's members as they applied them (`GroupVoters`, once
   every few election timeouts), and shuts its member down once one of them has members that
   leave it out (members that still count it, the joint ones on the way, keep it running: its
-  vote may be needed). A removed node's member of the catalog's group is shut down the same
+  vote may be needed; so do members from before those the node itself knows, told by a node
+  that is behind). A shard placed back on a node whose member is still being shut down is
+  started there once that member has applied what it had begun. A removed node's member of the catalog's group is shut down the same
   way once the catalog's members leave the node out (its process is meant to stop; left
   running, it called elections and its own term rose). A removed node still answering requests
   serves its catalog as it was when it left. Known limit: a node that missed a change adding a

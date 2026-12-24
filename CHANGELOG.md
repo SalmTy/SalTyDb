@@ -6,6 +6,16 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+**Before upgrading:** the nodes of a cluster speak wire version 4: a node of 0.9.0-beta.27 and one of this version refuse each other. Stop every node of a cluster, install this version on each, and start them (a cluster is upgraded all at once). Data folders stay as they are.
+
+### Fixed
+
+- Clusters: `AddNode` and `RemoveNode` answered `503` now and then ("node ... did not catch up with ... in time"), with the change half made. Four faults, each on its own enough:
+  - A node that was given a shard back a moment after it had given it up started its member of the shard's group while the one before still applied its last entries, on the same files. One found a file of the other's gone, and the group stopped on that node until the server was restarted. It is started once the one before is done.
+  - A node being removed that led a shard could open no connection to a node that was to take the shard over once that node's catalog had the removal, so it could not bring it up to date. It is let in until it is gone.
+  - A node shut its member of a shard's group down for the members a node that was behind told, from before the shard was placed back on it, also where it led the group. The group could then elect a node that lacked entries it had committed, which were lost. Only members that came after those the node itself knows count.
+  - A node added gets the number of one removed before. A member that had yet to hear of the removal asked the new node, whose log was empty, for its vote as if it were the old one, and could lead the group with it, without entries the others had committed. `RemoveNode` returns, and `AddNode` begins, once no member that can be reached counts the node removed; `AddNode` is refused (`503`) while one does after 15 seconds.
+
 ## 0.9.0-beta.27
 
 **Before upgrading:** a data folder made by 0.9.0-beta.26 or earlier does not open with this version (checkpoint format 15, log version 7). Make the data folder again with this version.

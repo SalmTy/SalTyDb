@@ -1173,8 +1173,10 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
         g["Term"].as_u64().is_some_and(|t| t > 0) && g["AppliedIndex"] == shard_of(&nodes[0], 1)["AppliedIndex"]
     });
     assert_eq!(nodes[1].db().model().cube(on_shard_1).unwrap().stored_cells().0, 3);
+    // (A follower that has yet to hear of the write, made through another
+    // node, may answer as before it for a moment.)
     for n in &nodes {
-        assert_eq!(n.mdx(&q), vec![json!(23)]);
+        wait_until("the write read back", || n.mdx(&q) == vec![json!(23)]);
     }
 
     // d joins again (afresh): b gives shard 1 up a second time, and its
@@ -1195,6 +1197,58 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     nodes[1].ok_again("POST", &path, update("East", 30.0));
     for n in &nodes {
         wait_until("the write read back", || n.mdx(&q) == vec![json!(33)]);
+    }
+    for n in nodes {
+        n.stop();
+    }
+}
+
+/// A node added, removed and added again afresh, again and again, each step
+/// asked for as soon as the one before is answered: every change of members
+/// is made. (About one series in six ended with a node that "did not catch
+/// up": a member started beside the one shut down a moment before, on the
+/// same files; a node on its way out that was let in no more by those that
+/// take its shards over; and a member shut down for the members a node that
+/// was behind knew.)
+#[test]
+fn a_node_added_and_removed_again_and_again() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.peer_ports.push(free_port());
+    cl.http_ports.push(free_port());
+    let nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North", "South", "East"]));
+    nodes[0].ok_again("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    for c in ["C0", "C1", "C2"] {
+        nodes[0].ok_again("POST", "/Cubes", cube(c));
+    }
+    for i in 0..5 {
+        let d = cl.start(3, dir.path());
+        let address = format!("127.0.0.1:{}", cl.peer_ports[3]);
+        for (action, body) in
+            [("AddNode", json!({ "Id": "d", "Address": address })), ("RemoveNode", json!({ "Id": "d" }))]
+        {
+            let (s, body) = nodes[i % 3].call("POST", &format!("/saltydb.{action}"), Some(body));
+            let at = |n: &Node| n.registry.cluster().unwrap().consensus_report("SalTyDB");
+            assert_eq!(
+                s,
+                204,
+                "{action} in round {i}: {body}\n{}",
+                nodes.iter().chain([&d]).map(at).collect::<Vec<_>>().join("\n")
+            );
+        }
+        d.stop();
+        // (A file just closed may still be held for a moment.)
+        let folder = dir.path().join("d");
+        wait_until("d's folder removed", || std::fs::remove_dir_all(&folder).is_ok() || !folder.exists());
+    }
+    for (i, c) in ["C0", "C1", "C2"].into_iter().enumerate() {
+        nodes[i].ok_again("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("North", 7.0));
+        let q = format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{c}] WHERE ([Measure].[Measure].[Sales])");
+        for n in &nodes {
+            wait_until("the write read back", || n.mdx(&q) == vec![json!(7)]);
+        }
     }
     for n in nodes {
         n.stop();

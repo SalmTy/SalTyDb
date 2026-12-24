@@ -1444,6 +1444,12 @@ pub struct StateMachine {
     pub db: Weak<Database>,
     pub group: Group,
     pub log: LogStore,
+    /// Held for as long as this state machine, or a snapshot's builder of
+    /// it, is at work: what it has begun to apply, install or build goes on
+    /// after the member is shut down (`Raft::shutdown` waits for the
+    /// consensus alone), and the group is not started again on the same
+    /// files before it is done (see `serve::start_group`).
+    pub working: Arc<()>,
 }
 
 impl StateMachine {
@@ -1657,7 +1663,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        SnapshotBuilder { db: self.db.clone(), group: self.group, log: self.log.clone() }
+        SnapshotBuilder {
+            db: self.db.clone(),
+            group: self.group,
+            log: self.log.clone(),
+            _working: self.working.clone(),
+        }
     }
 
     async fn install_snapshot(&mut self, meta: &SnapshotMeta, snapshot: SnapshotData) -> Result<(), std::io::Error> {
@@ -1738,6 +1749,8 @@ pub struct SnapshotBuilder {
     db: Weak<Database>,
     group: Group,
     log: LogStore,
+    /// See `StateMachine::working`.
+    _working: Arc<()>,
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {

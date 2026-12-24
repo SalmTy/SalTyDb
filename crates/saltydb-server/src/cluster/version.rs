@@ -22,7 +22,9 @@ use super::*;
 ///   of a consensus entry as one of a write, a batch or a piece, and the
 ///   cells of a prepared transaction as one frame at their ids (a name a
 ///   position a cell before).
-pub(super) const WIRE_VERSION: u32 = 3;
+/// * 4: the voters of a group with the entry that made them so (alone
+///   before).
+pub(super) const WIRE_VERSION: u32 = 4;
 
 /// What a connection between nodes begins with, before the version. (Read
 /// as the length of a frame, as a release from before the version read

@@ -136,6 +136,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     }
     let raft_config = Arc::new(
         openraft::Config {
+            cluster_name: format!("{} {}", cfg.node_id, group_name(db.name(), group)),
             // A follower looks for a new leader when it has not heard from
             // the leader for the lease (the longest election timeout) plus
             // its own election timeout, drawn between the two: 0.75 to 1 s
@@ -173,6 +174,22 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
         .validate()
         .map_err(|e| Error::Config(format!("consensus configuration: {e}")))?,
     );
+    // Not while the member shut down here before still applies what it had
+    // begun: two of them writing the same files, one found a file of the
+    // other's gone, and the group stopped on this node for good (the node
+    // never caught up, and the change of members that placed the shard back
+    // here waited out its time). It is started by its leader's next message.
+    // (Not waited for: what it applies may wait for the catalog, whose
+    // change of the membership is what may be starting the group here.)
+    let key = (db.name().to_string(), group);
+    let working = Arc::new(());
+    {
+        let mut members = cluster.working.lock();
+        if members.get(&key).is_some_and(|w| w.strong_count() > 0) {
+            return Err(io_err(format!("{} is still being shut down here", group_name(db.name(), group))));
+        }
+        members.insert(key, Arc::downgrade(&working));
+    }
     let dir = crate::raft::group_dir(db, group);
     let log = LogStore::open(&dir, db.config().storage.sync_mode).map_err(io_err)?;
     if log.is_empty() && db.applied_lsn(group) > 0 {
@@ -185,7 +202,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     STARTED.lock().push(dir.clone());
     let fresh = log.is_empty();
     let sized = (cfg.snapshot_every_entries == 0).then(|| (log.clone(), cfg.snapshot_after_log_bytes()));
-    let sm = StateMachine { db: Arc::downgrade(db), group, log: log.clone() };
+    let sm = StateMachine { db: Arc::downgrade(db), group, log: log.clone(), working };
     let log_of_group = log.clone();
     let net = NetFactory { cluster: Arc::downgrade(cluster), db: db.name().to_string(), group };
     let id = cluster.me;

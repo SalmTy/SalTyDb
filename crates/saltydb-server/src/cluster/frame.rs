@@ -282,7 +282,11 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
         let _ = write_hello(s, &Hello::Error(Refusal::Config("peer authentication failed".into())));
         false
     };
-    let member = |node: &str| cluster.config.node(node).is_some() || cluster.membership.read().id_of(node).is_some();
+    // (A node on its way out too: it leads its groups until each has
+    // committed the change, and brings the nodes that take its shards over
+    // up to date first. Refused once the catalog had left it out, it could
+    // open no connection to them, and its removal waited out its time.)
+    let member = |node: &str| cluster.config.node(node).is_some() || cluster.names.read().values().any(|n| n == node);
     let secret = &cluster.config.secret;
     match read_hello_by(s, deadline) {
         // (Over TLS, a member whose certificate names it.)

@@ -335,7 +335,8 @@ pub struct ClusterRole {
 /// A node of a cluster as the cluster knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberNode {
-    /// Consensus node id (never reused).
+    /// Consensus node id: one past the highest there is when the node joins
+    /// (the number of one removed before may be given again).
     pub id: u64,
     pub name: String,
     /// Peer protocol address.
