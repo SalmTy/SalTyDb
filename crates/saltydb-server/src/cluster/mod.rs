@@ -560,6 +560,9 @@ pub struct Cluster {
     /// The logs of the groups started (told first when the node stops: see
     /// `LogStore::stop`).
     logs: Mutex<HashMap<(String, Group), LogStore>>,
+    /// The connections of the other nodes served here, closed when the
+    /// node stops (see `serve::Served`).
+    served: Mutex<(u64, HashMap<u64, TcpStream>)>,
     /// Per group started here, what its member's state machine still works
     /// with (see `StateMachine::working`): dead once nothing of the member
     /// touches the group's files any more.
@@ -692,6 +695,7 @@ impl Cluster {
             handle,
             groups: RwLock::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
+            served: Mutex::new((0, HashMap::new())),
             working: Mutex::new(HashMap::new()),
             receiving: Mutex::new(HashMap::new()),
             starting: Mutex::new(()),
@@ -2073,6 +2077,11 @@ impl Cluster {
         };
         for r in rafts {
             let _ = self.run(async move { r.shutdown().await });
+        }
+        // What the other nodes still wait for here is not coming: they are
+        // told at once, as when the process ends.
+        for (_, s) in self.served.lock().1.drain() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
         }
         if let Some(rt) = self.runtime.lock().take() {
             rt.shutdown_background();

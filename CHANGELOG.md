@@ -15,6 +15,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   - A node being removed that led a shard could open no connection to a node that was to take the shard over once that node's catalog had the removal, so it could not bring it up to date. It is let in until it is gone.
   - A node shut its member of a shard's group down for the members a node that was behind told, from before the shard was placed back on it, also where it led the group. The group could then elect a node that lacked entries it had committed, which were lost. Only members that came after those the node itself knows count.
   - A node added gets the number of one removed before. A member that had yet to hear of the removal asked the new node, whose log was empty, for its vote as if it were the old one, and could lead the group with it, without entries the others had committed. `RemoveNode` returns, and `AddNode` begins, once no member that can be reached counts the node removed; `AddNode` is refused (`503`) while one does after 15 seconds.
+- Clusters: a node that stops closes the connections of the other nodes it serves, whatever their requests wait for. (Seen where a node is stopped and started within one process, as the tests do: a run that waited there for a cube waited on for `Engine.LockWaitSeconds`, then completed without that cube's cells, a minor error.)
+- Tests: a wait for the nodes of a cluster that runs out says what is missing and where each node's consensus groups are; the refusal of `AddNode` and `RemoveNode` says how far each member got.
 
 ## 0.9.0-beta.27
 

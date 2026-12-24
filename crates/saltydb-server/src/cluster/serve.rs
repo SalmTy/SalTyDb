@@ -503,6 +503,36 @@ impl Drop for ActivePeer {
     }
 }
 
+/// A connection of another node while it is served: closed when this node
+/// stops, whatever its request waits for. (A request for a cube another
+/// transaction held was waited out here after the node had stopped, for
+/// `LockWaitSeconds`, by a process that went on: a node started again in it
+/// led the shard again, the node that had asked saw no change of leader, and
+/// its run went without the cube.)
+struct Served<'a>(&'a Cluster, u64);
+
+impl Served<'_> {
+    /// `None`: the node stops, or the connection is gone.
+    fn new<'a>(cluster: &'a Cluster, s: &TcpStream) -> Option<Served<'a>> {
+        let s = s.try_clone().ok()?;
+        let mut served = cluster.served.lock();
+        // (Looked at under the lock: `stop` says so before it closes them.)
+        if cluster.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        served.0 += 1;
+        let id = served.0;
+        served.1.insert(id, s);
+        Some(Served(cluster, id))
+    }
+}
+
+impl Drop for Served<'_> {
+    fn drop(&mut self) {
+        self.0.served.lock().1.remove(&self.1);
+    }
+}
+
 /// Serves a connection another node opened: its handshake, then its
 /// requests, each of whose frames must come whole within `frame_timeout`.
 pub(super) fn serve(
@@ -516,6 +546,7 @@ pub(super) fn serve(
     let _ = s.set_nonblocking(false);
     let _ = s.set_nodelay(true);
     watch_peer(&s);
+    let served = Served::new(&cluster, &s);
     // (The TLS handshake and the secret's, within one deadline.)
     let deadline = Instant::now() + HANDSHAKE_DEADLINE;
     let wire = match tls {
@@ -527,7 +558,7 @@ pub(super) fn serve(
         Err(_) => None,
     };
     handshakes.fetch_sub(1, Ordering::AcqRel);
-    let Some(mut s) = admitted else { return };
+    let (Some(mut s), Some(_served)) = (admitted, served) else { return };
     let Some(_active) = peers.take(Instant::now()) else { return };
     let mut stopped = || cluster.stop.load(Ordering::Acquire).then(|| io_err("the node stops"));
     loop {

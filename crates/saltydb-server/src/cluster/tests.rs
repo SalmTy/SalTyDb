@@ -1147,6 +1147,43 @@ fn a_peer_stalled_mid_frame_after_first_byte_is_dropped() {
     drop(registry);
 }
 
+/// A node that stops lets go of what the other nodes wait for there, as
+/// its process does when it ends: a request for a cube another transaction
+/// holds was waited out after the stop, for `LockWaitSeconds`.
+#[test]
+fn a_node_that_stops_closes_the_connections_it_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, db) = one_node_with_a_cube(dir.path());
+    let cube = db.model().cube("K").unwrap().clone();
+    db.own_cube(&cube, 7, Duration::ZERO, None).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (c, peers) = (cluster.clone(), Arc::new(PeerSlots::default()));
+    let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        serve(s, None, c, handshakes, peers, PEER_FRAME_TIMEOUT);
+    });
+    let mut asking = Wire::Plain(TcpStream::connect(addr).unwrap());
+    asking.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert!(introduce(&mut asking, cluster.config()).is_ok());
+    let lock =
+        Msg::LockCube { db: "P".into(), cube: "K".into(), holder: 8, wait_ms: 60_000, lease_ms: 15_000, catalog: 0 };
+    write_msg(&mut asking, &lock).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(cluster.served.lock().1.len(), 1);
+
+    let stopped = Instant::now();
+    cluster.stop();
+    let answer = read_msg(&mut asking).map(|m| m.kind());
+    assert!(answer.is_err(), "{answer:?}");
+    assert!(stopped.elapsed() < Duration::from_secs(10), "let go after {:?}", stopped.elapsed());
+    // (One that comes now is not served.)
+    assert!(cluster.served.lock().1.is_empty());
+    db.release_cube(&cube, 7);
+    drop(registry);
+}
+
 /// At most `MAX_PEER_CONNECTIONS` peer connections are served at once:
 /// the next is refused (and counted) until one ends, and a burst of
 /// refusals is one warning in `PEER_REFUSALS_WARN_EVERY`.

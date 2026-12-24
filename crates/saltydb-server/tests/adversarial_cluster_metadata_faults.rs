@@ -2073,6 +2073,35 @@ CellPutN(pI + 2, 'K2', e, 'Sales');\n\
 AttrPutS('c' | NumberToString(pI), 'Region', e, 'Code');\n\
 AttrPutN(pI, 'Region', e, 'Num');";
 
+/// What each running node is at: its catalog and shard positions, the
+/// transactions prepared on it, its members of the consensus groups, and
+/// the requests it serves with what each waits for.
+fn report(fleet: &Fleet) -> String {
+    let mut out = String::new();
+    for n in fleet.up() {
+        let db = n.db();
+        let _ = writeln!(
+            out,
+            "node {}: catalog {}, shards {:?}, prepared {}",
+            IDS[n.me],
+            db.last_lsn(),
+            (0..fleet.configured as u32).map(|s| db.applied_lsn(Some(s))).collect::<Vec<_>>(),
+            db.prepared_transactions()
+        );
+        if let Some(c) = n.registry.cluster() {
+            let _ = write!(out, "{}", c.consensus_report("SalTyDB"));
+        }
+        let (s, v) = n.call("GET", "/Threads", None);
+        for t in v["value"].as_array().into_iter().flatten() {
+            let _ = writeln!(out, "  serving {t}");
+        }
+        if s != 200 {
+            let _ = writeln!(out, "  its threads: {s} {v}");
+        }
+    }
+    out
+}
+
 /// Each run's element, its three cells and its two attribute values on
 /// every node (both only for a run that completed; nothing in part of
 /// any run).
@@ -2080,8 +2109,10 @@ AttrPutN(pI, 'Region', e, 'Num');";
 fn insert_and_write_whole(fleet: &Fleet, told: &[(usize, Told, Value)]) {
     fleet.no_prepared();
     for n in fleet.up() {
-        wait_until("the runs on every node", || {
-            told.iter().all(|(id, t, _)| {
+        // The first run that is not on the node as it was told, and what is
+        // there of it.
+        let wrong = || {
+            told.iter().find_map(|(id, t, answer)| {
                 let e = format!("P{id}");
                 let there = n.has_element("Region", &e);
                 let cells = ["K0", "K1", "K2"]
@@ -2091,12 +2122,29 @@ fn insert_and_write_whole(fleet: &Fleet, told: &[(usize, Told, Value)]) {
                     .all(|(i, k)| n.own_at(k, &[&e, "Sales"]) == Some(CellValue::Number((id + i) as f64)));
                 let attrs = n.attr("Region", &e, "Code") == Some(format!("{:?}", AttrValue::Text(format!("c{id}"))))
                     && n.attr("Region", &e, "Num").is_some();
-                match t {
+                let right = match t {
                     Told::Made => there && cells && attrs,
                     _ => !there || (cells && attrs),
-                }
+                };
+                (!right).then(|| {
+                    let stored: Vec<_> = ["K0", "K1", "K2"].iter().map(|k| n.own_at(k, &[&e, "Sales"])).collect();
+                    let (code, num) = (n.attr("Region", &e, "Code"), n.attr("Region", &e, "Num"));
+                    format!(
+                        "{e} (told {t:?}: {answer}) on {}: there {there}, cells {stored:?}, attributes {code:?} {num:?}",
+                        IDS[n.me]
+                    )
+                })
             })
-        });
+        };
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while let Some(what) = wrong() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the runs on every node: {what}\n{}",
+                report(fleet)
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
@@ -3119,21 +3167,24 @@ fn the_shard_leader_killed_while_elements_are_added_and_written() {
 }
 
 /// Runs of `Insert` (`INSERT_AND_WRITE`) through `via` while `during`
-/// runs and `tail` ms after.
+/// runs and `tail` ms after, and on until six completed (20 s at most: on
+/// a loaded machine few did in the time).
 fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce()) -> Vec<(usize, Told, Value)> {
     let stop = AtomicBool::new(false);
+    let made = AtomicUsize::new(0);
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
         let hs: Vec<_> = nodes
             .iter()
             .map(|n| {
-                let stop = &stop;
+                let (stop, made) = (&stop, &made);
                 sc.spawn(move || {
                     let mut out = Vec::new();
                     let mut i = 1;
                     while !stop.load(Ordering::Relaxed) && i < 500 {
                         let id = n.me * 1000 + i;
                         let (t, b) = n.run_with("Insert", &[("pI", json!(id))]);
+                        made.fetch_add(usize::from(t == Told::Made), Ordering::Relaxed);
                         out.push((id, t, b));
                         i += 1;
                         std::thread::sleep(Duration::from_millis(5));
@@ -3144,6 +3195,10 @@ fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce())
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while made.load(Ordering::Relaxed) < 6 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         stop.store(true, Ordering::Relaxed);
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     })
@@ -4737,6 +4792,57 @@ fn a_node_restarted_again_and_again_under_runs_that_change_the_model() {
     );
     insert_and_write_whole(&fleet, &told);
     fleet.agree(&["K0", "K1", "K2"]);
+}
+
+/// Hazard: a node that leads a shard stopped while another node's run waits
+/// there for the shard's cube (held by the writes of a transaction prepared
+/// and not decided), and started again at once, so that it leads the shard
+/// again: the run asks again. (It waited for the answer of the node as it
+/// was before it stopped, whose connection stayed open: a minute, after
+/// which it went without the cube, its element and its other cells made and
+/// that cube's cell missing on every node.)
+#[test]
+fn a_run_that_waits_for_a_cube_at_a_node_that_stops_and_leads_again_asks_again() {
+    let fleet = Fleet::new(3, 3);
+    insert_fleet(&fleet);
+    let shard = fleet.shard("K2");
+    let led = fleet.leader(Some(shard));
+    let others = fleet.others(led);
+    let region = fleet.n(led).db().model().dimension("Region").unwrap().lookup("Region", "R1").unwrap();
+    let measure = fleet.n(led).db().model().dimension("Measure").unwrap().lookup("Measure", "Units").unwrap();
+    let held = [saltydb_core::CellWrite { coords: vec![region, measure], value: CellValue::Number(5.0) }];
+    let txid = fleet.n(led).db().prepare_without_decision("K2", &held).unwrap();
+    let began = Instant::now();
+    let told = std::thread::scope(|sc| {
+        let run = sc.spawn(|| fleet.n(others[0]).run_with("Insert", &[("pI", json!(77))]));
+        wait_until("the run to wait at the leader", || {
+            let (_, v) = fleet.n(others[0]).call("GET", "/Threads", None);
+            v["value"].as_array().is_some_and(|t| {
+                t.iter().any(|t| {
+                    t["Info"]
+                        .as_str()
+                        .is_some_and(|i| i.contains(&format!("node {}", IDS[led])) && i.contains("LockCube"))
+                })
+            })
+        });
+        // (The others call no election: it leads the shard again.)
+        let hold = |held: bool| {
+            for o in &others {
+                fleet.n(*o).registry.cluster().unwrap().hold("SalTyDB", Some(shard), held).unwrap();
+            }
+        };
+        hold(true);
+        fleet.stop(led);
+        fleet.start(led);
+        wait_until("it leads the shard again", || fleet.n(led).leads(Some(shard)));
+        hold(false);
+        let dropped = saltydb_core::Op::DecideTx { txid, commit: false, shards: vec![shard] };
+        fleet.n(led).db().execute(vec![dropped]).unwrap();
+        run.join().unwrap()
+    });
+    assert!(began.elapsed() < Duration::from_secs(30), "the run took {:?}: {told:?}", began.elapsed());
+    assert_ne!(told.0, Told::Odd, "{}", told.1);
+    insert_and_write_whole(&fleet, &[(77, told.0, told.1)]);
 }
 
 // ===========================================================================
