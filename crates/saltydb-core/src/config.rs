@@ -363,6 +363,26 @@ impl ClusterMembership {
         self.nodes.iter().find(|n| n.name == name).map(|n| n.id)
     }
 
+    /// Whether `next` may follow this membership in the catalog: it adds one
+    /// node, with a number above every one there, or removes one, or has the
+    /// same nodes; and no number goes from one node to another. (A change is
+    /// worked out from the membership a node has read, and is written whole.
+    /// Of two made at once through two nodes, the later one put back the
+    /// node the other had removed, or gave its node the number the other had
+    /// just given out, and two nodes voted as one.)
+    pub fn step_to(&self, next: &ClusterMembership) -> Result<()> {
+        let added: Vec<u64> = next.nodes.iter().map(|n| n.id).filter(|id| self.node(*id).is_none()).collect();
+        let removed = self.nodes.iter().filter(|n| next.node(n.id).is_none()).count();
+        let renamed = next.nodes.iter().any(|n| self.node(n.id).is_some_and(|now| now.name != n.name));
+        let below = self.nodes.iter().any(|n| added.iter().any(|id| *id <= n.id));
+        if added.len() + removed > 1 || renamed || below {
+            return Err(Error::invalid(
+                "the cluster's nodes were changed meanwhile, and this change was made to what they were before",
+            ));
+        }
+        Ok(())
+    }
+
     /// Shards a node holds.
     pub fn shards_of(&self, id: u64) -> Vec<u32> {
         (0..self.shards.len() as u32).filter(|s| self.shards[*s as usize].contains(&id)).collect()

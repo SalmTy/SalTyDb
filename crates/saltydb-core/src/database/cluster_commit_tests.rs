@@ -2208,3 +2208,46 @@ fn a_run_written_in_part_is_not_sent_again_whole() {
     assert!(left.left.load(Ordering::Acquire) && e.contains("those of the other cubes were"), "{e}");
     assert_eq!(units(&db, "South"), 5.0, "added to twice");
 }
+
+/// The catalog takes a membership that is one step from the one it has: a
+/// node added above the numbers there, or one removed. One made to what the
+/// cluster was before another change is refused, and the one there stays,
+/// also when the log is read back. (Two changes made at once through two
+/// nodes: the later put a node back that the other had removed, or gave its
+/// node the number the other's had just been given.)
+#[test]
+fn a_membership_is_changed_one_step_at_a_time() {
+    use crate::config::{ClusterMembership, MemberNode};
+    let of = |nodes: &[(u64, &str)]| ClusterMembership {
+        nodes: nodes.iter().map(|(id, n)| MemberNode { id: *id, name: n.to_string(), address: "x:1".into() }).collect(),
+        shards: vec![nodes.iter().map(|(id, _)| *id).collect()],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let set = |m: &ClusterMembership| {
+        let ops = [Op::SetClusterMembership { membership: m.clone() }];
+        db.apply_catalog_entry(db.last_lsn() + 1, 1, &ops).unwrap().map(drop)
+    };
+    let (abc, abcd) = ([(1, "a"), (2, "b"), (3, "c")], [(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
+    // (The first is what the configuration's became.)
+    set(&of(&abcd)).unwrap();
+    set(&of(&abcd)).unwrap();
+    set(&of(&abc)).unwrap();
+    set(&of(&abcd)).unwrap();
+    set(&of(&[(1, "a"), (2, "b"), (4, "d")])).unwrap();
+    let now = db.model().cluster.clone().unwrap();
+    for (other, what) in [
+        (vec![(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")], "e added to what had c still"),
+        (vec![(1, "a"), (3, "c"), (4, "d")], "b removed from what had c still"),
+        (vec![(1, "a"), (2, "b"), (3, "c"), (4, "d")], "c put back"),
+        (vec![(1, "a"), (2, "b"), (4, "e")], "e given d's number"),
+    ] {
+        let e = set(&of(&other)).expect_err(what).to_string();
+        assert!(e.contains("changed meanwhile"), "{what}: {e}");
+        assert_eq!(db.model().cluster.as_ref(), Some(&now), "{what}");
+    }
+    let config = db.config().clone();
+    db.shutdown().unwrap();
+    drop(db);
+    assert_eq!(Database::open(config).unwrap().model().cluster.as_ref(), Some(&now));
+}

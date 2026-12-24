@@ -178,6 +178,16 @@ enum Msg {
         db: String,
         group: Group,
         members: Vec<MemberNode>,
+        /// The catalog position of the node asking: the node answering
+        /// waits until its own catalog has reached it, and changes the group
+        /// to what that catalog says only.
+        catalog: u64,
+    },
+    /// The group has these members: the entry of its log that made them so,
+    /// and whether it had others before.
+    Members {
+        at: LogId,
+        changed: bool,
     },
     NotLeader {
         leader: Option<NodeId>,
@@ -254,17 +264,23 @@ enum Msg {
         shard: u32,
         index: u64,
     },
-    /// The voters of a group as the node asked last applied its members
-    /// (`Voters(None)`: its member has not applied the members it has, or
-    /// it has none), to tell a member left out that never heard so.
-    GroupVoters {
+    /// The members of a group, its voters and the nodes being added to it,
+    /// as the node asked last applied them (`MembersAt(None)`: its member has
+    /// not applied the members it has, or it has none), to tell a member
+    /// left out that never heard so.
+    GroupMembers {
         db: String,
         group: Group,
     },
-    Voters(Option<(LogId, Vec<NodeId>)>),
+    MembersAt(Option<(LogId, Vec<NodeId>)>),
+    /// The nodes the node asked knows to be on their way out of the cluster
+    /// (see `Cluster::leaving`).
+    Leaving,
+    LeavingNodes(Vec<MemberNode>),
 }
 
 mod frame;
+mod members;
 mod net;
 mod resolve;
 mod serve;
@@ -583,6 +599,22 @@ pub struct Cluster {
     /// Every node ever in the membership, by id: a node on its way out is
     /// still addressed until it has left every group.
     names: RwLock<HashMap<NodeId, String>>,
+    /// Those of `names` no longer in the membership that have left every
+    /// group: they are answered no more (see `counted`).
+    gone: RwLock<BTreeSet<NodeId>>,
+    /// A thread watches the nodes on their way out (see `see_off`).
+    seeing_off: AtomicBool,
+    /// A thread asks the others for a node this one does not know (see
+    /// `learn_later`).
+    learning: AtomicBool,
+    /// Held while the membership is changed through this node.
+    reshaping: Mutex<()>,
+    /// Held, per group led here, while its members are changed.
+    changing: Mutex<HashMap<(String, Group), Arc<Mutex<()>>>>,
+    /// `add_node` stands still before it records the node, until let go
+    /// (see `hold_adding`).
+    #[cfg(feature = "test-support")]
+    adding_held: AtomicBool,
     /// Per group this node follows: when the leader last wrote to it, and
     /// the log position the leader had committed then.
     contact: Mutex<HashMap<(String, Group), (Instant, u64)>>,
@@ -704,6 +736,13 @@ impl Cluster {
             registry: std::sync::OnceLock::new(),
             this: this.clone(),
             names: RwLock::new(membership.nodes.iter().map(|n| (n.id, n.name.clone())).collect()),
+            gone: RwLock::new(BTreeSet::new()),
+            seeing_off: AtomicBool::new(false),
+            learning: AtomicBool::new(false),
+            reshaping: Mutex::new(()),
+            changing: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            adding_held: AtomicBool::new(false),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
             #[cfg(feature = "test-support")]
@@ -722,296 +761,6 @@ impl Cluster {
     /// The cluster's nodes and shard placement as this node knows them.
     pub fn membership(&self) -> ClusterMembership {
         self.membership.read().clone()
-    }
-
-    /// Takes a membership the catalog applied: new peers become reachable,
-    /// each database keeps the shards placed here, and the groups of shards
-    /// newly placed here start (they are filled by their leaders).
-    fn apply_membership(&self, m: &ClusterMembership) {
-        *self.membership.write() = m.clone();
-        self.names.write().extend(m.nodes.iter().map(|n| (n.id, n.name.clone())));
-        {
-            let mut peers = self.peers.write();
-            for n in m.nodes.iter().filter(|n| n.name != self.config.node_id) {
-                if peers.get(&n.name).is_none_or(|p| p.address != n.address) {
-                    peers.insert(n.name.clone(), Peer::new(&n.name, &n.address));
-                }
-            }
-        }
-        let local: BTreeSet<u32> = m.shards_of(self.me).into_iter().collect();
-        let (registry, this) = (self.serving(), self.this.upgrade());
-        if let (Some(registry), Some(this)) = (registry, this) {
-            for db in registry.databases() {
-                db.add_local_shards(&local);
-                for s in &local {
-                    if self.raft(db.name(), Some(*s)).is_none() {
-                        if let Err(e) = start_group(&this, db, Some(*s), false) {
-                            tracing::warn!(shard = s, error = %e, "cannot start shard group");
-                        }
-                    }
-                }
-            }
-        }
-        // The groups of shards placed elsewhere now: shut down once each
-        // has committed the change (asked again by the group as it applies
-        // the change, whichever comes last).
-        // And the catalog's, on a node removed from the cluster.
-        let removed = !m.nodes.iter().any(|n| n.id == self.me);
-        let gone: Vec<(String, Group)> =
-            self.groups.read().keys().filter(|(_, g)| g.map_or(removed, |s| !local.contains(&s))).cloned().collect();
-        for (db, group) in gone {
-            self.retire_later(&db, group);
-        }
-    }
-
-    /// Adds a node to the cluster: it joins the catalog group and takes
-    /// over replicas of shards until the nodes hold about as many each, and
-    /// fills shards below the replica count. The node must be running at
-    /// `address` with a configuration naming this cluster's nodes.
-    pub fn add_node(&self, name: &str, address: &str) -> Result<()> {
-        // (As at the start: no node on another machine without TLS, unless
-        // `Cluster.AllowUnencrypted` asked for it.)
-        if !self.config.may_speak_to(address) {
-            return Err(Error::invalid(format!(
-                "the address '{address}' is reached from other machines and the cluster has no Cluster.Tls: what the nodes send each other would be readable on the way (give every node Cluster.Tls, or set Cluster.AllowUnencrypted on every node)"
-            )));
-        }
-        let mut m = self.membership();
-        if m.nodes.iter().any(|n| n.name == name) {
-            return Err(Error::invalid(format!("node '{name}' is in the cluster already")));
-        }
-        let id = m.nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
-        // (A node removed before had the number: see `forgotten`.)
-        if let Some(behind) = self.forgotten(id) {
-            return Err(io_err(format!(
-                "{behind} still counts node {id}, which was removed, among its members: it has yet to hear of the change. Add the node once it has"
-            )));
-        }
-        m.nodes.push(MemberNode { id, name: name.into(), address: address.into() });
-        let want = self.config.replica_count().min(m.nodes.len());
-        for s in m.shards.iter_mut() {
-            if s.len() < want {
-                s.push(id);
-            }
-        }
-        // Shards from the fullest nodes until the new node has its share.
-        let per_node = |m: &ClusterMembership, n: u64| m.shards_of(n).len();
-        loop {
-            let mine = per_node(&m, id);
-            let Some((donor, most)) =
-                m.nodes.iter().map(|n| (n.id, per_node(&m, n.id))).filter(|(n, _)| *n != id).max_by_key(|(_, c)| *c)
-            else {
-                break;
-            };
-            if most <= mine + 1 {
-                break;
-            }
-            let Some(s) = m.shards.iter().position(|r| r.contains(&donor) && !r.contains(&id)) else { break };
-            let r = &mut m.shards[s];
-            r.retain(|n| *n != donor);
-            r.push(id);
-        }
-        self.reshape(m)
-    }
-
-    /// Removes a node from the cluster: the shards it held get another
-    /// replica first, then it leaves every group. Its process can stop once
-    /// this returns.
-    pub fn remove_node(&self, name: &str) -> Result<()> {
-        let mut m = self.membership();
-        let Some(id) = m.id_of(name) else { return Err(Error::not_found("Node", name)) };
-        if m.nodes.len() < 2 {
-            return Err(Error::invalid("the last node cannot leave"));
-        }
-        m.nodes.retain(|n| n.id != id);
-        for s in m.shards.iter_mut() {
-            if s.contains(&id) {
-                s.retain(|n| *n != id);
-                // (The lowest id of the nodes that do not hold the shard.)
-                let fewest = m.nodes.iter().filter(|n| !s.contains(&n.id)).map(|n| n.id).min();
-                if let Some(n) = fewest {
-                    s.push(n);
-                }
-            }
-        }
-        self.reshape(m)?;
-        if let Some(behind) = self.forgotten(id) {
-            tracing::warn!(node = %name, "{behind} has yet to hear that the node was removed");
-        }
-        Ok(())
-    }
-
-    /// Waits until no node that can be reached counts node `id`, which is
-    /// not of the cluster, among the voters of a group; the first member
-    /// that still does when the time is over. A node added gets the number
-    /// of one removed before, and starts with empty logs: a member that was
-    /// behind when that one was removed asks it for its vote as one of the
-    /// members it knows, and has a majority of them with its own. (It led
-    /// the group against the members that had gone on: entries they had
-    /// committed were gone, and their groups stopped on finding them gone.)
-    fn forgotten(&self, id: NodeId) -> Option<String> {
-        let registry = self.serving()?;
-        let m = self.membership();
-        let started = Instant::now();
-        for db in registry.databases() {
-            for group in std::iter::once(None).chain((0..m.shards.len() as u32).map(Some)) {
-                for n in self.members(group).into_iter().filter(|n| *n != id) {
-                    loop {
-                        let voters = if n == self.me {
-                            if self.raft(db.name(), group).is_none() {
-                                break;
-                            }
-                            Ok(self.committed_voters(db.name(), group))
-                        } else {
-                            let msg = Msg::GroupVoters { db: db.name().into(), group };
-                            let name = self.node_name(n)?;
-                            self.call(&name, &msg, true, Wait::For(CATALOG_ASK)).map(|m| match m {
-                                Msg::Voters(v) => v,
-                                _ => None,
-                            })
-                        };
-                        let limit = match &voters {
-                            Ok(Some((_, voters))) if !voters.contains(&id) => break,
-                            Ok(_) => WRITE_TIMEOUT,
-                            // (One that is down is not waited for.)
-                            Err(_) => CATALOG_ASK,
-                        };
-                        if started.elapsed() >= limit {
-                            match voters {
-                                Ok(Some(_)) => {
-                                    let node = self.node_name(n).unwrap_or_else(|| n.to_string());
-                                    return Some(format!(
-                                        "the member of {} on node {node}",
-                                        group_name(db.name(), group)
-                                    ));
-                                }
-                                _ => break,
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Brings every consensus group and every catalog to a membership: the
-    /// catalog records it first (so every node, the new one included,
-    /// knows every address), then the groups change (new members are added
-    /// as learners, caught up, then made voters, so each group keeps its
-    /// quorum throughout).
-    fn reshape(&self, m: ClusterMembership) -> Result<()> {
-        let registry = self.serving().ok_or_else(|| io_err("not serving"))?;
-        let databases: Vec<Arc<Database>> = registry.databases().cloned().collect();
-        // Every node learns the membership through the catalog (the leader
-        // of a group needs a new node's address to add it); this node's
-        // routing keeps the old members until then, so a leaving leader is
-        // still reached.
-        for db in &databases {
-            db.execute(vec![Op::SetClusterMembership { membership: m.clone() }])?;
-        }
-        for db in &databases {
-            self.change_group(db.name(), None, m.nodes.clone())?;
-            for (s, replicas) in m.shards.iter().enumerate() {
-                let members: Vec<MemberNode> = replicas.iter().filter_map(|id| m.node(*id).cloned()).collect();
-                self.change_group(db.name(), Some(s as u32), members)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Changes a group's members at its leader.
-    fn change_group(&self, database: &str, group: Group, members: Vec<MemberNode>) -> Result<()> {
-        let msg = || Msg::ChangeGroup { db: database.into(), group, members: members.clone() };
-        self.route(database, group, true, &msg(), msg, ok)
-    }
-
-    fn change_group_local(&self, database: &str, group: Group, members: &[MemberNode]) -> Result<Msg> {
-        let raft = match self.leading(database, group) {
-            Ok(raft) => raft,
-            Err(leader) => return Ok(Msg::NotLeader { leader }),
-        };
-        let current: BTreeSet<NodeId> =
-            raft.metrics().borrow_watched().membership_config.membership().voter_ids().collect();
-        let wanted: BTreeSet<NodeId> = members.iter().map(|n| n.id).collect();
-        if current == wanted {
-            return Ok(Msg::Ok);
-        }
-        for n in members.iter().filter(|n| !current.contains(&n.id)) {
-            let (r, id) = (raft.clone(), n.id);
-            let added = self.run(async move {
-                tokio::time::timeout(WRITE_TIMEOUT, r.add_learner(id, BasicNode::default(), true)).await
-            })?;
-            match added {
-                Ok(Ok(_)) => {}
-                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
-                    return Ok(Msg::NotLeader { leader: f.leader_id })
-                }
-                Ok(Err(e)) => {
-                    return Err(io_err(format!("cannot add node {id} to {}: {e}", group_name(database, group))))
-                }
-                Err(_) => {
-                    // (How far each member got, and whether this node
-                    // still leads the group.)
-                    let m = raft.metrics();
-                    let m = m.borrow_watched();
-                    return Err(io_err(format!(
-                        "node {id} did not catch up with {} in time (leader {:?}, term {}, committed {:?}, last {:?}, membership {:?}, replication {:?})",
-                        group_name(database, group),
-                        m.current_leader,
-                        m.current_term,
-                        m.last_applied,
-                        m.last_log_index,
-                        m.membership_config.membership(),
-                        m.replication
-                    )));
-                }
-            }
-        }
-        // The learners' joint configuration may still be committing: wait it out.
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        loop {
-            let (r, wanted) = (raft.clone(), wanted.clone());
-            let changed =
-                self.run(async move { tokio::time::timeout(WRITE_TIMEOUT, r.change_membership(wanted, false)).await })?;
-            return match changed {
-                Ok(Ok(_)) => Ok(Msg::Ok),
-                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
-                    Ok(Msg::NotLeader { leader: f.leader_id })
-                }
-                // (A change before this one still committing, or a leader
-                // just elected whose first entry has yet to commit.)
-                Ok(Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
-                    openraft::errors::ChangeMembershipError::InProgress(_)
-                    | openraft::errors::ChangeMembershipError::UncommittedLeaderLog(_),
-                )))) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-                Ok(Err(e)) => {
-                    let m = raft.metrics();
-                    let m = m.borrow_watched();
-                    Err(io_err(format!("cannot change the members of {}: {e} (committed {:?}, last {:?}, replication {:?}, voters {:?})", group_name(database, group), m.last_applied, m.last_log_index, m.replication, m.membership_config.membership().voter_ids().collect::<Vec<_>>())))
-                }
-                Err(_) => {
-                    // (What the group was at: whether it has a leader, the
-                    // configuration it is in, how far each member got.)
-                    let m = raft.metrics();
-                    let m = m.borrow_watched();
-                    Err(io_err(format!(
-                        "{} did not reach a quorum for its new members (leader {:?}, term {}, committed {:?}, last {:?}, membership {:?}, replication {:?})",
-                        group_name(database, group),
-                        m.current_leader,
-                        m.current_term,
-                        m.last_applied,
-                        m.last_log_index,
-                        m.membership_config.membership(),
-                        m.replication
-                    )))
-                }
-            };
-        }
     }
 
     /// Runs a future on the cluster runtime from any (non-async) thread.
@@ -1042,6 +791,13 @@ impl Cluster {
     #[cfg(feature = "test-support")]
     pub fn hold_retirement(&self, held: bool) {
         self.retire_held.store(held, Ordering::Release);
+    }
+
+    /// Holds (or lets go) `add_node` between what it read of the cluster
+    /// and the change it records (tests: another change made meanwhile).
+    #[cfg(feature = "test-support")]
+    pub fn hold_adding(&self, held: bool) {
+        self.adding_held.store(held, Ordering::Release);
     }
 
     /// What this node's member of each group is at, a line each: its state,
@@ -1469,148 +1225,6 @@ impl Cluster {
         self.hints.lock().get(&(db.to_string(), group)).copied().filter(|h| *h != self.me)
     }
 
-    /// Whether this node's member of a group has applied a change of members
-    /// that leaves this node out (`Some`): the members the change ends
-    /// with, or (not where it leads) the joint ones on the way there, whose
-    /// new half leaves it out (`Some(true)`). (A follower voted out hears
-    /// no more of the group once its leader has the new members: it kept
-    /// the joint ones, still took itself for a voter, and called elections,
-    /// its term rising, without end.)
-    fn left_out(&self, raft: &Raft) -> Option<bool> {
-        let m = raft.metrics();
-        let m = m.borrow_watched();
-        if !members_applied(&m) {
-            return None;
-        }
-        let members = m.membership_config.membership();
-        let joint = members.get_joint_config();
-        if joint.last().is_some_and(|v| v.contains(&self.me)) {
-            return None;
-        }
-        if !members.nodes().any(|(id, _)| *id == self.me) {
-            return Some(false);
-        }
-        // (A leader on its way out still has the final members to commit.)
-        let voted_out = joint.len() > 1 && joint.iter().any(|v| v.contains(&self.me));
-        (voted_out && m.state != openraft::ServerState::Leader).then_some(true)
-    }
-
-    /// The voters of a group as this node's member last applied its
-    /// members, with the entry that made them so (see `Msg::GroupVoters`).
-    fn committed_voters(&self, db: &str, group: Group) -> Option<(LogId, Vec<NodeId>)> {
-        let raft = self.raft(db, group)?;
-        let m = raft.metrics();
-        let m = m.borrow_watched();
-        let config = &m.membership_config;
-        let at = (*config.log_id()).filter(|_| members_applied(&m))?;
-        Some((at, config.membership().voter_ids().collect()))
-    }
-
-    /// Whether a member of a group the catalog places it on has applied
-    /// members of the group that leave this node out: what a member here
-    /// that never heard of the change learns from the others (its leader
-    /// went on to the members without it before it had the joint ones
-    /// committed, and sent it nothing more). Only members that came after
-    /// those the member here knows count: another node's may be from before
-    /// this one was taken in. (Every answer counted: a node that had yet to
-    /// hear that the shard was placed back here left this one out, whose
-    /// member shut down as a voter, or the leader, of the group. With one
-    /// member fewer than it counted on, the group elected a node that was
-    /// behind, and entries it had committed were gone.)
-    fn left_out_by_the_others(&self, db: &str, group: Group) -> bool {
-        let known = self.raft(db, group).and_then(|raft| *raft.metrics().borrow_watched().membership_config.log_id());
-        let msg = Msg::GroupVoters { db: db.to_string(), group };
-        self.members(group).into_iter().filter(|n| *n != self.me).any(|n| {
-            let asked = self.node_name(n).map(|name| self.call(&name, &msg, true, Wait::For(CATALOG_ASK)));
-            matches!(asked, Some(Ok(Msg::Voters(Some((at, voters)))))
-                if Some(at) > known && !voters.contains(&self.me))
-        })
-    }
-
-    /// Shuts down this node's member of a group once the catalog no longer
-    /// places the group here (an added node took a shard's replica over;
-    /// for the catalog's group: the node was removed) and the group has
-    /// committed a change of members that leaves this node out, as its
-    /// member here applied it or, where that member never heard of the
-    /// change, as a member the catalog places the group on applied it.
-    /// Left running, it named itself the leader where it had led (its
-    /// requests for the shard waited for that leader until they gave up),
-    /// and a member that missed the change kept calling elections. A
-    /// shard's is started again as any group is, when the shard is placed
-    /// here again. `true` once nothing is left to do (shut down, or the
-    /// group placed here again).
-    fn retire_if_removed(&self, db: &str, group: Group) -> bool {
-        if self.members(group).contains(&self.me) {
-            return true;
-        }
-        #[cfg(feature = "test-support")]
-        while self.retire_held.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let Some(raft) = self.raft(db, group) else { return true };
-        if self.left_out(&raft).is_none() && !self.left_out_by_the_others(db, group) {
-            return false;
-        }
-        let key = (db.to_string(), group);
-        // (Under the lock groups are started with: the group is not started
-        // again on the same files before this one is down. Members of a
-        // group only move on: left out as found, it stays left out until
-        // the catalog places the group here again.)
-        let _starting = self.starting.lock();
-        if self.stop.load(Ordering::Acquire) {
-            return true;
-        }
-        let Some(raft) = self.raft(db, group) else { return true };
-        if self.members(group).contains(&self.me) {
-            return true;
-        }
-        self.groups.write().remove(&key);
-        self.contact.lock().remove(&key);
-        self.hints.lock().remove(&key);
-        if let Some(log) = self.logs.lock().remove(&key) {
-            log.stop();
-        }
-        tracing::info!(group = %group_name(db, group), "this node left a consensus group: its member here is shut down");
-        let _ = self.run(async move { raft.shutdown().await });
-        true
-    }
-
-    /// Retires, on a thread of its own, this node's member of a group if it
-    /// was left out (see `retire_if_removed`): asked from the consensus
-    /// runtime, whose threads the shutdown needs.
-    fn retire_later(&self, db: &str, group: Group) {
-        let Some(this) = self.this.upgrade() else { return };
-        // (One thread a group: it asks again until it is done.)
-        if !self.retiring.lock().insert((db.to_string(), group)) {
-            return;
-        }
-        let db = db.to_string();
-        let key = (db.clone(), group);
-        // Left out by joint members: given a few election timeouts first,
-        // in which the leader commits the final members (were it to fail
-        // before that, the next leader needs the old members' majority, this
-        // node's vote among them).
-        let joint = self.raft(&db, group).and_then(|r| self.left_out(&r)).unwrap_or(false);
-        let grace = Duration::from_millis(self.config.election_timeout_ms * 4);
-        let started = std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || {
-            if joint {
-                std::thread::sleep(grace);
-            }
-            // Asked again while the catalog places the group elsewhere and
-            // the change of its members is not known here to be made (the
-            // catalog takes the placement first; a member that never hears
-            // of the change learns it from the others).
-            while !this.retire_if_removed(&db, group) && !this.stop.load(Ordering::Acquire) {
-                std::thread::sleep(grace);
-            }
-            this.retiring.lock().remove(&(db, group));
-        });
-        if let Err(e) = started {
-            self.retiring.lock().remove(&key);
-            tracing::warn!(error = %e, "a group this node left is not shut down: its thread could not be started");
-        }
-    }
-
     /// Sends a request to a group's leader, following `NotLeader` hints and
     /// waiting out elections, and takes what it answers with `decode`
     /// (`None`: an answer it does not expect). Where this node is taken for
@@ -2019,11 +1633,30 @@ impl Cluster {
             }
         };
         let leader = self.leader_hint(db.name(), None);
-        if leader != Some(self.me) {
+        if leader == Some(self.me) {
+            // (The leader itself may be behind: another node applied what
+            // this one committed before this one did.)
+            let _ = db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK);
+        } else {
             let others = || self.members(None).into_iter().filter(|id| *id != self.me && Some(*id) != leader);
             let furthest = leader.and_then(ask).or_else(|| others().filter_map(ask).max());
             let _ = db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK);
         }
+    }
+
+    /// How far the catalog has got as this node knows: where it leads the
+    /// catalog's group, the last entry committed, which another node may
+    /// have applied before this one did; else the last one here. (A leader
+    /// that has committed nothing in its term does not know yet how far the
+    /// one before it got: the last entry of its log is as far at least.)
+    fn catalog_reached(&self, db: &Database) -> u64 {
+        let committed = self.raft(db.name(), None).filter(|raft| self.is_leader(raft)).and_then(|raft| {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            let own = m.local_committed.filter(|at| at.leader_id.term == m.current_term);
+            own.map(|at| at.index).or(m.last_log_index)
+        });
+        db.last_lsn().max(committed.unwrap_or(0))
     }
 
     /// MDX pushdown: runs a query on the leader of the cube's shard.
@@ -2303,6 +1936,42 @@ impl Remote for Cluster {
         if self.members(group).len() <= 1 {
             return true;
         }
+        self.leads_now(&raft, database, group)
+    }
+
+    fn leader_committed(&self, database: &str, shard: u32) -> Option<u64> {
+        let (at, committed) = *self.contact.lock().get(&(database.to_string(), Some(shard)))?;
+        (at.elapsed() < CONTACT_FRESH).then_some(committed)
+    }
+
+    fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells> {
+        let catalog = self.catalog_seen(database);
+        let msg = || Msg::LeafCells { db: database.into(), cube: cube.into(), under: under.clone(), catalog };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::LeavesAt { leaves, positions } => {
+                self.saw_positions(database, &positions);
+                Some(leaves)
+            }
+            _ => None,
+        })
+    }
+}
+
+impl Cluster {
+    /// This node's member of a group, where it leads the group (`Err`: it
+    /// does not, and the leader it knows of).
+    fn leading(&self, db: &str, group: Group) -> std::result::Result<Raft, Option<NodeId>> {
+        let Some(raft) = self.raft(db, group) else { return Err(None) };
+        if !self.is_leader(&raft) {
+            return Err(self.raft_leader(&raft));
+        }
+        Ok(raft)
+    }
+
+    /// Whether a majority has acknowledged this node as a group's leader
+    /// recently, and it has applied what was committed before it led (see
+    /// `serves_reads`); waited for briefly.
+    fn leads_now(&self, raft: &Raft, database: &str, group: Group) -> bool {
         let _waiting = saltydb_core::cancel::waiting_for(|| {
             format!("a majority of {} to acknowledge this leader", group_name(database, group))
         });
@@ -2334,35 +2003,6 @@ impl Remote for Cluster {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    fn leader_committed(&self, database: &str, shard: u32) -> Option<u64> {
-        let (at, committed) = *self.contact.lock().get(&(database.to_string(), Some(shard)))?;
-        (at.elapsed() < CONTACT_FRESH).then_some(committed)
-    }
-
-    fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells> {
-        let catalog = self.catalog_seen(database);
-        let msg = || Msg::LeafCells { db: database.into(), cube: cube.into(), under: under.clone(), catalog };
-        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
-            Msg::LeavesAt { leaves, positions } => {
-                self.saw_positions(database, &positions);
-                Some(leaves)
-            }
-            _ => None,
-        })
-    }
-}
-
-impl Cluster {
-    /// This node's member of a group, where it leads the group (`Err`: it
-    /// does not, and the leader it knows of).
-    fn leading(&self, db: &str, group: Group) -> std::result::Result<Raft, Option<NodeId>> {
-        let Some(raft) = self.raft(db, group) else { return Err(None) };
-        if !self.is_leader(&raft) {
-            return Err(self.raft_leader(&raft));
-        }
-        Ok(raft)
     }
 
     /// The answer to a read of a shard this node does not serve reads of.
@@ -2418,5 +2058,7 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
 mod measure;
 #[cfg(test)]
 mod measure_nodes;
+#[cfg(test)]
+mod members_tests;
 #[cfg(test)]
 mod tests;

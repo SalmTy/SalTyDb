@@ -554,11 +554,11 @@ pub(super) fn serve(
         Some(tls) => tls.accept(s, deadline),
     };
     let admitted = match wire {
-        Ok(mut wire) => admit(&mut wire, &cluster, deadline).then_some(wire),
+        Ok(mut wire) => admit(&mut wire, &cluster, deadline).map(|node| (wire, node)),
         Err(_) => None,
     };
     handshakes.fetch_sub(1, Ordering::AcqRel);
-    let (Some(mut s), Some(_served)) = (admitted, served) else { return };
+    let (Some((mut s, node)), Some(_served)) = (admitted, served) else { return };
     let Some(_active) = peers.take(Instant::now()) else { return };
     let mut stopped = || cluster.stop.load(Ordering::Acquire).then(|| io_err("the node stops"));
     loop {
@@ -576,7 +576,13 @@ pub(super) fn serve(
         if cluster.stop.load(Ordering::Acquire) {
             return;
         }
-        let reply = handle(&cluster, msg).unwrap_or_else(|e| Msg::Error(e.sent()));
+        // (A node that has left, on a connection of before too: it is told
+        // the members of its groups, by which it shuts its own down.)
+        let reply = match matches!(msg, Msg::GroupMembers { .. }) || cluster.counted(&node) {
+            true => handle(&cluster, msg),
+            false => Err(io_err(format!("node {node} has left the cluster"))),
+        };
+        let reply = reply.unwrap_or_else(|e| Msg::Error(e.sent()));
         if write_msg(&mut s, &reply).is_err() {
             return;
         }
@@ -677,8 +683,8 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
             })?
         }
         Msg::AppliedHere { db, shard, index } => Msg::Applied(cluster.applied_here(&db, shard, index)),
-        Msg::GroupVoters { db, group } => Msg::Voters(cluster.committed_voters(&db, group)),
-        Msg::CatalogPosition { db } => Msg::CatalogAt(cluster.database(&db)?.last_lsn()),
+        Msg::GroupMembers { db, group } => Msg::MembersAt(cluster.committed_members(&db, group)),
+        Msg::CatalogPosition { db } => Msg::CatalogAt(cluster.catalog_reached(&*cluster.database(&db)?)),
         Msg::Clock => Msg::ClockAt(saltydb_core::time::now_ms()),
         Msg::LockCube { db, cube, holder, wait_ms, lease_ms, catalog } => {
             let db = cluster.database(&db)?;
@@ -714,7 +720,10 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
             Msg::Count((n + t) as u64)
         }
         Msg::ShardApplied { db, shard, index } => cluster.applied_everywhere_local(&db, shard, index)?,
-        Msg::ChangeGroup { db, group, members } => cluster.change_group_local(&db, group, &members)?,
+        Msg::ChangeGroup { db, group, members, catalog } => {
+            cluster.change_group_local(&db, group, &members, catalog)?
+        }
+        Msg::Leaving => Msg::LeavingNodes(cluster.leaving()),
         Msg::ShardOwners { db, shard } => Msg::Owners(cluster.database(&db)?.owners_of_shard(shard)),
         Msg::ReadCells { db, cube, coords, sandbox, catalog } => {
             let refs = coords.refs();

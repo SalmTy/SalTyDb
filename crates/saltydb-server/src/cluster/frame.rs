@@ -244,9 +244,9 @@ pub(super) fn read_hello(s: &mut Wire) -> Result<Result<Hello>> {
 }
 
 /// The node's side of the handshake of a connection that reached it:
-/// whether the peer speaks this node's wire version and showed that it
-/// knows the secret.
-pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> bool {
+/// the peer's name, if it speaks this node's wire version and showed that
+/// it knows the secret.
+pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> Option<String> {
     admit_as(s, cluster, deadline, WIRE_VERSION)
 }
 
@@ -254,47 +254,56 @@ pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> bool 
 /// come first, each way and whatever they are: a node of another one is
 /// told this node's (it says so in its event log, as this node does in
 /// its own) and nothing more is read of it as a message.
-pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours: u32) -> bool {
+pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours: u32) -> Option<String> {
     let from = |s: &Wire| s.peer_addr().map_or_else(|| "an unknown address".to_string(), |a| a.to_string());
     // (The mark alone first: what begins otherwise is closed at once,
     // not waited on for four bytes more.)
     let mut theirs = [0u8; 8];
     if read_by(s, deadline, &mut theirs[..4]).is_err() {
-        return false;
+        return None;
     }
     if !marked(&theirs) {
         cluster.turned.away(Instant::now(), &from(s), None, ours);
-        return false;
+        return None;
     }
     if read_by(s, deadline, &mut theirs[4..]).is_err() {
-        return false;
+        return None;
     }
-    let Some(theirs) = version_of(&theirs) else { return false };
+    let theirs = version_of(&theirs)?;
     if s.write_all(&opening(ours)).and_then(|()| s.flush()).is_err() {
-        return false;
+        return None;
     }
     if theirs != ours {
         cluster.turned.away(Instant::now(), &from(s), Some(theirs), ours);
         drain(s, deadline);
-        return false;
+        return None;
     }
     let refuse = |s: &mut Wire| {
         let _ = write_hello(s, &Hello::Error(Refusal::Config("peer authentication failed".into())));
-        false
+        None
     };
     // (A node on its way out too: it leads its groups until each has
     // committed the change, and brings the nodes that take its shards over
     // up to date first. Refused once the catalog had left it out, it could
-    // open no connection to them, and its removal waited out its time.)
+    // open no connection to them, and its removal waited out its time. One
+    // that has left is let in as well, and told the members of its groups
+    // only: see `serve`.)
     let member = |node: &str| cluster.config.node(node).is_some() || cluster.names.read().values().any(|n| n == node);
     let secret = &cluster.config.secret;
     match read_hello_by(s, deadline) {
         // (Over TLS, a member whose certificate names it.)
-        Ok(Ok(Hello::Greet { node, nonce: theirs })) if member(&node) && theirs.len() == 32 && s.names(&node) => {
+        Ok(Ok(Hello::Greet { node, nonce: theirs })) if theirs.len() == 32 && s.names(&node) => {
+            if !member(&node) {
+                // (Refused before anything is proven to it. Were it a node
+                // on its way out, which this one started too late to know,
+                // it is let in as it tries again.)
+                cluster.learn_later(node);
+                return refuse(s);
+            }
             let ours = nonce();
             let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours).as_ref().to_vec();
             if write_hello(s, &Hello::Prove { nonce: ours.clone(), mac }).is_err() {
-                return false;
+                return None;
             }
             match read_hello_by(s, deadline) {
                 Ok(Ok(Hello::Proof { mac })) if proven(secret, CLIENT_ROLE, &node, &ours, &theirs, &mac) => {
@@ -303,14 +312,14 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
                     if let Some(peer) = cluster.peers.read().get(&node) {
                         peer.wire.clear();
                     }
-                    write_hello(s, &Hello::Ok).is_ok()
+                    write_hello(s, &Hello::Ok).is_ok().then_some(node)
                 }
                 Ok(_) => refuse(s),
-                Err(_) => false,
+                Err(_) => None,
             }
         }
         Ok(_) => refuse(s),
-        Err(_) => false,
+        Err(_) => None,
     }
 }
 

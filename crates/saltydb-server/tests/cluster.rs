@@ -1248,12 +1248,12 @@ fn a_node_added_and_removed_again_and_again() {
             [("AddNode", json!({ "Id": "d", "Address": address })), ("RemoveNode", json!({ "Id": "d" }))]
         {
             let (s, body) = nodes[i % 3].call("POST", &format!("/saltydb.{action}"), Some(body));
-            let at = |n: &Node| n.registry.cluster().unwrap().consensus_report("SalTyDB");
             assert_eq!(
                 s,
                 204,
-                "{action} in round {i}: {body}\n{}",
-                nodes.iter().chain([&d]).map(at).collect::<Vec<_>>().join("\n")
+                "{action} in round {i}: {body}\n{}\n{}",
+                reports(&nodes),
+                reports(std::slice::from_ref(&d))
             );
         }
         d.stop();
@@ -1268,6 +1268,169 @@ fn a_node_added_and_removed_again_and_again() {
             wait_until("the write read back", || n.mdx(&q) == vec![json!(7)]);
         }
     }
+    for n in nodes {
+        n.stop();
+    }
+}
+
+/// Three nodes and a fourth added to them, with a cube on each shard, three
+/// copies of each.
+fn three_and_a_fourth(cl: &mut Cluster, dir: &Path) -> Vec<Node> {
+    cl.peer_ports.push(free_port());
+    cl.http_ports.push(free_port());
+    let mut nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir)).collect();
+    nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North", "South", "East"]));
+    nodes[0].ok_again("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    for c in ["C0", "C1", "C2"] {
+        nodes[0].ok_again("POST", "/Cubes", cube(c));
+    }
+    nodes.push(cl.start(3, dir));
+    nodes[0].ok("POST", "/saltydb.AddNode", fourth(cl));
+    nodes
+}
+
+fn fourth(cl: &Cluster) -> Value {
+    json!({ "Id": "d", "Address": format!("127.0.0.1:{}", cl.peer_ports[3]) })
+}
+
+/// The first half of `RemoveNode` for node d, asked through node a: the
+/// catalog has it and no group has changed (a replica that did not catch up
+/// in time, or the node asked died).
+fn half_removed(nodes: &[Node]) {
+    let mut m = nodes[0].registry.cluster().unwrap().membership();
+    let d = m.id_of("d").unwrap();
+    m.nodes.retain(|n| n.id != d);
+    for on in m.shards.iter_mut().filter(|on| on.contains(&d)) {
+        on.retain(|n| *n != d);
+        let other = m.nodes.iter().map(|n| n.id).find(|n| !on.contains(n)).unwrap();
+        on.push(other);
+    }
+    nodes[0].db().execute(vec![saltydb_core::Op::SetClusterMembership { membership: m }]).unwrap();
+}
+
+/// What every node's members of the groups are at.
+fn reports(nodes: &[Node]) -> String {
+    let at = |n: &Node| n.registry.cluster().unwrap().consensus_report("SalTyDB");
+    nodes.iter().map(at).collect::<Vec<_>>().join("\n")
+}
+
+/// The groups node `n` has a running member of.
+fn groups_of(n: &Node) -> usize {
+    let status = n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+    status["Groups"].as_array().unwrap().iter().filter(|g| g["Term"] != json!(0)).count()
+}
+
+/// A removal that failed halfway is finished by asking for it again, or by
+/// the next node added. (The catalog no longer had the node, so asked for
+/// again it was not found; and the groups that counted it still made every
+/// `AddNode` wait 15 seconds and answer `503`, for good: nothing worked at
+/// changing them.)
+#[test]
+fn a_removal_that_failed_halfway_is_finished() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    let mut nodes = three_and_a_fourth(&mut cl, dir.path());
+    half_removed(&nodes);
+    assert!(groups_of(&nodes[3]) > 1, "d is a member of its groups still");
+    // Asked for again, through another node.
+    let (s, body) = nodes[1].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
+    assert_eq!(s, 204, "{body}");
+    wait_for("d's members shut down", || match groups_of(&nodes[3]) {
+        0 => Ok(()),
+        _ => Err(reports(&nodes)),
+    });
+    let (s, body) = nodes[1].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
+    assert_eq!(s, 404, "it is made: {body}");
+    // Once more, and a node added at once instead (d again, afresh).
+    let again = |nodes: &mut Vec<Node>| {
+        nodes.pop().unwrap().stop();
+        let folder = dir.path().join("d");
+        wait_until("d's folder removed", || std::fs::remove_dir_all(&folder).is_ok() || !folder.exists());
+        nodes.push(cl.start(3, dir.path()));
+        let (s, body) = nodes[2].call("POST", "/saltydb.AddNode", Some(fourth(&cl)));
+        assert_eq!(s, 204, "{body}\n{}", reports(nodes));
+    };
+    again(&mut nodes);
+    half_removed(&nodes);
+    again(&mut nodes);
+    for (i, c) in ["C0", "C1", "C2"].into_iter().enumerate() {
+        nodes[i].ok_again("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("North", 7.0));
+        let q = format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{c}] WHERE ([Measure].[Measure].[Sales])");
+        for n in &nodes {
+            wait_until("the write read back", || n.mdx(&q) == vec![json!(7)]);
+        }
+    }
+    for n in nodes {
+        n.stop();
+    }
+}
+
+/// A node removed through one node while another node adds one stays
+/// removed, and the node added is added. (The change was worked out from
+/// the members as they were before a wait of up to 15 seconds and written
+/// whole: the node removed, whose process had stopped, was back.)
+#[test]
+fn a_node_removed_while_another_is_added_stays_removed() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.peer_ports.push(free_port());
+    cl.http_ports.push(free_port());
+    let mut nodes: Vec<Node> = (0..4).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    let a = nodes[0].registry.cluster().unwrap().clone();
+    a.hold_adding(true);
+    std::thread::scope(|s| {
+        let adding = s.spawn(|| nodes[0].call("POST", "/saltydb.AddNode", Some(fourth(&cl))));
+        std::thread::sleep(Duration::from_millis(1500));
+        let (s, body) = nodes[2].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "b" })));
+        assert_eq!(s, 204, "{body}");
+        assert!(!adding.is_finished(), "nothing was added meanwhile");
+        a.hold_adding(false);
+        let (s, body) = adding.join().unwrap();
+        assert_eq!(s, 204, "{body}");
+    });
+    let names = |n: &Node| -> Vec<String> {
+        n.registry.cluster().unwrap().membership().nodes.into_iter().map(|n| n.name).collect()
+    };
+    for i in [0, 2, 3] {
+        wait_until("the members on every node", || names(&nodes[i]) == ["a", "c", "d"]);
+    }
+    nodes.remove(1).stop();
+    nodes[0].ok_again("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    for n in nodes {
+        n.stop();
+    }
+}
+
+/// A node removed from the cluster that no configuration names is one of
+/// the cluster no more, though its process runs on with the cluster's
+/// secret and the connections it had: what it asks of the others is not
+/// done. (It was answered for as long as the others ran: a user signed in
+/// there went on changing the model and writing cells.)
+#[test]
+fn a_node_removed_is_a_stranger() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    let nodes = three_and_a_fourth(&mut cl, dir.path());
+    let (d, others) = nodes.split_last().unwrap();
+    d.ok_again("POST", "/Dimensions", dim("Before", &["x"]));
+    let on_d = d.db();
+    others[1].ok("POST", "/saltydb.RemoveNode", json!({ "Id": "d" }));
+    // (Every node finds out by itself, within a second or two. Asked for what
+    // is there already: made, d would wait for it to come to its catalog.)
+    wait_until("d a stranger to every node", || {
+        let e = on_d.execute(vec![saltydb_core::Op::CreateDimension { name: "Before".into() }]);
+        e.is_err_and(|e| e.to_string().contains("has left the cluster"))
+    });
+    let e = on_d.execute(vec![saltydb_core::Op::CreateDimension { name: "After".into() }]).unwrap_err().to_string();
+    assert!(e.contains("has left the cluster"), "{e}");
+    for n in others {
+        assert!(n.db().model().dimension("After").is_err(), "a stranger changed the model");
+    }
+    wait_until("d's members shut down", || groups_of(d) == 0);
     for n in nodes {
         n.stop();
     }

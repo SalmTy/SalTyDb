@@ -63,6 +63,11 @@ impl Database {
         let mut logged = Vec::with_capacity(ops.len());
         let staged: Result<()> = ops.iter().try_for_each(|op| match transaction::followed_on(&model, op) {
             Some(op) => {
+                // (Checked here and not as a log is read back: what was
+                // refused is not in it.)
+                if let (Op::SetClusterMembership { membership }, Some(now)) = (&*op, &model.cluster) {
+                    now.step_to(membership)?;
+                }
                 stage(&mut model, &op, &mut effects, cache_limit, ts)?;
                 logged.push(op.into_owned());
                 Ok(())
@@ -327,9 +332,7 @@ impl Database {
             if kept.is_empty() || !ops.iter().any(|op| op.adds()) {
                 Error::invalid(format!("cube '{cube}' {MOVED}"))
             } else {
-                Error::invalid(format!(
-                    "cube '{cube}' left the shard while the write was applied: {PARTLY}"
-                ))
+                Error::invalid(format!("cube '{cube}' left the shard while the write was applied: {PARTLY}"))
             }
         });
         Ok((kept, batches, refused))

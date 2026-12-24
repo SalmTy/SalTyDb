@@ -337,7 +337,7 @@ fn a_damaged_page_of_a_cube_is_an_error() {
     assert!(e.to_string().contains("cell frame truncated"), "{e}");
 }
 
-fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
+pub(super) fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
     let cfg = crate::config::Config::from_json(&format!(
         r#"{{"Cluster":{{"NodeId":"{node}","CatalogNode":"a","Secret":"{secret}","Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
                 "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
@@ -349,7 +349,7 @@ fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
 /// Node `a` of a cluster of `nodes` (ids, `a` first) with `shards`
 /// shards of one replica each, and its database `P` in `dir`, given its
 /// databases as the peer service is when it starts.
-fn registry(
+pub(super) fn registry(
     dir: &std::path::Path,
     shards: u32,
     nodes: &[&str],
@@ -552,7 +552,7 @@ fn the_secret_is_proven_not_sent() {
         let t = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             let mut s = Wire::Plain(s);
-            admit(&mut s, &cluster, Instant::now() + HANDSHAKE_DEADLINE)
+            admit(&mut s, &cluster, Instant::now() + HANDSHAKE_DEADLINE).is_some()
         });
         (addr, t)
     };
@@ -830,7 +830,7 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     drop(registry);
 }
 
-fn wait_for(what: impl Fn() -> bool) {
+pub(super) fn wait_for(what: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !what() {
         assert!(Instant::now() < deadline, "not in time");
@@ -858,7 +858,9 @@ fn a_first_frame_is_small() {
 
 /// A cluster of one node that leads its catalog and its shard, with a
 /// cube `K` on the shard.
-fn one_node_with_a_cube(dir: &std::path::Path) -> (Arc<crate::server::Registry>, Arc<Cluster>, Arc<Database>) {
+pub(super) fn one_node_with_a_cube(
+    dir: &std::path::Path,
+) -> (Arc<crate::server::Registry>, Arc<Cluster>, Arc<Database>) {
     use saltydb_core::{ElementType, Op};
     let (registry, cluster) = registry(dir, 1, &["a"], "0123456789abcdef");
     let db = registry.get("P").unwrap().clone();
@@ -940,7 +942,9 @@ fn a_group_shut_down_while_it_applies_an_entry_is_started_again_only_after_it() 
 /// itself: a node that is behind answers with members from before this one
 /// was taken in, and the member, the group's leader here, shut down on
 /// them (the shard had just been placed back on it, and was placed
-/// elsewhere again).
+/// elsewhere again). For those it knows itself it is: it has the change in its
+/// log, and was sent nothing more. (Its leader changed before it was told
+/// that the change is committed: it ran on, asking the others every second.)
 #[test]
 fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     let dir = tempfile::tempdir().unwrap();
@@ -957,13 +961,13 @@ fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     assert!(known.index >= 2, "{known:?}");
 
     // Node b: its members of the group leave node a out, and are of
-    // before those a knows, then of after.
+    // before those a knows, then the very ones.
     let behind = Arc::new(AtomicBool::new(true));
-    let (told, later) = (behind.clone(), known.index + 1);
+    let told = behind.clone();
     let answering = node_b_answering(move |asked| match asked {
-        Msg::GroupVoters { .. } => {
-            let index = if told.load(Ordering::Acquire) { 0 } else { later };
-            Msg::Voters(Some((LogId { leader_id: known.leader_id, index }, vec![2, 3])))
+        Msg::GroupMembers { .. } => {
+            let index = if told.load(Ordering::Acquire) { 0 } else { known.index };
+            Msg::MembersAt(Some((LogId { leader_id: known.leader_id, index }, vec![2, 3])))
         }
         _ => Msg::Ok,
     });
@@ -971,9 +975,9 @@ fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     let mut m = cluster.membership();
     m.nodes.iter_mut().find(|n| n.name == "b").unwrap().address = address;
     m.shards[mine as usize] = vec![2];
-    assert!(!cluster.left_out_by_the_others("P", Some(mine)), "no member of the group but this node's");
+    assert_eq!(cluster.left_out_by_the_others("P", Some(mine)), None, "no member of the group but this node's");
     cluster.apply_membership(&m);
-    assert!(!cluster.left_out_by_the_others("P", Some(mine)), "left out by members of before its own");
+    assert_eq!(cluster.left_out_by_the_others("P", Some(mine)), None, "left out by members of before its own");
     // (The thread that retires it asks every second.)
     std::thread::sleep(Duration::from_millis(2500));
     assert!(cluster.is_leader(&raft) && cluster.raft("P", Some(mine)).is_some(), "shut down");
@@ -981,89 +985,6 @@ fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     behind.store(false, Ordering::Release);
     wait_for(|| cluster.raft("P", Some(mine)).is_none());
     drop(registry);
-}
-
-/// A node is added only once no member of a group counts the one removed
-/// before it, whose number it is given: a member that was behind made it
-/// vote for it, with its empty log, and led the group without what the
-/// others had committed. Waited for while that member can be asked; one
-/// that cannot be reached is not.
-#[test]
-fn a_node_is_added_once_the_one_removed_before_it_is_forgotten() {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
-    let mine = cluster.config().local_shards()[0];
-    start_group(&cluster, registry.get("P").unwrap(), Some(mine), true).unwrap();
-    // Node b: its members of the groups count node 3 still, until told.
-    let heard = Arc::new(AtomicBool::new(false));
-    let told = heard.clone();
-    let answering = node_b_answering(move |asked| match asked {
-        Msg::GroupVoters { .. } => {
-            let voters = if told.load(Ordering::Acquire) { vec![1, 2] } else { vec![1, 2, 3] };
-            Msg::Voters(Some((LogId { leader_id: crate::raft::leader(1, 2), index: 4 }, voters)))
-        }
-        _ => Msg::Ok,
-    });
-    let mut m = cluster.membership();
-    m.nodes[1].address = answering.peers.read().get("b").unwrap().address.clone();
-    cluster.apply_membership(&m);
-    std::thread::scope(|s| {
-        let waiting = s.spawn(|| cluster.forgotten(3));
-        std::thread::sleep(Duration::from_millis(700));
-        assert!(!waiting.is_finished(), "a member that counts the node removed is not waited for");
-        heard.store(true, Ordering::Release);
-        assert_eq!(waiting.join().unwrap(), None);
-    });
-    // One that does not hear of it: the node is not added.
-    heard.store(false, Ordering::Release);
-    let e = cluster.add_node("d", "127.0.0.1:3").unwrap_err().to_string();
-    assert!(e.contains("still counts node 3") && e.contains("on node b"), "{e}");
-    assert_eq!(cluster.membership().nodes.len(), 2);
-    // One that is down is passed over.
-    m.nodes[1].address = "127.0.0.1:1".into();
-    cluster.apply_membership(&m);
-    let began = Instant::now();
-    assert_eq!(cluster.forgotten(3), None);
-    assert!(began.elapsed() < Duration::from_secs(8), "waited {:?}", began.elapsed());
-    drop(registry);
-}
-
-/// A node the catalog has left out of the cluster is still let in by the
-/// others: it leads its groups until each has committed the change, and
-/// brings the nodes that take its shards over up to date first. (Refused
-/// from the moment the catalog had the change, a leader that had no
-/// connection open to such a node could not open one, and `RemoveNode`
-/// gave up with "did not catch up".) A node that was never of the cluster
-/// is refused, with the secret too.
-#[test]
-fn a_node_on_its_way_out_is_let_in_until_it_is_gone() {
-    const SECRET: &str = "a-secret-nobody-guesses";
-    let reached = Cluster::new(handshake_config("a", SECRET));
-    let let_in = |name: &str| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let reached = reached.clone();
-        let t = std::thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            admit(&mut Wire::Plain(s), &reached, Instant::now() + HANDSHAKE_DEADLINE)
-        });
-        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut from = handshake_config("b", SECRET);
-        from.node_id = name.into();
-        let introduced = introduce(&mut s, &from).is_ok();
-        assert_eq!(t.join().unwrap(), introduced);
-        introduced
-    };
-    assert!(!let_in("d"), "a node the cluster never had");
-    let without = reached.membership();
-    let mut with = without.clone();
-    with.nodes.push(MemberNode { id: 3, name: "d".into(), address: "127.0.0.1:3".into() });
-    reached.apply_membership(&with);
-    assert!(let_in("d"));
-    reached.apply_membership(&without);
-    assert!(let_in("d"), "a node on its way out is refused");
-    assert!(!let_in("e"));
 }
 
 /// A cube given up at a node that has come to lead the cube's shard and
@@ -1252,7 +1173,7 @@ fn what_a_handshake_costs() {
             let (s, _) = listener.accept().unwrap();
             s.set_nodelay(true).unwrap();
             let mut s = Wire::Plain(s);
-            assert!(admit(&mut s, &reached, Instant::now() + HANDSHAKE_DEADLINE));
+            assert!(admit(&mut s, &reached, Instant::now() + HANDSHAKE_DEADLINE).is_some());
         }
     });
     let config = handshake_config("b", SECRET);
@@ -1326,7 +1247,7 @@ fn handshake_between(reached: u32, connecting: u32) -> (bool, String, std::resul
     });
     let (admitted, log) = logged(|| {
         let (s, _) = listener.accept().unwrap();
-        admit_as(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE, reached)
+        admit_as(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE, reached).is_some()
     });
     (admitted, log, client.join().unwrap())
 }
@@ -1408,7 +1329,7 @@ fn a_node_that_tells_no_wire_version_is_refused() {
     });
     let (admitted, log) = logged(|| {
         let (s, _) = listener.accept().unwrap();
-        admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE)
+        admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE).is_some()
     });
     assert!(!admitted);
     assert!(old.join().unwrap().is_empty(), "nothing is sent to it");
@@ -1551,14 +1472,14 @@ fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
         introduce(&mut s, &config("b")).is_ok()
     });
     let (s, _) = reaching.accept().unwrap();
-    assert!(admit(&mut Wire::Plain(s), &a, Instant::now() + HANDSHAKE_DEADLINE));
+    assert!(admit(&mut Wire::Plain(s), &a, Instant::now() + HANDSHAKE_DEADLINE).is_some());
     assert!(from_b.join().unwrap());
     assert!(peer.wire.held(Instant::now()).is_none());
     assert!(a.connect(&peer).is_ok(), "node b is reached");
     assert_eq!(connections.load(Ordering::Acquire), 2);
 }
 
-const WIRE_SECRET: &str = "a-secret-nobody-guesses";
+pub(super) const WIRE_SECRET: &str = "a-secret-nobody-guesses";
 
 /// The configuration of node `node` of two, where node b listens at `b`.
 fn one_of_two(node: &str, b: std::net::SocketAddr) -> ClusterConfig {
@@ -1681,7 +1602,7 @@ fn a_connection_that_tells_no_version_does_not_take_the_line_of_a_node_of_anothe
             let _ = s.read_to_end(&mut Vec::new());
         });
         let (s, _) = listener.accept().unwrap();
-        assert!(!admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE));
+        assert!(admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE).is_none());
         knocking.join().unwrap();
         let other = std::thread::spawn(move || {
             let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
@@ -1689,7 +1610,7 @@ fn a_connection_that_tells_no_version_does_not_take_the_line_of_a_node_of_anothe
             introduce_as(&mut s, &handshake_config("b", WIRE_SECRET), WIRE_VERSION + 1)
         });
         let (s, _) = listener.accept().unwrap();
-        assert!(!admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE));
+        assert!(admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE).is_none());
         assert!(matches!(other.join().unwrap(), Err(Introduced::Version(WIRE_VERSION))));
     };
     // Something that is no node first, then a node of the next version,
@@ -1761,7 +1682,8 @@ fn a_node_of_another_wire_version_is_told_the_version_every_time() {
     let reached = std::thread::spawn(move || {
         for _ in 0..=TIMES {
             let (s, _) = listener.accept().unwrap();
-            assert!(!admit_as(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE, WIRE_VERSION + 1));
+            assert!(admit_as(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE, WIRE_VERSION + 1)
+                .is_none());
         }
     });
     // The greeting has arrived, unread, well before the answer is read.
@@ -2033,7 +1955,7 @@ fn a_handshake_reads_its_own_messages_and_no_other() {
     let addr = listener.local_addr().unwrap();
     let admitted = std::thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
-        admit(&mut Wire::Plain(s), &reached, Instant::now() + HANDSHAKE_DEADLINE)
+        admit(&mut Wire::Plain(s), &reached, Instant::now() + HANDSHAKE_DEADLINE).is_some()
     });
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -2071,7 +1993,7 @@ fn an_unexpected_message_is_named_not_written_out() {
 
 /// What node b answers every request with, once a connection has shown
 /// the secret: node a's configuration.
-fn node_b_answering(answer: impl Fn(&Msg) -> Msg + Send + Sync + 'static) -> Arc<Cluster> {
+pub(super) fn node_b_answering(answer: impl Fn(&Msg) -> Msg + Send + Sync + 'static) -> Arc<Cluster> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let b = Cluster::new(one_of_two("b", addr));
@@ -2082,7 +2004,7 @@ fn node_b_answering(answer: impl Fn(&Msg) -> Msg + Send + Sync + 'static) -> Arc
             let (b, answer) = (b.clone(), answer.clone());
             std::thread::spawn(move || {
                 let mut s = Wire::Plain(s);
-                if !admit(&mut s, &b, Instant::now() + HANDSHAKE_DEADLINE) {
+                if admit(&mut s, &b, Instant::now() + HANDSHAKE_DEADLINE).is_none() {
                     return;
                 }
                 s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

@@ -431,12 +431,28 @@ node left on another release stays out of the cluster until it runs the same one
   holds about as many as the others; each group change adds it as a learner first and makes
   it a voter once it has caught up, so quorums hold throughout. `POST /saltydb.RemoveNode
   {"Id"}`: the shards the node held get another replica first, then it leaves every group
-  (a leaving leader is still addressed, and let in by the others, until the change commits) and
-  its process can stop. A node added gets the number of one removed before it, and its logs are
-  empty: both wait (15 seconds at most) until no member of a group that can be reached counts
-  that number among its voters any more, else a member that was behind could have the new
-  node's vote and lead without what the others had committed; `AddNode` is refused (`503`)
-  while one does.
+  (a leaving leader is still addressed, and let in by the others, until every group has
+  committed the change) and its process can stop. The catalog's group is changed first where a
+  node joins, which needs the catalog, and last where one leaves, which may lead a shard's group
+  still and learns from the catalog that it leaves. Each node watches a node on its way out until
+  every member of every group has applied members without it, and answers it no more from then
+  (but for the members of its groups, by which it shuts its own members down), unless its own
+  configuration names it; a node that started meanwhile, and finds the leaving one neither in its
+  configuration nor in the catalog, refuses it, asks the others for the nodes on their way out
+  (`Leaving`), and lets it in as it tries again.
+  A node added gets the number of one removed before it, and its logs are
+  empty: both wait (about 15 seconds at most) until every member of a group that can be reached
+  has applied the entry that made the group's members what they are now, else a member that was
+  behind could have the new node's vote and lead without what the others had committed;
+  `AddNode` is refused (`503`) where one has not. A member that cannot be reached for two
+  seconds is passed over.
+  A change is recorded in the catalog first and made in each group after. One that failed
+  halfway is finished by asking for it again, and by the next `AddNode`, which brings every
+  group to what the catalog records before it begins. The catalog takes a membership only as a
+  step from the one it has (a node added above every number there, or one removed; no number
+  goes from one node to another): of two changes made at once through two nodes, the later is
+  refused and worked out again. A group's leader changes its members only to what its own catalog
+  records, one change at a time.
   A node that gave a shard up keeps a stale copy that no read is served from; its member of
   the shard's group is shut down once the group has committed the change and the catalog
   places the shard elsewhere (a follower voted out, which hears nothing from the group once
@@ -447,12 +463,14 @@ node left on another release stays out of the cluster until it runs the same one
   A follower voted out that never learns the change committed (cut off while it was made, or
   its leader moved on to the final members without telling it) learns it from the catalog,
   which every node follows: while the catalog places the shard elsewhere, the node asks the
-  members the catalog names for the group's members as they applied them (`GroupVoters`, once
+  members the catalog names for the group's members as they applied them (`GroupMembers`, once
   every few election timeouts), and shuts its member down once one of them has members that
   leave it out (members that still count it, the joint ones on the way, keep it running: its
   vote may be needed; so do members from before those the node itself knows, told by a node
-  that is behind). A shard placed back on a node whose member is still being shut down is
-  started there once that member has applied what it had begun. A removed node's member of the catalog's group is shut down the same
+  that is behind). A member its group's leader writes to is never shut down: a node added again
+  reads of its removal in the log it is brought up to date with. A shard placed back on a node
+  whose member is still being shut down is started there once that member has applied what it had
+  begun. A removed node's member of the catalog's group is shut down the same
   way once the catalog's members leave the node out (its process is meant to stop; left
   running, it called elections and its own term rose). A removed node still answering requests
   serves its catalog as it was when it left. Known limit: a node that missed a change adding a
