@@ -234,6 +234,12 @@ fn tried_depth(longest: usize, slots: usize, threads: usize) -> Option<u32> {
     (depth >= 24).then_some(depth as u32)
 }
 
+/// The kernels of one thread for a round: large totals are read together,
+/// and asked for first where the round defers them.
+fn round_kernels<'a>(tables: &'a KernelSet<'a>, defer: bool) -> Kernels<'a> {
+    Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) }
+}
+
 /// Chained slots of too few series, in even chunks, one a thread, each as
 /// far as the first cell whose chain goes further down than `chunk_depth`.
 /// Fills the slots worked out and gives those left, with the rule cells
@@ -260,7 +266,7 @@ fn chunks_of_chains<'a>(
             .chunks(per)
             .map(|chunk| {
                 crate::par::spawn(s, move || {
-                    let kernel = Kernels { slice_totals: true, most_depth, ..Kernels::deferring(tables, defer) };
+                    let kernel = Kernels { most_depth, ..round_kernels(tables, defer) };
                     let mut out = Vec::with_capacity(chunk.len());
                     for &(_, i) in chunk {
                         let v = one(&kernel, i as usize);
@@ -314,7 +320,7 @@ fn buckets_of_series<'a>(
             .map(|_| {
                 let taken = &taken;
                 crate::par::spawn(s, move || {
-                    let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+                    let kernel = round_kernels(tables, defer);
                     let mut out = Vec::new();
                     loop {
                         let b = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -432,7 +438,6 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                 None => f64::from_bits(VALUE_NONE),
             }
         };
-        let kernels = || Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
         // (Given up at a leaf: the next is worked out all the same.)
         let each = |kernel: &Kernels<'a>, i: usize| {
             let v = one(kernel, i);
@@ -442,7 +447,7 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
             v
         };
         let part = |from: usize, slots: &mut [f64]| {
-            let kernel = kernels();
+            let kernel = round_kernels(tables, defer);
             for (n, slot) in slots.iter_mut().enumerate() {
                 if slot.to_bits() == VALUE_UNSET {
                     *slot = each(&kernel, from + n);
@@ -472,9 +477,9 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
                     for (from, len) in even_ranges(rest.len(), threads) {
                         let (chunk, after) = rest.split_at_mut(len);
                         rest = after;
-                        let (each, kernels) = (&each, &kernels);
+                        let each = &each;
                         workers.push(crate::par::spawn(s, move || {
-                            let kernel = kernels();
+                            let kernel = round_kernels(tables, defer);
                             let mut chained = Vec::new();
                             for (n, slot) in chunk.iter_mut().enumerate() {
                                 if slot.to_bits() == VALUE_UNSET {

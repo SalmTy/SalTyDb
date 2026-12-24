@@ -1628,6 +1628,28 @@ fn a_cycle_in_every_series_is_not_gone_round_from_every_leaf() {
     }
 }
 
+/// A total over a chained measure and one that no chain holds, where one
+/// cell of the latter reads itself: the threads that work out the leaves
+/// no chain holds, beside the split by series, go on past it with the
+/// leaves after it. (One that gave up there would leave the rest of its
+/// part to be read one by one.)
+#[test]
+fn a_cycle_beside_the_chains_leaves_the_leaves_after_it_to_the_kernels() {
+    let _one = serial();
+    let _held = small();
+    let b = full(&IPM, 40, 300);
+    b.lab.write("Bal", &[(b.leaf(5, 5, "Side"), 1.0)]);
+    b.lab.rollup("Measure", "Either", &[("Closing".into(), 1.0), ("Second".into(), 1.0)]);
+    let rules = format!("{}['Second'] = N: IF(['Side'] > 0, ['Second'], ['Flow'] * 2);\n", b.classic(1, ""));
+    let twice = (0..300).map(|p| 2.0 * quarter(7, p)).sum::<f64>();
+    let cells = [b.total("Either"), b.cell("i7", "All Period", "Either")];
+    let want = [f64::NAN, b.closings(1)[7].iter().sum::<f64>() + twice];
+    for (threads, s) in b.lab.together_on(&[1, 3, 12], "Bal", &rules, &cells, &want, "a cycle beside the chains") {
+        assert!(threads == 1 || s.kernel_series_splits > 0, "{threads} threads: {:?}", way(&s));
+        assert!(s.reads <= 8, "{threads} threads: {} cells read one by one", s.reads);
+    }
+}
+
 /// A cycle through another cube: the closing adds a cell of a second cube
 /// where a rate is stored, and that cell is the closing itself.
 #[test]

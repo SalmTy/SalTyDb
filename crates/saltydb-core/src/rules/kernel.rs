@@ -1857,8 +1857,6 @@ impl<'a> Kernel<'a> {
         Some(v)
     }
 
-    /// The first of the named positions whose element has children at the
-    /// cell, with them (`ConsolidateChildren`).
     /// What a statement gives a cell, as in the general evaluation: a
     /// value, or `STET` or `CONTINUE` as its result (or as the branch an
     /// `IF` takes).
