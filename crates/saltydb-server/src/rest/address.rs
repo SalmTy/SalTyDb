@@ -14,6 +14,13 @@ pub(super) fn answers_with_json(path: &str) -> bool {
     !["$metadata", "$count", "$value", "content"].contains(&last.as_str())
 }
 
+/// Whether an address names a document's own content, which is given
+/// whatever kind of content `Accept` asks for.
+pub(super) fn document_content(path: &str) -> bool {
+    let path = path.trim_matches('/').to_ascii_lowercase();
+    path.starts_with("contents") && path.ends_with("/content")
+}
+
 /// Whether the address of something to delete names, in the model as it is
 /// now, what is not there: such a request is answered at once, whatever it
 /// prefers, as on the reference server. Only what is found by its name is

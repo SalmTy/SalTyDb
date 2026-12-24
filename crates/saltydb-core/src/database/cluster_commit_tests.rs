@@ -2028,3 +2028,21 @@ fn a_shard_write_is_logged_alike_alone_and_shared() {
     assert!(shared.0.is_err(), "{shared:?}");
     assert_eq!(alone.1, shared.1, "both logged empty");
 }
+
+/// On a cluster the leader of the catalog refuses, before it proposes it,
+/// a change that takes a built-in group or the configured administrator
+/// out as an element, by itself and in a transaction.
+#[test]
+fn the_administrators_stay_on_a_cluster() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let user = Op::CreateUser { name: "Admin".into(), friendly_name: None, password_hash: None, enabled: true };
+    db.execute(vec![user, Op::CreateGroup { name: "Crew".into() }]).unwrap();
+    for (d, e) in [(crate::security::GROUPS, "ADMIN"), (crate::security::CLIENTS, "Admin")] {
+        let alone = db.execute(vec![delete(d, e)]).unwrap_err().to_string();
+        let in_one = db.begin().execute(vec![delete(d, e)]).unwrap_err().to_string();
+        assert!(alone.contains("cannot be deleted") && in_one.contains("cannot be deleted"), "{alone}; {in_one}");
+        assert!(db.model().dimension(d).unwrap().lookup_default(e).is_some());
+    }
+    db.execute(vec![delete(crate::security::GROUPS, "Crew")]).unwrap();
+}

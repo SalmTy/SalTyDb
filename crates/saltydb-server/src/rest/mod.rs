@@ -61,6 +61,9 @@ pub enum Body {
     Stream(Arc<dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync>),
 }
 
+/// The `Content-Type` of JSON without metadata (`odata.metadata=none`).
+pub(crate) const PLAIN_JSON: &str = "application/json; odata.metadata=none; odata.streaming=true; charset=utf-8";
+
 impl Body {
     /// The `Content-Type` a body is sent with in a reply of `status` (as the
     /// reference server sends it).
@@ -941,6 +944,17 @@ pub struct Conditions {
 }
 
 impl Conditions {
+    /// Refuses a request whose `Accept` leaves out what would answer it,
+    /// before it does anything, as on the reference server. `json`: it is
+    /// answered with JSON or with nothing, and does not ask for a format of
+    /// its own (`$format`).
+    pub fn accept(&self, json: bool) -> R<()> {
+        match self.unacceptable || (json && self.no_json) {
+            true => Err(bad_request("The content asked for in 'Accept' is not given.")),
+            false => Ok(()),
+        }
+    }
+
     /// Whether the `Accept` values given leave out JSON (none given: any
     /// content is taken).
     pub fn no_json<'a>(accept: impl Iterator<Item = &'a str>) -> bool {
@@ -1612,10 +1626,7 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
     if metadata_none {
         if reply.status < 400 && matches!(reply.body, Body::Json(_) | Body::Stream(_)) {
             reply.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Type"));
-            reply.headers.push((
-                "Content-Type",
-                "application/json; odata.metadata=none; odata.streaming=true; charset=utf-8".into(),
-            ));
+            reply.headers.push(("Content-Type", PLAIN_JSON.into()));
         }
         match &mut reply.body {
             Body::Json(v) => strip_etags(v),
@@ -1701,12 +1712,8 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
     if inner.starts_with('/') || inner.contains("//") || (inner.ends_with('/') && inner.len() > 1) {
         return Err(bad_request(format!("The path '{}' is not valid.", req.path)));
     }
-    // (Content the service does not give, as on the reference server; a
-    // document's own content excepted.)
-    let document = req.path.trim_start_matches('/').to_ascii_lowercase().starts_with("contents");
-    let not_json = req.conditions.no_json && !params.contains_key("$format") && address::answers_with_json(req.path);
-    if !document && (req.conditions.unacceptable || not_json) {
-        return Err(bad_request("The content asked for in 'Accept' is not given."));
+    if !address::document_content(req.path) {
+        req.conditions.accept(!params.contains_key("$format") && address::answers_with_json(req.path))?;
     }
     let mut path = req.path.trim_matches('/').to_string();
     if path.is_empty() {

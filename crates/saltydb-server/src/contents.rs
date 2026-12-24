@@ -194,7 +194,11 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     if path.exists() {
                         return Err(Reply::error(400, "278", format!("'{id}' already exists.")));
                     }
-                    std::fs::write(&path, b"").map_err(|e| Reply::error(500, "500", e.to_string()))?;
+                    // (The folder is made with the first document, as the
+                    // file functions of a process make it.)
+                    std::fs::create_dir_all(database.config().file_directory())
+                        .and_then(|()| std::fs::write(&path, b""))
+                        .map_err(|e| Reply::error(500, "500", e.to_string()))?;
                     let meta = std::fs::metadata(&path).map_err(|e| Reply::error(500, "500", e.to_string()))?;
                     let mut out = document_json(id, &meta);
                     crate::rest::prepend_context(&mut out, format!("{ctx}/$entity"));

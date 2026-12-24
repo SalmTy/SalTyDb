@@ -1056,3 +1056,78 @@ fn an_element_at_none_is_read_and_written_by_no_route() {
     let kept = cells(&s, "Admin", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[c]} ON 1 FROM [C]").unwrap();
     assert_eq!(kept, [("c".to_string(), json!(7), PLAIN)]);
 }
+
+/// The built-in groups and the configured administrator stay as elements
+/// too: `DELETE Groups` refused a built-in group, but its element was
+/// deleted from `}Groups` over REST and by every function of a process
+/// that deletes elements, and with the administrator's element gone from
+/// `}Clients` nobody signed in any more, after a restart either.
+#[test]
+fn the_administrators_are_not_deleted_as_elements() {
+    let s = served(true);
+    let elements = |d: &str| {
+        names(
+            &s.by("Admin", "GET", &format!("Dimensions('{d}')/Hierarchies('{d}')/Elements?$select=Name"), Value::Null)
+                .body,
+        )
+    };
+    let (groups, clients) = (elements("}Groups"), elements("}Clients"));
+    assert!(["ADMIN", "DataAdmin", "SecurityAdmin", "OperationsAdmin"].iter().all(|g| groups.contains(&g.to_string())));
+    for (d, e) in
+        [("}Groups", "ADMIN"), ("}Groups", "Data Admin"), ("}Groups", "OperationsAdmin"), ("}Clients", "ad min")]
+    {
+        let a = s.by("Admin", "DELETE", &format!("Dimensions('{d}')/Hierarchies('{d}')/Elements('{e}')"), Value::Null);
+        assert_eq!(a.status, 400, "{e}: {}", a.text);
+        assert!(a.text.contains("cannot be deleted"), "{}", a.text);
+    }
+    // The hierarchy replaced by one without them.
+    for d in ["}Groups", "}Clients"] {
+        let a = s.by("Admin", "PATCH", &format!("Dimensions('{d}')/Hierarchies('{d}')"), hierarchy(d, "zed:S", ""));
+        assert_eq!(a.status, 400, "{d}: {}", a.text);
+    }
+    for code in [
+        "DimensionElementDelete('}Groups', 'ADMIN');",
+        "DimensionElementDeleteDirect('}Groups', 'SecurityAdmin');",
+        "HierarchyElementDelete('}Clients', '}Clients', 'Admin');",
+        "DimensionDeleteAllElements('}Groups');",
+        "HierarchyDeleteAllElements('}Clients', '}Clients');",
+        // (The administrator last of those listed.)
+        "SubsetCreate('}Clients', 'some'); SubsetElementInsert('}Clients', 'some', 'u2', 0);
+         SubsetElementInsert('}Clients', 'some', 'Admin', 0); DimensionDeleteElements('}Clients', 'some');",
+    ] {
+        let run = s.by(
+            "Admin",
+            "POST",
+            "ExecuteProcessWithReturn",
+            json!({ "Process": { "PrologProcedure": code, "HasSecurityAccess": true } }),
+        );
+        assert_eq!(run.body["ProcessExecuteStatusCode"], json!("HasMinorErrors"), "{code} {}", run.text);
+        // (Of several to delete none was.)
+        assert_eq!((elements("}Groups"), elements("}Clients")), (groups.clone(), clients.clone()), "{code}");
+    }
+    // The dimension deleted whole, once no cube is over it.
+    for c in names(&s.by("Admin", "GET", "Cubes?$select=Name", Value::Null).body) {
+        let a = s.by("Admin", "DELETE", &format!("Cubes('{c}')"), Value::Null);
+        assert_eq!(a.status, 204, "{c}: {}", a.text);
+    }
+    for d in ["}Groups", "}Clients"] {
+        let a = s.by("Admin", "DELETE", &format!("Dimensions('{d}')"), Value::Null);
+        assert!(a.status == 400 && a.text.contains("cannot be deleted"), "{d}: {} {}", a.status, a.text);
+        let code = format!("DimensionDestroy('{d}');");
+        let run = s.by(
+            "Admin",
+            "POST",
+            "ExecuteProcessWithReturn",
+            json!({ "Process": { "PrologProcedure": code, "HasSecurityAccess": true } }),
+        );
+        assert_eq!(run.body["ProcessExecuteStatusCode"], json!("Aborted"), "{code} {}", run.text);
+    }
+    assert_eq!((elements("}Groups"), elements("}Clients")), (groups, clients));
+    assert_eq!(s.by("Admin", "GET", "ActiveUser", Value::Null).status, 200);
+    // Another group and another user are deleted as before.
+    for (d, e) in [("}Groups", "G2"), ("}Clients", "u2")] {
+        let a = s.by("Admin", "DELETE", &format!("Dimensions('{d}')/Hierarchies('{d}')/Elements('{e}')"), Value::Null);
+        assert_eq!(a.status, 204, "{e}: {}", a.text);
+        assert!(!elements(d).contains(&e.to_string()));
+    }
+}
