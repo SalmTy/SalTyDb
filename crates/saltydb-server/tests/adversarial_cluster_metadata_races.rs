@@ -394,7 +394,9 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
 
 #[track_caller]
 fn caught_up(nodes: &[&Node]) {
-    wait_until("the catalog on every node", || nodes.iter().all(|x| x.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("the catalog on every node", || {
+        nodes.iter().all(|x| x.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
 }
 
 fn num(v: &Value) -> f64 {

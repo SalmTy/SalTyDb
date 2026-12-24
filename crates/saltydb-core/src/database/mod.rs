@@ -800,7 +800,7 @@ impl Database {
             shutdown: AtomicBool::new(false),
             remote: RwLock::new(None),
             catalog_signal: (Mutex::new(()), Condvar::new()),
-            visible: AtomicU64::new(0),
+            visible: AtomicU64::new(last_lsn),
             named_locks: (Mutex::new(HashMap::new()), Condvar::new()),
             waits,
             broken: std::sync::OnceLock::new(),
@@ -929,13 +929,15 @@ impl Database {
         self.wal.syncs() + self.shards.all_logs().iter().map(|(_, l)| l.syncs()).sum::<u64>()
     }
 
-    /// LSN of the last catalog record.
+    /// LSN of the last catalog record logged. What it changed may not be in
+    /// the model yet: see [`Self::visible_catalog`].
     pub fn last_lsn(&self) -> u64 {
         self.wal.last_lsn()
     }
 
     /// The catalog record whose changes a reader sees, at least: the last
-    /// one is logged a moment before its model is published.
+    /// one is logged a moment before its model is published. On a cluster's
+    /// node, what to wait for before the model is read.
     pub fn visible_catalog(&self) -> u64 {
         self.visible.load(Ordering::Acquire)
     }
@@ -1928,7 +1930,11 @@ impl Database {
         if cells.is_empty() {
             return Ok(lsn);
         }
-        let (catalog_at, model) = (self.last_lsn(), self.model());
+        // (The position the model shows, not the last logged: with a record
+        // logged and its model not published yet, the catalog counted as
+        // caught up already where the cells were refused, and the run failed
+        // whole.)
+        let (catalog_at, model) = (self.visible_catalog(), self.model());
         for (_, group) in Self::cells_on(staged, &model, &cells) {
             let cubes: Vec<NameKey> =
                 group.iter().filter_map(|o| o.cell_writes().map(|(c, _)| NameKey::new(c))).collect();
@@ -1944,7 +1950,7 @@ impl Database {
                     if let Some(remote) = self.remote.read().clone() {
                         remote.follow_catalog(self.name());
                     }
-                    if self.last_lsn() <= catalog_at {
+                    if self.visible_catalog() <= catalog_at {
                         return Err(e);
                     }
                     let refused: Vec<Op> = cells

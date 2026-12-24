@@ -726,7 +726,7 @@ impl Fleet {
                     let named: Vec<&Value> = seen.iter().map(|s| &s[g]).filter(|l| l.is_string()).collect();
                     !named.is_empty() && named.windows(2).all(|w| w[0] == w[1])
                 })
-                && up.windows(2).all(|w| w[0].db().last_lsn() == w[1].db().last_lsn())
+                && up.windows(2).all(|w| w[0].db().visible_catalog() == w[1].db().visible_catalog())
         });
     }
 
@@ -2084,7 +2084,7 @@ fn report(fleet: &Fleet) -> String {
             out,
             "node {}: catalog {}, shards {:?}, prepared {}",
             IDS[n.me],
-            db.last_lsn(),
+            db.visible_catalog(),
             (0..fleet.configured as u32).map(|s| db.applied_lsn(Some(s))).collect::<Vec<_>>(),
             db.prepared_transactions()
         );

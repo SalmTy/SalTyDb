@@ -200,7 +200,7 @@ impl Node {
             s < 300,
             "{method} {path} on {}: {s} {v} (catalog LSN {}, cubes {:?})",
             self.http,
-            self.db().last_lsn(),
+            self.db().visible_catalog(),
             self.db().model().cubes().map(|c| c.name().to_string()).filter(|n| !n.starts_with('}')).collect::<Vec<_>>()
         );
         v
@@ -534,7 +534,7 @@ fn peer_catches_up_after_restart() {
         a.ok("POST", "/Cubes", cube(name));
     }
     b.ok("POST", concat!("/Cubes('C1')/", schema_alias!(), ".Update"), update("North", 5.0));
-    wait_until("replication", || c.db().last_lsn() == a.db().last_lsn());
+    wait_until("replication", || c.db().visible_catalog() == a.db().visible_catalog());
     c.stop();
 
     // While c is down the catalog and every shard (2 of 3 voters each) keep
@@ -551,16 +551,18 @@ fn peer_catches_up_after_restart() {
     // second can trail the first.)
     // (A failure says how far each side had got: it came and went under load.)
     let shards = |n: &Node| n.db().shard_info().iter().map(|i| (i.id, i.last_lsn)).collect::<Vec<_>>();
-    wait_for("catch-up", || match c.db().last_lsn() == a.db().last_lsn() && c.db().model().dimension("Year").is_ok() {
-        true => Ok(()),
-        false => Err(format!(
-            "catalog LSN {} on c, {} on a; c has Year: {}; shards (id, LSN) on c {:?}, on a {:?}",
-            c.db().last_lsn(),
-            a.db().last_lsn(),
-            c.db().model().dimension("Year").is_ok(),
-            shards(&c),
-            shards(&a)
-        )),
+    wait_for("catch-up", || {
+        match c.db().visible_catalog() == a.db().visible_catalog() && c.db().model().dimension("Year").is_ok() {
+            true => Ok(()),
+            false => Err(format!(
+                "catalog LSN {} on c, {} on a; c has Year: {}; shards (id, LSN) on c {:?}, on a {:?}",
+                c.db().visible_catalog(),
+                a.db().visible_catalog(),
+                c.db().model().dimension("Year").is_ok(),
+                shards(&c),
+                shards(&a)
+            )),
+        }
     });
     // The writes it received name who made them, as where they were made
     // (security R2). (A shard's come after the catalog's: waited for too.)
@@ -602,7 +604,9 @@ fn replicas_serve_reads_after_the_writes_they_saw() {
     nodes[0].ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
     nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     nodes[0].ok("POST", "/Cubes", cube("C0"));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     // The bootstrap node leads the shard: the other two are replicas. A
     // write through a replica, then a read through it right away, sees the
     // write (the replica waits for its copy to apply what it forwarded).
@@ -634,7 +638,9 @@ fn a_copy_is_not_read_behind_what_the_leader_answered() {
     for c in ["C0", "C1"] {
         nodes[0].ok("POST", "/Cubes", cube(c));
     }
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let model = nodes[0].db().model();
     let shard = |c: &str| model.cube(c).unwrap().shard();
     assert_ne!(shard("C0"), shard("C1"));
@@ -710,7 +716,7 @@ fn single_cells_of_rules_read_from_other_nodes() {
     a.ok("POST", "/Cubes", cube("C1"));
     a.ok("PATCH", "/Cubes('C1')", json!({ "Rules": "['South'] = N: DB('C0', 'North', !Measure) * 2;" }));
     a.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 21.0));
-    wait_until("catalog replication", || a.db().last_lsn() == b.db().last_lsn());
+    wait_until("catalog replication", || a.db().visible_catalog() == b.db().visible_catalog());
     for n in [&b, &a] {
         for (element, want) in [("South", 42.0), ("Total", 42.0)] {
             let (db, m) = (n.db(), n.db().model());
@@ -739,7 +745,9 @@ fn increments_from_every_node_all_land() {
         "/Processes",
         json!({ "Name": "Bump", "PrologProcedure": "CellIncrementN(1, 'C0', 'North', 'Sales');" }),
     );
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     // Processes incrementing one cell run on every node at once: the
     // increments are added where the writes land, so none is lost to a
     // stale read on a replica.
@@ -787,7 +795,9 @@ fn read_modify_writes_from_every_node_are_serialized() {
     // A lock that is not a cube's serializes the processes of one node.
     nodes[0].ok("POST", "/Processes", json!({ "Name": "AddSouth", "PrologProcedure":
         "Synchronized('south-total'); v = CellGetN('C0', 'South', 'Sales'); CellPutN(v + 1, 'C0', 'South', 'Sales');" }));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let per_node = 30;
     std::thread::scope(|s| {
         for n in &nodes {
@@ -859,7 +869,9 @@ fn rebalancing_spreads_cubes_over_shards() {
     }
     nodes[0].ok("POST", "/Cubes", cube("Rule6"));
     nodes[0].ok("PATCH", "/Cubes('Rule6')", json!({ "Rules": "['Sales'] = N: DB('Big6', !Region, !Measure) * 3;\n" }));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     // Pile everything onto shard 0 first.
     for (c, _) in sizes {
         nodes[0].ok("POST", &format!("/Cubes('{c}')/saltydb.MoveToShard"), json!({ "Shard": 0 }));
@@ -925,7 +937,9 @@ fn nodes_join_and_leave() {
         nodes[0].ok("POST", "/Cubes", cube(c));
         nodes[0].ok("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("North", 10.0));
     }
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let q =
         |c: &str| format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{c}] WHERE ([Measure].[Measure].[Sales])");
 
@@ -1006,7 +1020,9 @@ fn a_removed_node_shuts_its_member_of_the_catalog_down() {
     let cl = Cluster::new(3, 2);
     let nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir.path())).collect();
     nodes[0].ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let catalog_term = |n: &Node| n.ok("POST", "/saltydb.ClusterStatus", json!({}))["Groups"][0]["Term"].clone();
     assert_ne!(catalog_term(&nodes[2]), json!(0));
     let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "c" })));
@@ -1041,7 +1057,9 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     for c in ["C0", "C1", "C2", "C3", "C4", "C5"] {
         nodes[0].ok("POST", "/Cubes", cube(c));
     }
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let status = |n: &Node| n.ok("POST", "/saltydb.ClusterStatus", json!({}));
     let shard_of = |n: &Node, s: u32| -> Value {
         status(n)["Groups"].as_array().unwrap().iter().find(|g| g["Shard"] == json!(s)).cloned().unwrap_or(Value::Null)
@@ -1282,7 +1300,9 @@ fn rules_prefetch_cells_of_other_nodes() {
         .map(|(i, r)| json!({ "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('{r}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"], "Value": i + 1 }))
         .collect();
     nodes[0].ok("POST", concat!("/Cubes('Source')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let q = "SELECT {[Region].[Region].Members} ON 0 FROM [Derived] WHERE ([Measure].[Measure].[Sales])";
     let want: Vec<Value> = std::iter::once(json!(200 * 201)).chain((0..200).map(|i| json!((i + 1) * 2))).collect();
     let mut remote = 0;
@@ -1362,7 +1382,9 @@ fn totals_over_cubes_led_by_other_nodes() {
         concat!("/Cubes('Feedstock')/", schema_alias!(), ".UpdateCells"),
         json!({ "Updates": updates }),
     );
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     // On different shards, whichever each was made on.
     let source = nodes[0].db().model().cube("Feedstock").unwrap().shard();
     if nodes[0].db().model().cube("Tally").unwrap().shard() == source {
@@ -1477,7 +1499,9 @@ fn cubes_move_between_shards() {
         .collect();
     updates.push(json!({ "Tuple@odata.bind": tuple("R7", "Note"), "Value": "seven" }));
     nodes[0].ok("POST", concat!("/Cubes('Mover')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let from = nodes[0].db().model().cube("Mover").unwrap().shard();
     let to = (from + 1) % 3;
     let q = "SELECT {[Region].[Region].[Total], [Region].[Region].[R7]} ON 0, {[Measure].[Measure].[Sales], [Measure].[Measure].[Double], [Measure].[Measure].[Note]} ON 1 FROM [Mover]";
@@ -1552,9 +1576,11 @@ fn leader_failover_keeps_the_cluster_writable() {
     nodes[0].ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
     nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     nodes[0].ok("POST", "/Cubes", cube("C0"));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     nodes[1].ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 4.0));
-    wait_until("replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("replication", || nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog()));
     // Every node keeps every shard (3 replicas).
     let shard = nodes[0].db().model().cube("C0").unwrap().shard();
     let stored = |n: &Node| n.db().model().cube("C0").unwrap().stored_cells().0;
@@ -1576,7 +1602,7 @@ fn leader_failover_keeps_the_cluster_writable() {
 
     // The old leader rejoins as a follower and catches up.
     let a = cl.start(0, dir.path());
-    wait_until("rejoin", || a.db().last_lsn() == nodes[0].db().last_lsn() && stored(&a) == 2);
+    wait_until("rejoin", || a.db().visible_catalog() == nodes[0].db().visible_catalog() && stored(&a) == 2);
     assert_eq!(a.mdx(q), vec![json!(10)]);
     let _ = shard;
     a.stop();
@@ -1610,8 +1636,8 @@ fn concurrent_writes_with_every_write_synced() {
     // log positions at one moment did not mean that on a slow runner.)
     wait_until("replication", || {
         [&a, &b, &c].iter().all(|n| (0..3).all(|i| n.db().model().cube(&format!("C{i}")).is_ok()))
-            && c.db().last_lsn() == a.db().last_lsn()
-            && b.db().last_lsn() == a.db().last_lsn()
+            && c.db().visible_catalog() == a.db().visible_catalog()
+            && b.db().visible_catalog() == a.db().visible_catalog()
     });
     // Six writers, two per node; each owns one region of one cube and
     // writes rising values to it, with model changes in between.
@@ -1635,9 +1661,9 @@ fn concurrent_writes_with_every_write_synced() {
     });
     let stored = |n: &Node, cube: &str| n.db().model().cube(cube).unwrap().stored_cells().0;
     wait_until("replication", || {
-        [&b, &c]
-            .iter()
-            .all(|n| n.db().last_lsn() == a.db().last_lsn() && (0..3).all(|i| stored(n, &format!("C{i}")) == 2))
+        [&b, &c].iter().all(|n| {
+            n.db().visible_catalog() == a.db().visible_catalog() && (0..3).all(|i| stored(n, &format!("C{i}")) == 2)
+        })
     });
     let read = |n: &Node, cube: &str| {
         n.mdx(&format!("SELECT {{[Region].[Region].Members}} ON 0 FROM [{cube}] WHERE ([Measure].[Measure].[Sales])"))
@@ -1668,7 +1694,7 @@ fn concurrent_writes_with_every_write_synced() {
     // nothing of the last value written to a cell, which the node may
     // still be taking from the shard's log.)
     wait_until("recovery", || {
-        b.db().last_lsn() == a.db().last_lsn()
+        b.db().visible_catalog() == a.db().visible_catalog()
             && before.iter().enumerate().all(|(i, cells)| read(&b, &format!("C{i}")) == *cells)
     });
     b.ok("POST", concat!("/Cubes('C1')/", schema_alias!(), ".Update"), update("North", 7.0));
@@ -1731,7 +1757,9 @@ fn snapshots_follow_the_size_of_the_log() {
     for i in 0..12 {
         a.ok("POST", "/Dimensions", dim(&format!("Small{i}"), &["x"]));
     }
-    wait_until("replication", || c.db().last_lsn() == a.db().last_lsn() && b.db().last_lsn() == a.db().last_lsn());
+    wait_until("replication", || {
+        c.db().visible_catalog() == a.db().visible_catalog() && b.db().visible_catalog() == a.db().visible_catalog()
+    });
     std::thread::sleep(Duration::from_millis(2500));
     assert!(!snapshot("a") && !snapshot("b") && !snapshot("c"), "a snapshot after a few small entries");
     // More than a megabyte of entries.
@@ -1742,7 +1770,7 @@ fn snapshots_follow_the_size_of_the_log() {
     }
     wait_until("snapshots", || snapshot("a") && snapshot("b") && snapshot("c"));
     a.ok("POST", "/Dimensions", dim("After", &["x"]));
-    wait_until("replication", || c.db().last_lsn() == a.db().last_lsn());
+    wait_until("replication", || c.db().visible_catalog() == a.db().visible_catalog());
     assert!(c.db().model().dimension("After").is_ok());
     for n in [a, b, c] {
         n.stop();
@@ -1761,7 +1789,7 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     a.ok("POST", "/Dimensions", dim("Region", &["North", "South", "East", "West"]));
     a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     a.ok("POST", "/Cubes", cube("C0"));
-    wait_until("replication", || c.db().last_lsn() == a.db().last_lsn());
+    wait_until("replication", || c.db().visible_catalog() == a.db().visible_catalog());
     c.stop();
 
     // Enough entries for several snapshots; the log behind them is purged.
@@ -1786,7 +1814,7 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     // (What the snapshot holds, not only the same log position: on a busy
     // machine the position was reached before the model was installed.)
     wait_until("snapshot catch-up", || {
-        c.db().last_lsn() == a.db().last_lsn()
+        c.db().visible_catalog() == a.db().visible_catalog()
             && c.db().model().dimension("D11").is_ok()
             && c.db().model().cube("C1").is_ok()
     });
@@ -1807,7 +1835,9 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     a.stop();
     let a = cl.start(0, dir.path());
     let c = cl.start(2, dir.path());
-    wait_until("recovery", || c.db().last_lsn() == b.db().last_lsn() && a.db().last_lsn() == b.db().last_lsn());
+    wait_until("recovery", || {
+        c.db().visible_catalog() == b.db().visible_catalog() && a.db().visible_catalog() == b.db().visible_catalog()
+    });
     assert_eq!(stored(&c), 4);
     assert!(c.db().model().dimension("D11").is_ok());
     b.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 100.0));
@@ -1835,7 +1865,9 @@ fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
     nodes[0].ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
     nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     nodes[0].ok("POST", "/Cubes", cube("C0"));
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let shard = nodes[0].db().model().cube("C0").unwrap().shard();
     let status = |n: &Node| n.ok("POST", "/saltydb.ClusterStatus", json!({}));
     let led_here = |n: &Node| {
@@ -1960,8 +1992,8 @@ fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
         if shard != to || cells != [10.0, 0.0, 3.0, 4.0] || c.db().model().dimension("D11").is_err() {
             return Err(format!(
                 "shard {shard} (moved to {to}), cells {cells:?}, catalog LSN {} of {}",
-                c.db().last_lsn(),
-                a.db().last_lsn()
+                c.db().visible_catalog(),
+                a.db().visible_catalog()
             ));
         }
         Ok(())
@@ -1998,7 +2030,7 @@ fn lagging_replica_receives_the_runs_of_a_shard() {
     a.ok("POST", "/Cubes", cube("Grid300"));
     a.ok("POST", "/Processes", json!({ "Name": "FillGrid", "PrologProcedure":
         "i = 1;\nWHILE(i <= 300);\n j = 1;\n WHILE(j <= 300);\n  CellPutN(i * 1000 + j, 'Grid300', 'R' | NumberToString(i), 'M' | NumberToString(j));\n  j = j + 1;\n END;\n i = i + 1;\nEND;" }));
-    wait_until("replication", || c.db().last_lsn() == a.db().last_lsn());
+    wait_until("replication", || c.db().visible_catalog() == a.db().visible_catalog());
     c.stop();
 
     // 90,000 cells in one transaction (a sorted run on the nodes that
@@ -2096,12 +2128,12 @@ fn large_commands_commit_as_several_entries() {
     let regions: Vec<String> = (1..=20_000).map(|i| format!("R{i}")).collect();
     // (A small change first: the nodes have settled on their leaders.)
     nodes[0].ok("POST", "/Dimensions", dim("Measure", &["M1", "M2", "M3", "M4", "M5"]));
-    wait_until("replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("replication", || nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog()));
     nodes[0].ok("POST", "/Dimensions", dim("Region", &regions.iter().map(String::as_str).collect::<Vec<_>>()));
     nodes[0].ok("POST", "/Cubes", cube("Rows20k"));
     nodes[0].ok("POST", "/Processes", json!({ "Name": "FillGrid", "PrologProcedure":
         "i = 1;\nWHILE(i <= 20000);\n j = 1;\n WHILE(j <= 5);\n  CellPutN(i * 10 + j, 'Rows20k', 'R' | NumberToString(i), 'M' | NumberToString(j));\n  j = j + 1;\n END;\n i = i + 1;\nEND;" }));
-    wait_until("replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("replication", || nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog()));
     for n in &nodes {
         assert!(n.db().model().dimension("Region").unwrap().id_capacity() > 20_000);
     }
@@ -2142,7 +2174,7 @@ fn large_commands_commit_as_several_entries() {
     let mut nodes = nodes;
     nodes.remove(2).stop();
     let c = cl.start(2, dir.path());
-    wait_until("recovery", || stored(&c) == 100_000 && c.db().last_lsn() == nodes[0].db().last_lsn());
+    wait_until("recovery", || stored(&c) == 100_000 && c.db().visible_catalog() == nodes[0].db().visible_catalog());
     assert_eq!(c.mdx(q), want);
     c.stop();
     for n in nodes {

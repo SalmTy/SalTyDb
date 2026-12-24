@@ -4,6 +4,15 @@
 use super::*;
 use crate::name::names_equal;
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by the next catalog entry this thread applies, once it is
+    /// logged and before its model is published (tests: what another
+    /// thread sees in that moment).
+    pub(super) static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Database {
     /// Applies committed catalog-group entry `lsn` (catalog LSN = log index).
     /// Deterministic on every node: a transaction that fails is recorded as
@@ -63,6 +72,10 @@ impl Database {
         let outcome = match staged {
             Ok(()) => {
                 self.wal.append_record(&LogRecord::new(lsn, timestamp_us, logged, 0))?;
+                #[cfg(test)]
+                if let Some(meanwhile) = BEFORE_PUBLISH.with(|h| h.borrow_mut().take()) {
+                    meanwhile(self);
+                }
                 model.generation = self.model().generation + 1;
                 Effect::apply_all(effects, ts, &self.shards);
                 let membership = ops.iter().rev().find_map(|o| match o {
@@ -79,6 +92,8 @@ impl Database {
             }
             Err(e) => {
                 self.wal.append_record(&LogRecord::new(lsn, timestamp_us, Vec::new(), 0))?;
+                // (Nothing to publish: the model shows the record as it is.)
+                self.visible.store(lsn, Ordering::Release);
                 Err(e)
             }
         };
@@ -112,6 +127,7 @@ impl Database {
             0,
         ))?;
         if let Some(e) = refused {
+            self.visible.store(lsn, Ordering::Release);
             return Ok(Err(e));
         }
         // Every sandbox written is held until all are written, as on one
@@ -128,6 +144,7 @@ impl Database {
         }
         drop(writers);
         self.sandbox_writes.fetch_add(1, Ordering::AcqRel);
+        self.visible.store(lsn, Ordering::Release);
         Ok(Ok(lsn))
     }
 

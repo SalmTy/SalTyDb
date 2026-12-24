@@ -135,7 +135,7 @@ impl Cluster {
     fn settle(&self) {
         retry("catalog replication", || {
             for db in [E, W] {
-                let lsn = |i: usize| self.nodes[i].registry.get(db).unwrap().last_lsn();
+                let lsn = |i: usize| self.nodes[i].registry.get(db).unwrap().visible_catalog();
                 if lsn(0) != lsn(1) {
                     return Err(format!("{db}: {} and {}", lsn(0), lsn(1)));
                 }

@@ -165,7 +165,7 @@ fn what_a_read_and_a_move_across_nodes_cost() {
     let update_cells = concat!("/Cubes('Source')/", schema_alias!(), ".UpdateCells");
     nodes[0].ok("POST", update_cells, json!({ "Updates": updates }));
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()) {
+    while !nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog()) {
         assert!(Instant::now() < deadline, "the catalog on every node");
         std::thread::sleep(Duration::from_millis(25));
     }

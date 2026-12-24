@@ -721,6 +721,115 @@ fn a_run_on_a_node_behind_the_catalog_drops_the_cells_another_node_changed() {
     assert_eq!(units(&db, "North"), 0.0, "the cell of the leaf made a consolidation was written");
 }
 
+/// The catalog position a node tells its readers is one whose changes its
+/// model shows: a record logged and not published yet does not count, and
+/// one that publishes nothing (a change refused, a write into a sandbox)
+/// does once it is done, as does the last one after a start. (A test read
+/// the model of a node that had logged as much as the others, and the cube
+/// made last was not in it.)
+#[test]
+fn the_visible_catalog_position_is_one_the_model_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let before = db.last_lsn();
+    assert_eq!(db.visible_catalog(), before);
+    let there = |db: &Database| db.model().dimension("Late").is_ok();
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let saw = seen.clone();
+    super::apply::BEFORE_PUBLISH.with(|h| {
+        *h.borrow_mut() =
+            Some(Box::new(move |db| *saw.lock() = Some((db.last_lsn(), db.visible_catalog(), there(db)))));
+    });
+    db.execute(vec![Op::CreateDimension { name: "Late".into() }]).unwrap();
+    assert_eq!(*seen.lock(), Some((before + 1, before, false)));
+    assert_eq!((db.last_lsn(), db.visible_catalog(), there(&db)), (before + 1, before + 1, true));
+
+    let apply = |ops: Vec<Op>| {
+        let lsn = db.last_lsn() + 1;
+        let made = db.apply_catalog_entry(lsn, 1, &ops).unwrap().is_ok();
+        assert_eq!((db.last_lsn(), db.visible_catalog()), (lsn, lsn), "{ops:?}");
+        made
+    };
+    assert!(!apply(vec![Op::CreateDimension { name: "Late".into() }]), "made twice");
+    let cell = coords(&db.model(), "Sales", &["North", "Units"]);
+    assert!(apply(vec![into_sandbox("S", "Sales", cell.clone(), 3.0)]));
+    assert!(!apply(vec![into_sandbox("None", "Sales", cell, 3.0)]), "into no sandbox");
+
+    let last = db.last_lsn();
+    let config = db.config().clone();
+    db.shutdown().unwrap();
+    drop(db);
+    let db = Database::open(config).unwrap();
+    assert_eq!((db.last_lsn(), db.visible_catalog(), there(&db)), (last, last, true));
+}
+
+/// The leader of shard 0 on another node, which has another node's model
+/// change already: it refuses the first write it is sent.
+struct Ahead {
+    node: OneNode,
+    refused: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// The catalog position the leader is at.
+    at: u64,
+}
+
+impl Remote for Ahead {
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        if shard.is_some() {
+            if let Some(refused) = self.refused.lock().take() {
+                refused.send(()).unwrap();
+                return Err(Error::invalid("a cell of a consolidation"));
+            }
+        }
+        self.node.execute_as(database, shard, ops, holder)
+    }
+    fn follow_catalog(&self, _: &str) {
+        self.node.db.lock().upgrade().unwrap().await_catalog(self.at).unwrap();
+    }
+    forward!(node: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
+}
+
+/// A run that commits in the moment another node's model change is logged
+/// here and not in the model yet, and is refused for what its cells mean
+/// since: the catalog is followed, the cells are resolved again and the run
+/// commits without the one the change took, as where the node is further
+/// behind. (The position logged was taken for the model's: nothing seemed
+/// to have come since, and the run failed whole.)
+#[test]
+fn a_run_between_a_change_logged_and_its_model_drops_the_cells_it_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let (at_leader, change) = (db.last_lsn() + 1, vec![add("Region", "Upper"), edge("Region", "North", "Upper")]);
+    let (refused, was_refused) = std::sync::mpsc::channel();
+    db.set_remote(Arc::new(Ahead {
+        node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) },
+        refused: parking_lot::Mutex::new(Some(refused)),
+        at: at_leader,
+    }));
+    let mut t = db.begin();
+    for (region, value) in [("North", 5.0), ("South", 7.0)] {
+        let coords = at(&t, "Sales", &[region, "Units"]);
+        t.write_one("Sales", coords, CellValue::Number(value), false).unwrap();
+    }
+    let (logged, is_logged) = std::sync::mpsc::channel();
+    let applying = db.clone();
+    let applied = std::thread::spawn(move || {
+        super::apply::BEFORE_PUBLISH.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                logged.send(()).unwrap();
+                // (Not published before the run was refused.)
+                was_refused.recv_timeout(Duration::from_secs(20)).expect("the run was not sent meanwhile");
+            }));
+        });
+        applying.apply_catalog_entry(at_leader, 1, &change).unwrap().unwrap();
+    });
+    is_logged.recv_timeout(Duration::from_secs(20)).unwrap();
+    let committed = t.commit();
+    applied.join().unwrap();
+    committed.unwrap();
+    assert_eq!(units(&db, "South"), 7.0);
+    assert_eq!(units(&db, "North"), 0.0, "the cell of the leaf made a consolidation was written");
+}
+
 /// The leader of shard 0 on another node, as the node a transaction runs
 /// on sees it: the owner it has for the cube, and the cubes it was told
 /// are given up. `leads`: whether this node leads the shard itself;

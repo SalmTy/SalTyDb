@@ -706,7 +706,7 @@ impl Fleet {
                     let named: Vec<&Value> = seen.iter().map(|s| &s[g]).filter(|l| l.is_string()).collect();
                     !named.is_empty() && named.windows(2).all(|w| w[0] == w[1])
                 })
-                && up.windows(2).all(|w| w[0].db().last_lsn() == w[1].db().last_lsn())
+                && up.windows(2).all(|w| w[0].db().visible_catalog() == w[1].db().visible_catalog())
         });
     }
 

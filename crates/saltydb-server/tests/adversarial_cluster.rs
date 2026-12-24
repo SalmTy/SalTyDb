@@ -152,7 +152,9 @@ impl Cluster {
         for k in 0..cubes {
             nodes[0].ok("POST", "/Cubes", cube(&format!("K{k}")));
         }
-        wait_until("catalog replication", || nodes.iter().all(|x| x.db().last_lsn() == nodes[0].db().last_lsn()));
+        wait_until("catalog replication", || {
+            nodes.iter().all(|x| x.db().visible_catalog() == nodes[0].db().visible_catalog())
+        });
         nodes
     }
 }
@@ -645,7 +647,9 @@ fn processes_incrementing_from_every_node_with_a_node_restart() {
         "/Processes",
         json!({ "Name": "Bump", "PrologProcedure": "CellIncrementN(1, 'K0', 'R0', 'Units');" }),
     );
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let mut nodes = nodes;
     let c = nodes.pop().unwrap();
     let nodes = Arc::new(nodes);
@@ -996,7 +1000,9 @@ fn increments_while_their_cube_moves_are_counted_once() {
         "/Processes",
         json!({ "Name": "Bump", "PrologProcedure": "CellIncrementN(1, 'K0', 'R0', 'Units');" }),
     );
-    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catalog replication", || {
+        nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
+    });
     let nodes = Arc::new(nodes);
     let n2 = nodes.clone();
     let (ok, unsure, moves) = within(180, "bumps under moves", move || {
@@ -1290,8 +1296,8 @@ fn a_deleted_users_locks_are_released_on_every_node() {
     let mut locks: Vec<Op> = held.iter().map(|t| Op::SetLock { target: t.clone(), owner: Some("u1".into()) }).collect();
     locks.push(Op::SetLock { target: LockTarget::Dimension("Measure".into()), owner: Some("u2".into()) });
     nodes[0].db().execute(locks).unwrap();
-    let lsn = nodes[0].db().last_lsn();
-    wait_until("the locks on every node", || nodes.iter().all(|n| n.db().last_lsn() >= lsn));
+    let lsn = nodes[0].db().visible_catalog();
+    wait_until("the locks on every node", || nodes.iter().all(|n| n.db().visible_catalog() >= lsn));
     let lock_q = |c: &str| {
         format!("SELECT {{[}}CubeProperties].[}}CubeProperties].[LOCK]}} ON 0, {{[}}Cubes].[}}Cubes].[{c}]}} ON 1 FROM [}}CubeProperties]")
     };
@@ -1302,7 +1308,7 @@ fn a_deleted_users_locks_are_released_on_every_node() {
     nodes[0].db().execute(vec![Op::DeleteUser { name: "u1".into() }]).unwrap();
     nodes[0].db().checkpoint().unwrap();
     nodes.push(cl.start(2, dir.path()));
-    wait_until("catch-up", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    wait_until("catch-up", || nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog()));
     for (i, n) in nodes.iter().enumerate() {
         let m = n.db().model();
         assert!(m.user("u1").is_none(), "node {i}");
