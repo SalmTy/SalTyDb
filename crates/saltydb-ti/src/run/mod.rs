@@ -698,6 +698,9 @@ struct Frame<'p> {
     /// current procedure, avoiding `Env::resolve` filesystem `canonicalize`
     /// syscalls on every `AsciiOutput` row.
     file_paths: HashMap<String, PathBuf>,
+    /// The files whose quote characters inside a field are written twice
+    /// (`SetOutputEscapeDoubleQuote`).
+    quotes_doubled: std::collections::HashSet<PathBuf>,
     minor: usize,
     messages: usize,
     broke: bool,
@@ -949,6 +952,7 @@ impl<'db> Run<'db, '_> {
             meta: None,
             files: HashMap::new(),
             file_paths: HashMap::new(),
+            quotes_doubled: Default::default(),
             minor: 0,
             messages: 0,
             broke: false,
@@ -1100,7 +1104,8 @@ impl<'db> Run<'db, '_> {
     fn records(&mut self, f: &mut Frame<'_>, proc: Procedure) -> Step {
         self.begin_procedure(f, proc);
         let model = self.data_model();
-        let records = match source::open(&model, f.process, &f.vars, &f.program, self.env, self.strict_names()) {
+        let (strict, database) = (self.strict_names(), self.tx.database().name());
+        let records = match source::open(&model, f.process, &f.vars, &f.program, self.env, strict, database) {
             Ok(r) => r,
             Err(e) => {
                 f.lines.push(format!("Error: Prolog procedure line (0): {e}"));

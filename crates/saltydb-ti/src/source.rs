@@ -132,6 +132,7 @@ pub(crate) fn open(
     program: &Program,
     env: &Env,
     strict: bool,
+    database: &str,
 ) -> Result<Records, String> {
     let kind = kind(process, vars, program).to_ascii_uppercase();
     let name = var_text(vars, program, "DatasourceNameForServer");
@@ -229,7 +230,7 @@ pub(crate) fn open(
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
                 if let saltydb_core::view::ViewKind::Mdx { mdx, extract } = &v.kind {
-                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract)?.map(Ok)));
+                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract, database)?.map(Ok)));
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
@@ -640,9 +641,10 @@ fn mdx_view_records(
     cube: &Arc<Cube>,
     mdx: &str,
     ex: ViewExtract,
+    database: &str,
 ) -> Result<impl Iterator<Item = Record>, String> {
     // The query's axes, then the slicer axis when there is one.
-    let (axes, r) = run_view_mdx(model, mdx)?;
+    let (axes, r) = run_view_mdx(model, cube, mdx, database)?;
     let slicer: Vec<String> = r.axes[axes..]
         .iter()
         .filter_map(|a| a.tuples.first())
@@ -706,8 +708,9 @@ pub(crate) fn mdx_view_leaves(
     model: &Model,
     cube: &Cube,
     mdx: &str,
+    database: &str,
 ) -> Result<Vec<(Vec<ElementId>, CellValue)>, String> {
-    let (axes, r) = run_view_mdx(model, mdx)?;
+    let (axes, r) = run_view_mdx(model, cube, mdx, database)?;
     let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
     let (query_axes, slicer) = r.axes.split_at(axes);
     let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len().max(1)).collect();
@@ -747,8 +750,28 @@ pub(crate) fn mdx_view_leaves(
 
 /// Runs an MDX view's query (names it does not know are passed over): the
 /// number of its own axes (the slicer's after them) and its result.
-fn run_view_mdx(model: &Model, mdx: &str) -> Result<(usize, saltydb_core::mdx::CellsetResult), String> {
+///
+/// A view of `cube` whose query is over another cube, or over a cube of
+/// another database than this one, is refused: a process reads and
+/// empties the cells of the cube it names, in its own database. (The
+/// query was run over this database's cube of that name: another cube's
+/// values were read, and its cells emptied, without a word.)
+fn run_view_mdx(
+    model: &Model,
+    cube: &Cube,
+    mdx: &str,
+    database: &str,
+) -> Result<(usize, saltydb_core::mdx::CellsetResult), String> {
     let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
+    let elsewhere = q.cube.database.as_deref().filter(|d| !names_equal(d, database));
+    if elsewhere.is_some() || !names_equal(&q.cube.cube, cube.name()) {
+        let of = elsewhere.map(|d| format!(" of database \"{d}\"")).unwrap_or_default();
+        return Err(format!(
+            "The view's query is over cube \"{}\"{of}, not over cube \"{}\" of database \"{database}\"",
+            q.cube.cube,
+            cube.name()
+        ));
+    }
     let opts = saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() };
     let r = saltydb_core::mdx::execute(model, &q, opts, &saltydb_core::mdx::AllowAll).map_err(|e| e.to_string())?;
     Ok((q.axes.len().min(r.axes.len()), r))

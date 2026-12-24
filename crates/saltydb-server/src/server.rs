@@ -714,6 +714,13 @@ impl Work {
             if self.method != "POST" {
                 return Reply::error(405, "278", format!("{} not allowed on $batch.", self.method));
             }
+            // (Its answer is JSON: refused before any of its requests runs,
+            // unless a format is asked for in the address.)
+            let formatted = crate::odata::QueryOptions::parse_query(self.query.as_deref())
+                .is_ok_and(|(_, params)| params.contains_key("$format"));
+            if let Err(refused) = self.conditions.accept(!formatted) {
+                return refused;
+            }
             return crate::batch::execute(
                 &self.hosted.db,
                 &svc,
@@ -1887,8 +1894,9 @@ struct Kept {
     headers: Vec<(&'static str, String)>,
     /// The `Content-Type` its reply's body is sent with.
     content_type: Option<&'static str>,
-    /// Its reply's body was JSON held whole (`odata.metadata=none` takes
-    /// its entity tags out when it is fetched).
+    /// Its reply's body was JSON, held whole or streamed
+    /// (`odata.metadata=none` takes its entity tags out when it is
+    /// fetched).
     json: bool,
     /// Its reply's body was streamed (it is sent so again, compressed
     /// whatever its length).
@@ -1902,7 +1910,11 @@ fn keep(reply: Reply) -> Kept {
     use crate::rest::Body;
     let content_type = reply.content_type();
     let Reply { status, body, headers, .. } = reply;
-    let (json, streamed) = (matches!(body, Body::Json(_)), matches!(body, Body::Stream(_)));
+    let streamed = matches!(body, Body::Stream(_));
+    // (A document's content is streamed too, with a type of its own.)
+    let typed = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Type"));
+    let json =
+        matches!(body, Body::Json(_)) || (streamed && typed.is_none_or(|(_, t)| t.starts_with("application/json")));
     let mut bytes = match body {
         Body::Stream(produce) => {
             let mut bytes = Vec::new();
@@ -2178,14 +2190,7 @@ impl AsyncJobs {
         match json {
             // The finished request's own response.
             Some(plain) => match plain && reply.json {
-                true => {
-                    let mut v = serde_json::from_slice(&reply.bytes).unwrap_or(serde_json::Value::Null);
-                    rest::strip_etags(&mut v);
-                    let mut plain = Reply::json(reply.status, v);
-                    plain.headers =
-                        reply.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("ETag")).cloned().collect();
-                    fetched(response_with(plain, coding))
-                }
+                true => fetched(response_of_kept(&plain::without_tags(&reply), coding)),
                 false => fetched(response_of_kept(&reply, coding)),
             },
             None => {
@@ -2217,6 +2222,7 @@ impl AsyncJobs {
 }
 
 mod bodies;
+mod plain;
 
 #[cfg(test)]
 mod budget_tests;

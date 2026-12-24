@@ -4326,6 +4326,8 @@ fn sensitive_changes_can_need_credentials_given_lately() {
         // Just signed in: allowed.
         let a = with_session("POST", "Users", json!({ "Name": "ana", "Password": "a-long-password" }));
         assert_eq!(a.status, 201, "{}", a.text);
+        let a = with_session("POST", "Groups", json!({ "Name": "Weir" }));
+        assert_eq!(a.status, 201, "{}", a.text);
         registry.age_sign_ins(std::time::Duration::from_secs(600));
         let membership = json!({ "Cells": [{ "Tuple@odata.bind": [
             "Dimensions('}Clients')/Hierarchies('}Clients')/Elements('ana')",
@@ -4342,7 +4344,7 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             ("PATCH", "ActiveConfiguration", json!({ "Server": { "BatchParallelReads": 2 } })),
             ("DELETE", "Users('ana')", Value::Null),
             // (A group's element deleted: the group goes with its memberships.)
-            ("DELETE", "Dimensions('%7DGroups')/Hierarchies('%7DGroups')/Elements('DataAdmin')", Value::Null),
+            ("DELETE", "Dimensions('%7DGroups')/Hierarchies('%7DGroups')/Elements('Weir')", Value::Null),
             // (A control cube deleted: its memberships go as a clear takes them.)
             ("DELETE", "Cubes('%7DClientGroups')", Value::Null),
         ];
@@ -4370,10 +4372,10 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             "AddClient('cara');",
             "CellPutS('DataAdmin', '}ClientGroups', 'ana', 'DataAdmin');",
             "AssignClientToGroup('ana', 'DataAdmin');",
-            "DimensionElementDelete('}Groups', 'DataAdmin');",
+            "DimensionElementDelete('}Groups', 'Weir');",
             // (Named with spaces: the cube and the dimension all the same.)
             "CubeDestroy(' }ClientGroups');",
-            "DimensionElementDelete('} Groups', 'DataAdmin');",
+            "DimensionElementDelete('} Groups', 'Weir');",
             "AttrInsert('}Clients', '', 'Nick', 'A');",
         ] {
             let a =
@@ -4387,7 +4389,7 @@ fn sensitive_changes_can_need_credentials_given_lately() {
         );
         assert!(a.status < 300 && !a.text.contains("Aborted"), "{} {}", a.status, a.text);
         assert_eq!(send(&base, "GET", "Users('cara')", &[("Authorization", &admin)], Value::Null).status, 404);
-        assert_eq!(send(&base, "GET", "Groups('DataAdmin')", &[("Authorization", &admin)], Value::Null).status, 200);
+        assert_eq!(send(&base, "GET", "Groups('Weir')", &[("Authorization", &admin)], Value::Null).status, 200);
         // Nothing of it took.
         let v = send(&base, "GET", "Users('ana')?$expand=Groups", &[("Authorization", &admin)], Value::Null).json();
         assert_eq!(v["Enabled"], true, "{v}");

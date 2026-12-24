@@ -100,6 +100,10 @@ As on the reference server (probed):
   `19`); out of `ADMIN`, its groups are set as anyone's. A writer of `}ClientGroups` and a
   process with security access still take it out of `ADMIN`, as on the reference server.
 * It is not renamed: users have no rename (a `Name` in a `PATCH` is passed over, as there).
+* It is not deleted as an element of `}Clients` either, nor a built-in group (`ADMIN`, `DataAdmin`,
+  `SecurityAdmin`, `OperationsAdmin`) as an element of `}Groups`, by whichever request or
+  function of a process and whoever asks (`400`; in a process an error, and of several elements
+  to delete at once none is), nor with the whole dimension.
 * A security administrator does not make it (`POST Users` with its name while it is not there is
   refused `400`, code `63`), as it does not change, disable or delete it.
 * A security administrator does not set its password, nor any administrator's (`400`, code

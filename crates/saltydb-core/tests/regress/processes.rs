@@ -937,3 +937,92 @@ fn the_return_code_of_the_last_process_called() {
     p.name = "undeclared".into();
     assert!(saltydb_ti::check(&p).is_some_and(|e| e.message.contains("is undefined")));
 }
+
+/// A value that holds the quote character is read back whole from a file
+/// written after `SetOutputEscapeDoubleQuote(file, 1)`: the character is
+/// written twice inside a field. (The function did nothing, and the rows
+/// after such a value were read into its field without a word.) Off again,
+/// or for another file, it is written as it is.
+#[test]
+fn a_quote_inside_a_field_is_written_twice_where_it_is_asked_for() {
+    let db = small();
+    let mut write = prolog(
+        "SetOutputEscapeDoubleQuote('rt.txt', 1);
+         TextOutput('rt.txt', '5\" pipe', 'x', '1'); TextOutput('rt.txt', 'elbow', 'y', '2');
+         TextOutput('plain.txt', '5\" pipe');",
+    );
+    write.epilog =
+        "TextOutput('rt2.txt', '\"'); SetOutputEscapeDoubleQuote('rt2.txt', 1); TextOutput('rt2.txt', '\"', '7');
+         SetOutputEscapeDoubleQuote('rt2.txt', 0); TextOutput('rt2.txt', '\"');
+         DatasourceASCIIQuoteCharacter = ''; SetOutputEscapeDoubleQuote('bare.txt', 1); TextOutput('bare.txt', '5\"');"
+            .into();
+    let o = run(&db, &write);
+    assert_eq!(o.status, Status::CompletedSuccessfully, "{:?}", lines(&o));
+    let file = |name: &str| std::fs::read_to_string(db.dir.path().join(name)).unwrap();
+    assert_eq!(file("rt.txt"), "\"5\"\" pipe\",\"x\",\"1\"\r\n\"elbow\",\"y\",\"2\"\r\n");
+    assert_eq!(file("plain.txt"), "\"5\" pipe\"\r\n");
+    assert_eq!(file("rt2.txt"), "\"\"\"\r\n\"\"\"\",\"7\"\r\n\"\"\"\r\n");
+    assert_eq!(file("bare.txt"), "5\"\r\n");
+    let mut read = prolog("n = 0; said = '';");
+    read.data_source = text_source("rt.txt");
+    read.variables = vec![var("a", VarKind::String, 1), var("b", VarKind::String, 2), var("c", VarKind::Numeric, 3)];
+    read.data = "n = n + c; said = said | a | '/' | b | ';';".into();
+    read.epilog = "CellPutS(said, 'C', 'a', 's'); CellPutN(n, 'C', 'a', 'v');".into();
+    let o = run(&db, &read);
+    assert_eq!(o.status, Status::CompletedSuccessfully, "{:?}", lines(&o));
+    assert_eq!((text(&db, "C", &["a", "s"]).as_str(), num(&db, "C", &["a", "v"])), ("5\" pipe/x;elbow/y;", 3.0));
+}
+
+/// A view kept under one cube whose query is over another, or over a cube
+/// of another database, is neither read nor emptied by a process: this
+/// database's cube of the name was, without a word. This database's own
+/// name before the cube is no other's.
+#[test]
+fn a_view_over_another_cube_is_refused_by_a_process() {
+    let db = small();
+    cube(&db, "D", &["A", "M"]);
+    put(&db, "C", &["a", "v"], 3.0);
+    put(&db, "D", &["a", "v"], 1000.0);
+    let attempt = |of: &str| {
+        // (As a client stores it: `ViewCreateByMDX` takes no query over
+        // another cube of this database.)
+        let mdx = format!("SELECT {{[A].[A].[a]}} ON 0, {{[M].[M].[v]}} ON 1 FROM {of}");
+        let view = saltydb_core::view::View { name: "q".into(), kind: saltydb_core::view::ViewKind::mdx(mdx) };
+        let _ = db.execute(vec![Op::DeleteView { cube: "C".into(), name: "q".into() }]);
+        db.execute(vec![Op::CreateView { cube: "C".into(), view }]).unwrap();
+        let mut read = prolog("n = 0;");
+        read.data_source = DataSource {
+            kind: saltydb_ti::compat::CUBE_VIEW_SOURCE.into(),
+            properties: vec![
+                ("dataSourceNameForServer".into(), SourceValue::Text("C".into())),
+                ("view".into(), SourceValue::Text("q".into())),
+            ],
+        };
+        read.variables = vec![var("x", VarKind::Numeric, 3)];
+        read.data = "n = n + x;".into();
+        read.epilog = "CellPutN(n, 'C', 'b', 'v');".into();
+        let read = run(&db, &read);
+        let emptied = run(&db, &prolog("ViewZeroOut('C', 'q');"));
+        let held = (num(&db, "C", &["a", "v"]), num(&db, "D", &["a", "v"]));
+        (read, emptied, held)
+    };
+    for of in ["[D]", "[Elsewhere].[C]", "[Elsewhere].[D]"] {
+        let (read, emptied, held) = attempt(of);
+        assert_eq!((read.status, emptied.status), (Status::Aborted, Status::Aborted), "{of}");
+        for o in [&read, &emptied] {
+            assert!(lines(o).iter().any(|l| l.contains("The view's query is over cube")), "{of}: {:?}", lines(o));
+        }
+        assert_eq!((held, num(&db, "C", &["b", "v"])), ((3.0, 1000.0), 0.0), "{of}");
+    }
+    // (The database is named R.)
+    for of in ["[C]", "[r].[C]"] {
+        put(&db, "C", &["a", "v"], 3.0);
+        let (read, emptied, held) = attempt(of);
+        assert_eq!(
+            (read.status, emptied.status),
+            (Status::CompletedSuccessfully, Status::CompletedSuccessfully),
+            "{of}"
+        );
+        assert_eq!((held, num(&db, "C", &["b", "v"])), ((0.0, 1000.0), 3.0), "{of}");
+    }
+}

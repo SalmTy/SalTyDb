@@ -473,3 +473,111 @@ fn a_batch_part_by_tag() {
     let status: Vec<_> = out["responses"].as_array().unwrap().iter().map(|r| r["status"].clone()).collect();
     assert_eq!(status, [412, 200]);
 }
+
+/// What answers with JSON is refused where `Accept` leaves JSON out, a
+/// batch as any request, before one of its requests runs: it was carried
+/// out and answered with JSON.
+#[test]
+fn a_batch_is_refused_where_its_answer_is_not_accepted() {
+    let s = serve();
+    let batch = |id: &str, name: &str| json!({ "requests": [{ "id": id, "method": "POST", "url": "Dimensions", "body": { "Name": name } }] });
+    for accept in ["text/plain", "text/csv", "application/http"] {
+        let a = s.send("POST", "$batch", &[("Accept", accept)], &batch("1", "Quoll"));
+        assert_eq!(a.status, 400, "{accept}: {}", a.text);
+        assert_eq!(s.get("Dimensions('Quoll')").status, 404, "{accept}");
+    }
+    // Taken: JSON, anything, and a format asked for in the address.
+    for (n, path, accept) in [
+        (1, "$batch", "application/json"),
+        (2, "$batch", "text/plain, */*"),
+        (3, "$batch?$format=application/json", "text/plain"),
+    ] {
+        let a = s.send("POST", path, &[("Accept", accept)], &batch("1", &format!("Quoll{n}")));
+        assert_eq!((a.status, &a.body["responses"][0]["status"]), (200, &json!(201)), "{accept}: {}", a.text);
+    }
+}
+
+/// Only a document's own content is given whatever `Accept` asks for: the
+/// listing of the documents, and what makes or deletes one, answer with
+/// JSON or nothing and are refused as any such request (they were
+/// answered, and a document was deleted).
+#[test]
+fn documents_are_listed_and_deleted_only_where_the_answer_is_accepted() {
+    let s = serve();
+    let made =
+        |id: &str| json!({ "@odata.type": format!("#{}.Document", saltydb_server::type_namespace!()), "ID": id });
+    let all = "Contents('Blobs')/Contents";
+    s.ok("POST", all, made("plover.txt"));
+    let one = format!("{all}('plover.txt')");
+    let put = [("Content-Type", "application/octet-stream"), ("Accept", "text/csv")];
+    assert_eq!(s.send_text("PUT", &format!("{one}/Content"), &put, Some("a,b")).status, 204);
+    for accept in ["text/plain", "text/csv"] {
+        let accept = [("Accept", accept)];
+        for (method, path, body) in [
+            ("GET", "Contents", Value::Null),
+            ("GET", all, Value::Null),
+            ("GET", one.as_str(), Value::Null),
+            ("POST", all, made("other.txt")),
+            ("DELETE", one.as_str(), Value::Null),
+        ] {
+            let a = s.send(method, path, &accept, &body);
+            assert_eq!(a.status, 400, "{accept:?} {method} {path}: {}", a.text);
+        }
+        let a = s.send("GET", &format!("{one}/Content"), &accept, &Value::Null);
+        assert_eq!((a.status, a.text.as_str()), (200, "a,b"), "{accept:?}");
+    }
+    assert_eq!(s.ok("GET", all, Value::Null)["value"].as_array().map(Vec::len), Some(1));
+}
+
+/// The result of an asynchronous request fetched with
+/// `odata.metadata=none` is what the request answers at once when it is
+/// sent so, without entity tags and with that type, also where the answer
+/// is streamed (a listing of elements kept its tags).
+#[test]
+fn a_streamed_result_is_fetched_without_its_tags() {
+    let s = serve();
+    small(&s);
+    let plain = [("Accept", "application/json;odata.metadata=none")];
+    for path in ["Dimensions('A')/Hierarchies('A')/Elements", "Dimensions", "Dimensions('A')"] {
+        let started = s.send("GET", path, &[("Prefer", "respond-async")], &Value::Null);
+        assert_eq!(started.status, 202, "{}", started.text);
+        let location = started.header("Location").unwrap().to_string();
+        let location = format!("_async{}", location.split("_async").nth(1).unwrap());
+        let whole = loop {
+            let a = s.send("GET", &location, &[("Accept", "application/json")], &Value::Null);
+            if a.status != 202 {
+                break a;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(whole.text.contains("@odata.etag"), "{path}: {}", whole.text);
+        let at_once = s.send("GET", path, &plain, &Value::Null);
+        let fetched = s.send("GET", &location, &plain, &Value::Null);
+        assert_eq!((at_once.status, fetched.status), (200, 200));
+        assert_eq!(fetched.text, at_once.text, "{path}");
+        assert!(!fetched.text.contains("@odata.etag"), "{path}: {}", fetched.text);
+        assert_eq!(fetched.header("ETag"), None, "{path}");
+        assert_eq!(fetched.header("Content-Type"), at_once.header("Content-Type"), "{path}");
+    }
+}
+
+/// The folder of the documents is made with the first document: where the
+/// configured `FileDirectory` was not there yet, making one was a `500`.
+#[test]
+fn the_first_document_makes_its_folder() {
+    let place = tempfile::tempdir().unwrap();
+    let folder = place.path().join("deep").join("papers");
+    let s = serve_with(|c| c.processes.file_directory = Some(folder.clone()));
+    assert!(!folder.exists());
+    let all = "Contents('Blobs')/Contents";
+    assert_eq!(s.ok("GET", all, Value::Null)["value"], json!([]));
+    let document =
+        json!({ "@odata.type": format!("#{}.Document", saltydb_server::type_namespace!()), "ID": "plover.txt" });
+    let a = s.post(all, document);
+    assert_eq!(a.status, 201, "{}", a.text);
+    let content = format!("{all}('plover.txt')/Content");
+    let octets = [("Content-Type", "application/octet-stream")];
+    assert_eq!(s.send_text("PUT", &content, &octets, Some("wading")).status, 204);
+    assert_eq!(s.get(&content).text, "wading");
+    assert!(folder.join("plover.txt.blb").exists());
+}

@@ -641,7 +641,9 @@ SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
 
 * An `Accept` that leaves JSON out (`text/plain`, `application/http`) is refused with `400` before
   the request does anything, where the answer is JSON or empty, as in TM1 (a process asked for so
-  does not run). `$metadata`, `/$count`, `/$value` and a document's or log's `Content` are given;
+  does not run). A `$batch` is refused so as a whole, by its own `Accept`. `$metadata`, `/$count`,
+  `/$value` and a document's or log's `Content` are given (listing, making and deleting documents
+  is not `Content`);
   `$format` stands before the header. No `Accept`, `*/*` and `application/*` take JSON.
 * `Cache-Control: no-cache` is on every answer but those of an action without content (a run of
   `ExecuteProcess`, a sign-out), and of text and documents.

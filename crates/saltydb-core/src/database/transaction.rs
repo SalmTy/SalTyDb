@@ -502,6 +502,7 @@ impl Transaction<'_> {
             } else {
                 let mut scratch = self.model.clone();
                 for op in &ops {
+                    crate::security::keep_administrators(&scratch, op)?;
                     stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
                 }
                 self.model = scratch;

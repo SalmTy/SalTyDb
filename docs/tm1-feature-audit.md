@@ -232,7 +232,7 @@ The "Implemented" lists come from `crates/saltydb-ti/src/functions.rs`.
 | Security: `AssociateCAMIDToGroup`, `RemoveCAMIDAssociation`, `RemoveCAMIDAssociationFromGroup` | Yes | Missing | No CAM |
 | Data reservation: `CubeDataReservation*` | Yes | Implemented | |
 | Files: `ASCIIOutput`, `TextOutput`, `ASCIIDelete`, `FileExists`, `WildcardFileSearch`, `LogOutput`, `SetOutputCharacterSet` | Yes | Implemented | Output is always UTF-8 |
-| Files: `SetOutputEscapeDoubleQuote`, `SetInputCharacterSet` | Yes | Partial | No-ops |
+| Files: `SetOutputEscapeDoubleQuote`, `SetInputCharacterSet` | Yes | Partial | `SetOutputEscapeDoubleQuote` doubles the quote character inside a field; `SetInputCharacterSet` is a no-op |
 | Sandbox: `ServerActiveSandboxSet`/`Get` | Yes | Implemented | |
 | Sandbox: `ServerSandboxExists`, `ServerSandboxGet`, `ServerSandboxListCountGet`, `ServerSandboxesDelete`, `GetUseActiveSandboxProperty`, `SetUseActiveSandboxProperty` | Yes | Implemented | `ServerSandboxesDelete` conditions: Unverified. Cell functions follow the active sandbox only while the property is 1, as there |
 | Chores: `SetChoreVerboseMessages` | Yes | Intentionally different | No-op |

@@ -581,6 +581,10 @@ impl<'db> Run<'db, '_> {
                 (false, ops)
             }
         };
+        // (Of several to delete, none where one may not be.)
+        for op in &ops {
+            saltydb_core::security::keep_administrators(&model, op).map_err(|e| Signal::Minor(e.to_string()))?;
+        }
         drop(d);
         drop(model);
         for op in ops {
@@ -1185,7 +1189,10 @@ impl<'db> Run<'db, '_> {
             skip_consolidated_strings: false,
         };
         let cells: Box<dyn Iterator<Item = (Vec<ElementId>, CellValue)>> = match query {
-            Some(mdx) => Box::new(source::mdx_view_leaves(&model, cube, &mdx).map_err(Signal::Minor)?.into_iter()),
+            Some(mdx) => {
+                let database = self.tx.database().name();
+                Box::new(source::mdx_view_leaves(&model, cube, &mdx, database).map_err(Signal::Minor)?.into_iter())
+            }
             None => Box::new(
                 source::view_cells(&model, cube, view, Some(extract), self.strict_names())
                     .map_err(Signal::Minor)?

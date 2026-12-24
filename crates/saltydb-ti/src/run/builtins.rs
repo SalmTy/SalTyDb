@@ -140,6 +140,12 @@ impl<'db> Run<'db, '_> {
                 let delim = f.var_text("DatasourceASCIIDelimiter");
                 let quote = f.var_text("DatasourceASCIIQuoteCharacter");
                 let sep = if delim.is_empty() { "," } else { &delim };
+                // (Whether the file doubles quotes is known by its path,
+                // which is found with its writer.)
+                let doubled = !quote.is_empty() && !f.quotes_doubled.is_empty() && {
+                    self.file_writer(f, &file)?;
+                    f.file_paths.get(&*file).is_some_and(|p| f.quotes_doubled.contains(p))
+                };
                 let w = self.file_writer(f, &file)?;
                 let write_res: std::io::Result<()> = (|| {
                     for (idx, v) in a[1..].iter().enumerate() {
@@ -148,6 +154,7 @@ impl<'db> Run<'db, '_> {
                         }
                         w.write_all(quote.as_bytes())?;
                         match v {
+                            Val::Str(s) if doubled => w.write_all(s.replace(&*quote, &quote.repeat(2)).as_bytes())?,
                             Val::Str(s) => w.write_all(s.as_bytes())?,
                             Val::Num(x) => w.write_all(format_number(*x).as_bytes())?,
                         }
@@ -170,7 +177,16 @@ impl<'db> Run<'db, '_> {
                 let _ = std::fs::remove_file(p);
                 void
             }
-            Builtin::SetOutputCharacterSet | Builtin::SetOutputEscapeDoubleQuote => void,
+            Builtin::SetOutputCharacterSet => void,
+            // From here on, in every procedure of the process.
+            Builtin::SetOutputEscapeDoubleQuote => {
+                let file = self.path(&s(0))?;
+                match n(1) != 0.0 {
+                    true => f.quotes_doubled.insert(file),
+                    false => f.quotes_doubled.remove(&file),
+                };
+                void
+            }
             // }CubeProperties LOGGING: YES or NO (the transaction log).
             Builtin::CubeSetLogChanges => {
                 let model = self.model();
@@ -1409,7 +1425,8 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::ReturnSqlTableHandle => {
                 let model = self.data_model();
-                let records = source::open(&model, f.process, &f.vars, &f.program, self.env, self.strict_names())
+                let (strict, database) = (self.strict_names(), self.tx.database().name());
+                let records = source::open(&model, f.process, &f.vars, &f.program, self.env, strict, database)
                     .map_err(Signal::Minor)?;
                 let mut vars: Vec<&crate::process::Variable> = f.process.variables.iter().collect();
                 vars.sort_by_key(|v| v.position);

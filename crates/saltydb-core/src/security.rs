@@ -264,6 +264,54 @@ pub fn touches_security(op: &crate::Op) -> bool {
     }
 }
 
+/// Refuses an operation that would take a built-in group out of the groups
+/// or the configured administrator out of the users as an element of
+/// `}Groups` or `}Clients` (deleted, taken out, left out of what replaces
+/// the hierarchy, or deleted with the dimension), whoever asks and by
+/// whatever function: nobody signs in as an administrator afterwards. Out of another hierarchy than
+/// the dimension's own an element is taken as any.
+///
+/// Asked where an operation comes in, not where the log or a cluster's
+/// entries are applied: what was committed is applied whatever the
+/// configured administrator is called now.
+pub fn keep_administrators(model: &Model, op: &crate::Op) -> crate::Result<()> {
+    use crate::Op;
+    let (dimension, hierarchy) = match op {
+        Op::DeleteElement { dimension, hierarchy, .. }
+        | Op::DetachElement { dimension, hierarchy, .. }
+        | Op::ReplaceHierarchy { dimension, hierarchy, elements: Some(_), .. } => (dimension, hierarchy.as_str()),
+        Op::DeleteDimension { name } => (name, ""),
+        _ => return Ok(()),
+    };
+    if !is_security_dimension(dimension) {
+        return Ok(());
+    }
+    let Ok(d) = model.dimension(dimension) else { return Ok(()) };
+    let hierarchy = if hierarchy.is_empty() { d.name() } else { hierarchy };
+    let own = crate::name::names_equal(hierarchy, d.name()) || crate::dimension::is_leaves_name(hierarchy);
+    let Some(h) = d.default_hierarchy().filter(|_| own) else { return Ok(()) };
+    let groups = crate::name::names_equal(d.name(), GROUPS);
+    let kept = |&id: &ElementId| match groups {
+        true => is_builtin_group(d.element_name(id)),
+        false => model.is_admin_user(d.element_name(id)),
+    };
+    let lost = match op {
+        Op::DeleteElement { name, .. } | Op::DetachElement { name, .. } => d.lookup(hierarchy, name).ok().filter(kept),
+        Op::ReplaceHierarchy { elements: Some(list), .. } => h.members().filter(kept).find(|&id| {
+            let stays =
+                |(n, t): &(String, _)| crate::name::names_equal(n, d.element_name(id)) && *t == d.element_type(id);
+            !list.iter().any(stays)
+        }),
+        Op::DeleteDimension { .. } => h.members().find(kept),
+        _ => None,
+    };
+    match lost.map(|id| d.element_name(id)) {
+        None => Ok(()),
+        Some(name) if groups => Err(crate::Error::invalid(format!("the built-in group '{name}' cannot be deleted"))),
+        Some(name) => Err(crate::Error::invalid(format!("the administrator '{name}' cannot be deleted"))),
+    }
+}
+
 /// Whether a cell of a cube of group rights (`}CubeSecurity`,
 /// `}ProcessSecurity`, `}ElementSecurity_<dim>`) is the right of one of the
 /// built-in groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,

@@ -481,3 +481,40 @@ fn a_stored_model_lists_its_control_cubes_when_read_and_gains_no_right() {
         assert_eq!(right_of(&db, "}ClientGroups", g), "", "{g}");
     }
 }
+
+/// A user deleted as an element stays deleted when the database is opened
+/// with that name for its administrator: what was committed is replayed
+/// whatever the configuration names now. (Only an operation that comes in
+/// is refused.)
+#[test]
+fn a_committed_delete_is_replayed_under_another_administrator() {
+    let user =
+        |name: &str| Op::CreateUser { name: name.into(), friendly_name: None, password_hash: None, enabled: true };
+    let db = open();
+    db.execute(vec![user("Admin"), user("orla")]).unwrap();
+    let e = db.execute(vec![delete("}Clients", "", "Admin")]).unwrap_err().to_string();
+    assert!(e.contains("cannot be deleted"), "{e}");
+    db.execute(vec![delete("}Clients", "", "orla")]).unwrap();
+    let db = db.reopen_with(|c| c.security.admin_user = "orla".into());
+    let has = |name: &str| db.model().dimension("}Clients").unwrap().lookup_default(name).is_some();
+    assert_eq!((has("Admin"), has("orla")), (true, false));
+    // The administrator is another now, and Admin a user as any.
+    db.execute(vec![delete("}Clients", "", "Admin")]).unwrap();
+    assert!(!has("Admin"));
+}
+
+/// Out of another hierarchy of the groups a built-in group is taken as any
+/// element: it stays in the dimension's own.
+#[test]
+fn a_built_in_group_leaves_another_hierarchy() {
+    let db = open();
+    db.execute(vec![Op::CreateGroup { name: "Crew".into() }]).unwrap();
+    hierarchy(&db, "}Groups", "Other", "ADMIN:S Crew:S", "");
+    db.execute(vec![delete("}Groups", "Other", "ADMIN")]).unwrap();
+    let m = db.model();
+    let groups = m.dimension("}Groups").unwrap();
+    assert!(groups.lookup("Other", "ADMIN").is_err() && groups.lookup("}Groups", "ADMIN").is_ok());
+    drop(m);
+    // (Out of the leaves is out of every hierarchy.)
+    assert!(db.execute(vec![delete("}Groups", "Leaves", "ADMIN")]).is_err());
+}
