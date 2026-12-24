@@ -109,7 +109,7 @@ pub struct Cube {
     layout_checked: Arc<Mutex<Vec<u64>>>,
     /// Of a sandbox's overlay: which cells the sandbox changed, for a
     /// reader who asks once the overlay may be gone.
-    sandbox_state: Option<Arc<crate::sandbox::ChangesAsOf>>,
+    sandbox_state: Option<crate::sandbox::ChangesAsOf>,
     /// A background thread is storing the cells under a new element order.
     relaying: Arc<std::sync::atomic::AtomicBool>,
     /// What the last rule kernel over this cube worked out, for the next
@@ -2039,29 +2039,26 @@ impl Cube {
 
     /// A sandbox's overlay: a private copy of `base` that reads `cells`
     /// over `frozen` (see [`Self::frozen_cells`]). The cells are the
-    /// sandbox's own, shared, not copied. `state`: the moment it is of,
-    /// where it is one there was an overlay of before.
+    /// sandbox's own, shared, not copied. `state`: the moment it is of.
     pub(crate) fn sandbox_overlay(
         base: &Arc<Cube>,
         frozen: Arc<CellStore>,
         cells: Arc<Overlay>,
-        state: Option<Arc<crate::sandbox::ChangesAsOf>>,
+        state: crate::sandbox::ChangesAsOf,
     ) -> Arc<Cube> {
-        Arc::new_cyclic(|this| {
-            let mut c = Cube::private_copy(base);
-            {
-                let mut to = c.store.write();
-                to.overlay = cells;
-                to.frozen = Some(frozen);
-            }
-            c.sandbox_state = Some(state.unwrap_or_else(|| Arc::new(crate::sandbox::ChangesAsOf::of(this.clone()))));
-            c
-        })
+        let mut c = Cube::private_copy(base);
+        {
+            let mut to = c.store.write();
+            to.overlay = cells;
+            to.frozen = Some(frozen);
+        }
+        c.sandbox_state = Some(state);
+        Arc::new(c)
     }
 
     /// Which cells the sandbox changed, of a sandbox's overlay (`None` of
     /// any other cube): held by a reader who may ask later.
-    pub fn sandbox_state(&self) -> Option<&Arc<crate::sandbox::ChangesAsOf>> {
+    pub fn sandbox_state(&self) -> Option<&crate::sandbox::ChangesAsOf> {
         self.sandbox_state.as_ref()
     }
 
@@ -2075,8 +2072,14 @@ impl Cube {
     /// lies over (as the base is for a read through it), each once; none
     /// of any other cube (see `sandbox::changes`).
     pub(crate) fn sandbox_changes(&self) -> crate::sandbox::Keys {
+        self.sandbox_cells().map(|(cells, base)| crate::sandbox::changed(&cells, &base)).unwrap_or_default()
+    }
+
+    /// The cells of a sandbox's overlay and those of the base they lie
+    /// over (shared).
+    pub(crate) fn sandbox_cells(&self) -> Option<(Arc<Overlay>, Arc<CellStore>)> {
         let cells = self.store.read();
-        cells.frozen.as_ref().map(|frozen| crate::sandbox::changed(&cells.overlay, frozen)).unwrap_or_default()
+        cells.frozen.clone().map(|frozen| (cells.overlay.clone(), frozen))
     }
 
     /// A transaction-private cube that shows none of the cube's cells (the

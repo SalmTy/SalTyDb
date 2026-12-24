@@ -61,8 +61,8 @@ use crate::value::CellValue;
 mod changes;
 #[cfg(test)]
 mod freed_tests;
-pub use changes::ChangesAsOf;
 pub(crate) use changes::{changed, Keys};
+pub use changes::{ChangesAsOf, KeptBytes};
 
 /// One user's sandbox.
 #[derive(Debug, Default)]
@@ -175,10 +175,6 @@ struct Built {
     cube: Option<(u64, Option<u64>, Arc<Cube>)>,
     /// Changes whenever the overlay cube does.
     stamp: u64,
-    /// The cells changed as of the last overlay cube there was: who may
-    /// still ask about them (see `changes`) is told what the next one
-    /// makes of them.
-    last: std::sync::Weak<ChangesAsOf>,
 }
 
 impl Built {
@@ -188,7 +184,6 @@ impl Built {
 
     /// Takes in the overlay cube of the cells as of `written`.
     fn take_in(&mut self, written: u64, fitted: Option<u64>, cube: &Arc<Cube>) {
-        self.last = cube.sandbox_state().map(Arc::downgrade).unwrap_or_default();
         self.cube = Some((written, fitted, cube.clone()));
         self.stamp = crate::database::scratch_generation();
     }
@@ -703,7 +698,7 @@ impl Writer<'_> {
         // still ask what was changed before it.)
         let built = entry.built.clone();
         let mut slot = built.lock();
-        let leaving = slot.as_mut().and_then(|b| b.leave(entry.written, &entry.cells, cells));
+        let leaving = slot.as_mut().and_then(|b| b.leave(&entry.cells, cells));
         entry.written += 1;
         let slot = leaving.map(|l| (l, slot));
         let kept = Arc::make_mut(&mut entry.cells);
@@ -734,20 +729,22 @@ impl Writer<'_> {
 
 impl Built {
     /// Lets go of the overlay cube before `cells` are written over
-    /// `kept`, the cells as of `written`: what the write makes of who may
-    /// still ask about the cells changed before it (`None`: nobody, or
-    /// the overlay was not of those cells as they are; then its changed
-    /// cells are listed as it goes).
+    /// `kept`: what the write makes of who may still ask about the cells
+    /// changed before it (`None`: nobody, or the overlay is of cells of
+    /// its own, some of `kept` left out for a lock or a rule. It then
+    /// stays for the next read to say what became of it: a write would
+    /// have to go through every cell for that).
     fn leave<'a>(
         &mut self,
-        written: u64,
         kept: &Arc<Overlay>,
         cells: &'a [(Box<[ElementId]>, CellValue)],
     ) -> Option<changes::Leaving<'a>> {
-        let (of, fitted, cube) = self.cube.take()?;
-        if of != written || fitted.is_some() {
+        let (.., cube) = self.cube.as_ref()?;
+        let asked = cube.sandbox_state().is_some_and(ChangesAsOf::others);
+        if asked && !Arc::ptr_eq(&cube.overlay_cells(), kept) {
             return None;
         }
+        let (.., cube) = self.cube.take()?;
         changes::Leaving::begin(cube, self.over(kept), cells.iter().map(|(k, _)| &**k))
     }
 }
@@ -778,8 +775,7 @@ impl SandboxCube {
             None
         } else {
             let (frozen, base_version) = Cube::frozen_cells(base);
-            let last = slot.as_ref().map(|b| b.last.clone()).unwrap_or_default();
-            slot.replace(Built { base: base.clone(), base_version, frozen, cube: None, stamp: 0, last })
+            slot.replace(Built { base: base.clone(), base_version, frozen, cube: None, stamp: 0 })
         };
         let built = slot.as_mut().expect("built above");
         if let Some((written, f, cube)) = &built.cube {
@@ -795,18 +791,15 @@ impl SandboxCube {
         };
         // Who may still ask about the cells changed as of the overlay before
         // is told what they are to the ones changed now.
-        let old = before.as_ref().unwrap_or(built).cube.as_ref().map(|(_, _, cube)| cube.clone());
-        let own = 1 + usize::from(old.is_some());
-        let last = built.last.upgrade().filter(|l| Arc::strong_count(l) > own);
+        let from = before.as_ref().unwrap_or(built);
+        let old = from.cube.as_ref().map(|(.., cube)| cube.clone());
         let new = built.over(&cells);
-        let cube = changes::overlay_after(last, base, new, || {
-            let old = old.as_ref()?.overlay_cells();
-            let Some(before) = &before else {
-                // (The base as it was: the cells may be, too.)
-                return Arc::ptr_eq(&old, &cells).then(Keys::default);
-            };
-            Arc::ptr_eq(&before.base, base).then_some(())?;
-            changes::moved_with_base(base, (before.base_version, built.base_version), before.over(&old), new)
+        let cube = changes::overlay_after(old.as_ref(), base, new, &model.sandbox_kept, |old| {
+            // (Another cube of the name: its cells are told apart from this
+            // one's by nothing.)
+            let same = Arc::ptr_eq(&from.base, base);
+            let versions = (from.base_version, built.base_version);
+            same.then(|| changes::differing(base, versions, from.over(&old.overlay_cells()), new))
         });
         built.take_in(self.written, fitted, &cube);
         (cube, built.stamp)
