@@ -127,22 +127,46 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// Current member of a hierarchy in a context.
+    /// Current member of a hierarchy in a context: the member of its
+    /// dimension the row (the cell, the tuple gone through) has, whichever
+    /// hierarchy of the dimension that is of, and the default member of the
+    /// hierarchy where the row has none. The same in a query of a cube and
+    /// in a set worked out by itself (a set expression, a subset): there an
+    /// attribute was read of the default member at every row of another
+    /// hierarchy than the one named.
     pub(super) fn current_member(&self, h: u16, ctx: &[Mem]) -> Option<Mem> {
-        let hi = &self.hiers[h as usize];
-        match (hi.pos, hi.slot) {
-            // (Of members of several hierarchies in the cell: the one of
-            // this hierarchy.)
-            (Some(p), _) => ctx.get(p).map(|m| match m.id {
+        match self.hiers[h as usize].pos {
+            Some(p) => ctx.get(p).map(|m| match m.id {
                 MId::Calc(c) => match &self.calcs[c as usize].meet {
-                    Some(meet) => meet.parts.iter().find(|x| x.h == h).or(meet.parts.last()).copied().unwrap_or(*m),
+                    Some(meet) => self.member_for(h, &meet.parts).unwrap_or(*m),
                     None => *m,
                 },
                 MId::Element(_) => *m,
             }),
-            (None, Some(s)) if s < ctx.len() => Some(ctx[s]),
-            _ => self.first_root(h),
+            None => self.member_for(h, ctx.get(self.dims.len()..).unwrap_or_default()).or_else(|| self.first_root(h)),
         }
+    }
+
+    /// Of a row's members, in the order they came, the one a hierarchy's
+    /// name stands for: its own, else the last of its dimension.
+    fn member_for(&self, h: u16, members: &[Mem]) -> Option<Mem> {
+        let own = members.iter().find(|m| m.h == h);
+        own.or_else(|| members.iter().rev().find(|m| self.same_dimension(m.h, h))).copied()
+    }
+
+    /// The member a context has of a dimension of another cube that a tuple
+    /// of that cube leaves out. (No hierarchy is named: of several outside
+    /// the query's cube, that of the hierarchy the dimension is read by.)
+    pub(super) fn member_left_out(&self, dimension: &str, ctx: &[Mem]) -> Option<Mem> {
+        let key = NameKey::new(dimension);
+        let m = ctx.iter().find(|m| NameKey::new(self.hiers[m.h as usize].dim.name()) == key)?;
+        let hi = &self.hiers[m.h as usize];
+        if hi.pos.is_some() {
+            return Some(*m);
+        }
+        let main = hi.dim.main_hierarchy()?.name();
+        let of_main = |x: &&Mem| self.same_dimension(x.h, m.h) && names_equal(&self.hiers[x.h as usize].hier, main);
+        ctx.iter().find(of_main).or_else(|| ctx.iter().rev().find(|x| self.same_dimension(x.h, m.h))).copied()
     }
 
     pub(super) fn parent(&self, m: Mem) -> Option<Mem> {

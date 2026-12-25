@@ -655,9 +655,6 @@ struct HInfo {
     at: usize,
     /// Position of the dimension in the cube, if it is a cube dimension.
     pos: Option<usize>,
-    /// Context slot (after the cube positions) for hierarchies outside the
-    /// cube, so `CurrentMember` works for them too.
-    slot: Option<usize>,
     /// The first hierarchy of the same dimension the query has met: the
     /// same for all the hierarchies of a dimension, and for them alone.
     first: u16,
@@ -743,8 +740,6 @@ pub struct Evaluator<'a> {
     /// tuple is one stored cell, and those that hold nothing were not
     /// listed), not a superset to be tested cell by cell.
     sparse_exact: bool,
-    /// Hierarchy of each context slot after the cube positions.
-    extra_slots: Vec<u16>,
     /// The hierarchies the starts of paths were found to name, by the
     /// names as written (see `resolve_hierarchy`).
     named_hiers: Vec<NamedHier>,
@@ -921,7 +916,6 @@ impl<'a> Evaluator<'a> {
             cache: Default::default(),
             depth: 0,
             sparse_exact: false,
-            extra_slots: Vec::new(),
             named_hiers: Vec::new(),
             lenient_members: false,
             source: None,
@@ -998,14 +992,8 @@ impl<'a> Evaluator<'a> {
         let pos = self.dims.iter().position(|d| names_equal(d.name(), dim.name()));
         let at = dim.hierarchy_position(hier).expect("hierarchy checked by caller");
         let name = dim.hierarchy_at(at).expect("hierarchy checked by caller").name().to_string();
-        let slot = if pos.is_none() {
-            self.extra_slots.push(self.hiers.len() as u16);
-            Some(self.dims.len() + self.extra_slots.len() - 1)
-        } else {
-            None
-        };
         let first = self.hiers.iter().position(|h| names_equal(h.dim.name(), dim.name())).unwrap_or(self.hiers.len());
-        self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, slot, first: first as u16 });
+        self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, first: first as u16 });
         (self.hiers.len() - 1) as u16
     }
 

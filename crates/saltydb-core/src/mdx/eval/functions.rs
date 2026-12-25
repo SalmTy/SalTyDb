@@ -596,10 +596,7 @@ impl<'a> Evaluator<'a> {
         let mut c = there.default_context()?;
         for p in 0..there.dims.len() {
             let dim = there.dims[p].clone();
-            let key = NameKey::new(dim.name());
-            let Some(m) = ctx.iter().find(|m| NameKey::new(self.hiers[m.h as usize].dim.name()) == key) else {
-                continue;
-            };
+            let Some(m) = self.member_left_out(dim.name(), ctx) else { continue };
             let MId::Element(e) = m.id else { continue };
             let here = &self.hiers[m.h as usize];
             if dim.hierarchy(&here.hier).is_none() {
@@ -783,7 +780,7 @@ impl<'a> Evaluator<'a> {
         for d in &tdims {
             let key = NameKey::new(d.name());
             let of_dim = |m: &Mem| NameKey::new(self.hiers[m.h as usize].dim.name()) == key;
-            let m = given.iter().rev().find(|m| of_dim(m)).copied().or_else(|| ctx.iter().find(|m| of_dim(m)).copied());
+            let m = given.iter().rev().find(|m| of_dim(m)).copied().or_else(|| self.member_left_out(d.name(), ctx));
             let id = match m {
                 Some(Mem { id: MId::Element(e), .. }) => e,
                 Some(_) => {

@@ -52,6 +52,20 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
 * `[Dim].[Attr]` and `[Dim].[Hier].[Attr]` (when no member has that name) are the attribute
   value of the hierarchy's current member, e.g. `Filter(set, [Entities].[Region] = 'EMEA')`.
   In a value context the attribute wins over a hierarchy of the same name.
+* The current member of a hierarchy is the row's member of its dimension, whichever hierarchy
+  of the dimension the row is of: over members of `[Entities].[By Size]`, `[Entities].[Region]`,
+  `[Entities].[Entities].[Region]`, `[Entities].[By Size].[Region]`,
+  `[Entities].CurrentMember.Properties('Region')` and `.CurrentMember.Name` all read the row's
+  member, a leaf or a consolidation. This is so in queries, set expressions, dynamic subsets and
+  processes alike; navigation (`.Parent`, `.Children`) starts from that member and stays in the
+  hierarchy it is of. In a row with members of several hierarchies of the dimension (a tuple, or
+  one `Filter` within another) the hierarchy that is named decides; where the row has no member
+  of that one, the last of the others. (In a query of a cube, the default member of the
+  dimension's own hierarchy, where it has every leaf, counts as no member when one of another
+  hierarchy comes after it: in `([Entities].[Entities].[Total], [Entities].[By Size].[Small])`
+  every spelling reads `Small`.) With no member of the dimension in the row it is the default
+  member of the hierarchy named; in a query of a cube with that dimension, the member the cell
+  has. A member written out is always that member.
 * `.Properties('Attr')` returns text; `.Properties('Attr', TYPED)` returns numbers for numeric
   attributes. `Properties('MEMBER_UNIQUE_NAME')` leaves out the hierarchy when it is named like
   the dimension (`[Version].[Actual]`), as TM1 does.

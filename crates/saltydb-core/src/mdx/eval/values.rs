@@ -48,13 +48,15 @@ impl<'a> Evaluator<'a> {
                 // (Beside a member of another hierarchy of its dimension,
                 // not in its place: see `Meet`.)
                 c[p] = if self.must_meet(c[p], *m) { self.meet(c[p], *m) } else { self.placed(*m) };
-            } else if let Some(s) = hi.slot {
-                while c.len() <= s {
-                    let h = self.extra_slots[c.len() - self.dims.len()];
-                    let first = self.first_root(h).unwrap_or(Mem::el(h, 0));
-                    c.push(first);
+            } else {
+                // (Of a dimension outside the cube: after the cube's
+                // positions, one member of each hierarchy, in the order
+                // they came, as a `Meet` holds them.)
+                let n = self.dims.len();
+                match c.iter_mut().skip(n).find(|x| x.h == m.h) {
+                    Some(same) => *same = *m,
+                    None => c.push(*m),
                 }
-                c[s] = *m;
             }
         }
         c
