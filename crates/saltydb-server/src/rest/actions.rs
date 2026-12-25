@@ -657,8 +657,10 @@ fn cube_action(
         }
         // `{"Shard": n}`: moves the cube to shard `n` (its cells are copied
         // while it stays readable; writers wait).
+        // (Where cubes lie is the cluster's, not the model's: full
+        // administrators only, as `saltydb.Rebalance`.)
         "saltydb.movetoshard" => {
-            if !principal().can_change_model() {
+            if !principal().admin {
                 return Err(Error::denied(Denial::NoAdmin).into());
             }
             let shard =

@@ -174,6 +174,16 @@ pub fn builtin_group_named(model: &Model, name: &str) -> Option<&'static str> {
     })
 }
 
+/// The group of this name as a model has it, whatever the case and the
+/// spaces, and never by an alias (whoever writes the attributes of
+/// `}Groups` names an alias): for names that come from outside, as an
+/// identity provider's groups do.
+pub fn group_named<'m>(model: &'m Model, name: &str) -> Option<&'m str> {
+    let groups = model.dimension(GROUPS).ok()?;
+    let id = groups.try_lookup_in(groups.default_hierarchy()?, name)?;
+    Some(groups.element_name(id)).filter(|n| crate::name::names_equal(n, name))
+}
+
 /// Whether a name means the group `ADMIN` in a model (see
 /// [`builtin_group_named`]).
 pub fn is_admin_group(model: &Model, name: &str) -> bool {
@@ -210,6 +220,15 @@ fn is_security_dimension(dimension: &str) -> bool {
     [CLIENTS, GROUPS].iter().any(|d| crate::name::names_equal(d, dimension))
 }
 
+/// Whether a dimension's elements are what the security cubes know users
+/// by: the capabilities, the properties of users, the overlays. (An element
+/// taken out of one takes the cells over it: what they denied is lifted.)
+fn is_dimension_of_rights(dimension: &str) -> bool {
+    [CLIENT_PROPERTIES, FEATURES, PERMISSIONS, OVERLAY_DIMENSION, APPLICATION_ENTRIES]
+        .iter()
+        .any(|d| crate::name::names_equal(d, dimension))
+}
+
 fn is_security_attribute_cube(cube: &str) -> bool {
     crate::name::with_key(cube, |k| {
         crate::name::with_key(crate::cube::ATTRIBUTES_PREFIX, |p| k.strip_prefix(p)).is_some_and(is_security_dimension)
@@ -220,11 +239,23 @@ fn is_security_attribute_cube(cube: &str) -> bool {
 /// memberships (the elements, hierarchies and attributes of `}Clients` and
 /// `}Groups` included), application tokens, and the security cubes (their
 /// cells, rules, the cubes themselves). What a process without security
-/// access (`HasSecurityAccess`) may not do, by whichever function. Names
-/// are compared as the model resolves them (case and spaces ignored).
+/// access (`HasSecurityAccess`) may not do, by whichever function. (An
+/// element taken out of a dimension of rights counts too, and one made a
+/// total: the cells over it go.) Names are compared as the model resolves them (case and spaces ignored).
 pub fn touches_security(op: &crate::Op) -> bool {
     use crate::Op;
     match op {
+        Op::DeleteDimension { name: dimension }
+        | Op::DeleteHierarchy { dimension, .. }
+        | Op::DeleteElement { dimension, .. }
+        | Op::DetachElement { dimension, .. }
+        | Op::ReleaseElements { dimension }
+        | Op::ReplaceHierarchy { dimension, .. }
+        | Op::AddEdge { dimension, .. }
+            if is_dimension_of_rights(dimension) =>
+        {
+            true
+        }
         Op::CreateUser { .. }
         | Op::UpdateUser { .. }
         | Op::DeleteUser { .. }
@@ -266,8 +297,8 @@ pub fn touches_security(op: &crate::Op) -> bool {
 
 /// Whether a change of the model is a change of the users, the groups or
 /// the security cubes, which data administrators (who change the model) do
-/// not make: the elements and hierarchies of `}Clients` and `}Groups`, and
-/// a security cube's rules, its clearing and its deletion. (Its cells are
+/// not make: the elements and hierarchies of `}Clients` and `}Groups`, an
+/// element taken out of the dimensions of rights, and a security cube's rules, its clearing and its deletion. (Its cells are
 /// asked about as cells are; an attribute of a user, a name shown for one,
 /// is any attribute; a security cube made gives nobody a right.) Whoever
 /// manages security too (`manages_security`) may change the rules of a
@@ -553,11 +584,17 @@ impl Principal {
         }
     }
 
-    /// The groups of a user, from `}ClientGroups`.
+    /// The groups of a user, from `}ClientGroups`: the user of that name,
+    /// whatever the case and the spaces, and nobody by an alias. (Whoever
+    /// came with a name that is another user's alias, from an identity
+    /// provider or from a database whose users are trusted, was that user.)
     pub fn for_user(model: &Model, user: &str) -> Option<Principal> {
         let clients = model.dimension(CLIENTS).ok()?;
         let uid = clients.lookup_default(user)?;
         let name = clients.element_name(uid).to_string();
+        if !crate::name::names_equal(&name, user) {
+            return None;
+        }
         let mut groups = Vec::new();
         if let (Ok(cube), Ok(gdim)) = (model.cube(CLIENT_GROUPS), model.dimension(GROUPS)) {
             // Only the user's stored memberships (models can have thousands of

@@ -790,8 +790,12 @@ impl<'db> Run<'db, '_> {
             Builtin::AssignClientToGroup | Builtin::RemoveClientFromGroup => {
                 let model = self.model();
                 // A client or group that does not exist (yet) is ignored.
-                let Some(mut groups) = saltydb_core::security::Principal::for_user(&model, &s(0)).map(|p| p.groups)
-                else {
+                // (Either by an alias too, as any element.)
+                let client = model
+                    .control_id(saltydb_core::security::CLIENTS, &s(0))
+                    .and_then(|id| Some(model.dimension(saltydb_core::security::CLIENTS).ok()?.element_name(id)));
+                let user = client.and_then(|name| saltydb_core::security::Principal::for_user(&model, name));
+                let Some(mut groups) = user.map(|p| p.groups) else {
                     return void;
                 };
                 // (The group as the model finds it, whatever the spelling:

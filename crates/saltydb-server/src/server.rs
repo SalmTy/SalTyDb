@@ -651,6 +651,7 @@ impl Work {
                 ..Default::default()
             },
             cluster: self.registry.cluster.clone(),
+            principal: principal_of(&self.hosted.db, &self.identity.user),
             identity: self.identity.clone(),
             sessions: Some(self.hosted.sessions.clone()),
             session: self.session.clone(),

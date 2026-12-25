@@ -567,16 +567,18 @@ fn run_group(
     let mut txn = db.begin();
     let mut replies: Vec<Reply> = Vec::with_capacity(group.len());
     let mut local = outcomes.clone();
-    let ((), made) = noting_cellsets(|| {
-        for sub in group {
-            let reply = run(&mut txn, svc, sub, roots, &local, budget);
-            record(&mut local, &sub.id, &reply);
-            let failed = reply.status >= 400;
-            replies.push(reply);
-            if failed {
-                break;
+    let (((), made), on_sessions) = crate::rest::ended::sessions_put_off(|| {
+        noting_cellsets(|| {
+            for sub in group {
+                let reply = run(&mut txn, svc, sub, roots, &local, budget);
+                record(&mut local, &sub.id, &reply);
+                let failed = reply.status >= 400;
+                replies.push(reply);
+                if failed {
+                    break;
+                }
             }
-        }
+        })
     });
     let undone = || {
         for id in &made {
@@ -613,7 +615,10 @@ fn run_group(
                 .collect()
         }
         None => match txn.commit() {
-            Ok(_) => replies,
+            Ok(_) => {
+                on_sessions.into_iter().for_each(|done| done());
+                replies
+            }
             Err(e) => {
                 undone();
                 let r = Reply::from(e);

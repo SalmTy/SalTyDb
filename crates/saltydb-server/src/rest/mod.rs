@@ -32,6 +32,7 @@ mod admin;
 mod body;
 mod cells;
 mod elsewhere;
+pub(crate) mod ended;
 mod graph;
 mod render;
 mod writes;
@@ -235,6 +236,9 @@ pub struct Services {
     pub cluster: Option<Arc<crate::cluster::Cluster>>,
     /// Who the request runs as.
     pub identity: crate::auth::Identity,
+    /// Which user of that name asks, as the database had them when the
+    /// request came (see `server::principal_of`).
+    pub principal: Option<ElementId>,
     /// Sessions of the database (`IsActive`, the close action on `ActiveSession`).
     pub sessions: Option<Arc<crate::auth::Sessions>>,
     /// The request's session id, if any.
@@ -267,13 +271,11 @@ impl Services {
         self.session.clone().unwrap_or_else(|| format!("user:{}", self.identity.user.to_lowercase()))
     }
 
-    /// Whom the request's cellsets are kept for: its user, as its database
-    /// has them now (a user made later under the name of a deleted one is
-    /// another; see `server::principal_of`).
+    /// Whom the request's cellsets are kept for: its user (a user made
+    /// later under the name of a deleted one is another, also one made
+    /// while the request runs).
     pub(crate) fn owner(&self) -> crate::cellset::Owner<'_> {
-        let principal =
-            (self.resolve)(&self.database).and_then(|db| crate::server::principal_of(&db, &self.identity.user));
-        crate::cellset::Owner { user: &self.identity.user, principal }
+        crate::cellset::Owner { user: &self.identity.user, principal: self.principal }
     }
 }
 
@@ -773,7 +775,10 @@ impl Backend for Secured<'_> {
         }
         let model = self.inner.model();
         check_ops(&model, &self.principal, &ops)?;
-        self.inner.execute(ops)
+        let ended = ended::Ended::by(&model, &ops);
+        self.inner.execute(ops)?;
+        ended.end();
+        Ok(())
     }
     fn inner(&self) -> Option<&dyn Backend> {
         Some(&*self.inner)
@@ -1972,15 +1977,9 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
                     return Err(Reply::error(400, "75", format!("Subset \"{}\" is used by a view.", s.name)));
                 }
             }
-            let user = match &node {
-                Node::User(u, ..) => Some(u.name.clone()),
-                _ => None,
-            };
+            // (A deleted user's sessions end with the user, on the server
+            // asked: see `ended`.)
             db.execute(vec![delete_op(&model, &node)?])?;
-            // (A deleted user's sessions end with the user, on the server asked.)
-            if let (Some(user), Some(sessions)) = (user, svc.sessions.as_ref()) {
-                sessions.close_user(&user);
-            }
             Ok(Reply::no_content())
         }
         // `[{"Ordinal": n, "Value": v}, ...]`
@@ -2252,8 +2251,20 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
     // (Never a property of the user: taken out before the change.)
     let current = body.as_object_mut().and_then(|m| m.remove("CurrentPassword"));
     if let (Node::User(u, ..), Some(pw)) = (&node, body.get("Password").and_then(Value::as_str)) {
-        // (Hashed once, by the change itself.)
-        password_allowed(&*db, Some(u), pw)?;
+        // (Whose password it is not theirs to set is told that, before
+        // anything that looks at the password: that it is one of the last
+        // ones told a guess from the administrator's password.)
+        let set = Op::UpdateUser {
+            name: u.name.clone(),
+            friendly_name: None,
+            password_hash: Some(String::new()),
+            enabled: None,
+            earlier_kept: 0,
+        };
+        check_ops(model, &principal(), std::slice::from_ref(&set))?;
+        if needs_fresh_sign_in(&set) && !signed_in_lately(&*db, svc) {
+            return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
+        }
         // A change of one's own password gives the current one, where that
         // is asked for (`Security.PasswordChangeNeedsCurrent`).
         let asked = db.settings_of().is_some_and(|d| crate::config::security(d).password_change_needs_current);
@@ -2263,17 +2274,18 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
                 return Err(Reply::error(403, "278", "Give your current password ('CurrentPassword') to change it."));
             }
         }
+        // (Hashed once, by the change itself.)
+        password_allowed(&*db, Some(u), pw)?;
     }
     db.execute(patch_ops(&*db, svc, model, &node, &body, earlier_kept(&*db))?)?;
     // The reference server answers a PATCH with the updated entity.
     let model = db.model();
     // (A user's other sessions end with a change of their password; the
     // session that changed it goes on.)
-    if let (Node::User(u, ..), Some(_), Some(sessions), Some(token)) =
-        (&node, body.get("Password"), &svc.sessions, &svc.session)
-    {
+    if let (Node::User(u, ..), Some(_), Some(token)) = (&node, body.get("Password"), &svc.session) {
         if u.name.eq_ignore_ascii_case(&svc.identity.user) {
-            sessions.pin_password(token, &model);
+            let (token, model) = (token.clone(), model.clone());
+            ended::once_committed(move |sessions| sessions.pin_password(&token, &model));
         }
     }
     let node = match (&segs[..segs.len() - 1], segs.last()) {

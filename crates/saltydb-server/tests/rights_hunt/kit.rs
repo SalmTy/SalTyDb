@@ -16,6 +16,7 @@ pub struct Server {
     /// The database a request goes to when it names none.
     main: String,
     pub registry: Arc<Registry>,
+    config: Config,
     _dir: tempfile::TempDir,
     /// Session cookies by user (a password checked for each request took
     /// most of a test's time).
@@ -57,6 +58,14 @@ impl Answer {
     pub fn header(&self, name: &str) -> &str {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map_or("", |(_, v)| v)
     }
+}
+
+/// The session cookie an answer sets.
+#[track_caller]
+pub fn cookie_of(r: &Answer) -> String {
+    let c = r.header("Set-Cookie").split(';').next().unwrap().to_string();
+    assert!(!c.is_empty(), "no session was opened: {} {}", r.status, r.text);
+    c
 }
 
 pub fn basic(user: &str, password: &str) -> String {
@@ -133,14 +142,33 @@ impl Server {
                 d
             })
             .collect();
-        let served = saltydb_server::testkit::serve(&Config { databases, ..Config::default() });
+        Server::of(dir, Config { databases, ..Config::default() })
+    }
+
+    fn of(dir: tempfile::TempDir, config: Config) -> Server {
+        let served = saltydb_server::testkit::serve(&config);
         Server {
             origin: served.origin(),
-            main: names[0].to_string(),
+            main: config.databases[0].name.clone(),
             registry: served.registry,
+            config,
             _dir: dir,
             cookies: Default::default(),
         }
+    }
+
+    /// The same databases, stopped and opened again.
+    pub fn restarted(self) -> Server {
+        self.restarted_with(|_| {})
+    }
+
+    pub fn restarted_with(self, tune: impl Fn(&mut DatabaseConfig)) -> Server {
+        self.registry.shutdown();
+        let Server { registry, mut config, _dir, .. } = self;
+        drop(registry);
+        config.databases.iter_mut().for_each(tune);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        Server::of(_dir, config)
     }
 
     /// `ann` of the first database, `ann@b` of another.
@@ -170,13 +198,72 @@ impl Server {
         self.plain(db, &[("Authorization", &basic(user, password))], "GET", "Configuration", b"")
     }
 
+    /// A session of its own for a user: its cookie.
+    #[track_caller]
+    pub fn session(&self, who: &str, password: &str) -> String {
+        cookie_of(self.sign_in(who, password).ok())
+    }
+
+    /// A request with a cookie alone, of the first database.
+    pub fn with(&self, cookie: &str, method: &str, path: &str, body: Value) -> Answer {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        self.plain(&self.main, &[("Cookie", cookie)], method, path, body.as_bytes())
+    }
+
+    /// A request of `caller`, by their password, acting as `user`.
+    pub fn acting(&self, caller: &str, user: &str, method: &str, path: &str, body: Value) -> Answer {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let (caller, db) = self.place(caller);
+        let headers = [("Authorization", &*basic(caller, "pw")), (saltydb_server::compat::IMPERSONATE_HEADER, user)];
+        self.plain(db, &headers, method, path, body.as_bytes())
+    }
+
+    /// The requests of `by` for a user are in a new session from now on.
+    pub fn sign_out(&self, who: &str) {
+        self.cookies.lock().unwrap().remove(who);
+    }
+
+    /// Requests in one `$batch`, `group` those of one change set: each
+    /// one's status and body.
+    #[track_caller]
+    pub fn batch(&self, cookie: &str, requests: &[(&str, &str, &str, Value)]) -> Vec<(u16, Value)> {
+        let of = |(i, (group, method, url, body)): (usize, &(&str, &str, &str, Value))| {
+            let mut r = json!({ "id": i.to_string(), "method": method, "url": url });
+            if !group.is_empty() {
+                r["atomicityGroup"] = json!(group);
+            }
+            if !body.is_null() {
+                r["headers"] = json!({ "Content-Type": "application/json" });
+                r["body"] = body.clone();
+            }
+            r
+        };
+        let all: Vec<Value> = requests.iter().enumerate().map(of).collect();
+        let r = self.with(cookie, "POST", "$batch", json!({ "requests": all }));
+        assert_eq!(r.status, 200, "{}", r.text);
+        let one = |r: &Value| (r["status"].as_u64().unwrap() as u16, r["body"].clone());
+        r.body["responses"].as_array().unwrap().iter().map(one).collect()
+    }
+
+    /// An answer kept for later, once it is there.
+    pub fn later(&self, cookie: &str, id: &str) -> Answer {
+        for _ in 0..400 {
+            let r = self.with(cookie, "GET", id, Value::Null);
+            if r.status != 202 {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("no answer for {id}");
+    }
+
     fn cookie(&self, who: &str) -> String {
         if let Some(c) = self.cookies.lock().unwrap().get(who) {
             return c.clone();
         }
         let r = self.sign_in(who, "pw");
         assert_eq!(r.status, 200, "{who} signs in: {}", r.text);
-        let c = r.header("Set-Cookie").split(';').next().unwrap().to_string();
+        let c = cookie_of(&r);
         self.cookies.lock().unwrap().insert(who.to_string(), c.clone());
         c
     }

@@ -326,7 +326,7 @@ default hierarchy by its name, a consolidation of another hierarchy as `Hierarch
 | `POST Cubes('c')/saltydb.CalculatedAreas` | `{"Rules": "..."}` (without `Rules`: the cube's own): the areas of statements that give every leaf cell (or, `Strings`, every cell of text) of theirs a value, as `{"value": [{"Strings", "Area": [{"Dimension", "Elements"}]}]}`. Nothing is stored there that can be seen. For those who may change rules (else `400`, code `63`). Vendor extension. |
 | `POST Cubes('c')/saltydb.StorageAdvice` | The bytes a cell's key and value would take with the cube's dimensions in other orders, fewest first, as `{"BytesPerCell", "value": [{"Dimensions", "Current", "BytesPerCell", "KeyBytesPerCell", "ValueBytesPerCell"}]}` (`BytesPerCell` beside `value`: what the cells take now, filters included). Every order for up to five dimensions, else the order as it is with each dimension moved to either end; worked out on a copy of at most 65,536 cells taken evenly, while writes go on. The first dimension varies fastest in the stored order; a measure dimension last keeps each block of values to one measure. Advice only: nothing changes. Vendor extension. |
 | `POST Cubes('c')/saltydb.RuleWarnings` | Statements of the cube's rules that compile but are likely programmed wrong, as `{"value": [{"LineNumber", "Message"}]}` (a leaf statement reading a dimension only through a total of it, or not zero where the cells it reads are empty; see [rules](rules.md)). Vendor extension. |
-| `POST Cubes('c')/saltydb.MoveToShard` | `{"Shard": n}` moves the cube to shard `n` (admin; the cube stays readable, writers wait). Vendor extension; see [sharding](design/sharding.md). |
+| `POST Cubes('c')/saltydb.MoveToShard` | `{"Shard": n}` moves the cube to shard `n` (full administrators only: `400`, code 63; the cube stays readable, writers wait). Vendor extension; see [sharding](design/sharding.md). |
 
 A cell is a string cell when any of its elements is a `String` element. String cells can be
 written even at consolidated coordinates; numeric consolidated cells cannot (`400`, code `148`)
@@ -686,7 +686,7 @@ See [mdx.md](mdx.md) for the language.
 | --- | --- |
 | `POST ExecuteMDX` | `{"MDX": "SELECT ..."}` runs a query and returns `201` with the new cellset (`{"ID": ...}`); use `$expand=Axes(...),Cells(...)` to get results in the same call |
 | `POST ExecuteMDXSetExpression` | `{"MDX": "{set}"}` returns `201` with a member set: `Ordinal`, `Cardinality`, navigation `Hierarchies`, `Tuples` |
-| `GET Cellsets('id')` | Properties: `ID`. Navigation: `Cube`, `Axes`, `Cells` |
+| `GET Cellsets('id')` | Properties: `ID`. Navigation: `Cube` (as it is now; none once the user may not read it), `Axes`, `Cells` |
 | `GET Cellsets('id')/Axes(n)` | `Ordinal`, `Cardinality`; navigation `Hierarchies`, `Tuples` → `Members`. The last axis is the slicer |
 | `GET Cellsets('id')/Cells`, `Cells(n)` | Cells in ordinal order (axis 0 varies fastest); supports `$select`, `$top`, `$skip` |
 | `POST Cellsets('id')/tm1.Update` | `{"BeginOrdinal": 0, "Value": v}`: the value, or a spreading command, written at the cell of that place, as `Cubes('c')/tm1.UpdateCells` writes at a cell named by its elements; with `"ReferenceCell@odata.bind": [elements]` (and `"ReferenceCube@odata.bind"`) a relative spread (`RP`) takes its proportions from that cell. `204`; a place the cellset does not have, a cell a calculation of the query gives, or a cellset of another database's cube is `400` |

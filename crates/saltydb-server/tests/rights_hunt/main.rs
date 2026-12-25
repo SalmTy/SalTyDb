@@ -4,9 +4,11 @@
 //! passes no test here).
 
 mod accounts;
+mod change;
 mod elsewhere;
 mod kit;
 mod objects;
 mod queries;
+mod roles;
 mod spreads;
 mod values;

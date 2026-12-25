@@ -1441,7 +1441,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 let (written, writes) = validate_writes(model, cube, cells, op.adds())?;
                 effects.push(cell_effect(written, writes, op.adds()));
                 if names_equal(cube, crate::security::CLIENT_PROPERTIES) {
-                    sync_disabled_users(model, cells);
+                    sync_disabled_users(model, cells, op.adds(), now);
                 }
             }
         }
@@ -1636,12 +1636,39 @@ fn write_property(
     Ok(())
 }
 
-/// `IsDisabled` written in `}ClientProperties` disables or enables the user.
-pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite]) {
-    for (user, enabled) in crate::security::enabled_by(model, crate::security::CLIENT_PROPERTIES, cells) {
+/// `IsDisabled` written in `}ClientProperties` disables or enables the
+/// user; added to (`adds`), by what the cell then holds. A user enabled is
+/// in use from now, as one enabled by `Op::UpdateUser` is.
+pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite], adds: bool, now: u64) {
+    use crate::security::{enabled_by, CLIENTS, CLIENT_PROPERTIES};
+    if adds {
+        // (One after another: a cell may be added to more than once.)
+        for c in cells {
+            let mut c = c.clone();
+            {
+                let (Ok(clients), Ok(cube)) = (model.dimension(CLIENTS), model.cube(CLIENT_PROPERTIES)) else { return };
+                // (The cell follows the user, whom a change before this one
+                // may have changed, its write not yet applied: of an
+                // enabled user it is 0, of a disabled one not.)
+                let user = clients.element(c.coords[0]).and_then(|_| model.user(clients.element_name(c.coords[0])));
+                let was = match (user.map(|u| u.enabled), model.read_cell(cube, &c.coords)) {
+                    (Some(false), Ok(CellValue::Number(n))) if n != 0.0 => n,
+                    (Some(false), _) => 1.0,
+                    _ => 0.0,
+                };
+                c.value = CellValue::Number(was + c.value.as_number().unwrap_or(0.0));
+            }
+            sync_disabled_users(model, &[c], false, now);
+        }
+        return;
+    }
+    for (user, enabled) in enabled_by(model, CLIENT_PROPERTIES, cells) {
         if model.users.get(&NameKey::new(&user)).is_some_and(|u| u.enabled != enabled) {
             if let Some(u) = Arc::make_mut(&mut model.users).get_mut(&NameKey::new(&user)) {
                 u.enabled = enabled;
+                if enabled {
+                    u.last_active_ms = u.last_active_ms.max(now);
+                }
             }
         }
     }

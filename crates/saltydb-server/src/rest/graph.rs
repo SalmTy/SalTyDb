@@ -983,7 +983,8 @@ impl Node {
                     .collect(),
             ),
             (Node::Cellset(cs), "cube") => match (&cs.database, model.cube(&cs.cube)) {
-                (None, Ok(c)) => Nav::One(cube_node(model, c)),
+                // (The cube is as it is now, and so is the right to read it.)
+                (None, Ok(c)) if who.cube_level(model, c.name()).can_read() => Nav::One(cube_node(model, c)),
                 _ => Nav::Null("Cube"),
             },
             (Node::Cellset(cs), "axes") => {
@@ -1023,7 +1024,7 @@ impl Node {
             (Node::Member(m, _), "hierarchy") => {
                 Nav::One(Node::Hierarchy(m.dimension.clone(), m.hierarchy.to_string()))
             }
-            (Node::Member(m, _), "element") => match m.element {
+            (Node::Member(m, _), "element") => match m.element.filter(|e| readable(&m.dimension, *e)) {
                 Some(e) => Nav::One(Node::Element(m.dimension.clone(), (&*m.hierarchy).into(), e)),
                 None => Nav::Null("Element"),
             },
@@ -1782,14 +1783,14 @@ pub(super) fn root_key(model: &Model, prop: &str, k: &Key) -> R<Node> {
             Ok(cube_node(model, c))
         }
         "users" => {
-            if !p.can_manage_security() && !name.eq_ignore_ascii_case(&p.user) {
+            if !p.can_manage_security() && !names_equal(name, &p.user) {
                 return Err(Error::not_found("User", name.clone()).into());
             }
             user_node(model, name).ok_or_else(|| Error::not_found("User", name.clone()).into())
         }
         "groups" => group_names(model)
             .into_iter()
-            .find(|g| g.eq_ignore_ascii_case(name))
+            .find(|g| names_equal(g, name))
             .map(Node::Group)
             .ok_or_else(|| Error::not_found("Group", name.clone()).into()),
         _ => Err(unresolved(prop, "EntityContainer")),

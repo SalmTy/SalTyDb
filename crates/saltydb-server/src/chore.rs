@@ -245,9 +245,16 @@ fn is_tasks(seg: &Segment) -> bool {
     seg.name.eq_ignore_ascii_case("Tasks")
 }
 
+/// Whom a chore the server runs by itself is run for: the configured
+/// administrator (`Security.AdminUser`). (It was `Admin`, whoever that
+/// is where another is configured.)
+fn server_user(db: &Database) -> String {
+    crate::config::security(db).admin_user.clone()
+}
+
 /// Runs a chore as an administrator (startup chores).
 pub(crate) fn run_as_admin(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore) -> R<bool> {
-    run(db, logs, chore, "Admin", true, None)
+    run(db, logs, chore, &server_user(db), true, None)
 }
 
 /// Runs a chore and stores its tasks' error logs. Returns whether any task
@@ -323,8 +330,8 @@ pub fn spawn_scheduler(
                     continue;
                 }
                 // Listed (and cancellable) while it runs.
-                let registration =
-                    threads.register(db.name(), "Chore", "Admin", format!("Chore: {}", chore.name), None);
+                let user = server_user(&db);
+                let registration = threads.register(db.name(), "Chore", &user, format!("Chore: {}", chore.name), None);
                 // (Asked once listed: a stopping server waits for what is
                 // listed when it stops, and what is listed after sees this.)
                 if stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -332,7 +339,7 @@ pub fn spawn_scheduler(
                 }
                 let result = {
                     let _token = saltydb_core::cancel::installed(Some(registration.info.token.clone()));
-                    run(&db, &logs, &chore, "Admin", true, None)
+                    run(&db, &logs, &chore, &user, true, None)
                 };
                 drop(registration);
                 if let Err(e) = result {

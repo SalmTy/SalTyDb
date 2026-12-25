@@ -519,6 +519,16 @@ impl Sessions {
         self.open.lock().map.values().any(|(i, _)| i.user.eq_ignore_ascii_case(user))
     }
 
+    /// Lets the sessions of a user on this server in no more, the user
+    /// disabled here or enabled again: each closes at its next request with
+    /// its cookie alone. (Listed until then, and the user active.)
+    pub fn end_when_used(&self, user: &str) {
+        let mut open = self.open.lock();
+        let of_user = open.map.iter().filter(|(_, (i, _))| i.user.eq_ignore_ascii_case(user));
+        let sids: Vec<u64> = of_user.map(|(sid, _)| *sid).collect();
+        open.password_at.extend(sids.into_iter().map(|sid| (sid, NOBODYS)));
+    }
+
     /// Ends the sessions of a user on this server, when the user is
     /// deleted here. (They ended with their next request, and until then
     /// counted for whoever had the name: a user made again under it was
@@ -528,12 +538,18 @@ impl Sessions {
     }
 }
 
-/// A fingerprint of a user's password hash (0 without one).
+/// A fingerprint no user has (`password_print` gives 0 or an odd one).
+const NOBODYS: u64 = 2;
+
+/// A fingerprint of a user and of their password hash (0: no such user).
+/// (Of the user too, by their element among the users, whose id is never
+/// given to another: one without a password, deleted and made again, was
+/// taken for the first one in a session opened before.)
 fn password_print(model: &saltydb_core::Model, user: &str) -> u64 {
     use std::hash::{Hash, Hasher};
-    let Some(hash) = model.user(user).and_then(|u| u.password_hash.as_deref()) else { return 0 };
+    let Some(known) = model.user(user) else { return 0 };
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    hash.hash(&mut h);
+    (model.control_id(saltydb_core::security::CLIENTS, user), &known.password_hash).hash(&mut h);
     h.finish() | 1
 }
 
@@ -1106,6 +1122,8 @@ pub fn authenticate(
             {
                 Some((id, existing)) if existing == identity => {
                     sessions.proved(&id);
+                    // (The credentials given now open it again.)
+                    sessions.pin_password(&id, &db.model());
                     (None, false)
                 }
                 _ if stateless => {
@@ -1113,6 +1131,7 @@ pub fn authenticate(
                     // administrator's token acts as several users).
                     let key = format!("{}\n{}", token_hash(value), identity.user.to_lowercase());
                     let (token, opened) = sessions.for_credential(&key, &identity);
+                    sessions.pin_password(&token, &db.model());
                     if opened {
                         sessions.name_client(&token, headers);
                     }
@@ -1195,9 +1214,17 @@ pub fn identity_in(
     model.user(&p.user).is_none_or(|u| u.enabled).then(|| Identity::from_principal(&p))
 }
 
-/// Failed Basic logins in a row, by (database, user).
-static FAILED_LOGINS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(String, NameKey), u32>>> =
-    std::sync::LazyLock::new(Default::default);
+/// Failed Basic logins in a row, by the database's folder and the user (by
+/// their element among the users: one made later under the name begins
+/// anew, as in another database of the same name).
+static FAILED_LOGINS: std::sync::LazyLock<Mutex<HashMap<Account, u32>>> = std::sync::LazyLock::new(Default::default);
+
+type Account = (String, Option<saltydb_core::ElementId>);
+
+fn account(db: &Database, user: &str) -> Account {
+    let id = db.model().control_id(saltydb_core::security::CLIENTS, user);
+    (db.config().storage.data_directory.to_string_lossy().into_owned(), id)
+}
 
 /// Refused sign-ins of an address written to the audit log one by one in a
 /// minute; the rest of the minute are counted, and the count written.
@@ -1319,9 +1346,10 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
     if max == 0 {
         return;
     }
+    let account = account(db, user);
     let n = {
         let mut fails = FAILED_LOGINS.lock();
-        let n = fails.entry((db.name().to_lowercase(), NameKey::new(user))).or_insert(0);
+        let n = fails.entry(account.clone()).or_insert(0);
         *n += 1;
         *n
     };
@@ -1335,7 +1363,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
                 attempts = n,
                 "failed logins of the only administrator: not disabled"
             );
-            FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), NameKey::new(user)));
+            FAILED_LOGINS.lock().remove(&account);
             return;
         }
         match db.execute(vec![Op::UpdateUser {
@@ -1348,7 +1376,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
             Ok(_) => {
                 tracing::warn!(database = db.name(), user, attempts = n, "account disabled after failed logins");
                 db.audit_event(user, "User", user, format!("Disabled after {n} failed sign-ins"));
-                FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), NameKey::new(user)));
+                FAILED_LOGINS.lock().remove(&account);
             }
             Err(e) => {
                 tracing::error!(
@@ -1392,7 +1420,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
                 return None;
             }
             GUESSES.lock().remove(&who);
-            FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), NameKey::new(&u.name)));
+            FAILED_LOGINS.lock().remove(&account(db, &u.name));
             let from = peer.map_or_else(|| "an unknown address".to_string(), |p| p.to_string());
             if !may_sign_in(db, u, Some(&from)) {
                 return None;
@@ -1541,26 +1569,16 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
     }
     // The reference server groups from }ClientGroups plus the token's groups that exist.
     let mut principal = Principal::for_user(&model, &user)?;
-    if let Ok(gdim) = model.dimension(saltydb_core::security::GROUPS) {
-        if let Some(gh) = gdim.default_hierarchy() {
-            for g in token_groups {
-                // (A group given as a path, `/name`, as some providers
-                // give theirs: by its name.)
-                let found = gdim.lookup_in(gh, &g).or_else(|e| match g.strip_prefix('/') {
-                    Some(name) if !name.is_empty() => gdim.lookup_in(gh, name),
-                    _ => Err(e),
-                });
-                if let Ok(id) = found {
-                    let name = gdim.element_name(id).to_string();
-                    let administers = saltydb_core::security::is_builtin_group(&name);
-                    if administers && !cfg.administrator_groups_from_token {
-                        continue;
-                    }
-                    if !principal.in_group(&name) {
-                        principal.groups.push(name);
-                    }
-                }
-            }
+    for g in token_groups {
+        // (A group given as a path, `/name`, as some providers give theirs:
+        // by its name. By an alias none is found: see `group_named`.)
+        use saltydb_core::security::{group_named, is_builtin_group};
+        let found = group_named(&model, &g).or_else(|| group_named(&model, g.strip_prefix('/')?));
+        let Some(name) = found.filter(|n| cfg.administrator_groups_from_token || !is_builtin_group(n)) else {
+            continue;
+        };
+        if !principal.in_group(name) {
+            principal.groups.push(name.to_string());
         }
     }
     // (The configured administrator is one already.)

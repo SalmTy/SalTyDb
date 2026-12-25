@@ -48,7 +48,10 @@ user it was made for (see [Application tokens](#application-tokens)).
   in place.
 * A session is its user's as the user is now: the groups are read again when users or
   memberships change (an administrator taken out of `ADMIN` is none in a session opened
-  before), and the session of a user who is disabled or deleted is closed. A change of a user's
+  before), and the session of a user who is disabled or deleted is closed, at its next request at
+  the latest (a disabled user's `IsActive` reads true until then): also of one enabled or made again before its next request (on a cluster a user enabled again on another node is
+  let on in the sessions of this one that sent nothing meanwhile). In a change set of a `$batch`
+  sessions are closed once it has committed. A change of a user's
   password closes the user's other sessions; the session that changed it goes on. A request
   already admitted keeps the rights it was admitted with to its end: the requests of a `$batch`
   and a request answered later (`respond-async`) are one request, and what changed reaches the
@@ -60,7 +63,8 @@ user it was made for (see [Application tokens](#application-tokens)).
 * **Re-authentication** (`Security.ReauthMinutes`, off by default): a session whose user gave
   their credentials longer ago than that many minutes may not create, change or delete users
   and groups (a user's own password and name included), change memberships, make application
-  tokens, change the elements of `}Clients` or `}Groups`, write the cells or the rules of
+  tokens, change the elements of `}Clients` or `}Groups`, take an element out of the dimensions
+  of the security cubes (`}Features`, `}ClientProperties` and the like), write the cells or the rules of
   control cubes or delete one (`}ClientGroups`, `}CubeSecurity`, `}ElementSecurity_*`,
   `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are not guarded), take a backup or a purge, add, remove or rebalance cluster nodes, or
   `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
@@ -156,7 +160,8 @@ next start, and the one named before an ordinary user (an administrator only whi
 * Token groups (`GroupsClaim`: a list of names, or one name) that exist as TM1 groups are added
   to the user's `}ClientGroups` memberships for that request. Map provider groups to rights by
   creating groups with the same names: the names as the provider sends them, which for
-  Microsoft Entra ID are the groups' object ids. A group sent as a path (`/name`, as Keycloak
+  Microsoft Entra ID are the groups' object ids. (An alias of a group is not its name here, nor is
+  an alias of a user the user's: whoever writes attributes writes those.) A group sent as a path (`/name`, as Keycloak
   sends them) is taken by its name. The four administrator groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,
   `OperationsAdmin`) are the exception: a claim naming one is passed over unless
   `AdministratorGroupsFromToken` is on, and their members are otherwise set in the database.
@@ -306,7 +311,7 @@ server: a client obtains the token from the provider and sends it.
 | Group | May |
 | --- | --- |
 | `ADMIN` | Everything; security cubes do not apply. |
-| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, a security cube's rules, its deletion (`400`, code `63`). Read and write every cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
+| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, an element taken out of `}Features`, `}Permissions`, `}ClientProperties`, `}SecurityOverlay` or `}ApplicationEntries`, a security cube's rules, its deletion (`400`, code `63`). Read and write every cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
 | `SecurityAdmin` | Manage users, groups and security cubes (written without an entry). See every element of every dimension, and list every other cube: its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. |
 | `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`403`, `ObjectSecurityNoAdminRights`). |
 | `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), set the loggers and the configuration that can change. The event log and the loggers are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries` and set loggers; another database's read the lines that name their database (`database=<name>`). |
@@ -510,7 +515,8 @@ names and default members) is described in [mdx.md](mdx.md#level-names-and-defau
 `}ClientProperties` (`}Clients` x `}ClientProperties`) holds per-user properties:
 * `ReadOnlyUser` other than 0: the user writes no cells (`400`, code 179); administrators are exempt;
 * `IsDisabled` follows the user's `Enabled` flag both ways (writing one changes the other); a
-  disabled user cannot log in (`401`);
+  disabled user cannot log in (`401`), and one enabled again either way is in use from then
+  (`MaxInactiveDays`);
 * `PasswordLastTimeUpdated` is set when a password is set (`yyyymmddhhmmss`, UTC);
 * the other properties are stored only (`PASSWORD` stays empty: passwords are kept as hashes
   elsewhere).
@@ -568,7 +574,9 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
 * A run started by a user outside `ADMIN` may change data and dimensions, but changing security
   (`AddClient`, `DeleteClient`, `AddGroup`, `DeleteGroup`, `AssignClientToGroup`,
   `RemoveClientFromGroup`) aborts it unless the process has `HasSecurityAccess`, and so does
-  writing a security cube's cells (`CellPutS` into `}ClientGroups`, `}CubeSecurity` and the others),
+  writing a security cube's cells (`CellPutS` into `}ClientGroups`, `}CubeSecurity` and the others)
+  and taking an element out of a dimension those cells are kept by (`UseSandbox` out of
+  `}Features` would lift every `DENY` of it),
   whatever the user may write in the cube, as on the reference server. With it, whoever may run
   the process changes security. Each process goes by its own `HasSecurityAccess`: one called with
   `ExecuteProcess` (or `RunProcess`) by a process that has it does not inherit it, and one that has
@@ -576,7 +584,8 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
 
 Chores follow `}ChoreSecurity` (`}Chores` x `}Groups`) the same way: users outside `ADMIN` see and
 run only chores with `READ`; only administrators change them. A chore's tasks run with the
-caller's security access. `ElementSecurityPut` also counts as a security change.
+caller's security access; one run on its schedule, or at the start, is the configured
+administrator's (`AdminUser`). `ElementSecurityPut` also counts as a security change.
 
 ## Private objects
 
