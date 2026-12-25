@@ -262,8 +262,9 @@ fn counted() -> (work::Work, u64) {
     }
 }
 
-/// Runs `f` `runs` times and prints the best time, the bytes one run asked
-/// for, and what one run counted.
+/// Runs `f` `runs` times and prints the best time, and the bytes the last
+/// run asked for and what it counted (what only a first run does is a
+/// measurement of its own, of one run).
 fn measure(label: &str, runs: usize, mut f: impl FnMut()) -> work::Work {
     let mut best = Duration::MAX;
     let mut done = (work::Work::default(), 0);
@@ -356,15 +357,18 @@ fn rights_of(shape: Shape) {
         ask(cookie, "DELETE", &format!("Cellsets('{id}')"), None);
         v["Cells"].as_array().unwrap().len()
     };
+
+    // Cells under security: 500 elements by twelve months. (Before anything
+    // else asks for the rights on cells of the cube, the filter below too.)
+    let first: String = (0..500).map(|i| format!("[Item].[Item].[i{i}]")).collect::<Vec<_>>().join(", ");
+    let secured = format!("SELECT [Month].[Month].Members ON 0, {{{first}}} ON 1 FROM [Sales]");
+    let cold = measure("a grid of secured cells, for the first time", 1, || assert!(grid(one, &secured) > 0));
+    let warm = measure("a grid of secured cells, again", 3, || assert!(grid(one, &secured) > 0));
+    assert!(cold != warm, "the first grid found the rights on its cells made already");
     let filter = "SELECT {FILTER([Item].[Item].Members, [Sales].([Month].[Month].[m0]) > 900)} ON 0 FROM [Sales] \
                   WHERE ([Month].[Month].[m0])";
     measure("a filter of the secured dimension", 3, || assert!(grid(one, filter) > 0));
 
-    // Cells under security: 500 elements by twelve months.
-    let first: String = (0..500).map(|i| format!("[Item].[Item].[i{i}]")).collect::<Vec<_>>().join(", ");
-    let secured = format!("SELECT [Month].[Month].Members ON 0, {{{first}}} ON 1 FROM [Sales]");
-    measure("a grid of secured cells, for the first time", 1, || assert!(grid(one, &secured) > 0));
-    measure("a grid of secured cells, again", 3, || assert!(grid(one, &secured) > 0));
     let right = |value: &str| {
         let item = ids(&db, "Item", ["i900".to_string()].into_iter())[0];
         let month = ids(&db, "Month", ["m0".to_string()].into_iter())[0];
