@@ -1689,7 +1689,8 @@ impl<'a> Evaluator<'a> {
                     let hit = match &subject {
                         Some(s) => {
                             let wv = self.eval_scalar(w, ctx)?;
-                            compare(s, &wv, !self.model.mdx_ignores_case) == Some(std::cmp::Ordering::Equal)
+                            // (As `=` compares: a number is no text.)
+                            Self::truthy(&scalar_binary(BinOp::Eq, !self.model.mdx_ignores_case, s, &wv))
                         }
                         None => Self::truthy(&self.eval_scalar(w, ctx)?),
                     };

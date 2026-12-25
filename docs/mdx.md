@@ -249,6 +249,9 @@ the same rows and columns on every run.
   sorts without regard to case with either setting, as in TM1, and names are found without it;
   `InStr` regards case. `+` joins two texts; a text with a number,
   or in any other arithmetic, gives an empty value.
+* A number and a text are never equal and neither is above the other: `=`, `<>`, `<`, `<=`, `>` and
+  `>=` between them are all false, and `CASE x WHEN y` takes a branch where `x = y`
+  (`CASE "10" WHEN 10` does not match).
 * A text is not a number, whatever is written in it. `Sum`, `Avg`, `Min`, `Max`, `Median`, `Stdev`,
   `Var` and their variants, and `Aggregate(set, expression)`, leave texts out: over texts alone they
   give an empty value. A minus sign before a text gives an empty value, as other arithmetic with one

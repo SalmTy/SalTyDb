@@ -369,6 +369,48 @@ fn texts_are_ranked_as_texts() {
     }
 }
 
+/// `CASE x WHEN y` takes the branch where `x = y`: a number and a text are
+/// never equal, whichever comes first.
+#[test]
+fn a_case_compares_by_type() {
+    let db = build();
+    let which = |x: &str, ys: [&str; 2]| {
+        db.cells(&format!(
+            "WITH MEMBER [M].[M].[x] AS CASE {x} WHEN {} THEN \"first\" WHEN {} THEN \"second\" ELSE \"none\" END
+             SELECT {{[M].[M].[x]}} ON 0, {EIGHT} ON 1 FROM [C]",
+            ys[0], ys[1]
+        ))
+        .iter()
+        .map(|c| c[1..2].to_string())
+        .collect::<String>()
+    };
+    let num = "[P].[P].[Num]";
+    let typed = "[P].[P].CurrentMember.Properties(\"Num\", TYPED)";
+    // (a and h are 10, a's text is "10".)
+    for (x, want) in [
+        (num, "fnnnnnnf"),
+        (typed, "fnnnnnnf"),
+        (TEXT, "snnnnnnn"),
+        (CELL, "snnnnnnn"),
+        ("[P].[P].CurrentMember.Properties(\"Num\")", "nnnnnnnn"),
+        ("10", "ffffffff"),
+        ("\"10\"", "ssssssss"),
+    ] {
+        assert_eq!(which(x, ["10", "\"10\""]), want, "{x}");
+    }
+    // The other way round, the attribute after WHEN.
+    assert_eq!(which("10", [TEXT, num]), "snnnnnns");
+    assert_eq!(which("\"10\"", [num, TEXT]), "snnnnnnn");
+    // Nothing written is 0 to a number and no text to a text, as with `=`.
+    assert_eq!(which(num, ["\"\"", "0"]), "nnnsnsnn");
+    assert_eq!(which(TEXT, ["0", "\"\""]), "nnnsnnnn");
+    for (x, y) in [("10", "\"10\""), ("\"0\"", "0"), ("0", "\"\""), ("\"a\"", "\"a\""), ("2 + 3", "5"), ("NULL", "0")] {
+        let equal = db.value(&format!("IIF({x} = {y}, \"y\", \"n\")"));
+        assert_eq!(db.value(&format!("CASE {x} WHEN {y} THEN \"y\" ELSE \"n\" END")), equal, "{x}, {y}");
+        assert_eq!(db.value(&format!("CASE {y} WHEN {x} THEN \"y\" ELSE \"n\" END")), equal, "{y}, {x}");
+    }
+}
+
 /// A sort of many texts and numbers together has one order: the texts, then
 /// the numbers. (Each two were compared as their kinds asked for, which is
 /// no order, and the sort could panic.)
