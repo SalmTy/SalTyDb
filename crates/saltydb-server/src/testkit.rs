@@ -227,7 +227,8 @@ pub fn node_started(registry: &Arc<Registry>) {
         let of = |r: &Arc<Registry>| {
             let c = r.cluster()?;
             let groups: String = r.databases().map(|db| c.consensus_report(db.name())).collect();
-            Some(format!("node {} is {:?}: {}\n{groups}", c.config().node_id, c.held(), c.waiting()))
+            let why = r.databases().find_map(|db| c.closed(db)).unwrap_or_else(|| "it serves its databases".into());
+            Some(format!("node {} is {:?}: {why}\n{groups}", c.config().node_id, c.held()))
         };
         let said = || nodes.iter().filter_map(of).collect::<Vec<_>>().join("\n");
         assert!(std::time::Instant::now() < deadline, "the test's cluster is not founded: {}", said());
