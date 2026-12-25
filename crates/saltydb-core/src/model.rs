@@ -16,6 +16,8 @@ use crate::value::CellValue;
 use crate::{Error, Result};
 use rustc_hash::FxHashMap;
 
+mod cubes;
+
 #[derive(Debug, Clone, Default)]
 pub struct Model {
     /// Incremented on every model change; part of cache validity stamps.
@@ -23,7 +25,7 @@ pub struct Model {
     /// The cluster's nodes and shard placement, once set through the catalog.
     pub cluster: Option<crate::config::ClusterMembership>,
     pub(crate) dimensions: IndexMap<NameKey, Arc<Dimension>, FxBuildHasher>,
-    pub(crate) cubes: IndexMap<NameKey, Arc<Cube>, FxBuildHasher>,
+    pub(crate) cubes: cubes::Cubes,
     /// Rules per cube.
     pub(crate) rules: IndexMap<NameKey, Arc<crate::rules::CubeRules>, FxBuildHasher>,
     /// User accounts (see `security`).
@@ -116,6 +118,13 @@ impl Model {
         if self.admin_user != config.security.admin_user {
             self.admin_user.clone_from(&config.security.admin_user);
         }
+    }
+
+    /// Whether element rights are kept at all: the model holds an element
+    /// security cube, of whatever dimension. (Without one every element is
+    /// everybody's.)
+    pub fn secures_elements(&self) -> bool {
+        self.cubes.secure_elements()
     }
 
     /// Whether `user` is the configured administrator (`Security.AdminUser`),

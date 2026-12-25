@@ -184,6 +184,14 @@ impl mdx::MemberFilter for ForeignFilter {
         self.principal.lock().element_allows(&self.model, dimension, element, saltydb_core::security::Level::Read)
     }
 
+    fn restricts_elements(&self) -> bool {
+        self.principal.lock().restricts_elements(&self.model)
+    }
+
+    fn restricts_dimension(&self, dimension: &str) -> bool {
+        self.principal.lock().restricts_dimension(&self.model, dimension)
+    }
+
     fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
         self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
     }

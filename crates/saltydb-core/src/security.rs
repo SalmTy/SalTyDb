@@ -660,6 +660,21 @@ impl Principal {
         self.every_element
     }
 
+    /// Whether an element of `model` may be hidden from the user: never
+    /// where nothing says who sees what (no element security cube). Asked
+    /// of the very model the elements are asked about: a transaction's has
+    /// the cube it made. (Everybody but administrators was taken to be
+    /// kept from some elements, and a query that wants the first few of a
+    /// set made all of it.)
+    pub fn restricts_elements(&self, model: &Model) -> bool {
+        !self.every_element && model.secures_elements()
+    }
+
+    /// The same of one dimension's elements.
+    pub fn restricts_dimension(&self, model: &Model, dimension: &str) -> bool {
+        self.restricts_elements(model) && model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+    }
+
     fn cube_rights(&self, model: &Model, cube: &str) -> (Level, bool) {
         if self.admin {
             return (Level::Admin, false);
@@ -1392,12 +1407,11 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
     }
 
     fn restricts_elements(&self) -> bool {
-        !self.principal.sees_every_element()
+        self.principal.restricts_elements(self.model)
     }
 
     fn restricts_dimension(&self, dimension: &str) -> bool {
-        !self.principal.sees_every_element()
-            && self.model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+        self.principal.restricts_dimension(self.model, dimension)
     }
 
     fn cube_readable(&self, cube: &Cube) -> bool {

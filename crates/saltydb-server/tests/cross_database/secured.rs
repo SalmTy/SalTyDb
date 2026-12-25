@@ -419,3 +419,28 @@ fn dimension_properties_and_localized_attributes_are_those_there() {
         assert_eq!(again, want, "{db} again");
     }
 }
+
+/// A cell of another database named in a query (`[b].[C].(tuple)`): which
+/// elements are hidden is asked of that database's model, not of the one
+/// the query runs in. (`n` has no element security cube at all, `b` has
+/// one, then none, then one again.)
+#[test]
+fn a_cell_there_is_hidden_as_that_databases_element_security_has_it() {
+    let s = secured();
+    s.dim("n", "H", "h1", "");
+    s.dim("n", "HM", "x", "");
+    s.cube("n", "Own", &["H", "HM"]);
+    let mdx = "WITH MEMBER [HM].[HM].[one] AS [b].[C].([R].[R].[r1], [M].[M].[v]) \
+               MEMBER [HM].[HM].[two] AS [b].[C].([R].[R].[r2], [M].[M].[v]) \
+               SELECT {[HM].[HM].[one], [HM].[HM].[two]} ON 0, {[H].[H].[h1]} ON 1 FROM [Own]";
+    let values = || {
+        let v = ok_u(&s, "n", "POST", "ExecuteMDX?$select=ID&$expand=Cells($select=Value)", json!({ "MDX": mdx }));
+        v["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(values(), [json!(1), Value::Null]);
+    s.ok("b", "DELETE", "Cubes('%7DElementSecurity_R')", Value::Null);
+    assert_eq!(values(), [json!(1), json!(2)]);
+    s.cube("b", "}ElementSecurity_R", &["R", "}Groups"]);
+    s.put("b", "}ElementSecurity_R", &[("R", "r2"), ("}Groups", "Gb")], json!("READ"));
+    assert_eq!(values(), [Value::Null, json!(2)]);
+}
