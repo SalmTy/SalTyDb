@@ -448,6 +448,9 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`
   268435713, and writes to them fail (`400`, code 149);
 * consolidations still include restricted cells;
+* a spread needs the right to write the total it is written to as well as the leaves it reaches, and
+  a relative one (`RP` with a reference) the right to read the reference and every populated leaf
+  beneath it (`400`, code 149); a cell hidden from the user among them is not named;
 * rules on the cell security cube work as on any cube.
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as

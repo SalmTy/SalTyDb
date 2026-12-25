@@ -1395,11 +1395,11 @@ pub(super) fn delete_listed_element(
 
 /// A write of cells of a control cube by a user other than an
 /// administrator (see `check_ops`).
-pub(super) fn check_control_cube_write(
+pub(super) fn check_control_cube_write<'c>(
     model: &Model,
     p: &saltydb_core::security::Principal,
-    cube: &str,
-    cells: &[saltydb_core::ops::CellWrite],
+    c: &Cube,
+    cells: impl Iterator<Item = &'c [saltydb_core::ElementId]>,
 ) -> saltydb_core::Result<()> {
     // Control cubes (attributes, picklists, properties, the security cubes):
     // as `Principal::cube_level` gives (`}CubeSecurity`, the rights written
@@ -1408,7 +1408,6 @@ pub(super) fn check_control_cube_write(
     // server: a cube read masked refuses the write (67), a cell read but not
     // written is a string cell refused (285; a number in a cube read but not
     // written, but for attributes, 144), an element not read is not found.
-    let c = model.cube(cube)?;
     if read_only_user(model, &p.user) {
         return Err(Error::denied(Denial::ReadOnlyUser));
     }
@@ -1424,8 +1423,14 @@ pub(super) fn check_control_cube_write(
     use saltydb_core::security::Level;
     let dims = model.cube_dimensions(c)?;
     let mut read_only = !level.can_write();
+    let mut a_number = false;
     for cell in cells {
-        for (d, &e) in dims.iter().zip(&cell.coords) {
+        // A writer of `}ClientGroups` writes memberships of `ADMIN` too, as on
+        // the reference server (a user makes itself an administrator), but for
+        // a security administrator, to whom they are read-only.
+        read_only |= p.admin_membership_read_only(model, c.name(), cell);
+        a_number |= !Cube::is_text(&dims, cell);
+        for (d, &e) in dims.iter().zip(cell) {
             if !p.element_allows(model, d.name(), e, Level::Write) {
                 if !p.element_allows(model, d.name(), e, Level::Read) {
                     return Err(Error::not_found("Element", d.element_name(e)));
@@ -1434,17 +1439,8 @@ pub(super) fn check_control_cube_write(
             }
         }
     }
-    if !level.can_write()
-        && !c.name().starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX)
-        && cells.iter().any(|cell| !saltydb_core::Cube::is_text(&dims, &cell.coords))
-    {
+    if !level.can_write() && !c.name().starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX) && a_number {
         return Err(Error::denied(Denial::CubeNoWrite));
-    }
-    // A writer of `}ClientGroups` writes memberships of `ADMIN` too, as on
-    // the reference server (a user makes itself an administrator), but for
-    // a security administrator, to whom they are read-only.
-    if cells.iter().any(|cell| p.admin_membership_read_only(model, c.name(), &cell.coords)) {
-        read_only = true;
     }
     if read_only {
         return Err(Error::denied(Denial::StringCell));

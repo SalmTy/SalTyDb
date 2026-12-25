@@ -523,9 +523,16 @@ fn update_cellset_as(
                     "The cell is a consolidation: write to its leaves, or spread a value over them.",
                 ));
             }
+            // (Asked of the cell itself, before what the value makes of it; a
+            // cell the cube no longer has is told so below.)
+            if cs.addresses(target_model, target_cube, cell_coords) {
+                crate::rest::check_target(target_model, target_cube, cell_coords, &value)?;
+                crate::rest::spread_capabilities(target_model, target_cube, cell_coords, &value)?;
+            }
             let e =
                 expand_cell(target_model, src, target_cube, cs, &cells, ordinal, value, holds.as_deref(), &mut pages)
                     .map_err(spread_error)?;
+            crate::rest::check_reached(target_model, target_cube, cell_coords, &e)?;
             if let [w] = e.writes.as_slice() {
                 if let Some(filter) = &picklist_filter {
                     if *cell_coords == *w.coords
@@ -566,14 +573,12 @@ fn update_cellset_as(
             "A cellset of another database's cube is not written inside a change set: write it outside one.",
         ));
     }
-    let mut batches = Vec::new();
-    if !hold_ops.is_empty() {
-        batches.push(hold_ops);
-    }
+    // (One change, the holds and the writes: whole or not at all.)
+    let mut ops = hold_ops;
     if !writes.is_empty() {
-        batches.push(vec![Op::WriteCells { cube: cs.cube.clone(), cells: writes }]);
+        ops.push(Op::WriteCells { cube: cs.cube.clone(), cells: writes });
     }
-    for ops in batches {
+    if !ops.is_empty() {
         match &other {
             None => db.execute(ops).map_err(spread_error)?,
             // Another database: checked against the caller's rights there.

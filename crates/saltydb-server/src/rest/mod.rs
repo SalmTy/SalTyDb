@@ -490,6 +490,57 @@ pub(crate) fn read_only_user(model: &Model, user: &str) -> bool {
     matches!(model.read_cell(cube, &[u, p]), Ok(saltydb_core::CellValue::Number(n)) if n != 0.0)
 }
 
+/// Whether a user (no administrator) may write cells of a cube: the user,
+/// the cube, then of each cell what others reserved (`reservations`: of a
+/// total written as its leaves only they are asked about), cell security,
+/// the overlay and the right on each element.
+pub(crate) fn check_cells<'c>(
+    model: &Model,
+    p: &saltydb_core::security::Principal,
+    c: &Cube,
+    cells: impl Iterator<Item = &'c [ElementId]>,
+    reservations: bool,
+) -> saltydb_core::Result<()> {
+    use saltydb_core::security::Level;
+    if c.is_control() {
+        return writes::check_control_cube_write(model, p, c, cells);
+    }
+    if read_only_user(model, &p.user) {
+        return Err(Error::denied(Denial::ReadOnlyUser));
+    }
+    // (A cube read masked: as a control cube's, as on the reference server.)
+    if p.masks_values(model, c.name()) {
+        return Err(Error::denied(Denial::NoWrite));
+    }
+    if !p.cube_level(model, c.name()).can_write() {
+        return Err(Error::denied(Denial::CubeNoWrite));
+    }
+    let dims = model.cube_dimensions(c)?;
+    // Data reservations (administrators write anyway, as on the reference server).
+    let checker = reservations.then(|| model.reservation_checker(c.name(), &dims, &p.user)).flatten();
+    let security = p.cell_security(model, c);
+    let overlay = p.overlay(model, c);
+    for cell in cells {
+        if let Some(denial) = checker.as_ref().and_then(|r| r.conflict(cell)) {
+            return Err(Error::denied(denial));
+        }
+        if security.as_ref().is_some_and(|s| !s.allows(cell, Level::Write))
+            || overlay.as_ref().is_some_and(|o| o.locked(cell))
+        {
+            return Err(Error::denied(Denial::Cell));
+        }
+        for (d, &e) in dims.iter().zip(cell) {
+            if !p.element_allows(model, d.name(), e, Level::Write) {
+                if p.element_allows(model, d.name(), e, Level::Read) {
+                    return Err(Error::denied_as(Denial::Cell, "No write access to an element of the cell."));
+                }
+                return Err(Error::not_found("Element", d.element_name(e)));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, ops: &[Op]) -> saltydb_core::Result<()> {
     // The rights of the built-in groups in the cubes of group rights take
     // no value, from anyone: a string cell refused, as on the reference
@@ -527,52 +578,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
         }
         match op {
             Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } => {
-                if cube.starts_with('}') {
-                    writes::check_control_cube_write(model, p, cube, cells)?;
-                } else {
-                    let c = model.cube(cube)?;
-                    if read_only_user(model, &p.user) {
-                        return Err(Error::denied(Denial::ReadOnlyUser));
-                    }
-                    // (A cube read masked: as a control cube's, as on the
-                    // reference server.)
-                    if p.masks_values(model, c.name()) {
-                        return Err(Error::denied(Denial::NoWrite));
-                    }
-                    if !p.cube_level(model, c.name()).can_write() {
-                        return Err(Error::denied(Denial::CubeNoWrite));
-                    }
-                    let dims = model.cube_dimensions(c)?;
-                    // Data reservations (administrators write anyway, as on the reference server).
-                    if let Some(checker) = model.reservation_checker(c.name(), &dims, &p.user) {
-                        if let Some(denial) = cells.iter().find_map(|cell| checker.conflict(&cell.coords)) {
-                            return Err(Error::denied(denial));
-                        }
-                    }
-                    let security = p.cell_security(model, c);
-                    let overlay = p.overlay(model, c);
-                    for cell in cells {
-                        if security
-                            .as_ref()
-                            .is_some_and(|s| !s.allows(&cell.coords, saltydb_core::security::Level::Write))
-                            || overlay.as_ref().is_some_and(|o| o.locked(&cell.coords))
-                        {
-                            return Err(Error::denied(Denial::Cell));
-                        }
-                        for (d, &e) in dims.iter().zip(&cell.coords) {
-                            use saltydb_core::security::Level;
-                            if !p.element_allows(model, d.name(), e, Level::Write) {
-                                if p.element_allows(model, d.name(), e, Level::Read) {
-                                    return Err(Error::denied_as(
-                                        Denial::Cell,
-                                        "No write access to an element of the cell.",
-                                    ));
-                                }
-                                return Err(Error::not_found("Element", d.element_name(e)));
-                            }
-                        }
-                    }
-                }
+                check_cells(model, p, model.cube(cube)?, cells.iter().map(|c| c.coords.as_slice()), true)?;
             }
             // Annotations: for whoever may read the cell (and is not read-only).
             Op::SetAnnotation { annotation } => {

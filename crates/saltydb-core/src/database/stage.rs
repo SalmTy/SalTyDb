@@ -1811,6 +1811,17 @@ pub(crate) fn locked_elements(model: &Model, cube: &Cube, dims: &[Arc<Dimension>
         .collect()
 }
 
+/// Refuses a value written to a cell a lock holds, for every user, as the
+/// write itself is refused: a total is written as its leaves, which the
+/// lock on it does not hold.
+pub fn check_cell_lock(model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<()> {
+    if !model.has_locks() {
+        return Ok(());
+    }
+    let dims = model.cube_dims(cube)?;
+    check_cell_locks(model, cube, &dims, &[CellWrite { coords: coords.to_vec(), value: CellValue::Number(0.0) }])
+}
+
 /// Whether a cell is locked against writes (its cube or one of its elements).
 pub fn cell_locked(model: &Model, cube: &Cube, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
     model.has_locks()

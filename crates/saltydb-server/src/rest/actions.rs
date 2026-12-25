@@ -8,6 +8,15 @@ use saltydb_core::name::names_equal;
 pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<ElementId>> {
     // (The model's list for the cube, shared: one was built per update.)
     let dims = model.cube_dims(cube)?;
+    // (An element the caller may not read is not found, by the name it was
+    // asked for: its own name, for an alias, is not theirs to know.)
+    let p = principal();
+    let seen = |at: usize, id: ElementId, name: &str| -> R<ElementId> {
+        match p.element_allows(model, dims[at].name(), id, saltydb_core::security::Level::Read) {
+            true => Ok(id),
+            false => Err(Error::not_found("Element", name).into()),
+        }
+    };
     let mut coords: Vec<Option<ElementId>> = vec![None; dims.len()];
     if let Some(binds) = cell.get("Tuple@odata.bind").and_then(Value::as_array) {
         if binds.len() != dims.len() {
@@ -21,7 +30,7 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
             // parsing the path: Dimensions('d')/Hierarchies('h')/Elements('e').
             if let Some((d, h, e)) = plain_binding(s) {
                 if coords[i].is_none() && d.eq_ignore_ascii_case(dims[i].name()) {
-                    coords[i] = Some(dims[i].lookup(h, e)?);
+                    coords[i] = Some(seen(i, dims[i].lookup(h, e)?, e)?);
                     continue;
                 }
             }
@@ -49,7 +58,7 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
             if coords[pos].is_some() {
                 return Err(Reply::error(400, "143", "The values could not be spread over the cells."));
             }
-            coords[pos] = Some(dims[pos].lookup(hname, ename)?);
+            coords[pos] = Some(seen(pos, dims[pos].lookup(hname, ename)?, ename)?);
         }
     } else if let Some(names) = cell.get("Tuple").and_then(Value::as_array) {
         if names.len() != dims.len() {
@@ -57,7 +66,7 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
         }
         for (i, n) in names.iter().enumerate() {
             let n = n.as_str().ok_or_else(|| bad_request("tuple elements must be strings"))?;
-            coords[i] = Some(dims[i].cell_element_or_path(n)?);
+            coords[i] = Some(seen(i, dims[i].cell_element_or_path(n)?, n)?);
         }
     } else {
         return Err(Reply::error(400, "500", "Each cell needs 'Tuple@odata.bind' or 'Tuple'."));
@@ -116,19 +125,85 @@ pub(crate) fn password_allowed(
     Ok(())
 }
 
+/// Whether the caller may write a value to a cell: asked of the cell itself
+/// before the value is looked at, whatever is then stored of it. (A value
+/// spread from a total is stored in its leaves: the rights on the total,
+/// and a lock of it, were asked of nobody, and a spread that writes nothing
+/// was refused nobody.) A hold needs the right to read the cell.
+pub(crate) fn check_target(
+    model: &Model,
+    cube: &Cube,
+    coords: &[ElementId],
+    value: &CellValue,
+) -> saltydb_core::Result<()> {
+    let p = principal();
+    if saltydb_core::spread::is_hold(value) && !Cube::is_text(&model.cube_dims(cube)?, coords) {
+        use saltydb_core::security::CellDenial;
+        return p.cell_access(model, cube, coords).map_err(|denial| match denial {
+            CellDenial::Element(at) => match model.cube_dims(cube) {
+                Ok(dims) => Error::not_found("Element", dims[at].element_name(coords[at])),
+                Err(e) => e,
+            },
+            CellDenial::Cube | CellDenial::Arity => Error::not_found("Cube", cube.name()),
+            CellDenial::Cell => Error::denied(Denial::Cell),
+        });
+    }
+    if !p.admin {
+        check_cells(model, &p, cube, std::iter::once(coords), false)?;
+    }
+    saltydb_core::database::check_cell_lock(model, cube, coords)
+}
+
+/// Whether the caller may write every cell a value is spread into. One at
+/// an element hidden from them is refused as a cell they may not write
+/// (`149`), without its name: they did not name it.
+pub(crate) fn check_reached(
+    model: &Model,
+    cube: &Cube,
+    target: &[ElementId],
+    e: &saltydb_core::spread::Expansion,
+) -> saltydb_core::Result<()> {
+    let p = principal();
+    for total in &e.totals {
+        saltydb_core::database::check_cell_lock(model, cube, total)?;
+    }
+    if p.admin {
+        return Ok(());
+    }
+    let others = e.writes.iter().map(|w| w.coords.as_slice()).filter(|c| *c != target);
+    check_cells(model, &p, cube, e.totals.iter().map(Vec::as_slice), false)
+        .and_then(|()| check_cells(model, &p, cube, others, true))
+        .map_err(unnamed)
+}
+
+/// A refusal of a write for an element hidden from its writer, who did not
+/// name it (a leaf a total is spread into, a cell of a sandbox shared with
+/// them): the cell is one they may not write.
+pub(crate) fn unnamed(e: Error) -> Error {
+    match e {
+        Error::NotFound { kind: "Element", .. } => Error::denied(Denial::Cell),
+        e => e,
+    }
+}
+
 /// Spreading needs the capabilities for it: a spread code needs
 /// `Allow Spreading`, a number typed into a consolidation `Consolidation
-/// TypeIn Spreading`.
-fn spread_capabilities(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellValue) -> R<()> {
+/// TypeIn Spreading`. (An empty value clears a cell: no code.)
+pub(crate) fn spread_capabilities(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellValue) -> R<()> {
     let p = principal();
     if p.admin {
         return Ok(());
     }
     let dims = model.cube_dims(cube)?;
     let kind = Cube::classify(&dims, coords);
+    use saltydb_core::cube::CellKind;
     let need = match (kind, value) {
-        (saltydb_core::cube::CellKind::ConsolidatedNumeric, _) => Some("Consolidation TypeIn Spreading"),
-        (saltydb_core::cube::CellKind::Numeric, CellValue::String(_)) => Some("Allow Spreading"),
+        (CellKind::ConsolidatedNumeric | CellKind::Numeric, CellValue::String(t))
+            if saltydb_core::spread::is_command(t) =>
+        {
+            Some("Allow Spreading")
+        }
+        (CellKind::ConsolidatedNumeric, _) => Some("Consolidation TypeIn Spreading"),
         _ => None,
     };
     match need {
@@ -663,10 +738,17 @@ impl<'a> CellUpdates<'a> {
                         }
                     }
                 };
-                if !principal().cube_level(model, rc.name()).can_read() {
+                let p = principal();
+                if !p.cube_level(model, rc.name()).can_read() {
                     return Err(Error::not_found("Cube", rc.name()).into());
                 }
                 let coords = resolve_tuple(model, &rc, &json!({ "Tuple@odata.bind": cell }))?;
+                if p.masks_values(model, rc.name()) {
+                    return Err(Error::denied(Denial::NoRead).into());
+                }
+                if p.cell_access(model, &rc, &coords).is_err() {
+                    return Err(Error::denied(Denial::Cell).into());
+                }
                 Some((rc, coords))
             }
         })
@@ -675,31 +757,65 @@ impl<'a> CellUpdates<'a> {
     /// The rest of an update, its cell known: the value written or spread
     /// from `at`, against the reference cell where one is given.
     fn update_at(&mut self, at: Vec<saltydb_core::ElementId>, u: &Value, reference: Option<Referred>) -> R<()> {
-        let (model, cube) = (self.model, self.cube);
-        let reference = reference.as_ref().map(|(c, k)| saltydb_core::spread::Reference { cube: c, coords: k.clone() });
+        let model = self.model;
+        let p = principal();
+        let readable = |k: &[ElementId]| reference.as_ref().is_none_or(|(c, _)| p.cell_access(model, c, k).is_ok());
+        let reference = reference.as_ref().map(|(c, k)| saltydb_core::spread::Reference {
+            cube: c,
+            coords: k.clone(),
+            readable: &readable,
+        });
         let value = json_to_cell_value(u.get("Value"))?;
         if u.get("Value").is_none() {
             return Err(bad_request(
                 "Missing properties within Updates parameter. The CubeUpdate complex type requires at least Tuple and Value properties.",
             ));
         }
+        self.value_at(at, value, reference.as_ref()).map(drop)
+    }
+
+    /// A value written to a cell, spread where it is: how many cells it
+    /// writes.
+    fn value_at(
+        &mut self,
+        at: Vec<ElementId>,
+        value: CellValue,
+        reference: Option<&saltydb_core::spread::Reference>,
+    ) -> R<usize> {
+        let (model, cube) = (self.model, self.cube);
+        // (A number for a leaf: written as it is, and asked about with the
+        // others as they are written.)
+        if matches!(value, CellValue::Number(_))
+            && self.holds.is_none()
+            && !self.picklists
+            && Cube::classify(&model.cube_dims(cube)?, &at) == saltydb_core::cube::CellKind::Numeric
+        {
+            self.writes.push(saltydb_core::CellWrite { coords: at, value });
+            return Ok(1);
+        }
+        check_target(model, cube, &at, &value)?;
         spread_capabilities(model, cube, &at, &value)?;
-        let target = self.picklists.then(|| at.clone());
-        let e = saltydb_core::spread::expand(
-            model,
-            &*spread_source(self.db, model),
-            cube,
-            at,
-            value,
-            self.holds.as_deref(),
-            reference.as_ref(),
-        )?;
-        check_picklist(model, cube, target, &e.writes)?;
+        let source = spread_source(self.db, model);
+        let holds = self.holds.as_deref();
+        let e = saltydb_core::spread::expand(model, &*source, cube, at.clone(), value, holds, reference)?;
+        check_reached(model, cube, &at, &e)?;
+        check_picklist(model, cube, self.picklists.then_some(at), &e.writes)?;
+        let written = e.writes.len();
         self.writes.extend(e.writes);
         if let Some(change) = e.holds {
             self.hold_ops.push(Op::SetHolds { user: self.user.clone(), cube: cube.name().into(), change });
         }
-        Ok(())
+        Ok(written)
+    }
+
+    /// The holds and the writes gathered: one change, made whole or not at
+    /// all. (Two, the holds sent with a write that was refused were kept.)
+    fn ops(self) -> Vec<Op> {
+        let mut ops = self.hold_ops;
+        if !self.writes.is_empty() {
+            ops.push(Op::WriteCells { cube: self.cube.name().into(), cells: self.writes });
+        }
+        ops
     }
 
     /// One entry of `Update`: `{"Cells":[{"Tuple@odata.bind":[...]}, ...], "Value": v}`.
@@ -714,24 +830,9 @@ impl<'a> CellUpdates<'a> {
             return Err(Reply::error(400, "500", "'Cells' must contain at least one cell"));
         }
         let first = coords.swap_remove(0);
-        spread_capabilities(model, cube, &first, &value)?;
         let code = matches!(value, CellValue::String(_));
-        let target = self.picklists.then(|| first.clone());
-        let e = saltydb_core::spread::expand(
-            model,
-            &*spread_source(self.db, model),
-            cube,
-            first,
-            value,
-            self.holds.as_deref(),
-            None,
-        )?;
-        check_picklist(model, cube, target, &e.writes)?;
-        self.spread |= code && e.writes.len() > 1;
-        self.writes.extend(e.writes);
-        if let Some(change) = e.holds {
-            self.hold_ops.push(Op::SetHolds { user: self.user.clone(), cube: cube.name().into(), change });
-        }
+        let written = self.value_at(first, value, None)?;
+        self.spread |= code && written > 1;
         Ok(())
     }
 }
@@ -774,15 +875,13 @@ pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>
             u.entry(&entry)?;
         }
     }
-    let CellUpdates { writes, hold_ops, spread, .. } = u;
-    if !hold_ops.is_empty() {
-        db.execute(hold_ops)?;
-    }
-    if !writes.is_empty() {
-        // A spread code that reaches a rule cell (`Update`): the reference
-        // server reports the cell as not updatable (a direct write reports
-        // the rule).
-        db.execute(vec![Op::WriteCells { cube: cube.name().into(), cells: writes }]).map_err(|err| match err {
+    let spread = u.spread;
+    // A spread code that reaches a rule cell (`Update`): the reference
+    // server reports the cell as not updatable (a direct write reports
+    // the rule).
+    let ops = u.ops();
+    if !ops.is_empty() {
+        db.execute(ops).map_err(|err| match err {
             saltydb_core::Error::RuleApplies if spread => Reply::from(saltydb_core::Error::NotUpdatable),
             other => attribute_write_error(cube, other),
         })?;
@@ -833,13 +932,9 @@ fn update_cellset_cell(db: &mut dyn Backend, model: &Model, cs: &Cellset, u: &Va
         _ => updates.reference(u)?,
     };
     updates.update_at(at, u, reference)?;
-    let CellUpdates { writes, hold_ops, .. } = updates;
-    if !hold_ops.is_empty() {
-        db.execute(hold_ops)?;
-    }
-    if !writes.is_empty() {
-        db.execute(vec![Op::WriteCells { cube: cube.name().into(), cells: writes }])
-            .map_err(|err| attribute_write_error(&cube, err))?;
+    let ops = updates.ops();
+    if !ops.is_empty() {
+        db.execute(ops).map_err(|err| attribute_write_error(&cube, err))?;
     }
     Ok(Reply::no_content())
 }
@@ -892,12 +987,19 @@ pub(super) fn load_cells(db: &mut dyn Backend, model: &Model, cube: &Cube, body:
         return Err(Error::WrongArity { expected: dims.len(), got: arity }.into());
     }
     // Each position's names, looked up once.
+    // (One the caller may not read is not found, by the name it was sent as.)
+    let p = principal();
     let mut ids: Vec<Vec<ElementId>> = Vec::with_capacity(arity);
     for d in &dims {
         let n = c.u32()? as usize;
         let mut list = Vec::with_capacity(n.min(1 << 20));
         for _ in 0..n {
-            list.push(d.cell_element_or_path(c.text()?)?);
+            let name = c.text()?;
+            let id = d.cell_element_or_path(name)?;
+            if !p.element_allows(model, d.name(), id, saltydb_core::security::Level::Read) {
+                return Err(Error::not_found("Element", name).into());
+            }
+            list.push(id);
         }
         ids.push(list);
     }
