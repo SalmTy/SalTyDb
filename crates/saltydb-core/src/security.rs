@@ -38,6 +38,8 @@ use crate::model::Model;
 use crate::name::NameKey;
 use crate::value::CellValue;
 
+pub mod work;
+
 pub const CLIENTS: &str = "}Clients";
 pub const GROUPS: &str = "}Groups";
 pub const CLIENT_GROUPS: &str = "}ClientGroups";
@@ -466,6 +468,8 @@ pub struct Principal {
     /// checks its cells by them. (Taken out by the asker, put back when it
     /// is done.)
     cell_rights: RefCell<Vec<(std::sync::Arc<Cube>, Box<CellRights>)>>,
+    /// What was asked of it (see `work`).
+    asked: work::Asked,
 }
 
 /// One user's rights on the elements of one dimension, worked out as they
@@ -507,6 +511,7 @@ impl Principal {
             dimensions: RefCell::new(HashMap::new()),
             group_ids: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
+            asked: Default::default(),
         }
     }
 
@@ -620,7 +625,9 @@ impl Principal {
     /// exact level).
     fn level_in(&self, model: &Model, cube: &Cube, object: ElementId, enough: Level) -> Level {
         let mut best = Level::None;
+        let mut read = 0;
         for &gid in self.group_ids(model).iter() {
+            read += 1;
             if let Ok(CellValue::String(v)) = model.read_cell(cube, &[object, gid]) {
                 best = best.max(Level::parse(&v));
                 if best >= enough {
@@ -628,6 +635,7 @@ impl Principal {
                 }
             }
         }
+        work::Asked::count(&self.asked.reads, read);
         best
     }
 
@@ -873,6 +881,7 @@ impl Principal {
         if self.every_element {
             return Level::Admin;
         }
+        work::Asked::count(&self.asked.elements, 1);
         let mut all = self.elements.borrow_mut();
         let rights = match crate::name::with_key(dim, |k| all.contains_key(k)) {
             true => crate::name::with_key(dim, |k| all.get_mut(k).expect("present")),

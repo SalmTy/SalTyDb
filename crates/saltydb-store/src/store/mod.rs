@@ -204,6 +204,19 @@ impl ScanTask {
 /// Cells a loader collects before adding them to a run.
 const LOAD_CHUNK: usize = 1 << 20;
 
+/// Passes made over the texts of stores since the process started
+/// (`CellStore::for_each_text`), and the texts there were to go over: for
+/// measurements of who reads a whole cube of texts, and how often.
+static TEXT_PASSES: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) =
+    (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+
+/// See `TEXT_PASSES`: the passes, and the texts.
+#[doc(hidden)]
+pub fn text_passes() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (TEXT_PASSES.0.load(Relaxed), TEXT_PASSES.1.load(Relaxed))
+}
+
 /// Blocks per run frame (1M keys).
 const FRAME_BLOCKS: usize = 8192;
 
@@ -1244,6 +1257,8 @@ impl CellStore {
 
     /// Visits every stored string cell.
     pub fn for_each_text(&self, mut f: impl FnMut(&[ElementId], &str)) {
+        TEXT_PASSES.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TEXT_PASSES.1.fetch_add(self.text_len() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut buf = vec![0; self.arity];
         match (&*self.text, &self.codec) {
             (TextKeys::Narrow(m), Some(c)) => {
