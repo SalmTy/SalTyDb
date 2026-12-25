@@ -312,7 +312,9 @@ fn a_shard_is_led_though_its_first_node_died_before_it_spoke() {
 /// The shards of a cluster just founded are led by the first of their nodes,
 /// and so by one node each. (The node with the highest number got the votes
 /// for all of them, each of their nodes having asked for them, and led every
-/// shard until the cluster was started again.)
+/// shard until the cluster was started again.) That is done once: a shard that
+/// another node comes to lead later stays there, though nothing was written
+/// to it yet.
 #[test]
 fn the_shards_of_a_new_cluster_are_led_by_a_node_each() {
     let nodes = Nodes::new(&["a", "b", "c"], 3);
@@ -321,6 +323,13 @@ fn the_shards_of_a_new_cluster_are_led_by_a_node_each() {
     let leads = |n: &Arc<Registry>, s: u32| cluster(n).raft("P", Some(s)).is_some_and(|r| cluster(n).is_leader(&r));
     let each = || (0..3).all(|s| leads(&running[s as usize], s));
     wait_long("each node to lead a shard", each, || said(&running.iter().collect::<Vec<_>>()));
+    let hold = |held: bool| running[1..].iter().for_each(|n| cluster(n).hold("P", Some(1), held).unwrap());
+    // (Held, the other two call no election.)
+    hold(true);
+    wait_long("node a to lead shard 1", || leads(&running[0], 1), || said(&running.iter().collect::<Vec<_>>()));
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(leads(&running[0], 1), "handed over a second time");
+    hold(false);
     model(&running[0], "P", 3);
     // (That each has the model is written down, though nobody asked one for
     // the database: stopped now, it serves it without the others.)
