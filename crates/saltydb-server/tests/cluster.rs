@@ -120,6 +120,7 @@ impl Cluster {
                 Err(e) => panic!("cannot start cluster node: {e}"),
             }
         }
+        saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
         // Bound before the node is given back: a request sent at once
         // found nothing listening on a slow machine (the server bound its
@@ -1367,20 +1368,32 @@ fn a_removal_that_failed_halfway_is_finished() {
     }
 }
 
-/// A node that was to be added and never answered (it had died) is removed
+/// A node that was to be added and died with its number taken is removed
 /// again, and no group keeps it: neither as a voter nor as a node its leader
 /// goes on writing to. (The change of a group's voters alone left it there:
 /// only nodes that had a vote go with that.)
 #[test]
-fn a_node_that_was_never_there_leaves_no_trace_once_removed() {
+fn a_node_that_died_as_it_was_added_leaves_no_trace_once_removed() {
     let _turn = one_at_a_time();
     let dir = tempfile::tempdir().unwrap();
     let mut cl = Cluster::new(3, 3);
     cl.peer_ports.push(free_port());
+    cl.http_ports.push(free_port());
     let nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir.path())).collect();
     nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North"]));
     let counted = || reports(&nodes).contains("4: BasicNode");
-    let (s, body) = nodes[0].call("POST", "/saltydb.AddNode", Some(fourth(&cl)));
+    let (a, d) = (nodes[0].registry.cluster().unwrap().clone(), cl.start(3, dir.path()));
+    a.hold_adding(true);
+    let (s, body) = std::thread::scope(|s| {
+        let adding = s.spawn(|| nodes[0].call("POST", "/saltydb.AddNode", Some(fourth(&cl))));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while d.registry.cluster().unwrap().held().number == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        d.stop();
+        a.hold_adding(false);
+        adding.join().unwrap()
+    });
     assert_eq!(s, 503, "{body}");
     assert!(counted(), "no group ever had the node: nothing is tested\n{}", reports(&nodes));
     let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
@@ -1432,18 +1445,10 @@ fn a_dead_node_is_removed_after_an_adding_that_failed_halfway() {
     let address = format!("127.0.0.1:{}", cl.peer_ports[3]);
     m.nodes.push(saltydb_core::config::MemberNode { id: 4, name: "d".into(), address });
     m.next = 5;
+    nodes[0].registry.cluster().unwrap().give_number(&m.nodes[3], &m).unwrap();
     nodes[0].db().execute(vec![saltydb_core::Op::SetClusterMembership { membership: m }]).unwrap();
     wait_until("the change on every node", || {
         nodes[..3].iter().all(|n| n.registry.cluster().unwrap().membership().id_of("d").is_some())
-    });
-    // (A shard's group is set up by the first of its nodes: node a's are on
-    // the others before it goes.)
-    wait_until("every group's first entries on its nodes", || {
-        nodes[..3].iter().all(|n| {
-            let status = n.ok("POST", "/saltydb.ClusterStatus", json!({}));
-            let groups = status["Groups"].as_array().unwrap();
-            groups.iter().all(|g| g["AppliedIndex"].as_u64() > Some(0))
-        })
     });
     nodes.remove(0).stop();
     wait_until("another leader of the catalog", || {

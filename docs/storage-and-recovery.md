@@ -239,7 +239,8 @@ that names both, in the event log of each ([sharding](design/sharding.md#inter-n
 
 **A cluster node's folder is that node's.** `DataDirectory/raft/node` keeps the node's `NodeId`, the
 number it is counted under in the consensus groups, the cluster as it was when the number was
-taken, and the groups that ever ran in the folder. A node votes under the number of its folder,
+taken, and the groups that ever ran in the folder. The node gets it as the cluster is founded, or
+as it is added ([sharding](design/sharding.md#inter-node-protocol)). A node votes under the number of its folder,
 whatever its `Nodes` list has become since. A start is refused, with nothing written to the
 folder, where:
 
@@ -338,8 +339,8 @@ reads each file once to verify the section checksums. A mismatch means the file 
 the cells read from it are not what was stored: it is logged as an error, and from then on the
 database takes no change, merges nothing, writes no checkpoint (which would carry the damaged
 cells into new files with checksums that match) and answers every request with an error naming
-the file. Restore the data folder from a backup, or on a cluster remove the node's data folder
-and let it join again. Runs built after startup live on the heap until the next restart. A mapped
+the file. Restore the data folder from a backup, or on a cluster remove the node
+(`RemoveNode`), empty its data folders, start it and add it again (`AddNode`). Runs built after startup live on the heap until the next restart. A mapped
 file cannot be deleted on Windows while a reader still holds its run; the next checkpoint
 removes it.
 
@@ -402,8 +403,9 @@ on an earlier one, and decoding every entry is what made a start slow); an earli
 where it is read, as above. No writer of this log writes such an entry: it takes a damaged file
 whose checksum still matches, or a file written by something else.
 An entry is checked against its checksum again whenever it, or its id alone, is read from the
-file. Every such refusal names the file (and, in a log, the offset) and what to do: remove the
-node's data folder to have it join again from a snapshot. The log takes no entry whose index is
+file. Every such refusal names the file (and, in a log, the offset) and what to do: remove
+the node from the cluster (`RemoveNode`), empty its data folders, start it and add it again
+(`AddNode`). The log takes no entry whose index is
 not after its last entry's, and none of an earlier term than its last entry's: such an append is
 refused and nothing of it is written.
 
@@ -413,8 +415,9 @@ server started on the folder does not open it. A database that is shut down take
 
 **A cluster node is not restored from a backup of its own data folder.** An older copy holds an
 older vote and a shorter log than the node has already acknowledged to the others, and nothing
-reports it. To bring a node back, remove its data folder and start it: it joins again and is
-sent a snapshot. A backup of a data folder restores a single server, or a whole cluster stopped
+reports it. To bring a node back, remove it from the cluster (`RemoveNode`), empty its data
+folders, start it and add it again (`AddNode`): it gets a number no node had, and is sent a
+snapshot. Started on emptied folders alone it takes part in nothing. A backup of a data folder restores a single server, or a whole cluster stopped
 and restored together.
 
 The catalog log and the shard logs are merged on the
@@ -463,8 +466,8 @@ own: the database as of one log position, whole.
   are in it sealed with the server's secret key: see [data at rest](security.md#data-at-rest)):
   write it to an encrypted volume (BitLocker, LUKS/dm-crypt, a cloud provider's disk
   encryption), or encrypt it when it is moved off the machine.
-* **Clusters.** A backup is taken on a single server. A cluster node is brought back by letting
-  it join again (see above), not from a backup.
+* **Clusters.** A backup is taken on a single server. A cluster node is brought back by
+  removing and adding it (see above), not from a backup.
 
 A copy of the data folder made file by file while the server runs is not a backup: files copied
 later are newer than those copied first. Copy the folder with the server stopped, from a snapshot

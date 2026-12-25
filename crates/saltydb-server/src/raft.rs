@@ -717,7 +717,7 @@ pub(crate) fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io:
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "{}: the file cannot be read ({e}). It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
+                    "{}: the file cannot be read ({e}). It is left as it is; remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
                     path.display()
                 ),
             )
@@ -1021,7 +1021,7 @@ impl LogStore {
             let whole = |content: &[u8]| entry_of(content).is_ok();
             if let Some(later) = frame_after(&path, pos, whole)? {
                 return Err(std::io::Error::other(format!(
-                    "{}: a damaged entry at offset {pos}, and whole entries after it (from offset {later}): the consensus log is damaged in its middle. It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
+                    "{}: a damaged entry at offset {pos}, and whole entries after it (from offset {later}): the consensus log is damaged in its middle. It is left as it is; remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
                     path.display()
                 )));
             }

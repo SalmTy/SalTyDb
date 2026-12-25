@@ -9,7 +9,7 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     // A membership recorded in a catalog (nodes joined or left since) is
     // what counts.
     let recorded = members::newest(registry.databases().cloned().collect());
-    cluster.take_places(registry, &recorded.clone().unwrap_or_else(|| cluster.membership()))?;
+    cluster.refuse_old_data(registry)?;
     let listen = match &cfg.listen {
         Some(l) => l.clone(),
         None => cfg.node(&cfg.node_id).map(|n| n.address.clone()).unwrap_or_default(),
@@ -95,14 +95,8 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     if let Some(m) = recorded {
         cluster.apply_membership(&m);
     }
-    for db in registry.databases() {
-        let mut groups: Vec<Group> = vec![None];
-        groups.extend(cluster.membership().shards_of(cluster.me()).into_iter().map(Some));
-        for group in groups {
-            start_group(cluster, db, group, None)?;
-        }
-    }
-    Ok(())
+    registry.databases().filter(|db| cluster.has_place(db.name())).try_for_each(|db| cluster.start_groups(db))?;
+    cluster.found_or_wait(registry)
 }
 
 /// Longest wait for a node to acknowledge a piece of a snapshot (the last
@@ -111,8 +105,13 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
 pub(super) const SNAPSHOT_PIECE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
 /// Starts a consensus group of a database on this node; a fresh group is
-/// initialized with its members when this node sets it up (the catalog
-/// node, or a shard's first replica), otherwise its leader fills it.
+/// initialized with its members where this node sets it up, otherwise its
+/// leader fills it. The founder of the cluster sets up the catalog's, and
+/// each of a shard's first nodes the shard's, all with the same members: the
+/// first entry of each is the same, and a node that is late, with that entry
+/// alone, gets no vote of one that has more. (Set up by the first of them
+/// only, a shard had no leader ever where that node died before it had
+/// spoken to the others.) It is set up before any message reaches it.
 /// `addressed`: the number the message is for that starts it. (Looked at
 /// here once more: the node may have got another since the message came, and
 /// the group would answer it under that one.)
@@ -214,13 +213,21 @@ pub(super) fn start_group(
     let log_of_group = log.clone();
     let net = NetFactory { cluster: Arc::downgrade(cluster), db: db.name().to_string(), group };
     let id = cluster.me();
+    // (A shard set up here is led by the first of its nodes at first: see
+    // `hands_over`.)
+    let mut first_leads = first.as_ref().filter(|_| group.is_some()).and_then(|on| on.first().copied());
     let raft = cluster
         .run(async move { Raft::new(id, raft_config, net, log, sm).await })?
         .map_err(|e| io_err(format!("cannot start consensus group: {e}")))?;
     if let Some(members) = first {
         let members = crate::raft::members(&members);
         let r = raft.clone();
-        let _ = cluster.run(async move { r.initialize(members).await })?;
+        use openraft::errors::InitializeError::NotAllowed;
+        match cluster.run(async move { r.initialize(members).await })? {
+            // (Set up already, as the node stopped after it.)
+            Ok(()) | Err(RaftError::APIError(NotAllowed(_))) => {}
+            Err(e) => return Err(io_err(format!("cannot set up {}: {e}", group_name(db.name(), group)))),
+        }
     }
     if let Some((log, after)) = sized {
         cluster.handle.spawn(watch_log_size(raft.clone(), log, after));
@@ -248,6 +255,10 @@ pub(super) fn start_group(
             let state = metrics.borrow_watched().running_state.clone();
             match state {
                 Ok(()) => {
+                    if let Some(to) = first_leads.filter(|to| hands_over(&metrics.borrow_watched(), id, *to)) {
+                        first_leads = None;
+                        let _ = watched.trigger().transfer_leader(to).await;
+                    }
                     if let Some(c) = stopping.upgrade() {
                         let now = c.left_out(&watched).is_some();
                         if now && !left {
@@ -277,6 +288,21 @@ pub(super) fn start_group(
     cluster.logs.lock().insert((db.name().to_string(), group), log_of_group);
     cluster.groups.write().insert((db.name().to_string(), group), (raft, held));
     Ok(())
+}
+
+/// Whether node `me` hands a shard that was just set up over to the first of
+/// its nodes, `to`: it leads it, nothing (or one write) is in it yet, and that node
+/// has all of its log. (Each of the shard's nodes that sets it up asks for
+/// the others' votes, and the one of the highest number gets them: it led
+/// every shard it has, and the others none, until the cluster was started
+/// again.)
+fn hands_over(m: &openraft::RaftMetrics<TypeConfig>, me: NodeId, to: NodeId) -> bool {
+    // (The members and a leader's first entry, or two leaders'.)
+    let all_of_it =
+        |at: &LogId| m.last_applied.as_ref() == Some(at) && at.index <= 2 && m.last_log_index == Some(at.index);
+    me != to
+        && m.state == openraft::ServerState::Leader
+        && m.replication.as_ref().and_then(|r| r.get(&to)?.as_ref()).is_some_and(all_of_it)
 }
 
 /// The directories groups were started on (tests: how many times each).
@@ -428,6 +454,10 @@ pub(super) fn raft_for(cluster: &Cluster, db: &str, group: Group, to: NodeId) ->
         return Ok(g);
     }
     let database = cluster.database(db)?;
+    let this = cluster.this.upgrade().ok_or_else(|| io_err("cluster stopped"))?;
+    for group in cluster.begins(database.name()) {
+        start_group(&this, &database, group, Some(to))?;
+    }
     // A shard's group is started here only once the database keeps the
     // shard: its leader may send the first entries before this node has the
     // catalog record that gives it the shard, and the database refuses to
@@ -445,7 +475,6 @@ pub(super) fn raft_for(cluster: &Cluster, db: &str, group: Group, to: NodeId) ->
     if !cluster.members(group).contains(&cluster.me()) {
         return Err(io_err(format!("{} is no longer held here", group_name(db, group))));
     }
-    let this = cluster.this.upgrade().ok_or_else(|| io_err("cluster stopped"))?;
     start_group(&this, &database, group, Some(to))?;
     cluster.group(db, group).ok_or_else(|| io_err(format!("{} is not running here", group_name(db, group))))
 }
@@ -587,7 +616,13 @@ pub(super) fn serve(
         }
         // (Looked at with every request, not only as the connection is
         // opened: the connection stays as this node becomes another.)
-        let reply = cluster.is_for_us(&caller, &msg).and_then(|()| handle(&cluster, msg, caller.to.number));
+        let reply = cluster.is_for_us(&caller, &msg).and_then(|()| match msg {
+            Msg::Number => Ok(cluster.number_is()),
+            Msg::TakeNumber { databases, number, membership, founding } => {
+                cluster.take_number(&caller.node, &databases, number, &membership, founding).map(|()| Msg::Ok)
+            }
+            msg => handle(&cluster, msg, caller.to.number),
+        });
         let reply = reply.unwrap_or_else(|e| Msg::Error(e.sent()));
         if write_msg(&mut s, &reply).is_err() {
             return;
@@ -639,10 +674,14 @@ impl Cluster {
     pub(super) fn is_for_us(&self, caller: &Caller, msg: &Msg) -> Result<()> {
         let (me, held, to) = (&self.config.node_id, self.held(), caller.to);
         let not_done = |why: String| Err(unsent(io_err(format!("{why}: nothing was done with the request"))));
-        if to.cluster != held.cluster {
+        let about_numbers = matches!(msg, Msg::Number | Msg::TakeNumber { .. });
+        if about_numbers != (to == NO_NUMBER) {
+            return not_done(format!("node {me} is asked {} over a connection for number {}", msg.kind(), to.number));
+        }
+        if !about_numbers && to.cluster != held.cluster {
             return not_done(format!("node {me} is of another cluster than the one asked for"));
         }
-        if to.number != held.number {
+        if !about_numbers && to.number != held.number {
             return not_done(format!("node {me} is number {} of its cluster, not number {}", held.number, to.number));
         }
         // (A number not known here passes: a node added while this one was

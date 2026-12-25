@@ -143,6 +143,7 @@ impl Cluster {
                 }
             }
         }
+        saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
         let deadline = Instant::now() + Duration::from_secs(10);
         let listener = loop {
@@ -2018,9 +2019,11 @@ fn damaged_once(
             let n = t.refs();
             assert_eq!(agreed(&n, &k0), vec![json!(128)]);
             put_soon(n[0], "K1", "R2", "Sales", 0);
-            // Its folder removed, the node joins again.
+            // Its folder removed, the node is removed and added again.
             std::fs::remove_dir_all(&folder).unwrap();
-            t.cl.start(victim, t.dir.path())
+            let node = t.cl.start(victim, t.dir.path());
+            saltydb_server::testkit::add_again(&n[0].registry, IDS[victim]);
+            node
         }
     };
     t.nodes.push(node);
@@ -3455,10 +3458,11 @@ fn an_applied_entry_that_is_no_entry_stops_its_group_on_the_node_that_has_to_sen
         assert_eq!(shard_0(&b).1, Some(held), "b's member of the group stopped, and applied an entry since");
         assert!(!b.leads("shard 0"));
     }
-    // Its folder removed, b joins again.
+    // Its folder removed, b is removed and added again.
     stop(vec![b]);
     std::fs::remove_dir_all(dir.path().join("b")).unwrap();
     let b = cl.start(1, dir.path());
+    saltydb_server::testkit::add_again(&a.registry, "b");
     let n = [&a, &b, &c];
     assert_eq!(agreed(&n, &total), vec![json!(39)]);
     agreed(&n, &grid_q("K0"));

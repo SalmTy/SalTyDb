@@ -174,6 +174,77 @@ pub fn free_port() -> u16 {
     }
 }
 
+/// Told of each node of a test's cluster once it was started: returns, with
+/// the last of the nodes a new cluster's list names, once the cluster is
+/// founded, each of its nodes knows who leads the catalog, and each shard is
+/// led by the first of its nodes. (Every node
+/// must run for that, so no start before the last one waits.) Nothing is
+/// waited for where a node of the list does not run, where the one that
+/// founds the cluster lost its data folder, or where the cluster was
+/// written to before.
+pub fn node_started(registry: &Arc<Registry>) {
+    use std::sync::{Mutex, Weak};
+    static NODES: Mutex<Vec<Weak<Registry>>> = Mutex::new(Vec::new());
+    let Some(cluster) = registry.cluster() else { return };
+    let founder = |r: &Registry| r.cluster().and_then(|c| c.config().node(&c.config().catalog_node).cloned());
+    let started: Vec<Arc<Registry>> = {
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        nodes.retain(|n| n.strong_count() > 0);
+        nodes.push(Arc::downgrade(registry));
+        nodes.iter().filter_map(Weak::upgrade).collect()
+    };
+    // (Told apart by the address of the node that founds it: the clusters of
+    // one test program share their names and their secret.)
+    let address = founder(registry).map(|n| n.address);
+    let of_this =
+        |r: &Arc<Registry>| founder(r).map(|n| n.address) == address && r.cluster().is_some_and(|c| !c.stopped());
+    let nodes: Vec<Arc<Registry>> = started.into_iter().filter(of_this).collect();
+    let running = |id: &str| nodes.iter().filter_map(|r| r.cluster()).find(|c| c.config().node_id == id);
+    if cluster.config().nodes.iter().any(|n| running(&n.id).is_none()) {
+        return;
+    }
+    let Some(founder) = running(&cluster.config().catalog_node) else { return };
+    let others_have = nodes.iter().any(|r| r.cluster().is_some_and(|c| c.has_places()));
+    if others_have && !founder.has_places() {
+        return;
+    }
+    // (Nor for one that ran before: its links may be cut by now.)
+    if founder.has_places() && !nodes.iter().all(|r| r.cluster().is_some_and(|c| c.is_new(r))) {
+        return;
+    }
+    // (Not for long: one that was never written to and is started again has
+    // whichever leaders it elects.)
+    let first = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let ready = || {
+        let numbered = nodes.iter().filter(|r| r.cluster().is_some_and(|c| c.held().number != 0));
+        founder.has_places()
+            && numbered
+                .into_iter()
+                .all(|r| r.cluster().is_some_and(|c| c.is_ready(r, std::time::Instant::now() < first)))
+    };
+    while !ready() {
+        let of = |r: &Arc<Registry>| {
+            let c = r.cluster()?;
+            let groups: String = r.databases().map(|db| c.consensus_report(db.name())).collect();
+            Some(format!("node {} is {:?}: {}\n{groups}", c.config().node_id, c.held(), c.waiting()))
+        };
+        let said = || nodes.iter().filter_map(of).collect::<Vec<_>>().join("\n");
+        assert!(std::time::Instant::now() < deadline, "the test's cluster is not founded: {}", said());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Takes a node that was started again on an emptied folder out of the
+/// cluster and adds it again, through a node that runs.
+pub fn add_again(through: &Registry, node: &str) {
+    let cluster = through.cluster().expect("a cluster's node");
+    let m = cluster.membership();
+    let was = m.id_of(node).and_then(|id| m.node(id)).unwrap_or_else(|| panic!("no node {node} in {m:?}"));
+    cluster.remove_node(node).unwrap_or_else(|e| panic!("node {node} is not removed: {e}"));
+    cluster.add_node(node, &was.address).unwrap_or_else(|e| panic!("node {node} is not added again: {e}"));
+}
+
 /// The secret of the test clusters of this process: its own, so that the
 /// nodes of two test processes never admit each other, whatever ports they
 /// were told.

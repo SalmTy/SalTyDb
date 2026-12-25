@@ -133,6 +133,7 @@ impl Cluster {
                 Err(e) => panic!("cannot start node {}: {e}", IDS[me]),
             }
         }
+        saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
         let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         listener.set_nonblocking(true).unwrap();

@@ -122,6 +122,7 @@ fn start(dir: &std::path::Path, nodes: usize) -> Server {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+        saltydb_server::testkit::node_started(&registry);
         let port = http[me];
         let reg = registry.clone();
         rt.spawn(async move {

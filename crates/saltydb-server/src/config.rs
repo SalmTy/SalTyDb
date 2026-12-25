@@ -349,7 +349,8 @@ impl Default for OAuthConfig {
 pub struct ClusterConfig {
     /// This node.
     pub node_id: String,
-    /// Node that owns the catalog (dimensions, cube definitions, placement).
+    /// Node that founds the cluster: it numbers the nodes of its list as
+    /// they all run for the first time. Every node names the same one.
     pub catalog_node: String,
     /// Shared secret every peer connection must present.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -479,8 +480,7 @@ impl ClusterConfig {
         }
     }
 
-    /// Nodes keeping a shard: its owner (which bootstraps the shard group)
-    /// and the next nodes in `Nodes` order, those of a failure domain the
+    /// Nodes keeping a shard as the cluster is founded: its owner and the next nodes in `Nodes` order, those of a failure domain the
     /// shard is not in yet first (so losing one domain loses as few of a
     /// shard's replicas as the cluster allows).
     pub fn replicas(&self, shard: u32) -> Vec<&ClusterNode> {
@@ -513,11 +513,6 @@ impl ClusterConfig {
             }
         }
         chosen
-    }
-
-    /// Consensus node id (1-based position in `Nodes`).
-    pub fn raft_id(&self, node: &str) -> Option<u64> {
-        self.nodes.iter().position(|n| n.id == node).map(|i| i as u64 + 1)
     }
 
     /// Node owning a shard (first replica).

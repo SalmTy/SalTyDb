@@ -50,7 +50,7 @@ pub(super) fn unreadable(path: &Path, offset: u64, why: &str) -> std::io::Error 
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         format!(
-            "{}: the entry at offset {offset} cannot be read ({why}). It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
+            "{}: the entry at offset {offset} cannot be read ({why}). It is left as it is; remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
             path.display()
         ),
     )

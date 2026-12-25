@@ -53,7 +53,7 @@ fn refused(cfg: &Config, dir: &Path) -> String {
     e.to_string()
 }
 
-fn started(cfg: &Config) -> Arc<Registry> {
+pub(super) fn started(cfg: &Config) -> Arc<Registry> {
     let registry = Arc::new(Registry::open(cfg).unwrap());
     registry.start_cluster().unwrap();
     registry
@@ -61,7 +61,7 @@ fn started(cfg: &Config) -> Arc<Registry> {
 
 /// Stops a server, and waits until nothing of it is left that writes to its
 /// folders (tasks of the consensus runtime end after it has stopped).
-fn stopped(registry: Arc<Registry>) {
+pub(super) fn stopped(registry: Arc<Registry>) {
     registry.shutdown();
     let databases: Vec<_> = registry.databases().map(Arc::downgrade).collect();
     let cluster = registry.cluster().map(Arc::downgrade);
@@ -193,7 +193,8 @@ fn another_nodes_folder_is_refused() {
     assert!(e.contains("node a of a cluster, and not of node b"), "{e}");
     // A folder of a node a that was number 2.
     let q = dir.path().join("q");
-    let other = started(&config("a", &["b", "a"], &[("Q", &q)]));
+    let other = Arc::new(Registry::open(&config("a", &["b", "a"], &[("Q", &q)])).unwrap());
+    founded_alone(&other, other.cluster().unwrap());
     assert_eq!(other.cluster().unwrap().me(), 2);
     stopped(other);
     let e = refused(&config("a", &["a", "b"], &[("P", &p), ("Q", &q)]), dir.path());
@@ -377,12 +378,17 @@ fn a_group_is_not_started_for_a_number_the_node_no_longer_has() {
     m.nodes[0].id = 7;
     m.shards[mine as usize] = vec![7];
     cluster.held.write().number = 7;
-    cluster.places.lock().get_mut("P").unwrap().number = 7;
+    {
+        let mut places = cluster.places.lock();
+        let place = places.get_mut("P").unwrap();
+        (place.number, place.membership) = (7, m.clone());
+    }
     *cluster.membership.write() = m;
     let e = handle(&cluster, vote(), 1).unwrap_err();
     assert!(matches!(&e, Error::Cluster { sent: false, .. }) && e.to_string().contains("not number 1"), "{e}");
     assert!(cluster.raft("P", Some(mine)).is_none(), "started for the number of before");
     assert!(handle(&cluster, vote(), 7).is_ok());
+    cluster.stop();
     drop(registry);
 }
 

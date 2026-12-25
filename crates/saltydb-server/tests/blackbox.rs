@@ -92,6 +92,7 @@ impl Deployment {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            saltydb_server::testkit::node_started(&r);
             self.registries.push(r);
         }
         Ok(())

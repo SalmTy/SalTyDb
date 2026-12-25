@@ -76,8 +76,18 @@ impl Cluster {
     /// Takes a membership the catalog applied: new peers become reachable,
     /// each database keeps the shards placed here, and the groups of shards
     /// newly placed here start (they are filled by their leaders).
+    ///
+    /// One of before the one known is passed over. (A node that joins reads
+    /// in the catalog's log what the cluster was before it was given its
+    /// number, and is in none of it.)
     pub(super) fn apply_membership(&self, m: &ClusterMembership) {
-        *self.membership.write() = m.clone();
+        {
+            let mut known = self.membership.write();
+            if m.next < known.next {
+                return;
+            }
+            known.clone_from(m);
+        }
         self.names.write().extend(m.nodes.iter().map(|n| (n.id, n.name.clone())));
         self.gone.write().retain(|id| m.node(*id).is_none());
         {
@@ -93,6 +103,9 @@ impl Cluster {
         if let (Some(registry), Some(this)) = (registry, this) {
             for db in registry.databases() {
                 self.place_shards(db, m);
+                if !self.has_place(db.name()) {
+                    continue;
+                }
                 for s in &local {
                     if self.raft(db.name(), Some(*s)).is_none() {
                         if let Err(e) = start_group(&this, db, Some(*s), None) {
@@ -118,7 +131,8 @@ impl Cluster {
     /// Adds a node to the cluster: it joins the catalog group and takes
     /// over replicas of shards until the nodes hold about as many each, and
     /// fills shards below the replica count. The node must be running at
-    /// `address` with a configuration naming this cluster's nodes. Asked for
+    /// `address`, with empty data folders and a configuration naming this
+    /// cluster's nodes, and is given its number first. Asked for
     /// again after it failed halfway, the change is finished.
     pub fn add_node(&self, name: &str, address: &str) -> Result<()> {
         // (As at the start: no node on another machine without TLS, unless
@@ -140,18 +154,20 @@ impl Cluster {
             // (A change that failed halfway first: nothing else works at it,
             // and the groups it did not reach count a node removed for good.)
             let (m, settled) = self.settle(&m)?;
-            let id = m.nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+            let id = m.next;
             // (A node removed before had the number: see `forgotten`.)
             if let Some(behind) = self.forgotten(id, &m, &settled) {
                 return Err(io_err(format!(
                     "{behind} has yet to take the members the group has now, and may still count node {id}, a number that was a removed node's. Add the node once it has caught up"
                 )));
             }
+            let node = MemberNode { id, name: name.into(), address: address.into() };
+            let joined = with_node(&m, node.clone(), &self.config);
+            self.give_number(&node, &joined)?;
             #[cfg(feature = "test-support")]
             while self.adding_held.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let joined = with_node(&m, MemberNode { id, name: name.into(), address: address.into() }, &self.config);
             match self.record(&joined) {
                 Ok(_) => return self.change_groups(&joined).map(drop),
                 // (Changed through another node since it was read: the
@@ -161,6 +177,14 @@ impl Cluster {
                 Err(_) => {}
             }
         }
+    }
+
+    /// Gives a node that is to be added its number in every database the
+    /// cluster has, with the membership it will be one of.
+    pub fn give_number(&self, node: &MemberNode, m: &ClusterMembership) -> Result<()> {
+        let databases = self.databases()?.iter().map(|db| db.name().to_string()).collect();
+        let take = Msg::TakeNumber { databases, number: node.id, membership: m.clone(), founding: false };
+        self.ask_unnumbered(node, &take).map(drop)
     }
 
     /// Removes a node from the cluster: the shards it held get another
@@ -291,9 +315,16 @@ impl Cluster {
         Ok(newest(databases).unwrap_or_else(|| self.membership()))
     }
 
+    /// The databases the cluster is founded in. (One that is not yet has no
+    /// leader, and no node could be removed for it, though it may be the one
+    /// that keeps it from being founded.)
     fn databases(&self) -> Result<Vec<Arc<Database>>> {
         let registry = self.serving().ok_or_else(|| io_err("not serving"))?;
-        Ok(registry.databases().cloned().collect())
+        let databases: Vec<_> = registry.databases().filter(|db| self.has_place(db.name())).cloned().collect();
+        match databases.is_empty() {
+            true => Err(io_err(self.waiting())),
+            false => Ok(databases),
+        }
     }
 
     /// Records a membership in the catalog of every database that has

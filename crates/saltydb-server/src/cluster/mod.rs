@@ -279,8 +279,27 @@ enum Msg {
     /// (see `Cluster::leaving`).
     Leaving,
     LeavingNodes(Vec<MemberNode>),
+    /// Which number the node asked has (`NO_NUMBER`: none), the counter of
+    /// the membership it knows, and its databases that have none. Asked, as
+    /// `TakeNumber` is, over a connection for no number.
+    Number,
+    NumberIs {
+        held: Numbered,
+        next: u64,
+        without: Vec<String>,
+    },
+    /// The node asked is `number` of the cluster in these databases from
+    /// now on (see `Cluster::take_number`). `founding`: one of those the
+    /// cluster begins with.
+    TakeNumber {
+        databases: Vec<String>,
+        number: NodeId,
+        membership: ClusterMembership,
+        founding: bool,
+    },
 }
 
+mod founding;
 mod frame;
 mod members;
 mod net;
@@ -293,7 +312,7 @@ use frame::*;
 pub use net::{Net, NetFactory};
 pub(crate) use number::check_folders;
 pub use number::Numbered;
-use number::Place;
+use number::{keep_one, refuse_data, Place, NO_NUMBER};
 pub use serve::start;
 use serve::*;
 #[cfg(feature = "test-support")]
@@ -564,12 +583,13 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
 pub struct Cluster {
     config: ClusterConfig,
     /// This node's number, the one its data folders keep, and the cluster
-    /// it is one of: what is asked of another number is not done here.
+    /// it is one of (`NO_NUMBER`: it was given none yet): what is asked of
+    /// another number is not done here.
     held: RwLock<Numbered>,
     /// What each database's folder keeps of it (see `number`).
     places: Mutex<HashMap<String, Place>>,
     /// The nodes and shard placement as last applied through a catalog
-    /// (those this node's number was given with before).
+    /// (those this node's number was given with before, none before that).
     membership: RwLock<ClusterMembership>,
     /// The other nodes, by number: a request is for a number, never for
     /// whoever has a name by now.
@@ -601,8 +621,9 @@ pub struct Cluster {
     /// The snapshot each group is receiving from its leader (one a group:
     /// a transfer begun gives up the one before it).
     receiving: Mutex<HashMap<(String, Group), Transfer>>,
-    /// Held while a group is started (see `start_group`), and while the
-    /// node stops takes the groups (none is started after that).
+    /// Held while a group is started (see `start_group`), while the node
+    /// is given a number, and while the node that stops takes the groups
+    /// (none is started after that).
     starting: Mutex<()>,
     /// The proposers of the shard groups this node has led (see `proposer`).
     proposers: Mutex<HashMap<(String, u32), tokio::sync::mpsc::UnboundedSender<Waiting>>>,
@@ -648,10 +669,10 @@ pub struct Cluster {
     settled: Mutex<HashMap<(String, u32), u64>>,
     /// Held while a shard's are taken up.
     settling: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
+    /// Why the cluster is not founded yet, as the node that founds it last
+    /// found (see `founding`).
+    waits: Mutex<String>,
 }
-
-/// The cluster's id where each node takes the numbers from its own list.
-const LISTED: u64 = 1;
 
 /// A follower out of touch with its leader for longer than this serves no
 /// reads (heartbeats come every 100 ms).
@@ -706,30 +727,23 @@ impl Cluster {
         }
     }
 
+    /// A node of cluster 1, numbered by its list, with no database.
     #[cfg(test)]
     pub(crate) fn new(config: ClusterConfig) -> Arc<Cluster> {
-        Cluster::open(config, HashMap::new())
+        let cluster = Cluster::open(config, HashMap::new());
+        let m = cluster.listed(1);
+        let number = m.id_of(&cluster.config.node_id).unwrap();
+        cluster.take_up(Numbered { cluster: 1, number }, &m);
+        cluster
     }
 
     /// The cluster as a node with these data folders knows it (see
     /// `check_folders`). Its number is theirs, whatever the list of the
-    /// configuration is by now; a node none of whose folders has one takes
-    /// it from the list.
+    /// configuration is; a node none of whose folders has one is given it
+    /// (see `founding`).
     pub(crate) fn open(config: ClusterConfig, mut places: HashMap<String, Place>) -> Arc<Cluster> {
-        // (One that no group ever counted is not held to.)
-        places.retain(|_, p| p.used());
-        let kept = places.values().max_by_key(|p| p.membership.next).map(|p| (p.number, p.membership.clone()));
-        let (me, membership) = kept.unwrap_or_else(|| Cluster::listed(&config));
-        let membership = ClusterMembership {
-            // (Each where the list says it is by now.)
-            nodes: membership
-                .nodes
-                .into_iter()
-                .map(|n| MemberNode { address: config.node(&n.name).map_or(n.address, |c| c.address.clone()), ..n })
-                .collect(),
-            ..membership
-        };
-        let peers = membership.nodes.iter().filter(|n| n.id != me).map(|n| (n.id, Peer::new(n))).collect();
+        let held = keep_one(&mut places);
+        let known = places.values().map(|p| &p.membership).max_by_key(|m| m.next).cloned();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("saltydb-raft")
@@ -737,12 +751,12 @@ impl Cluster {
             .build()
             .expect("cluster runtime");
         let handle = runtime.handle().clone();
-        Arc::new_cyclic(|this| Cluster {
-            held: RwLock::new(Numbered { cluster: membership.cluster, number: me }),
+        let cluster = Arc::new_cyclic(|this| Cluster {
+            held: RwLock::new(NO_NUMBER),
             places: Mutex::new(places),
             config,
-            membership: RwLock::new(membership.clone()),
-            peers: RwLock::new(peers),
+            membership: RwLock::new(ClusterMembership::default()),
+            peers: RwLock::new(HashMap::new()),
             clocks: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
             runtime: Mutex::new(Some(runtime)),
@@ -757,7 +771,7 @@ impl Cluster {
             hints: Mutex::new(HashMap::new()),
             registry: std::sync::OnceLock::new(),
             this: this.clone(),
-            names: RwLock::new(membership.nodes.iter().map(|n| (n.id, n.name.clone())).collect()),
+            names: RwLock::new(HashMap::new()),
             gone: RwLock::new(BTreeSet::new()),
             seeing_off: AtomicBool::new(false),
             learning: AtomicBool::new(false),
@@ -773,10 +787,28 @@ impl Cluster {
             settled: Mutex::new(HashMap::new()),
             settling: Mutex::new(HashMap::new()),
             turned: Turned::default(),
-        })
+            waits: Mutex::new(String::new()),
+        });
+        if let Some(m) = known {
+            cluster.take_up(held, &m);
+        }
+        cluster
     }
 
-    /// This node's number and the cluster it is one of.
+    /// This node is `held` of the cluster `m` from now on: what it knew of
+    /// one it was to be founded in before is forgotten.
+    fn take_up(&self, held: Numbered, m: &ClusterMembership) {
+        // (Each where the list says it is by now.)
+        let at = |n: &MemberNode| self.config.node(&n.name).map_or(n.address.clone(), |c| c.address.clone());
+        let nodes: Vec<MemberNode> = m.nodes.iter().map(|n| MemberNode { address: at(n), ..n.clone() }).collect();
+        *self.peers.write() = nodes.iter().filter(|n| n.id != held.number).map(|n| (n.id, Peer::new(n))).collect();
+        *self.names.write() = nodes.iter().map(|n| (n.id, n.name.clone())).collect();
+        self.gone.write().clear();
+        *self.membership.write() = ClusterMembership { nodes, ..m.clone() };
+        *self.held.write() = held;
+    }
+
+    /// This node's number and the cluster it is one of (both 0: none yet).
     pub fn held(&self) -> Numbered {
         *self.held.read()
     }
@@ -788,21 +820,6 @@ impl Cluster {
     /// Tells a database the shards of a membership and those placed here.
     pub(crate) fn place_shards(&self, db: &Database, m: &ClusterMembership) {
         db.place_shards(m.shards.len() as u32, &m.shards_of(self.me()).into_iter().collect());
-    }
-
-    /// This node's number and the cluster by the configuration's list.
-    fn listed(config: &ClusterConfig) -> (NodeId, ClusterMembership) {
-        let id = |name: &str| config.raft_id(name).unwrap_or(1);
-        let nodes = config.nodes.iter();
-        let membership = ClusterMembership {
-            cluster: LISTED,
-            next: config.nodes.len() as u64 + 1,
-            nodes: nodes
-                .map(|n| MemberNode { id: id(&n.id), name: n.id.clone(), address: n.address.clone() })
-                .collect(),
-            shards: (0..config.shard_count()).map(|s| config.replicas(s).iter().map(|n| id(&n.id)).collect()).collect(),
-        };
-        (id(&config.node_id), membership)
     }
 
     pub fn config(&self) -> &ClusterConfig {
@@ -957,7 +974,11 @@ impl Cluster {
                 }
             },
         };
-        match introduce(&mut s, &self.config, Numbered { number: peer.number, ..self.held() }) {
+        let to = match peer.number {
+            0 => NO_NUMBER,
+            number => Numbered { number, ..self.held() },
+        };
+        match introduce(&mut s, &self.config, to) {
             Ok(()) => {
                 peer.wire.clear();
                 Ok(s)
@@ -1311,6 +1332,9 @@ impl Cluster {
         decode: impl Fn(Msg) -> Option<T>,
     ) -> Result<T> {
         let members = self.members(group);
+        if members.is_empty() {
+            return Err(unsent(io_err(format!("{} has no nodes yet: {}", group_name(db, group), self.waiting()))));
+        }
         // (Elections take about a second: a group without a leader for this
         // long has lost its majority.)
         let deadline = Instant::now() + ROUTE_TIMEOUT;
@@ -2128,6 +2152,8 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
     }
 }
 
+#[cfg(test)]
+mod founding_tests;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]

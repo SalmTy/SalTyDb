@@ -103,6 +103,7 @@ impl Cluster {
             .map(|me| {
                 let registry = Arc::new(Registry::open(&config(me, dir.path(), &peers, secured)).unwrap());
                 retry("the cluster node", || registry.start_cluster().map_err(|e| e.to_string()));
+                saltydb_server::testkit::node_started(&registry);
                 let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
                 let port = listener.local_addr().unwrap().port();
                 listener.set_nonblocking(true).unwrap();

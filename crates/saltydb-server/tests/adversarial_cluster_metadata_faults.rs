@@ -486,6 +486,7 @@ impl Fleet {
             }
         }
         self.net.up[me].store(true, Ordering::SeqCst);
+        saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
         let deadline = Instant::now() + Duration::from_secs(10);
         let listener = loop {
@@ -696,7 +697,12 @@ impl Fleet {
     #[track_caller]
     fn settle(&self) {
         let up = self.up();
-        wait_until("every group to have a leader every running node knows", || {
+        let at = |n: &Arc<Node>| {
+            let report = n.registry.cluster().unwrap().consensus_report("SalTyDB");
+            format!("node {}\n{report}", IDS[n.me])
+        };
+        let reports = || up.iter().map(at).collect::<Vec<_>>().join("\n");
+        let agreed = || {
             // Per node and group: the leader it names, once it has entries
             // of the group (`false` for a group it holds no copy of).
             let seen: Vec<Option<Vec<Value>>> = up
@@ -727,7 +733,8 @@ impl Fleet {
                     !named.is_empty() && named.windows(2).all(|w| w[0] == w[1])
                 })
                 && up.windows(2).all(|w| w[0].db().visible_catalog() == w[1].db().visible_catalog())
-        });
+        };
+        wait_saying("every group to have a leader every running node knows", agreed, reports);
     }
 
     /// The running node that leads a group (`None`: the catalog).
@@ -833,10 +840,16 @@ fn cell_q(cube: &str, region: &str, m: &str) -> String {
 }
 
 #[track_caller]
-fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+fn wait_until(what: &str, f: impl FnMut() -> bool) {
+    wait_saying(what, f, String::new);
+}
+
+/// `wait_until` that says what `seen` tells when the time is over.
+#[track_caller]
+fn wait_saying(what: &str, mut f: impl FnMut() -> bool, seen: impl Fn() -> String) {
     let deadline = Instant::now() + Duration::from_secs(40);
     while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        assert!(Instant::now() < deadline, "timed out waiting for {what}\n{}", seen());
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -1138,6 +1151,12 @@ impl Fleet {
 }
 
 impl Fleet {
+    /// A node started on an emptied folder, removed and added again.
+    fn add_again(&self, me: usize) {
+        let through = self.up().into_iter().find(|n| n.me != me).expect("another node");
+        saltydb_server::testkit::add_again(&through.registry, IDS[me]);
+    }
+
     /// Asks a node to add node `me` (running) to the cluster.
     fn add_node(&self, through: usize, me: usize) -> (u16, Value) {
         self.n(through).call(
@@ -4199,16 +4218,23 @@ fn damaged_after_model_changes(may_refuse: bool, damage: impl FnOnce(&Path)) {
     soon(&fleet.n(1), "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("Tail2", "Sales", json!(6)));
     let cfg = fleet.config(2);
     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Registry::open(&cfg)));
-    match opened {
+    let wiped = match opened {
         Err(_) => panic!("the start panicked on a damaged folder"),
         Ok(Err(e)) => {
             assert!(may_refuse, "the node did not start: {e}");
             fleet.wipe(2);
+            true
         }
-        Ok(Ok(r)) => r.shutdown(),
-    }
+        Ok(Ok(r)) => {
+            r.shutdown();
+            false
+        }
+    };
     std::thread::sleep(Duration::from_millis(300));
     fleet.start(2);
+    if wiped {
+        fleet.add_again(2);
+    }
     fleet.settle();
     fleet.agree(&["K0", "K1", "K2"]);
     fleet.all_own("K1", "Tail2", "Sales", 6.0);

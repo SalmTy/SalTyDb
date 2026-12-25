@@ -107,6 +107,7 @@ impl Cluster {
                 Err(e) => panic!("cannot start cluster node: {e}"),
             }
         }
+        saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
         let deadline = Instant::now() + Duration::from_secs(10);
         let listener = loop {

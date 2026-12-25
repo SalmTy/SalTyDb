@@ -6,11 +6,15 @@ use crate::raft::{format_of, group_dir, read_kept, write_kept};
 use std::path::Path;
 
 /// A node by its number, and the cluster that gave the number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Numbered {
     pub cluster: u64,
     pub number: NodeId,
 }
+
+/// No number: what a node has that was given none yet, and what a connection
+/// is for that is only to talk about numbers.
+pub(super) const NO_NUMBER: Numbered = Numbered { cluster: 0, number: 0 };
 
 /// The file of a database's folder `raft` that says which node it is of.
 const NODE_FILE: &str = "node";
@@ -19,29 +23,58 @@ const NODE_FILE: &str = "node";
 /// (`<database folder>/raft/node`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Place {
-    name: String,
+    pub(super) name: String,
     pub(super) number: NodeId,
     /// The cluster as the number was taken.
     pub(super) membership: ClusterMembership,
+    /// Whether the node was added to a cluster that ran (`AddNode`), and is
+    /// not one of those it was founded with.
+    pub(super) joined: bool,
     /// The groups this node sets up: their first members are those of
     /// `membership`.
     pub(super) founds: BTreeSet<Group>,
     /// The groups that ever ran in this folder.
-    started: BTreeSet<Group>,
+    pub(super) started: BTreeSet<Group>,
 }
 
 impl Place {
     /// Whether the number was counted in a group, or may have been: it is
-    /// this folder's for good.
+    /// this folder's for good. One that is not used may be replaced.
     pub(super) fn used(&self) -> bool {
         !self.started.is_empty() || self.founds.contains(&None)
     }
 
-    fn write(&self, db: &Database) -> Result<()> {
+    pub(super) fn write(&self, db: &Database) -> Result<()> {
         let raft = db.config().storage.data_directory.join("raft");
         std::fs::create_dir_all(&raft).map_err(io_err)?;
         write_kept(&raft, NODE_FILE, self).map_err(io_err)
     }
+
+    /// Takes the number of a database's folder away.
+    pub(super) fn remove(db: &Database) -> Result<()> {
+        match std::fs::remove_file(db.config().storage.data_directory.join("raft").join(NODE_FILE)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(io_err(e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The number and the cluster it is one of.
+    pub(super) fn held(&self) -> Numbered {
+        Numbered { cluster: self.membership.cluster, number: self.number }
+    }
+}
+
+/// Of the places the databases' folders keep, those of the number the node
+/// has: the one a folder is used under, or the one all of them have. (Folders
+/// of no use yet that differ: the node was stopped while it was given a
+/// number, which nobody counts then.)
+pub(super) fn keep_one(places: &mut HashMap<String, Place>) -> Numbered {
+    let used = places.values().find(|p| p.used()).map(Place::held);
+    let mut each = places.values().map(Place::held);
+    let one = used.or_else(|| each.next().filter(|first| each.all(|other| other == *first)));
+    let held = one.unwrap_or(NO_NUMBER);
+    places.retain(|_, p| p.held() == held);
+    held
 }
 
 /// The places the databases' folders keep, by database. Refuses, and writes
@@ -64,13 +97,6 @@ pub(crate) fn check_folders(config: &Config) -> Result<HashMap<String, Place>> {
         places.insert(db.name.clone(), place);
     }
     Ok(places)
-}
-
-impl Place {
-    /// The number and the cluster it is one of.
-    fn held(&self) -> Numbered {
-        Numbered { cluster: self.membership.cluster, number: self.number }
-    }
 }
 
 /// The place one database's folder keeps, as node `me` finds it (`None`: a
@@ -111,7 +137,7 @@ fn check_folder(folder: &Path, me: Option<&str>) -> Result<Option<Place>> {
 }
 
 /// Refuses a database that holds data of before this node had a number.
-fn refuse_data(db: &Database) -> Result<()> {
+pub(super) fn refuse_data(db: &Database) -> Result<()> {
     let shards = db.shard_info().into_iter().map(|s| Some(s.id));
     if std::iter::once(None).chain(shards).any(|group| db.applied_lsn(group) > 0) {
         return Err(Error::Config(format!(
@@ -123,35 +149,6 @@ fn refuse_data(db: &Database) -> Result<()> {
 }
 
 impl Cluster {
-    /// Gives every database's folder that has none its place in the cluster
-    /// `m`. All of them are looked at first: nothing is written where one
-    /// cannot be the cluster's.
-    pub(super) fn take_places(&self, registry: &Registry, m: &ClusterMembership) -> Result<()> {
-        let _starting = self.starting.lock();
-        let mut places = self.places.lock();
-        let without: Vec<&Arc<Database>> = registry.databases().filter(|db| !places.contains_key(db.name())).collect();
-        without.iter().try_for_each(|db| refuse_data(db))?;
-        for db in without {
-            let mut founds: BTreeSet<Group> = (0..m.shards.len() as u32)
-                .filter(|s| m.shards[*s as usize].first() == Some(&self.me()))
-                .map(Some)
-                .collect();
-            if self.config.is_catalog() {
-                founds.insert(None);
-            }
-            let place = Place {
-                name: self.config.node_id.clone(),
-                number: self.me(),
-                membership: m.clone(),
-                founds,
-                started: BTreeSet::new(),
-            };
-            place.write(db)?;
-            places.insert(db.name().to_string(), place);
-        }
-        Ok(())
-    }
-
     /// Opens a group's log, and notes the group as one that ran in this
     /// folder: one that did before and whose own folder has nothing any more is
     /// refused. (Begun again empty it would give the votes it gave before

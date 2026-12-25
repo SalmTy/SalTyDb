@@ -467,6 +467,7 @@ impl Fleet {
                 Err(e) => panic!("cannot start cluster node: {e}"),
             }
         }
+        saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
         let deadline = Instant::now() + Duration::from_secs(10);
         let listener = loop {
@@ -1282,6 +1283,7 @@ fn a_lost_folder(fleet: &Fleet, lost: usize, mut ledger: Ledger) {
     ledger.fill_again(fleet, &fleet.others(lost), "K0", 10..16);
     fleet.wipe(lost);
     let back = fleet.start(lost);
+    fleet.add_again(lost);
     ledger.check(fleet, "K0");
     assert!(back.call("GET", "/Processes('Bump')", None).0 == 200, "the catalog was not filled again");
     // Another node stops: the refilled one is half of what is left.
@@ -1291,12 +1293,12 @@ fn a_lost_folder(fleet: &Fleet, lost: usize, mut ledger: Ledger) {
     ledger.check(fleet, "K0");
 }
 
-/// The node that bootstrapped the catalog and the first shard loses its
-/// data folder while down. Started empty it finds itself named as the
-/// node that sets the groups up; it must join what the others have, not
-/// set up groups of its own over it.
+/// The node that founded the cluster loses its data folder while down.
+/// Started empty it finds itself named as the node that founds it; it must
+/// not found another over what the others have, and has that once it is
+/// removed and added again.
 #[test]
-fn the_bootstrap_node_that_lost_its_folder_joins_what_the_others_have() {
+fn the_founding_node_that_lost_its_folder_joins_what_the_others_have() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 2, 40);
     let mut ledger = Ledger::default();
@@ -1305,6 +1307,7 @@ fn the_bootstrap_node_that_lost_its_folder_joins_what_the_others_have() {
     ledger.fill_again(&fleet, &[1, 2], "K0", 10..14);
     fleet.wipe(0);
     let a = fleet.start(0);
+    fleet.add_again(0);
     ledger.check(&fleet, "K0");
     wait_until("the catalog on the node that lost it", || a.call("GET", "/Cubes('K1')", None).0 == 200);
     ledger.fill_again(&fleet, &[0, 1, 2], "K0", 14..20);
@@ -2487,6 +2490,7 @@ fn a_follower_that_lost_its_folder_is_filled_from_snapshots() {
     fleet.stop(lost);
     fleet.wipe(lost);
     fleet.start(lost);
+    fleet.add_again(lost);
     ledger.check(&fleet, "K0");
     let other = fleet.others(lost)[0];
     fleet.stop(other);
@@ -2519,6 +2523,12 @@ fn increments_across_a_snapshot_are_counted_once() {
 // ---------------------------------------------------------------------------
 
 impl Fleet {
+    /// A node started on an emptied folder, removed and added again.
+    fn add_again(&self, me: usize) {
+        let through = self.up().into_iter().find(|n| n.me != me).expect("another node");
+        saltydb_server::testkit::add_again(&through.registry, IDS[me]);
+    }
+
     /// Asks a node to add node `me` (running) to the cluster.
     fn add_node(&self, through: usize, me: usize) -> (u16, Value) {
         self.n(through).call(

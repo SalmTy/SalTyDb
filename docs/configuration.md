@@ -286,18 +286,27 @@ Optional. Spreads every database's cubes over several nodes and keeps every shar
 catalog in consensus groups (Raft), so the cluster survives node failures. See the
 [sharding design](design/sharding.md). Every node gets the same `Nodes` list and its own
 `NodeId`; databases are configured identically on every node. Nodes must start with empty
-data directories (moving an existing single-node database into a cluster comes later). The
-`Nodes` list seeds the cluster; nodes added or removed later (`saltydb.AddNode`,
-`saltydb.RemoveNode`) are recorded in the catalog, which outranks the list on restart. A node
-keeps the number it is counted under in its data folders, so a list changed later does not change
-it ([storage](storage-and-recovery.md#transaction-log-txlog-first-lsnsdtl)). A
-joining node is started with the existing nodes in the same order and itself last in its own
-`Nodes`, then added from any running node.
+data directories (moving an existing single-node database into a cluster comes later).
+
+**The first start needs every node of the list.** The `CatalogNode` gives each node its number
+and founds the cluster once all of them have answered, in whatever order they are started; until
+then nothing is served from it, and its event log names the node it waits for. A node that cannot
+be started is taken off the `CatalogNode`'s list first, and added later. After that the `Nodes` list
+no longer says who is in the cluster: nodes added or removed (`saltydb.AddNode`,
+`saltydb.RemoveNode`) are recorded in the catalog, and each node keeps its number in its data
+folders ([storage](storage-and-recovery.md#transaction-log-txlog-first-lsnsdtl)). A database
+configured later is founded with the first start at which every node of the cluster has it.
+
+A joining node is started with empty data directories and the existing nodes and itself in its own
+`Nodes`, then added from any running node. **A node that lost its data folders** is not one of the
+cluster any more, whatever its list says, the `CatalogNode` neither: remove it
+(`saltydb.RemoveNode`), start it with all its data folders empty, and add it again
+(`saltydb.AddNode`). A majority of the nodes must be up for that.
 
 | Field | Default | Description |
 | --- | --- | --- |
 | `NodeId` | required | This node's id (must appear in `Nodes`). |
-| `CatalogNode` | required | Node that bootstraps the catalog group on first start. Afterwards any node can lead it. |
+| `CatalogNode` | required | Node that founds the cluster on its first start, with the numbers and shards of its own `Nodes` list. Every node must name the same one. Afterwards any node can lead the catalog. |
 | `SecretFile` | none | A file whose first line is the secret, instead of `Secret`: the configuration then does not hold it. Read when the server starts. |
 | `Secret` | required (or `SecretFile`) | Shared secret (at least 8 characters) every peer connection proves first. The secret itself never travels: each side proves it with an HMAC over fresh random numbers of both and the connecting node's name, the node reached first, so a node sent to the wrong address gives nothing away. A connection gets 5 s for that and nothing more than 64 KiB read; at most 64 connections are in that state at once. Without `Tls` the messages after it are neither encrypted nor signed (see `Tls` and `AllowUnencrypted`). |
 | `Tls` | none (required when a node is on another machine) | TLS between the nodes, both sides showing a certificate: `CertificateFile` (this node's, which names its `NodeId`), `KeyFile`, `CaFile` (the certificate of the authority that signed every node's); relative paths are the configuration file's folder's. A node that connects checks that the certificate it is shown names the node it meant to reach; a node that is reached checks that the certificate names the node the other says it is, so a certificate taken from one node lets nobody be another. A certificate that does not name its node stops the start. Every node of a cluster has `Tls` or none does. A cluster with an address other machines reach (a node's `Address`, or `Listen`, that is not `127.0.0.1`, `::1` or `localhost`) does not start without `Tls` unless `AllowUnencrypted` is set, and a node at such an address is not added to it (`saltydb.AddNode`) nor spoken to (a member the catalog saved at such an address, added while it was allowed, is refused at each connection); a cluster of one machine starts without either. `saltydb --issue-node-certificate <id> [--ca <folder>] [--out <folder>]` makes the authority (once: `ca.pem`, and `ca.key`, which signs and is to be kept to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Node ids must then be names a certificate can hold (letters, digits, `-`, `_`, `.`). The certificates do not expire in practice (the authority is your own: replace a node's by issuing another). |
@@ -312,7 +321,7 @@ joining node is started with the existing nodes in the same order and itself las
 | `Listen` | this node's `Address` | Address the peer protocol binds to. |
 | `Nodes[].Id` | required | Node id. |
 | `Nodes[].Address` | required | Peer protocol address (`host:port`). |
-| `Nodes[].Shards` | round robin | Shards this node bootstraps (the first replica); the next nodes in `Nodes` order hold the other copies. |
+| `Nodes[].Shards` | round robin | Shards this node is the first of, and leads at first; the next nodes in `Nodes` order hold the other copies. |
 
 ```json
 "Cluster": {

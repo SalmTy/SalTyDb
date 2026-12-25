@@ -297,7 +297,12 @@ fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
     });
     let address = answering.peers.read().get(&2).unwrap().address.clone();
     // (The shard's group is another node's, which sends its first entries.)
-    cluster.places.lock().get_mut("P").unwrap().founds.clear();
+    {
+        let mut places = cluster.places.lock();
+        let place = places.get_mut("P").unwrap();
+        place.founds.clear();
+        place.started.insert(None);
+    }
     let mut m = with_b_at(&cluster, &address);
     let raft = || cluster.raft("P", Some(mine));
     wait_for(|| raft().is_some());

@@ -343,18 +343,6 @@ exchange nothing else:
   to each other. Run the same release on every node (a cluster is upgraded all at once).`) and
   writes it to its event log once a minute for that node. It does not connect to that node again
   for 5 seconds; requests for it fail at once meanwhile, with the message and no connection.
-
-**Which node a connection is for.** A node is asked under its number, never under its name: the
-one connecting says in its proof of the secret (inside what the proof is over) which number of
-which cluster the connection is for, and keeps its connections and what it knows of a node by
-number. The node reached compares that with what it holds at every request, not only as the
-connection is opened, and again under the lock a consensus group is started with. Where it holds
-another number, or is of another cluster with the same secret and names, it does nothing with the
-request and says which number it is; the one asking takes it for a node it could not reach (a
-write goes to another node, and is not one of which it is not known whether it was made). A
-consensus message that carries a vote with a number known here as another node's is refused in the
-same way; a number not known here passes, as a node added while this one was away may lead and is
-to bring it up to date.
   It connects again at once when that node reaches it speaking its version.
 * While a node's wire version is not known (at the start, after it could not be reached, and
   each time the 5 seconds end) one request connects to it and the others made meanwhile wait
@@ -376,6 +364,51 @@ to bring it up to date.
   versions). In a cluster without TLS, whatever answers at a node's address with another
   version is therefore named as that node in the message and left alone for the 5 seconds; it
   could as well not answer at all.
+
+**Which node a connection is for.** A node is asked under its number, never under its name: the
+one connecting says in its proof of the secret (inside what the proof is over) which number of
+which cluster the connection is for, and keeps its connections and what it knows of a node by
+number. The node reached compares that with what it holds at every request, not only as the
+connection is opened, and again under the lock a consensus group is started with. Where it holds
+another number, or is of another cluster with the same secret and names, it does nothing with the
+request and says which number it is; the one asking takes it for a node it could not reach (a
+write goes to another node, and is not one of which it is not known whether it was made). A
+consensus message that carries a vote with a number known here as another node's is refused in the
+same way; a number not known here passes, as a node added while this one was away may lead and is
+to bring it up to date.
+Before a node has a number, a connection to it is for number 0, and carries nothing but the
+question for its number (`Number`) and the giving of one (`TakeNumber`); it is not kept.
+
+**How a node gets its number.** One node founds the cluster, `Cluster.CatalogNode`:
+
+1. It asks every other node of its `Nodes` list for its number.
+2. It numbers the nodes in the order of its own list and draws the cluster's id (the time, and a
+   random number; above any it was told of).
+3. It gives each of the others its number (`TakeNumber`), which is on that node's disk when it
+   answers. A node refuses where a consensus group ran in the database's folder already or the
+   folder holds data, where the node asking is not its own `CatalogNode`, where it was given a later
+   number, and where its `Cluster.Shards` is another.
+4. Once all of them have answered it writes down its own number. With that the cluster is founded,
+   and it starts its consensus groups; the others start theirs with the first message for their
+   number.
+
+Any failure begins it again from 1, every quarter of a second, and the reason is in the event log
+once. Until 4 no number counts for anything: another attempt replaces them. Every node must
+answer, a majority is not enough: a `CatalogNode` that lost its data folder learns only from the
+others, which refuse, that this is no first start, and would found a second cluster over the
+first. The order the nodes start in does not matter, nor the order of the other nodes' lists. A
+database configured later is founded in the same way, with the nodes the cluster has by then.
+
+The `CatalogNode` sets up the catalog's group. Each of the first nodes of a shard sets that
+shard's group up, all with the same members, before a message reaches it: the first entry of each
+is the same, and a node that is late, with that entry alone, gets no vote from one that has more.
+So a shard has a leader though the first of its nodes died before it spoke to the others. The
+member that is elected hands the shard over to the first of its nodes, so that a new cluster's
+shards are led by a node each.
+
+A node added to a cluster that runs is given its number by `AddNode`. A node whose data folders
+were emptied has none, and takes part in nothing (no group, no vote) until it is removed
+(`RemoveNode`) and added again: its number of before gave votes that it knows nothing of.
 
 To upgrade a cluster, stop every node, install the release on every node, and start them: a
 node left on another release stays out of the cluster until it runs the same one.
@@ -435,10 +468,11 @@ node left on another release stays out of the cluster until it runs the same one
   purged up to an installed snapshot only once the install is durable, so a node stopped during
   one starts where its database is and is sent the snapshot again.
 * Membership changes. The nodes and the shard placement are catalog state
-  (`SetClusterMembership`, seeded from the configuration at first start), so every node, a
+  (`SetClusterMembership`; before the first change, what the cluster was founded with), so every node, a
   joining one included, learns every address and where each shard lives. `POST
-  /saltydb.AddNode {"Id","Address"}` (admin, any node): the new node, started with a
-  configuration naming the existing nodes and itself last, joins the catalog group, fills
+  /saltydb.AddNode {"Id","Address"}` (admin, any node): the new node, started with empty
+  data folders and a configuration naming the existing nodes and itself, is given its number,
+  joins the catalog group, fills
   shards below the replica count and takes replicas over from the fullest nodes until it
   holds about as many as the others; each group change adds it as a learner first and makes
   it a voter once it has caught up, so quorums hold throughout. `POST /saltydb.RemoveNode
@@ -455,10 +489,8 @@ node left on another release stays out of the cluster until it runs the same one
   configuration names it; a node that started meanwhile, and finds the leaving one neither in its
   configuration nor in the catalog, refuses it, asks the others for the nodes on their way out
   (`Leaving`), and lets it in as it tries again.
-  A node added gets the number of one removed before it, and its logs are
-  empty: both wait (about 15 seconds at most) until every member of a group that can be reached
-  has applied the entry that made the group's members what they are now, else a member that was
-  behind could have the new node's vote and lead without what the others had committed;
+  Both wait (about 15 seconds at most) until every member of a group that can be reached
+  has applied the entry that made the group's members what they are now, and
   `AddNode` is refused (`503`) where one has not. A member that cannot be reached for two
   seconds is passed over.
   A change is recorded in the catalog of every database first, one that a catalog has yet to get
@@ -468,7 +500,9 @@ node left on another release stays out of the cluster until it runs the same one
   the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
   takes a membership of its own cluster with a higher counter only, and no number goes from one
   node to another: of two changes made at once through two nodes, the later is refused and worked
-  out again. Of the memberships several databases have, the one with the highest counter counts. A group's leader changes its members only to what its own catalog
+  out again. Of the memberships several databases have, the one with the highest counter counts. A node takes up
+  one with a lower counter than it knows no more: a node that joins reads those of before it was
+  added in the catalog's log. A group's leader changes its members only to what its own catalog
   records, one change at a time.
   A node that gave a shard up keeps a stale copy that no read is served from; its member of
   the shard's group is shut down once the group has committed the change and the catalog

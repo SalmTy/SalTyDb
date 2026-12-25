@@ -346,6 +346,17 @@ pub(super) fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
     cfg.cluster.unwrap()
 }
 
+/// Founds cluster 1 on this node, with the others of its list told nothing.
+/// It sets up its shards alone.
+pub(super) fn founded_alone(registry: &Arc<crate::server::Registry>, cluster: &Arc<Cluster>) {
+    let _ = cluster.registry.set(Arc::downgrade(registry));
+    let databases: Vec<Arc<Database>> = registry.databases().cloned().collect();
+    let m = cluster.listed(1);
+    let number = m.id_of(&cluster.config().node_id).unwrap();
+    let founds = m.shards_of(number).into_iter().map(Some).chain([None]).collect();
+    cluster.write_down(&databases, number, &m, false, &founds).unwrap();
+}
+
 /// Node `a` of a cluster of `nodes` (ids, `a` first) with `shards`
 /// shards of one replica each, and its database `P` in `dir`, given its
 /// databases as the peer service is when it starts.
@@ -366,8 +377,7 @@ pub(super) fn registry(
     .unwrap();
     let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
     let cluster = registry.cluster().unwrap().clone();
-    let _ = cluster.registry.set(Arc::downgrade(&registry));
-    cluster.take_places(&registry, &cluster.membership()).unwrap();
+    founded_alone(&registry, &cluster);
     (registry, cluster)
 }
 
