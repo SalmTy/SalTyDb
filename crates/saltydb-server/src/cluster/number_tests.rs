@@ -59,9 +59,20 @@ fn started(cfg: &Config) -> Arc<Registry> {
     registry
 }
 
+/// Stops a server, and waits until nothing of it is left that writes to its
+/// folders (tasks of the consensus runtime end after it has stopped).
 fn stopped(registry: Arc<Registry>) {
     registry.shutdown();
+    let databases: Vec<_> = registry.databases().map(Arc::downgrade).collect();
+    let cluster = registry.cluster().map(Arc::downgrade);
+    let members: Vec<Weak<()>> =
+        registry.cluster().map_or(Vec::new(), |c| c.working.lock().values().cloned().collect());
     drop(registry);
+    wait_for(|| {
+        databases.iter().all(|d| d.strong_count() == 0)
+            && members.iter().all(|m| m.strong_count() == 0)
+            && cluster.iter().all(|c| c.strong_count() == 0)
+    });
 }
 
 /// The folder `p` of database P of node a, a cluster of its own, with a cell
@@ -97,7 +108,7 @@ fn a_node_keeps_its_number_whatever_its_list_is() {
     let p = one_nodes_folder(dir.path());
     let registry = started(&config("a", &["b", "c", "a"], &[("P", &p)]));
     let cluster = registry.cluster().unwrap();
-    assert_eq!(cluster.me, 1);
+    assert_eq!(cluster.me(), 1);
     assert_eq!(cluster.membership().nodes.iter().map(|n| (n.id, n.name.as_str())).collect::<Vec<_>>(), [(1, "a")]);
     wait_for(|| cluster.raft("P", None).is_some_and(|r| cluster.is_leader(&r)));
     let begun = registry.get("P").unwrap().begin().id();
@@ -109,7 +120,7 @@ fn a_node_keeps_its_number_whatever_its_list_is() {
     let q = dir.path().join("q");
     let registry = started(&config("a", &["b", "a"], &[("Q", &q), ("P", &p)]));
     let cluster = registry.cluster().unwrap();
-    assert_eq!(cluster.me, 1);
+    assert_eq!(cluster.me(), 1);
     for db in ["P", "Q"] {
         wait_for(|| {
             [None, Some(0), Some(1)].iter().all(|g| cluster.raft(db, *g).is_some_and(|r| cluster.is_leader(&r)))
@@ -183,10 +194,196 @@ fn another_nodes_folder_is_refused() {
     // A folder of a node a that was number 2.
     let q = dir.path().join("q");
     let other = started(&config("a", &["b", "a"], &[("Q", &q)]));
-    assert_eq!(other.cluster().unwrap().me, 2);
+    assert_eq!(other.cluster().unwrap().me(), 2);
     stopped(other);
     let e = refused(&config("a", &["a", "b"], &[("P", &p), ("Q", &q)]), dir.path());
     assert!(e.contains("'P' and 'Q' are of two nodes: number 1 and number 2"), "{e}");
+}
+
+/// Serves node a's connections on a port of its own, as its listener does.
+fn listening(cluster: &Arc<Cluster>) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cluster = Arc::downgrade(cluster);
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let (Ok(s), Some(cluster)) = (s, cluster.upgrade()) else { return };
+            let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            std::thread::spawn(move || serve(s, None, cluster, handshakes, Default::default(), PEER_FRAME_TIMEOUT));
+        }
+    });
+    addr
+}
+
+/// A connection of node b's to `addr`, for the node `to`.
+fn connected(addr: std::net::SocketAddr, to: Numbered) -> Wire {
+    let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert!(introduce(&mut s, &handshake_config("b", WIRE_SECRET), to).is_ok());
+    s
+}
+
+/// What a request is refused with, nothing done of it (the node asking
+/// takes this one for unreachable, and sends a write elsewhere).
+fn refusal(s: &mut Wire, msg: &Msg) -> String {
+    write_msg(s, msg).unwrap();
+    match read_msg(s).unwrap() {
+        Msg::Error(Error::Cluster { sent: false, message }) => {
+            assert!(message.contains("nothing was done with the request"), "{message}");
+            message
+        }
+        other => panic!("answered {other:?}"),
+    }
+}
+
+/// A node does what is asked of the number it holds, in the cluster it is
+/// of, and nothing that is asked of another: not of the number it had
+/// before, also on a connection opened then, nor of a node of another
+/// cluster with the same secret and names. (Nodes were asked by name: one
+/// removed, emptied and added again answered for the number it had been, and
+/// gave the vote that number had given to others.)
+#[test]
+fn a_request_for_another_number_is_not_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
+    let addr = listening(&cluster);
+    let mut right = connected(addr, NODE_A);
+    write_msg(&mut right, &Msg::Clock).unwrap();
+    assert!(matches!(read_msg(&mut right), Ok(Msg::ClockAt(_))));
+    for number in [0, 2, 7] {
+        let e = refusal(&mut connected(addr, Numbered { number, ..NODE_A }), &Msg::Clock);
+        assert!(e.contains(&format!("node a is number 1 of its cluster, not number {number}")), "{e}");
+    }
+    let e = refusal(&mut connected(addr, Numbered { cluster: 2, ..NODE_A }), &Msg::Clock);
+    assert!(e.contains("node a is of another cluster"), "{e}");
+    // The node gets another number: the connection of before is for the old.
+    cluster.held.write().number = 7;
+    let e = refusal(&mut right, &Msg::Clock);
+    assert!(e.contains("node a is number 7 of its cluster, not number 1"), "{e}");
+    drop(registry);
+}
+
+/// Which node a connection is for is part of the proof of the secret: said
+/// otherwise on the way, the connection is refused.
+#[test]
+fn a_proof_is_for_the_node_it_was_made_for() {
+    let reached = Cluster::new(handshake_config("a", WIRE_SECRET));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let let_in = |made: Numbered, said: Numbered| {
+        let connecting = std::thread::spawn(move || {
+            let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(&opening(WIRE_VERSION)).unwrap();
+            let ours = nonce();
+            write_hello(&mut s, &Hello::Greet { node: "b".into(), nonce: ours.clone() }).unwrap();
+            s.read_exact(&mut [0u8; 8]).unwrap();
+            let Ok(Ok(Hello::Prove { nonce: theirs, .. })) = read_hello(&mut s) else { panic!("no proof") };
+            let mac = proof(WIRE_SECRET, CLIENT_ROLE, "b", &theirs, &ours, Some(made)).as_ref().to_vec();
+            write_hello(&mut s, &Hello::Proof { mac, cluster: said.cluster, to: said.number }).unwrap();
+            read_hello(&mut s).unwrap().unwrap().kind()
+        });
+        let (s, _) = listener.accept().unwrap();
+        let caller = admit(&mut Wire::Plain(s), &reached, Instant::now() + HANDSHAKE_DEADLINE);
+        (caller.map(|c| c.to), connecting.join().unwrap())
+    };
+    let other = Numbered { number: 7, ..NODE_A };
+    assert_eq!(let_in(NODE_A, NODE_A), (Some(NODE_A), "Ok"));
+    assert_eq!(let_in(other, other), (Some(other), "Ok"), "who it is for is looked at with each request");
+    for (made, said) in [(other, NODE_A), (Numbered { cluster: 2, ..NODE_A }, NODE_A)] {
+        assert_eq!(let_in(made, said), (None, "Error"), "{made:?} said to be {said:?}");
+    }
+}
+
+/// Two numbers one node was given, one after the other, at one address, are
+/// two nodes to the others: what is sent to the first is not answered by the
+/// second, and a write sent to it is known not to be made.
+#[test]
+fn a_node_is_asked_under_the_number_it_is_known_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_registry, reached) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
+    reached.held.write().number = 7;
+    let addr = listening(&reached);
+    let asking = Cluster::new(handshake_config("b", WIRE_SECRET));
+    let mut m = asking.membership();
+    m.nodes[0].address = addr.to_string();
+    asking.apply_membership(&m);
+    m.nodes[0].id = 7;
+    asking.apply_membership(&m);
+    let ask = |number| asking.call(number, &Msg::Clock, false, Wait::For(Duration::from_secs(10)));
+    // (Asked again while it does not answer in time: a busy machine.)
+    wait_for(|| matches!(ask(7), Ok(Msg::ClockAt(_))));
+    for _ in 0..2 {
+        wait_for(|| {
+            let e = ask(1).expect_err("number 7 answered for number 1");
+            assert!(matches!(e, Error::Cluster { sent: false, .. }), "{e}");
+            e.to_string().contains("not number 1")
+        });
+    }
+}
+
+/// A consensus message carries the vote of the node that sends it: one with
+/// the number of another node is refused, whichever message it is. A number
+/// not known here is not: a node added while this one was away may lead, and
+/// is to bring this one up to date.
+#[test]
+fn a_vote_under_another_nodes_number_is_refused() {
+    let cluster = Cluster::new(handshake_config("a", WIRE_SECRET));
+    let mut m = cluster.membership();
+    m.nodes.push(MemberNode { id: 3, name: "c".into(), address: "127.0.0.1:3".into() });
+    cluster.apply_membership(&m);
+    let (db, group, from_b) = ("P".to_string(), Some(0), Caller { node: "b".into(), to: NODE_A });
+    let messages = |id: NodeId| {
+        let vote = openraft::Vote::new_committed(5, id);
+        let req = VoteRequest::new(openraft::Vote::new(5, id), None);
+        let (meta, data) = (SnapshotMeta::default(), crate::raft::Bytes(Vec::new()));
+        let end = Some(Box::new(SnapshotEnd { vote, meta, bytes: 0 }));
+        [
+            Msg::Append {
+                db: db.clone(),
+                group,
+                req: AppendEntriesRequest { vote, prev_log_id: None, entries: Vec::new(), leader_commit: None },
+            },
+            Msg::Vote { db: db.clone(), group, req: req.clone() },
+            Msg::PreVote { db: db.clone(), group, req },
+            Msg::TransferLeader { db: db.clone(), group, req: TransferLeaderRequest::new(vote, 1, None) },
+            Msg::Snapshot { db: db.clone(), group, id: 1, offset: 0, data, end },
+        ]
+    };
+    for msg in messages(2).into_iter().chain(messages(9)) {
+        assert!(cluster.is_for_us(&from_b, &msg).is_ok(), "{}", msg.kind());
+    }
+    for (id, node) in [(1, "a"), (3, "c")] {
+        for msg in messages(id) {
+            let e = cluster.is_for_us(&from_b, &msg).expect_err(&msg.kind()).to_string();
+            assert!(e.contains(&format!("node b sends a vote of number {id}, which is node {node}")), "{e}");
+        }
+    }
+}
+
+/// The number a consensus message is for is looked at once more where the
+/// message starts the group: the node may get another number in between, and
+/// the group would vote under that one for a member that counts the first.
+#[test]
+fn a_group_is_not_started_for_a_number_the_node_no_longer_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
+    let mine = cluster.config().local_shards()[0];
+    let vote =
+        || Msg::Vote { db: "P".into(), group: Some(mine), req: VoteRequest::new(openraft::Vote::new(9, 2), None) };
+    // (Between the check of the message and the start.)
+    assert!(cluster.is_for_us(&Caller { node: "b".into(), to: NODE_A }, &vote()).is_ok());
+    let mut m = cluster.membership();
+    m.nodes[0].id = 7;
+    m.shards[mine as usize] = vec![7];
+    cluster.held.write().number = 7;
+    cluster.places.lock().get_mut("P").unwrap().number = 7;
+    *cluster.membership.write() = m;
+    let e = handle(&cluster, vote(), 1).unwrap_err();
+    assert!(matches!(&e, Error::Cluster { sent: false, .. }) && e.to_string().contains("not number 1"), "{e}");
+    assert!(cluster.raft("P", Some(mine)).is_none(), "started for the number of before");
+    assert!(handle(&cluster, vote(), 7).is_ok());
+    drop(registry);
 }
 
 /// A group that ran in a node's folder and is gone from it is not begun

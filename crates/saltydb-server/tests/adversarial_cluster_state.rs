@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use saltydb_core::config::SyncMode;
+use saltydb_server::cluster::Numbered;
 use saltydb_server::config::DatabaseConfig;
 use saltydb_server::config::{ClusterConfig, ClusterNode, Config};
 use saltydb_server::{router, Registry};
@@ -514,10 +515,11 @@ fn cut(path: &Path, len: u64) {
 /// four bytes, little-endian, then CBOR) by hand.
 struct Raw(TcpStream);
 
-fn hmac(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8]) -> Vec<u8> {
+fn hmac(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8], to: Option<Numbered>) -> Vec<u8> {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     let mut ctx = ring::hmac::Context::with_key(&key);
-    for part in [role, node.as_bytes(), first, second] {
+    let to = to.map_or(Vec::new(), |to| [to.cluster.to_le_bytes(), to.number.to_le_bytes()].concat());
+    for part in [role, node.as_bytes(), first, second, &to] {
         ctx.update(&(part.len() as u64).to_le_bytes());
         ctx.update(part);
     }
@@ -590,6 +592,11 @@ fn ids(ids: &[u32]) -> Value {
 
 fn bytes_of(v: &Value) -> Vec<u8> {
     v.as_array().map(|a| a.iter().map(|b| b.as_u64().unwrap_or(0) as u8).collect()).unwrap_or_default()
+}
+
+/// A proof of the secret as it travels, for a connection to the node `to`.
+fn proof_for(mac: Vec<u8>, to: Numbered) -> Value {
+    json!({ "Proof": { "mac": mac, "cluster": to.cluster, "to": to.number } })
 }
 
 impl Raw {
@@ -666,8 +673,9 @@ impl Raw {
         }
     }
 
-    /// A connection that has shown the secret, as node `node` would.
-    fn admitted(port: u16, node: &str) -> Raw {
+    /// A connection for the node `to` that has shown the secret, as node
+    /// `node` would.
+    fn admitted(port: u16, to: Numbered, node: &str) -> Raw {
         let mut raw = Raw::opened(port);
         let ours: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(port as u8)).collect();
         assert!(raw.send(&json!({ "Greet": { "node": node, "nonce": ours } })));
@@ -675,11 +683,11 @@ impl Raw {
         let theirs = bytes_of(&prove["Prove"]["nonce"]);
         assert_eq!(
             bytes_of(&prove["Prove"]["mac"]),
-            hmac(secret(), REACHED, node, &ours, &theirs),
+            hmac(secret(), REACHED, node, &ours, &theirs, None),
             "the node proves the secret first: {prove}"
         );
-        let mac = hmac(secret(), CONNECTING, node, &theirs, &ours);
-        assert!(raw.send(&json!({ "Proof": { "mac": mac } })));
+        let mac = hmac(secret(), CONNECTING, node, &theirs, &ours, Some(to));
+        assert!(raw.send(&proof_for(mac, to)));
         assert_eq!(raw.recv().unwrap(), Some(json!("Ok")));
         raw
     }
@@ -755,6 +763,17 @@ struct Three {
     cl: Cluster,
     dir: tempfile::TempDir,
     _turn: Turn,
+}
+
+impl Three {
+    /// A connection to node `at` that has shown the secret, as node `node`
+    /// would.
+    fn admitted(&self, at: usize, node: &str) -> Raw {
+        // (Others may have been stopped, and are not among the nodes.)
+        let clusters = self.nodes.iter().map(|n| n.registry.cluster().unwrap());
+        let held = clusters.filter(|c| c.config().node_id == IDS[at]).map(|c| c.held()).next().unwrap();
+        Raw::admitted(self.cl.peer_ports[at], held, node)
+    }
 }
 
 /// Three nodes, `replicas` copies of every shard, cubes K0.. (K0 on shard
@@ -2488,7 +2507,7 @@ fn garbage_on_the_peer_port_is_closed_and_the_nodes_go_on() {
         json!("Clock"),
         json!({ "NoSuch": 1 }),
         json!([1, 2, 3]),
-        json!({ "Proof": { "mac": [1, 2, 3] } }),
+        json!({ "Proof": { "mac": [1, 2, 3], "cluster": 1, "to": 1 } }),
         json!({ "CatalogPosition": { "db": DB } }),
         json!({ "Greet": { "node": "a" } }),
         json!({ "Greet": { "node": 5, "nonce": "x" } }),
@@ -2510,7 +2529,7 @@ fn garbage_on_the_peer_port_is_closed_and_the_nodes_go_on() {
     }
     works(&n, "K0", 1.0);
     // And a node still takes a peer that knows the secret.
-    let mut raw = Raw::admitted(t.cl.peer_ports[1], "a");
+    let mut raw = t.admitted(1, "a");
     assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
     drop(n);
     t.end();
@@ -2550,7 +2569,7 @@ fn a_peer_of_another_wire_version_is_told_the_nodes_and_closed() {
         assert_eq!(rest(&mut raw), Vec::<u8>::new(), "a greeting with no wire version is answered nothing");
     }
     works(&n, "K0", 1.0);
-    let mut raw = Raw::admitted(t.cl.peer_ports[1], "a");
+    let mut raw = t.admitted(1, "a");
     assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
     drop(n);
     t.end();
@@ -2600,8 +2619,8 @@ fn a_greeting_that_never_ends_is_dropped_at_the_deadline() {
 /// Hazard: a peer admitted without knowing the secret: by a proof that is
 /// wrong, one made with another secret, the node's own proof sent back to
 /// it, a proof recorded from an earlier connection and played again, a
-/// proof made for another node's name, a name that is no member's, a
-/// nonce of the wrong size, or a request sent in place of the proof.
+/// proof made for another node's name or for a connection to another node,
+/// a name that is no member's, a nonce of the wrong size, or a request sent in place of the proof.
 /// None is admitted (no request of theirs is answered), and the node's
 /// answers never repeat a nonce.
 #[test]
@@ -2630,22 +2649,28 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
         assert!(raw.closed_within(3).is_some(), "{what}: the connection stayed open");
         prove
     };
-    let proof = |mac: Vec<u8>| Some(json!({ "Proof": { "mac": mac } }));
+    let to = t.nodes[0].registry.cluster().unwrap().held();
+    let proof = |mac: Vec<u8>| Some(proof_for(mac, to));
     let p = refused("a proof of zeros", "b", &nonce, &|_| proof(vec![0; 32])).expect("a member is answered");
     assert_eq!(bytes_of(&p["Prove"]["nonce"]).len(), 32, "{p}");
     refused("a proof made with another secret", "b", &nonce, &|p| {
-        proof(hmac("another-secret-altogether", CONNECTING, "b", &bytes_of(&p["Prove"]["nonce"]), &nonce))
+        proof(hmac("another-secret-altogether", CONNECTING, "b", &bytes_of(&p["Prove"]["nonce"]), &nonce, Some(to)))
     });
     refused("the node's own proof sent back", "b", &nonce, &|p| proof(bytes_of(&p["Prove"]["mac"])));
     refused("the proof of the node reached, made by the peer", "b", &nonce, &|p| {
-        proof(hmac(secret(), REACHED, "b", &nonce, &bytes_of(&p["Prove"]["nonce"])))
+        proof(hmac(secret(), REACHED, "b", &nonce, &bytes_of(&p["Prove"]["nonce"]), None))
     });
     refused("a proof with the nonces the other way round", "b", &nonce, &|p| {
-        proof(hmac(secret(), CONNECTING, "b", &nonce, &bytes_of(&p["Prove"]["nonce"])))
+        proof(hmac(secret(), CONNECTING, "b", &nonce, &bytes_of(&p["Prove"]["nonce"]), Some(to)))
     });
     refused("a proof made for another node's name", "b", &nonce, &|p| {
-        proof(hmac(secret(), CONNECTING, "c", &bytes_of(&p["Prove"]["nonce"]), &nonce))
+        proof(hmac(secret(), CONNECTING, "c", &bytes_of(&p["Prove"]["nonce"]), &nonce, Some(to)))
     });
+    for other in [Numbered { number: 2, ..to }, Numbered { cluster: to.cluster + 1, ..to }] {
+        refused("a proof made for a connection to another node", "b", &nonce, &|p| {
+            proof(hmac(secret(), CONNECTING, "b", &bytes_of(&p["Prove"]["nonce"]), &nonce, Some(other)))
+        });
+    }
     refused("a request in place of the proof", "b", &nonce, &|_| Some(json!("Clock")));
     refused("an empty proof", "b", &nonce, &|_| proof(vec![]));
     // A proof recorded from a connection that was admitted, played again
@@ -2656,8 +2681,8 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
         assert!(raw.send(&json!({ "Greet": { "node": "b", "nonce": nonce } })));
         let prove = raw.recv().unwrap().unwrap();
         let theirs = bytes_of(&prove["Prove"]["nonce"]);
-        let mac = hmac(secret(), CONNECTING, "b", &theirs, &nonce);
-        assert!(raw.send(&json!({ "Proof": { "mac": mac } })));
+        let mac = hmac(secret(), CONNECTING, "b", &theirs, &nonce, Some(to));
+        assert!(raw.send(&proof_for(mac.clone(), to)));
         assert_eq!(raw.recv().unwrap(), Some(json!("Ok")), "the right proof is taken");
         *recorded.borrow_mut() = (theirs, mac);
     }
@@ -2722,7 +2747,7 @@ fn more_unproven_connections_than_a_node_takes_at_once() {
     wait_until("every unproven connection to be closed", || closed(&mut idle) == 150);
     assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
     drop(idle);
-    let mut raw = Raw::admitted(port, "c");
+    let mut raw = t.admitted(0, "c");
     assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
     works(&n, "K0", 10.0);
     drop(n);
@@ -2739,7 +2764,6 @@ fn more_unproven_connections_than_a_node_takes_at_once() {
 fn frames_that_are_no_requests_after_the_handshake() {
     let t = three(1);
     let n = t.refs();
-    let port = t.cl.peer_ports[0];
     for (what, bytes) in [
         ("a frame that is no message", vec![5, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff]),
         ("a length over the largest frame", ((1u32 << 30) + 1).to_le_bytes().to_vec()),
@@ -2748,19 +2772,19 @@ fn frames_that_are_no_requests_after_the_handshake() {
         ("a request with a field of the wrong kind", Raw::frame(&json!({ "CatalogPosition": { "db": 5 } }))),
         ("an empty frame", vec![0, 0, 0, 0]),
     ] {
-        let mut raw = Raw::admitted(port, "b");
+        let mut raw = t.admitted(0, "b");
         assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some());
         raw.0.write_all(&bytes).unwrap();
         assert!(raw.closed_within(3).is_some(), "{what}: the connection stayed open");
     }
     // Half a request, and the peer goes away.
     {
-        let mut raw = Raw::admitted(port, "b");
+        let mut raw = t.admitted(0, "b");
         let frame = Raw::frame(&json!({ "CatalogPosition": { "db": DB } }));
         raw.0.write_all(&frame[..frame.len() / 2]).unwrap();
     }
     // A request in two parts, the second late.
-    let mut raw = Raw::admitted(port, "b");
+    let mut raw = t.admitted(0, "b");
     let frame = Raw::frame(&json!({ "CatalogPosition": { "db": DB } }));
     raw.0.write_all(&frame[..3]).unwrap();
     std::thread::sleep(Duration::from_millis(700));
@@ -2786,8 +2810,9 @@ fn frames_that_are_no_requests_after_the_handshake() {
     t.end();
 }
 
-fn old_vote() -> Value {
-    json!({ "vote": { "leader_id": { "term": 0, "node_id": 2 }, "committed": false }, "last_log_id": null })
+/// An old vote of the node of this number, as that node sends it.
+fn old_vote(node: usize) -> Value {
+    json!({ "vote": { "leader_id": { "term": 0, "node_id": node }, "committed": false }, "last_log_id": null })
 }
 
 /// Hazard: requests of a peer that name what is not there (a database, a
@@ -2802,13 +2827,14 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
     put_soon(n[0], "K0", "R0", "Sales", 5);
     let leader = leader_of(&n, "shard 0");
     let other = IDS[(leader + 1) % 3];
-    let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
-    let old_append = json!({ "vote": { "leader_id": { "term": 0, "node_id": 2 }, "committed": true },
+    let number = (leader + 1) % 3 + 1;
+    let mut raw = t.admitted(leader, other);
+    let old_append = json!({ "vote": { "leader_id": { "term": 0, "node_id": number }, "committed": true },
         "prev_log_id": null, "entries": [], "leader_commit": null });
     let errors = [
         json!({ "CatalogPosition": { "db": "Nowhere" } }),
-        json!({ "Vote": { "db": "Nowhere", "group": null, "req": old_vote() } }),
-        json!({ "Vote": { "db": DB, "group": 99, "req": old_vote() } }),
+        json!({ "Vote": { "db": "Nowhere", "group": null, "req": old_vote(number) } }),
+        json!({ "Vote": { "db": DB, "group": 99, "req": old_vote(number) } }),
         json!({ "Append": { "db": DB, "group": 77, "req": old_append } }),
         json!({ "CubeCount": { "db": DB, "cube": "Nowhere" } }),
         json!({ "CubeCells": { "db": DB, "cube": "Nowhere", "start": 0, "limit": 10 } }),
@@ -2893,7 +2919,7 @@ fn cells_sent_as_lists_or_as_columns_that_do_not_fit_are_not_read() {
     // the form of whole numbers and the number; and no texts.)
     let five = json!([[[1], [16, 10]], []]);
     let right = |raw: &mut Raw| raw.ask(&ask(ids(&place)))["CellsAt"]["cells"].clone();
-    assert_eq!(right(&mut Raw::admitted(t.cl.peer_ports[leader], other)), five);
+    assert_eq!(right(&mut t.admitted(leader, other)), five);
     assert!(place.iter().all(|id| *id < 256), "two ids of a byte each");
     let (a, b) = (place[0] as u8, place[1] as u8);
     let (two, whole) = (json!({ "$bytes": [2] }), vec![1u8, a, b]);
@@ -2924,10 +2950,10 @@ fn cells_sent_as_lists_or_as_columns_that_do_not_fit_are_not_read() {
         json!([two, { "$bytes": [0, a | 0x80, 0, b] }]),
     ];
     for bad in &refused {
-        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        let mut raw = t.admitted(leader, other);
         assert!(raw.send(&ask(bad.clone())));
         assert!(raw.closed_within(5).is_some(), "the connection that sent the ids as {bad} was not closed");
-        assert_eq!(right(&mut Raw::admitted(t.cl.peer_ports[leader], other)), five, "after {bad}");
+        assert_eq!(right(&mut t.admitted(leader, other)), five, "after {bad}");
     }
     // The values of cells and a page of a cube as lists, which no node
     // asks to be sent: closed as well.
@@ -2936,7 +2962,7 @@ fn cells_sent_as_lists_or_as_columns_that_do_not_fit_are_not_read() {
         json!({ "CellPage": [[[0, 0], 5.0]] }),
         json!({ "LeavesAt": { "leaves": { "places": { "width": 2, "ids": [0, 0] }, "values": [5.0] }, "positions": [] } }),
     ] {
-        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        let mut raw = t.admitted(leader, other);
         assert!(raw.send(&bad));
         assert!(raw.closed_within(5).is_some(), "the connection that sent {bad} was not closed");
     }
@@ -2960,7 +2986,7 @@ fn pages_of_cells_asked_for_with_absurd_numbers() {
     let leader = leader_of(&n, "shard 0");
     let other = IDS[(leader + 1) % 3];
     let page = |start: u64, limit: u64| -> Result<Option<Value>, String> {
-        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        let mut raw = t.admitted(leader, other);
         assert!(raw.send(&json!({ "CubeCells": { "db": DB, "cube": "K0", "start": start, "limit": limit } })));
         raw.recv()
     };
@@ -3003,14 +3029,14 @@ fn a_cube_owned_for_a_time_no_clock_can_hold() {
     put_soon(n[0], "K0", "R0", "Sales", 5);
     let leader = leader_of(&n, "shard 0");
     let other = IDS[(leader + 1) % 3];
-    let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+    let mut raw = t.admitted(leader, other);
     assert!(raw.send(
         &json!({ "LockCube": { "db": DB, "cube": "K0", "holder": 7, "wait_ms": u64::MAX, "lease_ms": u64::MAX, "catalog": 0 } })
     ));
     let answer = raw.recv();
     let answered = matches!(&answer, Ok(Some(a)) if a.get("Locked").is_some() || a.get("Error").is_some());
     assert!(answered, "the request to own the cube was answered {answer:?}");
-    let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+    let mut raw = t.admitted(leader, other);
     let back = raw.ask(&json!({ "UnlockCube": { "db": DB, "cube": "K0", "holder": 7 } }));
     assert!(back == json!("Ok") || back.get("Error").is_some(), "{back}");
     put_soon(n[1], "K0", "R1", "Sales", 6);
@@ -3043,12 +3069,13 @@ fn consensus_messages_of_an_old_term_change_nothing() {
         was.iter().all(|g| *g == was[0]) && groups(&n) == was
     });
     let old = |index: u64| json!({ "leader_id": { "term": 0, "node_id": 2 }, "index": index });
-    for (i, port) in t.cl.peer_ports.iter().enumerate() {
-        let mut raw = Raw::admitted(*port, IDS[(i + 1) % 3]);
+    for i in 0..t.nodes.len() {
+        let number = (i + 1) % 3 + 1;
+        let mut raw = t.admitted(i, IDS[(i + 1) % 3]);
         for group in [Value::Null, json!(0)] {
             for _ in 0..2 {
                 for last in [Value::Null, old(1_000_000)] {
-                    let req = json!({ "vote": { "leader_id": { "term": 0, "node_id": 2 }, "committed": false }, "last_log_id": last });
+                    let req = json!({ "vote": { "leader_id": { "term": 0, "node_id": number }, "committed": false }, "last_log_id": last });
                     let answer = raw.ask(&json!({ "Vote": { "db": DB, "group": group, "req": req } }));
                     assert_eq!(answer["VoteOk"]["vote_granted"], json!(false), "{answer}");
                     assert!(answer["VoteOk"]["vote"]["leader_id"]["term"].as_u64() >= Some(1), "{answer}");
@@ -3063,7 +3090,7 @@ fn consensus_messages_of_an_old_term_change_nothing() {
                     (Value::Null, entries.clone(), old(3)),
                     (old(1), json!([]), old(1_000_000)),
                 ] {
-                    let req = json!({ "vote": { "leader_id": { "term": 0, "node_id": 2 }, "committed": true },
+                    let req = json!({ "vote": { "leader_id": { "term": 0, "node_id": number }, "committed": true },
                         "prev_log_id": prev, "entries": entries, "leader_commit": commit });
                     let answer = raw.ask(&json!({ "Append": { "db": DB, "group": group, "req": req } }));
                     assert!(
@@ -3114,7 +3141,7 @@ fn a_refused_heartbeat_of_an_old_term_is_no_word_from_the_leader() {
         node.db().serves_reads(model.cube("K0").unwrap())
     };
     wait_until("the copy to be out of touch with its leader", || !serves());
-    let mut raw = Raw::admitted(t.cl.peer_ports[stay], IDS[leader]);
+    let mut raw = t.admitted(stay, IDS[leader]);
     let old = json!({ "leader_id": { "term": 0, "node_id": leader + 1 }, "index": 0 });
     let req = json!({ "vote": { "leader_id": { "term": 0, "node_id": leader + 1 }, "committed": true },
         "prev_log_id": null, "entries": [], "leader_commit": old });
@@ -3137,10 +3164,10 @@ fn a_vote_asked_for_in_a_far_higher_term_by_a_member_without_a_log() {
         put_soon(n[i % 3], "K0", &format!("R{i}"), "Sales", i as u64 + 1);
     }
     let before = agreed(&n, &grid_q("K0"));
-    for (i, port) in t.cl.peer_ports.iter().enumerate() {
+    for i in 0..t.nodes.len() {
         // (As the node after this one would ask.)
         let asking = (i + 1) % 3;
-        let mut raw = Raw::admitted(*port, IDS[asking]);
+        let mut raw = t.admitted(i, IDS[asking]);
         for group in [Value::Null, json!(0)] {
             let req = json!({ "vote": { "leader_id": { "term": 1_000_000, "node_id": asking + 1 }, "committed": false },
                 "last_log_id": null });
@@ -3200,7 +3227,7 @@ fn clocks_are_compared_with_a_node_down() {
         }
     }
     // The node asked its time by hand answers the time, near this one's.
-    let mut raw = Raw::admitted(t.cl.peer_ports[1], "a");
+    let mut raw = t.admitted(1, "a");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     let theirs = raw.ask(&json!("Clock"))["ClockAt"].as_i64().unwrap();
     assert!((theirs - now).abs() < 2_000, "{theirs} against {now}");
@@ -3220,7 +3247,7 @@ fn leaves_asked_for_under_elements_that_do_not_exist_are_answered() {
     let leader = leader_of(&n, "shard 0");
     let other = IDS[(leader + 1) % 3];
     for under in [json!([999999, 0]), json!([0, 999999]), json!([4294967295u32, 4294967295u32])] {
-        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        let mut raw = t.admitted(leader, other);
         let ask = json!({ "LeafCells": { "db": DB, "cube": "K0", "under": under, "catalog": 0 } });
         assert!(raw.send(&ask));
         let answer = raw.recv();
@@ -3243,7 +3270,7 @@ fn leaves_asked_for_under_a_place_of_the_wrong_size_are_answered() {
     let leader = leader_of(&n, "shard 0");
     let other = IDS[(leader + 1) % 3];
     for under in [json!([0]), json!([]), json!([0, 0, 0, 0])] {
-        let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
+        let mut raw = t.admitted(leader, other);
         let ask = json!({ "LeafCells": { "db": DB, "cube": "K0", "under": under, "catalog": 0 } });
         assert!(raw.send(&ask));
         let answer = raw.recv();

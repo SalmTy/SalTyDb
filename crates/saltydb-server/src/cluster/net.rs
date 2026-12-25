@@ -170,7 +170,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
         cancel: impl std::future::Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> std::result::Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let me = self.cluster.upgrade().map_or(0, |c| c.me);
+        let me = self.cluster.upgrade().map_or(0, |c| c.me());
         let id = transfer_id(me);
         let size = option.snapshot_chunk_size().unwrap_or(SNAPSHOT_PIECE_BYTES).clamp(1, SNAPSHOT_PIECE_BYTES);
         let Snapshot { meta, snapshot: mut data } = snapshot;

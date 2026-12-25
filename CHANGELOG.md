@@ -14,6 +14,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Fixed
 
+- Clusters: a node answers the others only as the number of the cluster it holds. A connection between nodes is for one number, said in the proof of the secret, and every request on it is compared with the node's own. A node that comes to hold another number does nothing of what is asked of the one before (a vote among it), nor does a node of another cluster with the same secret and node names; and a vote sent under another node's number is refused.
 - Clusters: a node's number is kept in its data folders (`raft/node`). It was the node's place in its own `Nodes` list: with a node taken off the list, or the list in another order, a node that started again voted in the consensus groups as another one. A folder started on by a node it is not of is refused, as is one a consensus group was removed from by hand.
 
 - Clusters: `AddNode` and `RemoveNode` answered `503` now and then ("node ... did not catch up with ... in time"), with the change half made. Five faults, each on its own enough:

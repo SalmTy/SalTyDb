@@ -119,11 +119,13 @@ pub(super) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 pub(super) const MAX_HANDSHAKES: usize = 64;
 
 /// What a proof of the secret is over: both nonces and the connecting
-/// node's name, each with its length; `role` tells the two proofs apart,
-/// so that neither can stand for the other.
-fn transcript(role: &[u8], node: &str, first: &[u8], second: &[u8]) -> Vec<u8> {
+/// node's name, each with its length, and in the connecting node's proof
+/// which node it takes the one reached for (`to`); `role` tells the two
+/// proofs apart, so that neither can stand for the other.
+fn transcript(role: &[u8], node: &str, first: &[u8], second: &[u8], to: Option<Numbered>) -> Vec<u8> {
     let mut msg = Vec::new();
-    for part in [role, node.as_bytes(), first, second] {
+    let to = to.map_or(Vec::new(), |to| [to.cluster.to_le_bytes(), to.number.to_le_bytes()].concat());
+    for part in [role, node.as_bytes(), first, second, &to] {
         msg.extend_from_slice(&(part.len() as u64).to_le_bytes());
         msg.extend_from_slice(part);
     }
@@ -135,13 +137,28 @@ fn secret_key(secret: &str) -> ring::hmac::Key {
 }
 
 /// Proof of the secret (see `transcript`).
-pub(super) fn proof(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8]) -> ring::hmac::Tag {
-    ring::hmac::sign(&secret_key(secret), &transcript(role, node, first, second))
+pub(super) fn proof(
+    secret: &str,
+    role: &[u8],
+    node: &str,
+    first: &[u8],
+    second: &[u8],
+    to: Option<Numbered>,
+) -> ring::hmac::Tag {
+    ring::hmac::sign(&secret_key(secret), &transcript(role, node, first, second, to))
 }
 
 /// Whether `mac` proves the secret (compared in constant time).
-pub(super) fn proven(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8], mac: &[u8]) -> bool {
-    ring::hmac::verify(&secret_key(secret), &transcript(role, node, first, second), mac).is_ok()
+pub(super) fn proven(
+    secret: &str,
+    role: &[u8],
+    node: &str,
+    first: &[u8],
+    second: &[u8],
+    to: Option<Numbered>,
+    mac: &[u8],
+) -> bool {
+    ring::hmac::verify(&secret_key(secret), &transcript(role, node, first, second, to), mac).is_ok()
 }
 
 pub(super) const SERVER_ROLE: &[u8] = b"saltydb peer: the node reached";
@@ -183,9 +200,20 @@ fn read_by(s: &mut Wire, deadline: Instant, buf: &mut [u8]) -> Result<()> {
 /// into its error.)
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Hello {
-    Greet { node: String, nonce: Vec<u8> },
-    Prove { nonce: Vec<u8>, mac: Vec<u8> },
-    Proof { mac: Vec<u8> },
+    Greet {
+        node: String,
+        nonce: Vec<u8>,
+    },
+    Prove {
+        nonce: Vec<u8>,
+        mac: Vec<u8>,
+    },
+    /// With the number of the cluster's the connection is for.
+    Proof {
+        mac: Vec<u8>,
+        cluster: u64,
+        to: NodeId,
+    },
     Ok,
     Error(Refusal),
 }
@@ -243,10 +271,19 @@ pub(super) fn read_hello(s: &mut Wire) -> Result<Result<Hello>> {
     read_hello_with(|buf| s.read_exact(buf).map_err(io_err))
 }
 
+/// A node whose connection was let in: its name, and which node it takes
+/// this one for (what it asks is done where this node is that one only: see
+/// `serve`).
+#[derive(Debug, PartialEq)]
+pub(super) struct Caller {
+    pub(super) node: String,
+    pub(super) to: Numbered,
+}
+
 /// The node's side of the handshake of a connection that reached it:
-/// the peer's name, if it speaks this node's wire version and showed that
+/// the peer, if it speaks this node's wire version and showed that
 /// it knows the secret.
-pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> Option<String> {
+pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> Option<Caller> {
     admit_as(s, cluster, deadline, WIRE_VERSION)
 }
 
@@ -254,7 +291,7 @@ pub(super) fn admit(s: &mut Wire, cluster: &Cluster, deadline: Instant) -> Optio
 /// come first, each way and whatever they are: a node of another one is
 /// told this node's (it says so in its event log, as this node does in
 /// its own) and nothing more is read of it as a message.
-pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours: u32) -> Option<String> {
+pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours: u32) -> Option<Caller> {
     let from = |s: &Wire| s.peer_addr().map_or_else(|| "an unknown address".to_string(), |a| a.to_string());
     // (The mark alone first: what begins otherwise is closed at once,
     // not waited on for four bytes more.)
@@ -301,18 +338,21 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
                 return refuse(s);
             }
             let ours = nonce();
-            let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours).as_ref().to_vec();
+            let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours, None).as_ref().to_vec();
             if write_hello(s, &Hello::Prove { nonce: ours.clone(), mac }).is_err() {
                 return None;
             }
+            let proves = |to, mac: &[u8]| proven(secret, CLIENT_ROLE, &node, &ours, &theirs, Some(to), mac);
             match read_hello_by(s, deadline) {
-                Ok(Ok(Hello::Proof { mac })) if proven(secret, CLIENT_ROLE, &node, &ours, &theirs, &mac) => {
+                Ok(Ok(Hello::Proof { mac, cluster: of, to })) if proves(Numbered { cluster: of, number: to }, &mac) => {
                     // (A member that told another version before speaks
                     // this one now: this node asks it again at once.)
                     for peer in cluster.peers.read().values().filter(|p| p.name == node) {
                         peer.wire.clear();
                     }
-                    write_hello(s, &Hello::Ok).is_ok().then_some(node)
+                    write_hello(s, &Hello::Ok)
+                        .is_ok()
+                        .then_some(Caller { node, to: Numbered { cluster: of, number: to } })
                 }
                 Ok(_) => refuse(s),
                 Err(_) => None,
@@ -326,14 +366,20 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
 /// The connecting side of the handshake: the reached node proves that it
 /// knows the secret before this one proves it in turn, so a node that is
 /// asked to connect to an address of anyone's choosing (`AddNode`) hands
-/// nothing of the secret to whoever answers there.
-pub(super) fn introduce(s: &mut Wire, config: &ClusterConfig) -> std::result::Result<(), Introduced> {
-    introduce_as(s, config, WIRE_VERSION)
+/// nothing of the secret to whoever answers there. `to`: the node the
+/// connection is for.
+pub(super) fn introduce(s: &mut Wire, config: &ClusterConfig, to: Numbered) -> std::result::Result<(), Introduced> {
+    introduce_as(s, config, to, WIRE_VERSION)
 }
 
 /// `introduce` by a node that speaks the wire version `version`: it tells
 /// its version first and reads the reached node's before any message.
-pub(super) fn introduce_as(s: &mut Wire, config: &ClusterConfig, version: u32) -> std::result::Result<(), Introduced> {
+pub(super) fn introduce_as(
+    s: &mut Wire,
+    config: &ClusterConfig,
+    to: Numbered,
+    version: u32,
+) -> std::result::Result<(), Introduced> {
     use Introduced::{Refused, Silent};
     let answer = |s: &mut Wire| read_hello(s).map_err(Silent)?.map_err(Refused);
     let refused = |m: Hello| match m {
@@ -355,14 +401,16 @@ pub(super) fn introduce_as(s: &mut Wire, config: &ClusterConfig, version: u32) -
         }
     }
     let theirs = match answer(s)? {
-        Hello::Prove { nonce, mac } if proven(&config.secret, SERVER_ROLE, &config.node_id, &ours, &nonce, &mac) => {
+        Hello::Prove { nonce, mac }
+            if proven(&config.secret, SERVER_ROLE, &config.node_id, &ours, &nonce, None, &mac) =>
+        {
             nonce
         }
         Hello::Prove { .. } => return Err(Refused(io_err("the node does not know the cluster's secret"))),
         other => return Err(refused(other)),
     };
-    let mac = proof(&config.secret, CLIENT_ROLE, &config.node_id, &theirs, &ours).as_ref().to_vec();
-    write_hello(s, &Hello::Proof { mac }).map_err(Silent)?;
+    let mac = proof(&config.secret, CLIENT_ROLE, &config.node_id, &theirs, &ours, Some(to)).as_ref().to_vec();
+    write_hello(s, &Hello::Proof { mac, cluster: to.cluster, to: to.number }).map_err(Silent)?;
     match answer(s)? {
         Hello::Ok => Ok(()),
         other => Err(refused(other)),

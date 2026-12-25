@@ -343,6 +343,18 @@ exchange nothing else:
   to each other. Run the same release on every node (a cluster is upgraded all at once).`) and
   writes it to its event log once a minute for that node. It does not connect to that node again
   for 5 seconds; requests for it fail at once meanwhile, with the message and no connection.
+
+**Which node a connection is for.** A node is asked under its number, never under its name: the
+one connecting says in its proof of the secret (inside what the proof is over) which number of
+which cluster the connection is for, and keeps its connections and what it knows of a node by
+number. The node reached compares that with what it holds at every request, not only as the
+connection is opened, and again under the lock a consensus group is started with. Where it holds
+another number, or is of another cluster with the same secret and names, it does nothing with the
+request and says which number it is; the one asking takes it for a node it could not reach (a
+write goes to another node, and is not one of which it is not known whether it was made). A
+consensus message that carries a vote with a number known here as another node's is refused in the
+same way; a number not known here passes, as a node added while this one was away may lead and is
+to bring it up to date.
   It connects again at once when that node reaches it speaking its version.
 * While a node's wire version is not known (at the start, after it could not be reached, and
   each time the 5 seconds end) one request connects to it and the others made meanwhile wait

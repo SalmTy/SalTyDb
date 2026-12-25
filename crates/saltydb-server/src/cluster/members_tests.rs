@@ -39,7 +39,7 @@ fn a_node_is_added_once_the_one_removed_before_it_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
     let mine = cluster.config().local_shards()[0];
-    start_group(&cluster, registry.get("P").unwrap(), Some(mine)).unwrap();
+    start_group(&cluster, registry.get("P").unwrap(), Some(mine), None).unwrap();
     let says = Arc::new(Mutex::new("heard"));
     let told = says.clone();
     let answering = node_b_answering(move |asked| {
@@ -123,8 +123,8 @@ fn let_in(reached: &Arc<Cluster>, name: &str) -> bool {
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut from = handshake_config("b", WIRE_SECRET);
     from.node_id = name.into();
-    let introduced = introduce(&mut s, &from).is_ok();
-    assert_eq!(t.join().unwrap().as_deref(), introduced.then_some(name));
+    let introduced = introduce(&mut s, &from, NODE_A).is_ok();
+    assert_eq!(t.join().unwrap().map(|c| c.node).as_deref(), introduced.then_some(name));
     introduced
 }
 
@@ -320,7 +320,7 @@ fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
             entries,
             leader_commit: Some(last),
         };
-        let sent = handle(&cluster, Msg::Append { db: "P".into(), group: Some(mine), req });
+        let sent = handle(&cluster, Msg::Append { db: "P".into(), group: Some(mine), req }, 1);
         assert!(matches!(sent, Ok(Msg::AppendOk(_))), "{sent:?}");
     };
     write(vec![members(0, &[1, 2]), members(1, &[2])]);

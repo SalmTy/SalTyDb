@@ -292,6 +292,7 @@ mod wire;
 use frame::*;
 pub use net::{Net, NetFactory};
 pub(crate) use number::check_folders;
+pub use number::Numbered;
 use number::Place;
 pub use serve::start;
 use serve::*;
@@ -305,6 +306,7 @@ use wire::*;
 // ---------------------------------------------------------------------------
 
 struct Peer {
+    number: NodeId,
     name: String,
     address: String,
     pool: Mutex<Vec<Wire>>,
@@ -323,8 +325,9 @@ struct Peer {
 
 impl Peer {
     fn new(node: &MemberNode) -> Arc<Peer> {
-        let MemberNode { name, address, .. } = node.clone();
+        let MemberNode { id, name, address } = node.clone();
         Arc::new(Peer {
+            number: id,
             name,
             resolver: resolve::Resolver::new(&address, resolve::system_lookup),
             address,
@@ -560,8 +563,9 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
 /// leaders. Implements the engine's [`Remote`].
 pub struct Cluster {
     config: ClusterConfig,
-    /// This node's number: the one its data folders keep.
-    me: NodeId,
+    /// This node's number, the one its data folders keep, and the cluster
+    /// it is one of: what is asked of another number is not done here.
+    held: RwLock<Numbered>,
     /// What each database's folder keeps of it (see `number`).
     places: Mutex<HashMap<String, Place>>,
     /// The nodes and shard placement as last applied through a catalog
@@ -734,7 +738,7 @@ impl Cluster {
             .expect("cluster runtime");
         let handle = runtime.handle().clone();
         Arc::new_cyclic(|this| Cluster {
-            me,
+            held: RwLock::new(Numbered { cluster: membership.cluster, number: me }),
             places: Mutex::new(places),
             config,
             membership: RwLock::new(membership.clone()),
@@ -772,9 +776,18 @@ impl Cluster {
         })
     }
 
+    /// This node's number and the cluster it is one of.
+    pub fn held(&self) -> Numbered {
+        *self.held.read()
+    }
+
+    fn me(&self) -> NodeId {
+        self.held.read().number
+    }
+
     /// Tells a database the shards of a membership and those placed here.
     pub(crate) fn place_shards(&self, db: &Database, m: &ClusterMembership) {
-        db.place_shards(m.shards.len() as u32, &m.shards_of(self.me).into_iter().collect());
+        db.place_shards(m.shards.len() as u32, &m.shards_of(self.me()).into_iter().collect());
     }
 
     /// This node's number and the cluster by the configuration's list.
@@ -863,7 +876,7 @@ impl Cluster {
                 m.last_applied,
                 m.snapshot,
                 m.purged,
-                acknowledged_for(&m, self.me),
+                acknowledged_for(&m, self.me()),
                 m.replication,
                 m.membership_config,
                 m.running_state,
@@ -944,7 +957,7 @@ impl Cluster {
                 }
             },
         };
-        match introduce(&mut s, &self.config) {
+        match introduce(&mut s, &self.config, Numbered { number: peer.number, ..self.held() }) {
             Ok(()) => {
                 peer.wire.clear();
                 Ok(s)
@@ -1220,14 +1233,14 @@ impl Cluster {
         let away: Vec<NodeId> = {
             let m = raft.metrics();
             let m = m.borrow_watched();
-            let fresh = acknowledged_for(&m, self.me).is_some_and(|age| age <= CONTACT_FRESH);
-            if m.current_leader != Some(self.me) || !fresh {
+            let fresh = acknowledged_for(&m, self.me()).is_some_and(|age| age <= CONTACT_FRESH);
+            if m.current_leader != Some(self.me()) || !fresh {
                 return;
             }
             let Some(heard) = m.heartbeat.as_ref() else { return };
             heard
                 .iter()
-                .filter(|(n, at)| **n != self.me && at.as_ref().is_some_and(|at| at.elapsed() > OUT_OF_TOUCH))
+                .filter(|(n, at)| **n != self.me() && at.as_ref().is_some_and(|at| at.elapsed() > OUT_OF_TOUCH))
                 .map(|(n, _)| *n)
                 .collect()
         };
@@ -1250,7 +1263,7 @@ impl Cluster {
     fn is_leader(&self, raft: &Raft) -> bool {
         let m = raft.metrics();
         let m = m.borrow_watched();
-        m.current_leader == Some(self.me) && m.state == openraft::ServerState::Leader
+        m.current_leader == Some(self.me()) && m.state == openraft::ServerState::Leader
     }
 
     /// The leader this node's member of a group knows of, where it can be
@@ -1263,7 +1276,7 @@ impl Cluster {
         let m = raft.metrics();
         let m = m.borrow_watched();
         let leader = m.current_leader?;
-        if leader == self.me {
+        if leader == self.me() {
             return (m.state == openraft::ServerState::Leader).then_some(leader);
         }
         (!members_applied(&m) || m.membership_config.membership().voter_ids().any(|v| v == leader)).then_some(leader)
@@ -1278,7 +1291,7 @@ impl Cluster {
         }
         // (This node, where it does not lead the group now: a hint kept from
         // before.)
-        self.hints.lock().get(&(db.to_string(), group)).copied().filter(|h| *h != self.me)
+        self.hints.lock().get(&(db.to_string(), group)).copied().filter(|h| *h != self.me())
     }
 
     /// Sends a request to a group's leader, following `NotLeader` hints and
@@ -1331,9 +1344,9 @@ impl Cluster {
                     let at = rotate % (members.len() + others.len());
                     members.get(at).copied().unwrap_or_else(|| others[at - members.len()])
                 });
-            let reply = if target == self.me {
+            let reply = if target == self.me() {
                 match self.raft(db, group) {
-                    Some(_) => serve::answer(self, local()),
+                    Some(_) => serve::answer(self, local(), self.me()),
                     None => Ok(Msg::NotLeader { leader: None }),
                 }
             } else {
@@ -1507,7 +1520,7 @@ impl Cluster {
             Ok(raft) => raft,
             Err(leader) => return Ok(Msg::NotLeader { leader }),
         };
-        let others: Vec<NodeId> = self.members(Some(shard)).into_iter().filter(|n| *n != self.me).collect();
+        let others: Vec<NodeId> = self.members(Some(shard)).into_iter().filter(|n| *n != self.me()).collect();
         let logged = {
             let m = raft.metrics();
             let m = m.borrow_watched();
@@ -1643,7 +1656,7 @@ impl Cluster {
     /// The cube ownerships of a shard the other nodes know of (see
     /// `settle_owners`).
     fn ask_owners(&self, database: &str, shard: u32) -> Vec<saltydb_core::ShardOwners> {
-        let others: Vec<NodeId> = self.members(None).into_iter().filter(|n| *n != self.me).collect();
+        let others: Vec<NodeId> = self.members(None).into_iter().filter(|n| *n != self.me()).collect();
         let msg = Msg::ShardOwners { db: database.into(), shard };
         let ask = |node: NodeId| match self.is_down(node) {
             true => None,
@@ -1690,12 +1703,12 @@ impl Cluster {
             }
         };
         let leader = self.leader_hint(db.name(), None);
-        if leader == Some(self.me) {
+        if leader == Some(self.me()) {
             // (The leader itself may be behind: another node applied what
             // this one committed before this one did.)
             let _ = db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK);
         } else {
-            let others = || self.members(None).into_iter().filter(|id| *id != self.me && Some(*id) != leader);
+            let others = || self.members(None).into_iter().filter(|id| *id != self.me() && Some(*id) != leader);
             let furthest = leader.and_then(ask).or_else(|| others().filter_map(ask).max());
             let _ = db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK);
         }
@@ -1932,7 +1945,7 @@ impl Remote for Cluster {
     }
 
     fn node_number(&self) -> u64 {
-        self.me
+        self.me()
     }
 
     fn membership_applied(&self, _database: &str, membership: &ClusterMembership) {
@@ -1958,7 +1971,7 @@ impl Remote for Cluster {
         let term = {
             let m = raft.metrics();
             let m = m.borrow_watched();
-            if m.current_leader != Some(self.me) {
+            if m.current_leader != Some(self.me()) {
                 return Ok(());
             }
             m.current_term
@@ -2045,8 +2058,8 @@ impl Cluster {
                 let m = raft.metrics();
                 let m = m.borrow_watched();
                 (
-                    m.current_leader == Some(self.me) && m.state == openraft::ServerState::Leader,
-                    acknowledged_for(&m, self.me),
+                    m.current_leader == Some(self.me()) && m.state == openraft::ServerState::Leader,
+                    acknowledged_for(&m, self.me()),
                     m.last_applied.is_some_and(|at| at.leader_id.term == m.current_term),
                 )
             };

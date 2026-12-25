@@ -403,6 +403,7 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
     }
     let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
     let peer = Arc::new(Peer {
+        number: 2,
         name: "b".into(),
         address: "localhost:2".into(),
         pool: Mutex::new(Vec::new()),
@@ -562,14 +563,14 @@ fn the_secret_is_proven_not_sent() {
     let (addr, t) = serve_one(reached.clone());
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    assert!(introduce(&mut s, &handshake_config("b", SECRET)).is_ok());
+    assert!(introduce(&mut s, &handshake_config("b", SECRET), NODE_A).is_ok());
     assert!(t.join().unwrap());
     // A member with another secret: refused, and it learns so.
     let (addr, t) = serve_one(reached.clone());
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert!(matches!(
-        introduce(&mut s, &handshake_config("b", "another-secret-entirely")),
+        introduce(&mut s, &handshake_config("b", "another-secret-entirely"), NODE_A),
         Err(Introduced::Refused(_))
     ));
     assert!(!t.join().unwrap());
@@ -603,7 +604,7 @@ fn the_secret_is_proven_not_sent() {
     });
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    assert!(matches!(introduce(&mut s, &handshake_config("b", SECRET)), Err(Introduced::Refused(_))));
+    assert!(matches!(introduce(&mut s, &handshake_config("b", SECRET), NODE_A), Err(Introduced::Refused(_))));
     drop(s);
     let heard = impostor.join().unwrap();
     assert!(heard[0].starts_with("Greet"), "{heard:?}");
@@ -642,7 +643,7 @@ fn a_group_is_started_once_and_only_for_a_shard_held() {
     let db = registry.get("P").unwrap().clone();
 
     // The shard of another node: refused, nothing started.
-    let Err(e) = raft_for(&cluster, "P", Some(other)) else { panic!("another node's shard started here") };
+    let Err(e) = raft_for(&cluster, "P", Some(other), 1) else { panic!("another node's shard started here") };
     assert!(e.to_string().contains("not held here yet"), "{e}");
     assert!(cluster.raft("P", Some(other)).is_none());
 
@@ -655,19 +656,19 @@ fn a_group_is_started_once_and_only_for_a_shard_held() {
             let (cluster, db, gate) = (&cluster, &db, &gate);
             s.spawn(move || {
                 gate.wait();
-                start_group(cluster, db, Some(mine)).unwrap();
+                start_group(cluster, db, Some(mine), None).unwrap();
             });
         }
     });
     // (An entry for it now finds the group there.)
-    drop(raft_for(&cluster, "P", Some(mine)).unwrap());
+    drop(raft_for(&cluster, "P", Some(mine), 1).unwrap());
     assert_eq!(started_at(&dir_of), 1, "groups started on the same files");
     let raft = cluster.raft("P", Some(mine)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let m = raft.metrics().borrow_watched().clone();
         assert!(m.running_state.is_ok(), "{:?}", m.running_state);
-        if m.current_leader == Some(cluster.me) {
+        if m.current_leader == Some(cluster.me()) {
             break;
         }
         assert!(Instant::now() < deadline, "no leader: {m:?}");
@@ -688,9 +689,9 @@ fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
     let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    start_group(&cluster, &db, Some(mine)).unwrap();
+    start_group(&cluster, &db, Some(mine), None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while cluster.leader_hint("P", Some(mine)) != Some(cluster.me) {
+    while cluster.leader_hint("P", Some(mine)) != Some(cluster.me()) {
         assert!(Instant::now() < deadline, "no leader");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -755,12 +756,12 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
     let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    start_group(&cluster, &db, Some(mine)).unwrap();
+    start_group(&cluster, &db, Some(mine), None).unwrap();
     let raft = cluster.raft("P", Some(mine)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let applied = loop {
         let m = raft.metrics().borrow_watched().clone();
-        if let Some(applied) = m.last_applied.filter(|_| m.current_leader == Some(cluster.me)) {
+        if let Some(applied) = m.last_applied.filter(|_| m.current_leader == Some(cluster.me())) {
             break applied;
         }
         assert!(Instant::now() < deadline, "no leader: {m:?}");
@@ -777,7 +778,7 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
         },
     };
     // (Taken at once while nothing is held.)
-    assert!(handle(&cluster, message()).is_ok());
+    assert!(handle(&cluster, message(), 1).is_ok());
 
     // A purge during an install, and a write after it: held.
     let log = cluster.logs.lock().get(&("P".to_string(), Some(mine))).unwrap().clone();
@@ -800,7 +801,7 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
             let vote =
                 Msg::Vote { db: "P".into(), group: Some(mine), req: VoteRequest::new(openraft::Vote::new(9, 9), None) };
             for m in [message(), vote] {
-                answers.push(handle(&c, m).map(|_| ()).map_err(|e| e.to_string()));
+                answers.push(handle(&c, m, 1).map(|_| ()).map_err(|e| e.to_string()));
             }
         }
         let _ = tx.send(answers);
@@ -824,7 +825,7 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     assert!(serve::WATCHED.lock().iter().all(|(n, told)| *n != name || !told), "a group stopped at a stop was told");
     // No group is started once it stops.
     let dir_of = crate::raft::group_dir(&db, Some(1 - mine));
-    assert!(start_group(&cluster, &db, Some(1 - mine)).is_err());
+    assert!(start_group(&cluster, &db, Some(1 - mine), None).is_err());
     assert_eq!(started_at(&dir_of), 0, "a group started on a node that stops");
     cluster.stop.store(false, Ordering::Release);
     cluster.stop();
@@ -866,7 +867,7 @@ pub(super) fn one_node_with_a_cube(
     let (registry, cluster) = registry(dir, 1, &["a"], "0123456789abcdef");
     let db = registry.get("P").unwrap().clone();
     for group in [None, Some(0)] {
-        start_group(&cluster, &db, group).unwrap();
+        start_group(&cluster, &db, group, None).unwrap();
     }
     wait_for(|| [None, Some(0)].iter().all(|g| cluster.raft("P", *g).is_some_and(|raft| cluster.is_leader(&raft))));
     let element = |dimension: &str| Op::AddElement {
@@ -921,16 +922,16 @@ fn a_group_shut_down_while_it_applies_an_entry_is_started_again_only_after_it() 
     cluster.logs.lock().remove(&key).unwrap().stop();
     cluster.run(async move { raft.shutdown().await }).unwrap().unwrap();
     for _ in 0..3 {
-        let e = start_group(&cluster, &db, Some(0)).expect_err("started beside the member before it");
+        let e = start_group(&cluster, &db, Some(0), None).expect_err("started beside the member before it");
         assert!(e.to_string().contains("still being shut down"), "{e}");
         // (Nor for a message of its leader's.)
-        assert!(raft_for(&cluster, "P", Some(0)).is_err());
+        assert!(raft_for(&cluster, "P", Some(0), 1).is_err());
         std::thread::sleep(Duration::from_millis(50));
     }
 
     // The catalog change it waits for: it is applied, and the group starts.
     db.execute(vec![saltydb_core::Op::CreateDimension { name: "Late".into() }]).unwrap();
-    wait_for(|| start_group(&cluster, &db, Some(0)).is_ok());
+    wait_for(|| start_group(&cluster, &db, Some(0), None).is_ok());
     assert_eq!(db.applied_lsn(Some(0)), before + 1);
     wait_for(|| cluster.raft("P", Some(0)).is_some_and(|raft| cluster.is_leader(&raft)));
     wait_for(|| db.applied_lsn(Some(0)) > before + 1);
@@ -952,7 +953,7 @@ fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
     let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    start_group(&cluster, &db, Some(mine)).unwrap();
+    start_group(&cluster, &db, Some(mine), None).unwrap();
     let raft = cluster.raft("P", Some(mine)).unwrap();
     wait_for(|| cluster.is_leader(&raft) && db.applied_lsn(Some(mine)) == 1);
     // Its members are entry 0 of the group's log: give it later ones.
@@ -1058,7 +1059,7 @@ fn a_peer_stalled_mid_frame_after_first_byte_is_dropped() {
 
     let mut client = Wire::Plain(TcpStream::connect(addr).unwrap());
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    assert!(introduce(&mut client, &handshake_config("b", SECRET)).is_ok());
+    assert!(introduce(&mut client, &handshake_config("b", SECRET), NODE_A).is_ok());
     // Send only 1 byte of the 4-byte length prefix and stall completely.
     client.write_all(&[16u8]).unwrap();
     let started = Instant::now();
@@ -1088,7 +1089,7 @@ fn a_node_that_stops_closes_the_connections_it_serves() {
     });
     let mut asking = Wire::Plain(TcpStream::connect(addr).unwrap());
     asking.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    assert!(introduce(&mut asking, cluster.config()).is_ok());
+    assert!(introduce(&mut asking, cluster.config(), NODE_A).is_ok());
     let lock =
         Msg::LockCube { db: "P".into(), cube: "K".into(), holder: 8, wait_ms: 60_000, lease_ms: 15_000, catalog: 0 };
     write_msg(&mut asking, &lock).unwrap();
@@ -1147,7 +1148,7 @@ fn the_peer_connection_past_the_cap_is_let_go_after_its_handshake() {
     });
     let mut client = Wire::Plain(TcpStream::connect(addr).unwrap());
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    assert!(introduce(&mut client, &handshake_config("b", SECRET)).is_ok(), "the secret is accepted");
+    assert!(introduce(&mut client, &handshake_config("b", SECRET), NODE_A).is_ok(), "the secret is accepted");
     assert!(ended.recv_timeout(Duration::from_secs(5)).is_ok(), "connection 513 was served");
     assert_eq!(slots.active(), MAX_PEER_CONNECTIONS);
     let mut byte = [0u8; 1];
@@ -1186,7 +1187,7 @@ fn what_a_handshake_costs() {
             s.set_nodelay(true).unwrap();
             let mut s = Wire::Plain(s);
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            assert!(introduce(&mut s, &config).is_ok());
+            assert!(introduce(&mut s, &config, NODE_A).is_ok());
         }
         best = best.min(started.elapsed());
     }
@@ -1244,7 +1245,7 @@ fn handshake_between(reached: u32, connecting: u32) -> (bool, String, std::resul
     let client = std::thread::spawn(move || {
         let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        introduce_as(&mut s, &handshake_config("b", SECRET), connecting)
+        introduce_as(&mut s, &handshake_config("b", SECRET), NODE_A, connecting)
     });
     let (admitted, log) = logged(|| {
         let (s, _) = listener.accept().unwrap();
@@ -1353,7 +1354,7 @@ fn a_node_that_tells_no_wire_version_is_refused() {
     });
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let Err(Introduced::Silent(e)) = introduce(&mut s, &handshake_config("b", SECRET)) else {
+    let Err(Introduced::Silent(e)) = introduce(&mut s, &handshake_config("b", SECRET), NODE_A) else {
         panic!("a node that tells no version was taken for one of this release")
     };
     old.join().unwrap();
@@ -1371,7 +1372,7 @@ fn a_node_that_tells_no_wire_version_is_refused() {
     });
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let Err(Introduced::Refused(e)) = introduce(&mut s, &handshake_config("b", SECRET)) else {
+    let Err(Introduced::Refused(e)) = introduce(&mut s, &handshake_config("b", SECRET), NODE_A) else {
         panic!("an answer that is no opening was taken for one")
     };
     other.join().unwrap();
@@ -1468,7 +1469,7 @@ fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
     let from_b = std::thread::spawn(move || {
         let mut s = Wire::Plain(TcpStream::connect(at).unwrap());
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        introduce(&mut s, &config("b")).is_ok()
+        introduce(&mut s, &config("b"), NODE_A).is_ok()
     });
     let (s, _) = reaching.accept().unwrap();
     assert!(admit(&mut Wire::Plain(s), &a, Instant::now() + HANDSHAKE_DEADLINE).is_some());
@@ -1479,6 +1480,9 @@ fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
 }
 
 pub(super) const WIRE_SECRET: &str = "a-secret-nobody-guesses";
+
+/// Node a, as the lists of these tests have it.
+pub(super) const NODE_A: Numbered = Numbered { cluster: 1, number: 1 };
 
 /// The configuration of node `node` of two, where node b listens at `b`.
 fn one_of_two(node: &str, b: std::net::SocketAddr) -> ClusterConfig {
@@ -1606,7 +1610,7 @@ fn a_connection_that_tells_no_version_does_not_take_the_line_of_a_node_of_anothe
         let other = std::thread::spawn(move || {
             let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            introduce_as(&mut s, &handshake_config("b", WIRE_SECRET), WIRE_VERSION + 1)
+            introduce_as(&mut s, &handshake_config("b", WIRE_SECRET), NODE_A, WIRE_VERSION + 1)
         });
         let (s, _) = listener.accept().unwrap();
         assert!(admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE).is_none());
@@ -1701,7 +1705,7 @@ fn a_node_of_another_wire_version_is_told_the_version_every_time() {
     for i in 0..TIMES {
         let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        match introduce(&mut s, &config) {
+        match introduce(&mut s, &config, NODE_A) {
             Err(Introduced::Version(v)) => assert_eq!(v, WIRE_VERSION + 1),
             Err(Introduced::Silent(e) | Introduced::Refused(e)) => panic!("handshake {i}: {e}"),
             Ok(()) => panic!("handshake {i}: admitted"),
@@ -1752,7 +1756,7 @@ fn a_node_that_closes_or_is_silent_is_not_said_to_run_another_release() {
     });
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let Err(Introduced::Silent(e)) = introduce(&mut s, &config) else {
+    let Err(Introduced::Silent(e)) = introduce(&mut s, &config, NODE_A) else {
         panic!("a connection closed was taken for a node")
     };
     let e = e.to_string();
@@ -1765,7 +1769,7 @@ fn a_node_that_closes_or_is_silent_is_not_said_to_run_another_release() {
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     let _held = listener.accept().unwrap();
     s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    let Err(Introduced::Silent(e)) = introduce(&mut s, &config) else {
+    let Err(Introduced::Silent(e)) = introduce(&mut s, &config, NODE_A) else {
         panic!("a silent connection was taken for a node")
     };
     let e = e.to_string();
@@ -1863,7 +1867,7 @@ fn answering(reply: Vec<u8>) -> std::result::Result<(), Introduced> {
     });
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let introduced = introduce(&mut s, &handshake_config("b", "a-secret-nobody-guesses"));
+    let introduced = introduce(&mut s, &handshake_config("b", "a-secret-nobody-guesses"), NODE_A);
     drop(s);
     it.join().unwrap();
     introduced
@@ -1976,7 +1980,7 @@ fn a_handshake_reads_its_own_messages_and_no_other() {
 fn an_unexpected_message_is_named_not_written_out() {
     let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
     let cells = Msg::CellsAt { cells: vec![CellValue::Number(1.5); 100_000], positions: Vec::new() };
-    let e = serve::answer(&cluster, cells).unwrap_err().to_string();
+    let e = serve::answer(&cluster, cells, 1).unwrap_err().to_string();
     assert!(e.contains("unexpected request CellsAt") && e.len() < 100, "{} bytes: {:.200}", e.len(), e);
     // (And where an answer is read: no place writes a message out.)
     for (file, text) in [

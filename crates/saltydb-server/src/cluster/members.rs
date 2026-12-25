@@ -82,20 +82,20 @@ impl Cluster {
         self.gone.write().retain(|id| m.node(*id).is_none());
         {
             let mut peers = self.peers.write();
-            for n in m.nodes.iter().filter(|n| n.id != self.me) {
+            for n in m.nodes.iter().filter(|n| n.id != self.me()) {
                 if peers.get(&n.id).is_none_or(|p| p.address != n.address || p.name != n.name) {
                     peers.insert(n.id, Peer::new(n));
                 }
             }
         }
-        let local: BTreeSet<u32> = m.shards_of(self.me).into_iter().collect();
+        let local: BTreeSet<u32> = m.shards_of(self.me()).into_iter().collect();
         let (registry, this) = (self.serving(), self.this.upgrade());
         if let (Some(registry), Some(this)) = (registry, this) {
             for db in registry.databases() {
                 self.place_shards(db, m);
                 for s in &local {
                     if self.raft(db.name(), Some(*s)).is_none() {
-                        if let Err(e) = start_group(&this, db, Some(*s)) {
+                        if let Err(e) = start_group(&this, db, Some(*s), None) {
                             tracing::warn!(shard = s, error = %e, "cannot start shard group");
                         }
                     }
@@ -106,7 +106,7 @@ impl Cluster {
         // has committed the change (asked again by the group as it applies
         // the change, whichever comes last).
         // And the catalog's, on a node removed from the cluster.
-        let removed = !m.nodes.iter().any(|n| n.id == self.me);
+        let removed = !m.nodes.iter().any(|n| n.id == self.me());
         let gone: Vec<(String, Group)> =
             self.groups.read().keys().filter(|(_, g)| g.map_or(removed, |s| !local.contains(&s))).cloned().collect();
         for (db, group) in gone {
@@ -267,7 +267,7 @@ impl Cluster {
     /// The members of a group as the member on node `n` last applied them
     /// (see `Msg::GroupMembers`).
     fn members_told(&self, n: NodeId, db: &str, group: Group) -> Result<Option<(LogId, Vec<NodeId>)>> {
-        if n == self.me {
+        if n == self.me() {
             return Ok(self.committed_members(db, group));
         }
         let msg = Msg::GroupMembers { db: db.into(), group };
@@ -376,7 +376,7 @@ impl Cluster {
     /// itself for a node of the cluster still, and called elections in every
     /// group it had been in.)
     fn told_to_leave(&self, db: &Database, node: NodeId) {
-        if node == self.me {
+        if node == self.me() {
             return;
         }
         let (at, until) = (db.last_lsn(), Instant::now() + CATALOG_ASK);
@@ -431,7 +431,7 @@ impl Cluster {
         if self.names.read().values().any(|known| known == name) {
             return None;
         }
-        let others = self.members(None).into_iter().filter(|n| *n != self.me && !self.is_down(*n));
+        let others = self.members(None).into_iter().filter(|n| *n != self.me() && !self.is_down(*n));
         let ask = |node: NodeId| match self.call(node, &Msg::Leaving, true, Wait::For(LEAVING_ASK)) {
             Ok(Msg::LeavingNodes(nodes)) => nodes.into_iter().find(|n| n.name == name),
             _ => None,
@@ -715,14 +715,14 @@ impl Cluster {
         }
         let members = m.membership_config.membership();
         let joint = members.get_joint_config();
-        if joint.last().is_some_and(|v| v.contains(&self.me)) {
+        if joint.last().is_some_and(|v| v.contains(&self.me())) {
             return None;
         }
-        if !members.nodes().any(|(id, _)| *id == self.me) {
+        if !members.nodes().any(|(id, _)| *id == self.me()) {
             return Some(false);
         }
         // (A leader on its way out still has the final members to commit.)
-        let voted_out = joint.len() > 1 && joint.iter().any(|v| v.contains(&self.me));
+        let voted_out = joint.len() > 1 && joint.iter().any(|v| v.contains(&self.me()));
         (voted_out && m.state != openraft::ServerState::Leader).then_some(true)
     }
 
@@ -758,12 +758,12 @@ impl Cluster {
         let msg = Msg::GroupMembers { db: db.to_string(), group };
         let mut last = known;
         let mut out = false;
-        for n in self.members(group).into_iter().filter(|n| *n != self.me) {
+        for n in self.members(group).into_iter().filter(|n| *n != self.me()) {
             if let Ok(Msg::MembersAt(Some((at, members)))) = self.call(n, &msg, true, Wait::For(CATALOG_ASK)) {
                 // (The newest members told count.)
                 if Some(at) >= last {
                     last = Some(at);
-                    out = !members.contains(&self.me);
+                    out = !members.contains(&self.me());
                 }
             }
         }
@@ -784,7 +784,7 @@ impl Cluster {
     /// here again. `true` once nothing is left to do (shut down, or the
     /// group placed here again).
     fn retire_if_removed(&self, db: &str, group: Group) -> bool {
-        if self.members(group).contains(&self.me) {
+        if self.members(group).contains(&self.me()) {
             return true;
         }
         #[cfg(feature = "test-support")]
@@ -816,7 +816,7 @@ impl Cluster {
             return true;
         }
         let Some(raft) = self.raft(db, group) else { return true };
-        if self.members(group).contains(&self.me) {
+        if self.members(group).contains(&self.me()) {
             return true;
         }
         self.groups.write().remove(&key);

@@ -97,9 +97,9 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     }
     for db in registry.databases() {
         let mut groups: Vec<Group> = vec![None];
-        groups.extend(cluster.membership().shards_of(cluster.me).into_iter().map(Some));
+        groups.extend(cluster.membership().shards_of(cluster.me()).into_iter().map(Some));
         for group in groups {
-            start_group(cluster, db, group)?;
+            start_group(cluster, db, group, None)?;
         }
     }
     Ok(())
@@ -113,7 +113,15 @@ pub(super) const SNAPSHOT_PIECE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// Starts a consensus group of a database on this node; a fresh group is
 /// initialized with its members when this node sets it up (the catalog
 /// node, or a shard's first replica), otherwise its leader fills it.
-pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Group) -> Result<()> {
+/// `addressed`: the number the message is for that starts it. (Looked at
+/// here once more: the node may have got another since the message came, and
+/// the group would answer it under that one.)
+pub(super) fn start_group(
+    cluster: &Arc<Cluster>,
+    db: &Arc<Database>,
+    group: Group,
+    addressed: Option<NodeId>,
+) -> Result<()> {
     let cfg = cluster.config();
     // One group started at a time, and looked for again once it is this
     // one's turn: a node given a shard started its group as the membership
@@ -122,6 +130,10 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     // other: the group stopped on the node, and the shard's change of
     // members waited out its time).
     let _starting = cluster.starting.lock();
+    let held = cluster.me();
+    if let Some(to) = addressed.filter(|to| *to != held) {
+        return Err(unsent(io_err(format!("this node is number {held} of its cluster, not number {to}"))));
+    }
     if cluster.raft(db.name(), group).is_some() {
         return Ok(());
     }
@@ -201,7 +213,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     let sm = StateMachine { db: Arc::downgrade(db), group, log: log.clone(), working };
     let log_of_group = log.clone();
     let net = NetFactory { cluster: Arc::downgrade(cluster), db: db.name().to_string(), group };
-    let id = cluster.me;
+    let id = cluster.me();
     let raft = cluster
         .run(async move { Raft::new(id, raft_config, net, log, sm).await })?
         .map_err(|e| io_err(format!("cannot start consensus group: {e}")))?;
@@ -409,8 +421,9 @@ impl Cluster {
 
 /// The consensus of the group a message is for, started here if it is not
 /// yet (a node added to a shard group hears from its leader first), with
-/// its log's flag of entries held (see `Cluster::refuse_while_held`).
-pub(super) fn raft_for(cluster: &Cluster, db: &str, group: Group) -> Result<(Raft, Arc<AtomicBool>)> {
+/// its log's flag of entries held (see `Cluster::refuse_while_held`). `to`:
+/// the number the message is for.
+pub(super) fn raft_for(cluster: &Cluster, db: &str, group: Group, to: NodeId) -> Result<(Raft, Arc<AtomicBool>)> {
     if let Some(g) = cluster.group(db, group) {
         return Ok(g);
     }
@@ -429,11 +442,11 @@ pub(super) fn raft_for(cluster: &Cluster, db: &str, group: Group) -> Result<(Raf
     // removed): a member shut down as it left the group
     // (`Cluster::retire_if_removed`) is not started again by a message sent
     // before the change.
-    if !cluster.members(group).contains(&cluster.me) {
+    if !cluster.members(group).contains(&cluster.me()) {
         return Err(io_err(format!("{} is no longer held here", group_name(db, group))));
     }
     let this = cluster.this.upgrade().ok_or_else(|| io_err("cluster stopped"))?;
-    start_group(&this, &database, group)?;
+    start_group(&this, &database, group, Some(to))?;
     cluster.group(db, group).ok_or_else(|| io_err(format!("{} is not running here", group_name(db, group))))
 }
 
@@ -550,11 +563,11 @@ pub(super) fn serve(
         Some(tls) => tls.accept(s, deadline),
     };
     let admitted = match wire {
-        Ok(mut wire) => admit(&mut wire, &cluster, deadline).map(|node| (wire, node)),
+        Ok(mut wire) => admit(&mut wire, &cluster, deadline).map(|caller| (wire, caller)),
         Err(_) => None,
     };
     handshakes.fetch_sub(1, Ordering::AcqRel);
-    let (Some((mut s, node)), Some(_served)) = (admitted, served) else { return };
+    let (Some((mut s, caller)), Some(_served)) = (admitted, served) else { return };
     let Some(_active) = peers.take(Instant::now()) else { return };
     let mut stopped = || cluster.stop.load(Ordering::Acquire).then(|| io_err("the node stops"));
     loop {
@@ -572,12 +585,9 @@ pub(super) fn serve(
         if cluster.stop.load(Ordering::Acquire) {
             return;
         }
-        // (A node that has left, on a connection of before too: it is told
-        // the members of its groups, by which it shuts its own down.)
-        let reply = match matches!(msg, Msg::GroupMembers { .. }) || cluster.counted(&node) {
-            true => handle(&cluster, msg),
-            false => Err(io_err(format!("node {node} has left the cluster"))),
-        };
+        // (Looked at with every request, not only as the connection is
+        // opened: the connection stays as this node becomes another.)
+        let reply = cluster.is_for_us(&caller, &msg).and_then(|()| handle(&cluster, msg, caller.to.number));
         let reply = reply.unwrap_or_else(|e| Msg::Error(e.sent()));
         if write_msg(&mut s, &reply).is_err() {
             return;
@@ -604,7 +614,54 @@ pub(super) fn sandbox_view(
     }
 }
 
-pub(super) fn handle(cluster: &Cluster, msg: Msg) -> Result<Msg> {
+/// The node whose vote a consensus message carries.
+fn voter(msg: &Msg) -> Option<NodeId> {
+    let vote = match msg {
+        Msg::Append { req, .. } => &req.vote,
+        Msg::Vote { req, .. } | Msg::PreVote { req, .. } => &req.vote,
+        Msg::TransferLeader { req, .. } => req.from_leader(),
+        Msg::Snapshot { end, .. } => &end.as_ref()?.vote,
+        _ => return None,
+    };
+    Some(vote.leader_id.node_id)
+}
+
+impl Cluster {
+    /// Whether this node does what another asks: it is the number of the
+    /// cluster it is taken for, the other is one of the cluster's, and a vote
+    /// it sends is its own. Else nothing is done, and the other is told so:
+    /// it takes this node for one it could not reach.
+    ///
+    /// A member of a group that was away while a node was removed, emptied
+    /// and added again counts it under its number of before. The node, with
+    /// its empty log, gave that member the vote the number had given to
+    /// others, and the member led without what they had committed.
+    pub(super) fn is_for_us(&self, caller: &Caller, msg: &Msg) -> Result<()> {
+        let (me, held, to) = (&self.config.node_id, self.held(), caller.to);
+        let not_done = |why: String| Err(unsent(io_err(format!("{why}: nothing was done with the request"))));
+        if to.cluster != held.cluster {
+            return not_done(format!("node {me} is of another cluster than the one asked for"));
+        }
+        if to.number != held.number {
+            return not_done(format!("node {me} is number {} of its cluster, not number {}", held.number, to.number));
+        }
+        // (A number not known here passes: a node added while this one was
+        // away may lead, and brings it up to date.)
+        let node = &caller.node;
+        if let Some((id, other)) = voter(msg).and_then(|id| Some((id, self.node_name(id).filter(|n| n != node)?))) {
+            return not_done(format!("node {node} sends a vote of number {id}, which is node {other}"));
+        }
+        // (A node that has left, on a connection of before too, is told the
+        // members of its groups, by which it shuts its own down.)
+        if !matches!(msg, Msg::GroupMembers { .. }) && !self.counted(node) {
+            return Err(io_err(format!("node {node} has left the cluster")));
+        }
+        Ok(())
+    }
+}
+
+/// Does what another node asks of this one, as number `to` of the cluster.
+pub(super) fn handle(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
     use crate::admission::Kind;
     // Forwarded requests take their place among this node's own: reads at
     // once, writes on the cores reads leave (see `admission`). Consensus
@@ -620,13 +677,13 @@ pub(super) fn handle(cluster: &Cluster, msg: Msg) -> Result<Msg> {
     };
     let admission = kind.and_then(|_| cluster.serving()).map(|r| r.admission.clone());
     let _permit = admission.as_ref().zip(kind).map(|(a, kind)| a.enter(kind));
-    answer(cluster, msg)
+    answer(cluster, msg, to)
 }
 
 /// The consensus of the group a consensus message is for (see `raft_for`
 /// and `Cluster::refuse_while_held`).
-fn consensus(cluster: &Cluster, db: &str, group: Group) -> Result<Raft> {
-    let (raft, held) = raft_for(cluster, db, group)?;
+fn consensus(cluster: &Cluster, db: &str, group: Group, to: NodeId) -> Result<Raft> {
+    let (raft, held) = raft_for(cluster, db, group, to)?;
     Cluster::refuse_while_held(&held, db, group)?;
     Ok(raft)
 }
@@ -634,10 +691,10 @@ fn consensus(cluster: &Cluster, db: &str, group: Group) -> Result<Raft> {
 /// A peer's message answered, once admitted (see `handle`). A read this
 /// node routes to the leader of a group, and finds itself the leader
 /// (elected while the read was routed), is answered here too.
-pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
+pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
     Ok(match msg {
         Msg::Append { db, group, req } => {
-            let raft = consensus(cluster, &db, group)?;
+            let raft = consensus(cluster, &db, group, to)?;
             // Word from the leader only once the consensus has taken the
             // request as its leader's (a heartbeat of an old term, refused
             // with a higher vote, is not): taken as sent when it came, and
@@ -652,19 +709,19 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
             Msg::AppendOk(r.into())
         }
         Msg::Vote { db, group, req } => {
-            let raft = consensus(cluster, &db, group)?;
+            let raft = consensus(cluster, &db, group, to)?;
             Msg::VoteOk(cluster.run(async move { raft.vote(req).await })?.map_err(io_err)?)
         }
         Msg::PreVote { db, group, req } => {
-            let raft = consensus(cluster, &db, group)?;
+            let raft = consensus(cluster, &db, group, to)?;
             Msg::VoteOk(cluster.run(async move { raft.pre_vote(req).await })?.map_err(io_err)?)
         }
         Msg::TransferLeader { db, group, req } => {
-            let raft = consensus(cluster, &db, group)?;
+            let raft = consensus(cluster, &db, group, to)?;
             Msg::TransferLeaderOk(cluster.run(async move { raft.handle_transfer_leader(req).await })?.map_err(io_err)?)
         }
         Msg::Snapshot { db, group, id, offset, data, end } => {
-            let raft = consensus(cluster, &db, group)?;
+            let raft = consensus(cluster, &db, group, to)?;
             cluster.receive_piece(&db, group, raft, id, offset, data.0, end)?
         }
         Msg::Execute { db, group, ops, holder, owns, catalog, user } => {

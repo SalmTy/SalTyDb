@@ -5,6 +5,13 @@ use crate::config::Config;
 use crate::raft::{format_of, group_dir, read_kept, write_kept};
 use std::path::Path;
 
+/// A node by its number, and the cluster that gave the number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Numbered {
+    pub cluster: u64,
+    pub number: NodeId,
+}
+
 /// The file of a database's folder `raft` that says which node it is of.
 const NODE_FILE: &str = "node";
 
@@ -61,8 +68,8 @@ pub(crate) fn check_folders(config: &Config) -> Result<HashMap<String, Place>> {
 
 impl Place {
     /// The number and the cluster it is one of.
-    fn held(&self) -> (u64, NodeId) {
-        (self.membership.cluster, self.number)
+    fn held(&self) -> Numbered {
+        Numbered { cluster: self.membership.cluster, number: self.number }
     }
 }
 
@@ -126,7 +133,7 @@ impl Cluster {
         without.iter().try_for_each(|db| refuse_data(db))?;
         for db in without {
             let mut founds: BTreeSet<Group> = (0..m.shards.len() as u32)
-                .filter(|s| m.shards[*s as usize].first() == Some(&self.me))
+                .filter(|s| m.shards[*s as usize].first() == Some(&self.me()))
                 .map(Some)
                 .collect();
             if self.config.is_catalog() {
@@ -134,7 +141,7 @@ impl Cluster {
             }
             let place = Place {
                 name: self.config.node_id.clone(),
-                number: self.me,
+                number: self.me(),
                 membership: m.clone(),
                 founds,
                 started: BTreeSet::new(),
@@ -155,6 +162,7 @@ impl Cluster {
         let name = group_name(db.name(), group);
         let place = places
             .get_mut(db.name())
+            .filter(|p| p.held() == self.held())
             .ok_or_else(|| io_err(format!("{name} is not started: this node has no number for the database")))?;
         let dir = group_dir(db, group);
         let ran = place.started.contains(&group);
