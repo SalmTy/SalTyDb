@@ -178,3 +178,70 @@ fn an_element_whose_right_cannot_be_worked_out_is_not_seen() {
     assert_eq!(seen.len(), 299);
     assert!(!seen.contains(&"e207".to_string()));
 }
+
+/// Cube Flags of A x K: `loop` goes round in a circle at a, and `hide` is
+/// a number worked out from it.
+fn flags(s: &Server) {
+    admin(s, "POST", "Dimensions", dimension("K", "loop hide", ""));
+    admin(s, "POST", "Cubes", cube("Flags", &["A", "K"]));
+    rules(s, "Flags", "['a', 'loop'] = N: ['loop'] + 1; ['hide'] = N: IF(['loop'] > 0, 9, 5);");
+}
+
+/// A right that rests on a cell worked out from a circular one is none at
+/// every cell that reads it and each time it is asked, not where it is
+/// worked out first alone (the number in between is kept for the query, and
+/// for those after it).
+#[test]
+fn a_right_that_rests_on_a_circular_cell_is_none_each_time() {
+    let s = secured_cells();
+    flags(&s);
+    let hidden = "S: IF(DB('Flags', 'a', 'hide') > 5, 'NONE', '');";
+    rules(&s, SEC, &format!("['a'] = {hidden} ['b'] = {hidden}"));
+    let none = [Value::Null, Value::Null, json!(3)];
+    for n in 0..4 {
+        assert_eq!(row(&s, "u1"), none, "asked {n} times before");
+        assert_eq!((write(&s, "u1", "a"), write(&s, "u1", "b")), (400, 400), "asked {n} times before");
+    }
+    // Read by the query itself before the right is asked for.
+    rules(&s, "C", "['w'] = N: DB('Flags', !A, 'hide');");
+    let q = "SELECT {[M].[M].[w],[M].[M].[v]} ON 0, {[A].[A].[a],[A].[A].[b],[A].[A].[c]} ON 1 FROM [C]";
+    let got = values_at(&s, "", &[("Authorization", &auth("u1"))], q);
+    assert_eq!(got, [Value::Null, Value::Null, Value::Null, Value::Null, json!(5), json!(3)]);
+}
+
+/// A right that rests on a total is what the total's value says, whoever
+/// asked for the total before: a total that shows a number is that number,
+/// one that has none (a circular cell under it) gives no right.
+#[test]
+fn a_right_that_rests_on_a_total_is_the_same_each_time() {
+    let s = secured_cells();
+    flags(&s);
+    let total = |k: &str| {
+        values_at(
+            &s,
+            "",
+            &[("Authorization", &auth("Admin"))],
+            &format!("SELECT {{[A].[A].[Tot]}} ON 0 FROM [Flags] WHERE ([K].[K].[{k}])"),
+        )
+    };
+    let (direct, max, average) = (
+        "DB('Flags', 'Tot', '{}')",
+        "ConsolidatedMax(0, 'Flags', 'Tot', '{}')",
+        "ConsolidatedAvg(0, 'Flags', 'Tot', '{}')",
+    );
+    for figure in [direct, max, average] {
+        for k in ["hide", "loop"] {
+            // (The largest passes over what has no value: a number.)
+            let a = if k == "hide" || figure == max { json!(1) } else { Value::Null };
+            let figure = figure.replace("{}", k);
+            rules(&s, "Flags", "['a', 'loop'] = N: ['loop'] + 1; ['hide'] = N: IF(['loop'] > 0, 9, 5);");
+            rules(&s, SEC, &format!("['a'] = S: IF({figure} > 5, 'NONE', '');"));
+            let first = row(&s, "u1");
+            assert_eq!(total(k), [if k == "hide" { json!(5) } else { Value::Null }]);
+            for n in 1..4 {
+                assert_eq!(row(&s, "u1"), first, "{figure}: asked {n} times before");
+            }
+            assert_eq!(first[0], a, "{figure}");
+        }
+    }
+}

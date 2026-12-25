@@ -460,8 +460,11 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * consolidations still include restricted cells;
 * rules on the cell security cube work as on any cube;
 * a right that cannot be worked out is `NONE`: a cell whose rule fails, is circular, reads a cell
-  that has no value (a circular one) or gives a number, and every cell where the cube's rules do
-  not compile. (Another group's right at the cell counts as always.) The event log names the cube
+  that has no value (a circular one), itself or through the rules of the cells it reads, or gives
+  a number, and every cell where the cube's rules do not compile. A total the rule reads (or a
+  `Consolidated...` function, or a cell of a cube another node of a cluster leads) is its value:
+  one that shows no value makes the right `NONE`, one that shows a number is that number, whatever
+  the cells under it were worked out from. (Another group's right at the cell counts as always.) The event log names the cube
   and a cell, once a minute a cube.
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as

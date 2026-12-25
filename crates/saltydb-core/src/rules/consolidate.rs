@@ -212,7 +212,7 @@ pub(super) fn consolidate_many(
     targets: &[&[ElementId]],
 ) -> Result<Vec<f64>> {
     let (room, piece) = compiled.stack_room();
-    crate::with_stack_of(room, piece, || consolidate_many_inner(model, cube, compiled, dims, targets))
+    figure(|| crate::with_stack_of(room, piece, || consolidate_many_inner(model, cube, compiled, dims, targets)))
 }
 
 pub(super) fn consolidate_many_inner(

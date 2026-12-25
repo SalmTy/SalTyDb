@@ -182,10 +182,11 @@ pub fn read(
             let key = MemoKey::of(coords);
             s.cells.iter().find_map(|g| g.get(&address).and_then(|c| c.get(&key).copied()))
         });
-        if let Some((v, ruled)) = hit {
+        if let Some((v, ruled, _)) = hit.filter(|h| may_take(h.2)) {
             return Ok((CellValue::Number(v), ruled));
         }
     }
+    let from = rests_from();
     let before = READS.with(|r| {
         r.set(r.get() + 1);
         r.get()
@@ -202,7 +203,7 @@ pub fn read(
         // once they are here. A query keeps its cells from one read to the
         // next, and kept a ratio of two totals as the 0 over 0 of that pass.)
         if READS.with(Cell::get) > before && DEPTH.with(Cell::get) > 0 && !collecting() {
-            scratch_mut(|s| s.keep_cell(address, coords, *v, *ruled));
+            scratch_mut(|s| s.keep_cell(address, coords, *v, *ruled, rests_since(from)));
         }
     }
     Ok(out)
@@ -215,7 +216,7 @@ pub(super) fn remember(cube: &Cube, coords: &[ElementId], v: f64) {
     if DEPTH.with(Cell::get) == 0 || collecting() {
         return;
     }
-    scratch_mut(|s| s.keep_cell(cube.instance() as usize, coords, v, true));
+    scratch_mut(|s| s.keep_cell(cube.instance() as usize, coords, v, true, Rests::Unknown));
 }
 
 pub(super) fn read_inner(
@@ -394,7 +395,8 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
     }
     // (Members summed together may count a leaf twice: looked at here.)
     let unit = weights.iter().all(|w| w.values().all(|x| *x == 1.0));
-    Ok(CellValue::Number(weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords)?.value()))
+    let sum = figure(|| weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords))?;
+    Ok(CellValue::Number(sum.value()))
 }
 
 /// A cell of the statement's own cube read from it: at the statement's
@@ -551,7 +553,7 @@ thread_local! {
     /// Cells read through `DB` at a snapshot version, per (cube, version):
     /// a snapshot's data never changes, and rules read the same cells of
     /// lookup cubes over and over.
-    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<MemoKey, CellValue>>> =
+    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<MemoKey, (CellValue, Rests)>>> =
         std::cell::RefCell::new(FxHashMap::default());
 }
 
@@ -603,9 +605,11 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
     // a dropped one was, with the same versions, is another cube.)
     let key = (instance as usize, version);
     let cell = MemoKey::of(coords);
-    if let Some(v) = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned())) {
+    let kept = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned()));
+    if let Some((v, _)) = kept.filter(|k| may_take(k.1)) {
         return Ok(v);
     }
+    let from = rests_from();
     let v = model.read_cell(cube, coords)?;
     if matches!(&v, CellValue::String(s) if s.len() > SNAPSHOT_READS_TEXT) {
         return Ok(v);
@@ -615,7 +619,7 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
         if m.values().map(FxHashMap::len).sum::<usize>() >= SNAPSHOT_READS_LIMIT || m.len() >= 64 {
             m.clear();
         }
-        m.entry(key).or_default().insert(cell, v.clone());
+        m.entry(key).or_default().insert(cell, (v.clone(), rests_since(from)));
     });
     Ok(v)
 }
@@ -672,15 +676,17 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
         CExpr::PerElement(id, pos, inner) => {
             let key = (*id, ctx.coords[*pos]);
             if SCRATCH_USED.with(Cell::get) {
-                if let Some(v) = SCRATCH.with(|s| s.borrow().elements.get(&key).cloned()) {
+                let kept = SCRATCH.with(|s| s.borrow().elements.get(&key).cloned());
+                if let Some((v, _)) = kept.filter(|k| may_take(k.1)) {
                     return Ok(v);
                 }
             }
+            let from = rests_from();
             let v = eval(ctx, inner)?;
             if DEPTH.with(Cell::get) > 0 && !collecting() {
                 scratch_mut(|s| {
                     if s.elements.len() < ELEMENT_VALUES {
-                        s.elements.insert(key, v.clone());
+                        s.elements.insert(key, (v.clone(), rests_since(from)));
                     }
                 });
             }
@@ -827,15 +833,17 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                 };
                 let known = per_element
                     .filter(|_| SCRATCH_USED.with(Cell::get))
-                    .and_then(|key| SCRATCH.with(|s| s.borrow().targets.get(&key).copied()));
+                    .and_then(|key| SCRATCH.with(|s| s.borrow().targets.get(&key).copied()))
+                    .filter(|k| may_take(k.1));
                 let found = match known {
-                    Some(found) => found,
+                    Some((found, _)) => found,
                     None => {
+                        let from = rests_from();
                         let found = lookup(d, &sub!(ctx, a).as_text());
                         if let Some(key) = per_element.filter(|_| !collecting()) {
                             scratch_mut(|s| {
                                 if s.targets.len() < ELEMENT_VALUES {
-                                    s.targets.insert(key, found);
+                                    s.targets.insert(key, (found, rests_since(from)));
                                 }
                             });
                         }
@@ -1072,6 +1080,16 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     for a in args {
         vals.push(sub!(ctx, a));
     }
+    // (Without a value where it is NaN: a cell under it has none, or what
+    // it names is not there.)
+    Ok(match figure(|| consolidated_figure(ctx, kind, args, &vals))? {
+        RV::Num(v) => cell_rv(CellValue::Number(v)),
+        other => other,
+    })
+}
+
+/// The figure of `consolidated`, its arguments worked out.
+fn consolidated_figure(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr], vals: &[RV]) -> Result<RV> {
     let head = if kind == ConsKind::CountUnique { 3 } else { 2 };
     if vals.len() < head {
         return Err(Error::invalid("a Consolidated function needs a flag and a cube name"));

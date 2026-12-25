@@ -229,7 +229,71 @@ const ELEMENT_VALUES: usize = 1 << 22;
 /// Values of rule cells per cube (by address), and whether a rule gave them.
 /// (A cell keyed as the kernels' memo is: an address of up to six elements
 /// in the key itself, not boxed: memory audit 10.)
-type Memo = FxHashMap<usize, FxHashMap<kernel::MemoKey, (f64, bool)>>;
+type Memo = FxHashMap<usize, FxHashMap<kernel::MemoKey, (f64, bool, Rests)>>;
+
+/// Whether a value that is kept was worked out from a cell without a value
+/// (see `undefined_read`): the value does not show it, and who takes it
+/// where it is kept has read such a cell as who worked it out did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rests {
+    OnValues,
+    OnUndefined,
+    /// Not known: worked out in a block, whose kernels do not tell.
+    Unknown,
+}
+
+/// Counts of this thread, to tell what a value worked out since rests on.
+fn rests_from() -> (u64, u64) {
+    (UNDEFINED.with(Cell::get), UNTOLD.with(Cell::get))
+}
+
+fn rests_since(from: (u64, u64)) -> Rests {
+    let now = rests_from();
+    match (now.0 != from.0, now.1 != from.1) {
+        (true, _) => Rests::OnUndefined,
+        (_, true) => Rests::Unknown,
+        _ => Rests::OnValues,
+    }
+}
+
+/// Whether a value kept with `rests` may be taken by the evaluation in
+/// progress, which rests on what it rests on from then on. One of which it
+/// is not known is worked out again for a right (see `for_a_right`).
+fn may_take(rests: Rests) -> bool {
+    match rests {
+        Rests::OnValues => true,
+        Rests::OnUndefined => {
+            note_undefined();
+            true
+        }
+        Rests::Unknown if FOR_A_RIGHT.with(Cell::get) => false,
+        Rests::Unknown => {
+            UNTOLD.with(|n| n.set(n.get() + 1));
+            true
+        }
+    }
+}
+
+/// Reads a cell (or several) that says a right: `undefined_read` tells
+/// afterwards whether what was read rests on a cell without a value.
+pub(crate) fn for_a_right<R>(f: impl FnOnce() -> R) -> R {
+    crate::scoped(&FOR_A_RIGHT, true, f)
+}
+
+/// Works out a figure over many cells (a total, a `Consolidated...`
+/// function): it is what its value says, and has none where that is NaN. A
+/// cell without a value under it that does not show in it (a leaf's
+/// condition over a circular cell) counts for nothing: figures are worked
+/// out in blocks and kept for every reader, and neither tells. (It counted
+/// for the first who asked, whose right was none, and not for the next, who
+/// found the figure kept.)
+fn figure<R>(f: impl FnOnce() -> R) -> R {
+    let (undefined, untold) = rests_from();
+    let out = crate::scoped(&FOR_A_RIGHT, false, f);
+    UNDEFINED.with(|n| n.set(undefined));
+    UNTOLD.with(|n| n.set(untold));
+    out
+}
 
 /// What the evaluation in progress on a thread has worked out so far.
 #[derive(Default)]
@@ -239,9 +303,9 @@ struct Scratch {
     cells: [Memo; 2],
     cells_len: usize,
     /// Values of dimension-only expressions per element (by expression id).
-    elements: FxHashMap<(u64, ElementId), RV>,
+    elements: FxHashMap<(u64, ElementId), (RV, Rests)>,
     /// Elements such expressions name in a `DB` argument's dimension.
-    targets: FxHashMap<(u64, ElementId), Option<ElementId>>,
+    targets: FxHashMap<(u64, ElementId), (Option<ElementId>, Rests)>,
     /// What the cells of a cube read at a snapshot are remembered under
     /// (see `snapshot_read`), by the cube's own number and the snapshot's
     /// version; `None`: its reads are not remembered. The same for as long
@@ -253,13 +317,13 @@ impl Scratch {
     /// Keeps a cell's value (and whether a rule gave it) for the cells of
     /// the evaluation that read it next, the older generation let go when
     /// the newer is full.
-    fn keep_cell(&mut self, address: usize, coords: &[ElementId], v: f64, ruled: bool) {
+    fn keep_cell(&mut self, address: usize, coords: &[ElementId], v: f64, ruled: bool, rests: Rests) {
         if self.cells_len >= MEMO_CELLS {
             self.cells.swap(0, 1);
             self.cells[0].clear();
             self.cells_len = 0;
         }
-        self.cells[0].entry(address).or_default().insert(kernel::MemoKey::of(coords), (v, ruled));
+        self.cells[0].entry(address).or_default().insert(kernel::MemoKey::of(coords), (v, ruled, rests));
         self.cells_len += 1;
     }
 }
@@ -317,6 +381,11 @@ thread_local! {
     /// Cells without a value (a circular reference, a chain too deep) that
     /// rules read on this thread (see `undefined_read`).
     static UNDEFINED: Cell<u64> = const { Cell::new(0) };
+    /// Values taken on this thread of which it is not known whether they
+    /// rest on such a cell (see `Rests`).
+    static UNTOLD: Cell<u64> = const { Cell::new(0) };
+    /// A right is being worked out (see `for_a_right`).
+    static FOR_A_RIGHT: Cell<bool> = const { Cell::new(false) };
     static ROUTER: Cell<Option<*const (dyn CellRouter + 'static)>> = const { Cell::new(None) };
     /// Where this thread's work stands to a router (see `remote::Hop`).
     static HOP: Cell<remote::Hop> = const { Cell::new(remote::Hop::Here) };

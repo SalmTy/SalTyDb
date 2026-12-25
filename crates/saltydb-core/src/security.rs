@@ -488,7 +488,7 @@ enum Said {
 fn read_right(model: &Model, cube: &Cube, key: &[ElementId]) -> Option<(CellValue, bool)> {
     const UNDEFINED: &str = "its rule is circular or reads a cell that has no value";
     let (before, _) = crate::rules::undefined_read();
-    let read = model.read_cell_ex(cube, key);
+    let read = crate::rules::for_a_right(|| model.read_cell_ex(cube, key));
     match read {
         Err(crate::Error::Cancelled) => None,
         Err(e) => {
@@ -568,6 +568,8 @@ fn untold(model: &Model, cube: &Cube) -> bool {
 struct ElementRights {
     /// `}ElementSecurity_<dim>` (`None`: the elements are not secured).
     cube: Option<std::sync::Arc<Cube>>,
+    /// The cube's data version before any of them was read.
+    version: u64,
     /// Elements asked about cell by cell so far.
     asked: usize,
     /// Every element's level, from one pass over the security cube's stored
@@ -998,6 +1000,16 @@ impl Principal {
         self.element_rights(model, dim, element, need) >= need
     }
 
+    /// The element security cube of a dimension as the user's rights on its
+    /// elements are read from it, and its data version before the first of
+    /// them was read: they are as new as that at least, whatever was
+    /// written since (`None`: the elements are not secured).
+    pub fn element_security(&self, model: &Model, dim: &str) -> Option<(std::sync::Arc<Cube>, u64)> {
+        let mut all = self.elements.borrow_mut();
+        let rights = rights_of(&mut all, model, dim);
+        rights.cube.clone().map(|c| (c, rights.version))
+    }
+
     /// An element's level, exact or (when `enough` is lower than
     /// `Level::Admin`) at least `enough` when the user has that much.
     fn element_rights(&self, model: &Model, dim: &str, element: ElementId, enough: Level) -> Level {
@@ -1005,13 +1017,7 @@ impl Principal {
             return Level::Admin;
         }
         let mut all = self.elements.borrow_mut();
-        let rights = match crate::name::with_key(dim, |k| all.contains_key(k)) {
-            true => crate::name::with_key(dim, |k| all.get_mut(k).expect("present")),
-            false => {
-                let cube = model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).ok().cloned();
-                all.entry(NameKey::new(dim)).or_insert(ElementRights { cube, ..Default::default() })
-            }
-        };
+        let rights = rights_of(&mut all, model, dim);
         let Some(cube) = rights.cube.clone() else { return Level::Write };
         if let Some(table) = &rights.table {
             return table.get(&element).copied().unwrap_or(Level::None);
@@ -1068,6 +1074,18 @@ impl Principal {
     }
 }
 
+/// What is known of a user's rights on the elements of a dimension.
+fn rights_of<'a>(all: &'a mut HashMap<NameKey, ElementRights>, model: &Model, dim: &str) -> &'a mut ElementRights {
+    match crate::name::with_key(dim, |k| all.contains_key(k)) {
+        true => crate::name::with_key(dim, |k| all.get_mut(k).expect("present")),
+        false => {
+            let cube = model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).ok().cloned();
+            let version = cube.as_ref().map_or(0, |c| c.data_version());
+            all.entry(NameKey::new(dim)).or_insert(ElementRights { cube, version, ..Default::default() })
+        }
+    }
+}
+
 /// Every element's level in an element security cube whose rights rules
 /// give, for some groups: the groups no statement names from the stored
 /// rights in one pass, the others read in batches, a group at a time.
@@ -1101,7 +1119,7 @@ fn rule_rights(model: &Model, cube: &Cube, groups: &[ElementId]) -> Option<rustc
             let keys: Vec<[ElementId; 2]> = part.iter().map(|e| [*e, g]).collect();
             let refs: Vec<&[ElementId]> = keys.iter().map(|k| k.as_slice()).collect();
             let (_, before) = crate::rules::undefined_read();
-            let values = model.read_many(cube, &refs).ok()?;
+            let values = crate::rules::for_a_right(|| model.read_many(cube, &refs)).ok()?;
             if crate::rules::undefined_read().1 != before {
                 return None;
             }
@@ -1334,7 +1352,8 @@ impl CellSecurity<'_> {
             debug_assert!(asked.iter().all(|k| k.len() == picked + 1));
             let refs: Vec<&[ElementId]> = asked.iter().map(Vec::as_slice).collect();
             let (_, before) = crate::rules::undefined_read();
-            let read = self.principal.routed_together(|| self.model.read_many(&self.sec, &refs));
+            let read =
+                self.principal.routed_together(|| crate::rules::for_a_right(|| self.model.read_many(&self.sec, &refs)));
             let Ok(values) = read else { return };
             if crate::rules::undefined_read().1 != before {
                 return;
