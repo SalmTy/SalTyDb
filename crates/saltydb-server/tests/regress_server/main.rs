@@ -33,6 +33,7 @@ mod sandboxes;
 mod schema;
 mod security_cubes;
 mod sessions;
+mod tags;
 mod updateable;
 
 pub struct Server {

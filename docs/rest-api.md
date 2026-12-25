@@ -347,11 +347,18 @@ A single dimension, hierarchy, element, subset, view, cube or process is answere
 edges and weights, a subset's with its elements). Every request may name tags:
 
 * `If-Match: W/"..."` (several separated by commas, or `*`): the request is run only if the object
-  has one of them, else it is `412`. Nothing has a tag that is not there, is a collection or an
-  action. Of two changes that name one tag at once, one is made (on one node; nodes of a cluster do
+  has one of them, else it is `412`. Nothing has a tag that is not there, is a collection (but
+  listings of elements, below) or an action. Of two changes that name one tag at once, one is made (on one node; nodes of a cluster do
   not wait for each other).
 * `If-None-Match` on a read: `304` without content if the object still has one of them; on a
-  change: `412`.
+  change: `412`. A read with `$expand` is always answered: the tag is the object's, not that of
+  what is shown with it.
+* A listing of a hierarchy's or a subset's elements, and of an element's `Components`, `Parents`
+  and `Edges`, has a tag of its own in the `ETag` header, good for the same request of the same
+  user: it changes when the dimension does (elements, edges, attribute values) and when the element
+  rights do. It is not the tag of the hierarchy. A listing that hangs on more (attributes or
+  element rights given by rules, a dynamic subset, `$expand`) has another tag with every answer, so
+  it is always given.
 * In a `$batch`, the `headers` of a request may hold both.
 
 ### Data spreading

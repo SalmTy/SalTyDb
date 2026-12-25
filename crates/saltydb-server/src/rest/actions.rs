@@ -352,7 +352,7 @@ pub(super) fn action(
                 let node = Node::Hierarchy(model.dimension(d.name())?.clone(), target);
                 let mut v = render_entity(&model, &node, &QueryOptions::default())?;
                 prepend_context(&mut v, format!("../../$metadata#{}/$entity", node.context_path()));
-                Ok(with_etag(Reply::json(201, v), &node))
+                Ok(with_etag(Reply::json(201, v), &model, &node))
             }
             Node::Dimension(d) => {
                 if model.dimension(&target).is_ok() {
@@ -394,7 +394,7 @@ pub(super) fn action(
                 let node = Node::Dimension(model.dimension(&target)?.clone());
                 let mut v = render_entity(&model, &node, &QueryOptions::default())?;
                 prepend_context(&mut v, format!("../$metadata#{}/$entity", node.context_path()));
-                Ok(with_etag(Reply::json(201, v), &node))
+                Ok(with_etag(Reply::json(201, v), &model, &node))
             }
             _ => unreachable!(),
         };

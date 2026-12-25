@@ -56,7 +56,8 @@ same error code.
 **Headers, batch and async**
 * A dimension posted without its same-named hierarchy has no hierarchy (`"Hierarchies": []`,
   `"DefaultHierarchy": null`); posting that hierarchy later makes it the default.
-* `ETag` header on single-entity responses and on element collections (the hierarchy's tag);
+* `ETag` header on single-entity responses and on element collections (a tag of the listing's own,
+  where TM1 sends the hierarchy's: see [entity tags](rest-api.md#entity-tags));
   `ETag` and a relative `Location` on `201 Created`.
 * `$orderby` sorts strings ordinally (case-sensitive). On contained collections (elements, edges,
   hierarchies, also inside `$expand`) it adds `@odata.count` even without `$count=true`;

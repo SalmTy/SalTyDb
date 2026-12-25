@@ -167,7 +167,7 @@ impl Proof {
         }
         if let Some(hash) = &self.api_token {
             let kept = model.user(&self.by).and_then(|u| u.tokens.iter().find(|t| t.hash == *hash));
-            if kept.is_none_or(|t| token_expired(t)) {
+            if kept.is_none_or(token_expired) {
                 return false;
             }
         }

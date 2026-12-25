@@ -4188,7 +4188,8 @@ fn a_long_list_of_elements_shows_what_its_pages_show() {
     }
     // The hierarchy read whole, with its elements and edges (written as it
     // is sent from 2,000 on): the elements are those of the list, and its
-    // tag is the header's, which a read naming it finds unchanged.
+    // tag is the header's. A read that names it is answered in full: the
+    // tag is the hierarchy's, not that of the elements read with it.
     let whole = "Dimensions('Long')/Hierarchies('Long')";
     let expand = "$expand=Elements($select=Name;$expand=Parents($select=Name)),Edges($select=ParentName,ComponentName)";
     let a = send(&base, "GET", &format!("{whole}?{expand}"), &[], Value::Null);
@@ -4201,7 +4202,9 @@ fn a_long_list_of_elements_shows_what_its_pages_show() {
     let tag = a.etag.clone().expect("a tag");
     assert_eq!(json!(tag), v["@odata.etag"]);
     let again = send(&base, "GET", &format!("{whole}?{expand}"), &[("If-None-Match", &tag)], Value::Null);
-    assert_eq!(again.status, 304, "{}", again.text);
+    assert_eq!((again.status, again.text == a.text), (200, true));
+    let alone = send(&base, "GET", whole, &[("If-None-Match", &tag)], Value::Null);
+    assert_eq!(alone.status, 304, "{}", alone.text);
     // A request that cannot be answered is refused before anything is sent,
     // whichever way the answer would be written.
     for bad in [

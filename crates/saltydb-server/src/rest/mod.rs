@@ -34,6 +34,7 @@ mod cells;
 mod elsewhere;
 mod graph;
 mod render;
+mod tags;
 mod writes;
 pub(crate) use actions::*;
 pub(crate) use address::names_nothing;
@@ -45,6 +46,7 @@ use elsewhere::{attributes_of, cellset_elsewhere, Elsewhere};
 pub(crate) use elsewhere::{in_database, streamed_in};
 pub(crate) use graph::*;
 pub(crate) use render::*;
+use tags::{with_etag, Tags};
 use writes::*;
 pub(crate) use writes::{bind_path, refuse_signs};
 
@@ -221,6 +223,8 @@ pub struct Call<'a> {
     pub prefix: &'a str,
     /// `.../$count` was asked for.
     pub count_only: bool,
+    /// The request's query, as it was sent.
+    pub query: Option<&'a str>,
 }
 
 /// Shared services every request can use.
@@ -1010,45 +1014,6 @@ impl Conditions {
     }
 }
 
-/// The tags an `If-Match` or `If-None-Match` names.
-enum Tags {
-    Any,
-    Of(Vec<String>),
-}
-
-impl Tags {
-    /// (`*`, any entity there is, is taken in `If-Match` only, as on the
-    /// reference server.)
-    fn parse(text: &str, any: bool) -> R<Tags> {
-        let malformed = || bad_request("Malformed If-Match/If-None-Match header");
-        let mut rest = text.trim();
-        if rest == "*" {
-            return if any { Ok(Tags::Any) } else { Err(malformed()) };
-        }
-        let mut tags = Vec::new();
-        loop {
-            let start = rest.strip_prefix("W/").unwrap_or(rest);
-            let end = start.strip_prefix('"').and_then(|t| t.find('"')).ok_or_else(malformed)?;
-            let len = rest.len() - start.len() + end + 2;
-            tags.push(rest[..len].to_string());
-            rest = rest[len..].trim_start();
-            if rest.is_empty() {
-                return Ok(Tags::Of(tags));
-            }
-            rest = rest.strip_prefix(',').ok_or_else(malformed)?.trim_start();
-        }
-    }
-
-    /// Whether an entity's tag is among them (there is none on what has no
-    /// tag: a collection, an action, what is not there).
-    fn hold(&self, tag: Option<&str>) -> bool {
-        match self {
-            Tags::Any => true,
-            Tags::Of(tags) => tag.is_some_and(|t| tags.iter().any(|x| x == t)),
-        }
-    }
-}
-
 /// Requests that change an entity if it still has a tag, one at a time:
 /// two of one tag must not both find it.
 static CONDITIONAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -1085,7 +1050,12 @@ fn dispatch_if(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Reply> 
         if wanted.is_some_and(|t| !t.hold(tag.as_deref())) {
             return Err(failed());
         }
-        return Ok(match unwanted.is_some_and(|t| t.hold(tag.as_deref())) {
+        // (What is shown of other entities with it, `$expand`, is not in an
+        // entity's tag: told unchanged by it, a hierarchy read with its
+        // elements was the one of before an attribute's value or a right of
+        // its reader changed.)
+        let alone = QueryOptions::parse_query(req.query).is_ok_and(|(o, _)| o.expand.is_empty());
+        return Ok(match alone && unwanted.is_some_and(|t| t.hold(tag.as_deref())) {
             true => Reply::new(304, Body::Empty),
             false => reply,
         });
@@ -1763,6 +1733,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         upload: req.upload,
         prefix: &prefix,
         count_only,
+        query: req.query,
     };
     // The cellsets the user holds (each is read by its id: its axes and
     // cells are not listed here).
@@ -1823,13 +1794,6 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
     let target = resolve(&model, svc, &segs)?;
 
     match (req.method, target) {
-        // (A subset's elements carry the subset's tag, as on the reference server.)
-        ("GET", Target2::Collection { parent: Some(subset @ Node::Subset(..)), name })
-            if name == "Elements" && !count_only =>
-        {
-            let reply = get_collection(&model, Some(subset.clone()), &name, &call)?;
-            Ok(with_etag(reply, &subset))
-        }
         ("GET", Target2::Collection { parent, name }) => get_collection(&model, parent, &name, &call),
         ("GET", Target2::ViewAxis { view: ref view @ Node::View(ref c, ref v, _), axis }) if !count_only => {
             get_view_axis(&model, view, c, v, axis, &call)
@@ -2022,6 +1986,9 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
             return Ok(reply);
         }
     }
+    // (Of the rights as they are before the listing: one written while it
+    // is made leaves it with a tag of before, and it is given again.)
+    let tag = parent.as_ref().and_then(|p| tags::listing_tag(model, p, name, call));
     let count = if parent.is_some() { wants_count(opts) } else { wants_root_count(opts) };
     // A first page of a hierarchy's elements, as they are: only
     // that page's elements are listed.
@@ -2074,11 +2041,9 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         out.insert("value".into(), Value::Array(render_filtered(model, &items, opts)?));
         Reply::json(200, Value::Object(out))
     };
-    // The reference server tags element collections with their hierarchy's entity tag.
-    Ok(match &parent {
-        Some(Node::Hierarchy(d, h)) if name == "Elements" => with_etag(reply, &Node::Hierarchy(d.clone(), h.clone())),
-        Some(Node::Element(d, h, _)) => with_etag(reply, &Node::Hierarchy(d.clone(), h.to_string())),
-        _ => reply,
+    Ok(match tag {
+        Some(tag) => reply.with_header("ETag", tag),
+        None => reply,
     })
 }
 
@@ -2166,12 +2131,12 @@ fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
         }
     } else if !opts.expand.is_empty() {
         if let Some(reply) = stream_entity(model, &node, opts, ctx.clone())? {
-            return Ok(with_etag(reply, &node));
+            return Ok(with_etag(reply, model, &node));
         }
     }
     let mut v = render_entity(model, &node, opts)?;
     prepend_context(&mut v, ctx);
-    Ok(with_etag(Reply::json(200, v), &node))
+    Ok(with_etag(Reply::json(200, v), model, &node))
 }
 
 /// An entity created in a collection, answered with what was made.
@@ -2201,7 +2166,7 @@ fn post_create(db: &mut dyn Backend, parent: Option<Node>, name: &str, call: &Ca
     };
     let mut v = render_entity(&model, &node, &QueryOptions::default())?;
     prepend_context(&mut v, format!("{prefix}$metadata#{}/$entity", node.context_path()));
-    let reply = with_etag(Reply::json(201, v), &node);
+    let reply = with_etag(Reply::json(201, v), &model, &node);
     Ok(reply.with_header("Location", format!("{prefix}{}", node.entity_path())))
 }
 
@@ -2323,14 +2288,6 @@ fn bound_function(
             cells::partition(model, &cs, opts, cells, ctx)
         }
         _ => Err(bad_request(format!("'{f}' is not a function of this resource."))),
-    }
-}
-
-/// Adds the entity's `ETag` header (the reference server sends it for single entities).
-fn with_etag(reply: Reply, node: &Node) -> Reply {
-    match node.etag(&node.props()) {
-        Some(tag) => reply.with_header("ETag", tag),
-        None => reply,
     }
 }
 
