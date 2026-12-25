@@ -1076,6 +1076,9 @@ impl Database {
         crate::sandbox::check_shares(&model, &ops)?;
         ops.iter().try_for_each(|op| crate::security::keep_administrators(&model, op))?;
         ops.iter().try_for_each(|op| crate::security::keep_shape(&model, op))?;
+        entering::keep_unlocked(&model, &ops)?;
+        let cache_limit = self.config.engine.consolidation_cache_entries;
+        let ops = entering::with_users_deleted(&model, ops, cache_limit, now_ms())?;
         let mut ops = self.place_new_cubes(&model, ops);
         let sorts = sort_ops(&model, &ops);
         ops.extend(sorts);
@@ -2453,6 +2456,7 @@ fn spawn_maintenance(db: Weak<Database>) {
 
 mod stage;
 pub use stage::*;
+mod entering;
 
 mod control;
 use control::*;

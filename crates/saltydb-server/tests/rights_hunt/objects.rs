@@ -100,6 +100,23 @@ fn a_locked_dimension_is_not_sorted_nor_added_to() {
     assert_ne!(shape(&s), ["T", "z", "y"]);
 }
 
+/// A dimension that keeps itself sorted, changed and then locked in one
+/// change set: sorted at the end of it, as it was before the lock.
+#[test]
+fn a_change_set_changes_a_sorted_dimension_and_locks_it() {
+    let s = started();
+    s.dim("D", "z y", "");
+    s.put("}DimensionProperties", &["D", "SORTELEMENTSTYPE"], "ByName");
+    s.put("}DimensionProperties", &["D", "SORTELEMENTSSENSE"], "ASCENDING");
+    let cookie = s.session(ADMIN, "pw");
+    let elements = format!("{}/Elements", hier("D"));
+    let lock = act("Dimensions('D')", "Lock");
+    let done = s.batch(&cookie, &[("g", "POST", &elements, json!({ "Name": "x" })), ("g", "POST", &lock, json!({}))]);
+    assert!(done.iter().all(|(status, _)| *status < 300), "{done:?}");
+    assert_eq!(s.names(ADMIN, &elements), ["x", "y", "z"]);
+    s.by(ADMIN, "POST", &elements, json!({ "Name": "w" })).refused(400, "67");
+}
+
 // ----- data reservations -----
 
 /// [`started`] with a second user `u2` (of `G2`), the cube's reservations
@@ -622,4 +639,43 @@ fn a_private_view_on_a_hidden_element_shows_none_of_its_cells() {
     s.by("u1", "POST", "Cubes('C')/PrivateViews", titled("known", "b")).ok();
     let r = run("known");
     assert!(r.ok().body["Cells"].as_array().unwrap().iter().any(|c| c["Value"] == 20), "{}", r.text);
+}
+
+/// What reservations and locks hold is worked out for a request, not for
+/// each value of it. (Tests beside this one count too: far fewer than the
+/// values written here.)
+#[test]
+fn reservations_and_locks_are_looked_at_once_a_request() {
+    use std::sync::atomic::Ordering;
+    const VALUES: u64 = 3000;
+    let s = reserving("ALLOWED");
+    assert!(reserve(&s, "u2", 1, "c|"));
+    let id = s.cellset("u1", "SELECT {[M].[M].[v]} ON 0, {[A].[A].[a]} ON 1 FROM [C]");
+    let at = [["Dimensions('A')/Hierarchies('A')/Elements('a')", "Dimensions('M')/Hierarchies('M')/Elements('v')"]];
+    let counted = |who: &str, method: &str, path: &str, body: serde_json::Value| {
+        let now = || {
+            (
+                saltydb_core::reservation::CHECKERS_MADE.load(Ordering::Relaxed),
+                saltydb_core::database::LOCKS_WALKED.load(Ordering::Relaxed),
+            )
+        };
+        let before = now();
+        s.by(who, method, path, body).ok();
+        let after = now();
+        assert!(after.0 - before.0 < VALUES / 2, "{path}: reservations resolved {} times", after.0 - before.0);
+        assert!(after.1 - before.1 < VALUES / 2, "{path}: locks walked {} times", after.1 - before.1);
+    };
+    let list = |one: serde_json::Value| serde_json::Value::Array(vec![one; VALUES as usize]);
+    let update = |value: serde_json::Value| json!({ "Tuple@odata.bind": at[0], "Value": value });
+    let cells = format!("Cellsets('{id}')/Cells");
+    let cube = act("Cubes('C')", "UpdateCells");
+    let element = format!("{}/Elements('b')", hier("A"));
+    s.admin("POST", &act(&element, "Lock"), Value::Null);
+    counted("u1", "PATCH", &cells, list(json!({ "Ordinal": 0, "Value": 7 })));
+    counted("u1", "POST", &cube, json!({ "Updates": list(update(json!("P9"))) }));
+    counted(ADMIN, "POST", &cube, json!({ "Updates": list(update(json!("P9"))) }));
+    assert_eq!(s.cell("a", "v"), 9);
+    // And they are looked at.
+    s.write("u1", "C", &["c", "v"], 1).refused(400, "239");
+    s.write("u1", "C", &["Tot", "v"], "P9").refused(400, "239");
 }

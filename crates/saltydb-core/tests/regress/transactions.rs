@@ -454,3 +454,35 @@ fn deletions_with_writes_between_them() {
     let db = db.reopen();
     check(&db);
 }
+
+/// A dimension locked by another while a transaction that sorts it is open
+/// is not sorted; one the transaction locks itself, after, is.
+#[test]
+fn a_dimension_locked_meanwhile_is_not_sorted() {
+    let sort = || Op::SortDimension {
+        dimension: "A".into(),
+        elements: "ByName".into(),
+        elements_descending: true,
+        components: String::new(),
+        components_descending: false,
+    };
+    let lock = |owner: Option<&str>| Op::SetLock {
+        target: saltydb_core::ops::LockTarget::Dimension("A".into()),
+        owner: owner.map(Into::into),
+    };
+    let order = |db: &Db| {
+        let model = db.model();
+        let d = model.dimension("A").unwrap();
+        d.default_hierarchy().unwrap().members().map(|e| d.element_name(e).to_string()).collect::<Vec<_>>()
+    };
+    let db = small();
+    let before = order(&db);
+    let mut tx = db.begin();
+    tx.execute(vec![sort()]).unwrap();
+    db.execute(vec![lock(Some("kim"))]).unwrap();
+    assert!(tx.commit().is_err());
+    assert_eq!(order(&db), before);
+    // (Unlocked by the change itself, it is sorted.)
+    db.execute(vec![lock(None), sort(), lock(Some("kim"))]).unwrap();
+    assert_ne!(order(&db), before);
+}

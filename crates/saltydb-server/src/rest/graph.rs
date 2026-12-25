@@ -1192,9 +1192,13 @@ fn plain_member_with(
     weights: &mut std::collections::HashMap<ElementId, std::collections::HashMap<ElementId, f64>>,
 ) -> AxisMember {
     let hh = hier(d, h);
+    let who = principal();
+    let seen = |e: ElementId| who.element_allows(model, d.name(), e, saltydb_core::security::Level::Read);
+    // (Under a parent the reader may know of.)
     let weight = hh
         .parents(e)
         .first()
+        .filter(|p| seen(**p))
         .and_then(|p| {
             weights
                 .entry(*p)
@@ -1214,11 +1218,7 @@ fn plain_member_with(
         hierarchy: hh.name().into(),
         element: Some(e),
         name: d.element_name(e).into(),
-        unique_name: {
-            let who = principal();
-            let seen = |e: ElementId| who.element_allows(model, d.name(), e, saltydb_core::security::Level::Read);
-            Evaluator::unique_name_of(d, hh, e, &seen).into()
-        },
+        unique_name: Evaluator::unique_name_of(d, hh, e, &seen).into(),
         ordinal: hh.member_tables().ordinal(e) as i64,
         weight,
         attributes_only: None,

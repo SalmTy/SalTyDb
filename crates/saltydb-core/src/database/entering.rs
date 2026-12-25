@@ -1,0 +1,102 @@
+//! What is asked of a change where it comes in, before it is staged and
+//! logged: a rule kept here and not in `stage` holds for new changes alone.
+//! (`stage` also applies what a log holds already, and what another node
+//! proposed: refused or done otherwise there, a log written before the rule
+//! was made stopped at that record, and the database did not open.)
+
+use super::*;
+use crate::security::CLIENTS;
+
+/// Refuses to sort, reorder or replace the structure of a dimension that is
+/// locked. (`check_dimension_lock` refuses the changes of single elements.
+/// These are not among them: they are in the logs of databases whose
+/// dimensions were locked.) A lock the operations take away before counts
+/// no more, and one they set themselves does not yet: what a commit sorts
+/// was changed before it.
+pub(super) fn keep_unlocked(model: &Model, ops: &[Op]) -> Result<()> {
+    if !model.has_locks() {
+        return Ok(());
+    }
+    let mut unlocked: Vec<&str> = Vec::new();
+    for op in ops {
+        match op {
+            Op::SetLock { target: LockTarget::Dimension(d), owner: None } | Op::DeleteDimension { name: d } => {
+                unlocked.push(d)
+            }
+            Op::ReplaceHierarchy { dimension, .. }
+            | Op::SortDimension { dimension, .. }
+            | Op::ReorderElements { dimension, .. }
+            | Op::PlaceElements { dimension, .. }
+            | Op::SetHierarchyProperties { dimension, .. }
+                if !unlocked.iter().any(|d| names_equal(d, dimension)) =>
+            {
+                refuse_locked(model, dimension)?
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The operations with a `DeleteUser` after each that deletes the element
+/// of a user in `}Clients`: a user deleted as that element is gone as one
+/// deleted as a user is, with its tokens, sandboxes and locks. (It stayed
+/// among the users, and could be neither deleted nor made again.)
+pub(super) fn with_users_deleted(model: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Result<Vec<Op>> {
+    let deletes = |op: &Op| match op {
+        Op::DeleteElement { dimension, .. }
+        | Op::ReleaseElements { dimension }
+        | Op::ReplaceHierarchy { dimension, .. }
+        | Op::DeleteHierarchy { dimension, .. } => names_equal(dimension, CLIENTS),
+        _ => false,
+    };
+    let Some(last) = ops.iter().rposition(deletes) else { return Ok(ops) };
+    let mut after = model.clone();
+    let mut out = Vec::with_capacity(ops.len() + 1);
+    let mut rest = ops.into_iter();
+    for _ in 0..=last {
+        let op = rest.next().expect("up to the last of them");
+        // (Of one element: that one alone is looked for among the users.)
+        let one = match &op {
+            Op::DeleteElement { hierarchy, name, .. } if deletes(&op) => {
+                let clients = after.dimension(CLIENTS)?;
+                let h = if hierarchy.is_empty() { clients.name() } else { hierarchy };
+                clients.lookup(h, name).ok().map(|e| clients.element_name(e).to_string())
+            }
+            _ => None,
+        };
+        stage(&mut after, &op, &mut Vec::new(), cache_limit, now)?;
+        let looks = deletes(&op);
+        out.push(op);
+        if !looks {
+            continue;
+        }
+        let clients = after.dimension(CLIENTS)?.clone();
+        let gone = |user: &str| {
+            !clients
+                .hierarchies()
+                .any(|h| clients.try_lookup_in(h, user).is_some_and(|e| names_equal(clients.element_name(e), user)))
+        };
+        let users: Vec<String> = match &one {
+            Some(name) => after.user(name).map(|u| u.name.clone()).into_iter().collect(),
+            None => after.users.values().map(|u| u.name.clone()).collect(),
+        };
+        for name in users.into_iter().filter(|u| gone(u)) {
+            // (Deleted next as it is: a transaction's, asked again by the
+            // node that leads.)
+            let next = rest.as_slice().iter().find_map(|op| match op {
+                Op::DeleteUser { name: n } if names_equal(n, &name) => Some(true),
+                Op::CreateUser { name: n, .. } if names_equal(n, &name) => Some(false),
+                _ => None,
+            });
+            if next == Some(true) {
+                continue;
+            }
+            let op = Op::DeleteUser { name };
+            stage(&mut after, &op, &mut Vec::new(), cache_limit, now)?;
+            out.push(op);
+        }
+    }
+    out.extend(rest);
+    Ok(out)
+}

@@ -294,6 +294,32 @@ fn a_members_properties_tell_of_no_hidden_parent_or_child() {
     assert_eq!(property("u1", "a", "PARENT_UNIQUE_NAME"), "[A].[Tot]");
 }
 
+#[test]
+fn a_members_weight_under_a_hidden_parent_is_not_told() {
+    let s = started();
+    s.dim("W", "Hush:C Open:C a b", "Hush>a*-3 Open>b*-2");
+    s.cube("K", &["W", "M"]);
+    s.elements("W", "G1", "Open:READ a:READ b:READ");
+    let expand = "$expand=Axes($expand=Tuples($expand=Members($select=Name,Weight)))";
+    let query = "SELECT {[W].[W].[a],[W].[W].[b]} ON 0 FROM [K]";
+    let listed = format!("{}/Members?$select=Name,Weight", hier("W"));
+    let member = format!("{}/Members('a')?$select=Name,Weight", hier("W"));
+    let weights = |who: &str| {
+        let axes = s.mdx(who, expand, query);
+        let tuples = &axes.ok().body["Axes"][0]["Tuples"];
+        let on_axis = [0, 1].map(|i| tuples[i]["Members"][0]["Weight"].as_f64().unwrap());
+        let list = s.get(who, &listed);
+        let of = |n: &str| {
+            let all = list.ok().body["value"].as_array().unwrap();
+            all.iter().find(|m| m["Name"] == n).unwrap()["Weight"].as_f64().unwrap()
+        };
+        let alone = s.get(who, &member).ok().body["Weight"].as_f64().unwrap();
+        (on_axis, [of("a"), of("b")], alone)
+    };
+    assert_eq!(weights(ADMIN), ([-3.0, -2.0], [-3.0, -2.0], -3.0));
+    assert_eq!(weights("u1"), ([0.0, -2.0], [0.0, -2.0], 0.0));
+}
+
 // ----- roads to a member -----
 
 #[test]

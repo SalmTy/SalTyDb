@@ -1266,7 +1266,9 @@ impl<'a> Evaluator<'a> {
                     Some(Mem { id: MId::Element(p), .. }) => Some(p),
                     _ => tables.parent(e),
                 };
+                // (Under a parent the user may know of, as `MEMBER_WEIGHT`.)
                 let w = parent
+                    .filter(|p| !self.secured || self.visible(Mem::el(m.h, *p)))
                     .and_then(|p| {
                         // (The first edge to a child counts, as a search in order finds it.)
                         let by_child = weights.entry((m.h, p)).or_insert_with(|| {

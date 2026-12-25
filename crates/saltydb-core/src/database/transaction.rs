@@ -352,6 +352,15 @@ impl Transaction<'_> {
                 "the process has no security access (HasSecurityAccess)",
             ));
         }
+        super::entering::keep_unlocked(&self.model, &ops)?;
+        let cache_limit = self.db.config.engine.consolidation_cache_entries;
+        let ops = super::entering::with_users_deleted(&self.model, ops, cache_limit, self.now)?;
+        self.execute_entered(ops)
+    }
+
+    /// [`Self::execute`] of operations asked about where they came in, or
+    /// that come of the transaction's own (what a commit sorts).
+    fn execute_entered(&mut self, ops: Vec<Op>) -> Result<()> {
         // (Whatever is staged here may change how the next cell is held.)
         self.last = None;
         let cache_limit = self.db.config.engine.consolidation_cache_entries;
@@ -804,7 +813,7 @@ impl Transaction<'_> {
         // Dimensions with sort settings are sorted once their structure changed.
         let sorts = sort_ops(&self.model, &self.ops);
         if !sorts.is_empty() {
-            self.execute(sorts)?;
+            self.execute_entered(sorts)?;
         }
         let db = self.db;
         let sandbox_writes_only = !self.ops.is_empty()
@@ -1059,6 +1068,8 @@ impl Transaction<'_> {
         // once the commit is done (as the last staging decided it).
         let left_out = std::cell::RefCell::new(Vec::new());
         let restage = |current: &Model, ops: &[Op], then: Option<&[Then]>, now: u64| -> Result<Restaged> {
+            // (Locked by another meanwhile.)
+            super::entering::keep_unlocked(current, ops)?;
             left_out.borrow_mut().clear();
             let mut model = current.clone();
             let mut effects = Vec::new();

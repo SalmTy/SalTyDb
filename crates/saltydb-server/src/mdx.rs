@@ -453,6 +453,8 @@ fn update_cellset_as(
     let user = svc.identity.user.clone();
     let mut writes = Vec::new();
     let mut hold_ops = Vec::new();
+    // (A value reached a cell other than the one it was written to.)
+    let mut reached = false;
     let listed = {
         let set = target.as_ref().ok();
         let holds = set.and_then(|(_, m, c)| m.holds(&user, c.name()).cloned());
@@ -472,6 +474,10 @@ fn update_cellset_as(
                 };
                 src
             });
+        let locks = match set {
+            Some((_, m, c)) => saltydb_core::database::CellLocks::of(m, c).map_err(Reply::from),
+            None => Err(Reply::no_content()),
+        };
         let principal = crate::rest::principal();
         let picklist_filter = picklists.then(|| {
             let (_, target_model, _) = set.expect("picklists implies target");
@@ -508,6 +514,7 @@ fn update_cellset_as(
             let Some(u) = event else {
                 writes.clear();
                 hold_ops.clear();
+                reached = false;
                 return Ok(());
             };
             let Some(ordinal) = u.get("Ordinal").and_then(Value::as_u64).map(|o| o as usize) else {
@@ -556,13 +563,24 @@ fn update_cellset_as(
             // (Asked of the cell itself, before what the value makes of it; a
             // cell the cube no longer has is told so below.)
             if cs.addresses(target_model, target_cube, cell_coords) {
-                crate::rest::check_target(target_model, target_cube, cell_coords, &value)?;
+                // (A number for a leaf: with the others as they are written.)
+                if holds.is_some()
+                    || picklists
+                    || !crate::rest::is_plain(target_model, target_cube, cell_coords, &value)?
+                {
+                    let locks = locks.as_ref().map_err(Clone::clone)?;
+                    crate::rest::check_target(target_model, target_cube, locks, cell_coords, &value)?;
+                }
                 crate::rest::spread_capabilities(target_model, target_cube, cell_coords, &value)?;
             }
             let e =
                 expand_cell(target_model, src, target_cube, cs, &cells, ordinal, value, holds.as_deref(), &mut pages)
                     .map_err(spread_error)?;
-            crate::rest::check_reached(target_model, target_cube, cell_coords, &e)?;
+            if !e.totals.is_empty() {
+                let locks = locks.as_ref().map_err(Clone::clone)?;
+                crate::rest::check_totals(target_model, target_cube, locks, &e)?;
+            }
+            reached |= e.writes.iter().any(|w| *cell_coords != *w.coords);
             if let [w] = e.writes.as_slice() {
                 if let Some(filter) = &picklist_filter {
                     if *cell_coords == *w.coords
@@ -610,7 +628,7 @@ fn update_cellset_as(
     }
     if !ops.is_empty() {
         match &other {
-            None => db.execute(ops).map_err(spread_error)?,
+            None => db.execute(ops).map_err(crate::rest::refused_of(reached)).map_err(spread_error)?,
             // Another database: checked against the caller's rights there.
             Some(o) => {
                 let lately = crate::rest::signed_in_lately(&*db, svc) && crate::rest::signed_in_lately_to(o, svc);
@@ -618,7 +636,8 @@ fn update_cellset_as(
                     return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
                 }
                 let identity = crate::rest::identity_in(&*db, svc, o)?;
-                crate::rest::check_ops(&o.model(), &identity.principal(), &ops)?;
+                crate::rest::check_ops(&o.model(), &identity.principal(), &ops)
+                    .map_err(crate::rest::refused_of(reached))?;
                 saltydb_core::Database::execute(o, ops).map_err(spread_error)?;
             }
         };

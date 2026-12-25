@@ -81,6 +81,7 @@ pub(super) fn sync_attribute_objects(model: &mut Model, dim: &str, now: u64) -> 
 /// Stages a model change on a detached model copy (cell effects are
 /// discarded): for previews such as a process's pending dimension changes.
 pub fn stage_detached(model: &mut Model, op: &Op) -> Result<()> {
+    entering::keep_unlocked(model, std::slice::from_ref(op))?;
     let mut effects = Vec::new();
     stage(model, op, &mut effects, 1, now_ms())
 }
@@ -322,14 +323,8 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         Op::ReleaseElements { dimension } => {
             let d = dim_mut(model, dimension)?;
             let dead = d.release();
-            let gone: Vec<String> = dead.iter().map(|id| d.element_name(*id).to_string()).collect();
-            let names: Vec<NameKey> = gone.iter().map(|n| NameKey::new(n)).collect();
+            let names: Vec<NameKey> = dead.iter().map(|id| NameKey::new(d.element_name(*id))).collect();
             purge_dead(model, dimension, dead, effects);
-            if crate::name::names_equal(dimension, crate::security::CLIENTS) {
-                for user in &gone {
-                    forget_user(model, user, effects, cache_limit, now)?;
-                }
-            }
             let dk = NameKey::new(dimension);
             if !model.locks.is_empty() && model.locks.keys().any(|(k, a, b)| *k == 2 && *a == dk && names.contains(b)) {
                 Arc::make_mut(&mut model.locks).retain(|(k, a, b), _| !(*k == 2 && *a == dk && names.contains(b)));
@@ -339,12 +334,7 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             let d = dim_mut(model, dimension)?;
             let h = hier_name(d, hierarchy);
             if let Some(dead) = d.remove_element(&h, name)? {
-                let user = crate::name::names_equal(dimension, crate::security::CLIENTS)
-                    .then(|| d.element_name(dead).to_string());
                 purge_dead(model, dimension, vec![dead], effects);
-                if let Some(user) = user {
-                    forget_user(model, &user, effects, cache_limit, now)?;
-                }
                 let (dk, ek) = (NameKey::new(dimension), NameKey::new(name));
                 if !model.locks.is_empty() && model.locks.contains_key(&(2, dk.clone(), ek.clone())) {
                     Arc::make_mut(&mut model.locks).retain(|(k, a, b), _| !(*k == 2 && *a == dk && *b == ek));
@@ -587,9 +577,7 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
 /// Takes a user out of the users with everything that is theirs (locks,
 /// private objects, sandboxes, holds, reservations): gives the user it was
 /// (`None`: there is none of that name). Its element of `}Clients` is the
-/// caller's to take away: deleted as a user or as that element, a user is
-/// gone the same way. (Deleted as an element it stayed among the users,
-/// its tokens and all, and could be neither deleted nor made again.)
+/// caller's to take away.
 fn forget_user(
     model: &mut Model,
     name: &str,
@@ -749,17 +737,21 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
         Op::DeleteUser { name } => {
             let u = forget_user(model, name, effects, cache_limit, now)?
                 .ok_or_else(|| Error::not_found("User", name.clone()))?;
-            stage(
-                model,
-                &Op::DeleteElement {
-                    dimension: crate::security::CLIENTS.into(),
-                    hierarchy: String::new(),
-                    name: u.name,
-                },
-                effects,
-                cache_limit,
-                now,
-            )?;
+            // (Its element may be gone before it: see `with_users_deleted`.)
+            let clients = model.dimension(crate::security::CLIENTS)?;
+            if clients.default_hierarchy().and_then(|h| clients.try_lookup_in(h, &u.name)).is_some() {
+                stage(
+                    model,
+                    &Op::DeleteElement {
+                        dimension: crate::security::CLIENTS.into(),
+                        hierarchy: String::new(),
+                        name: u.name,
+                    },
+                    effects,
+                    cache_limit,
+                    now,
+                )?;
+            }
         }
         Op::SetUserGroups { user, groups } => {
             use crate::security::*;
@@ -1807,6 +1799,8 @@ pub(super) fn write_attribute_cells(model: &mut Model, dim: &str, cells: &[CellW
 
 /// Checks leaf writes against a model and coerces values to the cell type.
 /// Structure changes to a locked dimension fail (the reference server code 67).
+/// (Asked of what a log holds too: sorting and the like are refused where
+/// they come in, see `entering::keep_unlocked`.)
 pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
     let dim = match op {
         Op::CreateHierarchy { dimension, .. }
@@ -1814,11 +1808,6 @@ pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
         | Op::AddElement { dimension, .. }
         | Op::DeleteElement { dimension, .. }
         | Op::DetachElement { dimension, .. }
-        | Op::ReplaceHierarchy { dimension, .. }
-        | Op::SortDimension { dimension, .. }
-        | Op::ReorderElements { dimension, .. }
-        | Op::PlaceElements { dimension, .. }
-        | Op::SetHierarchyProperties { dimension, .. }
         | Op::AddEdge { dimension, .. }
         | Op::DeleteEdge { dimension, .. }
         | Op::UpdateEdge { dimension, .. }
@@ -1827,7 +1816,12 @@ pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
         | Op::DeleteAttribute { dimension, .. } => dimension,
         _ => return Ok(()),
     };
-    if model.lock_owner(&LockTarget::Dimension(dim.clone())).is_some() {
+    refuse_locked(model, dim)
+}
+
+/// Refuses a change of the structure of a dimension that is locked.
+pub(super) fn refuse_locked(model: &Model, dim: &str) -> Result<()> {
+    if model.lock_owner(&LockTarget::Dimension(dim.to_string())).is_some() {
         return Err(Error::denied_as(
             Denial::NoWrite,
             format!("Dimension '{dim}' is locked: its structure cannot be changed."),
@@ -1844,14 +1838,20 @@ pub(super) fn check_cell_locks(model: &Model, cube: &Cube, dims: &[Arc<Dimension
     }
     let locked = locked_elements(model, cube, dims);
     if locked.iter().any(|&(i, e)| cells.iter().any(|c| c.coords.get(i) == Some(&e))) {
-        return Err(Error::denied_as(Denial::Cell, "An element of the cell is locked: the cell cannot be written."));
+        return Err(element_locked());
     }
     Ok(())
 }
 
+/// How often the locks of a model were gone through for the cells of a
+/// write (counted for the tests: once a request, not once a cell).
+#[doc(hidden)]
+pub static LOCKS_WALKED: AtomicU64 = AtomicU64::new(0);
+
 /// The elements of `cube` (`dims` its dimensions) that locks hold, by
 /// place.
 pub(crate) fn locked_elements(model: &Model, cube: &Cube, dims: &[Arc<Dimension>]) -> Vec<(usize, ElementId)> {
+    LOCKS_WALKED.fetch_add(1, Ordering::Relaxed);
     model
         .locks
         .values()
@@ -1865,15 +1865,40 @@ pub(crate) fn locked_elements(model: &Model, cube: &Cube, dims: &[Arc<Dimension>
         .collect()
 }
 
-/// Refuses a value written to a cell a lock holds, for every user, as the
-/// write itself is refused: a total is written as its leaves, which the
-/// lock on it does not hold.
-pub fn check_cell_lock(model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<()> {
-    if !model.has_locks() {
-        return Ok(());
+/// What locks hold of a cube, worked out once for the cells a request
+/// writes (for each cell, every lock of the model was gone through).
+pub struct CellLocks {
+    cube: bool,
+    elements: Vec<(usize, ElementId)>,
+}
+
+impl CellLocks {
+    pub fn of(model: &Model, cube: &Cube) -> Result<CellLocks> {
+        if !model.has_locks() {
+            return Ok(CellLocks { cube: false, elements: Vec::new() });
+        }
+        Ok(CellLocks {
+            cube: model.lock_owner(&LockTarget::Cube(cube.name().to_string())).is_some(),
+            elements: locked_elements(model, cube, &model.cube_dims(cube)?),
+        })
     }
-    let dims = model.cube_dims(cube)?;
-    check_cell_locks(model, cube, &dims, &[CellWrite { coords: coords.to_vec(), value: CellValue::Number(0.0) }])
+
+    /// Refuses a value written to a cell a lock holds, for every user, as
+    /// the write itself is refused: a total is written as its leaves, which
+    /// the lock on it does not hold.
+    pub fn check(&self, coords: &[ElementId]) -> Result<()> {
+        if self.cube {
+            return Err(Error::denied(Denial::CubeLocked));
+        }
+        if self.elements.iter().any(|&(i, e)| coords.get(i) == Some(&e)) {
+            return Err(element_locked());
+        }
+        Ok(())
+    }
+}
+
+fn element_locked() -> Error {
+    Error::denied_as(Denial::Cell, "An element of the cell is locked: the cell cannot be written.")
 }
 
 /// Whether a cell is locked against writes (its cube or one of its elements).
