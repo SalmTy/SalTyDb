@@ -48,7 +48,14 @@ user it was made for (see [Application tokens](#application-tokens)).
   in place.
 * A session is its user's as the user is now: the groups are read again when users or
   memberships change (an administrator taken out of `ADMIN` is none in a session opened
-  before), and the session of a user who is disabled or deleted is closed. A change of a user's
+  before), and the session of a user who is disabled or deleted is closed. A session opened by a
+  token is worth what the token is, also where its cookie alone is sent: it has the user's groups
+  as they are at the request and, of an OAuth token, the groups that very token names; it ends
+  with the token (an application token revoked or expired, an OAuth token past its `exp`). A
+  request that sends the cookie with a later credential of the same user goes on in the session
+  by that credential. A session opened [acting as another user](#acting-as-another-user) ends
+  too when who opened it may not act as that user any more, is disabled or deleted, or has
+  another password. A change of a user's
   password closes the user's other sessions; the session that changed it goes on. A request
   already admitted keeps the rights it was admitted with to its end: the requests of a `$batch`
   and a request answered later (`respond-async`) are one request, and what changed reaches the
@@ -177,7 +184,8 @@ application signs in with it instead of the user's password:
 * `Users('name')/...` does the same for another user: for security administrators (`ADMIN`,
   `SecurityAdmin`); to anyone else the user is not there (`404`).
 * A token acts as its user, with the user's groups as they are at each request. It stops working
-  when it expires, is revoked, or its user is disabled or deleted.
+  when it expires, is revoked, or its user is disabled or deleted, and so do the sessions it
+  opened.
 * Tokens are 256 random bits, start with `sdb_` (so they are told apart from OAuth tokens and are
   easy to spot where they should not be), and are stored as SHA-256 hashes on the user's record:
   in the log, checkpoints and replicas, never the token itself.
