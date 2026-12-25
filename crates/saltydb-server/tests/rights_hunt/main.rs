@@ -4,7 +4,9 @@
 //! passes no test here).
 
 mod accounts;
-#[allow(dead_code)]
+mod elsewhere;
 mod kit;
 mod objects;
+mod queries;
 mod spreads;
+mod values;

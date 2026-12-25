@@ -293,7 +293,9 @@ impl<'a> Evaluator<'a> {
         let name = match m.id {
             MId::Element(e) => {
                 let mut path = Vec::new();
-                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref());
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
+                let seen = self.secured.then_some(&seen as names::Seen);
+                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref(), seen);
                 path.iter().rev().map(|id| hi.dim.element_name(*id)).collect::<Vec<_>>().join("^")
             }
             MId::Calc(_) => self.member_name(m),
@@ -395,12 +397,16 @@ impl<'a> Evaluator<'a> {
             "MEMBER_CAPTION" => V::Str(self.caption(m)?),
             // Like every property read without TYPED, the numbers come as text.
             "LEVEL_NUMBER" => V::Str(self.mdepth(m).to_string()),
-            "CHILDREN_CARDINALITY" => V::Str(self.children(m).len().to_string()),
-            "PARENT_UNIQUE_NAME" => match self.parent(m) {
+            // (Of its children and its parent, those the user may read.)
+            "CHILDREN_CARDINALITY" => {
+                let seen = |c: &Mem| !self.secured || self.visible(*c);
+                V::Str(self.children(m).iter().filter(|c| seen(c)).count().to_string())
+            }
+            "PARENT_UNIQUE_NAME" => match self.seen_parent(m) {
                 Some(p) => self.property(p, "MEMBER_UNIQUE_NAME")?,
                 None => V::Str(String::new()),
             },
-            "PARENT_LEVEL" => V::Str(self.parent(m).map_or(0, |p| self.mdepth(p)).to_string()),
+            "PARENT_LEVEL" => V::Str(self.seen_parent(m).map_or(0, |p| self.mdepth(p)).to_string()),
             "PARENT_COUNT" => V::Str("1".into()),
             // The weight under its parent (a root's: 0).
             "MEMBER_WEIGHT" => V::Str(format!("{:.6}", self.member_weight(m))),
@@ -442,7 +448,7 @@ impl<'a> Evaluator<'a> {
 
     /// A member's weight under its parent (0 without one).
     fn member_weight(&self, m: Mem) -> f64 {
-        let (MId::Element(e), Some(Mem { id: MId::Element(p), .. })) = (m.id, self.parent(m)) else { return 0.0 };
+        let (MId::Element(e), Some(Mem { id: MId::Element(p), .. })) = (m.id, self.seen_parent(m)) else { return 0.0 };
         self.h(m.h).children(p).iter().find(|(c, _)| *c == e).map_or(0.0, |(_, w)| *w)
     }
 
@@ -505,6 +511,9 @@ impl<'a> Evaluator<'a> {
         }
         let Ok(dim) = self.model.dimension(&parts[0].name) else { return Ok(None) };
         let dim = dim.clone();
+        if !self.may_name(&dim) {
+            return Ok(None);
+        }
         let attr = &parts[parts.len() - 1].name;
         if dim.attribute(attr).is_none() {
             return Ok(None);
@@ -564,8 +573,12 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             let h = there.hier_index(&dim, &here.hier.clone());
+            // (One hidden from the user there is no member there: the
+            // dimension is read as where there is none of the name.)
             if let Some(same) = there.find_member(h, here.dim.element_name(e)) {
-                c[p] = same;
+                if !there.hidden(same) {
+                    c[p] = same;
+                }
             }
         }
         let start = c.clone();
@@ -749,11 +762,15 @@ impl<'a> Evaluator<'a> {
                     0
                 }
                 None => {
+                    // (The first the user may read, as `first_root` of the
+                    // query's own cube; all of them hidden, no cell.)
                     let h = names::main_hierarchy(d)?;
-                    h.roots()
-                        .next()
-                        .or_else(|| h.members().next())
-                        .ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?
+                    let seen = |e: &ElementId| !self.secured || self.filter.visible(d.name(), h.name(), *e);
+                    match h.roots().find(seen).or_else(|| h.members().find(seen)) {
+                        Some(e) => e,
+                        None if !h.is_empty() => return Ok(V::Empty),
+                        None => return Err(err(format!("dimension '{}' is empty", d.name()))),
+                    }
                 }
             };
             ids.push(id);

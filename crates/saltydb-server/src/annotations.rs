@@ -96,7 +96,7 @@ fn members(model: &Model, a: &Annotation, opts: &QueryOptions) -> R<Vec<Value>> 
             .main_hierarchy()
             .map(|h| h.name().to_string())
             .ok_or_else(|| bad_request(format!("dimension '{}' has no hierarchy", d.name())))?;
-        out.push(render_entity(model, &Node::Member(Box::new(plain_member(d, &h, *e)), None), opts)?);
+        out.push(render_entity(model, &Node::Member(Box::new(plain_member(model, d, &h, *e)), None), opts)?);
     }
     Ok(out)
 }

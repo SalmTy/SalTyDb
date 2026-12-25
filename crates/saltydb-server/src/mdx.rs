@@ -187,6 +187,36 @@ impl mdx::MemberFilter for ForeignFilter {
     fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
         self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
     }
+
+    // (Every question a query of that database itself asks: what is written
+    // inside the tuple reads cubes and cells there as such a query does.)
+    fn restricts_elements(&self) -> bool {
+        !self.principal.lock().sees_every_element()
+    }
+
+    fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
+        self.principal.lock().cube_level(&self.model, cube.name()).can_read()
+    }
+
+    fn dimension_readable(&self, dimension: &str) -> bool {
+        self.principal.lock().dimension_level(&self.model, dimension).can_read()
+    }
+
+    fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
+        self.principal.lock().masks_values(&self.model, cube.name())
+    }
+
+    fn hides_cells(&self, cube: &saltydb_core::Cube) -> bool {
+        let p = self.principal.lock();
+        p.masks_values(&self.model, cube.name())
+            || p.cell_security(&self.model, cube).is_some_and(|s| s.restricts(saltydb_core::security::Level::Read))
+    }
+
+    fn cell_hidden(&self, cube: &saltydb_core::Cube, coords: &[saltydb_core::ElementId]) -> bool {
+        let p = self.principal.lock();
+        p.masks_values(&self.model, cube.name())
+            || p.cell_level(&self.model, cube, coords).is_some_and(|l| !l.can_read())
+    }
 }
 
 /// The other databases a query run in `own` by `identity` reads

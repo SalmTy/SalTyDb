@@ -54,6 +54,11 @@ pub trait MemberFilter: Send + Sync {
     fn cube_readable(&self, _cube: &Cube) -> bool {
         true
     }
+    /// Whether the user may read `dimension` at all: asked for one an
+    /// expression names, which need not be of the query's cube.
+    fn dimension_readable(&self, _dimension: &str) -> bool {
+        true
+    }
     /// Whether cells of `cube` may be hidden from the user (cell security).
     fn hides_cells(&self, _cube: &Cube) -> bool {
         false

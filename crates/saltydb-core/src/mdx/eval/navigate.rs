@@ -15,7 +15,12 @@ impl<'a> Evaluator<'a> {
         ctx: &[Mem],
     ) -> Result<Vec<Tuple>> {
         let mut keyed = Vec::new();
+        // (Of the children the user may read: one hidden, ranked and then
+        // left out, told how its value compares with the others'.)
         for c in self.children(m) {
+            if self.secured && self.hidden(c) {
+                continue;
+            }
             let t = vec![c];
             let cc = self.apply_tuple(ctx, &t);
             let v = match expr {
@@ -147,6 +152,11 @@ impl<'a> Evaluator<'a> {
             MId::Element(e) => self.h(m.h).member_tables().parent(e).map(|p| Mem::el(m.h, p)),
             MId::Calc(c) => self.calcs[c as usize].parent,
         }
+    }
+
+    /// A member's parent as the user may know of it.
+    pub(super) fn seen_parent(&self, m: Mem) -> Option<Mem> {
+        self.parent(m).filter(|p| !self.secured || self.visible(*p))
     }
 
     pub(super) fn siblings(&self, m: Mem) -> Vec<Mem> {
@@ -386,7 +396,8 @@ impl<'a> Evaluator<'a> {
                 let i = *of.entry((prefix.clone(), m.id)).or_insert(next);
                 if i == next {
                     steps.push(Step { value: V::Empty, place: self.natural_place(m) });
-                    if !own {
+                    // (An ancestor hidden from the user has no value.)
+                    if !own && !(self.secured && self.hidden(m)) {
                         let mut tuple = prefix.clone();
                         tuple.push(Mem { via: NO_VIA, ..m });
                         asked.push((i, tuple));

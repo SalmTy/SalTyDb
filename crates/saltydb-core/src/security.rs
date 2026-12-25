@@ -1450,6 +1450,11 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
         self.principal.cube_level(self.model, cube.name()).can_read()
     }
 
+    fn dimension_readable(&self, dimension: &str) -> bool {
+        self.on_its_thread_when_asked();
+        self.principal.dimension_level(self.model, dimension).can_read()
+    }
+
     fn cube_masked(&self, cube: &Cube) -> bool {
         self.on_its_thread_when_asked();
         self.principal.masks_values(self.model, cube.name())

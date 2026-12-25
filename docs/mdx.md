@@ -341,6 +341,8 @@ sets the format of the cells it calculates.
   read for its value gives the cell without it (as for the member before a level's first),
   a slicer at it is an error, and a dimension the query leaves out stands at the first of its
   members the user may read.
+  A dimension the user may not read that is not of the query's cube fails the query where it is
+  named (`400`, code 65).
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,
   `ObjectSecurityNoReadRights`), and a cell that cell security hides is empty there, by the
@@ -413,7 +415,7 @@ FROM [Sales]
 * The tuple is resolved in the other database: its dimensions, hierarchies, members, subsets.
 * A dimension the tuple leaves out takes the query's current member of the dimension of the
   same name, when the other database's dimension has a member of that name in a hierarchy of the
-  same name. Otherwise it takes its default member there. Above, each period's rate is read at
+  same name (one the caller may read there). Otherwise it takes its default member there. Above, each period's rate is read at
   the same period of `Finance`'s `Period` dimension.
 * `CurrentMember` and the other functions inside the tuple work on the other database's
   hierarchies, starting from those current members.
@@ -429,8 +431,8 @@ there hides reads as empty.
 
 The query and the write-back run as the caller's user in the target database, with that
 database's groups and security cubes:
-* a user missing from the target's `}Clients` gets `400`, code `65`, as for a cube without
-  `READ`;
+* a user missing from the target's `}Clients`, or disabled there, gets `400`, code `65`, as for a
+  cube without `READ`;
 * cube, element and cell security of the target apply to the cellset, and `tm1.UpdateCells`
   needs `WRITE` there (code `144` otherwise);
 * a database without security (`Mode: None`) cannot query one with security; a target without

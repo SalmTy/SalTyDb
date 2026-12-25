@@ -1189,7 +1189,10 @@ pub fn identity_in(
     if !security.trust_users_of.iter().any(|d| d.eq_ignore_ascii_case(caller_database)) {
         return None;
     }
-    Principal::for_user(&target.model(), &caller.user).map(|p| Identity::from_principal(&p))
+    // (Disabled there, they do not sign in there: nor by this road.)
+    let model = target.model();
+    let p = Principal::for_user(&model, &caller.user)?;
+    model.user(&p.user).is_none_or(|u| u.enabled).then(|| Identity::from_principal(&p))
 }
 
 /// Failed Basic logins in a row, by (database, user).

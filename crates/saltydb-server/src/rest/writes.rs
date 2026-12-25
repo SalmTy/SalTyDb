@@ -1318,6 +1318,9 @@ impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
     fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
         self.own.cube_readable(cube)
     }
+    fn dimension_readable(&self, dimension: &str) -> bool {
+        self.own.dimension_readable(dimension)
+    }
     fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
         self.own.cube_masked(cube)
     }

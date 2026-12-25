@@ -710,6 +710,19 @@ impl Node {
                 });
             }
         }
+        // Nor from a member of it, on to the others.
+        let of = match self {
+            Node::Level(d, ..) | Node::Element(d, ..) => Some(d),
+            Node::Member(m, _) => Some(&m.dimension),
+            _ => None,
+        };
+        if of.is_some_and(|d| !who.dimension_level(model, d.name()).can_read()) {
+            match p.as_str() {
+                "members" | "children" | "components" | "parents" | "edges" => return Some(Nav::Many(Vec::new())),
+                "parent" => return Some(Nav::Null("Member")),
+                _ => {}
+            }
+        }
         Some(match (self, p.as_str()) {
             (Node::Dimension(d), "hierarchies") => {
                 Nav::Many(d.hierarchies().map(|h| Node::Hierarchy(d.clone(), h.name().to_string())).collect())
@@ -732,7 +745,7 @@ impl Node {
                     .or_else(|| hh.roots().find(|e| readable(d, *e)))
                     .or_else(|| hh.members().find(|e| readable(d, *e)));
                 match e {
-                    Some(e) => Nav::One(Node::Member(Box::new(plain_member(d, h, e)), None)),
+                    Some(e) => Nav::One(Node::Member(Box::new(plain_member(model, d, h, e)), None)),
                     None => Nav::Null("Member"),
                 }
             }
@@ -766,9 +779,11 @@ impl Node {
                         .into_iter()
                         .filter(|(e, _)| readable(d, *e))
                         .map(|(e, p)| {
-                            let mut m = plain_member_with(d, h, e, &mut weights);
+                            let mut m = plain_member_with(model, d, h, e, &mut weights);
                             // (Under a parent other than the one it is first met under.)
-                            if let Some(p) = p.filter(|p| firsts.parent(e) != Some(*p)) {
+                            // (A parent the reader may not know of is not
+                            // named.)
+                            if let Some(p) = p.filter(|p| firsts.parent(e) != Some(*p) && readable(d, *p)) {
                                 m.unique_name = format!(
                                     "[{}].[{}].[{}^{}]",
                                     d.name(),
@@ -792,7 +807,7 @@ impl Node {
                 Nav::Many(
                     hh.members()
                         .filter(|e| depths.get(*e as usize) == Some(n) && readable(d, *e))
-                        .map(|e| Node::Member(Box::new(plain_member_with(d, h, e, &mut weights)), None))
+                        .map(|e| Node::Member(Box::new(plain_member_with(model, d, h, e, &mut weights)), None))
                         .collect(),
                 )
             }
@@ -1025,7 +1040,9 @@ impl Node {
                     .and_then(|e| named.or_else(|| hh.parents(e).first().copied()))
                     .filter(|p| readable(&m.dimension, *p));
                 match parent {
-                    Some(p) => Nav::One(Node::Member(Box::new(plain_member(&m.dimension, &m.hierarchy, p)), None)),
+                    Some(p) => {
+                        Nav::One(Node::Member(Box::new(plain_member(model, &m.dimension, &m.hierarchy, p)), None))
+                    }
                     None => Nav::Null("Member"),
                 }
             }
@@ -1038,7 +1055,7 @@ impl Node {
                         .filter(|(c, _)| readable(&m.dimension, *c))
                         .map(|(c, _)| {
                             Node::Member(
-                                Box::new(plain_member_with(&m.dimension, &m.hierarchy, *c, &mut weights)),
+                                Box::new(plain_member_with(model, &m.dimension, &m.hierarchy, *c, &mut weights)),
                                 None,
                             )
                         })
@@ -1053,7 +1070,7 @@ impl Node {
     /// Finds an entity in a navigation collection by key.
     pub(super) fn nav_key(&self, model: &Model, prop: &str, k: &Key) -> R<Node> {
         let p = prop.to_ascii_lowercase();
-        if let Node::Dimension(d) | Node::Hierarchy(d, _) = self {
+        if let Node::Dimension(d) | Node::Hierarchy(d, _) | Node::Level(d, ..) | Node::Element(d, ..) = self {
             if !principal().dimension_level(model, d.name()).can_read() {
                 return Err(Error::not_found("Dimension", d.name().to_string()).into());
             }
@@ -1153,8 +1170,8 @@ fn tuple_member(axis: &Arc<AxisResult>, tuple: usize, member: usize) -> Node {
 }
 
 /// A member of a hierarchy outside any axis (no display info).
-pub(crate) fn plain_member(d: &Arc<Dimension>, h: &str, e: ElementId) -> AxisMember {
-    plain_member_with(d, h, e, &mut std::collections::HashMap::new())
+pub(crate) fn plain_member(model: &Model, d: &Arc<Dimension>, h: &str, e: ElementId) -> AxisMember {
+    plain_member_with(model, d, h, e, &mut std::collections::HashMap::new())
 }
 
 /// [`plain_member`] for many members: each parent's children are indexed
@@ -1164,6 +1181,7 @@ pub(crate) fn plain_member(d: &Arc<Dimension>, h: &str, e: ElementId) -> AxisMem
 const MEMBER_OCCURRENCES: u64 = 1 << 20;
 
 fn plain_member_with(
+    model: &Model,
     d: &Arc<Dimension>,
     h: &str,
     e: ElementId,
@@ -1192,7 +1210,11 @@ fn plain_member_with(
         hierarchy: hh.name().into(),
         element: Some(e),
         name: d.element_name(e).into(),
-        unique_name: Evaluator::unique_name_of(d, hh, e).into(),
+        unique_name: {
+            let who = principal();
+            let seen = |e: ElementId| who.element_allows(model, d.name(), e, saltydb_core::security::Level::Read);
+            Evaluator::unique_name_of(d, hh, e, &seen).into()
+        },
         ordinal: hh.member_tables().ordinal(e) as i64,
         weight,
         attributes_only: None,

@@ -1292,7 +1292,9 @@ impl<'a> Evaluator<'a> {
         let (name, unique_name): (Arc<str>, Arc<str>) = match m.id {
             MId::Element(e) if m.via == NO_VIA => {
                 text.clear();
-                Self::push_unique_name_of(text, path, &hi.dim, h, e, None);
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
+                let seen = self.secured.then_some(&seen as names::Seen);
+                Self::push_unique_name_of(text, path, &hi.dim, h, e, None, seen);
                 (hi.dim.element_name(e).into(), text.as_str().into())
             }
             _ => (self.member_name(m).into(), self.unique_name(m).into()),
