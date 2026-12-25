@@ -150,6 +150,12 @@ impl Database {
         }
         self.notify_catalog();
         self.checkpoint()?;
+        // (As where an entry records one: a node that was brought up to date
+        // with an image held none of the shards placed on it in what it had
+        // missed, and refused the nodes added in it, until it was restarted.)
+        if let (Some(m), Some(r)) = (self.model().cluster.clone(), self.remote.read().clone()) {
+            r.membership_applied(self.name(), &m);
+        }
         Ok(())
     }
 

@@ -1438,6 +1438,60 @@ fn a_dead_node_is_removed_after_an_adding_that_failed_halfway() {
     }
 }
 
+/// A node that gets the catalog as a snapshot takes up the cluster's nodes
+/// in it, as it does from the log: it holds the shards placed on it in what
+/// it missed, and counts the node removed meanwhile no more. (It did so with
+/// its next start only: it refused the shards, and the removal, asked for
+/// again now that it was back, failed until then.)
+#[test]
+fn a_node_takes_up_the_members_in_a_snapshot_of_the_catalog() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.snapshot_every = 5;
+    let mut nodes = three_and_a_fourth(&mut cl, dir.path());
+    wait_until("the fourth on every node", || {
+        nodes.iter().all(|n| n.registry.cluster().unwrap().membership().nodes.len() == 4)
+    });
+    let missing = |n: &Node| {
+        let m = n.registry.cluster().unwrap().membership();
+        (0..m.shards.len() as u32).filter(|s| !n.db().holds_shard(*s)).collect::<Vec<_>>()
+    };
+    // The node that d took a shard over from is down as d is removed, and
+    // is to have the shard back.
+    let m = nodes[0].registry.cluster().unwrap().membership();
+    let at = (1..3).rev().find(|i| m.shards_of(*i as u64 + 1).len() < m.shards.len()).expect("d took a shard over");
+    nodes.remove(at).stop();
+    let nobody = |n: &Node| n.registry.cluster().unwrap().membership().id_of("d").is_none();
+    half_removed(&nodes);
+    for i in 0..12 {
+        nodes[0].ok_again("POST", "/Dimensions", dim(&format!("D{i}"), &["x"]));
+    }
+    // (The entry of the removal is in no log any more.)
+    let removed = nodes[0].db().visible_catalog() - 12;
+    let purged = |n: &Node| -> Option<u64> {
+        let report = reports(std::slice::from_ref(n));
+        let catalog = report.lines().find(|l| l.contains("/catalog:"))?;
+        catalog.split_once(" purged ")?.1.split_once("index: ")?.1.split_once(' ')?.0.parse().ok()
+    };
+    let mut more = 0;
+    wait_until("the catalog's log purged", || {
+        more += 1;
+        nodes[0].ok_again("POST", "/Dimensions", dim(&format!("More{more}"), &["x"]));
+        nodes.iter().all(|n| purged(n).is_some_and(|at| at > removed))
+    });
+    let back = cl.start(at, dir.path());
+    wait_until("the catalog on the node that is back", || back.db().model().dimension("D11").is_ok());
+    wait_until("the members in it", || nobody(&back));
+    assert_eq!(missing(&back), Vec::<u32>::new(), "shards not held");
+    let (s, body) = back.call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
+    assert_eq!(s, 204, "{body}\n{}\n{}", reports(&nodes), reports(std::slice::from_ref(&back)));
+    back.stop();
+    for n in nodes {
+        n.stop();
+    }
+}
+
 /// A node removed through one node while another node adds one stays
 /// removed, and the node added is added. (The change was worked out from
 /// the members as they were before a wait of up to 15 seconds and written
