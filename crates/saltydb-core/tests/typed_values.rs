@@ -494,6 +494,40 @@ fn a_built_in_property_wins_over_an_attribute_of_its_name() {
     }
 }
 
+/// The second argument of `Properties` is the word `TYPED`, in any case,
+/// and nothing else: a syntax error.
+#[test]
+fn properties_takes_no_second_argument_but_typed() {
+    let db = build();
+    for word in ["TYPED", "typed", "Typed"] {
+        for args in [format!("\"Few\", {word}"), format!("\"Few\",{word}"), format!("'Few' , {word} ")] {
+            assert_eq!(db.value(&format!("[P].[P].[a].Properties({args}) + 1")), "11", "{args}");
+        }
+    }
+    for args in ["\"Few\"", "\"F\" + \"ew\""] {
+        assert_eq!(db.value(&format!("[P].[P].[a].PROPERTIES({args})")), "'10.000000'", "{args}");
+    }
+    for args in [
+        "",
+        "\"Few\",",
+        "\"Few\", \"TYPED\"",
+        "\"Few\", 'TYPED'",
+        "\"Few\", [TYPED]",
+        "\"Few\", (TYPED)",
+        "\"Few\", TYPED.[x]",
+        "\"Few\", TEXT",
+        "\"Few\", 1",
+        "\"Few\", NULL",
+        "\"Few\", [P].[P]",
+        "\"Few\", TYPED, TYPED",
+    ] {
+        let e = format!("[P].[P].[a].Properties({args})");
+        assert!(saltydb_core::mdx::parser::parse_expression(&e).is_err(), "{e}");
+        let q = format!("WITH MEMBER [M].[M].[x] AS {e} SELECT {{[M].[M].[x]}} ON 0 FROM [C]");
+        assert!(saltydb_core::mdx::parse_query(&q).is_err(), "{q}");
+    }
+}
+
 /// A sort of many texts and numbers together has one order: the texts, then
 /// the numbers. (Each two were compared as their kinds asked for, which is
 /// no order, and the sort could panic.)

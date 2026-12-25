@@ -240,11 +240,9 @@ impl<'a> Evaluator<'a> {
             ("properties", V::Member(Some(m))) => {
                 let p = arg(0).ok_or_else(|| err("Properties() expects a name"))?;
                 let p = Self::text(&self.eval_scalar(p, ctx)?);
-                let typed = match arg(1) {
-                    Some(a) => Self::flag(&self.eval(a, ctx, None)?).as_deref() == Some("TYPED"),
-                    None => false,
-                };
-                if typed {
+                // (A second argument is the word TYPED: the parser takes no
+                // other.)
+                if arg(1).is_some() {
                     self.typed_property(m, &p)?
                 } else {
                     self.property(m, &p)?

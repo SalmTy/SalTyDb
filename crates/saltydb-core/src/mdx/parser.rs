@@ -757,6 +757,23 @@ impl<'a> P<'a> {
         Ok(args)
     }
 
+    /// The arguments of `Properties`: a name, and after it the word `TYPED`
+    /// or nothing. (Any other second argument was passed over, and with it
+    /// what it was meant to say.)
+    fn property_args(&mut self) -> Result<Vec<Expr>> {
+        self.expect_sym("(")?;
+        let mut args = vec![self.expr()?];
+        if self.eat_sym(",") {
+            if !self.is_word("TYPED") {
+                return Err(syntax(format!("expected TYPED at {}", self.pos())));
+            }
+            args.push(Expr::Id(Self::parts_of(self.id_part()?)));
+        }
+        self.expect_sym(")")?;
+        args.shrink_to_fit();
+        Ok(args)
+    }
+
     fn postfix(&mut self) -> Result<Expr> {
         let mut e = self.primary()?;
         while self.is_sym(".") {
@@ -774,7 +791,8 @@ impl<'a> P<'a> {
             }
             let part = self.id_part()?;
             if self.is_sym("(") {
-                let args = self.args()?;
+                let args =
+                    if part.name.eq_ignore_ascii_case("properties") { self.property_args()? } else { self.args()? };
                 self.deeper()?;
                 e = Expr::Method {
                     target: Box::new(e),

@@ -305,7 +305,8 @@ Order(set, [Entities].[Entities].CurrentMember.Properties('Order', TYPED), BASC)
 
 * Without `TYPED` the result is text: a string or alias attribute as it is, a numeric attribute
   with six decimals (`3.000000`), nothing (`''`) where the element has no value or the name is
-  unknown. With `TYPED` a numeric attribute is a number, or empty.
+  unknown. With `TYPED` a numeric attribute is a number, or empty. The second argument is the word
+  `TYPED` (in any case, without quotes) or left out: anything else is a syntax error, as in TM1.
 * An intrinsic property is read under its name also where the dimension has an attribute of the same
   name, in `.Properties` and as `[Dim].[Hier].[MEMBER_NAME]` (which needs the attribute: without one it
   names no member). The other way round, an attribute called `NAME`, `KEY`, `UNIQUE_NAME`,
