@@ -778,7 +778,10 @@ pub struct Evaluator<'a> {
     /// The dynamic subsets being worked out, outermost first, the same way.
     making_subsets: Vec<(u16, NameKey)>,
     /// The members made for members of several hierarchies (see `Meet`),
-    /// by their parts in the order of their hierarchies.
+    /// by their parts in the order they came: a hierarchy that is none of
+    /// theirs reads the last of them (see `current_member`), so that the
+    /// same members in another order are another meeting. (The one made
+    /// first stood for both, and a row's answer hung on the rows before it.)
     meets: HashMap<Vec<Mem>, Mem>,
     /// The default member at each position of the cube, once asked for:
     /// what a context holds where the query has put nothing.
@@ -1159,9 +1162,7 @@ impl<'a> Evaluator<'a> {
     /// The member that stands for `parts`, members of as many hierarchies.
     fn meeting(&mut self, parts: Vec<Mem>) -> Mem {
         let last = *parts.last().expect("a member at least");
-        let mut key = parts.clone();
-        key.sort_by_key(|x| x.h);
-        if let Some(made) = self.meets.get(&key) {
+        if let Some(made) = self.meets.get(&parts) {
             return *made;
         }
         let dim = self.hiers[last.h as usize].dim.clone();
@@ -1183,6 +1184,7 @@ impl<'a> Evaluator<'a> {
             .all(|(_, w)| *w == 1.0)
             .then(|| Arc::new(leaves.iter().map(|(l, _)| vec![Mem::el(h, *l)]).collect()));
         let name = parts.iter().map(|x| self.member_name(*x)).collect::<Vec<_>>().join(" & ");
+        let key = parts.clone();
         self.calcs.push(Calc {
             meet: Some(Arc::new(Meet { parts, leaves, set })),
             parent: None,

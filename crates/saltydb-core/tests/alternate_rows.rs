@@ -389,6 +389,24 @@ fn without_a_member_in_the_row_the_default_one_is_read_and_a_named_one_always() 
     }
 }
 
+/// Of a row with no member of the hierarchy named, the last of the others,
+/// in the order of that row, whatever rows were asked before it.
+#[test]
+fn the_last_of_a_rows_members_is_that_rows_own_whatever_came_before() {
+    let db = build();
+    // Oth is of neither row: S (3) is read at the first, b (9) at the other.
+    let first = "Count(Filter({([P].[P].[b],[P].[Alt].[S])}, [P].[Oth].[Num] = 3))";
+    let other = "Count(Filter({([P].[Alt].[S],[P].[P].[b])}, [P].[Oth].[Num] = 9))";
+    for both in [format!("{first} + {other}"), format!("{other} + {first}")] {
+        let set = format!("Filter({{[M].[M].[v]}}, {both} = 2)");
+        assert_eq!(db.alone(&set), "v", "{set}");
+        for cell_by_cell in [false, true] {
+            let q = format!("SELECT {{{set}}} ON 0 FROM [C]");
+            assert_eq!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "v", "{q}");
+        }
+    }
+}
+
 #[test]
 fn hidden_members_stay_hidden_at_rows_of_an_alternate_hierarchy() {
     let db = build();
