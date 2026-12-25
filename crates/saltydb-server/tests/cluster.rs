@@ -1367,6 +1367,30 @@ fn a_removal_that_failed_halfway_is_finished() {
     }
 }
 
+/// A node that was to be added and never answered (it had died) is removed
+/// again, and no group keeps it: neither as a voter nor as a node its leader
+/// goes on writing to. (The change of a group's voters alone left it there:
+/// only nodes that had a vote go with that.)
+#[test]
+fn a_node_that_was_never_there_leaves_no_trace_once_removed() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.peer_ports.push(free_port());
+    let nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North"]));
+    let counted = || reports(&nodes).contains("4: BasicNode");
+    let (s, body) = nodes[0].call("POST", "/saltydb.AddNode", Some(fourth(&cl)));
+    assert_eq!(s, 503, "{body}");
+    assert!(counted(), "no group ever had the node: nothing is tested\n{}", reports(&nodes));
+    let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
+    assert_eq!(s, 204, "{body}\n{}", reports(&nodes));
+    wait_for("every member to have let go of the node", || if counted() { Err(reports(&nodes)) } else { Ok(()) });
+    for n in nodes {
+        n.stop();
+    }
+}
+
 /// A node that holds the only copy of a shard is removed through a node that
 /// never asked for that shard's cells: the shard's leader, which is none of
 /// the nodes the shard is placed on now, is looked for among the others.
