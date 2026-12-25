@@ -121,11 +121,15 @@ quotes, case and spaces do not count, and it may follow the `!` on the next line
   digits, dots and underscores.
 * It may hold what is an operator elsewhere, or `]`, where the cube has a dimension of exactly that
   name: `!Cost-Center`, `!R&D`. The longest name counts: in a cube of `R` and `R&D`, `!R&D` is the
-  second, and `!R & 1 = 1` is `!R` and a condition.
-* In quotes any name can be written: `!'Cost (old)'`. One with `,`, `;`, `)` or `@` in it has to be.
+  second, and `!R & 1 = 1` is `!R` and a condition. Such a name has to be all there is up to the next
+  `,`, `;`, `)`, `(`, `|`, `@`, `:` or quote: where another operator follows it, write it in quotes
+  (`'North' @= !'Cost-Center' & ISLEAF = 1`), or `!Cost-Center` is read as `!Cost` less something,
+  which does not compile.
+* In quotes any name can be written: `!'Cost (old)'`. One with `,`, `;`, `(`, `)`, `|` or `@` in it has to be.
 * `!Dim:Hierarchy` is the element's name where the element is in that hierarchy, and no text where it
-  is not (or the dimension has no such hierarchy). A hierarchy with an operator in its name is
-  written in quotes with its dimension: `!'Region:By-Size'`.
+  is not (or the dimension has no such hierarchy). The hierarchy's name ends at the first operator (the words
+  `AND` and `OR` too), bracket or comment (`#`). One that holds any of these is written in quotes
+  with its dimension: `!'Region:By-Size'`, `!'Region:North and South'`.
 * A name that is no dimension of the cube does not compile.
 
 TM1 compatibility details (checked against the reference server):

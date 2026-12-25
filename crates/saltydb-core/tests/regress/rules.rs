@@ -1344,6 +1344,7 @@ fn placeholders_name_any_dimension() {
         ("!R & D | !R", "yx"),
         ("!Unit-Kind | !k}{", "yx"),
         ("!'Unit-Kind' | !'}Zone'", "yx"),
+        ("IF('y' @= !'Unit-Kind' & ISLEAF = 1, 'leaf', 'no')", "leaf"),
         ("IF('x' @= !R & 'x' @= !}Zone, 'both', 'no')", "both"),
         ("IF(DIMIX('R&D', !R&D) = 2, 'second', 'no')", "second"),
     ] {
@@ -1355,6 +1356,8 @@ fn placeholders_name_any_dimension() {
         ("['s'] = S: 'x';\n['s'] = S: !}Zones;", "Dimension not found \"}Zones\""),
         ("['s'] = S: 'x';\n['s'] = S: !;", "Dimension not found \"\""),
         ("['s'] = S: 'x';\n['s'] = S: !'Unit Kind';", "Dimension not found \"Unit Kind\""),
+        // (A name with an operator in it, and one after it: in quotes only.)
+        ("['s'] = S: 'x';\n['s'] = S: IF('y' @= !Unit-Kind & ISLEAF = 1, 'leaf', 'no');", "unknown name 'Kind'"),
         ("['s'] = S: 'x';\n['s'] = S: !Zone:Alt;", "Dimension not found \"Zone\""),
     ] {
         let errors = saltydb_core::rules::check(rule, &m, m.cube("P").unwrap());
@@ -1384,6 +1387,14 @@ fn a_placeholder_of_a_hierarchy() {
     assert_eq!(read("!J : alt"), named(["", "L2", "", "", "X", "Y"]));
     assert_eq!(read("!'J:Alt'"), named(["", "L2", "", "", "X", "Y"]));
     assert_eq!(read("!J:Leaves"), named(["L1", "L2", "", "", "", ""]));
+    // A comment and an OR after it are read as they are elsewhere. (They
+    // were part of the hierarchy's name: there is none, so no text, and a
+    // condition false everywhere without an error.)
+    assert_eq!(read("!J:Alt # in the other\n"), named(["", "L2", "", "", "X", "Y"]));
+    for or in ["%", "OR"] {
+        let either = read(&format!("IF('X' @= !J:Alt {or} ISLEAF, 'y', 'n')"));
+        assert_eq!(either, named(["y", "y", "n", "n", "y", "n"]), "{or}");
+    }
     assert_eq!(read("!'J:Later-On'"), named([""; 6]));
     // (Without quotes the operator is one: the rules do not compile.)
     let m = db.model();

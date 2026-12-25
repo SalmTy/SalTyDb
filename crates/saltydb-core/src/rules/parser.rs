@@ -213,12 +213,25 @@ fn dimension_named(rest: &str, dims: &[String]) -> Option<usize> {
     // (Names have at most 255 bytes: room for spaces, and a long text is
     // not gone through again for every `!` in it.)
     const LONGEST: usize = 1024;
-    let end = match rest.bytes().take(LONGEST).position(|c| b",);|@('\":".contains(&c)) {
-        Some(end) => end,
-        None if rest.len() <= LONGEST => rest.len(),
-        None => return None,
+    let up_to = |ends: &[u8]| {
+        let end = rest.bytes().take(LONGEST).position(|c| ends.contains(&c));
+        let end = end.or((rest.len() <= LONGEST).then_some(rest.len()))?;
+        dims.iter().any(|d| crate::name::names_equal(d, &rest[..end])).then_some(end)
     };
-    dims.iter().any(|d| crate::name::names_equal(d, &rest[..end])).then_some(end)
+    // (Or up to an operator, for a name with a character that would end it
+    // where no dimension has it: `!Share% & 1 = 1`, `!P#1 & 1 = 1`; or to
+    // any, for one with the word of an operator: `!Costs and Sales % 1 = 1`.)
+    let ends: [&[u8]; 3] = [b",);|@('\":", b",);|@('\":]\r\n+-*/<>=&\\", BANG_END];
+    ends.into_iter().find_map(up_to)
+}
+
+/// Whether the word `AND` or `OR`, the operator, stands at `i`.
+fn operator_word(b: &[u8], i: usize) -> bool {
+    let word = |w: &[u8]| {
+        b.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
+            && !b.get(i + w.len()).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | 0x80..))
+    };
+    i > 0 && b[i - 1].is_ascii_whitespace() && (word(b"AND") || word(b"OR"))
 }
 
 /// The tokens of a rules text of a cube with these dimensions (none given:
@@ -291,11 +304,18 @@ fn lex(src: &str, dims: &[String]) -> std::result::Result<Vec<(usize, Tok)>, Rul
                 i += len;
             }
             // Dimension names may contain spaces (`!Company Code`) and start
-            // with a brace (`!}Groups`): read up to the next delimiter or
-            // operator. (Nothing but a `!` starts with one, so a brace ends
-            // no name of a rule. The feeders are only looked over: there it
-            // does, as before, and what follows it is read by itself.)
-            while i < b.len() && !BANG_END.contains(&b[i]) && !(out.feeders && b[i] == b'}') {
+            // with a brace (`!}Groups`): read up to the next delimiter,
+            // operator or comment, and a hierarchy's after it the same.
+            // (One read into a hierarchy's name would be an error nowhere:
+            // no such hierarchy, so no text at any element. Nothing but a
+            // `!` starts with a brace, so one ends no name of a rule. The
+            // feeders are only looked over: there it does, as before, and
+            // what follows it is read by itself.)
+            while i < b.len()
+                && !BANG_END.contains(&b[i])
+                && !(i > start && operator_word(b, i))
+                && !(out.feeders && b[i] == b'}')
+            {
                 i += 1;
             }
             let name = src[start..i].split_whitespace().collect::<Vec<_>>().join(" ");
@@ -694,7 +714,8 @@ impl P {
 
 /// Bytes that end an unquoted `!Dimension` name that is not one of the
 /// cube's dimensions as written (see `dimension_named`).
-const BANG_END: &[u8] = b",)];\r\n+-*/<>=&|@'\"\\";
+/// (So does the word `AND` or `OR`, see `operator_word`.)
+const BANG_END: &[u8] = b",)];\r\n+-*/<>=&|@'\"\\#%^~!([";
 
 /// Parses a rule file by itself, the cube's dimensions not known: a
 /// `!name` ends at the first operator.
@@ -975,6 +996,45 @@ mod tests {
         assert!(!same_calculation("['s'] = S: !A-1#x\n;", "['s'] = S: !A-1#y\n;", &dims));
         assert!(same_calculation("['s'] = S: !A-1#x;", "['s'] = S:  !A-1#x ; # more", &dims));
         assert!(declares_undefvals("UNDEFVALS; ['s'] = S: !A-$;", &dims));
+    }
+
+    /// A comment or an operator after a name without quotes is no part of
+    /// it, nor of the hierarchy's: one read into that is of no hierarchy,
+    /// which is no text everywhere and no error.
+    #[test]
+    fn a_placeholder_ends_at_a_comment_and_every_operator() {
+        let dims = &["A", "P#1", "Share%", "Costs and Sales"][..];
+        for (written, names) in [
+            ("IF(!A:Alt # it's (one), of\n @= 'x', 'a', 'b')", &["A:Alt"][..]),
+            ("!A # the element\n | 'x'", &["A"]),
+            ("IF('x' @= !A:Alt % ISLEAF, 'a', 'b')", &["A:Alt"]),
+            ("IF('x' @= !A % ISLEAF, 'a', 'b')", &["A"]),
+            ("IF('x' @= !A:Alt OR ISLEAF, 'a', 'b')", &["A:Alt"]),
+            ("IF('x' @= !A:My Alt and(ISLEAF), 'a', 'b')", &["A:My Alt"]),
+            ("IF('x' @= !A or ISLEAF, 'a', 'b')", &["A"]),
+            // (Only the words by themselves.)
+            ("!A:Andes Order or_1 for|!A:And", &["A:Andes Order or_1 for", "A:And"]),
+            ("!'A:Costs and Sales'", &["A:Costs and Sales"]),
+            // One of the cube's dimensions is read whole.
+            ("IF('x' @= !P#1 & 1 = 1, 'a', 'b')", &["P#1"]),
+            ("IF('x' @= !Costs and Sales % ISLEAF, 'a', 'b')", &["Costs and Sales"]),
+            ("IF('x' @= !Share% & ISLEAF, 'a', 'b')", &["Share%"]),
+            ("IF('x' @= !Costs and Sales & ISLEAF, 'a', 'b')", &["Costs and Sales"]),
+            ("!Costs and Sales:Alt|!P#1:Alt", &["Costs and Sales:Alt", "P#1:Alt"]),
+        ] {
+            assert_eq!(
+                placeholders(written, dims).map_err(|e| e.message),
+                Ok(names.iter().map(|n| n.to_string()).collect()),
+                "{written:?}"
+            );
+        }
+        for loud in ["!A:Alt ^ 2 ^", "!A:Alt ~ 'x'", "!A:Alt !A", "!A:Alt ['b']", "(!A:Alt (old))", "!A:Alt#1, 'x'"] {
+            assert!(placeholders(loud, dims).is_err(), "{loud}");
+        }
+        // The operators are the ones they are elsewhere.
+        let one = |text: &str| parse(&format!("['s'] = S: IF('x' @= {text}, 'a', 'b');")).unwrap().remove(0).expr;
+        assert_eq!(one("!A:Alt % ISLEAF"), one("(!A:Alt) % ISLEAF"));
+        assert_eq!(one("!A:Alt AND ISLEAF"), one("(!A:Alt) & ISLEAF"));
     }
 
     /// The feeders are looked over as they were: a brace ends a name there.
