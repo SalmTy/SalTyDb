@@ -370,3 +370,32 @@ fn a_session_acting_as_another_ends_with_who_acts() {
         }
     }
 }
+
+/// The cube of memberships deleted, made again and written as often as the
+/// first: a session open meanwhile has the groups the new one gives.
+#[test]
+fn a_session_has_the_groups_of_a_memberships_cube_made_again() {
+    let s = model();
+    s.user(D, "a", &["ADMIN"]);
+    let cookie = s.sign_in(D, "a", "pw");
+    let cube = saltydb_core::security::CLIENT_GROUPS;
+    let version = || s.registry.get(D).unwrap().model().cube(cube).unwrap().data_version();
+    let make = |name: &str| s.raw(D, &[("Cookie", &cookie)], "POST", "Groups", &json!({ "Name": name })).0;
+    assert_eq!(make("Before"), 201);
+    // (Seen with the group just made: nothing but the cube changes after.)
+    assert_eq!(who(&s, D, &[("Cookie", &cookie)]).0, 200);
+    let administrator = s.cookie(D, "admin");
+    let before = version();
+    let by_admin = |method: &str, path: &str, body: Value| {
+        let (st, v) = s.raw(D, &[("Cookie", &administrator)], method, path, &body);
+        assert!(st < 300, "{method} {path}: {st} {v}");
+    };
+    by_admin("DELETE", &format!("Cubes('{}')", esc(cube)), Value::Null);
+    s.cube(D, cube, &["}Clients", "}Groups"]);
+    assert!(version() < before);
+    for value in ["G", ""].iter().cycle().take_while(|_| version() < before) {
+        s.put(D, cube, &["u", "G"], json!(value));
+    }
+    assert_eq!(version(), before, "as many writes as the first cube had");
+    assert!(make("After") >= 400, "still in ADMIN by the cube deleted");
+}

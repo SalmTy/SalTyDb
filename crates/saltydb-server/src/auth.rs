@@ -190,33 +190,25 @@ fn may_be_let_in(model: &saltydb_core::Model, user: &str) -> bool {
     known && model.user(user).is_none_or(|u| u.enabled)
 }
 
-/// What a user's groups are read from, as it was when they were read: the
-/// version of the memberships, and the dimensions of users and of groups
-/// (by their addresses, held so that they stay their own).
-#[derive(Clone)]
+/// What a user's groups are read from, as it was when they were read: which
+/// cube the memberships are and its version (a cube deleted and made again
+/// has the versions of its own beginning), and the versions of the
+/// dimensions of users and of groups (each the process's one of them).
+#[derive(Clone, PartialEq, Eq)]
 struct Stamp {
-    memberships: u64,
-    clients: Arc<saltydb_core::Dimension>,
-    groups: Option<Arc<saltydb_core::Dimension>>,
+    memberships: Option<(u64, u64)>,
+    clients: u64,
+    groups: Option<u64>,
 }
 
 impl Stamp {
-    fn of(model: &saltydb_core::Model, clients: &Arc<saltydb_core::Dimension>) -> Stamp {
+    fn of(model: &saltydb_core::Model, clients: &saltydb_core::Dimension) -> Stamp {
+        let memberships = model.cube(saltydb_core::security::CLIENT_GROUPS).ok();
         Stamp {
-            memberships: model.cube(saltydb_core::security::CLIENT_GROUPS).map_or(0, |c| c.data_version()),
-            clients: clients.clone(),
-            groups: model.dimension(saltydb_core::security::GROUPS).ok().cloned(),
+            memberships: memberships.map(|c| (c.instance(), c.data_version())),
+            clients: clients.version(),
+            groups: model.dimension(saltydb_core::security::GROUPS).ok().map(|d| d.version()),
         }
-    }
-
-    fn same(&self, other: &Stamp) -> bool {
-        self.memberships == other.memberships
-            && Arc::ptr_eq(&self.clients, &other.clients)
-            && match (&self.groups, &other.groups) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
     }
 }
 
@@ -399,7 +391,7 @@ impl Sessions {
                 open.map.remove(&sid);
                 return None;
             }
-            if open.read_at.get(&sid).is_some_and(|read| read.same(&stamp)) {
+            if open.read_at.get(&sid).is_some_and(|read| *read == stamp) {
                 return Some(current);
             }
             (current.user, open.proofs.get(&sid).cloned())
@@ -2150,7 +2142,7 @@ mod tests {
         let stamp = Stamp::of(&model, clients);
         {
             let open = s.open.lock();
-            if open.read_at.get(&sid).is_some_and(|read| read.same(&stamp)) {
+            if open.read_at.get(&sid).is_some_and(|read| *read == stamp) {
                 return Some(identity);
             }
         }
