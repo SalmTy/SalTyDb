@@ -658,6 +658,9 @@ struct HInfo {
     /// Context slot (after the cube positions) for hierarchies outside the
     /// cube, so `CurrentMember` works for them too.
     slot: Option<usize>,
+    /// The first hierarchy of the same dimension the query has met: the
+    /// same for all the hierarchies of a dimension, and for them alone.
+    first: u16,
 }
 
 /// Members of several hierarchies of one dimension in one cell: the cell
@@ -1001,8 +1004,14 @@ impl<'a> Evaluator<'a> {
         } else {
             None
         };
-        self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, slot });
+        let first = self.hiers.iter().position(|h| names_equal(h.dim.name(), dim.name())).unwrap_or(self.hiers.len());
+        self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, slot, first: first as u16 });
         (self.hiers.len() - 1) as u16
+    }
+
+    /// Whether two hierarchies are of one dimension.
+    fn same_dimension(&self, a: u16, b: u16) -> bool {
+        self.hiers[a as usize].first == self.hiers[b as usize].first
     }
 
     fn h(&self, h: u16) -> &Hierarchy {

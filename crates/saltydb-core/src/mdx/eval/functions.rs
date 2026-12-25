@@ -1263,24 +1263,19 @@ impl<'a> Evaluator<'a> {
                     self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
                 }
                 // A condition on one hierarchy's current member alone (or on
-                // none) is asked once per member of it. (A filter of 100
-                // sides by 3,000 items on the side's region asked 300,000
-                // times: 0.41 s.)
+                // none) is asked once per member that may be it: the one the
+                // tuple has of the dimension, whichever hierarchy it is of
+                // (see `current_member`), and every time for a tuple that
+                // has several. (A filter of 100 sides by 3,000 items on the
+                // side's region asked 300,000 times: 0.41 s.)
                 let by: Option<Option<u16>> = match &cond {
                     _ if self.opts.cell_by_cell => None,
                     None => None,
                     Some(None) => Some(None),
-                    Some(Some(parts)) => {
-                        let current = Expr::Method {
-                            target: Box::new(Expr::Id(parts.clone())),
-                            name: "CurrentMember".into(),
-                            args: None,
-                        };
-                        match self.eval(&current, ctx, None) {
-                            Ok(V::Member(Some(m))) => Some(Some(m.h)),
-                            _ => None,
-                        }
-                    }
+                    Some(Some(parts)) => match self.eval(&Expr::Id(parts.clone()), ctx, None) {
+                        Ok(V::Hier(h)) => Some(Some(h)),
+                        _ => None,
+                    },
                 };
                 let mut asked: HashMap<Option<Mem>, bool> = HashMap::default();
                 // (While cells are noted nothing passes: the cells of the
@@ -1302,7 +1297,15 @@ impl<'a> Evaluator<'a> {
                             self.prefetch_for(&set[i..ahead], ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
                         }
                         let t = t.clone();
-                        let key = by.map(|h| h.and_then(|h| t.iter().find(|m| m.h == h).copied()));
+                        let key = match by {
+                            Some(Some(h)) => {
+                                let mut may_be = t.iter().filter(|m| self.same_dimension(m.h, h));
+                                let one = may_be.next().copied();
+                                may_be.next().is_none().then_some(one)
+                            }
+                            Some(None) => Some(None),
+                            None => None,
+                        };
                         let pass = match key.and_then(|k| asked.get(&k).copied()) {
                             Some(p) => p,
                             None => {
