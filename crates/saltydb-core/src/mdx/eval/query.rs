@@ -1286,22 +1286,16 @@ impl<'a> Evaluator<'a> {
         let table = match self.rank_tables.get(&key) {
             Some((_, table)) => table.clone(),
             None => {
+                let mut values = match by {
+                    Some(e) => self.rank_keys(&set, e, ctx)?,
+                    None => Vec::new(),
+                };
                 let mut places: HashMap<Tuple, (usize, f64)> =
                     HashMap::with_capacity_and_hasher(set.len(), Default::default());
-                let mut values = Vec::new();
                 for (i, x) in set.iter().enumerate() {
-                    let v = match by {
-                        Some(e) => {
-                            let c = self.apply_tuple(ctx, x);
-                            Self::num(&self.eval_scalar(e, &c)?)
-                        }
-                        None => 0.0,
-                    };
-                    places.entry(x.clone()).or_insert((i, v));
-                    if by.is_some() && !v.is_nan() {
-                        values.push(v);
-                    }
+                    places.entry(x.clone()).or_insert((i, values.get(i).copied().unwrap_or(0.0)));
                 }
+                values.retain(|v| !v.is_nan());
                 values.sort_by(|a, b| b.total_cmp(a));
                 let table = Arc::new(RankTable { places, values });
                 if self.collecting.is_some() {
@@ -1320,6 +1314,17 @@ impl<'a> Evaluator<'a> {
                 Some(_) => (table.values.partition_point(|v| v > own) + 1) as f64,
             },
         }))
+    }
+
+    /// What the tuples of a set are ranked by, the values of `e` at each:
+    /// numbers in the values' order (see `Keys::into_keys`).
+    pub(super) fn rank_keys(&mut self, set: &[Tuple], e: &Expr, ctx: &[Mem]) -> Result<Vec<f64>> {
+        let mut keys = Keys::with_capacity(set.len());
+        for t in set {
+            let c = self.apply_tuple(ctx, t);
+            keys.push(self.eval_scalar(e, &c)?);
+        }
+        Ok(keys.into_keys())
     }
 
     /// Reads, as one slice, the cells that evaluating `f` for every tuple of

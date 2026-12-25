@@ -26,7 +26,8 @@ pub(super) fn is_of_values(func: Func, args: usize) -> bool {
 pub(super) fn of_values(func: Func, vals: &[V]) -> V {
     match func {
         Func::Abs | Func::Int | Func::Fix | Func::Sqr | Func::Sgn => match &vals[0] {
-            V::Empty => V::Empty,
+            // (Of a text nothing, as of any arithmetic with one.)
+            V::Empty | V::Str(_) => V::Empty,
             v => {
                 let n = Evaluator::num(v);
                 V::Num(match func {
@@ -38,6 +39,7 @@ pub(super) fn of_values(func: Func, vals: &[V]) -> V {
                 })
             }
         },
+        Func::Round if matches!(vals[0], V::Str(_)) => V::Empty,
         Func::Round => {
             let n = Evaluator::num(&vals[0]);
             let d = vals.get(1).map_or(0, |d| Evaluator::num(d) as i32);
@@ -813,11 +815,17 @@ impl<'a> Evaluator<'a> {
                 need(3)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
                 let target = Self::num(&self.eval_scalar(&args[1], ctx)?);
-                let mut keyed = Vec::with_capacity(set.len());
-                for t in set {
-                    let c = self.apply_tuple(ctx, &t);
-                    keyed.push((Self::num(&self.eval_scalar(&args[2], &c)?), t));
+                // (Texts are in the order of texts, and add nothing to the
+                // total.)
+                let mut keys = Keys::with_capacity(set.len());
+                for t in &set {
+                    let c = self.apply_tuple(ctx, t);
+                    keys.push(self.eval_scalar(&args[2], &c)?);
                 }
+                let has_text = keys.has_text();
+                let amounts = keys.amounts().to_vec();
+                let mut keyed: Vec<(f64, f64, Tuple)> =
+                    keys.into_keys().into_iter().zip(amounts).zip(set).map(|((k, v), t)| (k, v, t)).collect();
                 let top = lname.starts_with("top");
                 if top {
                     keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -825,14 +833,16 @@ impl<'a> Evaluator<'a> {
                     keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
                 }
                 let goal = if lname.ends_with("percent") {
-                    keyed.iter().map(|(v, _)| *v).sum::<f64>() * target / 100.0
+                    keyed.iter().map(|(_, v, _)| *v).sum::<f64>() * target / 100.0
                 } else {
                     target
                 };
                 let mut out = Vec::new();
                 let mut running = 0.0;
-                for (v, t) in keyed {
-                    if (top && running >= goal) || (!top && running >= goal && !out.is_empty()) {
+                // (BOTTOM gives one tuple at the least, except among
+                // texts: a target of nothing is reached without any.)
+                for (_, v, t) in keyed {
+                    if running >= goal && (top || has_text || !out.is_empty()) {
                         break;
                     }
                     running += v;
@@ -1065,7 +1075,8 @@ impl<'a> Evaluator<'a> {
                         Some(e) => self.eval_scalar(e, &c)?,
                         None => self.cell(&c)?,
                     };
-                    if !matches!(y, V::Empty) && !matches!(x, V::Empty) {
+                    // (A text is no number: left out as an empty one is.)
+                    if [&y, &x].iter().all(|v| !matches!(v, V::Empty | V::Str(_))) {
                         pairs.push((Self::num(&y), Self::num(&x)));
                     }
                 }
@@ -1343,7 +1354,7 @@ impl<'a> Evaluator<'a> {
                     values.push(self.eval_scalar(&args[1], &c)?);
                 }
                 let cmp = |a: &V, b: &V| {
-                    let o = compare(a, b, false).unwrap_or(std::cmp::Ordering::Equal);
+                    let o = keys::sort_order(a, b);
                     if desc {
                         o.reverse()
                     } else {
@@ -1353,6 +1364,7 @@ impl<'a> Evaluator<'a> {
                 let places = if hierarchical {
                     self.order_hierarchically(&set, values, &key_expr, ctx, desc)?
                 } else {
+                    let values = keys::one_kind(values);
                     let mut places: Vec<u32> = (0..set.len() as u32).collect();
                     places.sort_by(|a, b| cmp(&values[*a as usize], &values[*b as usize]));
                     places
@@ -1392,20 +1404,11 @@ impl<'a> Evaluator<'a> {
                         Kept::Compute(key, set) => (key, SetRead::Shared(set)),
                         Kept::Not => (None, SetRead::Own(self.eval_set(&args[0], ctx, None)?)),
                     };
-                let value_expr = args.get(2).cloned();
-                self.prefetch_for(&set, ctx, |me, c| match &value_expr {
-                    Some(e) => me.eval_scalar(e, c).map(|_| ()),
-                    None => me.cell(c).map(|_| ()),
-                })?;
-                let mut values = Vec::with_capacity(set.len());
-                for t in set.iter() {
-                    let c = self.apply_tuple(ctx, t);
-                    let v = match args.get(2) {
-                        Some(e) => self.eval_scalar(e, &c)?,
-                        None => self.cell(&c)?,
-                    };
-                    values.push(Self::num(&v));
-                }
+                let value_expr = args[2].clone();
+                self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&value_expr, c).map(|_| ()))?;
+                // (Texts as `Order` puts them, not by the number written
+                // in them.)
+                let values = self.rank_keys(&set, &args[2], ctx)?;
                 // The tuples' places in order of their values, equal ones
                 // as they stand in the set. (The tuples were sorted, a
                 // copy of a set held elsewhere, and the result copied again
@@ -2109,7 +2112,9 @@ impl<'a> Evaluator<'a> {
                     // (An empty string is an empty cell: `Count(set,
                     // EXCLUDEEMPTY)` over a string measure counted every
                     // tuple.)
-                    let empty = if lname == "count" { Self::is_empty(&v) } else { matches!(v, V::Empty) };
+                    // (Text is no number, whatever is written in it: left
+                    // out, as on the reference server.)
+                    let empty = if lname == "count" { Self::is_empty(&v) } else { matches!(v, V::Empty | V::Str(_)) };
                     if !empty {
                         vals.push(Self::num(&v));
                     }
@@ -2158,8 +2163,11 @@ impl<'a> Evaluator<'a> {
                         Some(e) => self.eval_scalar(e, &c)?,
                         None => self.cell(&c)?,
                     };
-                    // (An empty cell counts as 0, as on the reference server.)
-                    vals.push(Self::num(&v));
+                    // (An empty cell counts as 0, as on the reference
+                    // server; a text is no number and is left out.)
+                    if !matches!(v, V::Str(_)) {
+                        vals.push(Self::num(&v));
+                    }
                 }
                 let n = vals.len() as f64;
                 let population = matches!(lname, "stdevp" | "stddevp" | "varp" | "variancep");
@@ -2218,19 +2226,9 @@ impl<'a> Evaluator<'a> {
                     None => V::Num(set.iter().position(|x| *x == t).map_or(0.0, |p| (p + 1) as f64)),
                     Some(e) => {
                         // Rank by value, descending; ties share a rank.
-                        if !set.contains(&t) {
-                            return Ok(V::Num(0.0));
-                        }
-                        let c = self.apply_tuple(ctx, &t);
-                        let own = Self::num(&self.eval_scalar(e, &c)?);
-                        let mut higher = 0;
-                        for x in set.iter() {
-                            let c = self.apply_tuple(ctx, x);
-                            if Self::num(&self.eval_scalar(e, &c)?) > own {
-                                higher += 1;
-                            }
-                        }
-                        V::Num((higher + 1) as f64)
+                        let Some(own) = set.iter().position(|x| *x == t) else { return Ok(V::Num(0.0)) };
+                        let keys = self.rank_keys(&set, e, ctx)?;
+                        V::Num((keys.iter().filter(|k| **k > keys[own]).count() + 1) as f64)
                     }
                 }
             }

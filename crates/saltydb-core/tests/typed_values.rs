@@ -1,0 +1,435 @@
+//! Values of a query by their type: a text is no number, whatever is
+//! written in it, wherever values are added up, ranked or compared, and an
+//! attribute's value has the type of its attribute in whichever form it is
+//! read. (The answers were asked of the reference server with the same
+//! model, or worked out by hand where a test says so.)
+
+use saltydb_core::config::SyncMode;
+use saltydb_core::dimension::AttributeKind;
+use saltydb_core::mdx::{AllowAll, MdxOptions};
+use saltydb_core::{CellValue, CellWrite, Database, DatabaseConfig, ElementSpec, ElementType, Op};
+use std::sync::Arc;
+
+struct Db {
+    db: Arc<Database>,
+    _dir: tempfile::TempDir,
+}
+
+fn add(dim: &str, name: &str, t: ElementType) -> Op {
+    Op::AddElement { dimension: dim.into(), hierarchy: String::new(), name: name.into(), element_type: t }
+}
+
+fn write(db: &Database, cube: &str, at: [&str; 2], v: impl Into<CellValue>) {
+    let model = db.model();
+    let coords = model.resolve(model.cube(cube).unwrap(), &[at[0].into(), at[1].into()]).unwrap();
+    db.execute(vec![Op::WriteCells { cube: cube.into(), cells: vec![CellWrite { coords, value: v.into() }] }]).unwrap();
+}
+
+const ATTRIBUTES: &str = "}ElementAttributes_P";
+/// The members of P, depth first.
+const MEMBERS: [&str; 13] = ["T", "X", "a", "b", "c", "d", "e", "Y", "f", "g", "h", "k", "l"];
+/// The attribute Num (d has none).
+const NUM: [(&str, f64); 12] = [
+    ("T", 5.0),
+    ("X", 30.0),
+    ("Y", -5.0),
+    ("a", 10.0),
+    ("b", 9.0),
+    ("c", 2.5),
+    ("e", -1.0),
+    ("f", 0.0),
+    ("g", 100.0),
+    ("h", 10.0),
+    ("k", 1234567.891),
+    ("l", 0.25),
+];
+/// The attribute Str (d has none).
+const STR: [(&str, &str); 12] = [
+    ("T", "5"),
+    ("X", "30"),
+    ("Y", "-5"),
+    ("a", "10"),
+    ("b", "9"),
+    ("c", "2.5"),
+    ("e", "-1"),
+    ("f", "0"),
+    ("g", "abc"),
+    ("h", "10.0"),
+    ("k", "1e1"),
+    ("l", "010"),
+];
+const ALI: [(&str, &str); 5] = [("T", "All"), ("a", "Alpha"), ("b", "Beta"), ("c", "99"), ("e", "10")];
+
+/// P (a to e under X, f to l under Y, both under T) with the attributes
+/// Num, Few (Num of a, b, c, e and g alone), Str and Ali; M (v, the text
+/// t); the cube C: v is 1, 2, 3 ... of the leaves, t their Str.
+fn build() -> Db {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("Typed", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = vec![Op::CreateDimension { name: "P".into() }, Op::CreateDimension { name: "M".into() }];
+    for m in MEMBERS {
+        let above = ["T", "X", "Y"].contains(&m);
+        ops.push(add("P", m, if above { ElementType::Consolidated } else { ElementType::Numeric }));
+    }
+    for m in &MEMBERS[1..] {
+        let parent = match *m {
+            "X" | "Y" => "T",
+            m if m < "f" => "X",
+            _ => "Y",
+        };
+        ops.push(Op::AddEdge {
+            dimension: "P".into(),
+            hierarchy: String::new(),
+            parent: parent.into(),
+            child: (*m).into(),
+            weight: 1.0,
+        });
+    }
+    ops.push(add("M", "v", ElementType::Numeric));
+    ops.push(add("M", "t", ElementType::String));
+    ops.push(Op::CreateCube { name: "C".into(), dimensions: vec!["P".into(), "M".into()] });
+    for (name, kind) in [
+        ("Num", AttributeKind::Numeric),
+        ("Few", AttributeKind::Numeric),
+        ("Str", AttributeKind::String),
+        ("Ali", AttributeKind::Alias),
+    ] {
+        ops.push(Op::AddAttribute { dimension: "P".into(), name: name.into(), kind });
+    }
+    db.execute(ops).unwrap();
+    for (e, n) in NUM {
+        write(&db, ATTRIBUTES, [e, "Num"], n);
+        if ["a", "b", "c", "e", "g"].contains(&e) {
+            write(&db, ATTRIBUTES, [e, "Few"], n);
+        }
+    }
+    for (e, s) in STR {
+        write(&db, ATTRIBUTES, [e, "Str"], s);
+    }
+    for (e, s) in ALI {
+        write(&db, ATTRIBUTES, [e, "Ali"], s);
+    }
+    let leaves = MEMBERS.iter().filter(|m| !["T", "X", "Y"].contains(m));
+    for (i, e) in leaves.enumerate() {
+        write(&db, "C", [e, "v"], (i + 1) as f64);
+        if let Some((_, s)) = STR.iter().find(|(m, _)| m == e) {
+            write(&db, "C", [e, "t"], *s);
+        }
+    }
+    Db { db, _dir: dir }
+}
+
+impl Db {
+    fn run(&self, q: &str, cell_by_cell: bool) -> Result<saltydb_core::mdx::CellsetResult, saltydb_core::Error> {
+        let query = saltydb_core::mdx::parse_query(q)?;
+        let opts = MdxOptions { cell_by_cell, ..Default::default() };
+        saltydb_core::mdx::execute(&self.db.model(), &query, opts, &AllowAll)
+    }
+
+    /// The cells of a query: by the paths that read in blocks and one by
+    /// one, which must agree.
+    fn cells(&self, q: &str) -> Vec<String> {
+        let of = |cell_by_cell| -> Vec<String> {
+            let r = self.run(q, cell_by_cell).unwrap_or_else(|e| panic!("{q}: {e}"));
+            r.cells
+                .iter()
+                .map(|c| match &c.value {
+                    _ if c.is_null => "null".to_string(),
+                    CellValue::Number(n) => format!("{n}"),
+                    CellValue::String(s) => format!("'{s}'"),
+                })
+                .collect()
+        };
+        let cells = of(false);
+        assert_eq!(cells, of(true), "{q}");
+        cells
+    }
+
+    /// The value of an expression.
+    fn value(&self, e: &str) -> String {
+        self.cells(&format!("WITH MEMBER [M].[M].[x] AS {e} SELECT {{[M].[M].[x]}} ON 0 FROM [C]")).concat()
+    }
+
+    /// The names of a set's members, one after another.
+    fn set(&self, set: &str) -> String {
+        let r = self.run(&format!("SELECT {{{set}}} ON 0 FROM [C]"), false).unwrap_or_else(|e| panic!("{set}: {e}"));
+        r.axes[0].tuples.iter().map(|t| t.iter().next().unwrap().name.to_string()).collect()
+    }
+}
+
+/// a to h: what the reference server was asked about.
+const EIGHT: &str = "{[P].[P].[a],[P].[P].[b],[P].[P].[c],[P].[P].[d],[P].[P].[e],[P].[P].[f],[P].[P].[g],[P].[P].[h]}";
+const FEW: &str = "[P].[P].[Few]";
+const TEXT: &str = "[P].[P].[Str]";
+/// Numbers of a (10), b (9) and g (100), text of the others.
+const MIXED: &str = "IIF([P].[P].[Few] > 5, [P].[P].[Few], [P].[P].[Str])";
+const UNTYPED: &str = "[P].[P].CurrentMember.Properties(\"Few\")";
+const CELL: &str = "([M].[M].[t])";
+
+#[test]
+fn a_text_is_no_number_in_a_total() {
+    let db = build();
+    for (function, few, mixed) in [
+        ("Sum", 120.5, 119.0),
+        ("Aggregate", 120.5, 119.0),
+        ("Avg", 15.0625, 119.0 / 3.0),
+        ("Min", -1.0, 9.0),
+        ("Max", 100.0, 100.0),
+        // (The reference server counts a text in a median, and there alone,
+        // as a 0: the median of the three numbers, worked out by hand.)
+        ("Median", 1.25, 10.0),
+        ("StDev", 34.58575005898899, 52.2525916422653),
+        ("StdDev", 34.58575005898899, 52.2525916422653),
+        ("StDevP", 32.35200679633336, 42.66406242052229),
+        ("Var", 1196.174107142857, 2730.3333333333335),
+        ("Variance", 1196.174107142857, 2730.3333333333335),
+        ("VarP", 1046.65234375, 1820.2222222222224),
+    ] {
+        let close = |of: &str, want: f64| {
+            let got: f64 = db.value(of).parse().unwrap_or_else(|_| panic!("{of}: {}", db.value(of)));
+            assert!((got - want).abs() < 1e-9 * want.abs(), "{of}: {got}, not {want}");
+        };
+        close(&format!("{function}({EIGHT}, {FEW})"), few);
+        close(&format!("{function}({EIGHT}, {MIXED})"), mixed);
+        for text in [TEXT, UNTYPED, CELL, "\"7\""] {
+            assert_eq!(db.value(&format!("{function}({EIGHT}, {text})")), "null", "{function} {text}");
+            // (Nothing: 100 with 100 added.)
+            assert_eq!(db.value(&format!("{function}({EIGHT}, {text}) + 100")), "100", "{function} {text}");
+        }
+        // (`Aggregate` of a set alone is the cell at its total: a text cell.)
+        let want = if function == "Aggregate" { "''" } else { "null" };
+        assert_eq!(db.value(&format!("{function}(CrossJoin({EIGHT}, {{[M].[M].[t]}}))")), want, "{function}");
+    }
+    // A set of the query's, its total kept from cell to cell.
+    assert_eq!(
+        db.cells(&format!(
+            "WITH SET [S] AS {EIGHT} MEMBER [M].[M].[x] AS Sum([S], {TEXT}) MEMBER [M].[M].[y] AS Sum([S], {MIXED})
+                 MEMBER [M].[M].[z] AS Median([S], {MIXED})
+             SELECT {{[M].[M].[x], [M].[M].[y], [M].[M].[z]}} ON 0, {{[P].[P].[k], [P].[P].[l]}} ON 1 FROM [C]"
+        )),
+        ["null", "119", "10", "null", "119", "10"]
+    );
+    // Pairs of which one is a text are left out, as those with an empty one.
+    let pairs = |x: &str, y: &str| db.value(&format!("Covariance({EIGHT}, {x}, {y})"));
+    assert_eq!(pairs(TEXT, "([M].[M].[v])"), "null");
+    assert_eq!(pairs("([M].[M].[v])", TEXT), "null");
+    // (v is 1, 2 and 7 where the value is 10, 9 and 100.)
+    let (x, y) = ([1.0, 2.0, 7.0], [10.0, 9.0, 100.0]);
+    let mean = |v: [f64; 3]| v.iter().sum::<f64>() / 3.0;
+    let want = (0..3).map(|i| (x[i] - mean(x)) * (y[i] - mean(y))).sum::<f64>() / 3.0;
+    let got: f64 = pairs(MIXED, "([M].[M].[v])").parse().unwrap();
+    assert!((got - want).abs() < 1e-9, "{got}, not {want}");
+}
+
+/// A minus sign before a text gives nothing, and the functions of one
+/// number (which the reference server's queries have not) none either: in
+/// a grid worked out in blocks as cell by cell.
+#[test]
+fn a_text_has_no_negative_and_no_absolute_value() {
+    let db = build();
+    for e in ["-\"10\"", "-(\"10\")", "-[P].[P].[Str]", "-([P].[P].[a], [M].[M].[t])"] {
+        assert_eq!(db.value(e), "null", "{e}");
+        assert_eq!(db.value(&format!("({e}) + 100")), "100", "{e}");
+    }
+    assert_eq!(db.value("-[P].[P].[Num]"), "-5");
+    let leaves = "Descendants([P].[P].[T], 2)";
+    for f in ["-([M].[M].[t])", "Abs(([M].[M].[t]))", "Int(([M].[M].[t]))", "Fix(([M].[M].[t]))", "Sgn(([M].[M].[t]))"]
+        .into_iter()
+        .chain(["Sqr(([M].[M].[t]))", "Round(([M].[M].[t]), 0)"])
+    {
+        let of = |f: &str| {
+            db.cells(&format!(
+                "WITH MEMBER [M].[M].[x] AS {f} SELECT {{[M].[M].[v], [M].[M].[x]}} ON 0, {leaves} ON 1 FROM [C]"
+            ))
+        };
+        let shown: Vec<String> = of(f).into_iter().skip(1).step_by(2).collect();
+        assert_eq!(shown, ["null"; 10], "{f}");
+        let shown = of(&f.replace("[t]", "[v]"));
+        assert!(shown.iter().all(|c| c != "null"), "{f}: {shown:?}");
+    }
+    // (Asked for in words, a text is read as a number.)
+    assert_eq!(db.value("Val(\"10\") + CDbl(\"5\")"), "15");
+}
+
+#[test]
+fn texts_are_ranked_as_texts() {
+    let db = build();
+    // Per value: TopCount and BottomCount of all, and what the sums and
+    // percentages (0, 5, 20, 1000; 0, 50, 100) take.
+    let cases = [
+        (
+            FEW,
+            "gabcdfhe",
+            "edfhcbag",
+            ["", "g", "g", "gabcdfhe"],
+            [None, Some("edfhcb"), Some("edfhcba"), Some("edfhcbag")],
+            ["", "g", "gabc"],
+            [None, Some("edfhcbag"), Some("edfhcbag")],
+        ),
+        (
+            TEXT,
+            "gbchafed",
+            "defahcbg",
+            ["", "gbchafed", "gbchafed", "gbchafed"],
+            [Some(""), Some("defahcbg"), Some("defahcbg"), Some("defahcbg")],
+            ["", "", ""],
+            [Some(""), Some(""), Some("")],
+        ),
+        (
+            CELL,
+            "gbchafed",
+            "defahcbg",
+            ["", "gbchafed", "gbchafed", "gbchafed"],
+            [Some(""), Some("defahcbg"), Some("defahcbg"), Some("defahcbg")],
+            ["", "", ""],
+            [Some(""), Some(""), Some("")],
+        ),
+        (
+            UNTYPED,
+            "bcgaedfh",
+            "dfheagcb",
+            ["", "bcgaedfh", "bcgaedfh", "bcgaedfh"],
+            [Some(""), Some("dfheagcb"), Some("dfheagcb"), Some("dfheagcb")],
+            ["", "", ""],
+            [Some(""), Some(""), Some("")],
+        ),
+        // (Texts before numbers.)
+        (
+            MIXED,
+            "gabchfed",
+            "defhcbag",
+            ["", "g", "g", "gabchfed"],
+            [Some(""), Some("defhcb"), Some("defhcbag"), Some("defhcbag")],
+            ["", "g", "gab"],
+            [Some(""), Some("defhcbag"), Some("defhcbag")],
+        ),
+    ];
+    for (e, top, bottom, top_sum, bottom_sum, top_percent, bottom_percent) in cases {
+        // (Written out, and as a set of the query's, whose order is kept.)
+        let ask = |f: &str| {
+            let direct = db.set(&f.replace("SET", EIGHT));
+            let q = format!("WITH SET [S] AS {EIGHT} SELECT {{{}}} ON 0 FROM [C]", f.replace("SET", "[S]"));
+            let r = db.run(&q, false).unwrap();
+            let named: String = r.axes[0].tuples.iter().map(|t| t.iter().next().unwrap().name.to_string()).collect();
+            assert_eq!(direct, named, "{f}");
+            direct
+        };
+        for n in [0, 1, 3, 8, 9] {
+            assert_eq!(ask(&format!("TopCount(SET, {n}, {e})")), top[..n.min(8)], "top {n} by {e}");
+            assert_eq!(ask(&format!("BottomCount(SET, {n}, {e})")), bottom[..n.min(8)], "bottom {n} by {e}");
+        }
+        assert_eq!(ask(&format!("Order(SET, {e}, BDESC)")), top, "by {e}");
+        assert_eq!(ask(&format!("Order(SET, {e}, BASC)")), bottom, "by {e}");
+        for (i, goal) in [0, 5, 20, 1000].into_iter().enumerate() {
+            assert_eq!(ask(&format!("TopSum(SET, {goal}, {e})")), top_sum[i], "top sum {goal} by {e}");
+            if let Some(want) = bottom_sum[i] {
+                assert_eq!(ask(&format!("BottomSum(SET, {goal}, {e})")), want, "bottom sum {goal} by {e}");
+            }
+        }
+        for (i, goal) in [0, 50, 100].into_iter().enumerate() {
+            assert_eq!(ask(&format!("TopPercent(SET, {goal}, {e})")), top_percent[i], "top {goal}% by {e}");
+            if let Some(want) = bottom_percent[i] {
+                assert_eq!(ask(&format!("BottomPercent(SET, {goal}, {e})")), want, "bottom {goal}% by {e}");
+            }
+        }
+        // Rank: from a table kept for a set of the query's, and without one.
+        let ranks = |set: &str| -> Vec<String> {
+            db.cells(&format!(
+                "WITH SET [S] AS {EIGHT} MEMBER [M].[M].[x] AS Rank([P].[P].CurrentMember, {set}, {e})
+                 SELECT {{[M].[M].[x]}} ON 0, [S] ON 1 FROM [C]"
+            ))
+        };
+        let of = |ranks: Vec<String>, m: char| ranks["abcdefgh".find(m).unwrap()].clone();
+        assert_eq!(ranks("[S]"), ranks("Filter([S], [P].[P].CurrentMember.Name <> \"\")"), "{e}");
+        assert_eq!(ranks("[S]"), ranks(EIGHT), "{e}");
+        let want = match e {
+            FEW => ["2", "5", "1"],
+            TEXT | CELL => ["5", "8", "1"],
+            MIXED => ["2", "8", "1"],
+            _ => ["4", "6", "3"],
+        };
+        assert_eq!(['a', 'd', 'g'].map(|m| of(ranks("[S]"), m)), want, "{e}");
+    }
+    // Nothing among texts is as no text, before them all, in `Order` as in
+    // the others. (The reference server puts it after them.)
+    let some = format!("IIF({FEW} > 5, {TEXT}, NULL)");
+    assert_eq!(db.set(&format!("Order({EIGHT}, {some}, BASC)")), "cdefhabg");
+    assert_eq!(db.set(&format!("BottomCount({EIGHT}, 8, {some})")), "cdefhabg");
+    assert_eq!(db.set(&format!("TopCount({EIGHT}, 3, {some})")), "gba");
+    // The children a member is drilled down to (by hand: "", -1, 10, 2.5
+    // and 9 in the order of texts).
+    let x = "{[P].[P].[X]}";
+    for (e, top, bottom) in [("[P].[P].[Num]", "Xabc", "Xedc"), (TEXT, "Xbca", "Xdea"), (CELL, "Xbca", "Xdea")] {
+        assert_eq!(db.set(&format!("DrilldownMemberTop({x}, {x}, 3, {e})")), top, "{e}");
+        assert_eq!(db.set(&format!("DrilldownMemberBottom({x}, {x}, 3, {e})")), bottom, "{e}");
+        assert_eq!(db.set(&format!("DrilldownLevelTop({x}, 3, , {e})")), top, "{e}");
+        assert_eq!(db.set(&format!("DrilldownLevelBottom({x}, 3, , {e})")), bottom, "{e}");
+    }
+}
+
+/// A sort of many texts and numbers together has one order: the texts, then
+/// the numbers. (Each two were compared as their kinds asked for, which is
+/// no order, and the sort could panic.)
+#[test]
+fn many_texts_and_numbers_are_ordered_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("Many", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    const N: usize = 600;
+    let mut ops = vec![
+        Op::CreateDimension { name: "P".into() },
+        Op::CreateDimension { name: "M".into() },
+        add("M", "v", ElementType::Numeric),
+        add("P", "T", ElementType::Consolidated),
+    ];
+    for i in 0..N {
+        ops.push(add("P", &format!("e{i}"), ElementType::Numeric));
+        ops.push(Op::AddEdge {
+            dimension: "P".into(),
+            hierarchy: String::new(),
+            parent: "T".into(),
+            child: format!("e{i}"),
+            weight: 1.0,
+        });
+    }
+    ops.push(Op::CreateCube { name: "C".into(), dimensions: vec!["P".into(), "M".into()] });
+    ops.push(Op::AddAttribute { dimension: "P".into(), name: "Num".into(), kind: AttributeKind::Numeric });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let number = |i: usize| ((i * 7919) % 1009) as f64 - 300.5;
+    let cells = (0..N)
+        .map(|i| {
+            let at = [ElementSpec::new(format!("e{i}")), ElementSpec::new("Num")];
+            let coords = model.resolve(model.cube(ATTRIBUTES).unwrap(), &at).unwrap();
+            CellWrite { coords, value: number(i).into() }
+        })
+        .collect();
+    db.execute(vec![Op::WriteCells { cube: ATTRIBUTES.into(), cells }]).unwrap();
+    // (Every third by its number written out.)
+    let mut by: Vec<(bool, String, f64, usize)> = (0..N)
+        .map(|i| {
+            let n = number(i);
+            let text = i % 3 == 0;
+            (!text, if text { format!("{n:.6}") } else { String::new() }, if text { 0.0 } else { n }, i)
+        })
+        .collect();
+    by.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3)));
+    let want: Vec<String> = by.iter().map(|b| format!("e{}", b.3)).collect();
+    let third: Vec<String> = (0..N).step_by(3).map(|i| format!("[P].[P].[e{i}]")).collect();
+    let key = "IIF(Count(Intersect({[P].[P].CurrentMember}, [Third])) > 0, [P].[P].CurrentMember.Properties(\"Num\"), [P].[P].[Num])";
+    for (set, n) in [
+        (format!("Order([P].[P].[T].Children, {key}, BASC)"), N),
+        (format!("Order([P].[P].[T].Children, {key}, ASC)"), N),
+        (format!("BottomCount([P].[P].[T].Children, {N}, {key})"), N),
+        (format!("BottomCount([P].[P].[T].Children, 250, {key})"), 250),
+    ] {
+        let q = format!("WITH SET [Third] AS {{{}}} SELECT {{{set}}} ON 0 FROM [C]", third.join(","));
+        let query = saltydb_core::mdx::parse_query(&q).unwrap();
+        let r = saltydb_core::mdx::execute(&db.model(), &query, MdxOptions::default(), &AllowAll).unwrap();
+        let got: Vec<String> = r.axes[0].tuples.iter().map(|t| t.iter().next().unwrap().name.to_string()).collect();
+        assert!(got == want[..n], "{}: {got:?}", &set[..60]);
+    }
+}

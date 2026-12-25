@@ -249,6 +249,18 @@ the same rows and columns on every run.
   sorts without regard to case with either setting, as in TM1, and names are found without it;
   `InStr` regards case. `+` joins two texts; a text with a number,
   or in any other arithmetic, gives an empty value.
+* A text is not a number, whatever is written in it. `Sum`, `Avg`, `Min`, `Max`, `Median`, `Stdev`,
+  `Var` and their variants, and `Aggregate(set, expression)`, leave texts out: over texts alone they
+  give an empty value. A minus sign before a text gives an empty value, as other arithmetic with one
+  does, and so do `Abs`, `Int`, `Fix`, `Round`, `Sqr` and `Sgn` of one. `Val` and `CDbl` read the
+  number written in a text. (`.Properties('Size')` of a numeric attribute is a text: write
+  `.Properties('Size', TYPED)` or `[Dim].[Hier].[Size]` to calculate with it.)
+* `TopCount`, `BottomCount`, `TopSum`, `TopPercent`, `BottomSum`, `BottomPercent`, `Rank` by a value and
+  the `Drilldown...Top` and `...Bottom` functions put values in the order `Order` does: numbers by
+  number, texts as texts without regard to case (`"9"` above `"10"`), texts before numbers where a set
+  has both, an empty value among texts as an empty text. A text adds nothing to the total of `TopSum`
+  and the like: over texts alone `TopSum` gives the whole set (a target above 0 is never reached) and
+  `TopPercent` nothing.
 * `Order(..., ASC)` and `DESC` order within the hierarchy, as in TM1: a member stands by the
   values of its ancestors, whether or not the set has them, ancestors first (`DESC`: the whole
   the other way round); of a tuple, every member but the last keeps its hierarchy's order. Ties

@@ -102,6 +102,9 @@ same error code.
   "Value"}]}`.
 * `@odata.id` replaces the key when `Ordinal` (cells) or `Name` (members) is not selected;
   `odata.metadata=none` drops entity tags only.
+* MDX, values by their type: a text is not a number in `Sum`, `Avg`, `Min`, `Max`, `Stdev`, `Var`,
+  `TopSum`, `TopPercent` and after a minus sign, and `TopCount`, `BottomCount` and `Rank` put texts in
+  the order of texts. `.Properties("Size")` of a numeric attribute is a text there too.
 * MDX errors: `400` with code `501`; `ExecuteMDXSetExpression` skips unknown members.
 * Expressions nest at most 64 levels in MDX, rules and processes, 64 in `$filter` and 16 in `$expand` (a request
   must not be able to exhaust the stack, which ends the server); past that the request is a `400` ("nested too
@@ -354,6 +357,9 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | A member named by its name alone in a formula (`Sales + 1`) | Found | Only without `Engine.MdxStrictNames` | Strict names |
 | A member function on an item of a set (`{...}.Item(0).Children`) | Syntax error: a set's item is a tuple (`.Item(0).Item(0).Children` is accepted) | Answered: a tuple of one member is read as the member | Harmless superset |
 | Texts compared in MDX (`[Region].CurrentMember.Name = "north"`, a string cell `< "M"`, `CASE x WHEN "a"`) | Without regard to case | By case: `"north" = "North"` is false. Without regard to case with `Engine.MdxCaseSensitive: false` | A deliberate difference from TM1's default: a filter matches the text that was written. Rules and processes compare texts as TM1 does (`@=` without regard to case or spaces) |
+| Texts among numbers in `Median` | A text counts as 0 (the median of 10 and a text is 5), and only there: `Stdev`, `Var`, `Avg` and `Sum` leave texts out | Left out, as in the others (10) | A text is not a number; an empty cell counts as 0 in both |
+| `NULL` among texts in `Order`, `TopCount` and `Rank` | After the texts | Before them, as an empty text | A text cell never written is empty and stands with the empty texts |
+| `Aggregate(<set>, <expression>)` | The expression at an unnamed total of the set, which has no attributes: empty for an attribute of the members | The sum of the expression over the set, texts left out | |
 | A comparison as a value in a rule (`['x'] > 1`, `(['x'] > 1) * 5`) | Syntax error: the rules do not compile | 1 or 0 | Harmless superset |
 | `UNDEFVALS` | Rule zeros come back as `0` (not `null`); an empty leaf's `FormattedValue` is empty; `ISUND` of an empty cell is still 0 | Rule zeros as `0`; `FormattedValue` of an empty leaf stays `0.00` | |
 | Drill names joined by `&` | A cell whose drill text names two processes reported no drill on the reference server | Each name with a process is a drill | Unverified |

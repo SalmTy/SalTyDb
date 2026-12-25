@@ -693,9 +693,11 @@ struct Calc {
 }
 
 mod display;
+mod keys;
 mod names;
 mod result;
 mod values;
+use keys::Keys;
 pub use result::*;
 
 mod memory;
@@ -1674,10 +1676,7 @@ impl<'a> Evaluator<'a> {
                 };
                 V::Set(self.secure(set, limit))
             }
-            Expr::Unary { op: UnOp::Neg, expr } => match self.eval_scalar(expr, ctx)? {
-                V::Empty => V::Empty,
-                v => V::Num(-Self::num(&v)),
-            },
+            Expr::Unary { op: UnOp::Neg, expr } => negated(&self.eval_scalar(expr, ctx)?),
             Expr::Unary { op: UnOp::Not, expr } => V::Bool(!Self::truthy(&self.eval_scalar(expr, ctx)?)),
             // (Operators and methods in a row are as deep as the row is long.)
             Expr::Binary { op, left, right } => crate::with_stack(|| self.binary(*op, left, right, ctx, limit))?,

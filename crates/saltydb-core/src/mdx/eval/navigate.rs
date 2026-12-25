@@ -14,16 +14,20 @@ impl<'a> Evaluator<'a> {
         top: bool,
         ctx: &[Mem],
     ) -> Result<Vec<Tuple>> {
-        let mut keyed = Vec::new();
-        for c in self.children(m) {
+        let children = self.children(m);
+        let mut keys = Keys::with_capacity(children.len());
+        let mut tuples = Vec::with_capacity(children.len());
+        for c in children {
             let t = vec![c];
             let cc = self.apply_tuple(ctx, &t);
             let v = match expr {
                 Some(Expr::Null) | None => self.cell(&cc)?,
                 Some(e) => self.eval_scalar(e, &cc)?,
             };
-            keyed.push((Self::num(&v), t));
+            keys.push(v);
+            tuples.push(t);
         }
+        let mut keyed: Vec<(f64, Tuple)> = keys.into_keys().into_iter().zip(tuples).collect();
         if top {
             keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
         } else {
@@ -357,7 +361,6 @@ impl<'a> Evaluator<'a> {
         ctx: &[Mem],
         desc: bool,
     ) -> Result<Vec<u32>> {
-        use std::cmp::Ordering;
         // A member the query made has no place in the hierarchy: the set
         // stays as it is.
         if tuples.iter().any(|t| t.iter().any(|m| matches!(m.id, MId::Calc(_)))) {
@@ -412,6 +415,12 @@ impl<'a> Evaluator<'a> {
             let c = self.apply_tuple(ctx, &tuple);
             steps[i].value = self.eval_scalar(key, &c)?;
         }
+        if keys::both_kinds(steps.iter().map(|s| &s.value)) {
+            let values = steps.iter_mut().map(|s| std::mem::replace(&mut s.value, V::Empty)).collect();
+            for (s, value) in steps.iter_mut().zip(keys::one_kind(values)) {
+                s.value = value;
+            }
+        }
         let prefixes: Vec<Vec<Vec<usize>>> = tuples
             .iter()
             .map(|t| t.iter().take(t.len().saturating_sub(1)).map(|m| self.natural_path(*m)).collect())
@@ -426,7 +435,7 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let (s, t) = (&steps[*i], &steps[*j]);
-                    let o = compare(&s.value, &t.value, false).unwrap_or(Ordering::Equal).then(s.place.cmp(&t.place));
+                    let o = keys::sort_order(&s.value, &t.value).then(s.place.cmp(&t.place));
                     return if desc { o.reverse() } else { o };
                 }
                 // (An ancestor before what is under it.)

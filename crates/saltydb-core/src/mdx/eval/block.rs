@@ -31,10 +31,7 @@ pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
     match e {
         BlockExpr::Const(v) => v.clone(),
         BlockExpr::Leaf(i) => leaf(*i),
-        BlockExpr::Neg(x) => match run_block(x, leaf) {
-            V::Empty => V::Empty,
-            v => V::Num(-Evaluator::num(&v)),
-        },
+        BlockExpr::Neg(x) => negated(&run_block(x, leaf)),
         BlockExpr::Not(x) => V::Bool(!Evaluator::truthy(&run_block(x, leaf))),
         BlockExpr::Iif(c, a, b) => {
             if Evaluator::truthy(&run_block(c, leaf)) {
@@ -56,6 +53,15 @@ pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
             v => v,
         },
         BlockExpr::Binary(op, exact, l, r) => scalar_binary(*op, *exact, &run_block(l, leaf), &run_block(r, leaf)),
+    }
+}
+
+/// A value with a minus sign before it: of a text, as of any arithmetic
+/// with one, nothing.
+pub(super) fn negated(v: &V) -> V {
+    match v {
+        V::Empty | V::Str(_) => V::Empty,
+        v => V::Num(-Evaluator::num(v)),
     }
 }
 
