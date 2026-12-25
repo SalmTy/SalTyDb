@@ -333,6 +333,15 @@ impl Node {
         self.call("POST", &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), Some(update(region, m, json!(v))))
     }
 
+    /// What this node answers a query of a cube with, and what its members
+    /// of the groups are at (said where a wait runs out).
+    fn says(&self, cube: &str) -> String {
+        let q = format!("SELECT {{[Region].[Region].[R0]}} ON 0 FROM [{cube}]");
+        let (s, v) = self.call("POST", "/ExecuteMDX?$expand=Cells($select=Value)", Some(json!({ "MDX": q })));
+        let groups = self.registry.cluster().map(|c| c.consensus_report("SalTyDB")).unwrap_or_default();
+        format!("node {}: {s} {}\n{groups}", IDS[self.me], v["error"])
+    }
+
     /// The node's view of the cluster.
     fn status(&self) -> Option<Value> {
         let (s, v) = self.call("POST", "/saltydb.ClusterStatus", Some(json!({})));
@@ -943,10 +952,11 @@ impl Ledger {
             }
             assert!(
                 Instant::now() < deadline,
-                "{cube}: {} acknowledged, {} not sent, {} unknown; wrong: {wrong:?}; the nodes agree: {agree}",
+                "{cube}: {} acknowledged, {} not sent, {} unknown; wrong: {wrong:?}; the nodes agree: {agree}\n{}",
                 self.made.len(),
                 self.not_sent.len(),
-                self.unknown.len()
+                self.unknown.len(),
+                up.iter().map(|n| n.says(cube)).collect::<Vec<_>>().join("\n")
             );
             std::thread::sleep(Duration::from_millis(100));
         }
