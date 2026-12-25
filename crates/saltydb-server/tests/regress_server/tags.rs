@@ -143,3 +143,174 @@ fn an_objects_attribute_that_changed_is_answered_again() {
         assert!(!known(&s, "Admin", path, &tag), "{path}: told unchanged");
     }
 }
+
+/// Runs `change` with 0, 1, 2, ... beside `read`, until that has run
+/// `times` times.
+fn beside(times: usize, change: impl Fn(usize) + Sync, mut read: impl FnMut()) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Says so when it goes, by a panic too (the other thread would go on).
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 0.. {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                change(n);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        let _done = Done(&done);
+        (0..times).for_each(|_| read());
+    });
+}
+
+/// Reads `path` with a change made while it is read, a little later in it
+/// each time, and once more when all is quiet: where both answers have one
+/// tag, they are one answer. (One made as something is written may have the
+/// tag of before: it is given again.)
+fn a_change_within_the_read_shows(s: &Server, user: &str, path: &str, rounds: usize, change: impl Fn(usize)) {
+    use std::time::{Duration, Instant};
+    let cookie = session(s, user);
+    let get = || {
+        let a = s.send("GET", path, &[("Cookie", &cookie)], &Value::Null);
+        assert_eq!(a.status, 200, "{path}: {}", a.text);
+        (a.header("ETag").map(String::from), a.text)
+    };
+    let took = |_| {
+        let began = Instant::now();
+        get();
+        began.elapsed()
+    };
+    let usual: Duration = (0..10).map(took).min().unwrap();
+    for n in 0..rounds {
+        let (tag, text) = std::thread::scope(|scope| {
+            let reader = scope.spawn(get);
+            let began = Instant::now();
+            // (Not slept: a sleep takes longer than the read.)
+            while began.elapsed() < usual.mul_f64((n % 50) as f64 / 40.0) {
+                std::hint::spin_loop();
+            }
+            change(n);
+            reader.join().unwrap()
+        });
+        let (now, after) = get();
+        assert!(now.is_some(), "{path}: no tag");
+        assert!(tag != now || text == after, "{path}: one tag, two answers, {} and {}", text.len(), after.len());
+    }
+}
+
+/// A listing read while a right of its reader is written: one tag is one
+/// answer's, whichever of the rights it was made with.
+#[test]
+fn a_tag_is_of_the_rights_the_listing_was_made_with() {
+    let s = guarded();
+    let many: Vec<String> = (0..400).map(|i| format!("e{i}")).collect();
+    let edges: Vec<String> = many.iter().skip(1).map(|e| format!("e0>{e}")).collect();
+    let elements = many.join(" ").replacen("e0", "e0:C", 1);
+    admin(&s, "POST", "Dimensions", dimension("Big", &elements, &edges.join(" ")));
+    admin(&s, "POST", "Cubes", cube("}ElementSecurity_Big", &["Big", "}Groups"]));
+    let cookie = session(&s, "Admin");
+    let set = |element: &str, level: &str| {
+        let cell = json!({ "Cells": [{ "Tuple": [element, "G1"] }], "Value": level });
+        let path = format!("Cubes('%7DElementSecurity_Big')/{SCHEMA_ALIAS}.Update");
+        assert_eq!(s.send("POST", &path, &[("Cookie", &cookie)], &cell).status, 204);
+    };
+    many.iter().for_each(|e| set(e, "READ"));
+    let of = "Dimensions('Big')/Hierarchies('Big')";
+    let binds: Vec<String> = many.iter().map(|e| format!("{of}/Elements('{e}')")).collect();
+    admin(&s, "POST", &format!("{of}/Subsets"), json!({ "Name": "s", "Elements@odata.bind": binds }));
+    for path in [format!("{of}/Subsets('s')/Elements"), format!("{of}/Elements('e0')/Edges")] {
+        a_change_within_the_read_shows(&s, "u1", &path, 300, |n| set("e399", if n % 2 == 0 { "NONE" } else { "READ" }));
+    }
+}
+
+/// An object read while an attribute of it is written: the tag in the
+/// header is that of the answer beside it.
+#[test]
+fn the_tag_in_the_header_is_that_of_the_answer() {
+    let s = guarded();
+    admin(&s, "POST", "Dimensions", dimension("}CubeAttributes", "Owner:S", ""));
+    admin(&s, "POST", "Cubes", cube("}CubeAttributes", &["}Cubes", "}CubeAttributes"]));
+    let plain = "Cubes('C')?$format=application/json;odata.metadata=none";
+    let cookie = session(&s, "Admin");
+    let owner = |n: usize| {
+        let cell = json!({ "Cells": [{ "Tuple": ["C", "Owner"] }], "Value": format!("o{n}") });
+        let path = format!("Cubes('%7DCubeAttributes')/{SCHEMA_ALIAS}.Update");
+        assert_eq!(s.send("POST", &path, &[("Cookie", &cookie)], &cell).status, 204);
+    };
+    beside(1500, owner, || {
+        let (text, tag) = read(&s, "Admin", "Cubes('C')");
+        let shown: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(shown["@odata.etag"], json!(tag), "{text}");
+    });
+    // Without the tag in the answer. (Two owners in turn: a tag comes back.)
+    a_change_within_the_read_shows(&s, "Admin", plain, 1000, |n| owner(n % 2));
+}
+
+/// The elements of a dimension reached through a cellset: its reader's
+/// right on the dimension taken away or given back is a change.
+#[test]
+fn a_listing_of_a_dimension_not_readable_any_more_is_answered_again() {
+    let s = guarded();
+    let cookie = session(&s, "u1");
+    let mdx = json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C]" });
+    let made = s.send("POST", "ExecuteMDX", &[("Cookie", &cookie)], &mdx);
+    let id = made.body["ID"].as_str().unwrap().to_string();
+    let path = format!("Cellsets('{id}')/Axes(0)/Tuples(0)/Members('a')/Hierarchy/Elements");
+    admin(&s, "POST", "Cubes", cube("}DimensionSecurity", &["}Dimensions", "}Groups"]));
+    let set = |level: &str| right(&s, "%7DDimensionSecurity", "A", "G1", level);
+    set("READ");
+    let (full, tag) = read(&s, "u1", &path);
+    assert!(known(&s, "u1", &path, &tag));
+    set("NONE");
+    assert!(!known(&s, "u1", &path, &tag), "told unchanged");
+    let (empty, tag) = read(&s, "u1", &path);
+    assert_ne!(empty, full);
+    set("READ");
+    assert!(!known(&s, "u1", &path, &tag), "told unchanged");
+}
+
+/// `If-Match` with the tag of a listing: a write is made while the
+/// hierarchy (the subset) is as it was, whatever the query the listing was
+/// read with and whatever gives its attributes, and is not once it changed.
+#[test]
+fn a_write_may_name_the_tag_of_a_listing() {
+    let s = noted();
+    let bind = format!("{A}/Elements('a')");
+    admin(&s, "POST", &format!("{A}/Subsets"), json!({ "Name": "s", "Elements@odata.bind": [bind] }));
+    let write = |method: &str, path: &str, header: &str, tag: &str, body: Value| {
+        s.send(method, path, &[("Cookie", &session(&s, "Admin")), (header, tag)], &body).status
+    };
+    let elements = format!("{A}/Elements");
+    let subset = format!("{A}/Subsets('s')");
+    let mut n = 0;
+    for rules in ["", "['a', 'Note'] = S: 'x';"] {
+        admin(&s, "PATCH", "Cubes('%7DElementAttributes_A')", json!({ "Rules": rules }));
+        for query in ["", "?$select=Name", "?$top=1&$expand=Parents"] {
+            let what = format!("{rules} {query}");
+            let tag = read(&s, "Admin", &format!("{elements}{query}")).1;
+            n += 1;
+            let new = |name: &str| json!({ "Name": format!("{name}{n}"), "Type": "Numeric" });
+            assert_eq!(write("POST", &elements, "If-None-Match", &tag, new("n")), 412, "{what}");
+            assert_eq!(write("POST", &elements, "If-Match", &tag, new("n")), 201, "{what}");
+            assert_eq!(write("POST", &elements, "If-Match", &tag, new("m")), 412, "the elements changed: {what}");
+            // The hierarchy and the subset themselves.
+            let listed = read(&s, "Admin", &format!("{subset}/Elements{query}")).1;
+            let same = json!({ "Name": "A" });
+            assert_eq!(write("PATCH", A, "If-Match", &tag, same.clone()), 412, "{what}");
+            let tag = read(&s, "Admin", &format!("{elements}{query}")).1;
+            assert_eq!(write("PATCH", A, "If-Match", &tag, same), 200, "{what}");
+            let binds: Vec<String> = ["a", "b"].iter().skip(n % 2).map(|e| format!("{A}/Elements('{e}')")).collect();
+            let other = json!({ "Elements@odata.bind": binds });
+            assert_eq!(write("PATCH", &subset, "If-Match", &listed, other.clone()), 200, "{what}");
+            assert_eq!(write("PATCH", &subset, "If-Match", &listed, other), 412, "the subset changed: {what}");
+        }
+    }
+}

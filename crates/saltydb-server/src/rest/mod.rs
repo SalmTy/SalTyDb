@@ -1069,7 +1069,8 @@ fn dispatch_if(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<Reply> 
             dispatch_inner(db, svc, &read).ok().filter(|r| r.status < 400).and_then(|r| tag_of(&r))
         }
     };
-    if wanted.is_some_and(|t| !t.hold(tag.as_deref())) || unwanted.is_some_and(|t| t.hold(tag.as_deref())) {
+    let held = |t: Tags| t.hold_object(tag.as_deref());
+    if wanted.is_some_and(|t| !held(t)) || unwanted.is_some_and(held) {
         return Err(failed());
     }
     dispatch_inner(db, svc, req)
@@ -1986,8 +1987,9 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
             return Ok(reply);
         }
     }
-    // (Of the rights as they are before the listing: one written while it
-    // is made leaves it with a tag of before, and it is given again.)
+    // (Of the rights as they were before the first was read: one written
+    // while the listing is made leaves it with a tag of before, and it is
+    // given again.)
     let tag = parent.as_ref().and_then(|p| tags::listing_tag(model, p, name, call));
     let count = if parent.is_some() { wants_count(opts) } else { wants_root_count(opts) };
     // A first page of a hierarchy's elements, as they are: only
@@ -2130,13 +2132,16 @@ fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
             return Ok(reply);
         }
     } else if !opts.expand.is_empty() {
+        // (Written as it is sent, after its tag is worked out.)
         if let Some(reply) = stream_entity(model, &node, opts, ctx.clone())? {
-            return Ok(with_etag(reply, model, &node));
+            return with_etag(model, &node, || Ok(reply));
         }
     }
-    let mut v = render_entity(model, &node, opts)?;
-    prepend_context(&mut v, ctx);
-    Ok(with_etag(Reply::json(200, v), model, &node))
+    with_etag(model, &node, || {
+        let mut v = render_entity(model, &node, opts)?;
+        prepend_context(&mut v, ctx);
+        Ok(Reply::json(200, v))
+    })
 }
 
 /// An entity created in a collection, answered with what was made.
@@ -2164,9 +2169,11 @@ fn post_create(db: &mut dyn Backend, parent: Option<Node>, name: &str, call: &Ca
         None => root_key(&model, name, &Key::Single(created))?,
         Some(p) => refresh(&model, p)?.nav_key(&model, name, &created_key(name, &created))?,
     };
-    let mut v = render_entity(&model, &node, &QueryOptions::default())?;
-    prepend_context(&mut v, format!("{prefix}$metadata#{}/$entity", node.context_path()));
-    let reply = with_etag(Reply::json(201, v), &model, &node);
+    let reply = with_etag(&model, &node, || {
+        let mut v = render_entity(&model, &node, &QueryOptions::default())?;
+        prepend_context(&mut v, format!("{prefix}$metadata#{}/$entity", node.context_path()));
+        Ok(Reply::json(201, v))
+    })?;
     Ok(reply.with_header("Location", format!("{prefix}{}", node.entity_path())))
 }
 
