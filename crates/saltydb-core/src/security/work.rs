@@ -88,6 +88,71 @@ mod tests {
     use crate::security::{Principal, CLIENT_GROUPS};
     use crate::{CellValue, Database, DatabaseConfig, ElementType, Op};
 
+    /// Rights on processes and chores are those read anew for every
+    /// question, whatever was asked before, and each is read once: of three
+    /// groups, for a process and a chore of one name with other rights, by
+    /// another spelling, for a name nothing is listed under, and after a
+    /// right was written while the principal lives.
+    #[test]
+    fn rights_on_processes_and_chores_are_read_once() {
+        use crate::security::{Level, CHORES, CHORE_SECURITY, GROUPS, PROCESSES, PROCESS_SECURITY};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DatabaseConfig::in_dir("Listed", dir.path());
+        config.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(config).unwrap();
+        let teams = ["one", "two", "three"];
+        let mut ops: Vec<Op> = teams.iter().map(|g| Op::CreateGroup { name: (*g).into() }).collect();
+        ops.push(Op::CreateUser { name: "u".into(), friendly_name: None, password_hash: None, enabled: true });
+        ops.push(Op::SetUserGroups { user: "u".into(), groups: teams.map(String::from).to_vec() });
+        db.execute(ops).unwrap();
+        // (The list of the processes is there with the first group.)
+        let mut ops = vec![Op::CreateDimension { name: CHORES.into() }];
+        for (security, list) in [(PROCESS_SECURITY, PROCESSES), (CHORE_SECURITY, CHORES)] {
+            ops.extend((0..6).map(|i| Op::AddElement {
+                dimension: list.into(),
+                hierarchy: String::new(),
+                name: format!("Job {i}"),
+                element_type: ElementType::Numeric,
+            }));
+            ops.push(Op::CreateCube { name: security.into(), dimensions: vec![list.into(), GROUPS.into()] });
+        }
+        db.execute(ops).unwrap();
+        let put = |cube: &str, job: usize, group: &str, level: &str| {
+            let at = [format!("Job {job}").as_str().into(), group.into()];
+            db.write_cell(cube, &at, CellValue::String(level.into())).unwrap();
+        };
+        put(PROCESS_SECURITY, 0, "one", "READ");
+        put(PROCESS_SECURITY, 1, "three", "READ");
+        put(PROCESS_SECURITY, 2, "two", "NONE");
+        put(PROCESS_SECURITY, 2, "three", "READ");
+        put(CHORE_SECURITY, 0, "two", "NONE");
+        put(CHORE_SECURITY, 3, "two", "READ");
+        let model = db.model();
+        let who = || Principal::for_user(&model, "u").unwrap();
+        let names = |upper: bool| {
+            (0..7).map(move |i| if upper { format!("JOB{i}") } else { format!("Job {i}") }).collect::<Vec<_>>()
+        };
+        let anew = || -> Vec<(Level, Level)> {
+            names(false).iter().map(|n| (who().process_level(&model, n), who().chore_level(&model, n))).collect()
+        };
+        let p = who();
+        let asked = |upper| -> Vec<(Level, Level)> {
+            names(upper).iter().map(|n| (p.process_level(&model, n), p.chore_level(&model, n))).collect()
+        };
+        let want = anew();
+        assert_eq!(want[0], (Level::Read, Level::None));
+        assert_eq!(want[2], (Level::Read, Level::None));
+        assert_eq!(want[3], (Level::None, Level::Read));
+        assert_eq!(asked(false), want);
+        // (Six of each listed, three groups; `Job 6` is no element.)
+        assert_eq!(p.asked.reads.get(), 2 * 6 * 3);
+        assert_eq!((asked(false), asked(true)), (want.clone(), want));
+        assert_eq!(p.asked.reads.get(), 2 * 6 * 3, "asked again");
+        put(PROCESS_SECURITY, 4, "one", "READ");
+        assert_eq!(p.process_level(&model, "Job 4"), Level::Read, "a right written since");
+        assert_eq!(asked(false), anew());
+    }
+
     /// What a principal is asked is counted by it, a read for each group
     /// read, and is the process's once it is dropped; the pass over the
     /// memberships that made it is counted with the texts it went over.

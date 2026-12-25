@@ -459,6 +459,9 @@ pub struct Principal {
     /// `masks_values`).
     cubes: RefCell<HashMap<NameKey, (Level, bool)>>,
     dimensions: RefCell<HashMap<NameKey, Level>>,
+    /// Rights on processes and on chores (see `ListedRights`).
+    processes: RefCell<ListedRights>,
+    chores: RefCell<ListedRights>,
     /// The user's groups as elements of `}Groups`, for the `}Groups`
     /// dimension they were looked up in (by its address).
     group_ids: RefCell<Option<(usize, std::sync::Arc<[ElementId]>)>>,
@@ -470,6 +473,18 @@ pub struct Principal {
     cell_rights: RefCell<Vec<(std::sync::Arc<Cube>, Box<CellRights>)>>,
     /// What was asked of it (see `work`).
     asked: work::Asked,
+}
+
+/// One user's rights on the processes or on the chores asked about, for as
+/// long as the principal lives: whether a cell has a drill-through is asked
+/// of every cell of a grid, and the right on the same process with it.
+#[derive(Default, Debug)]
+struct ListedRights {
+    /// What they were read from: the security cube (its address, for a
+    /// transaction's own copy; its instance) at its version, and the
+    /// version of the dimension that lists the objects.
+    at: Option<(usize, u64, u64, u64)>,
+    levels: HashMap<NameKey, Level>,
 }
 
 /// One user's rights on the elements of one dimension, worked out as they
@@ -509,6 +524,8 @@ impl Principal {
             elements: RefCell::new(HashMap::new()),
             cubes: RefCell::new(HashMap::new()),
             dimensions: RefCell::new(HashMap::new()),
+            processes: Default::default(),
+            chores: Default::default(),
             group_ids: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
             asked: Default::default(),
@@ -738,7 +755,7 @@ impl Principal {
     /// user's groups lets it be seen and run. Without that cube, only
     /// administrators see processes (as in the reference server).
     pub fn process_level(&self, model: &Model, process: &str) -> Level {
-        self.listed_level(model, PROCESS_SECURITY, PROCESSES, process)
+        self.listed_level(model, &self.processes, PROCESS_SECURITY, PROCESSES, process)
     }
 
     /// Whether the user may read a cell: the cube, each element of the
@@ -841,22 +858,38 @@ impl Principal {
 
     /// Rights on a chore (`}ChoreSecurity`, like processes).
     pub fn chore_level(&self, model: &Model, chore: &str) -> Level {
-        self.listed_level(model, CHORE_SECURITY, CHORES, chore)
+        self.listed_level(model, &self.chores, CHORE_SECURITY, CHORES, chore)
     }
 
     /// Rights on an object listed in a control dimension and governed by a
-    /// security cube that, while missing, grants nothing.
-    fn listed_level(&self, model: &Model, security: &str, list: &str, object: &str) -> Level {
+    /// security cube that, while missing, grants nothing; read once and
+    /// `known` from then on.
+    fn listed_level(
+        &self,
+        model: &Model,
+        known: &RefCell<ListedRights>,
+        security: &str,
+        list: &str,
+        object: &str,
+    ) -> Level {
         if self.admin {
             return Level::Admin;
         }
-        match (model.cube(security), model.dimension(list)) {
-            (Ok(sec), Ok(dim)) => match dim.lookup_default(object) {
-                Some(id) => self.level_in(model, sec, id, Level::Admin),
-                None => Level::None,
-            },
-            _ => Level::None,
+        let (Ok(sec), Ok(dim)) = (model.cube(security), model.dimension(list)) else { return Level::None };
+        let at = Some((std::sync::Arc::as_ptr(sec) as usize, sec.instance(), sec.read_version(), dim.version()));
+        let mut known = known.borrow_mut();
+        if known.at != at {
+            *known = ListedRights { at, levels: HashMap::new() };
         }
+        if let Some(level) = crate::name::with_key(object, |k| known.levels.get(k).copied()) {
+            return level;
+        }
+        let level = match dim.lookup_default(object) {
+            Some(id) => self.level_in(model, sec, id, Level::Admin),
+            None => Level::None,
+        };
+        known.levels.insert(NameKey::new(object), level);
+        level
     }
 
     /// Rights on a dimension.
