@@ -1385,6 +1385,59 @@ fn a_node_with_the_only_copy_of_a_shard_is_removed() {
     }
 }
 
+/// A node that died is removed though the adding of another one failed
+/// halfway: the catalog has the node added, and its group does not. (Where a
+/// node left, the catalog's group was changed after the shards': the node
+/// added had no catalog, refused the shards it was to take over, and no node
+/// but that one could be removed.)
+#[test]
+fn a_dead_node_is_removed_after_an_adding_that_failed_halfway() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.peer_ports.push(free_port());
+    cl.http_ports.push(free_port());
+    let mut nodes: Vec<Node> = (0..4).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North", "South", "East"]));
+    nodes[0].ok_again("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    for c in ["C0", "C1", "C2"] {
+        nodes[0].ok_again("POST", "/Cubes", cube(c));
+    }
+    let mut m = nodes[0].registry.cluster().unwrap().membership();
+    let address = format!("127.0.0.1:{}", cl.peer_ports[3]);
+    m.nodes.push(saltydb_core::config::MemberNode { id: 4, name: "d".into(), address });
+    nodes[0].db().execute(vec![saltydb_core::Op::SetClusterMembership { membership: m }]).unwrap();
+    wait_until("the change on every node", || {
+        nodes[..3].iter().all(|n| n.registry.cluster().unwrap().membership().id_of("d").is_some())
+    });
+    // (A shard's group is set up by the first of its nodes: node a's are on
+    // the others before it goes.)
+    wait_until("every group's first entries on its nodes", || {
+        nodes[..3].iter().all(|n| {
+            let status = n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+            let groups = status["Groups"].as_array().unwrap();
+            groups.iter().all(|g| g["AppliedIndex"].as_u64() > Some(0))
+        })
+    });
+    nodes.remove(0).stop();
+    wait_until("another leader of the catalog", || {
+        nodes[0].db().execute(vec![saltydb_core::Op::CreateDimension { name: "Led".into() }]).is_ok()
+            || nodes[0].db().model().dimension("Led").is_ok()
+    });
+    let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "a" })));
+    assert_eq!(s, 204, "{body}\n{}", reports(&nodes));
+    for (i, c) in ["C0", "C1", "C2"].into_iter().enumerate() {
+        nodes[i].ok_again("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("North", 7.0));
+        let q = format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{c}] WHERE ([Measure].[Measure].[Sales])");
+        for n in &nodes {
+            wait_until("the write read back", || n.mdx(&q) == vec![json!(7)]);
+        }
+    }
+    for n in nodes {
+        n.stop();
+    }
+}
+
 /// A node removed through one node while another node adds one stays
 /// removed, and the node added is added. (The change was worked out from
 /// the members as they were before a wait of up to 15 seconds and written
@@ -1404,9 +1457,11 @@ fn a_node_removed_while_another_is_added_stays_removed() {
         let adding = s.spawn(|| nodes[0].call("POST", "/saltydb.AddNode", Some(fourth(&cl))));
         std::thread::sleep(Duration::from_millis(1500));
         let (s, body) = nodes[2].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "b" })));
-        assert_eq!(s, 204, "{body}");
-        assert!(!adding.is_finished(), "nothing was added meanwhile");
+        let held = !adding.is_finished();
+        // (Before anything is asserted: held on, the test never ended.)
         a.hold_adding(false);
+        assert_eq!(s, 204, "{body}");
+        assert!(held, "nothing was added meanwhile");
         let (s, body) = adding.join().unwrap();
         assert_eq!(s, 204, "{body}");
     });

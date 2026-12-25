@@ -197,11 +197,11 @@ fn a_groups_members_are_changed_to_what_the_catalog_has_only() {
     let m = cluster.membership();
     let raft = cluster.raft("P", Some(0)).unwrap();
     let at = raft.metrics().borrow_watched().membership_config.log_id().unwrap();
-    let same = cluster.change_group_local("P", Some(0), &m.nodes, db.last_lsn()).unwrap();
+    let same = cluster.change_group_local("P", Some(0), &m.nodes, false, db.last_lsn()).unwrap();
     assert!(matches!(same, Msg::Members { at: told, changed: false } if told == at), "{same:?}");
     let mut before = m.nodes.clone();
     before.push(MemberNode { id: 2, name: "gone".into(), address: "127.0.0.1:2".into() });
-    let e = cluster.change_group_local("P", Some(0), &before, db.last_lsn()).unwrap_err().to_string();
+    let e = cluster.change_group_local("P", Some(0), &before, false, db.last_lsn()).unwrap_err().to_string();
     assert!(e.contains("changed again meanwhile"), "{e}");
     let nodes = || raft.metrics().borrow_watched().membership_config.membership().nodes().count();
     assert_eq!(nodes(), 1, "a learner");
@@ -210,10 +210,10 @@ fn a_groups_members_are_changed_to_what_the_catalog_has_only() {
     let r = raft.clone();
     cluster.run(async move { r.add_learner(9, BasicNode::default(), false).await }).unwrap().unwrap();
     assert_eq!(nodes(), 2);
-    let made = cluster.change_group_local("P", Some(0), &m.nodes, db.last_lsn()).unwrap();
+    let made = cluster.change_group_local("P", Some(0), &m.nodes, false, db.last_lsn()).unwrap();
     let Msg::Members { at: later, changed: true } = made else { panic!("{made:?}") };
     assert!(later > at && nodes() == 1);
-    let same = cluster.change_group_local("P", Some(0), &m.nodes, db.last_lsn()).unwrap();
+    let same = cluster.change_group_local("P", Some(0), &m.nodes, false, db.last_lsn()).unwrap();
     assert!(matches!(same, Msg::Members { at: told, changed: false } if told == later), "{same:?}");
     drop(registry);
 }

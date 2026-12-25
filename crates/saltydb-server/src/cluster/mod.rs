@@ -178,6 +178,8 @@ enum Msg {
         db: String,
         group: Group,
         members: Vec<MemberNode>,
+        /// Its voters that are not among them stay for now.
+        joining: bool,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it, and changes the group
         /// to what that catalog says only.

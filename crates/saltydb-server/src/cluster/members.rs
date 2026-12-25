@@ -321,31 +321,31 @@ impl Cluster {
     /// Brings every consensus group to the members a recorded membership
     /// gives it: new members are added as learners, caught up, then made
     /// voters, so each group keeps its quorum throughout. The catalog's
-    /// group first, so that a node added has the catalog; last where a node
-    /// leaves it: it may lead a shard's group still, and is told by the
-    /// catalog what that group's members are to be.
+    /// group takes the nodes added first, as they learn from the catalog
+    /// which shards they hold, and lets those that leave go last: they may
+    /// lead a shard's group still, and are told by the catalog what that
+    /// group's members are to be. (Changed once, last where a node left: a
+    /// node whose adding had failed halfway had no catalog, refused its
+    /// shards, and no other node could be removed.)
     fn change_groups(&self, m: &ClusterMembership) -> Result<Settled> {
         let mut settled = Settled::default();
         for db in self.databases()? {
-            let mut groups: Vec<(Group, Vec<MemberNode>)> = m
-                .shards
-                .iter()
-                .enumerate()
-                .map(|(s, on)| (Some(s as u32), on.iter().filter_map(|id| m.node(*id).cloned()).collect()))
-                .collect();
+            let (_, joined) = self.change_group(db.name(), None, m.nodes.clone(), true)?;
+            settled.changed |= joined;
+            for (s, on) in m.shards.iter().enumerate() {
+                let on = on.iter().filter_map(|id| m.node(*id).cloned()).collect();
+                let (at, changed) = self.change_group(db.name(), Some(s as u32), on, false)?;
+                settled.changed |= changed;
+                settled.groups.push((db.name().to_string(), Some(s as u32), at));
+            }
             let leaving: Vec<NodeId> = self.raft(db.name(), None).map_or(Vec::new(), |raft| {
                 let now = raft.metrics().borrow_watched().membership_config.clone();
                 now.membership().voter_ids().filter(|v| m.node(*v).is_none()).collect()
             });
-            groups.insert(if leaving.is_empty() { 0 } else { groups.len() }, (None, m.nodes.clone()));
-            for (group, members) in groups {
-                if group.is_none() {
-                    leaving.iter().for_each(|n| self.told_to_leave(&db, *n));
-                }
-                let (at, changed) = self.change_group(db.name(), group, members)?;
-                settled.changed |= changed;
-                settled.groups.push((db.name().to_string(), group, at));
-            }
+            leaving.iter().for_each(|n| self.told_to_leave(&db, *n));
+            let (at, changed) = self.change_group(db.name(), None, m.nodes.clone(), false)?;
+            settled.changed |= changed;
+            settled.groups.push((db.name().to_string(), None, at));
         }
         Ok(settled)
     }
@@ -514,10 +514,17 @@ impl Cluster {
     }
 
     /// Changes a group's members at its leader: the entry of the group's log
-    /// that made them so, and whether they were others before.
-    fn change_group(&self, database: &str, group: Group, members: Vec<MemberNode>) -> Result<(LogId, bool)> {
+    /// that made them so, and whether they were others before. `joining`:
+    /// the voters it has that are to leave stay for now.
+    fn change_group(
+        &self,
+        database: &str,
+        group: Group,
+        members: Vec<MemberNode>,
+        joining: bool,
+    ) -> Result<(LogId, bool)> {
         let catalog = self.catalog_seen(database);
-        let msg = || Msg::ChangeGroup { db: database.into(), group, members: members.clone(), catalog };
+        let msg = || Msg::ChangeGroup { db: database.into(), group, members: members.clone(), joining, catalog };
         self.route(database, group, true, &msg(), msg, |m| match m {
             Msg::Members { at, changed } => Some((at, changed)),
             _ => None,
@@ -529,6 +536,7 @@ impl Cluster {
         database: &str,
         group: Group,
         members: &[MemberNode],
+        joining: bool,
         catalog: u64,
     ) -> Result<Msg> {
         let raft = match self.leading(database, group) {
@@ -543,7 +551,7 @@ impl Cluster {
         // replaced meanwhile, put the members of before back.)
         let one = self.changing.lock().entry((database.to_string(), group)).or_default().clone();
         let _changing = one.lock();
-        let wanted: BTreeSet<NodeId> = members.iter().map(|n| n.id).collect();
+        let mut wanted: BTreeSet<NodeId> = members.iter().map(|n| n.id).collect();
         let recorded = db.model().cluster.clone().unwrap_or_else(|| self.membership());
         let placed: BTreeSet<NodeId> = match group {
             None => recorded.nodes.iter().map(|n| n.id).collect(),
@@ -554,6 +562,9 @@ impl Cluster {
                 "the catalog has other members for {} by now: the cluster's nodes were changed again meanwhile",
                 group_name(database, group)
             )));
+        }
+        if joining {
+            wanted.extend(raft.metrics().borrow_watched().membership_config.membership().voter_ids());
         }
         // (The members it has, and the entry that made them so: not joint
         // ones on the way, whose voters may be the same, nor with a learner

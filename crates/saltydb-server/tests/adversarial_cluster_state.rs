@@ -2858,7 +2858,8 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         assert_ne!(&answer, never, "{ask}");
         assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some(), "after {ask}");
     }
-    let nowhere = raw.ask(&json!({ "ChangeGroup": { "db": DB, "group": 99, "members": [], "catalog": 0 } }));
+    let nowhere =
+        raw.ask(&json!({ "ChangeGroup": { "db": DB, "group": 99, "members": [], "joining": false, "catalog": 0 } }));
     assert_eq!(nowhere, json!({ "NotLeader": { "leader": null } }));
     // A right request is still answered rightly, and the cube is free.
     let count = raw.ask(&json!({ "CubeCount": { "db": DB, "cube": "K0" } }));

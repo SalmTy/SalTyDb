@@ -432,9 +432,12 @@ node left on another release stays out of the cluster until it runs the same one
   it a voter once it has caught up, so quorums hold throughout. `POST /saltydb.RemoveNode
   {"Id"}`: the shards the node held get another replica first, then it leaves every group
   (a leaving leader is still addressed, and let in by the others, until every group has
-  committed the change) and its process can stop. The catalog's group is changed first where a
-  node joins, which needs the catalog, and last where one leaves, which may lead a shard's group
-  still and learns from the catalog that it leaves. Each node watches a node on its way out until
+  committed the change) and its process can stop. The catalog's group takes the nodes
+  that join first, as they learn from the catalog which shards they hold, then the shards' groups
+  are changed, and the nodes that leave go from the catalog's group last: they may lead a shard's
+  group still, and learn from the catalog that they leave. A shard's leader that is none of the
+  nodes the shard is placed on now is looked for among the other nodes. A node that gets the
+  catalog as a snapshot takes up the membership in it as it does from an entry. Each node watches a node on its way out until
   every member of every group has applied members without it, and answers it no more from then
   (but for the members of its groups, by which it shuts its own members down), unless its own
   configuration names it; a node that started meanwhile, and finds the leaving one neither in its

@@ -720,8 +720,8 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
             Msg::Count((n + t) as u64)
         }
         Msg::ShardApplied { db, shard, index } => cluster.applied_everywhere_local(&db, shard, index)?,
-        Msg::ChangeGroup { db, group, members, catalog } => {
-            cluster.change_group_local(&db, group, &members, catalog)?
+        Msg::ChangeGroup { db, group, members, joining, catalog } => {
+            cluster.change_group_local(&db, group, &members, joining, catalog)?
         }
         Msg::Leaving => Msg::LeavingNodes(cluster.leaving()),
         Msg::ShardOwners { db, shard } => Msg::Owners(cluster.database(&db)?.owners_of_shard(shard)),
