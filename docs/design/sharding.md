@@ -400,12 +400,11 @@ first. The order the nodes start in does not matter, nor the order of the other 
 database configured later is founded in the same way, with the nodes the cluster has by then.
 
 The `CatalogNode` sets up the catalog's group. Each of the first nodes of a shard sets that
-shard's group up, all with the same members, before a message reaches it. None of their first
-entries is committed until one of them is elected, whose own replaces the others'; a node that is
-late, with that entry alone, gets no vote from one that has more.
+shard's group up before a message reaches it, all with the same first entry, the group's members;
+a node that is late, with that entry alone, gets no vote from one that has more.
 So a shard has a leader though the first of its nodes died before it spoke to the others. The
-member that is elected hands the shard over to the first of its nodes, so that a new cluster's
-shards are led by a node each.
+first of them asks for the votes at once, and the others only after an election timeout: a new
+cluster's shards are led by a node each.
 
 A node added to a cluster that runs is given its number by `AddNode`. A node whose data folders
 were emptied has none, and takes part in nothing (no group, no vote) until it is removed

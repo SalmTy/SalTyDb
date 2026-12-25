@@ -310,32 +310,60 @@ fn a_shard_is_led_though_its_first_node_died_before_it_spoke() {
 }
 
 /// The shards of a cluster just founded are led by the first of their nodes,
-/// and so by one node each. (The node with the highest number got the votes
-/// for all of them, each of their nodes having asked for them, and led every
-/// shard until the cluster was started again.) That is done once: a shard that
-/// another node comes to lead later stays there, though nothing was written
-/// to it yet.
+/// and so by one node each. (Were each of a shard's nodes to ask for the
+/// others' votes as it sets the shard up, the one with the highest number got
+/// them, for every shard, and led them all until the cluster was started
+/// again.) Tried a few times: on a busy machine another may be elected.
 #[test]
 fn the_shards_of_a_new_cluster_are_led_by_a_node_each() {
-    let nodes = Nodes::new(&["a", "b", "c"], 3);
     let list = ["a", "b", "c"];
-    let running = list.map(|me| nodes.start(me, &list));
     let leads = |n: &Arc<Registry>, s: u32| cluster(n).raft("P", Some(s)).is_some_and(|r| cluster(n).is_leader(&r));
-    let each = || (0..3).all(|s| leads(&running[s as usize], s));
-    wait_long("each node to lead a shard", each, || said(&running.iter().collect::<Vec<_>>()));
-    let hold = |held: bool| running[1..].iter().for_each(|n| cluster(n).hold("P", Some(1), held).unwrap());
-    // (Held, the other two call no election.)
-    hold(true);
-    wait_long("node a to lead shard 1", || leads(&running[0], 1), || said(&running.iter().collect::<Vec<_>>()));
-    std::thread::sleep(Duration::from_millis(700));
-    assert!(leads(&running[0], 1), "handed over a second time");
-    hold(false);
+    let founded = |_| {
+        let nodes = Nodes::new(&list, 3);
+        let running = list.map(|me| nodes.start(me, &list));
+        wait_led(&running.iter().collect::<Vec<_>>());
+        if (0..3).all(|s| leads(&running[s as usize], s)) {
+            return Some((nodes, running));
+        }
+        running.into_iter().for_each(stopped);
+        None
+    };
+    let (nodes, running) = (0..5).find_map(founded).expect("another node than its first leads a shard");
     model(&running[0], "P", 3);
     // (That each has the model is written down, though nobody asked one for
     // the database: stopped now, it serves it without the others.)
     let all_kept = || list.iter().all(|me| has_model(&nodes.folder(me, "P")));
     wait_long("it to be written down", all_kept, || said(&running.iter().collect::<Vec<_>>()));
     running.into_iter().for_each(stopped);
+}
+
+/// Each node that sets a shard's group up has the same first entry for it,
+/// that of the first of them, and has given no vote: whichever of them is
+/// there elects a leader, and none has more than another. (With an entry each
+/// under its own number only the node of the highest got every vote, and the
+/// others asked for them in vain, over and over on a busy machine.)
+#[test]
+fn a_shards_first_entry_is_the_same_on_each_of_its_nodes() {
+    let nodes = Nodes::new(&["a", "b"], 2);
+    let node = Arc::new(Registry::open(&nodes.listing("b", &["a", "b"], "a", &["P"])).unwrap());
+    let b = cluster(&node);
+    let _ = b.registry.set(Arc::downgrade(&node));
+    let m = b.listed(10);
+    assert_eq!(m.shards, [[1, 2], [2, 1]]);
+    b.take_number("a", &["P".into()], 2, &m, true).unwrap();
+    // (Held: it calls no election.)
+    for shard in [0, 1] {
+        start_group(b, node.get("P").unwrap(), Some(shard), None).unwrap();
+        b.hold("P", Some(shard), true).unwrap();
+        let log = b.logs.lock().get(&("P".to_string(), Some(shard))).unwrap().clone();
+        let first = u64::from(shard) + 1;
+        let entry = LogId { leader_id: crate::raft::leader(0, first), index: 0 };
+        assert_eq!(log.log_id_at(0).unwrap(), Some(entry), "shard {shard}");
+        let raft = b.raft("P", Some(shard)).unwrap();
+        let members = || raft.metrics().borrow_watched().membership_config.membership().voter_ids().collect::<Vec<_>>();
+        wait_for(|| members() == [1, 2]);
+    }
+    stopped(node);
 }
 
 /// Whether a database's folder keeps that its node had the model.
@@ -740,6 +768,8 @@ fn the_word_of_a_leader_just_elected_opens_no_database() {
         let req = AppendEntriesRequest { vote, prev_log_id: before, entries, leader_commit: Some(committed) };
         let taken = handle(b, Msg::Append { db: "P".into(), group: None, req }, 2);
         assert!(matches!(taken, Ok(Msg::AppendOk(_))), "{taken:?}");
+        // (It calls no election, as it hears no more of the leader.)
+        b.hold("P", None, true).unwrap();
         wait_for(|| b.raft("P", None).unwrap().metrics().borrow_watched().last_applied == Some(committed));
     };
     let blank = |log_id| crate::raft::Entry { log_id, payload: EntryPayload::Blank };

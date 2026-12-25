@@ -108,11 +108,10 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
 pub(super) const SNAPSHOT_PIECE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
 /// Starts a consensus group of a database on this node; a fresh group is
-/// initialized with its members where this node sets it up, otherwise its
+/// set up with its members where this node is one that does so, otherwise its
 /// leader fills it. The founder of the cluster sets up the catalog's, and
-/// each of a shard's first nodes the shard's, all with the same members: of
-/// their first entries the one of the node that is elected is committed, and
-/// a node that is late, with its own alone, gets no vote of one that has
+/// each of a shard's first nodes the shard's, all with the same first entry:
+/// a node that is late, with that entry alone, gets no vote of one that has
 /// more. (Set up by the first of them only, a shard had no leader ever where
 /// that node died before it had spoken to the others.) It is set up before
 /// any message reaches it.
@@ -210,6 +209,17 @@ pub(super) fn start_group(
             db.name()
         )));
     }
+    // A shard is set up by the first of its nodes, which asks for the votes
+    // of the others at once. The others write down what that one does, so
+    // that it is as if they had it from there: were it to die before it
+    // spoke to them, they elect another.
+    let first = match first {
+        Some(members) if group.is_some() && members.first() != Some(&held) => {
+            log.begin(&members).map_err(io_err)?;
+            None
+        }
+        first => first,
+    };
     #[cfg(test)]
     STARTED.lock().push(dir);
     let sized = (cfg.snapshot_every_entries == 0).then(|| (log.clone(), cfg.snapshot_after_log_bytes()));
@@ -217,9 +227,6 @@ pub(super) fn start_group(
     let log_of_group = log.clone();
     let net = NetFactory { cluster: Arc::downgrade(cluster), db: db.name().to_string(), group };
     let id = cluster.me();
-    // (A shard set up here is led by the first of its nodes at first: see
-    // `hands_over`.)
-    let mut first_leads = first.as_ref().filter(|_| group.is_some()).and_then(|on| on.first().copied());
     let raft = cluster
         .run(async move { Raft::new(id, raft_config, net, log, sm).await })?
         .map_err(|e| io_err(format!("cannot start consensus group: {e}")))?;
@@ -259,13 +266,6 @@ pub(super) fn start_group(
             let state = metrics.borrow_watched().running_state.clone();
             match state {
                 Ok(()) => {
-                    // (Once: that node has led it.)
-                    let leader = metrics.borrow_watched().current_leader;
-                    first_leads = first_leads.filter(|to| leader != Some(*to));
-                    if let Some(to) = first_leads.filter(|to| hands_over(&metrics.borrow_watched(), id, *to)) {
-                        first_leads = None;
-                        let _ = watched.trigger().transfer_leader(to).await;
-                    }
                     if let Some(c) = stopping.upgrade() {
                         let now = c.left_out(&watched).is_some();
                         if now && !left {
@@ -295,21 +295,6 @@ pub(super) fn start_group(
     cluster.logs.lock().insert((db.name().to_string(), group), log_of_group);
     cluster.groups.write().insert((db.name().to_string(), group), (raft, held));
     Ok(())
-}
-
-/// Whether node `me` hands a shard that was just set up over to the first of
-/// its nodes, `to`: it leads it, little or nothing was written to it yet, and that node
-/// has all of its log. (Each of the shard's nodes that sets it up asks for
-/// the others' votes, and the one of the highest number gets them: it led
-/// every shard it has, and the others none, until the cluster was started
-/// again.)
-fn hands_over(m: &openraft::RaftMetrics<TypeConfig>, me: NodeId, to: NodeId) -> bool {
-    // (The members and the first entries of a few leaders.)
-    let all_of_it =
-        |at: &LogId| m.last_applied.as_ref() == Some(at) && at.index <= 8 && m.last_log_index == Some(at.index);
-    me != to
-        && m.state == openraft::ServerState::Leader
-        && m.replication.as_ref().and_then(|r| r.get(&to)?.as_ref()).is_some_and(all_of_it)
 }
 
 /// The directories groups were started on (tests: how many times each).

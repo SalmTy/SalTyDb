@@ -1247,6 +1247,17 @@ impl LogStore {
         Ok(())
     }
 
+    /// Writes the first entry of a new group, its members, as the first of
+    /// them does that sets the group up (`Raft::initialize`): the node has it
+    /// as if it had been sent it. No vote is written down, as none is given.
+    pub fn begin(&self, members: &[NodeId]) -> std::io::Result<()> {
+        let Some(first) = members.first() else { return Ok(()) };
+        let voters: std::collections::BTreeSet<NodeId> = members.iter().copied().collect();
+        let payload = openraft::EntryPayload::Membership(crate::raft::members(members).into());
+        debug_assert!(self.is_empty() && voters.len() == members.len());
+        self.append_entries([Entry { log_id: LogId { leader_id: leader(0, *first), index: 0 }, payload }])
+    }
+
     /// Appends entries to the file and the in-memory tail.
     fn append_entries(&self, entries: impl IntoIterator<Item = Entry>) -> std::io::Result<()> {
         let mut inner = self.inner.lock();
