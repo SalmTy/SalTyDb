@@ -71,6 +71,8 @@ pub struct Sources<'a> {
     model: &'a Model,
     /// The asking user's element security.
     filter: &'a dyn MemberFilter,
+    /// The lists are those the user is shown (see `of`).
+    shown: bool,
     /// The control cube, with the element of its last dimension the
     /// definitions are held at.
     control: Option<(&'a Cube, ElementId)>,
@@ -116,6 +118,7 @@ impl<'a> Sources<'a> {
         Some(Sources {
             model,
             filter,
+            shown,
             control,
             dims,
             with_attribute,
@@ -157,13 +160,28 @@ impl<'a> Sources<'a> {
         None
     }
 
+    /// Whether a definition lists elements of a dimension the user may not
+    /// read: it offers them none.
+    fn of_a_hidden_dimension(&self, def: &str) -> bool {
+        let lower = def.to_ascii_lowercase();
+        let named = match (lower.strip_prefix("dimension:"), lower.strip_prefix("subset:")) {
+            (Some(_), _) => &def[10..],
+            (_, Some(_)) => def[7..].split(':').next().unwrap_or_default(),
+            _ => return false,
+        };
+        self.model.dimension(named).is_ok_and(|d| !self.filter.dimension_readable(d.name()))
+    }
+
     fn list(&self, def: &str) -> Option<List> {
         let def = def.trim();
         if let Some(known) = self.lists.lock().get(def) {
             return known.clone();
         }
         // (Outside the lock: a dynamic subset's members are a query.)
-        let made = parse(self.model, def, self.filter).map(Arc::new);
+        let made = match self.shown && self.of_a_hidden_dimension(def) {
+            true => Some(Arc::new(Vec::new())),
+            false => parse(self.model, def, self.filter).map(Arc::new),
+        };
         self.lists.lock().insert(def.into(), made.clone());
         made
     }

@@ -1075,6 +1075,7 @@ impl Database {
         // (Here, before it is proposed: see `sandbox::check_shares`.)
         crate::sandbox::check_shares(&model, &ops)?;
         ops.iter().try_for_each(|op| crate::security::keep_administrators(&model, op))?;
+        ops.iter().try_for_each(|op| crate::security::keep_shape(&model, op))?;
         let mut ops = self.place_new_cubes(&model, ops);
         let sorts = sort_ops(&model, &ops);
         ops.extend(sorts);

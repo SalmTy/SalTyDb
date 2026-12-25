@@ -386,6 +386,54 @@ pub fn keep_administrators(model: &Model, op: &crate::Op) -> crate::Result<()> {
     }
 }
 
+/// Refuses a security cube made over other dimensions than it is read by.
+/// Rights are read by position: in a `}CubeSecurity` over the groups and
+/// then the cubes, a right written for one group on one cube is another
+/// group's on another cube; and a `}CellSecurity_<cube>` that no cell of
+/// the cube can go by restricted nothing, whatever was written in it.
+///
+/// Asked where an operation comes in, as `keep_administrators` is. (Of a
+/// cube that is not there yet, its cell security is only asked to end with
+/// the groups.)
+pub fn keep_shape(model: &Model, op: &crate::Op) -> crate::Result<()> {
+    let crate::Op::CreateCube { name, dimensions } = op else { return Ok(()) };
+    let fixed: &[(&str, &[&str])] = &[
+        (CLIENT_GROUPS, &[CLIENTS, GROUPS]),
+        (CLIENT_PROPERTIES, &[CLIENTS, CLIENT_PROPERTIES]),
+        (CUBE_SECURITY, &[CUBES, GROUPS]),
+        (DIMENSION_SECURITY, &[DIMENSIONS, GROUPS]),
+        (PROCESS_SECURITY, &[PROCESSES, GROUPS]),
+        (CHORE_SECURITY, &[CHORES, GROUPS]),
+        (APPLICATION_SECURITY, &[APPLICATION_ENTRIES, GROUPS]),
+        (CAPABILITIES, &[FEATURES, PERMISSIONS, GROUPS]),
+    ];
+    let same = |wanted: &[&str]| {
+        wanted.len() == dimensions.len() && wanted.iter().zip(dimensions).all(|(w, d)| names_equal(w, d))
+    };
+    let refused = |wanted: String| Err(crate::Error::invalid(format!("the dimensions of '{name}' are {wanted}")));
+    if let Some((_, wanted)) = fixed.iter().find(|(cube, _)| names_equal(cube, name)) {
+        return if same(wanted) { Ok(()) } else { refused(wanted.join(", ")) };
+    }
+    let key = NameKey::new(name);
+    let of = |prefix: &str| key.as_str().strip_prefix(NameKey::new(prefix).as_str()).map(str::to_string);
+    if let Some(dimension) = of(ELEMENT_SECURITY_PREFIX) {
+        return if same(&[&dimension, GROUPS]) {
+            Ok(())
+        } else {
+            refused(format!("the dimension it is named for and {GROUPS}"))
+        };
+    }
+    for (prefix, last) in [(CELL_SECURITY_PREFIX, GROUPS), (OVERLAY_PREFIX, OVERLAY_DIMENSION)] {
+        let Some(cube) = of(prefix) else { continue };
+        let fits = dimensions.split_last().is_some_and(|(end, picked)| {
+            names_equal(end, last)
+                && model.cube(&cube).map_or(true, |c| picked.iter().all(|d| c.dimension_position(d).is_some()))
+        });
+        return if fits { Ok(()) } else { refused(format!("some of the cube's, then {last}")) };
+    }
+    Ok(())
+}
+
 /// Whether a cell of a cube of group rights (`}CubeSecurity`,
 /// `}ProcessSecurity`, `}ElementSecurity_<dim>`) is the right of one of the
 /// built-in groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,

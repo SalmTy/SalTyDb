@@ -6,9 +6,11 @@
 mod accounts;
 mod change;
 mod elsewhere;
+mod groups;
 mod kit;
 mod objects;
 mod queries;
 mod roles;
+mod shapes;
 mod spreads;
 mod values;

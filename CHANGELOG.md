@@ -38,6 +38,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Chores run on their schedule or at the start run as the configured administrator (`Security.AdminUser`); they ran as `Admin`, whoever that was.
 - Rights: `saltydb.MoveToShard` is for full administrators, as documented (data administrators moved cubes too).
 - REST: `Users('name')` finds one's own user, and `Groups('name')` a group, whatever the case and the spaces, as every other name.
+- Rights: a security cube made over other dimensions than its own is refused (`400`; in a process a minor error or an aborted run, as any cube that cannot be made). Rights are read by position: a `}CubeSecurity` over the groups and then the cubes gave a right written for one group on one cube to another group on another cube, and a `}CellSecurity_<cube>` whose dimensions do not fit the cube restricted nothing, without a word. The dimensions of a `}CellSecurity_<cube>` may come in any order, `}Groups` last. One made before this version stays as it is: make it again.
+- Rights: a dimension hidden from the user (`}DimensionSecurity`) was listed, with its elements' attributes, through the subsets and the selected title of a view that has it (`Views('v')/Rows?$expand=Subset($expand=Elements)`), and by a picklist `dimension:` or `subset:` of it. The subset shows no elements, the title none selected, the picklist offers nothing.
 
 ## 0.9.0-beta.27
 

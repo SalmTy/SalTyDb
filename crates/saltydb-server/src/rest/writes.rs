@@ -612,7 +612,8 @@ pub(super) fn axis_entries(
                     // stands at for them.)
                     let p = principal();
                     let seen = |id: &saltydb_core::ElementId| {
-                        p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read)
+                        p.dimension_level(model, d.name()).can_read()
+                            && p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read)
                     };
                     let selected = selected.and_then(|name| d.try_lookup_in(hier(d, h), name)).filter(seen);
                     let listed = match entry.is_all() && selected.is_some() {

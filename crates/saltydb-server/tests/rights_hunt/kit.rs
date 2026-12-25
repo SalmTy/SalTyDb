@@ -96,12 +96,22 @@ pub fn hierarchy(name: &str, elements: &str, edges: &str) -> Value {
 
 /// The address of a cube, its brace as an address has it.
 pub fn at_cube(cube: &str) -> String {
-    format!("Cubes('{}')", cube.replace('}', "%7D"))
+    format!("Cubes('{}')", in_address(cube))
+}
+
+/// A name as the key of an address: its quotes doubled, its signs and its
+/// letters outside ASCII by their codes.
+pub fn in_address(name: &str) -> String {
+    let coded = |b: u8| match b.is_ascii_alphanumeric() || b"_-'".contains(&b) {
+        true => char::from(b).to_string(),
+        false => format!("%{b:02X}"),
+    };
+    name.replace('\'', "''").bytes().map(coded).collect()
 }
 
 /// The address of a dimension's own hierarchy.
 pub fn hier(dimension: &str) -> String {
-    let d = dimension.replace('}', "%7D");
+    let d = in_address(dimension);
     format!("Dimensions('{d}')/Hierarchies('{d}')")
 }
 

@@ -710,15 +710,18 @@ impl Node {
                 });
             }
         }
-        // Nor from a member of it, on to the others.
+        // Nor from a member of it, on to the others, nor from a subset of it
+        // (a view's, whose rows, columns or titles are of such a dimension).
         let of = match self {
-            Node::Level(d, ..) | Node::Element(d, ..) => Some(d),
+            Node::Level(d, ..) | Node::Element(d, ..) | Node::Subset(d, ..) => Some(d),
             Node::Member(m, _) => Some(&m.dimension),
             _ => None,
         };
         if of.is_some_and(|d| !who.dimension_level(model, d.name()).can_read()) {
             match p.as_str() {
-                "members" | "children" | "components" | "parents" | "edges" => return Some(Nav::Many(Vec::new())),
+                "members" | "children" | "components" | "parents" | "edges" | "elements" => {
+                    return Some(Nav::Many(Vec::new()))
+                }
                 "parent" => return Some(Nav::Null("Member")),
                 _ => {}
             }

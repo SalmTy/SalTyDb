@@ -313,7 +313,7 @@ server: a client obtains the token from the provider and sends it.
 | `ADMIN` | Everything; security cubes do not apply. |
 | `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, an element taken out of `}Features`, `}Permissions`, `}ClientProperties`, `}SecurityOverlay` or `}ApplicationEntries`, a security cube's rules, its deletion (`400`, code `63`). Read and write every cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
 | `SecurityAdmin` | Manage users, groups and security cubes (written without an entry). See every element of every dimension, and list every other cube: its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. |
-| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`403`, `ObjectSecurityNoAdminRights`). |
+| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`400`, code `63`; its password: code `67`). |
 | `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), set the loggers and the configuration that can change. The event log and the loggers are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries` and set loggers; another database's read the lines that name their database (`database=<name>`). |
 
 ### Capabilities
@@ -397,6 +397,10 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
 | `}DimensionSecurity` | `}Dimensions`, `}Groups` | Dimensions |
 | `}ElementSecurity_<dim>` | `<dim>`, `}Groups` | Elements of `<dim>` (all hierarchies) |
 
+* A cube of rights is made over the dimensions of the table, in that order (`}ProcessSecurity`,
+  `}ChoreSecurity`, `}ClientGroups` and `}Capabilities` over theirs too): over others it is
+  refused (`400`), as rights are read by position. So is a `}CellSecurity_<cube>` whose dimensions
+  are not some of the cube's followed by `}Groups`: it would restrict nothing.
 * A user's right is the highest right of any of their groups.
 * While a security cube does not exist, everything it would govern is fully accessible. Once it
   exists, an object without an entry for any of the user's groups is `NONE`.
@@ -446,8 +450,8 @@ listed and read by those who may put them there (`ADMIN`, `DataAdmin`).
 
 ## Cell security
 
-`}CellSecurity_<cube>` holds rights per cell for groups: its dimensions are some of the cube's (in
-order), then `}Groups`, as on the reference server. For users outside `ADMIN` and `DataAdmin` (cell
+`}CellSecurity_<cube>` holds rights per cell for groups: its dimensions are some of the cube's,
+then `}Groups`, as on the reference server. For users outside `ADMIN` and `DataAdmin` (cell
 security does not reach `DataAdmin` on the reference server, an entry for it included):
 * the most permissive level among the user's groups applies to exactly that cell (an entry on a
   consolidation does not reach its children); cells without an entry are unrestricted;
