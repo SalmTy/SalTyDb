@@ -304,6 +304,7 @@ fn writers(
     within(120, "writers", move || {
         let stop = AtomicBool::new(false);
         std::thread::scope(|sc| {
+            let _ends = saltydb_server::testkit::Stops(&stop);
             let hs: Vec<_> = (0..nodes.len())
                 .map(|i| {
                     let (nodes, stop) = (&nodes, &stop);
@@ -597,6 +598,7 @@ fn readers_on_copies_never_see_half_a_transfer() {
         let bad = AtomicU64::new(0);
         let q = "SELECT {[Region].[Region].[Total], [Region].[Region].[R0], [Region].[Region].[R1], [Region].[Region].[R2], [Region].[Region].[R3], [Region].[Region].[R4], [Region].[Region].[R5], [Region].[Region].[R6], [Region].[Region].[R7], [Region].[Region].[R8], [Region].[Region].[R9]} ON 0 FROM [K0] WHERE ([Measure].[Measure].[Units])";
         std::thread::scope(|sc| {
+            let _ends = saltydb_server::testkit::Stops(&stop);
             sc.spawn(|| {
                 let mut k = 0usize;
                 while !stop.load(Ordering::Relaxed) {
@@ -745,6 +747,7 @@ fn a_cube_deleted_on_one_node_while_written_through_another() {
     within(90, "delete under writes", move || {
         let stop = AtomicBool::new(false);
         std::thread::scope(|sc| {
+            let _ends = saltydb_server::testkit::Stops(&stop);
             sc.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     let s = n2[1].write("K0", "R1", "Sales", 1.0);
@@ -1009,6 +1012,7 @@ fn increments_while_their_cube_moves_are_counted_once() {
     let (ok, unsure, moves) = within(180, "bumps under moves", move || {
         let (ok, unsure, stop) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
         let moves = std::thread::scope(|sc| {
+            let _ends = saltydb_server::testkit::Stops(&stop);
             for n in n2.iter() {
                 let (ok, unsure, stop) = (&ok, &unsure, &stop);
                 sc.spawn(move || {
@@ -1073,6 +1077,7 @@ fn a_write_read_back_while_its_cube_moves_is_the_one_written() {
             let wrong = std::sync::Mutex::new(Vec::new());
             let read = AtomicU64::new(0);
             let (moves, last) = std::thread::scope(|sc| {
+                let _ends = saltydb_server::testkit::Stops(&stop);
                 let writers: Vec<_> = (0..n2.len())
                     .map(|i| {
                         let (nodes, stop, wrong, read, progress) = (&n2, &stop, &wrong, &read, &progress);

@@ -1875,6 +1875,7 @@ fn cubes_move_between_shards() {
     // write lands on the new shard).
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for n in &nodes {
             let (stop, want) = (&stop, &want);
             s.spawn(move || {

@@ -489,6 +489,17 @@ pub mod http {
     }
 }
 
+/// Tells the threads of a scope to stop as it ends, by a panic too. (A wait
+/// that ran out beside writers that go on until told left them running, for
+/// minutes, and with them the test: its message was never seen.)
+pub struct Stops<'a>(pub &'a std::sync::atomic::AtomicBool);
+
+impl Drop for Stops<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// What every node of a cluster is at, for the message of a test that
 /// failed: each group's state, leader, term and positions, what the node
 /// went through lately (terms, votes and connections, each with the time it
@@ -515,4 +526,24 @@ pub fn cluster_report<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Registry
         }
     }
     out
+}
+
+/// A wait that fails beside threads that go on until told ends them.
+#[test]
+fn a_wait_that_fails_stops_the_threads_beside_it() {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let began = std::time::Instant::now();
+    let failed = std::panic::catch_unwind(|| {
+        std::thread::scope(|s| {
+            let _ends = Stops(&stop);
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) && began.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            // (Not told to the hook, by which another test counts the panics.)
+            std::panic::resume_unwind(Box::new("the wait ran out"));
+        })
+    });
+    assert!(failed.is_err() && began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
 }

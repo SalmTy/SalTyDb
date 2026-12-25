@@ -304,11 +304,15 @@ impl Node {
     #[track_caller]
     fn ok_again(&self, method: &str, path: &str, body: Value) -> Value {
         let deadline = Instant::now() + Duration::from_secs(40);
+        // (Whether an answer before said that it is not known whether the
+        // change was made: it was, where it is refused as made already.)
+        let mut unknown = false;
         loop {
             let (s, v) = self.call(method, path, Some(body.clone()));
-            if (200..300).contains(&s) {
+            if (200..300).contains(&s) || (unknown && s == 400 && v.to_string().contains("already exists")) {
                 return v;
             }
+            unknown |= told(s, &v) == Told::Unknown;
             assert!(s == 503 && Instant::now() < deadline, "{method} {path} on {}: {s} {v}", IDS[self.me]);
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1036,6 +1040,7 @@ fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, durin
     let stop = AtomicBool::new(false);
     let writers: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = writers
             .iter()
             .enumerate()
@@ -1072,6 +1077,7 @@ fn bumps(fleet: &Fleet, via: &[usize], cube: &str, region: &str, tail: u64, duri
     let (made, unknown) = (AtomicU64::new(0), AtomicU64::new(0));
     let runners: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for n in &runners {
             let (stop, made, unknown) = (&stop, &made, &unknown);
             sc.spawn(move || {
@@ -2250,6 +2256,7 @@ fn runs_deleting_and_adding_again_an_element_others_write() {
     let stop = AtomicBool::new(false);
     let (a, b, c) = (fleet.n(0), fleet.n(1), fleet.n(2));
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for (w, n) in [&b, &c].into_iter().enumerate() {
             let stop = &stop;
             sc.spawn(move || {
@@ -2290,6 +2297,7 @@ fn runs_writing_numbers_to_an_element_retyped_as_text_meanwhile() {
     let (a, b) = (fleet.n(0), fleet.n(1));
     let mut text = false;
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let stop = &stop;
         let h = sc.spawn(move || {
             let mut runs = 0;
@@ -2363,6 +2371,7 @@ fn runs_destroying_and_making_again_a_cube_others_write() {
     let stop = AtomicBool::new(false);
     let (a, b, c) = (fleet.n(0), fleet.n(1), fleet.n(2));
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for (w, n) in [&b, &c].into_iter().enumerate() {
             let stop = &stop;
             sc.spawn(move || {
@@ -2827,6 +2836,7 @@ fn an_element_deleted_while_read_through_every_node() {
     let deleted = AtomicBool::new(false);
     let nodes = fleet.up();
     let wrong: Vec<String> = std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .map(|n| {
@@ -3108,7 +3118,14 @@ impl Made {
                 _ => {}
             }
             if *tc == Told::Made {
-                let v = n.cell(cube, &e, "Sales");
+                // (Asked again where no answer comes: that says nothing of
+                // the cell.)
+                let deadline = Instant::now() + Duration::from_secs(40);
+                let mut v = n.cell(cube, &e, "Sales");
+                while v.is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                    v = n.cell(cube, &e, "Sales");
+                }
                 assert!(
                     v.as_ref().is_some_and(|v| same(v, &json!(i + 1))),
                     "{e}'s cell was answered made and reads {v:?}"
@@ -3124,6 +3141,7 @@ fn elements_while(fleet: &Fleet, via: &[usize], prefix: &str, cube: &str, tail: 
     let stop = AtomicBool::new(false);
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .enumerate()
@@ -3199,6 +3217,7 @@ fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce())
     let made = AtomicUsize::new(0);
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .map(|n| {
@@ -3291,6 +3310,7 @@ fn the_node_running_model_changing_runs_killed_in_the_middle() {
     let made = AtomicUsize::new(0);
     let mut told = Vec::new();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let (node, stop, made) = (&node, &stop, &made);
         let h = sc.spawn(move || {
             let mut out = Vec::new();
@@ -3347,6 +3367,7 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
     let nodes: Vec<Arc<Node>> = fleet.others(victim).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
     let told: Vec<(String, bool)> = std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .map(|n| {
@@ -4892,6 +4913,7 @@ fn a_cube_deleted_while_written_through_the_other_nodes() {
     let stop = AtomicBool::new(false);
     let (a, b, c) = (fleet.n(0), fleet.n(1), fleet.n(2));
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for (w, n) in [&b, &c].into_iter().enumerate() {
             let stop = &stop;
             sc.spawn(move || {
