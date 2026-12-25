@@ -399,3 +399,27 @@ fn a_session_has_the_groups_of_a_memberships_cube_made_again() {
     assert_eq!(version(), before, "as many writes as the first cube had");
     assert!(make("After") >= 400, "still in ADMIN by the cube deleted");
 }
+
+/// A session of before its user's password changed ends, also where its
+/// cookie comes with the new password or with a token: what is given then is
+/// the cookie of a new session, which goes on by its cookie alone.
+#[test]
+fn a_session_of_an_earlier_password_does_not_go_on_with_the_new_one() {
+    let s = model();
+    let status = |cookie: &str| who(&s, D, &[("Cookie", cookie)]).0;
+    let (bearer, _) = application_token(&s, "u", Value::Null);
+    for (password, by_token) in [("pw2", false), ("pw3", true)] {
+        let old = if by_token { opened_with(&s, &[("Authorization", &bearer)]) } else { s.sign_in(D, "u", "pw") };
+        assert_eq!(status(&old), 200);
+        s.ok(D, "PATCH", "Users('u')", json!({ "Password": password }));
+        let auth = if by_token { bearer.clone() } else { basic("u", password) };
+        let new = opened_with(&s, &[("Cookie", &old), ("Authorization", &auth)]);
+        assert_ne!(new, old);
+        assert_eq!((status(&new), status(&old)), (200, 401), "{password}");
+        // The token sent alone, from now on, has that session too.
+        if by_token {
+            assert_eq!(opened_with(&s, &[("Authorization", &auth)]), new);
+            assert_eq!(status(&new), 200);
+        }
+    }
+}

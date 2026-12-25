@@ -53,7 +53,8 @@ user it was made for (see [Application tokens](#application-tokens)).
   as they are at the request and, of an OAuth token, the groups that very token names; it ends
   with the token (an application token revoked or expired, an OAuth token past its `exp`). A
   request that sends the cookie with a later credential of the same user goes on in the session
-  by that credential. A session opened [acting as another user](#acting-as-another-user) ends
+  by that credential (one of before the user's password changed has ended all the same: the
+  request is answered with the cookie of a new session). A session opened [acting as another user](#acting-as-another-user) ends
   too when who opened it may not act as that user any more, is disabled or deleted, or has
   another password. A change of a user's
   password closes the user's other sessions; the session that changed it goes on. A request
