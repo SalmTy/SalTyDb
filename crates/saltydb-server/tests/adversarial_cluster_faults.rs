@@ -2624,7 +2624,20 @@ fn a_node_added_while_another_is_down() {
     assert!(began.elapsed() < Duration::from_secs(60), "AddNode took {:?}", began.elapsed());
     assert!(s == 204 || s == 503, "AddNode with a node down: {s} {b}");
     ledger.fill_again(&fleet, &[0, 1], "K0", 10..20);
+    // (The catalog led by a node c knows: c, which missed the change that
+    // added d, takes no connection from d. Where d had come to lead it, c
+    // waited for good.)
+    let hold = |held: bool| {
+        if s == 204 {
+            fleet.n(3).registry.cluster().unwrap().hold("SalTyDB", None, held).unwrap();
+        }
+    };
+    hold(true);
+    wait_until("a or b to lead the catalog", || fleet.n(0).leads(None) || fleet.n(1).leads(None));
     fleet.start(2);
+    let nodes = || fleet.n(2).registry.cluster().unwrap().membership().nodes.len();
+    wait_until("c to learn of the node added", || s != 204 || nodes() == 4);
+    hold(false);
     if s != 204 {
         let (s, b) = fleet.add_node(1, 3);
         assert_eq!(s, 204, "AddNode with every node up: {b}");
