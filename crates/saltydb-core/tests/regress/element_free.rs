@@ -232,6 +232,66 @@ fn unknown_members_are_concealed_only_where_some_are_hidden() {
     assert_eq!(ask(), Ok("a1".to_string()));
 }
 
+/// A static subset keeps the name of an element deleted since: a picklist
+/// of it neither offers nor takes that name, whoever asks and whether or
+/// not there is any element security.
+#[test]
+fn a_picklist_of_a_subset_offers_no_element_that_is_gone() {
+    let db = sample();
+    db.execute(vec![
+        Op::AddElement {
+            dimension: "Z".into(),
+            hierarchy: String::new(),
+            name: "z3".into(),
+            element_type: saltydb_core::ElementType::Numeric,
+        },
+        Op::CreateSubset {
+            dimension: "Z".into(),
+            hierarchy: String::new(),
+            name: "S".into(),
+            expression: None,
+            elements: vec!["z1".into(), "z2".into(), "z3".into()],
+        },
+        Op::AddAttribute { dimension: "M".into(), name: "Picklist".into(), kind: saltydb_core::AttributeKind::String },
+        Op::SetAttribute {
+            dimension: "M".into(),
+            hierarchy: String::new(),
+            element: "x".into(),
+            attribute: "Picklist".into(),
+            value: Some(saltydb_core::AttrValue::Text("subset:Z:S".into())),
+        },
+    ])
+    .unwrap();
+    // What each is offered, and which of the three names a write is refused.
+    let answers = |filter: &dyn MemberFilter, model: &Model| {
+        let q = mdx::parse_query("SELECT {[M].[M].[x]} ON 0, {[A].[A].[a1]} ON 1 FROM [C]").unwrap();
+        let r = mdx::execute(model, &q, MdxOptions::default(), filter).unwrap();
+        let list = r.cells.into_iter().next().unwrap().picklist.map(|p| p.join(",")).unwrap_or_default();
+        let c = model.cube("C").unwrap();
+        let coords = model.resolve(c, &specs(&["a1", "x", "z1"])).unwrap();
+        let refused = ["z1", "z2", "z3"]
+            .map(|name| saltydb_core::picklist::refuses(model, c, &coords, &CellValue::String(name.into()), filter));
+        (list, refused)
+    };
+    let both = || {
+        let model = db.model();
+        let p = Principal::for_user(&model, "u1").unwrap();
+        let user = ElementFilter::new(&model, &p);
+        [answers(&user, &model), answers(&mdx::AllowAll, &model)]
+    };
+    let whole = ("z1,z2,z3".to_string(), [false, false, false]);
+    assert_eq!(both(), [whole.clone(), whole.clone()]);
+    db.execute(vec![Op::DeleteElement { dimension: "Z".into(), hierarchy: String::new(), name: "z2".into() }]).unwrap();
+    let left = ("z1,z3".to_string(), [false, true, false]);
+    assert_eq!(both(), [left.clone(), left.clone()], "with no element security");
+    cube(&db, "}ElementSecurity_A", &["A", "}Groups"]);
+    put_s(&db, "}ElementSecurity_A", &["a1", "G1"], "READ");
+    assert_eq!(both(), [left.clone(), left.clone()], "with some, of another dimension");
+    cube(&db, "}ElementSecurity_Z", &["Z", "}Groups"]);
+    put_s(&db, "}ElementSecurity_Z", &["z1", "G1"], "READ");
+    assert_eq!(both(), [("z1".to_string(), [false, true, true]), left], "with a right on one of those left");
+}
+
 /// The elements a picklist of a dimension offers: all of them, asked about
 /// nobody, where none can be hidden; the user's where some are.
 #[test]

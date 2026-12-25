@@ -217,12 +217,15 @@ fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<Stri
         let d = model.dimension(dim).ok()?;
         let h = d.default_hierarchy()?;
         let s = h.subset(sub)?;
+        let hidden = filter.restricts_elements();
         return Some(match &s.expression {
-            None if !filter.restricts_elements() => s.elements.clone(),
+            // (The names of elements deleted since stay in a subset.)
             None => s
                 .elements
                 .iter()
-                .filter(|name| d.try_lookup_in(h, name).is_some_and(|e| filter.visible(d.name(), h.name(), e)))
+                .filter(|name| {
+                    d.try_lookup_in(h, name).is_some_and(|e| !hidden || filter.visible(d.name(), h.name(), e))
+                })
                 .cloned()
                 .collect(),
             Some(expr) => {

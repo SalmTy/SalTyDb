@@ -11,6 +11,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - A sandbox that had been read stayed in memory once it was discarded, published, shared or deleted (or its cube, its owner or the whole database went), until the server stopped: its cells, the cells of the cube under it and all of the model as it was read through it. A process that read and wrote in a sandbox by turns left as much behind at every write, with a copy of all the sandbox's cells. All of it is freed now, and such a process writes the sandbox's cells in place.
 - Queries that want the first tuples of a set (`HEAD` of a filter or of a difference, `.Item(0)`, a count compared with a number) stop as early for every user as for an administrator in a database that has no element security cube: every user but an administrator was taken to be kept from some elements, so the whole set was made and asked about member by member.
 - Editing one user's private subset no longer copies every user's: it took longer, and more memory for a moment, the more private subsets all users had together. Nor does a request of a session copy the session's own subsets, three times over and in part while every other session waited.
+- A picklist of a static subset (`subset:Dimension:Subset`) no longer offers administrators, nor takes from them, the names of elements deleted since; other users were not offered them.
 
 ## 0.9.0-beta.27
 
