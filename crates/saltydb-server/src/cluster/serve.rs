@@ -244,6 +244,10 @@ pub(super) fn start_group(
     if let Some((log, after)) = sized {
         cluster.handle.spawn(watch_log_size(raft.clone(), log, after));
     }
+    let timeout = Duration::from_millis(cfg.election_timeout_ms);
+    let campaign = Arc::new(elections::Campaign::default());
+    cluster.campaigns.lock().insert((db.name().to_string(), group), campaign.clone());
+    cluster.handle.spawn(elections::space_elections(raft.clone(), log_of_group.clone(), campaign.clone(), timeout));
     // A group that stops on this node (a storage error) takes part in nothing
     // more until the server restarts: said, not left silent (robustness D1).
     let watched = raft.clone();
@@ -332,7 +336,7 @@ pub(super) fn started_at(dir: &std::path::Path) -> usize {
 async fn watch_log_size(raft: Raft, log: LogStore, after: u64) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let (written, image) = log.since_snapshot();
+        let (written, image) = crate::raft::on_disk(|| log.since_snapshot());
         if written >= after.max(image) {
             if raft.trigger().snapshot().await.is_err() {
                 return;
@@ -792,6 +796,12 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         Msg::Vote { db, group, req } => {
             let raft = consensus(cluster, &db, group, to)?;
             let (began, asked) = (Instant::now(), req.vote);
+            #[cfg(feature = "test-support")]
+            {
+                // (Let go of first: the votes are late side by side.)
+                let late = *cluster.votes_late.lock();
+                std::thread::sleep(late);
+            }
             let answer = cluster.run(async move { raft.vote(req).await })?.map_err(io_err)?;
             cluster.story.tell(|| {
                 let (group, by) = (group_name(&db, group), asked.leader_id.node_id);

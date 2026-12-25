@@ -236,12 +236,25 @@ cubes that exceed one machine.
   1 on a single machine). The shard log *is* the Raft log.
 * Leader failure: a follower that has not heard from its leader for 0.75 to 1 s stands for
   election (twice `Cluster.ElectionTimeoutMs`, during which it would refuse another candidate
-  too, plus a wait of its own drawn between one and two times that value), and a majority
-  elects it in one round trip. A round that fails (two candidates at once, or a candidate whose
-  log is an entry behind) is followed by the next after the same wait. Measured in
-  containers: a new leader 0.9 to 2.3 s after a leader is killed, 1.6 s at the median, the
-  kill itself included; it was 1.4 to 4.2 s (median 3.5 s) with timeouts of 400 to 800 ms.
-  Routing follows the catalog's leader hints, clients retry transparently on the server side.
+  too, plus a wait of its own drawn between one and two times that value), and a majority elects
+  it in one round trip. A round that fails (two candidates at once, or a candidate whose log is
+  an entry behind) is followed by the next after the same wait, and by each after that after a
+  longer one: two to four times `Cluster.ElectionTimeoutMs` after the second round without a
+  leader, doubled up to eight to sixteen times (2 to 4 s), and on a disk that is slow eight to
+  sixteen times as long as the member's last vote took to be written (40 s at most). A vote is
+  written to disk on both nodes before it counts; where that and the message take longer than the
+  time between two rounds, each round was ended by the next and no leader came for as long as the
+  nodes were slow. A vote that comes late still counts while a member waits. A node is asked for
+  one vote of a group at a time, and a late answer (to a vote for the longest wait, to a
+  heartbeat for four election timeouts) is waited for on the connection it was asked on: given up
+  sooner and asked again at once on a new connection, each cost the busy node a thread more. A
+  member told that another refused its vote for one of its own, though it has less of the log,
+  asks again within an election timeout: only one of the two can be elected. The threads that
+  serve the other nodes' connections are used again (a new one can begin seconds late on a busy
+  machine). Measured in containers: a new leader 0.9 to 2.3 s after a leader is killed, 1.6 s at
+  the median, the kill itself included; it was 1.4 to 4.2 s (median 3.5 s) with timeouts of 400
+  to 800 ms. Routing follows the catalog's leader hints, clients retry transparently on the
+  server side.
 * A node that comes back must hear from its leaders at once: a node left without word for
   an election timeout stands for election itself, with a higher term, and unseats every
   healthy leader. Other nodes therefore never skip a node they failed to reach: they try it

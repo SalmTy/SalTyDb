@@ -292,6 +292,7 @@ enum Msg {
     },
 }
 
+mod elections;
 mod founding;
 mod frame;
 mod members;
@@ -680,6 +681,13 @@ pub struct Cluster {
     /// Why the cluster is not founded yet, as the node that founds it last
     /// found (see `founding`).
     waits: Mutex<String>,
+    /// The votes being asked of the other nodes (see `elections`).
+    votes: elections::VoteTurns,
+    /// Per group started here, what its elections go by.
+    campaigns: Mutex<HashMap<(String, Group), Arc<elections::Campaign>>>,
+    /// See `answer_votes_after`.
+    #[cfg(feature = "test-support")]
+    votes_late: Mutex<Duration>,
     /// What its groups went through (tests: see `story`).
     story: story::Story,
 }
@@ -799,6 +807,10 @@ impl Cluster {
             turned: Turned::default(),
             catalogs_led: Mutex::new(HashMap::new()),
             waits: Mutex::new(String::new()),
+            votes: elections::VoteTurns::default(),
+            campaigns: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            votes_late: Mutex::default(),
             story: story::Story::default(),
         });
         if let Some(m) = known {
@@ -864,6 +876,9 @@ impl Cluster {
         let raft =
             self.raft(db, group).ok_or_else(|| io_err(format!("no member of {} here", group_name(db, group))))?;
         raft.runtime_config().heartbeat(!held);
+        if let Some(campaign) = self.campaigns.lock().get(&(db.to_string(), group)) {
+            campaign.held.store(held, Ordering::Release);
+        }
         raft.runtime_config().elect(!held);
         Ok(())
     }
@@ -881,6 +896,20 @@ impl Cluster {
     #[cfg(feature = "test-support")]
     pub fn hold_adding(&self, before: Option<members::AddStep>) {
         *self.adding_held.lock() = before;
+    }
+
+    /// Has this node take so long to answer when it is asked for a vote
+    /// (tests: a disk or a processor with too much to do).
+    #[cfg(feature = "test-support")]
+    pub fn answer_votes_after(&self, late: Duration) {
+        *self.votes_late.lock() = late;
+    }
+
+    /// Has this node's votes take so much longer to be written to disk
+    /// (tests; for the groups that run by now).
+    #[cfg(feature = "test-support")]
+    pub fn save_votes_after(&self, late: Duration) {
+        self.logs.lock().values().for_each(|log| log.save_votes_after(late));
     }
 
     /// What this node's member of each group is at, a line each: its state,
@@ -1146,7 +1175,10 @@ impl Cluster {
                         peer.mark_down();
                     }
                     last = Some(e);
-                    if !idempotent || attempt == 1 {
+                    // (Nor is a node that is late asked the same again on
+                    // another connection.)
+                    let late = gave_up && matches!(wait, Wait::For(_));
+                    if !idempotent || attempt == 1 || late {
                         break;
                     }
                 }
@@ -2208,6 +2240,8 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
 
 #[cfg(test)]
 mod adding_tests;
+#[cfg(test)]
+mod election_tests;
 #[cfg(test)]
 mod founding_tests;
 #[cfg(test)]

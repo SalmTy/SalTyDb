@@ -27,7 +27,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use futures_util::{Stream, TryStreamExt};
@@ -859,6 +859,11 @@ pub struct LogStore {
     purging: Arc<Mutex<Purging>>,
     /// `Purging::holding`, read without its lock.
     holding: Arc<AtomicBool>,
+    /// See `vote_saved_in`.
+    vote_saved_in: Arc<AtomicU64>,
+    /// See `save_votes_after`.
+    #[cfg(feature = "test-support")]
+    votes_late: Arc<AtomicU64>,
 }
 
 /// A purge is made durable only up to what the state machine has made
@@ -958,6 +963,18 @@ impl LogInner {
 }
 
 impl LogStore {
+    /// How long the last vote took to be written to disk (without a lock:
+    /// one is held while a vote is written).
+    pub fn vote_saved_in(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.vote_saved_in.load(Ordering::Relaxed))
+    }
+
+    /// Has a vote take so much longer to be written (tests: a slow disk).
+    #[cfg(feature = "test-support")]
+    pub fn save_votes_after(&self, late: std::time::Duration) {
+        self.votes_late.store(late.as_millis() as u64, Ordering::Relaxed);
+    }
+
     /// How many times this member saved a vote since it was started, and
     /// how long the last and the slowest took (tests: an election that no
     /// disk is fast enough for).
@@ -1049,6 +1066,9 @@ impl LogStore {
             dir: dir.into(),
             purging: Arc::new(Mutex::new(Purging { holding: holding.clone(), ..Purging::default() })),
             holding,
+            vote_saved_in: Arc::default(),
+            #[cfg(feature = "test-support")]
+            votes_late: Arc::default(),
             saving: Arc::new(Mutex::new(())),
             staged: Arc::new(Staged::new(dir.join("staged"))),
             inner: Arc::new(Mutex::new(LogInner {
@@ -1381,9 +1401,16 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         on_disk(|| {
-            let mut inner = self.inner.lock();
+            // (The log's lock not held as it is written: whatever looked at
+            // the log meanwhile kept a thread of the consensus runtime, and
+            // with it the heartbeats of the node's other groups, for as long
+            // as the disk took. Votes are saved one at a time.)
             let began = std::time::Instant::now();
+            #[cfg(feature = "test-support")]
+            std::thread::sleep(std::time::Duration::from_millis(self.votes_late.load(Ordering::Relaxed)));
             write_kept(&self.dir, VOTE_FILE, vote)?;
+            self.vote_saved_in.store(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let mut inner = self.inner.lock();
             inner.vote = Some(*vote);
             let (n, _, worst) = inner.vote_saves;
             inner.vote_saves = (n + 1, began.elapsed(), worst.max(began.elapsed()));
@@ -1459,7 +1486,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 /// worker. Two groups syncing at once held both workers, and every group's
 /// heartbeats, timers and votes waited (architecture A5). On a runtime of
 /// one thread (tests) it runs in place.
-fn on_disk<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn on_disk<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
@@ -1909,6 +1936,28 @@ mod tests {
             assert!(both, "the tasks did not both reach the disk");
             assert!(beat == 7 && took < limit, "no worker left for a heartbeat: it took {took:?}");
         });
+    }
+
+    /// A vote on its way to a slow disk does not hold the log: what looks at
+    /// the log meanwhile (its size, once a second) is not held up on a thread
+    /// of the consensus runtime.
+    #[test]
+    fn a_vote_being_saved_does_not_hold_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        log.save_votes_after(std::time::Duration::from_millis(1500));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let mut saving = log.clone();
+        let saved = runtime.spawn(async move { saving.save_vote(&Vote::new(3, 1)).await });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let began = std::time::Instant::now();
+        log.since_snapshot();
+        let took = began.elapsed();
+        assert!(!saved.is_finished(), "the vote was saved already");
+        assert!(took < std::time::Duration::from_millis(700), "held up for {took:?}");
+        runtime.block_on(saved).unwrap().unwrap();
+        assert!(log.vote_saved_in() >= std::time::Duration::from_millis(1500), "{:?}", log.vote_saved_in());
+        assert_eq!(runtime.block_on(log.clone().read_vote()).unwrap(), Some(Vote::new(3, 1)));
     }
 
     /// A group's folder is marked with the version of what it keeps when it
