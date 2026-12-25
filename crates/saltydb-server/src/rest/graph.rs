@@ -29,13 +29,28 @@ pub(crate) enum Node {
     /// A tuple of an axis; of a cellset's, with the path of the axis's
     /// tuples (`Cellsets('id')/Axes(1)/Tuples`).
     Tuple(Arc<AxisResult>, usize, Option<Arc<str>>),
-    /// A member; a tuple's with its `DisplayInfo` and `DisplayInfoAbove`.
-    Member(Box<AxisMember>, Option<(i64, i64)>),
+    /// A member; a tuple's with where it is on its axis, which says its
+    /// `DisplayInfo` and `DisplayInfoAbove` to a reader of them.
+    Member(Box<AxisMember>, Option<OnAxis>),
     /// A level of a hierarchy, by MDX depth (root = 0).
     Level(Arc<Dimension>, String, u32),
     Cell(Arc<Cellset>, usize),
     /// An element's attributes in a language (`None`: as they are without).
     Locale(Arc<Dimension>, Arc<str>, ElementId, Option<String>, Arc<Vec<(String, CellValue)>>),
+}
+
+/// A place in a tuple of an axis.
+#[derive(Clone)]
+pub(crate) struct OnAxis {
+    axis: Arc<AxisResult>,
+    tuple: usize,
+    member: usize,
+}
+
+impl OnAxis {
+    fn member(&self) -> saltydb_core::mdx::TupleMember<'_> {
+        self.axis.tuples.at(self.tuple).get(self.member).expect("a member of the tuple")
+    }
 }
 
 /// Where a subset lives.
@@ -600,12 +615,12 @@ impl Node {
                 if wants("Attributes") {
                     m.insert("Attributes".into(), member_attributes(mem));
                 }
-                if let Some((info, above)) = display {
+                if let Some(place) = display {
                     if keep("DisplayInfo") {
-                        m.insert("DisplayInfo".into(), (*info).into());
+                        m.insert("DisplayInfo".into(), place.member().display_info().into());
                     }
                     if keep("DisplayInfoAbove") {
-                        m.insert("DisplayInfoAbove".into(), (*above).into());
+                        m.insert("DisplayInfoAbove".into(), place.member().display_info_above().into());
                     }
                 }
             }
@@ -975,12 +990,21 @@ impl Node {
                 let mut tuples = Vec::new();
                 for a in &cs.axes {
                     let n = a.tuples.len().max(1);
-                    tuples.push(a.tuples.get(o % n));
+                    tuples.push(a.tuples.get(o % n).map(|t| (a, o % n, t.len())));
                     o /= n;
                 }
-                Nav::Many(tuples.into_iter().rev().flatten().flat_map(|t| t.iter().map(tuple_member)).collect())
+                Nav::Many(
+                    tuples
+                        .into_iter()
+                        .rev()
+                        .flatten()
+                        .flat_map(|(a, tuple, len)| (0..len).map(move |n| tuple_member(a, tuple, n)))
+                        .collect(),
+                )
             }
-            (Node::Tuple(a, i, _), "members") => Nav::Many(a.tuples.at(*i).iter().map(tuple_member).collect()),
+            (Node::Tuple(a, i, _), "members") => {
+                Nav::Many((0..a.tuples.at(*i).len()).map(|n| tuple_member(a, *i, n)).collect())
+            }
             (Node::Member(m, _), "hierarchy") => {
                 Nav::One(Node::Hierarchy(m.dimension.clone(), m.hierarchy.to_string()))
             }
@@ -1122,9 +1146,10 @@ impl Node {
     }
 }
 
-/// A member of a tuple.
-fn tuple_member(m: saltydb_core::mdx::TupleMember<'_>) -> Node {
-    Node::Member(Box::new(m.member.clone()), Some((m.display_info, m.display_info_above)))
+/// Member `member` of a tuple of `axis`.
+fn tuple_member(axis: &Arc<AxisResult>, tuple: usize, member: usize) -> Node {
+    let place = OnAxis { axis: axis.clone(), tuple, member };
+    Node::Member(Box::new(place.member().member.clone()), Some(place))
 }
 
 /// A member of a hierarchy outside any axis (no display info).

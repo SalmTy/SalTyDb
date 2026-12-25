@@ -337,12 +337,12 @@ fn execute_query(
         }
     }
     // Read through a sandbox: the cells it changed are marked (`Updateable`
-    // 0x10). (Nothing to do outside one.)
-    if db.sandbox().is_some() && database.is_none() {
-        if let Ok(cube) = model.cube(&result.cube) {
-            saltydb_core::sandbox::mark_changed(&model, cube, &mut result.cells);
-        }
-    }
+    // 0x10) by the first reader of that, as they are now. (None outside
+    // one.)
+    let sandbox = match db.sandbox() {
+        Some(_) if database.is_none() => model.cube(&result.cube).ok().and_then(|c| c.sandbox_state().cloned()),
+        _ => None,
+    };
     let dimensions = model.cube(&result.cube).and_then(|c| model.cube_dimensions(c)).unwrap_or_default();
     let cellset = svc.cellsets.insert(
         &svc.owner(),
@@ -354,6 +354,7 @@ fn execute_query(
         result.cell_properties.as_deref(),
         result.flags_pending,
         !opts_mdx.cell_flags,
+        sandbox,
     );
     // (Made inside a change set: it goes if the change set is undone.)
     if db.database().is_none() {
@@ -809,17 +810,9 @@ fn page_consolidated(cs: &Cellset) -> (Vec<bool>, Vec<bool>) {
                     .iter()
                     .map(|m| m.element.is_some_and(|e| !m.dimension.element_type(e).is_leaf()))
                     .collect();
-                let (width, len, mut places) = a.tuples.places();
-                (0..len)
-                    .map(|_| {
-                        let mut any = false;
-                        for _ in 0..width {
-                            if let Some((m, _, _)) = places.next() {
-                                any |= member_cons[m as usize];
-                            }
-                        }
-                        any
-                    })
+                let (width, places) = a.tuples.member_places();
+                (0..a.tuples.len())
+                    .map(|t| places[t * width..(t + 1) * width].iter().any(|m| member_cons[*m as usize]))
                     .collect()
             }
         }
@@ -978,6 +971,7 @@ mod tests {
             None,
             false,
             false,
+            None,
         );
         let cells = cs.cells.read();
         let n = cells.len();

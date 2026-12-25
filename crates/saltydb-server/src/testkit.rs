@@ -72,6 +72,21 @@ pub fn cellset_writes_pending(registry: &Registry, db: &str, id: &str) -> Option
     registry.cellset_writes_pending(db, id)
 }
 
+/// Whether cellset `id` of database `db` has the cells changed in the
+/// sandbox it was read through still to mark (`None`: no such cellset):
+/// a request that showed values alone leaves them to a reader of
+/// `Updateable`.
+pub fn cellset_sandbox_pending(registry: &Registry, db: &str, id: &str) -> Option<bool> {
+    registry.cellset_sandbox_pending(db, id)
+}
+
+/// Per axis of cellset `id` of database `db`, whether its `DisplayInfo`
+/// and `DisplayInfoAbove` were worked out (`None`: no such cellset): each
+/// is left to a request that shows it.
+pub fn cellset_display_flags(registry: &Registry, db: &str, id: &str) -> Option<Vec<(bool, bool)>> {
+    registry.cellset_display_flags(db, id)
+}
+
 /// Serves one database kept in `dir`, its log not synced (a test's data
 /// need not outlive it), as `tune` changes its configuration.
 pub fn serve_database(name: &str, dir: &Path, tune: impl FnOnce(&mut DatabaseConfig)) -> Served {

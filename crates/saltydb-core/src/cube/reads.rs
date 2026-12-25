@@ -558,6 +558,24 @@ impl Cube {
     }
 
     /// The numeric cells changed after version `from` up to `to`, with
+    /// their values at `from`, and whether string cells may have been,
+    /// which are not listed. `None` as [`Self::changed_cells`], but for
+    /// those.
+    pub(crate) fn numbers_changed(
+        &self,
+        from: u64,
+        to: u64,
+        limit: usize,
+    ) -> Option<(FxHashMap<Box<[ElementId]>, f64>, bool)> {
+        if self.base.is_some() {
+            return None;
+        }
+        let mut changes = self.changes.lock();
+        let texts = changes.text_changed_since(from);
+        changes.changed(from, to, limit).map(|numbers| (numbers, texts))
+    }
+
+    /// The numeric cells changed after version `from` up to `to`, with
     /// their values at `to` (where [`Self::changed_cells`] gives them at
     /// `from`): for a reader of an earlier version than something kept is
     /// of. A query that began before a write found the totals others had

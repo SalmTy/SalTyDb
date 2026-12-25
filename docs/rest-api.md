@@ -746,8 +746,9 @@ sandbox read 274 (`0x112`), a held leaf 514 (`0x202`), a held consolidation 2050
 rule's cell 268435716 (`0x10000104`), a read-only cell 268435713 (`0x10000101`), a read-only
 rule's cell 268435717 (`0x10000105`) and a calculated member's cell 268435460 (`0x10000004`, no
 hold nor sandbox bit). Reading it works out the cells' picklists as `HasPicklist` does. Which
-cells a sandbox changed is worked out when the query runs (the cellset keeps it, as it keeps
-the values); the holds as each reader comes (those on another database's cube, `FROM [db].[cube]`,
+cells a sandbox changed is worked out by the first reader of `Updateable`, as of the query (what
+was written, published or discarded since makes no difference, as for the values); the holds as
+each reader comes (those on another database's cube, `FROM [db].[cube]`,
 when the query runs). Not followed: the reference server marks `0x10` on
 a rule's cell whose rule read a changed cell (here a rule's cell is never marked; whether its
 value is the base's is not asked either), and on a changed cell under a lock (here a locked cell

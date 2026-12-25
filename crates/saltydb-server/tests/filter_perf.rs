@@ -296,7 +296,9 @@ fn model(base: &str, registry: &saltydb_server::Registry) {
 
 /// Sandboxes `sb0` (nothing changed) and `sb`: 200 leaves of `Big`
 /// changed (column C1 of every tenth row: a write into a sandbox through
-/// a cellset takes some 0.2 s on this cube, so few are written).
+/// a cellset takes some 0.2 s on this cube, so few are written), through a
+/// cellset of `mdx`, the grid of every row (one of the first 200 has no
+/// cell of the later ones, and refuses the writes with 400).
 fn sandboxes(base: &str, auth: &str, mdx: &str) {
     for name in ["sb0", "sb"] {
         let (s, v, _) = call(base, auth, "POST", "Sandboxes", Some(&json!({ "Name": name })));
@@ -455,6 +457,11 @@ fn filter_property_times() {
     ];
     let mut figures: BTreeMap<String, Figures> = BTreeMap::new();
     let wanted = |label: &str| only.is_empty() || label.contains(&only);
+    let sandboxed = |grid: &str, who: &str| format!("cells {grid} {who} m sandbox");
+    // (Once: both grids are read through the same two sandboxes.)
+    if grids.iter().any(|(grid, _)| wanted(&sandboxed(grid, "admin"))) {
+        sandboxes(&base, &users[0].1, &grids[1].1);
+    }
     for run in 0..repeat {
         let measure = run == 0;
         for (who, auth) in &users {
@@ -493,11 +500,8 @@ fn filter_property_times() {
                 // with 200 leaves changed (see `sandboxes`): the query
                 // and a first page with `Updateable` (0x10 on the changed
                 // leaves and their totals), as an administrator.
-                let label = format!("cells {grid} {who} m sandbox");
+                let label = sandboxed(grid, who);
                 if *who == "admin" && wanted(&label) {
-                    if run == 0 {
-                        sandboxes(&base, auth, mdx);
-                    }
                     let totals = mdx.replacen("SELECT {", "SELECT {[C].[C].[All], ", 1).replacen(
                         "ON 0, {",
                         "ON 0, {[R].[R].[All], ",
@@ -519,13 +523,16 @@ fn filter_property_times() {
                         assert_eq!(s, 201, "{label}: {v}");
                         let id = v["ID"].as_str().unwrap().to_string();
                         let path = format!("Cellsets('{id}')/Cells?$filter=(Updateable div 16) mod 2 eq 1&$select=Ordinal&$top=100&$count=true{sandbox}");
-                        timed(
-                            &base,
-                            auth,
-                            &path,
-                            measure,
-                            figures.entry(format!("{label} {case} changed cells")).or_default(),
-                        );
+                        let f = figures.entry(format!("{label} {case} changed cells")).or_default();
+                        timed(&base, auth, &path, measure, f);
+                        // (Each changed leaf shown, the total of its row,
+                        // and the totals of C1 and of all.)
+                        let marked = match (case, *grid) {
+                            ("changed sandbox", "100K") => 20 * 2 + 2,
+                            ("changed sandbox", _) => 200 * 2 + 2,
+                            _ => 0,
+                        };
+                        assert_eq!(f.matched, Some(marked), "{label} {case}: cells marked as changed");
                         call(&base, auth, "DELETE", &format!("Cellsets('{id}')"), None);
                     }
                 }

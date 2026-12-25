@@ -143,6 +143,9 @@ impl Database {
                 }
             }
             model.prepared = old.prepared.clone();
+            // (What is kept for the cellsets read through the sandboxes of
+            // before counts on, with what is kept from here on.)
+            model.sandbox_kept = old.sandbox_kept.clone();
             model.generation = old.generation + 1;
             self.publish(model);
             self.wal.restart_at(lsn + 1)?;

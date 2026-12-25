@@ -27,6 +27,15 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: a process run that added to cells of two cubes, one of which was moved to another shard as the cells were written, could add to the other cube's cells twice, and be answered as completed. The other cube's cells are added to once, and the run answers with the error that names the cube whose cells were not written.
 - Tests: a wait for the nodes of a cluster that runs out says what is missing and where each node's consensus groups are; the refusal of `AddNode` and `RemoveNode` says how far each member got.
 
+### Faster
+
+- Queries with large axes (crossjoins, zero-suppressed rows) no longer work out `DisplayInfo` and `DisplayInfoAbove` of every member: each is worked out for a request that shows it, once a cellset, and is that of the query. Since 0.9.0-beta.26 both were worked out for every axis, which made such queries 10 to 35% slower. Where they are shown, runs of leaves and an inner set repeated under every outer member take less work. (A query answered by another node of a cluster still works both out, to send them with the axes.)
+- Queries through a sandbox that show values alone no longer look for the cells changed there: the first reader of `Updateable` does, and is told what the sandbox had changed when the query ran, whatever was written, published or discarded since. Since 0.9.0-beta.26 every query through a sandbox went through all its changed cells of the cube (repeated totals took 4.6 ms where they took 0.3). What is kept for that reader is which cells came to be changed or stopped being since the query, however often they were written; it counts against `Server.CellsetMemoryMb` with the cellsets, the oldest of which go when the limit is passed.
+
+### Less memory
+
+- A sandbox that had been read stayed in memory once it was discarded, published, shared or deleted (or its cube, its owner or the whole database went), until the server stopped: its cells, the cells of the cube under it and all of the model as it was read through it. A process that read and wrote in a sandbox by turns left as much behind at every write, with a copy of all the sandbox's cells. All of it is freed now, and such a process writes the sandbox's cells in place.
+
 ## 0.9.0-beta.27
 
 **Before upgrading:** a data folder made by 0.9.0-beta.26 or earlier does not open with this version (checkpoint format 15, log version 7). Make the data folder again with this version.

@@ -220,6 +220,11 @@ impl Overlay {
         }
     }
 
+    /// Whether the cell was written as a string.
+    pub fn is_text(&self, k: &[ElementId]) -> bool {
+        !self.texts.is_empty() && self.texts.contains_key(k)
+    }
+
     /// Writes a cell (over what was written to it before).
     pub fn insert(&mut self, k: Box<[ElementId]>, v: CellValue) {
         match v {

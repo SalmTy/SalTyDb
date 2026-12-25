@@ -58,6 +58,12 @@ use crate::ops::CellWrite;
 use crate::store::{CellStore, Overlay};
 use crate::value::CellValue;
 
+mod changes;
+#[cfg(test)]
+mod freed_tests;
+pub(crate) use changes::{changed, Keys};
+pub use changes::{ChangesAsOf, KeptBytes};
+
 /// One user's sandbox.
 #[derive(Debug, Default)]
 pub struct Sandbox {
@@ -113,6 +119,7 @@ impl Clone for Sandbox {
 struct Seen {
     base_generation: u64,
     overlays: u64,
+    /// (It holds no sandbox: the sandbox it is kept in would hold itself.)
     model: Arc<Model>,
 }
 
@@ -168,6 +175,18 @@ struct Built {
     cube: Option<(u64, Option<u64>, Arc<Cube>)>,
     /// Changes whenever the overlay cube does.
     stamp: u64,
+}
+
+impl Built {
+    fn over<'a>(&'a self, cells: &'a Arc<Overlay>) -> changes::Over<'a> {
+        changes::Over { cells, base: &self.frozen }
+    }
+
+    /// Takes in the overlay cube of the cells as of `written`.
+    fn take_in(&mut self, written: u64, fitted: Option<u64>, cube: &Arc<Cube>) {
+        self.cube = Some((written, fitted, cube.clone()));
+        self.stamp = crate::database::scratch_generation();
+    }
 }
 
 impl Sandbox {
@@ -302,6 +321,7 @@ impl Sandbox {
     pub(crate) fn write_kept(&self, cube: &str, cells: Vec<CellWrite>) {
         let mut w = self.writer();
         let entry = w.entry(cube, None);
+        entry.let_go();
         let kept = Arc::make_mut(&mut entry.cells);
         for c in cells {
             kept.insert(c.coords.into_boxed_slice(), c.value);
@@ -386,10 +406,7 @@ impl Sandbox {
             if let Some(kept) = fitted(model, cube, &c.cells, false) {
                 dropped |= kept.len() != c.cells.len();
                 c.cells = Arc::new(kept);
-                c.written += 1;
-                if let Some(b) = c.built.lock().as_mut() {
-                    b.cube = None;
-                }
+                c.let_go();
             }
         }
         if dropped {
@@ -421,7 +438,8 @@ impl Sandbox {
     /// overlays over the model's cubes; everything else is the model's.
     /// Changes that do not fit the model read through (an older one, one a
     /// transaction stages) and cells locked are left out of what it shows
-    /// (and stay in the sandbox).
+    /// (and stay in the sandbox). The model given has no sandboxes: who
+    /// looks one up asks the model read through.
     pub fn view(&self, model: &Arc<Model>) -> Arc<Model> {
         // (The overlays are brought up to date without the sandbox's lock:
         // its writers do not wait for a reader's overlay.)
@@ -450,6 +468,10 @@ impl Sandbox {
         for (key, cube) in overlays {
             m.cubes.insert(key, cube);
         }
+        // (The model is kept in this sandbox: with the sandboxes in it, each
+        // one read held itself, and stayed with its cells and a whole model
+        // once it was discarded, published or deleted.)
+        m.sandboxes = Arc::default();
         let m = Arc::new(m);
         *seen = Some(Seen { base_generation: model.generation, overlays: stamp, model: m.clone() });
         m
@@ -672,32 +694,75 @@ impl Writer<'_> {
             return;
         }
         let entry = self.entry(cube.name(), Checked::of(model, cube));
+        // (Held from before the write to after it only where someone may
+        // still ask what was changed before it.)
+        let built = entry.built.clone();
+        let mut slot = built.lock();
+        let leaving = slot.as_mut().and_then(|b| b.leave(&entry.cells, cells));
+        entry.written += 1;
+        let slot = leaving.map(|l| (l, slot));
         let kept = Arc::make_mut(&mut entry.cells);
         for (k, v) in cells {
             kept.put(k, v);
         }
+        if let Some((leaving, mut slot)) = slot {
+            if let Some(b) = slot.as_mut() {
+                let cube = leaving.arrive(&b.base, b.over(&entry.cells));
+                b.take_in(entry.written, None, &cube);
+            }
+        }
     }
 
-    /// The cube's cells, to be written: what reads were given of them is
-    /// let go of first, so that they are written in place (no reader
-    /// holding them). `checked`: what a cube the sandbox has not changed
-    /// before was checked against.
+    /// The cube's cells, to be written: what reads were given of them is to
+    /// be let go of first (`SandboxCube::let_go`, `Built::leave`), so that
+    /// they are written in place (no reader holding them). `checked`: what
+    /// a cube the sandbox has not changed before was checked against.
     fn entry(&mut self, cube: &str, checked: Option<Checked>) -> &mut SandboxCube {
         *self.seen.lock() = None;
-        let entry = self.state.cubes.entry(NameKey::new(cube)).or_insert_with(|| SandboxCube {
+        self.state.cubes.entry(NameKey::new(cube)).or_insert_with(|| SandboxCube {
             cube: cube.to_string(),
             checked,
             ..Default::default()
-        });
-        entry.written += 1;
-        if let Some(b) = entry.built.lock().as_mut() {
-            b.cube = None;
+        })
+    }
+}
+
+impl Built {
+    /// Lets go of the overlay cube before `cells` are written over
+    /// `kept`: what the write makes of who may still ask about the cells
+    /// changed before it (`None`: nobody, or the overlay is of cells of
+    /// its own, some of `kept` left out for a lock or a rule. It then
+    /// stays for the next read to say what became of it: a write would
+    /// have to go through every cell for that).
+    fn leave<'a>(
+        &mut self,
+        kept: &Arc<Overlay>,
+        cells: &'a [(Box<[ElementId]>, CellValue)],
+    ) -> Option<changes::Leaving<'a>> {
+        let (.., cube) = self.cube.as_ref()?;
+        if !Arc::ptr_eq(&cube.overlay_cells(), kept) {
+            // (Not carried on from, whoever comes to ask from here on: a
+            // query that has read the overlay may do so at any time, and
+            // is told by the overlay, or by what is listed as it goes.)
+            if !cube.sandbox_state().is_some_and(ChangesAsOf::others) {
+                self.cube = None;
+            }
+            return None;
         }
-        entry
+        let (.., cube) = self.cube.take()?;
+        changes::Leaving::begin(cube, self.over(kept), cells.iter().map(|(k, _)| &**k))
     }
 }
 
 impl SandboxCube {
+    /// Lets go of what reads were given of the cells, which change.
+    fn let_go(&mut self) {
+        self.written += 1;
+        if let Some(b) = self.built.lock().as_mut() {
+            b.cube = None;
+        }
+    }
+
     /// The overlay over `base`, and its stamp.
     fn overlay_over(&self, base: &Arc<Cube>, model: &Model) -> (Arc<Cube>, u64) {
         let mut slot = self.built.lock();
@@ -709,12 +774,14 @@ impl SandboxCube {
         let fitted = (!as_is).then_some(model.generation);
         let current =
             slot.as_ref().is_some_and(|b| Arc::ptr_eq(&b.base, base) && b.base_version == base.data_version());
-        if !current {
-            // The base changed (or this is the first read): its cells as
-            // they are now.
+        // The base changed (or this is the first read): its cells as they
+        // are now.
+        let before = if current {
+            None
+        } else {
             let (frozen, base_version) = Cube::frozen_cells(base);
-            *slot = Some(Built { base: base.clone(), base_version, frozen, cube: None, stamp: 0 });
-        }
+            slot.replace(Built { base: base.clone(), base_version, frozen, cube: None, stamp: 0 })
+        };
         let built = slot.as_mut().expect("built above");
         if let Some((written, f, cube)) = &built.cube {
             if *written == self.written && *f == fitted {
@@ -727,9 +794,19 @@ impl SandboxCube {
             None => self.cells.clone(),
             Some(_) => fitted_cells(model, base, &self.cells),
         };
-        let cube = Arc::new(Cube::sandbox_overlay(base, built.frozen.clone(), cells));
-        built.cube = Some((self.written, fitted, cube.clone()));
-        built.stamp = crate::database::scratch_generation();
+        // Who may still ask about the cells changed as of the overlay before
+        // is told what they are to the ones changed now.
+        let from = before.as_ref().unwrap_or(built);
+        let old = from.cube.as_ref().map(|(.., cube)| cube.clone());
+        let new = built.over(&cells);
+        let cube = changes::overlay_after(old.as_ref(), base, new, &model.sandbox_kept, |old| {
+            // (Another cube of the name: its cells are told apart from this
+            // one's by nothing.)
+            let same = Arc::ptr_eq(&from.base, base);
+            let versions = (from.base_version, built.base_version);
+            same.then(|| changes::differing(base, versions, from.over(&old.overlay_cells()), new))
+        });
+        built.take_in(self.written, fitted, &cube);
         (cube, built.stamp)
     }
 }
@@ -743,31 +820,24 @@ fn fitted_cells(model: &Model, cube: &Cube, cells: &Arc<Overlay>) -> Arc<Overlay
     }
 }
 
-/// Marks the cells of a result read through a sandbox that the sandbox
-/// changed (see [`crate::mdx::CellView::changed`]), as the reference server
-/// marks them: a cell written there to other than the base's value, and a
-/// consolidation with such a leaf beneath it in every dimension (a string
-/// cell is not a total of others). `cube` is the cube as the sandbox shows
-/// it (its overlay); nothing is marked of any other.
+/// Marks the cells of a result that `changed`, the cells a sandbox changed,
+/// makes changed (see [`ChangesAsOf::mark`]).
 ///
-/// The sandbox's changed cells of the cube are found once, and above each
-/// changed element once a dimension the consolidations the cells have
-/// there; each position's element (a leaf: the changed cells at it; a
-/// consolidation: those beneath it) then gives a list of changed cells,
-/// and a consolidated cell looks only at the shortest of its lists, each
-/// changed cell there found in every other list (beneath one of its
-/// elements in each dimension apart is not enough: the changed cell must
-/// be beneath all of them at once), not at every changed cell.
-pub fn mark_changed(model: &Model, cube: &Cube, cells: &mut crate::mdx::Cells) {
+/// Above each changed element once a dimension the consolidations the
+/// cells have there are found; each position's element (a leaf: the changed
+/// cells at it; a consolidation: those beneath it) then gives a list of
+/// changed cells, and a consolidated cell looks only at the shortest of its
+/// lists, each changed cell there found in every other list (beneath one of
+/// its elements in each dimension apart is not enough: the changed cell
+/// must be beneath all of them at once), not at every changed cell.
+fn mark_changed(dims: &[Arc<Dimension>], changed: &Keys, cells: &mut crate::mdx::Cells) {
     use rustc_hash::{FxHashMap, FxHashSet};
-    let changed = cube.sandbox_changes();
     if changed.is_empty() {
         return;
     }
-    let Ok(dims) = model.cube_dims(cube) else { return };
     let n = dims.len();
     let leaf = |d: usize, e: ElementId| dims[d].element_type(e).is_leaf();
-    let written: FxHashSet<&[ElementId]> = changed.iter().map(|k| &**k).collect();
+    let written: FxHashSet<&[ElementId]> = changed.iter().collect();
     // The consolidations the cells have at each position.
     let mut totals: Vec<FxHashSet<ElementId>> = vec![FxHashSet::default(); n];
     for i in 0..cells.len() {

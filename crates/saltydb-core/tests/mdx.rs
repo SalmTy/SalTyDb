@@ -374,7 +374,9 @@ fn display_info_matches_reference() {
         r.axes[0]
             .tuples
             .iter()
-            .map(|t| (t[0].name.to_string(), t.first().unwrap().display_info, t.first().unwrap().display_info_above))
+            .map(|t| {
+                (t[0].name.to_string(), t.first().unwrap().display_info(), t.first().unwrap().display_info_above())
+            })
             .collect()
     };
     let m = |n: &str| format!("{R}.[{n}]");
@@ -1562,7 +1564,7 @@ fn member_at_index_and_ignore_bad_tuples() {
         t.iter()
             .flat_map(|t| {
                 t.iter()
-                    .map(|m| format!("{} {} {}", m.unique_name, m.display_info, m.display_info_above))
+                    .map(|m| format!("{} {} {}", m.unique_name, m.display_info(), m.display_info_above()))
                     .collect::<Vec<_>>()
             })
             .collect()
@@ -1777,7 +1779,9 @@ fn members_below_a_second_parent_keep_the_path() {
         ask(&format!("SELECT {set} ON 0 FROM [zdvP]")).axes[0]
             .tuples
             .iter()
-            .map(|t| (t[0].name.to_string(), t.first().unwrap().display_info, t.first().unwrap().display_info_above))
+            .map(|t| {
+                (t[0].name.to_string(), t.first().unwrap().display_info(), t.first().unwrap().display_info_above())
+            })
             .collect()
     };
     let o = |n: &str| format!("[zdvO].[zdvO].[{n}]");

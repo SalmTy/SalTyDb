@@ -374,6 +374,7 @@ fn a_cell_read_under_the_held_cells_never_takes_their_lock_again() {
         None,
         false,
         false,
+        None,
     );
     let filters = [
         "Value/Amount eq 1",
@@ -465,6 +466,7 @@ fn a_filter_works_out_what_the_query_left_out_before_it_holds_the_cells() {
         None,
         true,
         false,
+        None,
     );
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
@@ -829,6 +831,7 @@ fn cells_written_from_their_columns_are_the_cells_rendered() {
         None,
         false,
         false,
+        None,
     );
     let n = cs.cells.read().len();
     let picked: Vec<usize> = (0..n).rev().step_by(2).collect();

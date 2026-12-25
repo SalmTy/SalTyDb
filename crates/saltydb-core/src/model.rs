@@ -91,6 +91,9 @@ pub struct Model {
     /// database's `DatabaseConfig::max_sandbox_cells_per_user`, set when it
     /// publishes a model); 0: no limit.
     pub(crate) sandbox_cells_per_user: usize,
+    /// About the bytes kept of what the sandboxes had changed, for who may
+    /// still ask (one count for every model of the database).
+    pub(crate) sandbox_kept: crate::sandbox::KeptBytes,
     /// Only `ADMIN` and `SecurityAdmin` see the security cubes (the
     /// database's `Security.SecurityCubesByRights` off, set when it
     /// publishes a model). A model of no database lets `}CubeSecurity`

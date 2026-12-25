@@ -91,6 +91,10 @@ pub struct Cellset {
     /// nothing that says it): see `complete_writes`. Worked out before
     /// anything else a reader needs, all of which says it.
     writes_pending: std::sync::atomic::AtomicBool,
+    /// The cells the sandbox the query read had changed, while the
+    /// cellset's are not marked with them (`None`: they are, or it read
+    /// through none): see `mark_sandbox`.
+    sandbox: Mutex<Option<saltydb_core::sandbox::ChangesAsOf>>,
     /// The cells whose picklists a page worked out while the cellset's
     /// were still to do (a bit a cell; empty until a page does): they keep
     /// them, as every cell keeps what its first reader worked out. Changed
@@ -107,20 +111,21 @@ pub struct Cellset {
 /// Which of what a query left out of its cells a reader needs (see
 /// `Cellset::complete_flags`): whether a rule gives each cell
 /// (`Updateable`, `RuleDerived`), the cells' picklists (`Updateable`,
-/// `HasPicklist`, `PicklistValues`); and the owner's holds as they are
-/// now (`Updateable`).
+/// `HasPicklist`, `PicklistValues`); the owner's holds as they are now, and
+/// the cells the sandbox the query read had changed (`Updateable`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
     pub rules: bool,
     pub picklists: bool,
     pub holds: bool,
+    pub sandbox: bool,
 }
 
 impl Need {
-    pub const NOTHING: Need = Need { rules: false, picklists: false, holds: false };
-    pub const RULES: Need = Need { rules: true, picklists: false, holds: false };
-    pub const PICKLISTS: Need = Need { rules: false, picklists: true, holds: false };
-    pub const ALL: Need = Need { rules: true, picklists: true, holds: true };
+    pub const NOTHING: Need = Need { rules: false, picklists: false, holds: false, sandbox: false };
+    pub const RULES: Need = Need { rules: true, picklists: false, holds: false, sandbox: false };
+    pub const PICKLISTS: Need = Need { rules: false, picklists: true, holds: false, sandbox: false };
+    pub const ALL: Need = Need { rules: true, picklists: true, holds: true, sandbox: true };
 
     /// What a reader of cell property `name` (any case) needs.
     pub fn of(name: &str) -> Need {
@@ -132,6 +137,7 @@ impl Need {
             rules: self.rules || other.rules,
             picklists: self.picklists || other.picklists,
             holds: self.holds || other.holds,
+            sandbox: self.sandbox || other.sandbox,
         }
     }
 }
@@ -218,10 +224,14 @@ impl Cellset {
         if need.holds {
             self.refresh_holds(model);
         }
+        if need.sandbox {
+            self.mark_sandbox();
+        }
         let pending = |n: Need| Need {
             rules: n.rules && self.rules_pending.load(Ordering::Acquire),
             picklists: n.picklists && self.picklists_pending.load(Ordering::Acquire),
             holds: false,
+            sandbox: false,
         };
         if pending(need) == Need::NOTHING {
             return;
@@ -356,6 +366,30 @@ impl Cellset {
             crate::mdx::restrict_writes(model, cube, &mut cells, &principal, |coords| address.holds(coords));
         }
         self.writes_pending.store(false, Ordering::Release);
+    }
+
+    /// Marks the cells changed in the sandbox the query read (`Updateable`
+    /// 0x10), as of the query: by the first reader of the property. (Every
+    /// query through a sandbox went through every cell changed there:
+    /// repeated totals took 4.6 ms where they take 0.3.)
+    fn mark_sandbox(&self) {
+        if self.sandbox.lock().is_none() {
+            return;
+        }
+        // (Marked with the cells held: another reader waits here for the
+        // marks. What the sandbox had changed is let go of after them.)
+        let mut cells = self.cells.write();
+        let Some(changes) = self.sandbox.lock().clone() else { return };
+        let before = cells.bytes();
+        changes.mark(&self.dimensions, &mut cells);
+        self.bytes.fetch_add(cells.bytes().saturating_sub(before), Ordering::Relaxed);
+        *self.sandbox.lock() = None;
+    }
+
+    /// Whether the cells changed in the sandbox the query read are still
+    /// to be marked (see `mark_sandbox`).
+    pub fn sandbox_pending(&self) -> bool {
+        self.sandbox.lock().is_some()
     }
 
     /// Whether the cells the owner may not write are still to be worked
@@ -579,6 +613,7 @@ impl CellsetStore {
         cell_properties: Option<&[String]>,
         flags_pending: bool,
         writes_pending: bool,
+        sandbox: Option<saltydb_core::sandbox::ChangesAsOf>,
     ) -> Arc<Cellset> {
         // (Another database's cube: a later reader has its own database's
         // model, not the cube's, so the query works them out.)
@@ -593,6 +628,7 @@ impl CellsetStore {
             rules_pending: std::sync::atomic::AtomicBool::new(flags_pending),
             picklists_pending: std::sync::atomic::AtomicBool::new(flags_pending),
             writes_pending: std::sync::atomic::AtomicBool::new(writes_pending),
+            sandbox: Mutex::new(sandbox),
             picklists_paged: Mutex::new(Vec::new()),
             holds_at: AtomicU64::new(u64::MAX),
             holds_marked: Mutex::new((None, Vec::new())),
@@ -615,7 +651,7 @@ impl CellsetStore {
         if since_born.saturating_sub(self.swept.load(Ordering::Relaxed)) >= SWEEP_EVERY.as_millis() as u64 {
             self.swept.store(since_born, Ordering::Relaxed);
             let retention = self.retention;
-            let Kept { by_id, order, held } = &mut *kept;
+            let Kept { by_id, order, held, .. } = &mut *kept;
             by_id.retain(|_, (_, t)| now.duration_since(*t) < retention);
             order.retain(|id| by_id.contains_key(id));
             // (Exact again: a cellset's cells completed since it was stored
@@ -634,8 +670,14 @@ impl CellsetStore {
         if kept.by_id.len() >= self.max {
             kept.pop_oldest();
         }
+        // (What is kept of the sandboxes for cellsets that are not marked
+        // yet counts, too: it grows as the sandboxes are written after the
+        // queries, and goes with the cellsets.)
+        if let Some(changes) = cs.sandbox.lock().as_ref() {
+            kept.sandboxes = changes.kept_bytes();
+        }
         if self.max_bytes > 0 {
-            while kept.held + bytes > self.max_bytes && kept.pop_oldest() {}
+            while kept.held + kept.sandboxes.get() + bytes > self.max_bytes && kept.pop_oldest() {}
         }
         kept.order.push_back(id.clone());
         kept.held += bytes;
@@ -643,9 +685,11 @@ impl CellsetStore {
         cs
     }
 
-    /// About how much memory the stored cellsets take.
+    /// About how much memory the stored cellsets take, with what is kept
+    /// of the sandboxes for them.
     pub fn bytes(&self) -> usize {
-        self.sets.lock().by_id.values().map(|(c, _)| c.bytes()).sum()
+        let kept = self.sets.lock();
+        kept.by_id.values().map(|(c, _)| c.bytes()).sum::<usize>() + kept.sandboxes.get()
     }
 
     /// A cellset of `owner` (another's is not there for them).
@@ -720,6 +764,9 @@ struct Kept {
     /// About the bytes the cellsets kept take: as counted when they were
     /// stored, made exact at every sweep.
     held: usize,
+    /// About the bytes kept of what the database's sandboxes had changed,
+    /// for the cellsets not marked with it yet.
+    sandboxes: saltydb_core::sandbox::KeptBytes,
 }
 
 impl Kept {
@@ -781,6 +828,7 @@ mod tests {
             None,
             false,
             false,
+            None,
         );
         // A numeric cell of three coordinates: 21 bytes.
         assert!(cs.bytes() <= 1000 * 21 + 64, "{}", cs.bytes());
@@ -864,7 +912,7 @@ mod tests {
             assert!(r.flags_pending);
             // (The cube's dimensions as the query had them: see `Cellset::addressing`.)
             let dims = model.cube_dimensions(model.cube("K").unwrap()).unwrap();
-            store.insert(&crate::cellset::TEST_OWNER, None, "K".into(), dims, r.axes, r.cells, None, true, false)
+            store.insert(&crate::cellset::TEST_OWNER, None, "K".into(), dims, r.axes, r.cells, None, true, false, None)
         };
         let admin = saltydb_core::security::Principal::new("Admin".into(), Vec::new(), true);
         crate::rest::with_principal(admin, || {
@@ -919,7 +967,7 @@ mod tests {
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["HASPICKLIST"])), &[]), Need::PICKLISTS);
         assert_eq!(
             Cellset::selects_lazy(Some(&sel(&["RuleDerived", "PicklistValues"])), &[]),
-            Need { holds: false, ..Need::ALL }
+            Need { holds: false, sandbox: false, ..Need::ALL }
         );
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["*"])), &[]), Need::ALL);
         assert_eq!(Cellset::selects_lazy(Some(&sel(&["Value", "HasDrillthrough"])), &[]), Need::NOTHING);
@@ -947,6 +995,7 @@ mod tests {
                         None,
                         false,
                         false,
+                        None,
                     )
                     .id
                     .clone()
@@ -968,6 +1017,7 @@ mod tests {
             None,
             false,
             false,
+            None,
         );
         assert_eq!(store.bytes(), large.bytes());
         assert!(store.get(&large.id, &crate::cellset::TEST_OWNER).is_some());
@@ -984,6 +1034,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
             );
         }
         assert_eq!(store.bytes(), one * 5);
@@ -1007,6 +1058,7 @@ mod tests {
                     None,
                     false,
                     false,
+                    None,
                 )
                 .id
                 .clone()
@@ -1035,5 +1087,67 @@ mod tests {
                 && store.get(&d, &crate::cellset::TEST_OWNER).is_some()
         );
         assert_eq!(store.bytes(), one * 2);
+    }
+
+    /// What is kept of a sandbox for the cellsets not marked with its
+    /// changed cells yet grows as the sandbox is written after the queries:
+    /// it counts against the byte budget, and the oldest cellsets go with
+    /// it.
+    #[test]
+    fn what_is_kept_of_a_sandbox_counts_with_the_cellsets() {
+        use saltydb_core::{CellWrite, Database, DatabaseConfig, ElementType, Op};
+        const BAYS: u32 = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(DatabaseConfig::in_dir("db", dir.path())).unwrap();
+        let mut ops = vec![Op::CreateDimension { name: "Bay".into() }, Op::CreateDimension { name: "Tag".into() }];
+        let names = (0..BAYS).map(|i| ("Bay", format!("b{i}"))).chain([("Tag", "load".to_string())]);
+        ops.extend(names.map(|(dimension, name)| Op::AddElement {
+            dimension: dimension.into(),
+            hierarchy: String::new(),
+            name,
+            element_type: ElementType::Numeric,
+        }));
+        ops.push(Op::CreateCube { name: "Hold".into(), dimensions: vec!["Bay".into(), "Tag".into()] });
+        ops.push(Op::CreateSandbox { owner: "u".into(), name: "sb".into() });
+        db.execute(ops).unwrap();
+        let write = |x: f64| {
+            let cells = (0..BAYS).map(|b| CellWrite { coords: vec![b, 0], value: CellValue::Number(x) }).collect();
+            let cube = "Hold".into();
+            db.execute(vec![Op::SandboxWrite { owner: "u".into(), name: "sb".into(), cube, cells }]).unwrap();
+        };
+        let one = size_of_result(&[], &cells(100));
+        let store = CellsetStore::new(Duration::from_secs(60), 100, one * 10);
+        let put = |sandboxed: bool| {
+            let model = db.model();
+            let view = model.sandbox("u", "sb").unwrap().view(&model);
+            let changes = view.cube("Hold").unwrap().sandbox_state().cloned();
+            assert!(changes.is_some());
+            store
+                .insert(
+                    &TEST_OWNER,
+                    None,
+                    "Hold".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    cells(100),
+                    None,
+                    false,
+                    false,
+                    changes.filter(|_| sandboxed),
+                )
+                .id
+                .clone()
+        };
+        write(1.0);
+        let (first, second) = (put(true), put(true));
+        assert_eq!(store.bytes(), one * 2);
+        // (Every cell is as the base has it: 8 bytes each kept.)
+        write(0.0);
+        assert!(store.bytes() > one * 2 + 8 * BAYS as usize && store.bytes() < one * 2 + 9 * BAYS as usize);
+        assert!(one * 10 < 8 * BAYS as usize);
+        let plain = put(false);
+        assert!([&first, &second].iter().all(|id| store.get(id, &TEST_OWNER).is_none()));
+        assert!(store.get(&plain, &TEST_OWNER).is_some());
+        assert_eq!(store.bytes(), one, "what was kept for them went, too");
     }
 }
