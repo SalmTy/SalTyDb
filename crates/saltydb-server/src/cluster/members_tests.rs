@@ -39,7 +39,7 @@ fn a_node_is_added_once_the_one_removed_before_it_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
     let mine = cluster.config().local_shards()[0];
-    start_group(&cluster, registry.get("P").unwrap(), Some(mine), true).unwrap();
+    start_group(&cluster, registry.get("P").unwrap(), Some(mine)).unwrap();
     let says = Arc::new(Mutex::new("heard"));
     let told = says.clone();
     let answering = node_b_answering(move |asked| {
@@ -296,6 +296,8 @@ fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
         _ => Msg::MembersAt(None),
     });
     let address = answering.peers.read().get(&2).unwrap().address.clone();
+    // (The shard's group is another node's, which sends its first entries.)
+    cluster.places.lock().get_mut("P").unwrap().founds.clear();
     let mut m = with_b_at(&cluster, &address);
     let raft = || cluster.raft("P", Some(mine));
     wait_for(|| raft().is_some());

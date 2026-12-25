@@ -711,7 +711,7 @@ const LOG_FILE: &str = "raft.log";
 /// there and cannot be read stops the node from starting: read as nothing
 /// kept, a vote given would be given again in the same term, to another
 /// candidate (two leaders of one term), and a purged index forgotten.
-fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+pub(crate) fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
     match std::fs::read(path) {
         Ok(b) => ciborium::from_reader(&b[..]).map(Some).map_err(|e| {
             std::io::Error::new(
@@ -728,7 +728,7 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Opt
 }
 
 /// Writes what a file of the log's folder keeps (see [`read_kept`]).
-fn write_kept(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
+pub(crate) fn write_kept(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
     let mut buf = Vec::new();
     ciborium::into_writer(value, &mut buf).map_err(io)?;
     write_atomic(dir, name, &buf)
@@ -737,23 +737,25 @@ fn write_kept(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result
 /// The version of what a group's folder keeps (the log's entries, the
 /// vote, the snapshot's metadata as the consensus library writes them),
 /// in the file `format`. A folder of another version is refused, not
-/// read (see `check_format`). (5: a frame of the log holds its entry's
+/// read (see `format_of`). (5: a frame of the log holds its entry's
 /// log id before the entry's payload, and the id is not in the CBOR. 6:
 /// an entry's command is one of a write, a batch of writes or a piece,
 /// and the writes a shard prepares for a transaction hold their cells as
-/// one frame at their ids, without the elements' names.)
+/// one frame at their ids, without the elements' names. 7: the folder the
+/// groups are in keeps the node's number, and the cluster's members say
+/// which cluster it is and the next number to give: see `cluster::number`.)
 const FORMAT_FILE: &str = "format";
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 7;
 
 mod frame;
 use frame::{checked_id, content_at, entry_of, follows, id_bytes, id_of, unreadable, ID_BYTES};
 
-/// Refuses a group's folder written in another format, and marks a new
-/// one with this version's. A folder that holds state (a file of the log's
+/// Refuses a group's folder written in another format: whether it has this
+/// version's mark, where it is not refused. A folder that holds state (a file of the log's
 /// that is not empty) and no mark is of the version before the mark;
 /// anything else in it (a mark's write cut short by a crash, a file the
 /// system put there) is no state.
-fn check_format(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn format_of(dir: &Path) -> std::io::Result<bool> {
     let mark = dir.join(FORMAT_FILE);
     let found = match std::fs::read_to_string(&mark) {
         Ok(text) => Some(text.trim().parse::<u32>().unwrap_or(0)),
@@ -761,7 +763,7 @@ fn check_format(dir: &Path) -> std::io::Result<()> {
         Err(e) => return Err(std::io::Error::new(e.kind(), format!("{}: {e}", mark.display()))),
     };
     if found == Some(FORMAT) {
-        return Ok(());
+        return Ok(true);
     }
     let holds_state = [LOG_FILE, VOTE_FILE, PURGED_FILE, MEMBERSHIP_FILE, SNAPSHOT_META]
         .iter()
@@ -776,7 +778,7 @@ fn check_format(dir: &Path) -> std::io::Result<()> {
             ),
         ));
     }
-    write_atomic(dir, FORMAT_FILE, format!("{FORMAT}\n").as_bytes())
+    Ok(false)
 }
 
 const VOTE_FILE: &str = "vote";
@@ -955,7 +957,9 @@ impl LogInner {
 impl LogStore {
     pub fn open(dir: &Path, sync_mode: SyncMode) -> std::io::Result<LogStore> {
         std::fs::create_dir_all(dir)?;
-        check_format(dir)?;
+        if !format_of(dir)? {
+            write_atomic(dir, FORMAT_FILE, format!("{FORMAT}\n").as_bytes())?;
+        }
         // (Transfers of a snapshot that a stop cut short.)
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries.flatten() {
@@ -1918,7 +1922,7 @@ mod tests {
         assert!(!dir.path().join(FORMAT_FILE).exists(), "a refused folder is not marked");
         // Another mark: the versions before this one's commands (the last
         // with the log this one made, frames as they are now), and a later one.
-        for was in [4, 5, FORMAT + 1] {
+        for was in [4, 5, 6, FORMAT + 1] {
             std::fs::write(dir.path().join(FORMAT_FILE), format!("{was}\n")).unwrap();
             refused(dir.path(), &was.to_string());
         }

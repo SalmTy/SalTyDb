@@ -6,9 +6,15 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
-**Before upgrading:** the nodes of a cluster speak wire version 4: a node of 0.9.0-beta.27 and one of this version refuse each other. Stop every node of a cluster, install this version on each, and start them (a cluster is upgraded all at once). Data folders stay as they are.
+**Before upgrading:** the nodes of a cluster speak wire version 4: a node of 0.9.0-beta.27 and one of this version refuse each other. Stop every node of a cluster, install this version on each, and start them (a cluster is upgraded all at once).
+
+**Before upgrading:** the data folder of a cluster's node made by 0.9.0-beta.27 or earlier does not open with this version (consensus folder format 7), with a `Cluster` section or without: the start stops with an error that names the folder and both formats. Make the data directories of the cluster's nodes again with this version (port the model in again). The data folders of a server that is no cluster's node, and backups, open as they did.
+
+**Before upgrading:** the data folder of a cluster's node no longer opens as a single server's (without a `Cluster` section) while its `raft` folder is there. It opened, could be written to, and could be put back into the cluster with records no other node had. To go on with such a folder as a single server, remove its `raft` folder: the last writes, acknowledged ones too, may then be missing, and the folder cannot go back to the cluster.
 
 ### Fixed
+
+- Clusters: a node's number is kept in its data folders (`raft/node`). It was the node's place in its own `Nodes` list: with a node taken off the list, or the list in another order, a node that started again voted in the consensus groups as another one. A folder started on by a node it is not of is refused, as is one a consensus group was removed from by hand.
 
 - Clusters: `AddNode` and `RemoveNode` answered `503` now and then ("node ... did not catch up with ... in time"), with the change half made. Five faults, each on its own enough:
   - A node that was given a shard back a moment after it had given it up started its member of the shard's group while the one before still applied its last entries, on the same files. One found a file of the other's gone, and the group stopped on that node until the server was restarted. It is started once the one before is done.

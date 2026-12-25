@@ -367,6 +367,7 @@ pub(super) fn registry(
     let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
     let cluster = registry.cluster().unwrap().clone();
     let _ = cluster.registry.set(Arc::downgrade(&registry));
+    cluster.take_places(&registry, &cluster.membership()).unwrap();
     (registry, cluster)
 }
 
@@ -654,7 +655,7 @@ fn a_group_is_started_once_and_only_for_a_shard_held() {
             let (cluster, db, gate) = (&cluster, &db, &gate);
             s.spawn(move || {
                 gate.wait();
-                start_group(cluster, db, Some(mine), true).unwrap();
+                start_group(cluster, db, Some(mine)).unwrap();
             });
         }
     });
@@ -687,7 +688,7 @@ fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
     let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    start_group(&cluster, &db, Some(mine), true).unwrap();
+    start_group(&cluster, &db, Some(mine)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while cluster.leader_hint("P", Some(mine)) != Some(cluster.me) {
         assert!(Instant::now() < deadline, "no leader");
@@ -754,7 +755,7 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
     let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    start_group(&cluster, &db, Some(mine), true).unwrap();
+    start_group(&cluster, &db, Some(mine)).unwrap();
     let raft = cluster.raft("P", Some(mine)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let applied = loop {
@@ -823,7 +824,7 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     assert!(serve::WATCHED.lock().iter().all(|(n, told)| *n != name || !told), "a group stopped at a stop was told");
     // No group is started once it stops.
     let dir_of = crate::raft::group_dir(&db, Some(1 - mine));
-    assert!(start_group(&cluster, &db, Some(1 - mine), false).is_err());
+    assert!(start_group(&cluster, &db, Some(1 - mine)).is_err());
     assert_eq!(started_at(&dir_of), 0, "a group started on a node that stops");
     cluster.stop.store(false, Ordering::Release);
     cluster.stop();
@@ -865,7 +866,7 @@ pub(super) fn one_node_with_a_cube(
     let (registry, cluster) = registry(dir, 1, &["a"], "0123456789abcdef");
     let db = registry.get("P").unwrap().clone();
     for group in [None, Some(0)] {
-        start_group(&cluster, &db, group, true).unwrap();
+        start_group(&cluster, &db, group).unwrap();
     }
     wait_for(|| [None, Some(0)].iter().all(|g| cluster.raft("P", *g).is_some_and(|raft| cluster.is_leader(&raft))));
     let element = |dimension: &str| Op::AddElement {
@@ -920,7 +921,7 @@ fn a_group_shut_down_while_it_applies_an_entry_is_started_again_only_after_it() 
     cluster.logs.lock().remove(&key).unwrap().stop();
     cluster.run(async move { raft.shutdown().await }).unwrap().unwrap();
     for _ in 0..3 {
-        let e = start_group(&cluster, &db, Some(0), false).expect_err("started beside the member before it");
+        let e = start_group(&cluster, &db, Some(0)).expect_err("started beside the member before it");
         assert!(e.to_string().contains("still being shut down"), "{e}");
         // (Nor for a message of its leader's.)
         assert!(raft_for(&cluster, "P", Some(0)).is_err());
@@ -929,7 +930,7 @@ fn a_group_shut_down_while_it_applies_an_entry_is_started_again_only_after_it() 
 
     // The catalog change it waits for: it is applied, and the group starts.
     db.execute(vec![saltydb_core::Op::CreateDimension { name: "Late".into() }]).unwrap();
-    wait_for(|| start_group(&cluster, &db, Some(0), false).is_ok());
+    wait_for(|| start_group(&cluster, &db, Some(0)).is_ok());
     assert_eq!(db.applied_lsn(Some(0)), before + 1);
     wait_for(|| cluster.raft("P", Some(0)).is_some_and(|raft| cluster.is_leader(&raft)));
     wait_for(|| db.applied_lsn(Some(0)) > before + 1);
@@ -951,7 +952,7 @@ fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
     let mine = cluster.config().local_shards()[0];
     let db = registry.get("P").unwrap().clone();
-    start_group(&cluster, &db, Some(mine), true).unwrap();
+    start_group(&cluster, &db, Some(mine)).unwrap();
     let raft = cluster.raft("P", Some(mine)).unwrap();
     wait_for(|| cluster.is_leader(&raft) && db.applied_lsn(Some(mine)) == 1);
     // Its members are entry 0 of the group's log: give it later ones.

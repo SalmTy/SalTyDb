@@ -284,12 +284,15 @@ enum Msg {
 mod frame;
 mod members;
 mod net;
+mod number;
 mod resolve;
 mod serve;
 mod version;
 mod wire;
 use frame::*;
 pub use net::{Net, NetFactory};
+pub(crate) use number::check_folders;
+use number::Place;
 pub use serve::start;
 use serve::*;
 #[cfg(feature = "test-support")]
@@ -557,9 +560,12 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
 /// leaders. Implements the engine's [`Remote`].
 pub struct Cluster {
     config: ClusterConfig,
+    /// This node's number: the one its data folders keep.
     me: NodeId,
+    /// What each database's folder keeps of it (see `number`).
+    places: Mutex<HashMap<String, Place>>,
     /// The nodes and shard placement as last applied through a catalog
-    /// (seeded from the configuration).
+    /// (those this node's number was given with before).
     membership: RwLock<ClusterMembership>,
     /// The other nodes, by number: a request is for a number, never for
     /// whoever has a name by now.
@@ -696,25 +702,30 @@ impl Cluster {
         }
     }
 
-    pub fn new(config: ClusterConfig) -> Arc<Cluster> {
+    #[cfg(test)]
+    pub(crate) fn new(config: ClusterConfig) -> Arc<Cluster> {
+        Cluster::open(config, HashMap::new())
+    }
+
+    /// The cluster as a node with these data folders knows it (see
+    /// `check_folders`). Its number is theirs, whatever the list of the
+    /// configuration is by now; a node none of whose folders has one takes
+    /// it from the list.
+    pub(crate) fn open(config: ClusterConfig, mut places: HashMap<String, Place>) -> Arc<Cluster> {
+        // (One that no group ever counted is not held to.)
+        places.retain(|_, p| p.used());
+        let kept = places.values().max_by_key(|p| p.membership.next).map(|p| (p.number, p.membership.clone()));
+        let (me, membership) = kept.unwrap_or_else(|| Cluster::listed(&config));
         let membership = ClusterMembership {
-            cluster: LISTED,
-            next: config.nodes.len() as u64 + 1,
-            nodes: config
+            // (Each where the list says it is by now.)
+            nodes: membership
                 .nodes
-                .iter()
-                .map(|n| MemberNode {
-                    id: config.raft_id(&n.id).unwrap_or(1),
-                    name: n.id.clone(),
-                    address: n.address.clone(),
-                })
+                .into_iter()
+                .map(|n| MemberNode { address: config.node(&n.name).map_or(n.address, |c| c.address.clone()), ..n })
                 .collect(),
-            shards: (0..config.shard_count())
-                .map(|s| config.replicas(s).iter().filter_map(|n| config.raft_id(&n.id)).collect())
-                .collect(),
+            ..membership
         };
-        let peers =
-            membership.nodes.iter().filter(|n| n.name != config.node_id).map(|n| (n.id, Peer::new(n))).collect();
+        let peers = membership.nodes.iter().filter(|n| n.id != me).map(|n| (n.id, Peer::new(n))).collect();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("saltydb-raft")
@@ -723,7 +734,8 @@ impl Cluster {
             .expect("cluster runtime");
         let handle = runtime.handle().clone();
         Arc::new_cyclic(|this| Cluster {
-            me: config.raft_id(&config.node_id).unwrap_or(1),
+            me,
+            places: Mutex::new(places),
             config,
             membership: RwLock::new(membership.clone()),
             peers: RwLock::new(peers),
@@ -758,6 +770,26 @@ impl Cluster {
             settling: Mutex::new(HashMap::new()),
             turned: Turned::default(),
         })
+    }
+
+    /// Tells a database the shards of a membership and those placed here.
+    pub(crate) fn place_shards(&self, db: &Database, m: &ClusterMembership) {
+        db.place_shards(m.shards.len() as u32, &m.shards_of(self.me).into_iter().collect());
+    }
+
+    /// This node's number and the cluster by the configuration's list.
+    fn listed(config: &ClusterConfig) -> (NodeId, ClusterMembership) {
+        let id = |name: &str| config.raft_id(name).unwrap_or(1);
+        let nodes = config.nodes.iter();
+        let membership = ClusterMembership {
+            cluster: LISTED,
+            next: config.nodes.len() as u64 + 1,
+            nodes: nodes
+                .map(|n| MemberNode { id: id(&n.id), name: n.id.clone(), address: n.address.clone() })
+                .collect(),
+            shards: (0..config.shard_count()).map(|s| config.replicas(s).iter().map(|n| id(&n.id)).collect()).collect(),
+        };
+        (id(&config.node_id), membership)
     }
 
     pub fn config(&self) -> &ClusterConfig {
@@ -2089,5 +2121,7 @@ mod measure;
 mod measure_nodes;
 #[cfg(test)]
 mod members_tests;
+#[cfg(test)]
+mod number_tests;
 #[cfg(test)]
 mod tests;

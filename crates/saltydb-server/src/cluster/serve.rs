@@ -6,6 +6,10 @@ use super::*;
 pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     let _ = cluster.registry.set(Arc::downgrade(registry));
     let cfg = cluster.config();
+    // A membership recorded in a catalog (nodes joined or left since) is
+    // what counts.
+    let recorded = members::newest(registry.databases().cloned().collect());
+    cluster.take_places(registry, &recorded.clone().unwrap_or_else(|| cluster.membership()))?;
     let listen = match &cfg.listen {
         Some(l) => l.clone(),
         None => cfg.node(&cfg.node_id).map(|n| n.address.clone()).unwrap_or_default(),
@@ -88,22 +92,14 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
         })
         .map_err(io_err)?;
 
-    // A membership recorded in a catalog (nodes joined or left since the
-    // configuration was written) is what counts.
-    for db in registry.databases() {
-        if let Some(m) = db.model().cluster.clone() {
-            cluster.apply_membership(&m);
-        }
+    if let Some(m) = recorded {
+        cluster.apply_membership(&m);
     }
     for db in registry.databases() {
         let mut groups: Vec<Group> = vec![None];
         groups.extend(cluster.membership().shards_of(cluster.me).into_iter().map(Some));
         for group in groups {
-            let bootstrap = match group {
-                None => cfg.is_catalog(),
-                Some(s) => cluster.members(Some(s)).first() == Some(&cluster.me),
-            };
-            start_group(cluster, db, group, bootstrap)?;
+            start_group(cluster, db, group)?;
         }
     }
     Ok(())
@@ -115,9 +111,9 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
 pub(super) const SNAPSHOT_PIECE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
 /// Starts a consensus group of a database on this node; a fresh group is
-/// initialized with its members when this node bootstraps it (the catalog
+/// initialized with its members when this node sets it up (the catalog
 /// node, or a shard's first replica), otherwise its leader fills it.
-pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Group, bootstrap: bool) -> Result<()> {
+pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Group) -> Result<()> {
     let cfg = cluster.config();
     // One group started at a time, and looked for again once it is this
     // one's turn: a node given a shard started its group as the membership
@@ -190,8 +186,9 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
         }
         members.insert(key, Arc::downgrade(&working));
     }
+    #[cfg(test)]
     let dir = crate::raft::group_dir(db, group);
-    let log = LogStore::open(&dir, db.config().storage.sync_mode).map_err(io_err)?;
+    let (log, first) = cluster.open_log(db, group)?;
     if log.is_empty() && db.applied_lsn(group) > 0 {
         return Err(Error::Config(format!(
             "database '{}' holds data from before it joined the cluster; start cluster nodes with empty data directories",
@@ -199,8 +196,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
         )));
     }
     #[cfg(test)]
-    STARTED.lock().push(dir.clone());
-    let fresh = log.is_empty();
+    STARTED.lock().push(dir);
     let sized = (cfg.snapshot_every_entries == 0).then(|| (log.clone(), cfg.snapshot_after_log_bytes()));
     let sm = StateMachine { db: Arc::downgrade(db), group, log: log.clone(), working };
     let log_of_group = log.clone();
@@ -209,8 +205,8 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     let raft = cluster
         .run(async move { Raft::new(id, raft_config, net, log, sm).await })?
         .map_err(|e| io_err(format!("cannot start consensus group: {e}")))?;
-    if fresh && bootstrap {
-        let members = crate::raft::members(&cluster.members(group));
+    if let Some(members) = first {
+        let members = crate::raft::members(&members);
         let r = raft.clone();
         let _ = cluster.run(async move { r.initialize(members).await })?;
     }
@@ -437,7 +433,7 @@ pub(super) fn raft_for(cluster: &Cluster, db: &str, group: Group) -> Result<(Raf
         return Err(io_err(format!("{} is no longer held here", group_name(db, group))));
     }
     let this = cluster.this.upgrade().ok_or_else(|| io_err("cluster stopped"))?;
-    start_group(&this, &database, group, false)?;
+    start_group(&this, &database, group)?;
     cluster.group(db, group).ok_or_else(|| io_err(format!("{} is not running here", group_name(db, group))))
 }
 

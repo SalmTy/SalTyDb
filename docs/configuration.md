@@ -288,7 +288,9 @@ catalog in consensus groups (Raft), so the cluster survives node failures. See t
 `NodeId`; databases are configured identically on every node. Nodes must start with empty
 data directories (moving an existing single-node database into a cluster comes later). The
 `Nodes` list seeds the cluster; nodes added or removed later (`saltydb.AddNode`,
-`saltydb.RemoveNode`) are recorded in the catalog, which outranks the list on restart. A
+`saltydb.RemoveNode`) are recorded in the catalog, which outranks the list on restart. A node
+keeps the number it is counted under in its data folders, so a list changed later does not change
+it ([storage](storage-and-recovery.md#transaction-log-txlog-first-lsnsdtl)). A
 joining node is started with the existing nodes in the same order and itself last in its own
 `Nodes`, then added from any running node.
 

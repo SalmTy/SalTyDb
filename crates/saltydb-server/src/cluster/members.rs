@@ -64,6 +64,14 @@ fn raised(m: &ClusterMembership) -> ClusterMembership {
     ClusterMembership { next: m.next + 1, ..m.clone() }
 }
 
+/// The recorded membership with the highest counter in these databases'
+/// catalogs, of equals the first database's by name (`None`: no change was
+/// ever recorded).
+pub(super) fn newest(mut databases: Vec<Arc<Database>>) -> Option<ClusterMembership> {
+    databases.sort_by(|a, b| b.name().cmp(a.name()));
+    databases.iter().filter_map(|db| db.model().cluster.clone()).max_by_key(|m| m.next)
+}
+
 impl Cluster {
     /// Takes a membership the catalog applied: new peers become reachable,
     /// each database keeps the shards placed here, and the groups of shards
@@ -84,10 +92,10 @@ impl Cluster {
         let (registry, this) = (self.serving(), self.this.upgrade());
         if let (Some(registry), Some(this)) = (registry, this) {
             for db in registry.databases() {
-                db.place_shards(m.shards.len() as u32, &local);
+                self.place_shards(db, m);
                 for s in &local {
                     if self.raft(db.name(), Some(*s)).is_none() {
-                        if let Err(e) = start_group(&this, db, Some(*s), false) {
+                        if let Err(e) = start_group(&this, db, Some(*s)) {
                             tracing::warn!(shard = s, error = %e, "cannot start shard group");
                         }
                     }
@@ -270,20 +278,17 @@ impl Cluster {
     }
 
     /// The membership the catalogs have, once this node's have caught up
-    /// with their leaders: the one with the highest counter, where a change
-    /// has not reached all of them (among equals the first database's by
-    /// name).
+    /// with their leaders (see `newest`: a change may not have reached all
+    /// of them).
     fn recorded(&self) -> Result<ClusterMembership> {
         if self.stop.load(Ordering::Acquire) {
             return Err(io_err("the node stops"));
         }
-        let mut databases = self.databases()?;
+        let databases = self.databases()?;
         for db in &databases {
             self.catch_up_catalog(db);
         }
-        databases.sort_by(|a, b| b.name().cmp(a.name()));
-        let recorded = databases.iter().filter_map(|db| db.model().cluster.clone()).max_by_key(|m| m.next);
-        Ok(recorded.unwrap_or_else(|| self.membership()))
+        Ok(newest(databases).unwrap_or_else(|| self.membership()))
     }
 
     fn databases(&self) -> Result<Vec<Arc<Database>>> {

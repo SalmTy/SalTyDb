@@ -231,11 +231,28 @@ against 19 MB, 46 ms and 366 ms as a list of `[coordinates, value]` pairs (the f
 of another version is refused when a database opens, not read: a data directory is made again by
 the version that uses it (port the model in again), and the nodes of a cluster are upgraded
 together. The same holds for a consensus group's folder (`raft/<group>/`): the file `format` in
-it names the version of what the folder keeps (6), and a folder of another version, or one with
+it names the version of what the folder keeps (7), and a folder of another version, or one with
 consensus state and no such file, stops the node's start with an error that names the folder and
 both versions. What the nodes send each other has a version too (wire version 4), told first on
 every connection between them: nodes of different wire versions refuse each other with a message
 that names both, in the event log of each ([sharding](design/sharding.md#inter-node-protocol)).
+
+**A cluster node's folder is that node's.** `DataDirectory/raft/node` keeps the node's `NodeId`, the
+number it is counted under in the consensus groups, the cluster as it was when the number was
+taken, and the groups that ever ran in the folder. A node votes under the number of its folder,
+whatever its `Nodes` list has become since. A start is refused, with nothing written to the
+folder, where:
+
+* the folder is another node's (another `NodeId`), or the folders of two databases were counted
+  under two numbers;
+* consensus groups are there and `raft/node` is not, or cannot be read;
+* the configuration has no `Cluster` section. To go on with such a folder as a single server remove
+  its `raft` folder: the last writes, acknowledged ones too, may then be missing, and the folder
+  cannot go back to the cluster;
+* the database holds data and was no cluster node's.
+
+A group that ran in the folder and whose own folder (`raft/<group>/`) is gone stops the start as
+well: begun again empty, the node would give votes it has given.
 
 * Records are streamed sequentially and carry a monotonically increasing LSN.
 * Length and CRC framing let recovery detect a torn final write after a crash or power

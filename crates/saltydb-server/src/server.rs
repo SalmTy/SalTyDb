@@ -231,7 +231,10 @@ impl Registry {
         config.validate()?;
         let default = NameKey::new(config.default_database());
         let mut databases = IndexMap::new();
-        let cluster = config.cluster.clone().map(crate::cluster::Cluster::new);
+        // (Before any database is opened: nothing is written to a folder
+        // that is not this node's.)
+        let places = crate::cluster::check_folders(config)?;
+        let cluster = config.cluster.clone().map(|c| crate::cluster::Cluster::open(c, places));
         let threads = Arc::new(crate::threads::Threads::default());
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for dbc in &config.databases {
@@ -254,7 +257,7 @@ impl Registry {
             // is: the settings are read at a start. Regulatory R15.)
             db.audit_event("", "Server", &dbc.name, format!("Started (version {})", env!("CARGO_PKG_VERSION")));
             if let Some(c) = &cluster {
-                db.place_shards(c.config().shard_count(), &c.config().local_shards().into_iter().collect());
+                c.place_shards(&db, &c.membership());
                 db.set_remote(c.clone());
             }
             let mut roots = vec![format!("/{}/api/v1/", dbc.name)];
