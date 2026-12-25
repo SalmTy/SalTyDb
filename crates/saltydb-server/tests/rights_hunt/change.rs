@@ -223,7 +223,7 @@ fn a_user_deleted_as_an_element_needs_credentials_given_lately() {
 fn a_kept_cellset_does_not_open_its_cube_to_who_may_no_longer_read_it() {
     let s = started();
     s.user("u2", &["DataAdmin"]);
-    s.rules("C", "['w'] = N: 77;");
+    s.rules("C", "['w'] = N: 770077;");
     s.admin("POST", "Cubes('C')/Views", view("Closing"));
     let (id, theirs) = (s.cellset("u1", LEAVES), s.cellset("u2", LEAVES));
     let roads = |id: &str| {
@@ -239,7 +239,7 @@ fn a_kept_cellset_does_not_open_its_cube_to_who_may_no_longer_read_it() {
     s.rights("}CubeSecurity", "G1", "C:NONE");
     for path in roads(&id) {
         let r = s.get("u1", &path);
-        r.silent_of("77").silent_of("Closing");
+        r.silent_of("770077").silent_of("Closing");
         assert!(r.status == 404 || r.status == 204 || r.body["Cube"] == Value::Null, "{path}: {} {}", r.status, r.text);
     }
     assert!(s.get("u2", &roads(&theirs)[4]).ok().text.contains("Closing"));

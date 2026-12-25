@@ -564,7 +564,8 @@ fn cube_security_closes_the_open_sessions_too_as_it_is_made() {
     assert_eq!(s.names("u1", "Cubes('C')/Dimensions"), ["A", "M"]);
     s.cube("}CubeSecurity", &["}Cubes", "}Groups"]);
     s.get("u1", "Cubes('C')").refused(404, "278");
-    s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": 1 }])).silent_of("10");
+    let kept = s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": 1 }]));
+    assert!(kept.status >= 400, "{}", kept.text);
     assert_eq!(s.cell("a", "v"), 10);
     s.put("}CubeSecurity", &["C", "G1"], "WRITE");
     s.write("u1", "C", &["a", "v"], 11).ok();

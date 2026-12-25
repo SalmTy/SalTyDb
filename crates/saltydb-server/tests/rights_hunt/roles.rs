@@ -461,8 +461,7 @@ fn a_membership_of_admin_is_read_only_to_a_security_administrator_who_writes_the
     s.user("sa", &["SecurityAdmin", "G1"]);
     s.rights("}CubeSecurity", "G1", "}ClientGroups:WRITE");
     for cube in ["}ClientGroups", "}client groups", "}CLIENTGROUPS"] {
-        let cube = cube.replace(' ', "%20");
-        s.write("sa", &cube, &["sa", "ADMIN"], "ADMIN").refused(400, "285");
+        s.write("sa", cube, &["sa", "ADMIN"], "ADMIN").refused(400, "285");
     }
     let id = s.cellset(
         "sa",
