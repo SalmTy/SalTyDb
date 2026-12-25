@@ -89,9 +89,9 @@ fn build() -> Db {
     Db { db, _dir: dir }
 }
 
-fn write(db: &Database, cube: &str, at: [&str; 2], v: impl Into<CellValue>) {
+fn write<const N: usize>(db: &Database, cube: &str, at: [&str; N], v: impl Into<CellValue>) {
     let model = db.model();
-    let coords = model.resolve(model.cube(cube).unwrap(), &[at[0].into(), at[1].into()]).unwrap();
+    let coords = model.resolve(model.cube(cube).unwrap(), &at.map(Into::into)).unwrap();
     db.execute(vec![Op::WriteCells { cube: cube.into(), cells: vec![CellWrite { coords, value: v.into() }] }]).unwrap();
 }
 
@@ -384,8 +384,134 @@ fn without_a_member_in_the_row_the_default_one_is_read_and_a_named_one_always() 
     // A cell of another cube by a tuple that leaves the dimension out.
     let cell = "[}ElementAttributes_P].([}ElementAttributes_P].[}ElementAttributes_P].[Num])";
     db.gives(&format!("Filter({ALT}, {cell} > 9)"), "N a R");
-    for rows in ["{([P].[P].[X],[P].[Alt].[b])}", "{([P].[Alt].[b],[P].[P].[X])}"] {
-        assert_ne!(db.alone(&format!("Filter({rows}, {cell} = 30)")), "", "{rows}");
+}
+
+/// A tuple that names the cube and leaves the dimension out names no
+/// hierarchy either: the row's members of several meet in the cell read, as
+/// they do in the cells of a query of that cube.
+#[test]
+fn a_tuple_that_leaves_the_dimension_out_reads_where_the_rows_members_meet() {
+    let db = build();
+    let element = |dimension: &str, hierarchy: &str, name: &str, leaf: bool| Op::AddElement {
+        dimension: dimension.into(),
+        hierarchy: hierarchy.into(),
+        name: name.into(),
+        element_type: if leaf { ElementType::Numeric } else { ElementType::Consolidated },
+    };
+    let edge = |hierarchy: &str, parent: &str, child: &str, weight: f64| Op::AddEdge {
+        dimension: "G".into(),
+        hierarchy: hierarchy.into(),
+        parent: parent.into(),
+        child: child.into(),
+        weight,
+    };
+    let cube = |name: &str, dimensions: &str| Op::CreateCube {
+        name: name.into(),
+        dimensions: dimensions.split(' ').map(String::from).collect(),
+    };
+    // Q has not the dimension; R has a ratio; G has two hierarchies too.
+    let mut ops = vec![
+        Op::CreateDimension { name: "L".into() },
+        element("L", "", "l", true),
+        Op::CreateDimension { name: "K".into() },
+        element("K", "", "p", true),
+        element("K", "", "q", true),
+        element("K", "", "r", true),
+        Op::CreateDimension { name: "G".into() },
+        Op::CreateHierarchy { dimension: "G".into(), name: "B".into() },
+    ];
+    ops.extend(["Z", "e", "f", "g"].map(|n| element("G", "", n, n != "Z")));
+    ops.extend(["U", "V", "e", "f"].map(|n| element("G", "B", n, n == "e" || n == "f")));
+    ops.extend([edge("", "Z", "e", 1.0), edge("", "Z", "f", 1.0)]);
+    ops.extend([edge("B", "U", "e", 1.0), edge("B", "U", "f", 1.0)]);
+    ops.extend([edge("B", "V", "e", 1.0), edge("B", "V", "f", -1.0)]);
+    ops.extend([cube("Q", "M L"), cube("R", "P K"), cube("W", "P G M")]);
+    ops.push(Op::SetRules { cube: "R".into(), rules: Some("['r'] = ['p'] \\ ['q'];".into()) });
+    db.db.execute(ops).unwrap();
+    for (at, n) in [(["a", "p"], 1.0), (["b", "p"], 5.0), (["a", "q"], 1.0), (["b", "q"], 2.0)] {
+        write(&db.db, "R", at, n);
+    }
+    for (at, n) in [(["a", "e", "v"], 1.0), (["a", "f", "v"], 2.0), (["b", "e", "v"], 4.0), (["b", "f", "v"], 8.0)] {
+        write(&db.db, "W", at, n);
+    }
+
+    let amount = "[C].([M].[M].[v])";
+    let number = "[}ElementAttributes_P].([}ElementAttributes_P].[}ElementAttributes_P].[Num])";
+    let ratio = "[R].([K].[K].[r])";
+    let x_o = "[P].[P].[X],[P].[Oth].[O]";
+    for (row, cell, want, from) in [
+        // One leaf under both (a, b, c), two (a and b), none.
+        ("[P].[P].[X],[P].[Alt].[S]", amount, 1.0, "C"),
+        ("[P].[Alt].[S],[P].[P].[X]", amount, 1.0, "C"),
+        ("[P].[P].[X],[P].[Alt].[R]", amount, 2.0, "C"),
+        ("[P].[P].[Y],[P].[Alt].[S]", amount, 3.0, "C"),
+        (x_o, amount, 3.0, "C"),
+        ("[P].[P].[a],[P].[Alt].[R]", amount, 0.0, "C"),
+        ("[P].[P].[X],[P].[Alt].[S],[P].[Oth].[O]", amount, 1.0, "C"),
+        ("[P].[P].[X],[P].[Alt].[b]", number, 9.0, "C"),
+        ("[P].[Alt].[b],[P].[P].[X]", number, 9.0, "C"),
+        ("[P].[P].[X],[P].[Alt].[S]", number, 10.0, "C"),
+        (x_o, number, 19.0, "C"),
+        // The default member is as if it were not there where another comes
+        // after it; after another it meets it (10 of a and 2.5 of c).
+        ("[P].[P].[T],[P].[Alt].[S]", number, 3.0, "C"),
+        ("[P].[Alt].[S],[P].[P].[T]", number, 12.5, "C"),
+        ("[P].[P].[T],[P].[Alt].[S]", amount, 4.0, "C"),
+        ("[P].[Alt].[S],[P].[P].[T]", amount, 4.0, "C"),
+        // The ratio of the totals, 6 to 3, not the total of the ratios.
+        (x_o, ratio, 2.0, "R"),
+        // Two dimensions, each with two of the row's members.
+        (&format!("{x_o},[G].[G].[Z],[G].[B].[U]"), "[W].([M].[M].[v])", 15.0, "W"),
+        // (Of V, f is taken away: 1 + 4 less 2 + 8.)
+        (&format!("{x_o},[G].[G].[Z],[G].[B].[V]"), "[W].([M].[M].[v])", -5.0, "W"),
+    ] {
+        let set = format!("Filter({{({row})}}, {cell} = {want})");
+        assert_ne!(db.alone(&set), "", "alone: {set}");
+        let mut queries = vec![format!("SELECT {{{set}}} ON 0 FROM [{from}]")];
+        // (Of a cube without the dimension, the row is as it is alone.)
+        queries.push(format!("SELECT {{{set}}} ON 0 FROM [Q]"));
+        for q in queries {
+            for cell_by_cell in [false, true] {
+                assert_ne!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "", "{q}");
+            }
+        }
+    }
+    // Rows within rows, and dynamic subsets of them. (By the total alone,
+    // T at the end of every inner set, all of them were kept.)
+    db.gives(&format!("Filter({ALT}, Count(Filter({MAIN}, {amount} > 2)) > 0)"), "N S c R d");
+    let outer = format!("Filter({MAIN}, Count(Filter({ALT}, {amount} > 2)) > 0)");
+    assert_eq!((db.alone(&outer), db.in_query(&outer)), ("T X c Y d".into(), "T X c Y d".into()));
+    // At a calculated member of the query's, worked out in the cube read.
+    let q = format!(
+        "WITH MEMBER [M].[M].[x] AS [M].[M].[v] * 2
+         SELECT {{Filter({{({x_o})}}, [C].([M].[M].[x]) = 6)}} ON 0 FROM [Q]"
+    );
+    for cell_by_cell in [false, true] {
+        assert_eq!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "XO", "{q}");
+    }
+
+    // The leaves the user may not read are not in what is read.
+    struct Masks(u32);
+    impl MemberFilter for Masks {
+        fn visible(&self, _: &str, _: &str, _: u32) -> bool {
+            true
+        }
+        fn hides_cells(&self, _: &saltydb_core::Cube) -> bool {
+            true
+        }
+        fn cell_hidden(&self, _: &saltydb_core::Cube, at: &[u32]) -> bool {
+            at[0] == self.0
+        }
+    }
+    let model = db.db.model();
+    let a = model.resolve(model.cube("C").unwrap(), &["a".into(), "v".into()]).unwrap()[0];
+    for (row, cell, want) in [
+        (x_o, amount, 2),
+        ("[P].[P].[X],[P].[Alt].[S]", amount, 0),
+        (&format!("{x_o},[G].[G].[Z],[G].[B].[U]"), "[W].([M].[M].[v])", 12),
+    ] {
+        let set = format!("Filter({{({row})}}, {cell} = {want})");
+        assert_ne!(db.alone_as(&set, false, &Masks(a)), "", "{set}");
     }
 }
 

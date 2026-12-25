@@ -155,18 +155,89 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The member a context has of a dimension of another cube that a tuple
-    /// of that cube leaves out. (No hierarchy is named: of several outside
-    /// the query's cube, that of the hierarchy the dimension is read by.)
-    pub(super) fn member_left_out(&self, dimension: &str, ctx: &[Mem]) -> Option<Mem> {
+    /// of that cube leaves out. No hierarchy is named, so that members of
+    /// several meet: what a cell of the query's cube holds at that
+    /// position, and the same made of the row's where the query's cube, if
+    /// it has one, is not of the dimension (see `Meet`).
+    pub(super) fn member_left_out(&mut self, dimension: &str, ctx: &[Mem]) -> Result<Option<Mem>> {
         let key = NameKey::new(dimension);
-        let m = ctx.iter().find(|m| NameKey::new(self.hiers[m.h as usize].dim.name()) == key)?;
-        let hi = &self.hiers[m.h as usize];
-        if hi.pos.is_some() {
-            return Some(*m);
+        let of_dimension = |m: &&Mem| NameKey::new(self.hiers[m.h as usize].dim.name()) == key;
+        let Some((at, m)) = ctx.iter().enumerate().find(|(_, m)| of_dimension(m)) else { return Ok(None) };
+        let rest = &ctx[at + 1..];
+        if self.hiers[m.h as usize].pos.is_some() || !rest.iter().any(|x| self.same_dimension(x.h, m.h)) {
+            return Ok(Some(*m));
         }
-        let main = hi.dim.main_hierarchy()?.name();
-        let of_main = |x: &&Mem| self.same_dimension(x.h, m.h) && names_equal(&self.hiers[x.h as usize].hier, main);
-        ctx.iter().find(of_main).or_else(|| ctx.iter().rev().find(|x| self.same_dimension(x.h, m.h))).copied()
+        let mut parts = vec![*m];
+        for x in rest.iter().filter(|x| self.same_dimension(x.h, m.h)) {
+            // (A calculated member meets nothing: the later stands.)
+            if [parts[parts.len() - 1].id, x.id].iter().any(|id| matches!(id, MId::Calc(_))) {
+                parts.clear();
+            }
+            parts.push(*x);
+        }
+        // The dimension's default member is as if it were not there when
+        // another comes after it (see `placed`).
+        let dim = self.hiers[m.h as usize].dim.clone();
+        let default = self.default_of(&dim)?;
+        if parts.len() > 1 && (parts[0].h, parts[0].id) == (default.h, default.id) && self.holds_every_leaf(default) {
+            parts.remove(0);
+        }
+        Ok(Some(if let [one] = parts[..] { one } else { self.meeting(parts) }))
+    }
+
+    /// A cell of a cube at which the row's members of several hierarchies
+    /// meet, at the positions `met` (see `member_left_out`): what a query
+    /// of that cube reads (see `meet_value`), each leaf as the user may
+    /// read it.
+    pub(super) fn met_cell(
+        &mut self,
+        target: &Arc<Cube>,
+        mut ids: Vec<ElementId>,
+        met: &[(usize, Arc<Meet>)],
+    ) -> Result<V> {
+        if met.iter().any(|(_, meet)| meet.leaves.is_empty()) {
+            return Ok(V::Empty);
+        }
+        for (p, meet) in met {
+            ids[*p] = meet.leaves[0].0;
+        }
+        if met.iter().all(|(_, meet)| matches!(meet.leaves[..], [(_, w)] if w == 1.0)) {
+            return self.read_named(target, ids);
+        }
+        // As a total of the cube is worked out, where it can be.
+        let whole = met.iter().all(|(_, meet)| meet.set.is_some());
+        if whole && self.collecting.is_none() && !self.named_cube(target)? {
+            let mut totals: Vec<Option<Arc<[ElementId]>>> = vec![None; ids.len()];
+            for (p, meet) in met.iter().filter(|(_, meet)| meet.leaves.len() > 1) {
+                totals[*p] = Some(meet.leaves.iter().map(|(leaf, _)| *leaf).collect());
+            }
+            let value = match self.source {
+                Some(s) => s.read_total(self.model, target, &ids, &totals)?,
+                None => Some(crate::rules::read_total(self.model, target, &ids, &totals)?),
+            };
+            if let Some(v) = value {
+                return Ok(V::from(v));
+            }
+        }
+        // Leaf by leaf: every combination, where several dimensions meet.
+        let mut at = vec![0usize; met.len()];
+        let mut sum = 0.0;
+        for n in 0.. {
+            crate::cancel::check_every(n, 1024)?;
+            let mut weight = 1.0;
+            for ((p, meet), i) in met.iter().zip(&at) {
+                let (leaf, w) = meet.leaves[*i];
+                ids[*p] = leaf;
+                weight *= w;
+            }
+            if let V::Num(x) = self.read_named(target, ids.clone())? {
+                sum += x * weight;
+            }
+            let Some(next) = (0..met.len()).rev().find(|k| at[*k] + 1 < met[*k].1.leaves.len()) else { break };
+            at[next] += 1;
+            at[next + 1..].fill(0);
+        }
+        Ok(if sum == 0.0 { V::Empty } else { V::Num(sum) })
     }
 
     pub(super) fn parent(&self, m: Mem) -> Option<Mem> {

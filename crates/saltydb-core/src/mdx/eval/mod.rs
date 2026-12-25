@@ -313,6 +313,9 @@ const RECURSION: &str = "#error (recursion)";
 struct Elsewhere {
     cube: Arc<Cube>,
     at: Vec<std::result::Result<usize, ElementId>>,
+    /// The positions of that cube at which the row's members of several
+    /// hierarchies meet, of a dimension the query's cube does not have.
+    met: Vec<(usize, Arc<Meet>)>,
 }
 
 impl Mem {
@@ -786,9 +789,9 @@ pub struct Evaluator<'a> {
     /// The default member at each position of the cube, once asked for:
     /// what a context holds where the query has put nothing.
     defaults: Vec<Mem>,
-    /// Whether the default member at each position of the cube holds every
-    /// leaf of its dimension once, where it was asked (see `placed`).
-    covers: HashMap<usize, bool>,
+    /// Whether the default member of a dimension holds every leaf of it
+    /// once, where it was asked (see `placed`), by its first hierarchy.
+    covers: HashMap<u16, bool>,
     /// What the query holds (see `memory`).
     holding: memory::Holding,
     /// The hierarchy the axes of the grid being worked out put at each
@@ -1035,6 +1038,10 @@ impl<'a> Evaluator<'a> {
     /// dimension's default hierarchy (the reference server behavior).
     fn default_member(&mut self, pos: usize) -> Result<Mem> {
         let dim = self.dims[pos].clone();
+        self.default_of(&dim)
+    }
+
+    fn default_of(&mut self, dim: &Arc<Dimension>) -> Result<Mem> {
         // (One emptied has none: the first of a hierarchy that has.)
         let hname = dim
             .default_hierarchy()
@@ -1043,7 +1050,7 @@ impl<'a> Evaluator<'a> {
             .or_else(|| dim.hierarchies().next())
             .map(|h| h.name().to_string())
             .ok_or_else(|| err(format!("dimension '{}' has no hierarchy", dim.name())))?;
-        let h = self.hier_index(&dim, &hname);
+        let h = self.hier_index(dim, &hname);
         self.first_root(h).ok_or_else(|| err(format!("hierarchy '{}' is empty", hname)))
     }
 
@@ -1134,29 +1141,29 @@ impl<'a> Evaluator<'a> {
         if !self.several_at(p) || self.defaults.get(p).is_none_or(|d| d.h != m.h || d.id != m.id) {
             return m;
         }
-        let covers = match self.covers.get(&p) {
-            Some(covers) => *covers,
-            None => {
-                let covers = match m.id {
-                    MId::Element(e) => {
-                        let dim = &self.dims[p];
-                        let under = dim.leaf_weights(e);
-                        let leaves = (0..dim.id_capacity() as ElementId)
-                            .filter(|e| dim.element(*e).is_some() && dim.element_type(*e).is_leaf())
-                            .count();
-                        under.len() == leaves && under.iter().all(|(_, w)| w == 1.0)
-                    }
-                    MId::Calc(_) => true,
-                };
-                self.covers.insert(p, covers);
-                covers
-            }
-        };
-        if covers {
+        if self.holds_every_leaf(m) {
             m
         } else {
             self.meeting(vec![m])
         }
+    }
+
+    /// Whether the default member of a dimension holds every leaf of it
+    /// once.
+    fn holds_every_leaf(&mut self, default: Mem) -> bool {
+        let MId::Element(e) = default.id else { return true };
+        let hi = &self.hiers[default.h as usize];
+        if let Some(covers) = self.covers.get(&hi.first) {
+            return *covers;
+        }
+        let dim = &hi.dim;
+        let under = dim.leaf_weights(e);
+        let leaves = (0..dim.id_capacity() as ElementId)
+            .filter(|e| dim.element(*e).is_some() && dim.element_type(*e).is_leaf())
+            .count();
+        let covers = under.len() == leaves && under.iter().all(|(_, w)| w == 1.0);
+        self.covers.insert(hi.first, covers);
+        covers
     }
 
     /// The member that stands for `parts`, members of as many hierarchies.

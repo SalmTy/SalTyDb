@@ -72,7 +72,11 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
 * `[cube].(member, ...)` reads a cell of any cube of the database. Dimensions the tuple
   leaves out take the current member of the same dimension in the query context, otherwise
   their default member: `[}ElementAttributes_Entities].([}ElementAttributes_Entities].[Region])`,
-  `[Rates].([Version].[Version].[Actual], [Period].[Period].CurrentMember)`. For the query's
+  `[Rates].([Version].[Version].[Actual], [Period].[Period].CurrentMember)`. Where the row has
+  members of several hierarchies of a dimension the tuple leaves out, none is named and they
+  meet, in queries, set expressions and dynamic subsets alike: the cell is that of the leaves
+  under all of them, empty where there are none. (The default member counts as no member when
+  another comes after it, as above.) For the query's
   own cube the tuple may hold calculated members of the query (named, or as a current
   member): the cell is then the tuple's as it is without the cube's name, the member's
   formula worked out there. In another cube that has the member's dimension too, the formula

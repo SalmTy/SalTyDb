@@ -596,7 +596,7 @@ impl<'a> Evaluator<'a> {
         let mut c = there.default_context()?;
         for p in 0..there.dims.len() {
             let dim = there.dims[p].clone();
-            let Some(m) = self.member_left_out(dim.name(), ctx) else { continue };
+            let Some(m) = self.member_left_out(dim.name(), ctx)? else { continue };
             let MId::Element(e) = m.id else { continue };
             let here = &self.hiers[m.h as usize];
             if dim.hierarchy(&here.hier).is_none() {
@@ -681,8 +681,8 @@ impl<'a> Evaluator<'a> {
                 Err(e) => *e,
             })
             .collect();
-        let target = there.cube.clone();
-        self.read_named(&target, ids)
+        let (target, met) = (there.cube.clone(), there.met.clone());
+        self.met_cell(&target, ids, &met)
     }
 
     /// Whether cells of a cube an expression names may be hidden from the
@@ -777,14 +777,21 @@ impl<'a> Evaluator<'a> {
         // that cube's (the reference server: a difference of two versions
         // looked up in a cube of rates is the difference of their rates).
         let mut calculated = false;
+        let mut met = Vec::new();
         for d in &tdims {
             let key = NameKey::new(d.name());
             let of_dim = |m: &Mem| NameKey::new(self.hiers[m.h as usize].dim.name()) == key;
-            let m = given.iter().rev().find(|m| of_dim(m)).copied().or_else(|| self.member_left_out(d.name(), ctx));
+            let m = match given.iter().rev().find(|m| of_dim(m)) {
+                Some(m) => Some(*m),
+                None => self.member_left_out(d.name(), ctx)?,
+            };
             let id = match m {
                 Some(Mem { id: MId::Element(e), .. }) => e,
-                Some(_) => {
-                    calculated = true;
+                Some(Mem { id: MId::Calc(c), h, .. }) => {
+                    match &self.calcs[c as usize].meet {
+                        Some(meet) if self.hiers[h as usize].pos.is_none() => met.push((ids.len(), meet.clone())),
+                        _ => calculated = true,
+                    }
                     0
                 }
                 None => {
@@ -807,12 +814,12 @@ impl<'a> Evaluator<'a> {
                 })
                 .collect();
             let c = self.apply_tuple(ctx, &given);
-            self.elsewhere = Some(Elsewhere { cube: target, at });
+            self.elsewhere = Some(Elsewhere { cube: target, at, met });
             let v = self.cell_unmasked(&c);
             self.elsewhere = None;
             return v;
         }
-        self.read_named(&target, ids)
+        self.met_cell(&target, ids, &met)
     }
 
     pub(super) fn flag(v: &V) -> Option<String> {
