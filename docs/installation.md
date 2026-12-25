@@ -75,7 +75,8 @@ different machines do not start without it, unless `Cluster.AllowUnencrypted` is
 `saltydb --issue-node-certificate <id> --ca cluster-ca --out <folder>` makes the cluster's own
 certificate authority once (`cluster-ca\ca.key` signs the certificate of a machine added later:
 keep it to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Copy each node's files to
-its `config\` folder and start the servers. Sharding is fixed when a database is created;
+its `config\` folder and start the servers, in any order: for the first start every node has to run
+once, and until then each answers `503` with the reason. Sharding is fixed when a database is created;
 `saltydb.Rebalance` evens the shards out by cells afterwards.
 
 A cluster is upgraded all at once: stop every node, install the release on each, start them.

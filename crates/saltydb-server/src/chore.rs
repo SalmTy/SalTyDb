@@ -281,8 +281,11 @@ type Schedule = (i64, u64, bool);
 /// gone or `stopping` is set (the server stops: its running work is waited
 /// for, and none is started). On a cluster, only the catalog node
 /// schedules.
+///
+/// None runs on a node of a cluster while it does not serve the database
+/// yet: its catalog may be half there.
 pub fn spawn_scheduler(
-    db: Weak<Database>,
+    (db, cluster): (Weak<Database>, Option<Weak<crate::cluster::Cluster>>),
     logs: Arc<ErrorLogs>,
     threads: Arc<crate::threads::Threads>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
@@ -302,6 +305,9 @@ pub fn spawn_scheduler(
             }
             let Some(db) = db.upgrade() else { return };
             if db.config().sharding.role.as_ref().is_some_and(|r| !r.catalog) {
+                continue;
+            }
+            if cluster.as_ref().and_then(Weak::upgrade).is_some_and(|c| c.closed(&db).is_some()) {
                 continue;
             }
             let now = crate::rest::now_ms() as i64;

@@ -28,6 +28,9 @@ use crate::rest::{self, Reply};
 /// A hosted database plus its asynchronous request results.
 pub struct Hosted {
     pub db: Arc<Database>,
+    /// This node serves the database: for good once it does (see
+    /// `Registry::closed`).
+    open: std::sync::atomic::AtomicBool,
     sessions: Arc<crate::auth::Sessions>,
     jwks: crate::auth::Jwks,
     jobs: AsyncJobs,
@@ -281,11 +284,17 @@ impl Registry {
             );
             let error_logs =
                 Arc::new(crate::process::ErrorLogs::new(dbc.processes.max_error_logs).listing_in(threads.clone()));
-            crate::chore::spawn_scheduler(Arc::downgrade(&db), error_logs.clone(), threads.clone(), stopping.clone());
+            crate::chore::spawn_scheduler(
+                (Arc::downgrade(&db), cluster.as_ref().map(Arc::downgrade)),
+                error_logs.clone(),
+                threads.clone(),
+                stopping.clone(),
+            );
             databases.insert(
                 NameKey::new(&dbc.name),
                 Arc::new(Hosted {
                     db,
+                    open: std::sync::atomic::AtomicBool::new(cluster.is_none()),
                     sessions,
                     jwks: crate::auth::Jwks::default(),
                     jobs,
@@ -390,7 +399,13 @@ impl Registry {
     /// as an administrator (before the server takes requests).
     pub fn run_startup_chores(&self) {
         for h in self.databases.values() {
-            for name in &h.db.config().processes.startup_chores {
+            let chores = &h.db.config().processes.startup_chores;
+            let closed = || self.cluster.as_ref().and_then(|c| c.closed(&h.db));
+            if let Some(why) = (!chores.is_empty()).then(closed).flatten() {
+                tracing::warn!(database = h.db.name(), "the startup chores are not run: {why}");
+                continue;
+            }
+            for name in chores {
                 let chore = match h.db.model().chore(name) {
                     Ok(c) => c.clone(),
                     Err(_) => {
@@ -418,6 +433,17 @@ impl Registry {
             Some(c) => crate::cluster::start(self, c),
             None => Ok(()),
         }
+    }
+
+    /// Why this node does not serve a database yet (see
+    /// `cluster::Cluster::closed`): never, on a server that is no cluster's.
+    fn closed(&self, hosted: &Hosted) -> Option<String> {
+        if hosted.open.load(Ordering::Acquire) {
+            return None;
+        }
+        let why = self.cluster.as_ref().and_then(|c| c.closed(&hosted.db));
+        hosted.open.store(why.is_none(), Ordering::Release);
+        why
     }
 
     pub fn cluster(&self) -> Option<&Arc<crate::cluster::Cluster>> {
@@ -850,6 +876,14 @@ async fn respond(
                 discarding(body, response_of(missing)).await
             }
             Some((hosted, resource)) => {
+                // (Before who asks is looked at: the users of a database that
+                // is not there yet are those of an empty one.)
+                if let Some(why) = registry.closed(hosted) {
+                    let name = hosted.db.name();
+                    let reply =
+                        Reply::error(503, "278", format!("The database '{name}' is not served here yet: {why}"));
+                    return discarding(body, response_of(reply)).await;
+                }
                 // Who asks, before anything of the request is taken in (a
                 // caller without credentials does not get its body held:
                 // it is thrown away as it is read, see `discarding`).

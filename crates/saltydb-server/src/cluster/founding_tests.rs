@@ -6,6 +6,7 @@ use super::tests::*;
 use super::*;
 use crate::config::Config;
 use crate::testkit::free_port;
+use crate::testkit::http::Answered;
 use saltydb_core::ElementType;
 use std::path::{Path, PathBuf};
 
@@ -96,12 +97,32 @@ fn model(node: &Arc<Registry>, db: &str, cubes: usize) {
             name: "x".into(),
             element_type: ElementType::Numeric,
         };
-        db.execute(vec![Op::CreateDimension { name: d.into() }, element]).unwrap();
+        again(|| db.execute(vec![Op::CreateDimension { name: d.into() }, element.clone()]));
     }
     for i in 0..cubes {
         let name = format!("K{i}");
-        db.execute(vec![Op::CreateCube { name: name.clone(), dimensions: vec!["D".into(), "M".into()] }]).unwrap();
-        db.write_cell(&name, &["x".into(), "x".into()], 7.0).unwrap();
+        again(|| db.execute(vec![Op::CreateCube { name: name.clone(), dimensions: vec!["D".into(), "M".into()] }]));
+        write(node, db.name(), &name, 7.0);
+    }
+}
+
+/// Sets the cell of a cube, again where its shard changed its leader
+/// meanwhile (a busy machine).
+fn write(node: &Arc<Registry>, db: &str, cube: &str, value: f64) {
+    let db = node.get(db).unwrap();
+    again(|| db.write_cell(cube, &["x".into(), "x".into()], value));
+}
+
+/// Asks a node for something until it is done: on a busy machine one may not
+/// answer in time.
+fn again<T>(f: impl Fn() -> Result<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match f() {
+            Ok(done) => return done,
+            Err(e) => assert!(matches!(e, Error::Cluster { .. }) && Instant::now() < deadline, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -201,7 +222,7 @@ fn a_founding_that_stopped_halfway_is_finished() {
         let a = Arc::new(Registry::open(&nodes.listing("a", &list, "a", &["P"])).unwrap());
         let ca = cluster(&a);
         let _ = ca.registry.set(Arc::downgrade(&a));
-        let m = ca.planned().unwrap();
+        let m = again(|| ca.planned());
         let of = |number: NodeId| Msg::TakeNumber {
             databases: vec!["P".into()],
             number,
@@ -210,9 +231,9 @@ fn a_founding_that_stopped_halfway_is_finished() {
         };
         let db = a.get("P").unwrap().clone();
         match stops_after {
-            "some" => drop(ca.ask_unnumbered(&m.nodes[1], &of(2)).unwrap()),
-            "all" => (2..4).for_each(|n| drop(ca.ask_unnumbered(&m.nodes[n as usize - 1], &of(n)).unwrap())),
-            _ => ca.found_database(&db, &m).unwrap(),
+            "some" => drop(again(|| ca.ask_unnumbered(&m.nodes[1], &of(2)))),
+            "all" => (2..4).for_each(|n| drop(again(|| ca.ask_unnumbered(&m.nodes[n as usize - 1], &of(n))))),
+            _ => again(|| ca.found_database(&db, &m)),
         }
         if stops_after == "log made" {
             drop(ca.open_log(&db, None).unwrap());
@@ -280,7 +301,7 @@ fn a_shard_is_led_though_its_first_node_died_before_it_spoke() {
     assert_eq!(cluster(&a).membership().shards[1], [2, 3, 1], "the shard of which the dead node is the first");
     wait_led(&[&a, &c]);
     model(&c, "P", 3);
-    cluster(&a).remove_node("b").unwrap();
+    again(|| cluster(&a).remove_node("b"));
     for shard in 0..3 {
         let members = |n: &Arc<Registry>| cluster(n).committed_members("P", Some(shard)).map(|(_, m)| m);
         wait_long("the members", || [&a, &c].iter().all(|n| members(n) == Some(vec![1, 3])), || said(&[&a, &c]));
@@ -301,7 +322,17 @@ fn the_shards_of_a_new_cluster_are_led_by_a_node_each() {
     let each = || (0..3).all(|s| leads(&running[s as usize], s));
     wait_long("each node to lead a shard", each, || said(&running.iter().collect::<Vec<_>>()));
     model(&running[0], "P", 3);
+    // (That each has the model is written down, though nobody asked one for
+    // the database: stopped now, it serves it without the others.)
+    let all_kept = || list.iter().all(|me| has_model(&nodes.folder(me, "P")));
+    wait_long("it to be written down", all_kept, || said(&running.iter().collect::<Vec<_>>()));
     running.into_iter().for_each(stopped);
+}
+
+/// Whether a database's folder keeps that its node had the model.
+fn has_model(folder: &Path) -> bool {
+    let place: Option<Place> = crate::raft::read_kept(&folder.join("raft").join("node")).unwrap();
+    place.is_some_and(|p| p.caught_up)
 }
 
 /// A group is set up before a message reaches it: one that comes as the
@@ -545,12 +576,13 @@ fn a_node_whose_folder_was_emptied_waits_to_be_added_again() {
         std::thread::sleep(Duration::from_millis(1200));
         let refs: Vec<&Arc<Registry>> = running.iter().map(|(_, n)| n).chain([&wiped]).collect();
         assert_eq!(cluster(&wiped).held(), NO_NUMBER, "{}", said(&refs));
+        assert_eq!(closed(&wiped, "P"), Some(cluster(&wiped).waiting()));
         assert!(!groups_in(&nodes.folder(me, "P")) && cluster(&wiped).raft("P", None).is_none());
         let why = cluster(&wiped).waiting();
         assert!(why.contains("RemoveNode") && why.contains("AddNode"), "{why}");
         let through = cluster(&running[0].1);
-        through.remove_node(me).unwrap();
-        through.add_node(me, &format!("127.0.0.1:{}", nodes.ports[me])).unwrap();
+        again(|| through.remove_node(me));
+        again(|| through.add_node(me, &format!("127.0.0.1:{}", nodes.ports[me])));
         let number = cluster(&wiped).held().number;
         assert!(number > given, "number {number} for a second node");
         given = number;
@@ -576,7 +608,7 @@ fn a_database_configured_later_is_founded_with_the_nodes_of_now() {
     let names = ["a", "b", "c", "d"];
     let first: Vec<Arc<Registry>> = names.iter().map(|me| start(me, &["P"])).collect();
     wait_led(&first.iter().collect::<Vec<_>>());
-    cluster(&first[1]).add_node("d", &format!("127.0.0.1:{}", nodes.ports["d"])).unwrap();
+    again(|| cluster(&first[1]).add_node("d", &format!("127.0.0.1:{}", nodes.ports["d"])));
     let numbered: Vec<Numbered> = first.iter().map(|n| cluster(n).held()).collect();
     first.into_iter().for_each(stopped);
 
@@ -586,7 +618,7 @@ fn a_database_configured_later_is_founded_with_the_nodes_of_now() {
     wait_led(&refs);
     wait_long("the reason", || cluster(refs[0]).waiting().contains("node b ("), || said(&refs));
     assert!(refs.iter().all(|n| !cluster(n).has_place("Budget")));
-    cluster(refs[1]).remove_node("b").unwrap();
+    again(|| cluster(refs[1]).remove_node("b"));
     wait_long("the database founded", || led(&refs, "Budget"), || said(&refs));
     model(refs[2], "Budget", 3);
     for (node, number) in refs.iter().zip([numbered[0], numbered[2], numbered[3]]) {
@@ -607,9 +639,213 @@ fn a_database_configured_later_is_founded_with_the_nodes_of_now() {
     wait_long("the reason", says, || said(&refs));
     assert!(cluster(refs[0]).raft("Budget", None).is_none() && !groups_in(&nodes.folder("a", "Budget")));
     assert_eq!(cluster(refs[0]).held(), numbered[0]);
-    refs[0].get("P").unwrap().write_cell("K0", &["x".into(), "x".into()], 8.0).unwrap();
+    write(refs[0], "P", "K0", 8.0);
     for db in ["P", "Budget"] {
         wait_long("the others lead it", || led(&refs, db), || said(&refs));
     }
     some.into_iter().for_each(stopped);
+}
+
+/// A node's database, open or not as `Cluster::closed` has it.
+fn closed(node: &Arc<Registry>, db: &str) -> Option<String> {
+    cluster(node).closed(node.get(db).unwrap())
+}
+
+/// A database is served by a node once its catalog is as far as its leader's:
+/// not by one that only has a number, before the cluster is founded or where
+/// it was not added in the end, nor by one that was added and has part of the
+/// catalog. From then on it is, at every start, though no other node runs.
+#[test]
+fn a_database_is_served_once_the_node_has_its_whole_catalog() {
+    let nodes = Nodes::new(&["a", "b", "d"], 2);
+    let list = ["a", "b"];
+    let b = nodes.start("b", &list);
+    assert!(closed(&b, "P").unwrap().contains("has no number in the cluster yet"));
+    let a = Arc::new(Registry::open(&nodes.listing("a", &list, "a", &["P"])).unwrap());
+    let m = again(|| cluster(&a).planned());
+    let take = Msg::TakeNumber { databases: vec!["P".into()], number: 2, membership: m.clone(), founding: true };
+    again(|| cluster(&a).ask_unnumbered(&m.nodes[1], &take));
+    assert!(closed(&b, "P").unwrap().contains("is number 2 of the cluster and has yet to get the model"));
+    stopped(a);
+    let a = nodes.start("a", &list);
+    wait_long("both to serve", || [&a, &b].iter().all(|n| closed(n, "P").is_none()), || said(&[&a, &b]));
+
+    // A catalog that takes a while to follow.
+    model(&a, "P", 2);
+    let db = a.get("P").unwrap().clone();
+    for d in 0..40 {
+        let name = format!("Wide{d}");
+        let mut ops = vec![Op::CreateDimension { name: name.clone() }];
+        ops.extend((0..400).map(|i| Op::AddElement {
+            dimension: name.clone(),
+            hierarchy: String::new(),
+            name: format!("e{i}"),
+            element_type: ElementType::Numeric,
+        }));
+        db.execute(ops).unwrap();
+    }
+    let whole = db.visible_catalog();
+    let d = nodes.start("d", &["a", "b", "d"]);
+    let address = format!("127.0.0.1:{}", nodes.ports["d"]);
+    let mut m = cluster(&a).membership();
+    m.nodes.push(MemberNode { id: 3, name: "d".into(), address: address.clone() });
+    m.next = 4;
+    again(|| cluster(&a).give_number(&m.nodes[2], &m));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(closed(&d, "P").unwrap().contains("is number 3 of the cluster"), "served by a node that was not added");
+    std::thread::scope(|s| {
+        let adding = s.spawn(|| cluster(&b).add_node("d", &address));
+        let (on_d, began) = (d.get("P").unwrap(), Instant::now());
+        while closed(&d, "P").is_some() {
+            assert!(began.elapsed() < Duration::from_secs(60), "{}", said(&[&a, &b, &d]));
+            std::thread::yield_now();
+        }
+        assert!(on_d.visible_catalog() >= whole, "served with {} of {whole} changes", on_d.visible_catalog());
+        adding.join().unwrap().unwrap();
+    });
+    drop(db);
+
+    let all_kept = || ["a", "b", "d"].iter().all(|me| has_model(&nodes.folder(me, "P")));
+    wait_long("it to be written down", all_kept, String::new);
+    [a, b, d].into_iter().for_each(stopped);
+    let b = nodes.start("b", &list);
+    assert_eq!(closed(&b, "P"), None, "not served without the others");
+    assert_eq!(own_cell(&b, "P", "K0"), Some(CellValue::Number(7.0)));
+    stopped(b);
+}
+
+/// A leader just elected does not know how far the one before it had
+/// committed: a node that has all it says is committed may lack changes, and
+/// serves the database only once the leader has committed an entry of its own.
+#[test]
+fn the_word_of_a_leader_just_elected_opens_no_database() {
+    use openraft::EntryPayload;
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, m) = node_b(dir.path());
+    let b = cluster(&registry);
+    b.take_number("a", &["P".into()], 2, &m, true).unwrap();
+    let db = registry.get("P").unwrap();
+    let id = |term, index| LogId { leader_id: crate::raft::leader(term, 1), index };
+    let append = |entries: Vec<crate::raft::Entry>, before: Option<LogId>, committed: LogId| {
+        let vote = openraft::Vote::new_committed(5, 1);
+        let req = AppendEntriesRequest { vote, prev_log_id: before, entries, leader_commit: Some(committed) };
+        let taken = handle(b, Msg::Append { db: "P".into(), group: None, req }, 2);
+        assert!(matches!(taken, Ok(Msg::AppendOk(_))), "{taken:?}");
+        wait_for(|| b.raft("P", None).unwrap().metrics().borrow_watched().last_applied == Some(committed));
+    };
+    let blank = |log_id| crate::raft::Entry { log_id, payload: EntryPayload::Blank };
+    let voters: BTreeSet<NodeId> = [1, 2].into();
+    let members = openraft::Membership::new_with_defaults(vec![voters.clone()], voters);
+    let members = crate::raft::Entry { log_id: id(0, 0), payload: EntryPayload::Membership(members) };
+    append(vec![members, blank(id(1, 1)), blank(id(1, 2))], None, id(1, 1));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(b.closed(db).is_some(), "open, and change 2 may be committed");
+    append(vec![blank(id(5, 3))], Some(id(1, 2)), id(5, 3));
+    wait_for(|| b.closed(db).is_none());
+    stopped(registry);
+}
+
+/// Every request for a database a node does not serve yet is answered 503
+/// with the reason, before who asks is looked at: the first administrator of
+/// the configuration signs in to no empty database.
+#[test]
+fn requests_for_a_database_not_served_yet_are_refused_before_a_sign_in() {
+    use crate::testkit::{http, serve};
+    use base64::Engine;
+    let nodes = Nodes::new(&["a", "b"], 2);
+    let config = |me: &str| {
+        let mut cfg = nodes.listing(me, &["a", "b"], "a", &["P"]);
+        let security = &mut cfg.databases[0].security;
+        security.mode = crate::config::SecurityMode::Basic;
+        security.admin_password = "first-password".into();
+        cfg
+    };
+    let auth = base64::engine::general_purpose::STANDARD.encode("admin:first-password");
+    let signed = format!("Basic {auth}");
+    let ask = |api: &str, method: &str, path: &str, signed: Option<&str>, body: &str| {
+        let mut headers = vec![("Content-Type", "application/json")];
+        headers.extend(signed.map(|s| ("Authorization", s)));
+        let body = (!body.is_empty()).then_some(body.as_bytes());
+        let answer = http::send(method, &format!("{api}/{path}"), &headers, body).unwrap();
+        (answer.code(), answer.header("set-cookie").is_some(), answer.into_string().unwrap())
+    };
+    let b = serve(&config("b"));
+    b.registry.start_cluster().unwrap();
+    let refused = |api: &str| {
+        for (method, path, signed, body) in [
+            ("GET", "Cubes", Some(signed.as_str()), ""),
+            ("GET", "Cubes", None, ""),
+            ("GET", "ActiveUser", Some(&signed), ""),
+            ("POST", "$batch", Some(&signed), r#"{"requests":[{"id":"1","method":"GET","url":"Cubes"}]}"#),
+            ("POST", "Dimensions", Some(&signed), r#"{"Name":"Early"}"#),
+        ] {
+            let (status, cookie, text) = ask(api, method, path, signed, body);
+            assert_eq!((status, cookie), (503, false), "{method} {path}: {text}");
+            assert!(text.contains("The database 'P' is not served here yet") && text.contains("AddNode"), "{text}");
+        }
+    };
+    refused(&b.api());
+    let a = serve(&config("a"));
+    a.registry.start_cluster().unwrap();
+    for api in [a.api(), b.api()] {
+        let serves = || ask(&api, "GET", "Cubes", Some(&signed), "").0 == 200;
+        wait_long("the database served", serves, || said(&[&a.registry, &b.registry]));
+        assert_eq!(ask(&api, "GET", "Cubes", None, "").0, 401);
+    }
+    b.registry.shutdown();
+    a.registry.shutdown();
+}
+
+/// No chore runs on a node while it does not serve the database: neither when
+/// it is due nor those of the start. (A node that was just added again has
+/// the chores of a model that is half there.)
+#[test]
+fn no_chore_runs_while_the_database_is_not_served() {
+    use crate::testkit::{http, serve};
+    let nodes = Nodes::new(&["a"], 1);
+    let mut cfg = nodes.listing("a", &["a"], "a", &["P"]);
+    cfg.databases[0].processes.startup_chores = vec!["Often".into()];
+    let served = serve(&cfg);
+    let node = &served.registry;
+    node.start_cluster().unwrap();
+    wait_led(&[node]);
+    model(node, "P", 1);
+    let post = |path: &str, body: &str| {
+        let url = format!("{}/{path}", served.api());
+        let json = [("Content-Type", "application/json")];
+        let answer = http::send("POST", &url, &json, Some(body.as_bytes())).unwrap();
+        assert!(answer.code() < 300, "{path}: {}", answer.into_string().unwrap());
+    };
+    post("Processes", r#"{"Name":"Count","PrologProcedure":"CellIncrementN(1, 'K0', 'x', 'x');"}"#);
+    post(
+        "Chores",
+        r#"{"Name":"Often","StartTime":"2026-01-01T00:00:00Z","Frequency":"PT1S","Active":true,"Tasks":[{"Process@odata.bind":"Processes('Count')"}]}"#,
+    );
+    let count = || match own_cell(node, "P", "K0") {
+        Some(CellValue::Number(n)) => n,
+        other => panic!("{other:?}"),
+    };
+    wait_for(|| count() > 7.0);
+    // (As on a node whose catalog is still behind.)
+    let c = cluster(node);
+    let key = ("P".to_string(), None);
+    let group = c.groups.write().remove(&key).unwrap();
+    c.places.lock().get_mut("P").unwrap().caught_up = false;
+    assert!(closed(node, "P").is_some());
+    // (One that ran as the database was closed may still end.)
+    let still = |_| {
+        let before = count();
+        std::thread::sleep(Duration::from_millis(2500));
+        count() == before
+    };
+    assert!((0..4).any(still), "chores run");
+    let before = count();
+    node.run_startup_chores();
+    assert_eq!(count(), before, "a chore of the start ran");
+    c.groups.write().insert(key, group);
+    wait_for(|| count() > before);
+    let before = count();
+    node.run_startup_chores();
+    assert!(count() > before);
+    node.shutdown();
 }

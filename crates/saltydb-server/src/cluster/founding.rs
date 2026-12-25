@@ -213,7 +213,8 @@ impl Cluster {
         let mut s = self.connect(&peer).map_err(unsent)?;
         write_msg(&mut s, msg).map_err(unsent)?;
         let until = Instant::now() + NUMBER_WAIT;
-        let answer = read_reply(&mut s, || (Instant::now() >= until).then(|| io_err("no answer in time")))?;
+        let over = || Instant::now() >= until || self.stop.load(Ordering::Acquire);
+        let answer = read_reply(&mut s, || over().then(|| io_err("no answer in time")))?;
         match answer {
             Msg::Error(e) => Err(e),
             answer => Ok(answer),
@@ -327,6 +328,7 @@ impl Cluster {
                 places.remove(&name);
             }
             for db in databases {
+                self.catalogs_led.lock().remove(db.name());
                 let place = Place {
                     name: self.config.node_id.clone(),
                     number,
@@ -334,6 +336,7 @@ impl Cluster {
                     joined,
                     founds: founds.clone(),
                     started: BTreeSet::new(),
+                    caught_up: false,
                 };
                 place.write(db)?;
                 places.insert(db.name().to_string(), place);
@@ -375,14 +378,82 @@ impl Cluster {
         let m = self.membership();
         let leader = |db: &Database, group| self.raft(db.name(), group).and_then(|r| self.raft_leader(&r));
         registry.databases().all(|db| {
-            self.has_place(db.name())
-                && db.visible_catalog() > 0
+            self.closed(db).is_none()
                 && leader(db, None).is_some()
                 && (!first
                     || m.shards_of(self.me())
                         .iter()
                         .all(|s| leader(db, Some(*s)) == m.shards[*s as usize].first().copied()))
         })
+    }
+
+    /// Why a database is not served by this node yet (`None`: it is). It
+    /// is once its catalog was as far as its leader's one time, which the
+    /// node's folder keeps: until then it is empty or half there, and its
+    /// users are those of an empty one. (Served from a node on its way into
+    /// the cluster, or one whose folder was emptied, it was a model without
+    /// anything in it, and the first administrator signed in to it with the
+    /// password of the configuration.) A node that was that far serves what
+    /// it has, though nobody else runs.
+    pub(crate) fn closed(&self, db: &Database) -> Option<String> {
+        let place = self.places.lock().get(db.name()).map(|p| (p.caught_up, p.number));
+        let number = match place {
+            None => return Some(self.waiting()),
+            Some((true, _)) => return None,
+            Some((false, number)) => number,
+        };
+        if !self.catalog_is_whole(db) {
+            return Some(format!(
+                "node {} is number {number} of the cluster and has yet to get the model from the others",
+                self.config.node_id
+            ));
+        }
+        let mut places = self.places.lock();
+        if let Some(place) = places.get_mut(db.name()) {
+            place.caught_up = true;
+            if let Err(e) = place.write(db) {
+                // (Open for as long as this node runs.)
+                tracing::warn!(database = db.name(), error = %e, "that this node has the model is not written down");
+            }
+        }
+        None
+    }
+
+    /// Whether the catalog here is as far as its leader had committed when
+    /// this node first heard so (see `catalog_led`), or this node leads it
+    /// and has applied an entry of its own.
+    fn catalog_is_whole(&self, db: &Database) -> bool {
+        let Some(raft) = self.raft(db.name(), None) else { return false };
+        let led = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            let own = m.last_applied.filter(|at| at.leader_id.term == m.current_term);
+            own.filter(|_| m.state == openraft::ServerState::Leader).map(|at| at.index)
+        };
+        let told = || self.catalogs_led.lock().get(db.name()).copied();
+        led.or_else(told).is_some_and(|at| db.visible_catalog() >= at)
+    }
+
+    /// Notes how far a catalog's leader had committed as this node first took
+    /// entries of it: all there was before is no further. Of a leader only
+    /// that has committed an entry of its own term, as one just elected does
+    /// not know how far the one before it got. (The first word counts: the
+    /// last one runs ahead of this node while the model is changed.)
+    pub(super) fn catalog_led(&self, db: &str, committed: u64) {
+        let mut led = self.catalogs_led.lock();
+        if !led.contains_key(db) {
+            led.insert(db.to_string(), committed);
+        }
+    }
+
+    /// Opens the databases that have come as far, asked for or not: a node
+    /// that is stopped before anyone asked serves them at its next start.
+    pub(super) fn open_databases(&self) {
+        let behind = |db: &&Arc<Database>| self.places.lock().get(db.name()).is_some_and(|p| p.used() && !p.caught_up);
+        let Some(registry) = self.serving() else { return };
+        for db in registry.databases().filter(behind) {
+            let _ = self.closed(db);
+        }
     }
 
     fn unless_stopped(&self) -> Result<()> {

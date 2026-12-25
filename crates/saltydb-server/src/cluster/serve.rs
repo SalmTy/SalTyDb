@@ -48,12 +48,15 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     let owners = std::thread::Builder::new().name("saltydb-owners".into()).spawn(move || loop {
         std::thread::sleep(Duration::from_millis(100));
         match watched.upgrade() {
-            Some(c) if !c.stop.load(Ordering::Acquire) => c.settle_led(),
+            Some(c) if !c.stop.load(Ordering::Acquire) => {
+                c.settle_led();
+                c.open_databases();
+            }
             _ => return,
         }
     });
     if let Err(e) = owners {
-        tracing::warn!(error = %e, "ownerships are taken up by a new leader with its first write: its thread could not be started");
+        tracing::warn!(error = %e, "ownerships are taken up by a new leader with its first write, and a database is open to its next start only once somebody asked for it: their thread could not be started");
     }
     let c = cluster.clone();
     let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -107,11 +110,12 @@ pub(super) const SNAPSHOT_PIECE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// Starts a consensus group of a database on this node; a fresh group is
 /// initialized with its members where this node sets it up, otherwise its
 /// leader fills it. The founder of the cluster sets up the catalog's, and
-/// each of a shard's first nodes the shard's, all with the same members: the
-/// first entry of each is the same, and a node that is late, with that entry
-/// alone, gets no vote of one that has more. (Set up by the first of them
-/// only, a shard had no leader ever where that node died before it had
-/// spoken to the others.) It is set up before any message reaches it.
+/// each of a shard's first nodes the shard's, all with the same members: of
+/// their first entries the one of the node that is elected is committed, and
+/// a node that is late, with its own alone, gets no vote of one that has
+/// more. (Set up by the first of them only, a shard had no leader ever where
+/// that node died before it had spoken to the others.) It is set up before
+/// any message reaches it.
 /// `addressed`: the number the message is for that starts it. (Looked at
 /// here once more: the node may have got another since the message came, and
 /// the group would answer it under that one.)
@@ -255,6 +259,9 @@ pub(super) fn start_group(
             let state = metrics.borrow_watched().running_state.clone();
             match state {
                 Ok(()) => {
+                    // (Once: that node has led it.)
+                    let leader = metrics.borrow_watched().current_leader;
+                    first_leads = first_leads.filter(|to| leader != Some(*to));
                     if let Some(to) = first_leads.filter(|to| hands_over(&metrics.borrow_watched(), id, *to)) {
                         first_leads = None;
                         let _ = watched.trigger().transfer_leader(to).await;
@@ -291,15 +298,15 @@ pub(super) fn start_group(
 }
 
 /// Whether node `me` hands a shard that was just set up over to the first of
-/// its nodes, `to`: it leads it, nothing (or one write) is in it yet, and that node
+/// its nodes, `to`: it leads it, little or nothing was written to it yet, and that node
 /// has all of its log. (Each of the shard's nodes that sets it up asks for
 /// the others' votes, and the one of the highest number gets them: it led
 /// every shard it has, and the others none, until the cluster was started
 /// again.)
 fn hands_over(m: &openraft::RaftMetrics<TypeConfig>, me: NodeId, to: NodeId) -> bool {
-    // (The members and a leader's first entry, or two leaders'.)
+    // (The members and the first entries of a few leaders.)
     let all_of_it =
-        |at: &LogId| m.last_applied.as_ref() == Some(at) && at.index <= 2 && m.last_log_index == Some(at.index);
+        |at: &LogId| m.last_applied.as_ref() == Some(at) && at.index <= 8 && m.last_log_index == Some(at.index);
     me != to
         && m.state == openraft::ServerState::Leader
         && m.replication.as_ref().and_then(|r| r.get(&to)?.as_ref()).is_some_and(all_of_it)
@@ -739,8 +746,13 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             // with a higher vote, is not): taken as sent when it came, and
             // the position committed never lowered by a late one.
             let (came, commit) = (Instant::now(), req.leader_commit);
+            let led = commit.filter(|at| group.is_none() && at.leader_id.term == req.vote.leader_id.term);
             let r = cluster.run(async move { raft.append_entries(req).await })?.map_err(io_err)?;
-            if let Some(c) = commit.filter(|_| !matches!(r, Err(AppendError::HigherVote(_)))) {
+            let taken = !matches!(r, Err(AppendError::HigherVote(_)));
+            if let Some(at) = led.filter(|_| taken) {
+                cluster.catalog_led(&db, at.index);
+            }
+            if let Some(c) = commit.filter(|_| taken) {
                 let mut contact = cluster.contact.lock();
                 let kept = contact.entry((db.clone(), group)).or_insert((came, c.index));
                 *kept = (kept.0.max(came), kept.1.max(c.index));

@@ -289,8 +289,9 @@ catalog in consensus groups (Raft), so the cluster survives node failures. See t
 data directories (moving an existing single-node database into a cluster comes later).
 
 **The first start needs every node of the list.** The `CatalogNode` gives each node its number
-and founds the cluster once all of them have answered, in whatever order they are started; until
-then nothing is served from it, and its event log names the node it waits for. A node that cannot
+and founds the cluster once all of them have answered, in whatever order they are started. Until
+then every request is answered `503` with the reason, and the `CatalogNode`'s event log names the
+node it waits for. A node that cannot
 be started is taken off the `CatalogNode`'s list first, and added later. After that the `Nodes` list
 no longer says who is in the cluster: nodes added or removed (`saltydb.AddNode`,
 `saltydb.RemoveNode`) are recorded in the catalog, and each node keeps its number in its data

@@ -400,8 +400,9 @@ first. The order the nodes start in does not matter, nor the order of the other 
 database configured later is founded in the same way, with the nodes the cluster has by then.
 
 The `CatalogNode` sets up the catalog's group. Each of the first nodes of a shard sets that
-shard's group up, all with the same members, before a message reaches it: the first entry of each
-is the same, and a node that is late, with that entry alone, gets no vote from one that has more.
+shard's group up, all with the same members, before a message reaches it. None of their first
+entries is committed until one of them is elected, whose own replaces the others'; a node that is
+late, with that entry alone, gets no vote from one that has more.
 So a shard has a leader though the first of its nodes died before it spoke to the others. The
 member that is elected hands the shard over to the first of its nodes, so that a new cluster's
 shards are led by a node each.
@@ -409,6 +410,14 @@ shards are led by a node each.
 A node added to a cluster that runs is given its number by `AddNode`. A node whose data folders
 were emptied has none, and takes part in nothing (no group, no vote) until it is removed
 (`RemoveNode`) and added again: its number of before gave votes that it knows nothing of.
+
+**When a node serves a database.** Every request for it is answered `503` with the reason, before
+who asks is looked at, until the node's catalog was as far as its leader's one time: the node
+leads the catalog and has applied an entry of its own, or has applied all that a leader which had
+committed an entry of its own had committed when this node first took entries from it. Until then
+the database is empty or half there, and its users are those of an empty one. That it was so is
+kept in `raft/node`, so a node that starts again serves what it has though the others are down.
+No chore runs on a node that does not serve the database.
 
 To upgrade a cluster, stop every node, install the release on every node, and start them: a
 node left on another release stays out of the cluster until it runs the same one.

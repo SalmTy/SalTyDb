@@ -35,6 +35,9 @@ pub(crate) struct Place {
     pub(super) founds: BTreeSet<Group>,
     /// The groups that ever ran in this folder.
     pub(super) started: BTreeSet<Group>,
+    /// Whether the catalog here was once as far as its leader's (see
+    /// `Cluster::closed`).
+    pub(super) caught_up: bool,
 }
 
 impl Place {

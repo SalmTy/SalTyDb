@@ -669,6 +669,9 @@ pub struct Cluster {
     settled: Mutex<HashMap<(String, u32), u64>>,
     /// Held while a shard's are taken up.
     settling: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
+    /// Per database, how far its catalog's leader had committed as it was
+    /// first heard (see `catalog_led`).
+    catalogs_led: Mutex<HashMap<String, u64>>,
     /// Why the cluster is not founded yet, as the node that founds it last
     /// found (see `founding`).
     waits: Mutex<String>,
@@ -787,6 +790,7 @@ impl Cluster {
             settled: Mutex::new(HashMap::new()),
             settling: Mutex::new(HashMap::new()),
             turned: Turned::default(),
+            catalogs_led: Mutex::new(HashMap::new()),
             waits: Mutex::new(String::new()),
         });
         if let Some(m) = known {
