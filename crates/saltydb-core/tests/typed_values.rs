@@ -417,14 +417,6 @@ fn a_case_compares_by_type() {
 #[test]
 fn a_built_in_property_wins_over_an_attribute_of_its_name() {
     let db = build();
-    let forms = |name: &str| {
-        [
-            format!("[P].[P].CurrentMember.Properties(\"{name}\")"),
-            format!("[P].[P].CurrentMember.Properties(\"{name}\", TYPED)"),
-            format!("[P].[P].[{name}]"),
-            format!("[P].[{name}]"),
-        ]
-    };
     let at = |e: &str, m: &str| -> String {
         db.cells(&format!("WITH MEMBER [M].[M].[x] AS {e} SELECT {{[M].[M].[x]}} ON 0 FROM [C] WHERE ([P].[P].[{m}])"))
             .concat()
@@ -526,6 +518,172 @@ fn properties_takes_no_second_argument_but_typed() {
         let q = format!("WITH MEMBER [M].[M].[x] AS {e} SELECT {{[M].[M].[x]}} ON 0 FROM [C]");
         assert!(saltydb_core::mdx::parse_query(&q).is_err(), "{q}");
     }
+}
+
+/// A value of an attribute, as the test works it out.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Is {
+    Number(f64),
+    Text(&'static str),
+}
+
+/// How two values compare: by their type, and not at all where one is a
+/// number and the other a text.
+fn by_type(a: Is, b: Is) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Is::Number(a), Is::Number(b)) => a.partial_cmp(&b),
+        (Is::Text(a), Is::Text(b)) => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
+/// The forms an attribute is read in: the untyped one, and the three that
+/// give its value.
+fn forms(attribute: &str) -> [String; 4] {
+    [
+        format!("[P].[P].CurrentMember.Properties(\"{attribute}\")"),
+        format!("[P].[P].CurrentMember.Properties(\"{attribute}\", TYPED)"),
+        format!("[P].[P].[{attribute}]"),
+        format!("[P].[{attribute}]"),
+    ]
+}
+
+/// An attribute of a member in a form: a number of a numeric attribute (0
+/// where it has none), a text of the others and of every one untyped.
+fn value_of(attribute: &str, untyped: bool, m: &str) -> Is {
+    let text = |of: &[(&str, &'static str)]| of.iter().find(|(e, _)| *e == m).map_or("", |(_, s)| *s);
+    let number = NUM.iter().find(|(e, _)| *e == m).map_or(0.0, |(_, n)| *n);
+    match (attribute, untyped) {
+        ("Str", _) => Is::Text(text(&STR)),
+        ("Ali", _) => Is::Text(text(&ALI)),
+        // (Six decimals; nothing for nothing.)
+        (_, true) if number == 0.0 => Is::Text(""),
+        (_, true) => Is::Text(Box::leak(format!("{number:.6}").into_boxed_str())),
+        _ => Is::Number(number),
+    }
+}
+
+/// Every comparison of a numeric, a text and an alias attribute with
+/// numbers and texts, either way round, in the four forms: what each keeps
+/// is worked out here by type. (The 1,296 comparisons were asked of the
+/// reference server and are these, but for 32 with a capital letter, which
+/// it does not tell from a small one.)
+#[test]
+fn attributes_compare_by_type_in_every_form() {
+    let db = build();
+    use std::cmp::Ordering::*;
+    type Holds = fn(std::cmp::Ordering) -> bool;
+    let operators: [(&str, Holds); 6] = [
+        ("=", |o| o == Equal),
+        ("<>", |o| o != Equal),
+        ("<", |o| o == Less),
+        ("<=", |o| o != Greater),
+        (">", |o| o == Greater),
+        (">=", |o| o != Less),
+    ];
+    let with = [
+        Is::Number(10.0),
+        Is::Number(0.0),
+        Is::Number(-1.0),
+        Is::Number(2.5),
+        Is::Text("10"),
+        Is::Text("9"),
+        Is::Text(""),
+        Is::Text("abc"),
+        Is::Text("10.000000"),
+    ];
+    let mut kept = 0;
+    for attribute in ["Num", "Str", "Ali"] {
+        for (i, form) in forms(attribute).iter().enumerate() {
+            for (operator, holds) in operators {
+                for x in with {
+                    let written = match x {
+                        Is::Number(n) => format!("{n}"),
+                        Is::Text(s) => format!("\"{s}\""),
+                    };
+                    let want = |turned: bool| -> String {
+                        let passes = |m: &&str| {
+                            let v = value_of(attribute, i == 0, m);
+                            let order = if turned { by_type(x, v) } else { by_type(v, x) };
+                            order.is_some_and(holds)
+                        };
+                        MEMBERS.iter().copied().filter(passes).collect()
+                    };
+                    for (condition, want) in [
+                        (format!("{form} {operator} {written}"), want(false)),
+                        (format!("{written} {operator} {form}"), want(true)),
+                    ] {
+                        assert_eq!(db.set(&format!("Filter([P].[P].Members, {condition})")), want, "{condition}");
+                        kept += want.len();
+                    }
+                }
+            }
+        }
+    }
+    assert!(kept > 1_000, "{kept}");
+    // Some of them as the reference server gave them.
+    for (condition, want) in [
+        ("[P].[P].[Num] = 10", "ah"),
+        ("[P].[P].[Num] = \"10\"", ""),
+        ("[P].[P].[Num] <> \"10\"", ""),
+        ("[P].[P].CurrentMember.Properties(\"Num\", TYPED) <= 0", "deYf"),
+        ("[P].[P].CurrentMember.Properties(\"Num\") = 10", ""),
+        ("[P].[P].CurrentMember.Properties(\"Num\") = \"10.000000\"", "ah"),
+        ("[P].[P].[Str] = \"10\"", "a"),
+        ("[P].[P].[Str] > \"5\"", "bg"),
+        ("[P].[P].[Str] <> 10", ""),
+        ("[P].[P].[Ali] = \"\"", "XdYfghkl"),
+    ] {
+        assert_eq!(db.set(&format!("Filter([P].[P].Members, {condition})")), want, "{condition}");
+    }
+}
+
+/// `Order` by an attribute is one order in every form that gives its value
+/// ([Dim].[Attr], [Dim].[Hier].[Attr], .Properties(name, TYPED)): numbers
+/// by number, negative ones, decimals and ones never written (0) with
+/// them, texts of digits as texts; with every flag and with none, over
+/// consolidations and leaves together and over leaves alone. (The
+/// lists are the reference server's, worked out by hand as well.)
+#[test]
+fn an_attribute_orders_the_same_in_every_form() {
+    let db = build();
+    let all = "[P].[P].Members";
+    let leaves = "Descendants([P].[P].[T], 2)";
+    // Per attribute and flag: over all, over the leaves; then the untyped
+    // form of the numeric one, which is of texts.
+    let cases: [(&str, &str, &str, &str); 15] = [
+        ("Num", "", "TYflhgkXedcba", "flhgkedcba"),
+        ("Num", ", ASC", "TYflhgkXedcba", "flhgkedcba"),
+        ("Num", ", DESC", "TXabcdeYkghlf", "abcdekghlf"),
+        ("Num", ", BASC", "YedflcTbahXgk", "edflcbahgk"),
+        ("Num", ", BDESC", "kgXahbTcldfeY", "kgahbcldfe"),
+        ("Str", "", "TYflhkgXdeacb", "flhkgdeacb"),
+        ("Str", ", ASC", "TYflhkgXdeacb", "flhkgdeacb"),
+        ("Str", ", DESC", "TXbcaedYgkhlf", "bcaedgkhlf"),
+        ("Str", ", BASC", "deYflahkcXTbg", "deflahkcbg"),
+        ("Str", ", BDESC", "gbTXckhalfYed", "gbckhalfed"),
+        ("untyped", "", "TYflhgkXdeacb", "flhgkdeacb"),
+        ("untyped", ", ASC", "TYflhgkXdeacb", "flhgkdeacb"),
+        ("untyped", ", DESC", "TXbcaedYkghlf", "bcaedkghlf"),
+        ("untyped", ", BASC", "dfeYlahgkcXTb", "dfelahgkcb"),
+        ("untyped", ", BDESC", "bTXckgahlYedf", "bckgahledf"),
+    ];
+    for (attribute, flag, over_all, over_leaves) in cases {
+        let keys = match attribute {
+            "untyped" => forms("Num")[..1].to_vec(),
+            "Str" => forms("Str").to_vec(),
+            _ => forms("Num")[1..].to_vec(),
+        };
+        for key in keys {
+            assert_eq!(db.set(&format!("Order({all}, {key}{flag})")), over_all, "{key}{flag}");
+            assert_eq!(db.set(&format!("Order({leaves}, {key}{flag})")), over_leaves, "{key}{flag}, leaves");
+        }
+    }
+    // By hand: the leaves' numbers, never one above the next.
+    let number = |m: char| NUM.iter().find(|(e, _)| e.starts_with(m)).map_or(0.0, |(_, n)| *n);
+    let ordered: Vec<f64> = db.set(&format!("Order({leaves}, [P].[Num], BASC)")).chars().map(number).collect();
+    assert_eq!(ordered.len(), 10);
+    assert!(ordered.windows(2).all(|w| w[0] <= w[1]), "{ordered:?}");
 }
 
 /// A sort of many texts and numbers together has one order: the texts, then
