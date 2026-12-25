@@ -488,3 +488,31 @@ pub mod http {
         }
     }
 }
+
+/// What every node of a cluster is at, for the message of a test that
+/// failed: each group's state, leader, term and positions, what the node
+/// went through lately (terms, votes and connections, each with the time it
+/// took), and how late this process's own threads and timers are now (an
+/// election has 250 to 500 ms: later than that, no leader is elected).
+pub fn cluster_report<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Registry)>) -> String {
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+    let asked = Instant::now();
+    let thread = std::thread::spawn(move || asked.elapsed()).join().unwrap_or_default();
+    let slept = Instant::now();
+    std::thread::sleep(Duration::from_millis(10));
+    let late = slept.elapsed().saturating_sub(Duration::from_millis(10));
+    let mut out = format!("a thread begins {thread:?} late in this process, a sleep of 10 ms ends {late:?} late\n");
+    for (name, r) in nodes {
+        let Some(c) = r.cluster() else { continue };
+        let waits = if c.held().number == 0 { c.waiting() } else { String::new() };
+        let _ = writeln!(out, "node {name} is {:?} {waits}", c.held());
+        for db in r.databases() {
+            let applied: Vec<u64> = (0..c.membership().shards.len() as u32).map(|s| db.applied_lsn(Some(s))).collect();
+            let at = (db.visible_catalog(), applied, db.prepared_transactions());
+            let _ = writeln!(out, "its catalog, shards and prepared transactions are at {at:?}");
+            out += &c.consensus_report(db.name());
+        }
+    }
+    out
+}

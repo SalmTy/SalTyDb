@@ -34,6 +34,16 @@ struct Node {
     server: tokio::task::JoinHandle<()>,
 }
 
+/// (Of a test that failed: what the node was at.)
+impl Drop for Node {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let name = self.registry.cluster().map_or("?", |c| c.config().node_id.as_str());
+            eprintln!("{}", saltydb_server::testkit::cluster_report([(name, &*self.registry)]));
+        }
+    }
+}
+
 struct Cluster {
     rt: tokio::runtime::Runtime,
     peer_ports: Vec<u16>,

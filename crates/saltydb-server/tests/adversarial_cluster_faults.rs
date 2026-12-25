@@ -399,6 +399,12 @@ struct Fleet {
 
 impl Drop for Fleet {
     fn drop(&mut self) {
+        // (Of a test that failed: what every node was at.)
+        if std::thread::panicking() {
+            let up = self.up();
+            let nodes = up.iter().map(|n| (IDS[n.me], &*n.registry));
+            eprintln!("{}", saltydb_server::testkit::cluster_report(nodes));
+        }
         self.stop_all();
         self.net.stop.store(true, Ordering::Relaxed);
         eprintln!("{:>6} ms  {}", self.began.elapsed().as_millis(), std::thread::current().name().unwrap_or("?"));

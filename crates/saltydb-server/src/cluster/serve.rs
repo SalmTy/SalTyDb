@@ -260,9 +260,20 @@ pub(super) fn start_group(
         // left out at once, and kept: were that the only time asked, a later
         // change dropping it again would leave it running.)
         let mut left = false;
+        let mut was = None;
         loop {
             if metrics.changed().await.is_err() {
                 return;
+            }
+            if let Some(c) = stopping.upgrade() {
+                let m = metrics.borrow_watched();
+                let now = Some((m.state, m.current_term, m.current_leader));
+                if now != was {
+                    c.story.tell(|| {
+                        format!("{name}: {:?} in term {}, leader {:?}", m.state, m.current_term, m.current_leader)
+                    });
+                    was = now;
+                }
             }
             let state = metrics.borrow_watched().running_state.clone();
             match state {
@@ -780,7 +791,18 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         }
         Msg::Vote { db, group, req } => {
             let raft = consensus(cluster, &db, group, to)?;
-            Msg::VoteOk(cluster.run(async move { raft.vote(req).await })?.map_err(io_err)?)
+            let (began, asked) = (Instant::now(), req.vote);
+            let answer = cluster.run(async move { raft.vote(req).await })?.map_err(io_err)?;
+            cluster.story.tell(|| {
+                let (group, by) = (group_name(&db, group), asked.leader_id.node_id);
+                let granted = if answer.vote_granted { "granted" } else { "refused" };
+                format!(
+                    "vote for term {} of {group} served to {by} in {:?}: {granted}",
+                    asked.leader_id.term,
+                    began.elapsed()
+                )
+            });
+            Msg::VoteOk(answer)
         }
         Msg::PreVote { db, group, req } => {
             let raft = consensus(cluster, &db, group, to)?;

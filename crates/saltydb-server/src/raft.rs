@@ -822,6 +822,9 @@ struct LogInner {
     last_log_id: Option<LogId>,
     last_purged: Option<LogId>,
     vote: Option<Vote>,
+    /// How many times a vote was saved, and how long the last and the
+    /// slowest took.
+    vote_saves: (u64, std::time::Duration, std::time::Duration),
     committed: Option<LogId>,
     sync: bool,
     /// The most recent entries, contiguous by index, each with its size in
@@ -955,6 +958,14 @@ impl LogInner {
 }
 
 impl LogStore {
+    /// How many times this member saved a vote since it was started, and
+    /// how long the last and the slowest took (tests: an election that no
+    /// disk is fast enough for).
+    #[cfg(feature = "test-support")]
+    pub fn vote_saves(&self) -> (u64, std::time::Duration, std::time::Duration) {
+        self.inner.lock().vote_saves
+    }
+
     pub fn open(dir: &Path, sync_mode: SyncMode) -> std::io::Result<LogStore> {
         std::fs::create_dir_all(dir)?;
         if !format_of(dir)? {
@@ -1048,6 +1059,7 @@ impl LogStore {
                 last_log_id,
                 last_purged,
                 vote,
+                vote_saves: Default::default(),
                 committed: None,
                 sync: sync_mode != SyncMode::Never,
                 tail: std::collections::VecDeque::new(),
@@ -1370,8 +1382,11 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         on_disk(|| {
             let mut inner = self.inner.lock();
+            let began = std::time::Instant::now();
             write_kept(&self.dir, VOTE_FILE, vote)?;
             inner.vote = Some(*vote);
+            let (n, _, worst) = inner.vote_saves;
+            inner.vote_saves = (n + 1, began.elapsed(), worst.max(began.elapsed()));
             Ok(())
         })
     }

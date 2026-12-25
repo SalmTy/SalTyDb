@@ -86,10 +86,39 @@ impl Net {
     ) -> std::result::Result<T, Unreachable<TypeConfig>> {
         let cluster = self.cluster.upgrade().ok_or_else(|| unreachable("cluster stopped"))?;
         let (target, limit) = (self.target, option.hard_ttl().max(Duration::from_millis(200)));
-        let reply = tokio::task::spawn_blocking(move || cluster.call(target, &msg, true, Wait::For(limit)))
-            .await
-            .map_err(unreachable)?
-            .map_err(unreachable)?;
+        let vote = match &msg {
+            Msg::Vote { req, .. } | Msg::PreVote { req, .. } => Some(format!(
+                "{} for term {} of {}",
+                msg.kind(),
+                req.vote.leader_id.term,
+                group_name(&self.db, self.group)
+            )),
+            _ => None,
+        };
+        let asked = Instant::now();
+        let reply = tokio::task::spawn_blocking(move || {
+            let began = asked.elapsed();
+            let reply = cluster.call(target, &msg, true, Wait::For(limit));
+            if let Some(vote) = vote {
+                cluster.story.tell(|| {
+                    let how = reply.as_ref().map_or_else(
+                        |e| e.to_string(),
+                        |r| match r {
+                            Msg::VoteOk(r) if r.vote_granted => "granted".into(),
+                            r => format!("{r:?}"),
+                        },
+                    );
+                    format!(
+                        "{vote} asked of {target}: its thread began after {began:?}, answered after {:?}: {how}",
+                        asked.elapsed()
+                    )
+                });
+            }
+            reply
+        })
+        .await
+        .map_err(unreachable)?
+        .map_err(unreachable)?;
         let kind = reply.kind();
         take(reply).ok_or_else(|| unreachable(format!("unexpected reply {kind}")))
     }

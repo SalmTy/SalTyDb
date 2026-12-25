@@ -299,6 +299,7 @@ mod net;
 mod number;
 mod resolve;
 mod serve;
+mod story;
 mod version;
 mod wire;
 use founding::text_of;
@@ -679,6 +680,8 @@ pub struct Cluster {
     /// Why the cluster is not founded yet, as the node that founds it last
     /// found (see `founding`).
     waits: Mutex<String>,
+    /// What its groups went through (tests: see `story`).
+    story: story::Story,
 }
 
 /// A follower out of touch with its leader for longer than this serves no
@@ -796,6 +799,7 @@ impl Cluster {
             turned: Turned::default(),
             catalogs_led: Mutex::new(HashMap::new()),
             waits: Mutex::new(String::new()),
+            story: story::Story::default(),
         });
         if let Some(m) = known {
             cluster.take_up(held, &m);
@@ -893,9 +897,10 @@ impl Cluster {
             let Some(raft) = self.raft(db, group) else { continue };
             let m = raft.metrics();
             let m = m.borrow_watched();
+            let saves = self.logs.lock().get(&(db.to_string(), group)).map(|log| log.vote_saves());
             let _ = writeln!(
                 out,
-                "{}: {:?} term {} leader {:?} last {:?} applied {:?} snapshot {:?} purged {:?} acknowledged {:?} replication {:?} members {:?} running {:?}",
+                "{}: votes saved (how many, the last, the slowest) {saves:?} {:?} term {} leader {:?} last {:?} applied {:?} snapshot {:?} purged {:?} acknowledged {:?} replication {:?} members {:?} running {:?}",
                 group_name(db, group),
                 m.state,
                 m.current_term,
@@ -910,7 +915,7 @@ impl Cluster {
                 m.running_state,
             );
         }
-        out
+        out + &self.story.told()
     }
 
     /// The node's TLS, when the cluster has it (read once; an error is one
@@ -943,6 +948,16 @@ impl Cluster {
     /// were exchanged), which answers for a number of its own. Where it was
     /// reached last is tried first.
     fn reach(&self, peer: &Peer) -> Result<Wire> {
+        let began = Instant::now();
+        let reached = self.reach_untold(peer);
+        self.story.tell(|| {
+            let how = reached.as_ref().map_or_else(|e| e.to_string(), |_| "open".into());
+            format!("connection to {} after {:?}: {how}", peer.name, began.elapsed())
+        });
+        reached
+    }
+
+    fn reach_untold(&self, peer: &Peer) -> Result<Wire> {
         let timeout = if peer.is_down() { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         let recorded = || self.reach_at(peer, &peer.address, &peer.resolver, timeout);
         let Some((address, resolver)) = &peer.listed else { return recorded() };
