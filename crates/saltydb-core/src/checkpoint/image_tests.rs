@@ -1219,6 +1219,8 @@ fn the_model_s_pieces_at_the_size_of_a_frame_read_back_as_written() {
             .collect();
         h.catalog_lsn = if n == 1024 { 0 } else { n as u64 };
         h.cluster = (n == 1025).then(|| crate::config::ClusterMembership {
+            cluster: 7,
+            next: 2,
             nodes: vec![crate::config::MemberNode { id: 1, name: "one".into(), address: "a:1".into() }],
             shards: vec![vec![1], vec![1]],
         });

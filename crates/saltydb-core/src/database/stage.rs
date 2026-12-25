@@ -1348,6 +1348,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             }
         }
         Op::SetClusterMembership { membership } => {
+            membership.may_follow(model.cluster.as_ref())?;
             model.cluster = Some(membership.clone());
         }
         Op::MoveCube { cube, staged, pages } => {

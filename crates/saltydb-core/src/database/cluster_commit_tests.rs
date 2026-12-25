@@ -13,6 +13,9 @@ struct OneNode {
 /// nothing to own, read or wait for elsewhere.
 macro_rules! lone_node {
     () => {
+        fn node_number(&self) -> u64 {
+            1
+        }
         fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
             Ok(0)
         }
@@ -49,7 +52,12 @@ macro_rules! lone_node {
 /// Methods of [`Remote`] a double passes on, by name, to the one it wraps
 /// (field `$to`).
 macro_rules! forward {
-    ($to:ident: $($m:ident)*) => { $(forward!(@ $to $m);)* };
+    ($to:ident: $($m:ident)*) => {
+        fn node_number(&self) -> u64 {
+            self.$to.node_number()
+        }
+        $(forward!(@ $to $m);)*
+    };
     (@ $to:ident execute_as) => {
         fn execute_as(&self, d: &str, s: Option<u32>, o: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
             self.$to.execute_as(d, s, o, h)
@@ -170,9 +178,14 @@ fn into_sandbox(name: &str, cube: &str, coords: Vec<ElementId>, v: f64) -> Op {
     }
 }
 
-/// A cluster role of node 1, with the catalog and `local_shards` here.
-fn role(local_shards: Vec<u32>) -> Option<crate::config::ClusterRole> {
-    Some(crate::config::ClusterRole { node: 1, local_shards, catalog: true, follower_reads: false })
+/// The role of a cluster's node with the catalog.
+fn role() -> Option<crate::config::ClusterRole> {
+    Some(crate::config::ClusterRole { catalog: true, follower_reads: false })
+}
+
+/// Places every shard a node's database has on that node.
+fn all_here(db: &Database) {
+    db.place_shards(db.shard_count(), &(0..db.shard_count()).collect());
 }
 
 /// A write of attribute `Code` of an element, by its id in `t`'s model.
@@ -195,11 +208,12 @@ fn region_with(dir: &Path, cluster: bool, tune: impl FnOnce(&mut DatabaseConfig)
     c.storage.sync_mode = SyncMode::Never;
     c.sharding.shards = 1;
     if cluster {
-        c.sharding.role = role(vec![0]);
+        c.sharding.role = role();
     }
     tune(&mut c);
     let db = Database::open(c).unwrap();
     if cluster {
+        all_here(&db);
         db.set_remote(Arc::new(OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) }));
     }
     db.execute(vec![Op::CreateDimension { name: "Region".into() }, add("Region", "North"), add("Region", "South")])
@@ -1412,7 +1426,6 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     let db = region_with(dir.path(), true, |c| {
         c.engine.lock_wait_seconds = 1;
         c.sharding.shards = 2;
-        c.sharding.role = role(vec![0, 1]);
     });
     let _led = Led::of(&db, true);
     db.execute(vec![Op::CreateCube { name: "Costs".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
@@ -1557,9 +1570,10 @@ fn nodes_with_other_sandbox_limits_hold_the_same_sandboxes() {
             let mut c = DatabaseConfig::in_dir("D", dir.path());
             c.storage.sync_mode = SyncMode::Never;
             c.sharding.shards = 1;
-            c.sharding.role = role(vec![0]);
+            c.sharding.role = role();
             c.max_sandbox_cells_per_user = most;
             let db = Database::open(c).unwrap();
+            all_here(&db);
             all.lock().push(Arc::downgrade(&db));
             db.set_remote(Arc::new(Pair { me, all: all.clone() }));
             db
@@ -2011,7 +2025,6 @@ fn a_plain_write_is_judged_on_the_cube_its_rule_reads_where_that_cube_is_led() {
         let dir = tempfile::tempdir().unwrap();
         let db = region_with(dir.path(), true, |c| {
             c.sharding.shards = 2;
-            c.sharding.role = role(vec![0, 1]);
         });
         let sales = db.model().cube("Sales").unwrap().shard();
         let away = 1 - sales;
@@ -2209,16 +2222,19 @@ fn a_run_written_in_part_is_not_sent_again_whole() {
     assert_eq!(units(&db, "South"), 5.0, "added to twice");
 }
 
-/// The catalog takes a membership that is one step from the one it has: a
-/// node added above the numbers there, or one removed. One made to what the
-/// cluster was before another change is refused, and the one there stays,
-/// also when the log is read back. (Two changes made at once through two
-/// nodes: the later put a node back that the other had removed, or gave its
-/// node the number the other's had just been given.)
+/// The catalog takes a membership of its own cluster with a higher counter
+/// than the one it has, and one that is whole in itself. Any other is
+/// refused, the one there stays, and its entry is an empty record, also
+/// when the log is read back. (Two changes made at once through two nodes:
+/// the later put a node back that the other had removed, or gave its node
+/// the number the other's had just been given. The very same change, made by
+/// two nodes, is taken from the first of them only.)
 #[test]
-fn a_membership_is_changed_one_step_at_a_time() {
+fn a_membership_follows_the_one_recorded_only() {
     use crate::config::{ClusterMembership, MemberNode};
-    let of = |nodes: &[(u64, &str)]| ClusterMembership {
+    let of = |next: u64, nodes: &[(u64, &str)]| ClusterMembership {
+        cluster: 77,
+        next,
         nodes: nodes.iter().map(|(id, n)| MemberNode { id: *id, name: n.to_string(), address: "x:1".into() }).collect(),
         shards: vec![nodes.iter().map(|(id, _)| *id).collect()],
     };
@@ -2226,28 +2242,64 @@ fn a_membership_is_changed_one_step_at_a_time() {
     let db = region(dir.path(), true);
     let set = |m: &ClusterMembership| {
         let ops = [Op::SetClusterMembership { membership: m.clone() }];
-        db.apply_catalog_entry(db.last_lsn() + 1, 1, &ops).unwrap().map(drop)
+        let at = db.last_lsn() + 1;
+        let made = db.apply_catalog_entry(at, 1, &ops).unwrap().map(drop);
+        assert_eq!(db.last_lsn(), at, "an entry is a record whatever becomes of it");
+        made
     };
-    let (abc, abcd) = ([(1, "a"), (2, "b"), (3, "c")], [(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
-    // (The first is what the configuration's became.)
-    set(&of(&abcd)).unwrap();
-    set(&of(&abcd)).unwrap();
-    set(&of(&abc)).unwrap();
-    set(&of(&abcd)).unwrap();
-    set(&of(&[(1, "a"), (2, "b"), (4, "d")])).unwrap();
+    let abc = [(1, "a"), (2, "b"), (3, "c")];
+    set(&of(4, &abc)).unwrap();
+    // (More than one step from the one there: a database that missed the
+    // change before takes this one.)
+    set(&of(7, &[(1, "a"), (5, "d"), (6, "e")])).unwrap();
     let now = db.model().cluster.clone().unwrap();
+    let elsewhere = ClusterMembership { cluster: 78, ..of(8, &[(1, "a")]) };
     for (other, what) in [
-        (vec![(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")], "e added to what had c still"),
-        (vec![(1, "a"), (3, "c"), (4, "d")], "b removed from what had c still"),
-        (vec![(1, "a"), (2, "b"), (3, "c"), (4, "d")], "c put back"),
-        (vec![(1, "a"), (2, "b"), (4, "e")], "e given d's number"),
+        (now.clone(), "the same one again"),
+        (of(7, &abc), "made to what the cluster was before the last change"),
+        (of(5, &abc), "older still"),
+        (elsewhere, "another cluster's"),
+        (of(8, &[(1, "a"), (5, "f")]), "d's number given to f"),
     ] {
-        let e = set(&of(&other)).expect_err(what).to_string();
-        assert!(e.contains("changed meanwhile"), "{what}: {e}");
+        let e = set(&other).expect_err(what).to_string();
+        assert!(e.contains("changed meanwhile: send the request again"), "{what}: {e}");
+        assert_eq!(db.model().cluster.as_ref(), Some(&now), "{what}");
+    }
+    let stray = ClusterMembership { shards: vec![vec![1, 9]], ..of(9, &[(1, "a")]) };
+    for (other, what) in [
+        (of(9, &[(7, "f"), (7, "g")]), "one number twice"),
+        (of(9, &[(1, "a"), (7, "a")]), "one name twice"),
+        (of(9, &[(1, "a"), (9, "g")]), "a number not given yet"),
+        (of(9, &[(0, "z")]), "no number"),
+        (stray, "a shard on a node there is not"),
+    ] {
+        let e = set(&other).expect_err(what).to_string();
+        assert!(e.contains("are not changed"), "{what}: {e}");
         assert_eq!(db.model().cluster.as_ref(), Some(&now), "{what}");
     }
     let config = db.config().clone();
     db.shutdown().unwrap();
     drop(db);
     assert_eq!(Database::open(config).unwrap().model().cluster.as_ref(), Some(&now));
+}
+
+/// A shard this node has cells of in its checkpoint is one it keeps, though
+/// the folder of the shard's log is gone: it is known before the cluster
+/// says which shards are placed here, and its log goes on after the
+/// checkpoint's position. (Begun again at 1, its next entries would be taken
+/// for ones the checkpoint covers.)
+#[test]
+fn a_shard_the_checkpoint_knows_is_kept_without_its_logs_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    db.write_cell("Sales", &["North".into(), "Units".into()], 7.0).unwrap();
+    db.checkpoint().unwrap();
+    let (config, at) = (db.config().clone(), db.applied_lsn(Some(0)));
+    assert!(at > 0);
+    db.shutdown().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(dir.path().join("shards")).unwrap();
+    let db = Database::open(config).unwrap();
+    assert!(db.holds_shard(0));
+    assert_eq!((db.applied_lsn(Some(0)), units(&db, "North")), (at, 7.0));
 }

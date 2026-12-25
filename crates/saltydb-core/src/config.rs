@@ -7,6 +7,7 @@
 //! silently ignored.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -317,14 +318,10 @@ pub struct ShardingConfig {
     pub role: Option<ClusterRole>,
 }
 
-/// This node's part of a clustered database.
+/// This node's part of a clustered database. (The shards placed here come
+/// from the cluster's nodes as they are: see `Database::place_shards`.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterRole {
-    /// This node's number in the cluster (1-based; it prefixes the ids of
-    /// the transactions begun here, so cube owners are distinct cluster-wide).
-    pub node: u64,
-    /// Shards whose cell data lives here.
-    pub local_shards: Vec<u32>,
     /// Whether this node owns the catalog.
     pub catalog: bool,
     /// Whether a replica of a shard serves reads here once it has applied
@@ -335,8 +332,7 @@ pub struct ClusterRole {
 /// A node of a cluster as the cluster knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberNode {
-    /// Consensus node id: one past the highest there is when the node joins
-    /// (the number of one removed before may be given again).
+    /// Consensus node id, below the membership's `next`.
     pub id: u64,
     pub name: String,
     /// Peer protocol address.
@@ -347,11 +343,41 @@ pub struct MemberNode {
 /// state (`Op::SetClusterMembership`), so a node that joins or leaves is
 /// known everywhere; the configuration file only seeds it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "StoredMembership")]
 pub struct ClusterMembership {
+    /// Which cluster it is, whatever its nodes are called: drawn once, and
+    /// the same in every membership the cluster ever has.
+    pub cluster: u64,
+    /// The next number to give to a node. Every change raises it, so a
+    /// change made to what the cluster was before another one is told by it
+    /// (see `may_follow`).
+    pub next: u64,
     pub nodes: Vec<MemberNode>,
     /// Per shard, the ids of the nodes holding it (the first leads it at
     /// first).
     pub shards: Vec<Vec<u64>>,
+}
+
+/// A membership as it is read. One stored before the cluster's nodes were
+/// numbered by it has neither of the first two: it is refused, as the
+/// numbers it was counted under are not known.
+#[derive(Deserialize)]
+struct StoredMembership {
+    cluster: Option<u64>,
+    next: Option<u64>,
+    nodes: Vec<MemberNode>,
+    shards: Vec<Vec<u64>>,
+}
+
+impl TryFrom<StoredMembership> for ClusterMembership {
+    type Error = &'static str;
+
+    fn try_from(m: StoredMembership) -> std::result::Result<ClusterMembership, &'static str> {
+        match (m.cluster, m.next) {
+            (Some(cluster), Some(next)) => Ok(ClusterMembership { cluster, next, nodes: m.nodes, shards: m.shards }),
+            _ => Err("the cluster's nodes were stored by a release that did not number them: make the data folders of the cluster's nodes again with this version"),
+        }
+    }
 }
 
 impl ClusterMembership {
@@ -363,22 +389,36 @@ impl ClusterMembership {
         self.nodes.iter().find(|n| n.name == name).map(|n| n.id)
     }
 
-    /// Whether `next` may follow this membership in the catalog: it adds one
-    /// node, with a number above every one there, or removes one, or has the
-    /// same nodes; and no number goes from one node to another. (A change is
-    /// worked out from the membership a node has read, and is written whole.
-    /// Of two made at once through two nodes, the later one put back the
-    /// node the other had removed, or gave its node the number the other had
-    /// just given out, and two nodes voted as one.)
-    pub fn step_to(&self, next: &ClusterMembership) -> Result<()> {
-        let added: Vec<u64> = next.nodes.iter().map(|n| n.id).filter(|id| self.node(*id).is_none()).collect();
-        let removed = self.nodes.iter().filter(|n| next.node(n.id).is_none()).count();
-        let renamed = next.nodes.iter().any(|n| self.node(n.id).is_some_and(|now| now.name != n.name));
-        let below = self.nodes.iter().any(|n| added.iter().any(|id| *id <= n.id));
-        if added.len() + removed > 1 || renamed || below {
-            return Err(Error::invalid(
-                "the cluster's nodes were changed meanwhile, and this change was made to what they were before",
-            ));
+    /// Whether the catalog takes this membership where it has `now`: of the
+    /// same cluster, with a higher counter, and no number passed on to
+    /// another node. (A change is worked out from the membership a node has
+    /// read, and is written whole. Of two made at once through two nodes the
+    /// later one put back the node the other had removed, or gave its node
+    /// the number the other had just given out, and two nodes voted as one.
+    /// The very same one is refused too: two nodes that each made it would
+    /// both take themselves for the one that had.)
+    pub fn may_follow(&self, now: Option<&ClusterMembership>) -> Result<()> {
+        if let Some(now) = now {
+            let passed_on = self.nodes.iter().any(|n| now.node(n.id).is_some_and(|was| was.name != n.name));
+            if self.next <= now.next || self.cluster != now.cluster || passed_on {
+                return Err(Error::invalid("the cluster's nodes were changed meanwhile: send the request again"));
+            }
+        }
+        let ids: BTreeSet<u64> = self.nodes.iter().map(|n| n.id).collect();
+        let names: BTreeSet<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
+        if ids.len() < self.nodes.len() || names.len() < self.nodes.len() {
+            return Err(Error::invalid("the cluster's nodes are not changed: two of them have one number or one name"));
+        }
+        if let Some(id) = ids.iter().find(|id| **id == 0 || **id >= self.next) {
+            return Err(Error::invalid(format!(
+                "the cluster's nodes are not changed: {id} is no number given before {}",
+                self.next
+            )));
+        }
+        if let Some(id) = self.shards.iter().flatten().find(|id| !ids.contains(id)) {
+            return Err(Error::invalid(format!(
+                "the cluster's nodes are not changed: a shard is placed on node {id}, which is none of them"
+            )));
         }
         Ok(())
     }

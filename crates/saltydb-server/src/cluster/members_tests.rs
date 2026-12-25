@@ -187,6 +187,22 @@ fn a_node_that_started_meanwhile_learns_who_is_on_its_way_out() {
     assert_eq!(started.peers.read().get(&3).map(|p| p.address.clone()).as_deref(), Some("127.0.0.1:33"));
 }
 
+/// The shards a node's databases have are those of the cluster's membership,
+/// however many its own configuration says: new cubes are placed on them
+/// only. (A node added whose list was longer than the cluster's placed cubes,
+/// once it led the catalog, on shards no node had.)
+#[test]
+fn a_databases_shards_are_the_memberships() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 5, &["a", "b"], WIRE_SECRET);
+    let db = registry.get("P").unwrap();
+    assert_eq!((db.shard_count(), db.holds_shard(0), db.holds_shard(1)), (5, true, false));
+    let mut m = cluster.membership();
+    m.shards = vec![vec![2], vec![1, 2]];
+    cluster.apply_membership(&m);
+    assert_eq!((db.shard_count(), db.holds_shard(1)), (2, true));
+}
+
 /// A group's leader changes its members to those its catalog has, and to
 /// no others: a change asked for by a node whose membership was replaced
 /// meanwhile would put the members of before back (a node removed since,

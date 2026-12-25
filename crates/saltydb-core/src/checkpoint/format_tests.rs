@@ -427,6 +427,8 @@ fn headers_of_random_contents_read_back_as_written() {
         h.locks = (0..g.below(3)).map(|_| (crate::ops::LockTarget::Cube(g.text(6)), g.text(6))).collect();
         if g.below(2) == 0 {
             h.cluster = Some(crate::config::ClusterMembership {
+                cluster: g.below(1 << 30) as u64,
+                next: 2,
                 nodes: vec![crate::config::MemberNode { id: 1, name: g.text(5), address: "a:1".into() }],
                 shards: vec![vec![1]],
             });

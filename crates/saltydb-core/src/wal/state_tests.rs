@@ -330,6 +330,8 @@ pub(crate) fn samples() -> Vec<Op> {
         ],
     };
     let membership = crate::config::ClusterMembership {
+        cluster: 7,
+        next: 2,
         nodes: vec![crate::config::MemberNode { id: 1, name: s("n1"), address: s("10.0.0.1:9000") }],
         shards: vec![vec![1]],
     };

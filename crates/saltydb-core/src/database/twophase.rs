@@ -757,6 +757,9 @@ mod tests {
     }
 
     impl Remote for AnswerLost {
+        fn node_number(&self) -> u64 {
+            1
+        }
         fn execute(&self, _database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
             let what = match &ops[ops.len() - 1] {
                 Op::PrepareTx { .. } => "prepare",

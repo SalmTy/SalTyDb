@@ -18,8 +18,8 @@ impl Database {
         if c.is_control() {
             return Err(Error::invalid("control cubes are kept by every node and cannot move"));
         }
-        if to >= self.shards.count {
-            return Err(Error::invalid(format!("shard {to} does not exist ({} shards)", self.shards.count)));
+        if to >= self.shard_count() {
+            return Err(Error::invalid(format!("shard {to} does not exist ({} shards)", self.shard_count())));
         }
         let from = c.shard();
         if from == to {
@@ -276,7 +276,7 @@ impl Database {
 
     pub fn rebalance_plan(&self) -> Vec<CubeMove> {
         let model = self.model();
-        let shards = self.shards.count as usize;
+        let shards = self.shard_count() as usize;
         if shards < 2 {
             return Vec::new();
         }

@@ -640,6 +640,9 @@ pub struct Cluster {
     settling: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
 }
 
+/// The cluster's id where each node takes the numbers from its own list.
+const LISTED: u64 = 1;
+
 /// A follower out of touch with its leader for longer than this serves no
 /// reads (heartbeats come every 100 ms).
 const CONTACT_FRESH: Duration = Duration::from_secs(1);
@@ -695,6 +698,8 @@ impl Cluster {
 
     pub fn new(config: ClusterConfig) -> Arc<Cluster> {
         let membership = ClusterMembership {
+            cluster: LISTED,
+            next: config.nodes.len() as u64 + 1,
             nodes: config
                 .nodes
                 .iter()
@@ -1892,6 +1897,10 @@ impl Remote for Cluster {
         if let Ok(db) = self.database(database) {
             self.catch_up_catalog(&db);
         }
+    }
+
+    fn node_number(&self) -> u64 {
+        self.me
     }
 
     fn membership_applied(&self, _database: &str, membership: &ClusterMembership) {

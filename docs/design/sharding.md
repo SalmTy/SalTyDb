@@ -452,10 +452,11 @@ node left on another release stays out of the cluster until it runs the same one
   A change is recorded in the catalog of every database first, one that a catalog has yet to get
   from the change before it included, and made in each group after. One that failed
   halfway is finished by asking for it again, and by the next `AddNode`, which brings every
-  group to what the catalog records before it begins. The catalog takes a membership only as a
-  step from the one it has (a node added above every number there, or one removed; no number
-  goes from one node to another): of two changes made at once through two nodes, the later is
-  refused and worked out again. A group's leader changes its members only to what its own catalog
+  group to what the catalog records before it begins. A membership says which cluster it is and
+  the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
+  takes a membership of its own cluster with a higher counter only, and no number goes from one
+  node to another: of two changes made at once through two nodes, the later is refused and worked
+  out again. Of the memberships several databases have, the one with the highest counter counts. A group's leader changes its members only to what its own catalog
   records, one change at a time.
   A node that gave a shard up keeps a stale copy that no read is served from; its member of
   the shard's group is shut down once the group has committed the change and the catalog

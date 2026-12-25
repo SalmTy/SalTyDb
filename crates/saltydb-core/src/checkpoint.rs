@@ -2317,6 +2317,44 @@ mod stored_fields_tests {
             assert!(refused_without(&named, field), "NamedCells.{field}");
         }
     }
+    /// A cluster's nodes stored without the cluster's id or its counter, by a
+    /// release that did not number them, are refused with what to do, in an
+    /// image's header and in a log's record.
+    #[test]
+    fn a_membership_stored_without_its_numbers_is_refused() {
+        use ciborium::Value;
+        fn without(v: &mut Value, field: &str) -> usize {
+            match v {
+                Value::Map(m) => {
+                    let had = m.len();
+                    let nodes = m.iter().any(|(k, _)| k.as_text() == Some("nodes"));
+                    m.retain(|(k, _)| !nodes || k.as_text() != Some(field));
+                    had - m.len() + m.iter_mut().map(|(_, v)| without(v, field)).sum::<usize>()
+                }
+                Value::Array(a) => a.iter_mut().map(|v| without(v, field)).sum(),
+                _ => 0,
+            }
+        }
+        let membership = crate::config::ClusterMembership {
+            cluster: 7,
+            next: 2,
+            nodes: vec![crate::config::MemberNode { id: 1, name: "a".into(), address: "a:1".into() }],
+            shards: vec![vec![1]],
+        };
+        let data = super::CheckpointData { lsn: 1, cluster: Some(membership.clone()), ..Default::default() };
+        let head = Value::serialized(&super::Head::of(&data)).unwrap();
+        let op = Value::serialized(&crate::ops::Op::SetClusterMembership { membership }).unwrap();
+        for field in ["cluster", "next"] {
+            let (mut head, mut op) = (head.clone(), op.clone());
+            assert_eq!((without(&mut head, field), without(&mut op, field)), (1, 1), "{field}");
+            let head = head.deserialized::<super::Head>().map(drop).unwrap_err().to_string();
+            let op = op.deserialized::<crate::ops::Op>().map(drop).unwrap_err().to_string();
+            for e in [head, op] {
+                assert!(e.contains("make the data folders of the cluster's nodes again"), "{field}: {e}");
+            }
+        }
+    }
+
     /// The header frame says the cluster's members also where there is no
     /// cluster (as null): one without them is refused.
     #[test]

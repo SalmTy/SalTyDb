@@ -18,7 +18,7 @@ pub(super) struct Settled {
 
 /// A membership with a node more, which takes over its share of the shards.
 fn with_node(m: &ClusterMembership, node: MemberNode, config: &ClusterConfig) -> ClusterMembership {
-    let mut m = m.clone();
+    let mut m = raised(m);
     let id = node.id;
     m.nodes.push(node);
     let want = config.replica_count().min(m.nodes.len());
@@ -47,6 +47,23 @@ fn with_node(m: &ClusterMembership, node: MemberNode, config: &ClusterConfig) ->
     m
 }
 
+/// A membership without one of its nodes, whose shards get another replica.
+fn without_node(m: &ClusterMembership, id: NodeId) -> ClusterMembership {
+    let mut m = raised(m);
+    m.nodes.retain(|n| n.id != id);
+    for s in m.shards.iter_mut().filter(|s| s.contains(&id)) {
+        s.retain(|n| *n != id);
+        // (The lowest id of the nodes that do not hold the shard.)
+        s.extend(m.nodes.iter().filter(|n| !s.contains(&n.id)).map(|n| n.id).min());
+    }
+    m
+}
+
+/// A membership as the change after it begins: with a higher counter.
+fn raised(m: &ClusterMembership) -> ClusterMembership {
+    ClusterMembership { next: m.next + 1, ..m.clone() }
+}
+
 impl Cluster {
     /// Takes a membership the catalog applied: new peers become reachable,
     /// each database keeps the shards placed here, and the groups of shards
@@ -67,7 +84,7 @@ impl Cluster {
         let (registry, this) = (self.serving(), self.this.upgrade());
         if let (Some(registry), Some(this)) = (registry, this) {
             for db in registry.databases() {
-                db.add_local_shards(&local);
+                db.place_shards(m.shards.len() as u32, &local);
                 for s in &local {
                     if self.raft(db.name(), Some(*s)).is_none() {
                         if let Err(e) = start_group(&this, db, Some(*s), false) {
@@ -107,14 +124,14 @@ impl Cluster {
         loop {
             let m = self.recorded()?;
             if let Some(there) = m.nodes.iter().find(|n| n.name == name) {
-                if there.address == address && self.settle(&m)?.changed {
+                if there.address == address && self.settle(&m)?.1.changed {
                     return Ok(());
                 }
                 return Err(Error::invalid(format!("node '{name}' is in the cluster already")));
             }
             // (A change that failed halfway first: nothing else works at it,
             // and the groups it did not reach count a node removed for good.)
-            let settled = self.settle(&m)?;
+            let (m, settled) = self.settle(&m)?;
             let id = m.nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
             // (A node removed before had the number: see `forgotten`.)
             if let Some(behind) = self.forgotten(id, &m, &settled) {
@@ -152,29 +169,15 @@ impl Cluster {
                 let Some(id) = known.or_else(|| self.learn_leaving(name)) else {
                     return Err(Error::not_found("Node", name));
                 };
-                let settled = self.settle(&m)?;
+                let (m, settled) = self.settle(&m)?;
                 self.left(id, name, &m, &settled);
                 return Ok(());
             };
             if m.nodes.len() < 2 {
                 return Err(Error::invalid("the last node cannot leave"));
             }
-            let mut left = m.clone();
-            left.nodes.retain(|n| n.id != id);
-            for s in left.shards.iter_mut() {
-                if s.contains(&id) {
-                    s.retain(|n| *n != id);
-                    // (The lowest id of the nodes that do not hold the shard.)
-                    let fewest = left.nodes.iter().filter(|n| !s.contains(&n.id)).map(|n| n.id).min();
-                    if let Some(n) = fewest {
-                        s.push(n);
-                    }
-                }
-            }
-            // (Every database's catalog has the one this one follows first: a
-            // change recorded in the first only made this one two steps for
-            // the second, which refused it for good.)
-            match self.level(&m).and_then(|_| self.record(&left)) {
+            let left = without_node(&m, id);
+            match self.record(&left) {
                 Ok(_) => {
                     let settled = self.change_groups(&left)?;
                     self.left(id, name, &left, &settled);
@@ -267,17 +270,20 @@ impl Cluster {
     }
 
     /// The membership the catalogs have, once this node's have caught up
-    /// with their leaders: the first database's, whose catalog a change is
-    /// recorded in first.
+    /// with their leaders: the one with the highest counter, where a change
+    /// has not reached all of them (among equals the first database's by
+    /// name).
     fn recorded(&self) -> Result<ClusterMembership> {
         if self.stop.load(Ordering::Acquire) {
             return Err(io_err("the node stops"));
         }
-        let databases = self.databases()?;
+        let mut databases = self.databases()?;
         for db in &databases {
             self.catch_up_catalog(db);
         }
-        Ok(databases.iter().find_map(|db| db.model().cluster.clone()).unwrap_or_else(|| self.membership()))
+        databases.sort_by(|a, b| b.name().cmp(a.name()));
+        let recorded = databases.iter().filter_map(|db| db.model().cluster.clone()).max_by_key(|m| m.next);
+        Ok(recorded.unwrap_or_else(|| self.membership()))
     }
 
     fn databases(&self) -> Result<Vec<Arc<Database>>> {
@@ -288,8 +294,8 @@ impl Cluster {
     /// Records a membership in the catalog of every database that has
     /// another: whether one had. Every node learns it so (the leader of a
     /// group needs a new node's address to add it). A catalog refuses one
-    /// that is not a step from the one it has: a node added, or one removed
-    /// (see `ClusterMembership::step_to`).
+    /// whose counter is not above that of the one it has (see
+    /// `ClusterMembership::may_follow`).
     fn record(&self, m: &ClusterMembership) -> Result<bool> {
         let mut changed = false;
         for db in self.databases()? {
@@ -302,19 +308,28 @@ impl Cluster {
     }
 
     /// Brings the catalogs a change did not reach to the recorded membership
-    /// `m`: whether one had another. (None has one where the
-    /// configuration's is still what counts.)
-    fn level(&self, m: &ClusterMembership) -> Result<bool> {
-        Ok(self.databases()?.iter().any(|db| db.model().cluster.is_some()) && self.record(m)?)
+    /// `m`: the one they have then, and whether one had another. (None has
+    /// one where the configuration's is still what counts.) Where another
+    /// change was recorded with the same counter in one of them, `m` is
+    /// recorded in all of them with a higher one: that catalog refused it.
+    fn level(&self, m: &ClusterMembership) -> Result<(ClusterMembership, bool)> {
+        let there: Vec<ClusterMembership> =
+            self.databases()?.iter().filter_map(|db| db.model().cluster.clone()).collect();
+        if there.is_empty() {
+            return Ok((m.clone(), false));
+        }
+        let m = if there.iter().any(|t| t != m && t.next >= m.next) { raised(m) } else { m.clone() };
+        let changed = self.record(&m)?;
+        Ok((m, changed))
     }
 
     /// Finishes a change to the membership `m` that was left halfway, if
     /// there is one: every catalog has it and every group its members.
-    pub(super) fn settle(&self, m: &ClusterMembership) -> Result<Settled> {
-        let recorded = self.level(m)?;
-        let mut settled = self.change_groups(m)?;
+    pub(super) fn settle(&self, m: &ClusterMembership) -> Result<(ClusterMembership, Settled)> {
+        let (m, recorded) = self.level(m)?;
+        let mut settled = self.change_groups(&m)?;
         settled.changed |= recorded;
-        Ok(settled)
+        Ok((m, settled))
     }
 
     /// Brings every consensus group to the members a recorded membership

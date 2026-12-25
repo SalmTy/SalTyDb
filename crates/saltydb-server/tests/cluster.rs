@@ -1299,6 +1299,7 @@ fn fourth(cl: &Cluster) -> Value {
 fn half_removed(nodes: &[Node]) {
     let mut m = nodes[0].registry.cluster().unwrap().membership();
     let d = m.id_of("d").unwrap();
+    m.next += 1;
     m.nodes.retain(|n| n.id != d);
     for on in m.shards.iter_mut().filter(|on| on.contains(&d)) {
         on.retain(|n| *n != d);
@@ -1406,6 +1407,7 @@ fn a_dead_node_is_removed_after_an_adding_that_failed_halfway() {
     let mut m = nodes[0].registry.cluster().unwrap().membership();
     let address = format!("127.0.0.1:{}", cl.peer_ports[3]);
     m.nodes.push(saltydb_core::config::MemberNode { id: 4, name: "d".into(), address });
+    m.next = 5;
     nodes[0].db().execute(vec![saltydb_core::Op::SetClusterMembership { membership: m }]).unwrap();
     wait_until("the change on every node", || {
         nodes[..3].iter().all(|n| n.registry.cluster().unwrap().membership().id_of("d").is_some())

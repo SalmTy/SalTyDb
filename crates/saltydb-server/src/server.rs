@@ -240,12 +240,8 @@ impl Registry {
                 // Every database is spread over the cluster's shards.
                 let cc = c.config();
                 dbc.sharding.shards = cc.shard_count();
-                dbc.sharding.role = Some(saltydb_core::ClusterRole {
-                    node: cc.raft_id(&cc.node_id).unwrap_or(1),
-                    local_shards: cc.local_shards(),
-                    catalog: cc.is_catalog(),
-                    follower_reads: cc.follower_reads,
-                });
+                dbc.sharding.role =
+                    Some(saltydb_core::ClusterRole { catalog: cc.is_catalog(), follower_reads: cc.follower_reads });
             }
             // (Unsecured, every request is the administrator's: no
             // user's share to keep, as for the bodies of requests.)
@@ -258,6 +254,7 @@ impl Registry {
             // is: the settings are read at a start. Regulatory R15.)
             db.audit_event("", "Server", &dbc.name, format!("Started (version {})", env!("CARGO_PKG_VERSION")));
             if let Some(c) = &cluster {
+                db.place_shards(c.config().shard_count(), &c.config().local_shards().into_iter().collect());
                 db.set_remote(c.clone());
             }
             let mut roots = vec![format!("/{}/api/v1/", dbc.name)];

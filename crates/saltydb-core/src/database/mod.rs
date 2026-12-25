@@ -40,7 +40,7 @@ use crate::name::names_equal;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -118,6 +118,9 @@ pub trait Remote: Send + Sync {
     /// Whether every replica of a shard has applied its log up to `index`
     /// (asked of the leader).
     fn shard_applied_everywhere(&self, database: &str, shard: u32, index: u64) -> Result<bool>;
+    /// This node's number in the cluster (it leads the ids of the
+    /// transactions begun here, so cube owners are distinct cluster-wide).
+    fn node_number(&self) -> u64;
     /// The catalog applied a cluster membership (a node joined or left).
     fn membership_applied(&self, database: &str, membership: &crate::config::ClusterMembership) {
         let _ = (database, membership);
@@ -644,6 +647,9 @@ impl Database {
                     model = m;
                     checkpoint_lsn = *lsn;
                     image_bytes = fs::metadata(path).map_or(0, |m| m.len());
+                    // (Of shards this node keeps, though the folder of a
+                    // shard's log were gone.)
+                    shards.keep(positions.keys().copied());
                     shard_start = positions;
                     tracing::info!(lsn, path = %path.display(), "loaded checkpoint");
                 }
@@ -762,7 +768,7 @@ impl Database {
         // records would be taken for ones the checkpoint covers and left
         // out of the next recovery.
         for (id, lsn) in &shard_start {
-            if *lsn > 0 && shards.is_local(*id) && !readers.iter().any(|(r, _, _)| r == id) {
+            if *lsn > 0 && !readers.iter().any(|(r, _, _)| r == id) {
                 shards.open_log(*id, lsn + 1)?;
             }
         }
@@ -944,7 +950,7 @@ impl Database {
 
     /// Number of shards new cubes are spread over.
     pub fn shard_count(&self) -> u32 {
-        self.shards.count
+        self.shards.count()
     }
 
     /// Executor of the shard owning a cube (run cellset materialization and
@@ -957,7 +963,7 @@ impl Database {
     /// Per-shard runtime information.
     pub fn shard_info(&self) -> Vec<ShardInfo> {
         let model = self.model();
-        let mut ids: BTreeSet<u32> = (0..self.shards.count).collect();
+        let mut ids: BTreeSet<u32> = (0..self.shard_count()).collect();
         ids.extend(model.cubes().map(|c| c.shard()));
         ids.into_iter()
             .map(|id| {
@@ -1150,16 +1156,14 @@ impl Database {
         self.shards.is_local(shard)
     }
 
-    /// Shards placed on this node by the cluster's membership: this node
-    /// keeps their cells from here on. A shard taken away is not dropped:
-    /// its group stops sending entries once this node has left it, and the
-    /// cells it holds are stale copies that no read is served from.
-    pub fn add_local_shards(&self, shards: &BTreeSet<u32>) {
-        let mut local = self.shards.local.write();
-        match local.as_mut() {
-            Some(l) => l.extend(shards.iter().copied()),
-            None => *local = Some(shards.clone()),
-        }
+    /// The shards as the cluster's membership has them: `count` of them,
+    /// over which new cubes are spread, and those placed on this node
+    /// (`here`), whose cells it keeps from here on. A shard taken away is not
+    /// dropped: its group stops sending entries once this node has left it,
+    /// and the cells it holds are stale copies that no read is served from.
+    pub fn place_shards(&self, count: u32, here: &BTreeSet<u32>) {
+        self.shards.keep(here.iter().copied());
+        self.shards.count.store(count.max(1), Ordering::Release);
     }
 
     /// Cells of `source` that the rules of `reader` read from another node
@@ -1860,7 +1864,7 @@ impl Database {
         if !ops.iter().any(|o| matches!(o, Op::CreateCube { .. })) {
             return ops;
         }
-        let mut loads = vec![0u64; self.shards.count as usize];
+        let mut loads = vec![0u64; self.shard_count() as usize];
         for c in model.cubes().filter(|c| c.attribute_dimension().is_none()) {
             if let Some(l) = loads.get_mut(c.shard() as usize) {
                 let (n, s) = c.stored_cells();
@@ -2006,7 +2010,7 @@ impl Database {
     /// A new transaction number, distinct across a cluster: the node's
     /// number leads.
     pub(super) fn next_transaction_id(&self) -> u64 {
-        let node = self.config.sharding.role.as_ref().map_or(0, |r| r.node);
+        let node = self.remote.read().as_ref().map_or(0, |r| r.node_number());
         (node << 48) | (NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed) & ((1 << 48) - 1))
     }
 

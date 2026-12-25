@@ -121,8 +121,8 @@ impl Effect {
 /// Shard logs and executors of one database.
 pub(super) struct Shards {
     pub(super) root: PathBuf,
-    /// Number of shards new cubes are spread over.
-    pub(super) count: u32,
+    /// Number of shards new cubes are spread over (see `count`).
+    pub(super) count: AtomicU32,
     pub(super) pinned: bool,
     pub(super) threads_per_shard: usize,
     pub(super) sync_mode: SyncMode,
@@ -206,12 +206,11 @@ impl Shards {
             (topo.nodes[0].cpus.len() / shards_per_node).max(1)
         };
         let root = config.storage.data_directory.join("shards");
-        // In a cluster: the shards the configuration places here, and every
-        // shard this node holds a log of (a node that joined later holds
-        // shards its configuration file does not say; the membership in
-        // the catalog is only applied once the database is open).
-        let local = sh.role.as_ref().map(|r| {
-            let mut local: BTreeSet<u32> = r.local_shards.iter().copied().collect();
+        // In a cluster: every shard this node holds a log of. Those the
+        // cluster's membership places here are said once the database is open
+        // (see `Database::place_shards`).
+        let local = sh.role.as_ref().map(|_| {
+            let mut local: BTreeSet<u32> = BTreeSet::new();
             for e in fs::read_dir(&root).into_iter().flatten().flatten() {
                 let held = e.path().is_dir() && fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_some());
                 if let (true, Some(id)) = (held, e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())) {
@@ -222,7 +221,7 @@ impl Shards {
         });
         Shards {
             root,
-            count,
+            count: AtomicU32::new(count),
             pinned,
             threads_per_shard,
             sync_mode: config.storage.sync_mode,
@@ -238,6 +237,19 @@ impl Shards {
             applying: Mutex::new(HashMap::new()),
             installing: Mutex::new(HashMap::new()),
             served_by_replica: AtomicU64::new(0),
+        }
+    }
+
+    /// Number of shards new cubes are spread over.
+    pub(super) fn count(&self) -> u32 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Shards whose cells this node keeps, with those it does (outside a
+    /// cluster it keeps every one).
+    pub(super) fn keep(&self, shards: impl Iterator<Item = u32>) {
+        if let Some(local) = self.local.write().as_mut() {
+            local.extend(shards);
         }
     }
 

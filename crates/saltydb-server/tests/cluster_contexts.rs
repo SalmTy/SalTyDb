@@ -305,6 +305,34 @@ fn nums(v: &[i64]) -> Vec<Value> {
     v.iter().map(|v| json!(v)).collect()
 }
 
+/// Two changes of the cluster's nodes made at once through two nodes, one of
+/// which got into one database's catalog first and the other into the
+/// other's, are brought together by asking for one of them again. (Each
+/// catalog refuses the other's change, which has the counter of its own.)
+#[test]
+fn two_changes_that_crossed_in_two_databases_are_brought_together() {
+    let cl = Cluster::of(3, false);
+    let a = cl.n(0);
+    let db = |name: &str| a.registry.get(name).unwrap().clone();
+    let mut m = a.registry.cluster().unwrap().membership();
+    m.next += 1;
+    let mut without_c = m.clone();
+    without_c.nodes.retain(|n| n.name != "c");
+    without_c.shards.iter_mut().filter(|on| **on == [3]).for_each(|on| *on = vec![1]);
+    for (name, m) in [(W, &m), (E, &without_c)] {
+        retry("the change", || {
+            db(name)
+                .execute(vec![saltydb_core::Op::SetClusterMembership { membership: m.clone() }])
+                .map_err(|e| e.to_string())
+        });
+    }
+    let (s, body) = a.call(E, "POST", "saltydb.RemoveNode", json!({ "Id": "c" }));
+    assert_eq!(s, 204, "{body}");
+    let left = [E, W].map(|name| db(name).model().cluster.clone().unwrap());
+    assert_eq!(left[0], left[1]);
+    assert_eq!(left[0].nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+}
+
 /// A change of the cluster's nodes that was recorded in one database's
 /// catalog and not in the other's (the node asked died, or the other's had no
 /// leader) does not keep the next one from being made. (The second database
@@ -322,11 +350,13 @@ fn a_node_is_removed_after_a_change_that_one_database_has_only() {
                 .map_err(|e| e.to_string())
         });
     };
-    let m = a.registry.cluster().unwrap().membership();
+    let mut m = a.registry.cluster().unwrap().membership();
+    m.next += 1;
     for name in [E, W] {
         record(name, &m);
     }
     let mut without_c = m.clone();
+    without_c.next += 1;
     without_c.nodes.retain(|n| n.name != "c");
     without_c.shards.iter_mut().filter(|on| **on == [3]).for_each(|on| *on = vec![1]);
     record(E, &without_c);
