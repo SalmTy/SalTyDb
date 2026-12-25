@@ -1108,6 +1108,15 @@ impl Cluster {
         }
     }
 
+    /// The nodes of the cluster that are not among these members of a group,
+    /// those on their way out with them, but none that is down.
+    fn other_nodes(&self, members: &[NodeId]) -> Vec<NodeId> {
+        let nodes = self.membership().nodes.into_iter().chain(self.leaving());
+        let peers = self.peers.read();
+        let down = |name: &String| peers.get(name).is_some_and(|p| p.is_down());
+        nodes.filter(|n| !members.contains(&n.id) && !down(&n.name)).map(|n| n.id).collect()
+    }
+
     fn raft(&self, db: &str, group: Group) -> Option<Raft> {
         self.group(db, group).map(|(r, _)| r)
     }
@@ -1267,7 +1276,13 @@ impl Cluster {
                 .filter(|t| members.contains(t) || self.node_name(*t).is_some())
                 .unwrap_or_else(|| {
                     rotate += 1;
-                    members[rotate % members.len()]
+                    // (None of the members leads it, each asked: a node the
+                    // catalog has taken the group from may, until the
+                    // group's members are changed, and with one replica none
+                    // of the new ones knows of it.)
+                    let others = if rotate > members.len() { self.other_nodes(&members) } else { Vec::new() };
+                    let at = rotate % (members.len() + others.len());
+                    members.get(at).copied().unwrap_or_else(|| others[at - members.len()])
                 });
             let reply = if target == self.me {
                 match self.raft(db, group) {

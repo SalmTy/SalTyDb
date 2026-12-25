@@ -1366,6 +1366,25 @@ fn a_removal_that_failed_halfway_is_finished() {
     }
 }
 
+/// A node that holds the only copy of a shard is removed through a node that
+/// never asked for that shard's cells: the shard's leader, which is none of
+/// the nodes the shard is placed on now, is looked for among the others.
+/// (Nobody knew it, and `RemoveNode` answered "no leader", asked for again
+/// too.)
+#[test]
+fn a_node_with_the_only_copy_of_a_shard_is_removed() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(2, 1);
+    let nodes: Vec<Node> = (0..2).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "b" })));
+    assert_eq!(s, 204, "{body}\n{}", reports(&nodes));
+    for n in nodes {
+        n.stop();
+    }
+}
+
 /// A node removed through one node while another node adds one stays
 /// removed, and the node added is added. (The change was worked out from
 /// the members as they were before a wait of up to 15 seconds and written
