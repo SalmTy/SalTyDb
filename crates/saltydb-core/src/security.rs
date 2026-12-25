@@ -1401,7 +1401,12 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
         self.principal.element_allows(self.model, dimension, element, Level::Read)
     }
 
-    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<crate::dimension::Subset> {
+    fn private_subset(
+        &self,
+        dimension: &str,
+        hierarchy: &str,
+        name: &str,
+    ) -> Option<std::sync::Arc<crate::dimension::Subset>> {
         self.on_its_thread();
         self.model.private_subset(&self.principal.user, dimension, hierarchy, name).cloned()
     }

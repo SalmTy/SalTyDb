@@ -289,6 +289,92 @@ fn private_subsets_of_two_users() {
     assert_eq!(of("bob"), Some(vec!["b".to_string()]));
 }
 
+/// One user's edit of a private subset is that subset's alone: a reader of
+/// the model of before keeps it as it was, every other subset (another
+/// user's, another of the user's own) is the same one in both versions and
+/// not a copy of it, and an edit taken back leaves nothing.
+#[test]
+fn an_edit_of_a_private_subset_copies_no_other() {
+    let db = small();
+    let make = |u: &str, name: &str, e: &str| Op::CreatePrivateSubset {
+        user: u.into(),
+        dimension: "A".into(),
+        hierarchy: "A".into(),
+        name: name.into(),
+        expression: None,
+        elements: vec![e.into()],
+    };
+    let add_c = |u: &str, name: &str| Op::AddPrivateSubsetElements {
+        user: u.into(),
+        dimension: "A".into(),
+        hierarchy: "A".into(),
+        name: name.into(),
+        elements: vec!["c".into()],
+    };
+    let remove = |u: &str, elements: Option<Vec<String>>| Op::RemovePrivateSubsetElements {
+        user: u.into(),
+        dimension: "A".into(),
+        hierarchy: "A".into(),
+        name: "Mine".into(),
+        elements,
+    };
+    db.execute(vec![make("ann", "Mine", "a"), make("ann", "Other", "a"), make("bob", "Mine", "b")]).unwrap();
+    let of = |m: &saltydb_core::Model, u: &str, name: &str| m.private_subset(u, "A", "A", name).unwrap().clone();
+    let begun = db.model();
+    let same = |m: &saltydb_core::Model, u: &str, name: &str| {
+        assert!(Arc::ptr_eq(&of(&begun, u, name), &of(m, u, name)), "{u}'s {name} was copied");
+    };
+
+    // Taken back: the transaction's own only.
+    let mut tx = db.begin();
+    tx.execute(vec![add_c("ann", "Mine"), remove("bob", None)]).unwrap();
+    assert_eq!(of(&tx.model(), "ann", "Mine").elements, ["a", "c"]);
+    assert!(of(&tx.model(), "bob", "Mine").elements.is_empty());
+    same(&tx.model(), "ann", "Other");
+    drop(tx);
+    for (u, name) in [("ann", "Mine"), ("ann", "Other"), ("bob", "Mine")] {
+        same(&db.model(), u, name);
+    }
+
+    // Kept: ann's, and nobody else's; a request that had begun reads on.
+    db.execute(vec![add_c("ann", "Mine"), make("ann", "Third", "b")]).unwrap();
+    let now = db.model();
+    assert_eq!(of(&now, "ann", "Mine").elements, ["a", "c"]);
+    assert_eq!(of(&begun, "ann", "Mine").elements, ["a"]);
+    assert!(begun.private_subset("ann", "A", "A", "Third").is_none());
+    same(&now, "ann", "Other");
+    same(&now, "bob", "Mine");
+    db.execute(vec![
+        remove("ann", Some(vec!["a".into()])),
+        Op::DeletePrivateSubset {
+            user: "ann".into(),
+            dimension: "A".into(),
+            hierarchy: "A".into(),
+            name: "Third".into(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(of(&db.model(), "ann", "Mine").elements, ["c"]);
+    assert_eq!(of(&now, "ann", "Mine").elements, ["a", "c"]);
+    assert!(now.private_subset("ann", "A", "A", "Third").is_some());
+    same(&db.model(), "bob", "Mine");
+
+    // From the log, then from an image.
+    drop((begun, now));
+    let mut db = db;
+    for image in [false, true] {
+        if image {
+            db.checkpoint().unwrap();
+        }
+        db = db.reopen();
+        let m = db.model();
+        let names: Vec<String> = m.private_subsets("ann", "A", "A").iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["Mine", "Other"], "image: {image}");
+        assert_eq!(of(&m, "ann", "Mine").elements, ["c"], "image: {image}");
+        assert_eq!(of(&m, "bob", "Mine").elements, ["b"], "image: {image}");
+    }
+}
+
 fn note(db: &Database, id: &str, at: &[&str], text: &str) -> Op {
     Op::SetAnnotation {
         annotation: Annotation {

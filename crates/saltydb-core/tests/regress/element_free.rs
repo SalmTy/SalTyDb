@@ -30,7 +30,7 @@ impl MemberFilter for Counted<'_> {
     fn restricts_dimension(&self, dimension: &str) -> bool {
         self.own.restricts_dimension(dimension)
     }
-    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<Subset> {
+    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<Arc<Subset>> {
         self.own.private_subset(dimension, hierarchy, name)
     }
     fn cube_readable(&self, cube: &Cube) -> bool {

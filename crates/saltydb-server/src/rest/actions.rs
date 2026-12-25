@@ -292,11 +292,11 @@ pub(super) fn action(
         if let Some(sessions) = &svc.sessions {
             svc.session_subsets.retain(|k| k.starts_with("user:") || sessions.number(k).is_some());
         }
-        let subset = saltydb_core::dimension::Subset { name: name.clone(), expression, elements };
+        let subset = Arc::new(saltydb_core::dimension::Subset { name: name.clone(), expression, elements });
         if !svc.session_subsets.insert(&svc.session_key(), d.name(), hh.name(), subset.clone()) {
             return Err(Error::exists("Subset", name).into());
         }
-        let node = Node::Subset(d.clone(), h.clone(), Arc::new(subset), SubsetOwner::Session);
+        let node = Node::Subset(d.clone(), h.clone(), subset, SubsetOwner::Session);
         let mut v = render_entity(model, &node, opts)?;
         prepend_context(
             &mut v,

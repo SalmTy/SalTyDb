@@ -221,7 +221,7 @@ enum Msg {
         /// revision the asking node saw.
         sandbox: Option<(String, String, u64)>,
         /// The subsets of the asking session.
-        session_subsets: Vec<crate::session_subsets::Entry>,
+        session_subsets: crate::session_subsets::Entries,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -1908,7 +1908,7 @@ impl Cluster {
         model: &Model,
         identity: &crate::auth::Identity,
         sandbox: Option<(String, String, u64)>,
-        session_subsets: Vec<crate::session_subsets::Entry>,
+        session_subsets: crate::session_subsets::Entries,
     ) -> Result<CellsetResult> {
         let catalog = self.catalog_seen(db);
         let msg = || Msg::ExecuteMdx {
