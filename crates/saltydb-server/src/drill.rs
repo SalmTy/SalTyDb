@@ -40,7 +40,9 @@ pub(crate) fn cell_readable(
 ) -> bool {
     #[cfg(test)]
     tests::READABLE_ASKED.with(|n| n.set(n.get() + 1));
-    p.cell_access(model, cube, coords).is_ok()
+    // (A cube read with its values masked shows none: its notes and its
+    // drills tell them.)
+    !p.masks_values(model, cube.name()) && p.cell_access(model, cube, coords).is_ok()
 }
 
 /// Whether `name` names a drill process: `}Drill_` and more, compared as

@@ -322,8 +322,14 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         Op::ReleaseElements { dimension } => {
             let d = dim_mut(model, dimension)?;
             let dead = d.release();
-            let names: Vec<NameKey> = dead.iter().map(|id| NameKey::new(d.element_name(*id))).collect();
+            let gone: Vec<String> = dead.iter().map(|id| d.element_name(*id).to_string()).collect();
+            let names: Vec<NameKey> = gone.iter().map(|n| NameKey::new(n)).collect();
             purge_dead(model, dimension, dead, effects);
+            if crate::name::names_equal(dimension, crate::security::CLIENTS) {
+                for user in &gone {
+                    forget_user(model, user, effects, cache_limit, now)?;
+                }
+            }
             let dk = NameKey::new(dimension);
             if !model.locks.is_empty() && model.locks.keys().any(|(k, a, b)| *k == 2 && *a == dk && names.contains(b)) {
                 Arc::make_mut(&mut model.locks).retain(|(k, a, b), _| !(*k == 2 && *a == dk && names.contains(b)));
@@ -333,7 +339,12 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             let d = dim_mut(model, dimension)?;
             let h = hier_name(d, hierarchy);
             if let Some(dead) = d.remove_element(&h, name)? {
+                let user = crate::name::names_equal(dimension, crate::security::CLIENTS)
+                    .then(|| d.element_name(dead).to_string());
                 purge_dead(model, dimension, vec![dead], effects);
+                if let Some(user) = user {
+                    forget_user(model, &user, effects, cache_limit, now)?;
+                }
                 let (dk, ek) = (NameKey::new(dimension), NameKey::new(name));
                 if !model.locks.is_empty() && model.locks.contains_key(&(2, dk.clone(), ek.clone())) {
                     Arc::make_mut(&mut model.locks).retain(|(k, a, b), _| !(*k == 2 && *a == dk && *b == ek));
@@ -573,6 +584,60 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
     Ok(())
 }
 
+/// Takes a user out of the users with everything that is theirs (locks,
+/// private objects, sandboxes, holds, reservations): gives the user it was
+/// (`None`: there is none of that name). Its element of `}Clients` is the
+/// caller's to take away: deleted as a user or as that element, a user is
+/// gone the same way. (Deleted as an element it stayed among the users,
+/// its tokens and all, and could be neither deleted nor made again.)
+fn forget_user(
+    model: &mut Model,
+    name: &str,
+    effects: &mut Vec<Effect>,
+    cache_limit: usize,
+    now: u64,
+) -> Result<Option<crate::security::UserInfo>> {
+    let key = NameKey::new(name);
+    if !model.users.contains_key(&key) {
+        return Ok(None);
+    }
+    let user = Arc::make_mut(&mut model.users).shift_remove(&key);
+    if model.holds.keys().any(|(u, _)| *u == key) {
+        Arc::make_mut(&mut model.holds).retain(|(u, _), _| *u != key);
+    }
+    if model.sandboxes.keys().any(|(u, _)| *u == key) {
+        Arc::make_mut(&mut model.sandboxes).retain(|(u, _), _| *u != key);
+    }
+    // Nor do others' sandboxes stay shared with them: a user made
+    // later under the name is another, and read and wrote them.
+    let shared = |s: &crate::sandbox::Sandbox| s.shared_with.iter().any(|u| NameKey::new(u) == key);
+    if model.sandboxes.values().any(|s| shared(s)) {
+        for s in Arc::make_mut(&mut model.sandboxes).values_mut() {
+            if shared(s) {
+                Arc::make_mut(s).shared_with.retain(|u| NameKey::new(u) != key);
+            }
+        }
+    }
+    if model.private_views.keys().any(|(u, _)| *u == key) {
+        Arc::make_mut(&mut model.private_views).retain(|(u, _), _| *u != key);
+    }
+    if model.private_subsets.keys().any(|(u, _, _)| *u == key) {
+        Arc::make_mut(&mut model.private_subsets).retain(|(u, _, _), _| *u != key);
+    }
+    if model.reservations.iter().any(|r| NameKey::new(&r.user) == key) {
+        Arc::make_mut(&mut model.reservations).retain(|r| NameKey::new(&r.user) != key);
+    }
+    // Nor do their locks stay (the `LOCK` property cleared): a user
+    // made later under the name unlocked them.
+    let held: Vec<LockTarget> =
+        model.locks.values().filter(|(_, o)| NameKey::new(o) == key).map(|(t, _)| t.clone()).collect();
+    for target in held {
+        record_lock(model, &target, None, effects, cache_limit, now)?;
+        Arc::make_mut(&mut model.locks).shift_remove(&target.key());
+    }
+    Ok(user)
+}
+
 /// Stages an operation on users, their tokens and groups.
 fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limit: usize, now: u64) -> Result<()> {
     match op {
@@ -682,43 +747,8 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             }
         }
         Op::DeleteUser { name } => {
-            let key = NameKey::new(name);
-            let u = Arc::make_mut(&mut model.users)
-                .shift_remove(&key)
+            let u = forget_user(model, name, effects, cache_limit, now)?
                 .ok_or_else(|| Error::not_found("User", name.clone()))?;
-            if model.holds.keys().any(|(u, _)| *u == key) {
-                Arc::make_mut(&mut model.holds).retain(|(u, _), _| *u != key);
-            }
-            if model.sandboxes.keys().any(|(u, _)| *u == key) {
-                Arc::make_mut(&mut model.sandboxes).retain(|(u, _), _| *u != key);
-            }
-            // Nor do others' sandboxes stay shared with them: a user made
-            // later under the name is another, and read and wrote them.
-            let shared = |s: &crate::sandbox::Sandbox| s.shared_with.iter().any(|u| NameKey::new(u) == key);
-            if model.sandboxes.values().any(|s| shared(s)) {
-                for s in Arc::make_mut(&mut model.sandboxes).values_mut() {
-                    if shared(s) {
-                        Arc::make_mut(s).shared_with.retain(|u| NameKey::new(u) != key);
-                    }
-                }
-            }
-            if model.private_views.keys().any(|(u, _)| *u == key) {
-                Arc::make_mut(&mut model.private_views).retain(|(u, _), _| *u != key);
-            }
-            if model.private_subsets.keys().any(|(u, _, _)| *u == key) {
-                Arc::make_mut(&mut model.private_subsets).retain(|(u, _, _), _| *u != key);
-            }
-            if model.reservations.iter().any(|r| NameKey::new(&r.user) == key) {
-                Arc::make_mut(&mut model.reservations).retain(|r| NameKey::new(&r.user) != key);
-            }
-            // Nor do their locks stay (the `LOCK` property cleared): a user
-            // made later under the name unlocked them.
-            let held: Vec<LockTarget> =
-                model.locks.values().filter(|(_, o)| NameKey::new(o) == key).map(|(t, _)| t.clone()).collect();
-            for target in held {
-                record_lock(model, &target, None, effects, cache_limit, now)?;
-                Arc::make_mut(&mut model.locks).shift_remove(&target.key());
-            }
             stage(
                 model,
                 &Op::DeleteElement {
@@ -1608,15 +1638,7 @@ fn write_property(
 
 /// `IsDisabled` written in `}ClientProperties` disables or enables the user.
 pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite]) {
-    use crate::security::{CLIENTS, CLIENT_PROPERTIES};
-    let (Ok(clients), Ok(props)) = (model.dimension(CLIENTS), model.dimension(CLIENT_PROPERTIES)) else { return };
-    let Some(disabled) = props.lookup_default("IsDisabled") else { return };
-    let changes: Vec<(String, bool)> = cells
-        .iter()
-        .filter(|c| c.coords.len() == 2 && c.coords[1] == disabled && clients.element(c.coords[0]).is_some())
-        .map(|c| (clients.element_name(c.coords[0]).to_string(), c.value.as_number().unwrap_or(0.0) == 0.0))
-        .collect();
-    for (user, enabled) in changes {
+    for (user, enabled) in crate::security::enabled_by(model, crate::security::CLIENT_PROPERTIES, cells) {
         if model.users.get(&NameKey::new(&user)).is_some_and(|u| u.enabled != enabled) {
             if let Some(u) = Arc::make_mut(&mut model.users).get_mut(&NameKey::new(&user)) {
                 u.enabled = enabled;
@@ -1765,6 +1787,11 @@ pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
         | Op::AddElement { dimension, .. }
         | Op::DeleteElement { dimension, .. }
         | Op::DetachElement { dimension, .. }
+        | Op::ReplaceHierarchy { dimension, .. }
+        | Op::SortDimension { dimension, .. }
+        | Op::ReorderElements { dimension, .. }
+        | Op::PlaceElements { dimension, .. }
+        | Op::SetHierarchyProperties { dimension, .. }
         | Op::AddEdge { dimension, .. }
         | Op::DeleteEdge { dimension, .. }
         | Op::UpdateEdge { dimension, .. }

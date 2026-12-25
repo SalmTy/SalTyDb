@@ -403,7 +403,7 @@ struct Secured<'a> {
 /// setting or without security; otherwise when the request sent them, or
 /// its session was opened or sent them again within those minutes.
 pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
-    db.database().is_none_or(|d| signed_in_lately_to(d, svc))
+    db.settings_of().is_none_or(|d| signed_in_lately_to(d, svc))
 }
 
 /// [`signed_in_lately`], for a database.
@@ -554,6 +554,17 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             }
         }
     }
+    // The account cells of the users (`IsDisabled`): the configured
+    // administrator is not disabled, by the cell as by its user.
+    let accounts = |op: &Op| match op {
+        Op::WriteCells { cube, cells } => saltydb_core::security::enabled_by(model, cube, cells),
+        _ => Vec::new(),
+    };
+    for (user, enabled) in ops.iter().flat_map(accounts) {
+        if !enabled && model.is_admin_user(&user) {
+            return Err(Error::denied_as(Denial::NoWrite, "Cannot enable or disable an admin or security admin."));
+        }
+    }
     if p.admin {
         return Ok(());
     }
@@ -579,6 +590,10 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
         match op {
             Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } => {
                 check_cells(model, p, model.cube(cube)?, cells.iter().map(|c| c.coords.as_slice()), true)?;
+                // (By the cell as by the user: whoever writes the cube.)
+                if accounts(op).iter().any(|(user, _)| is_admin(user)) {
+                    return Err(admins_only());
+                }
             }
             // Annotations: for whoever may read the cell (and is not read-only).
             Op::SetAnnotation { annotation } => {
@@ -587,6 +602,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 }
                 use saltydb_core::security::CellDenial;
                 let cube = model.cube(&annotation.cube).map_err(|_| Error::not_found("Cube", &annotation.cube))?;
+                if p.masks_values(model, cube.name()) {
+                    return Err(Error::denied(Denial::NoWrite));
+                }
                 match p.cell_access(model, cube, &annotation.coords) {
                     Ok(()) => {}
                     Err(CellDenial::Cube) => return Err(Error::not_found("Cube", &annotation.cube)),
@@ -634,14 +652,14 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             }
             Op::SetLock { target, owner } => {
                 use saltydb_core::ops::LockTarget;
-                let level = match target {
-                    LockTarget::Cube(c) => p.cube_level(model, c),
-                    LockTarget::Dimension(d) => p.dimension_level(model, d),
+                let may_lock = match target {
+                    LockTarget::Cube(c) => p.cube_level(model, c).can_lock(),
+                    LockTarget::Dimension(d) => p.dimension_level(model, d).can_lock(),
                     LockTarget::Element { dimension, element } => {
                         let d = model.dimension(dimension)?;
                         let id =
                             d.lookup_default(element).ok_or_else(|| Error::not_found("Element", element.clone()))?;
-                        p.element_level(model, d.name(), id)
+                        p.may_lock_element(model, d.name(), id)
                     }
                 };
                 // Only the holder (or an administrator) unlocks; a lock held
@@ -650,7 +668,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 if held.is_some_and(|h| !h.eq_ignore_ascii_case(&p.user)) {
                     return Err(Error::denied(Denial::NoAdmin));
                 }
-                if owner.is_some() && !level.can_lock() {
+                if owner.is_some() && !may_lock {
                     return Err(Error::denied(Denial::NoLock));
                 }
             }
@@ -734,7 +752,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 }
             }
             _ => {
-                if !p.can_change_model() {
+                if !p.can_change_model()
+                    || saltydb_core::security::is_administrators_change(op, p.can_manage_security())
+                {
                     return Err(Error::denied(Denial::NoAdmin));
                 }
             }
@@ -803,6 +823,12 @@ pub trait Backend {
     fn database(&self) -> Option<&Arc<Database>> {
         self.inner()?.database()
     }
+    /// The database, a transaction's too: for its settings. (Security's
+    /// were asked of `database`: a change set of a batch has none, and
+    /// went by no password policy and no recent sign-in.)
+    fn settings_of(&self) -> Option<&Database> {
+        self.inner()?.settings_of()
+    }
     /// The sandbox the request works in, as (owner, name).
     fn sandbox(&self) -> Option<(String, String)> {
         self.inner()?.sandbox()
@@ -826,6 +852,9 @@ impl Backend for Arc<Database> {
     fn database(&self) -> Option<&Arc<Database>> {
         Some(self)
     }
+    fn settings_of(&self) -> Option<&Database> {
+        Some(self)
+    }
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
         Database::execute(self, ops).map(|_| ())
     }
@@ -837,6 +866,9 @@ impl Backend for saltydb_core::Transaction<'_> {
     }
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
         saltydb_core::Transaction::execute(self, ops)
+    }
+    fn settings_of(&self) -> Option<&Database> {
+        Some(saltydb_core::Transaction::database(self))
     }
 }
 
@@ -2224,7 +2256,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
         password_allowed(&*db, Some(u), pw)?;
         // A change of one's own password gives the current one, where that
         // is asked for (`Security.PasswordChangeNeedsCurrent`).
-        let asked = db.database().is_some_and(|d| crate::config::security(d).password_change_needs_current);
+        let asked = db.settings_of().is_some_and(|d| crate::config::security(d).password_change_needs_current);
         if asked && u.name.eq_ignore_ascii_case(&svc.identity.user) {
             let given = current.as_ref().and_then(Value::as_str);
             if !given.is_some_and(|c| crate::auth::is_password_of(model, &u.name, c)) {

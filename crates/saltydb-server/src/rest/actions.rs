@@ -104,11 +104,11 @@ pub(crate) fn password_allowed(
     user: Option<&saltydb_core::security::UserInfo>,
     password: &str,
 ) -> R<()> {
-    let min = db.database().map_or(0, |d| d.config().security.password_minimum_length);
+    let min = db.settings_of().map_or(0, |d| d.config().security.password_minimum_length);
     if password.chars().count() < min {
         return Err(Reply::error(400, "278", format!("The password must have at least {min} characters.")));
     }
-    let deny = db.database().is_some_and(|d| d.config().security.password_deny_common);
+    let deny = db.settings_of().is_some_and(|d| d.config().security.password_deny_common);
     if deny && saltydb_core::security::common_password(password) {
         return Err(Reply::error(
             400,
@@ -117,7 +117,7 @@ pub(crate) fn password_allowed(
         ));
     }
     // (Last: each earlier password takes as long to check as a sign-in.)
-    let history = db.database().map_or(0, |d| d.config().security.password_history);
+    let history = db.settings_of().map_or(0, |d| d.config().security.password_history);
     if history > 0 && user.is_some_and(|u| u.had_password(password, history as usize - 1, crate::auth::verify_password))
     {
         return Err(Reply::error(400, "278", format!("The password is one of the last {history}: choose another.")));
@@ -302,6 +302,14 @@ pub(super) fn action(
     let verb = crate::compat::unqualify(name).unwrap_or_default();
     if verb == "lock" || verb == "unlock" {
         use saltydb_core::ops::LockTarget;
+        // (A lock names an element of the dimension's own hierarchy: one of
+        // the same name that is another hierarchy's was asked about and
+        // locked in its place.)
+        if let Node::Element(d, _, e) = parent {
+            if d.lookup_default(d.element_name(*e)) != Some(*e) {
+                return Err(bad_request("Only an element of the dimension's own hierarchy is locked."));
+            }
+        }
         let target = match parent {
             Node::Cube(c, _) => LockTarget::Cube(c.name().to_string()),
             Node::Dimension(d) => LockTarget::Dimension(d.name().to_string()),
@@ -323,6 +331,9 @@ pub(super) fn action(
     }
     // `{"Element@odata.bind": "...", "Weight": w}`: the element becomes a
     // component of this one (or its weight changes).
+    if ["setcomponent", "setelement"].contains(&verb.as_str()) {
+        super::writes::may_change_model()?;
+    }
     if let (Node::Element(d, h, e), "setcomponent") = (parent, verb.as_str()) {
         let child = bound_element(
             body.get("Element@odata.bind").ok_or_else(|| bad_request("'Element@odata.bind' is required"))?,
@@ -567,7 +578,12 @@ fn cube_action(
         // `RuleSyntaxError`).
         "checkrules" => {
             // (Those given, else the cube's own.)
+            // (Rules of the caller's own are for who may write rules: what
+            // is wrong with them tells which cubes and elements there are.)
             let given = body.get("Rules").and_then(Value::as_str);
+            if given.is_some() {
+                super::writes::may_change_model()?;
+            }
             let errors = match given.or(model.cube_rules(cube).map(|r| r.text.as_str())) {
                 Some(text) => saltydb_core::rules::check(text, model, cube),
                 None => Vec::new(),
@@ -594,6 +610,7 @@ fn cube_action(
         // these rules calculate whatever the cell (nothing is stored there:
         // a port does not read it).
         "saltydb.calculatedareas" => {
+            super::writes::may_change_model()?;
             let text = body.get("Rules").and_then(Value::as_str).or(model.cube_rules(cube).map(|r| r.text.as_str()));
             let dims = model.cube_dimensions(cube)?;
             let areas = text.map(|t| saltydb_core::rules::calculated_areas(t, model, cube));

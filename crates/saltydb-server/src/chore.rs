@@ -449,9 +449,11 @@ fn render_task(
     let mut out = select_props(m, opts.select.as_deref(), None);
     // A task's navigation properties: its process and the chore it is of
     // (`*` is both; one named beside `*` is shown as it is named).
+    // (A process the caller may not run is not there for them.)
+    let hidden = !crate::rest::principal().process_level(model, &t.process).can_read();
     let process = |options: &QueryOptions| match model.process(&t.process) {
-        Ok(p) => Value::Object(crate::process::render_selected(p, options)),
-        Err(_) => Value::Null,
+        Ok(p) if !hidden => Value::Object(crate::process::render_selected(p, options)),
+        _ => Value::Null,
     };
     let of = |options: &QueryOptions| {
         let mut m = Map::new();

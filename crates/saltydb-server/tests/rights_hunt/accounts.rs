@@ -1,0 +1,322 @@
+//! Users, groups and the security cubes: who may change them, by whichever
+//! road, and that a request refused changes nothing.
+
+use super::kit::*;
+use serde_json::{json, Value};
+
+fn groups_of(s: &Server, user: &str) -> Vec<String> {
+    let mut g = s.names(ADMIN, &format!("Users('{user}')/Groups"));
+    g.sort();
+    g
+}
+
+fn enabled(s: &Server, user: &str) -> Value {
+    s.get(ADMIN, &format!("Users('{user}')")).body["Enabled"].clone()
+}
+
+#[test]
+fn a_security_administrator_disables_no_administrator_by_the_cell() {
+    let s = started();
+    s.user("boss2", &["ADMIN"]);
+    s.user("sa", &["SecurityAdmin"]);
+    let disable = |user: &str| s.write("sa", "}ClientProperties", &[user, "IsDisabled"], 1);
+    for (administrator, code) in [("boss2", "63"), (ADMIN, "67")] {
+        disable(administrator).refused(400, code);
+        assert_eq!(enabled(&s, administrator), true);
+        assert_eq!(s.sign_in(administrator, "pw").status, 200);
+    }
+    // Anyone else it disables, whose open session ends with it.
+    assert_eq!(s.get("u1", "Cubes").status, 200);
+    disable("u1").ok();
+    assert_eq!(enabled(&s, "u1"), false);
+    assert_eq!(s.get("u1", "Cubes").status, 401);
+    assert_eq!(s.sign_in("u1", "pw").status, 401);
+}
+
+#[test]
+fn a_disabled_administrator_is_enabled_again_by_administrators_alone() {
+    let s = started();
+    s.user("boss2", &["ADMIN"]);
+    s.user("u2", &["G1"]);
+    s.rights("}CubeSecurity", "G1", "}ClientProperties:WRITE");
+    for user in ["boss2", "u2"] {
+        s.admin("PATCH", &format!("Users('{user}')"), json!({ "Enabled": false }));
+    }
+    let enable = |user: &str| s.write("u1", "}ClientProperties", &[user, "IsDisabled"], 0);
+    enable("boss2").refused(400, "63");
+    assert_eq!(enabled(&s, "boss2"), false);
+    // (A writer of the cube, as }CubeSecurity gives, enables a user.)
+    enable("u2").ok();
+    assert_eq!(enabled(&s, "u2"), true);
+}
+
+#[test]
+fn the_configured_administrator_is_not_disabled_by_the_cell_either() {
+    let s = started();
+    s.user("boss2", &["ADMIN"]);
+    let disable = |user: &str| s.write("boss2", "}ClientProperties", &[user, "IsDisabled"], 1);
+    disable(ADMIN).refused(400, "67");
+    assert_eq!(s.sign_in(ADMIN, "pw").status, 200);
+    disable("u1").ok();
+    assert_eq!(s.sign_in("u1", "pw").status, 401);
+}
+
+/// [`started`], and a data administrator `da`.
+fn with_data_admin() -> Server {
+    let s = started();
+    s.user("da", &["DataAdmin"]);
+    s.user("boss2", &["ADMIN"]);
+    s
+}
+
+#[test]
+fn a_data_administrator_deletes_no_user_and_no_group_as_an_element() {
+    let s = with_data_admin();
+    let element = |d: &str, e: &str| format!("{}/Elements('{e}')", hier(d));
+    for (d, e) in [("}Clients", "boss2"), ("}Clients", "u1"), ("}Groups", "G1")] {
+        s.by("da", "DELETE", &element(d, e), Value::Null).refused(400, "63");
+    }
+    assert_eq!(s.sign_in("boss2", "pw").status, 200);
+    assert_eq!(groups_of(&s, "u1"), ["G1"]);
+    s.by("da", "DELETE", &element("A", "b"), Value::Null).ok();
+    assert_eq!(s.names(ADMIN, &format!("{}/Elements", hier("A"))), ["Tot", "a", "c"]);
+}
+
+#[test]
+fn a_data_administrator_makes_no_user_and_no_group_as_an_element() {
+    let s = with_data_admin();
+    let new = json!({ "Name": "new", "Type": "Numeric" });
+    for d in ["}Clients", "}Groups"] {
+        let list = format!("{}/Elements", hier(d));
+        s.by("da", "POST", &list, new.clone()).refused(400, "63");
+        s.by("da", "PATCH", &hier(d), json!({ "Elements": [new] })).refused(400, "63");
+        assert!(!s.names(ADMIN, &list).contains(&"new".to_string()));
+    }
+    assert_eq!(groups_of(&s, "u1"), ["G1"], "nor is anyone taken out");
+    s.by("da", "POST", &format!("{}/Elements", hier("A")), json!({ "Name": "new", "Type": "Numeric" })).ok();
+}
+
+#[test]
+fn a_data_administrator_gives_no_right_by_a_rule_of_a_security_cube() {
+    let s = with_data_admin();
+    s.rights("}CubeSecurity", "G1", "C:NONE");
+    s.elements("A", "G1", "a:READ");
+    s.cells("G1", &[("a", "v", "NONE")]);
+    for cube in ["}CubeSecurity", "}ElementSecurity_A", "}CellSecurity_C", "}Capabilities", "}ClientGroups"] {
+        s.by("da", "PATCH", &at_cube(cube), json!({ "Rules": "['G1'] = S: 'WRITE';" })).refused(400, "63");
+    }
+    s.get("u1", "Cubes('C')").refused(404, "278");
+    s.by("da", "PATCH", "Cubes('C')", json!({ "Rules": "['w'] = N: 1;" })).ok();
+    assert_eq!(s.cell("a", "w"), 1);
+}
+
+#[test]
+fn a_data_administrator_deletes_no_security_cube() {
+    let s = with_data_admin();
+    s.cube("Other", &["A", "M"]);
+    s.rights("}CubeSecurity", "G1", "C:READ");
+    s.cells("G1", &[("a", "v", "NONE")]);
+    for cube in ["}CellSecurity_C", "}CubeSecurity", "}ClientGroups", "}ClientProperties"] {
+        s.by("da", "DELETE", &at_cube(cube), Value::Null).refused(400, "63");
+    }
+    assert_eq!(s.cell_of("u1", "C", &[("A", "a"), ("M", "v")]), Value::Null, "the cell is still hidden");
+    s.by("da", "DELETE", "Cubes('Other')", Value::Null).ok();
+    assert_eq!(s.get(ADMIN, "Cubes('Other')").status, 404);
+}
+
+/// Everything a user has of their own, and the token they made.
+fn belongings(s: &Server) -> String {
+    let made = s.by("u1", "POST", "ActiveUser/saltydb.CreateApiToken", json!({ "Name": "t" }));
+    s.by("u1", "POST", "Sandboxes", json!({ "Name": "mine" })).ok();
+    s.by("u1", "POST", &format!("{}/PrivateSubsets", hier("A")), json!({ "Name": "own", "Elements@odata.bind": [] }))
+        .ok();
+    made.ok().body["Token"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_user_deleted_as_an_element_is_deleted() {
+    let by_rest = |s: &Server| {
+        s.admin("DELETE", &format!("{}/Elements('u1')", hier("}Clients")), Value::Null);
+    };
+    let by_process = |s: &Server| s.run("DimensionElementDelete('}Clients', 'u1');");
+    for delete in [&by_rest as &dyn Fn(&Server), &by_process] {
+        let s = started();
+        let token = belongings(&s);
+        delete(&s);
+        assert_eq!(s.get(ADMIN, "Users('u1')").status, 404);
+        // A user made later under the name is another, with nothing of the
+        // first one's: not its password, its token, its groups, its objects.
+        s.admin("POST", "Users", json!({ "Name": "u1", "Password": "another" }));
+        assert_eq!(s.sign_in("u1", "pw").status, 401);
+        let bearer = format!("Bearer {token}");
+        assert_eq!(s.plain("db", &[("Authorization", &bearer)], "GET", "Cubes", b"").status, 401);
+        assert_eq!(groups_of(&s, "u1"), Vec::<String>::new());
+        let auth = basic("u1", "another");
+        let get = |path: &str| s.plain("db", &[("Authorization", &auth)], "GET", path, b"");
+        assert_eq!(names(&get("Sandboxes").body["value"]), Vec::<String>::new());
+        assert_eq!(names(&get(&format!("{}/PrivateSubsets", hier("A"))).body["value"]), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_user_whose_groups_are_refused_is_not_made() {
+    let s = started();
+    s.user("sa", &["SecurityAdmin"]);
+    let make = |who: &str, group: &str| {
+        let groups = [format!("Groups('{group}')")];
+        s.by(who, "POST", "Users", json!({ "Name": "new", "Password": "pw", "Groups@odata.bind": groups }))
+    };
+    make("sa", "ADMIN").refused(400, "63");
+    make(ADMIN, "Nowhere").refused(404, "278");
+    assert_eq!(s.get(ADMIN, "Users('new')").status, 404);
+    assert_eq!(s.sign_in("new", "pw").status, 401);
+    make("sa", "G1").ok();
+    assert_eq!(groups_of(&s, "new"), ["G1"]);
+}
+
+#[test]
+fn a_security_administrator_takes_nobody_out_of_admin() {
+    let s = started();
+    s.user("sa", &["SecurityAdmin"]);
+    s.user("boss2", &["ADMIN", "G1"]);
+    let leave = |user: &str, group: &str| {
+        s.by("sa", "DELETE", &format!("Users('{user}')/Groups?$id=Groups('{group}')"), Value::Null)
+    };
+    leave("boss2", "ADMIN").refused(400, "63");
+    s.by("sa", "DELETE", "Users('boss2')", Value::Null).refused(400, "63");
+    assert_eq!(groups_of(&s, "boss2"), ["ADMIN", "G1"]);
+    leave("u1", "G1").ok();
+    assert_eq!(groups_of(&s, "u1"), Vec::<String>::new());
+}
+
+#[test]
+fn a_users_own_change_refused_in_part_is_refused_whole() {
+    let s = started();
+    s.group("G2");
+    let own = |body: Value| s.by("u1", "PATCH", "Users('u1')", body);
+    own(json!({ "FriendlyName": "Boss", "Enabled": true })).refused(400, "63");
+    own(json!({ "Password": "stolen", "Groups@odata.bind": ["Groups('G2')"] })).refused(400, "63");
+    assert_eq!(s.get(ADMIN, "Users('u1')").body["FriendlyName"], "u1");
+    assert_eq!((s.sign_in("u1", "stolen").status, s.sign_in("u1", "pw").status), (401, 200));
+    assert_eq!(groups_of(&s, "u1"), ["G1"]);
+    own(json!({ "FriendlyName": "Uno", "Password": "mine" })).ok();
+    assert_eq!(s.get(ADMIN, "Users('u1')").body["FriendlyName"], "Uno");
+    assert_eq!(s.sign_in("u1", "mine").status, 200);
+}
+
+#[test]
+fn memberships_loaded_at_once_follow_the_rights_of_each() {
+    let s = started();
+    s.user("sa", &["SecurityAdmin"]);
+    // One text a cell: (user, group) = group.
+    let load = |who: &str, group: &str| {
+        let mut b = b"SDLC\x01".to_vec();
+        let text = |b: &mut Vec<u8>, t: &str| {
+            b.extend((t.len() as u32).to_le_bytes());
+            b.extend(t.as_bytes());
+        };
+        b.extend(2u32.to_le_bytes());
+        for name in ["u1", group] {
+            b.extend(1u32.to_le_bytes());
+            text(&mut b, name);
+        }
+        b.extend([1u32, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
+        b.push(1);
+        text(&mut b, group);
+        let octets = [("Content-Type", "application/octet-stream")];
+        s.raw(who, &octets, "POST", &format!("{}/saltydb.LoadCells", at_cube("}ClientGroups")), &b)
+    };
+    load("sa", "ADMIN").refused(400, "285");
+    load("u1", "ADMIN").refused(404, "278");
+    assert_eq!(groups_of(&s, "u1"), ["G1"]);
+    load("sa", "DataAdmin").ok();
+    assert_eq!(groups_of(&s, "u1"), ["DataAdmin", "G1"]);
+}
+
+// ----- the same inside a change set of a `$batch` -----
+
+#[test]
+fn a_change_set_needs_the_credentials_given_lately() {
+    let s = started_with(|d| d.security.reauth_minutes = 5);
+    let user = |name: &str| s.in_change_set(ADMIN, "POST", "Users", json!({ "Name": name, "Password": "pw" }));
+    user("before").ok();
+    s.registry.age_sign_ins(std::time::Duration::from_secs(600));
+    let late = user("after");
+    assert_eq!(late.status, 401, "{}", late.text);
+    assert!(late.text.contains("ReauthMinutes"), "{}", late.text);
+    // What is not guarded goes on.
+    s.in_change_set(ADMIN, "POST", "Dimensions", json!({ "Name": "D1" })).ok();
+    assert_eq!(s.get(ADMIN, "Users('after')").status, 404);
+}
+
+#[test]
+fn a_change_set_sets_no_password_the_policy_refuses() {
+    let s = started_with(|d| {
+        d.security.password_minimum_length = 2;
+        d.security.password_deny_common = true;
+        d.security.password_history = 3;
+    });
+    let set = |pw: &str| s.in_change_set("u1", "PATCH", "Users('u1')", json!({ "Password": pw }));
+    for (pw, why) in [("x", "short"), ("letmein", "common"), ("pw", "its last one")] {
+        let r = set(pw);
+        assert_eq!((r.status, r.code()), (400, "278"), "{why}: {}", r.text);
+    }
+    let make = |pw: &str| s.in_change_set(ADMIN, "POST", "Users", json!({ "Name": "new", "Password": pw }));
+    make("x").refused(400, "278");
+    assert_eq!(s.sign_in("u1", "pw").status, 200);
+    set("second one").ok();
+    assert_eq!(s.sign_in("u1", "second one").status, 200);
+    make("long enough").ok();
+}
+
+#[test]
+fn a_password_set_in_a_change_set_is_remembered() {
+    let s = started_with(|d| d.security.password_history = 3);
+    let set = |s: &Server, pw: &str| s.by(ADMIN, "PATCH", "Users('u1')", json!({ "Password": pw }));
+    set(&s, "one").ok();
+    s.in_change_set(ADMIN, "PATCH", "Users('u1')", json!({ "Password": "two" })).ok();
+    // The last three are two, one and the first.
+    for last in ["two", "one", "pw"] {
+        set(&s, last).refused(400, "278");
+    }
+    set(&s, "three").ok();
+    set(&s, "pw").ok();
+}
+
+#[test]
+fn a_change_set_changes_a_password_only_with_the_current_one() {
+    let s = started_with(|d| d.security.password_change_needs_current = true);
+    let set = |body: Value| s.in_change_set("u1", "PATCH", "Users('u1')", body);
+    set(json!({ "Password": "stolen" })).refused(403, "278");
+    set(json!({ "Password": "stolen", "CurrentPassword": "wrong" })).refused(403, "278");
+    assert_eq!(s.sign_in("u1", "pw").status, 200);
+    set(json!({ "Password": "mine", "CurrentPassword": "pw" })).ok();
+    assert_eq!(s.sign_in("u1", "mine").status, 200);
+}
+
+#[test]
+fn a_refusal_inside_a_change_set_is_in_the_audit_log() {
+    let s = started();
+    s.in_change_set("u1", "POST", "Groups", json!({ "Name": "Mine" })).refused(400, "63");
+    let log = || {
+        let r = s.get(ADMIN, "AuditLogEntries");
+        assert_eq!(r.status, 200, "{}", r.text);
+        r.text
+    };
+    assert!(log().contains("Refused: POST Groups"), "{}", log());
+    s.in_change_set("u1", "POST", "Sandboxes", json!({ "Name": "allowed" })).ok();
+    assert!(!log().contains("Refused: POST Sandboxes"));
+}
+
+#[test]
+fn an_impersonated_users_password_needs_their_current_one() {
+    let s = started_with(|d| d.security.password_change_needs_current = true);
+    s.user("da", &["DataAdmin"]);
+    let as_u1 = |body: Value| {
+        let headers = [("Authorization", &*basic("da", "pw")), (saltydb_server::compat::IMPERSONATE_HEADER, "u1")];
+        s.plain("db", &headers, "PATCH", "Users('u1')", body.to_string().as_bytes())
+    };
+    as_u1(json!({ "Password": "taken" })).refused(403, "278");
+    assert_eq!((s.sign_in("u1", "pw").status, s.sign_in("u1", "taken").status), (200, 401));
+    as_u1(json!({ "FriendlyName": "Uno" })).ok();
+}

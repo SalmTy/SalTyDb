@@ -105,6 +105,16 @@ pub(super) fn member_ops(dim: &str, name: &str, body: &Value, ops: &mut Vec<Op>)
     Ok(())
 }
 
+/// Refused unless the caller changes the model: asked before what a change
+/// names is looked up, so that who may not make it is told nothing of
+/// which elements there are.
+pub(super) fn may_change_model() -> R<()> {
+    match principal().can_change_model() {
+        true => Ok(()),
+        false => Err(Error::denied(Denial::NoAdmin).into()),
+    }
+}
+
 /// Executes a POST to a collection; returns the created entity's key.
 pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, body: &Value) -> R<String> {
     let mut ops = Vec::new();
@@ -160,6 +170,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
         }
         (Some(Node::Dimension(d)), "Hierarchies") => hierarchy_ops(d.name(), body, true, &mut ops)?,
         (Some(Node::Hierarchy(d, h)), "Elements" | "Edges" | "ElementAttributes") => {
+            may_change_model()?;
             listed_ops(d, h, coll, body, &mut ops)?
         }
         (None, "Users") => {
@@ -177,7 +188,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
                     .transpose()?,
                 enabled: body.get("Enabled").and_then(Value::as_bool).unwrap_or(true),
             });
-            db.execute(std::mem::take(&mut ops))?;
+            // (With its groups in one change: a group refused, no user is made.)
             if let Some(groups) = groups {
                 ops.push(Op::SetUserGroups { user: name.clone(), groups });
             }
@@ -362,6 +373,7 @@ pub(super) fn create_listed(db: &mut dyn Backend, parent: &Node, coll: &str, ite
     let Node::Hierarchy(d, h) = parent else {
         return Err(Reply::error(405, "278", format!("POST not allowed on '{coll}'.")));
     };
+    may_change_model()?;
     let mut ops = Vec::with_capacity(items.len());
     let mut created = Vec::with_capacity(items.len());
     for item in items {
@@ -596,7 +608,13 @@ pub(super) fn axis_entries(
                     let Node::Subset(d, h, ..) = &subset else { unreachable!() };
                     // (The one selected while the subset has it, else the
                     // first: where the view is run.)
-                    let selected = selected.and_then(|name| d.try_lookup_in(hier(d, h), name));
+                    // (One hidden from the reader is not the one the view
+                    // stands at for them.)
+                    let p = principal();
+                    let seen = |id: &saltydb_core::ElementId| {
+                        p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read)
+                    };
+                    let selected = selected.and_then(|name| d.try_lookup_in(hier(d, h), name)).filter(seen);
                     let listed = match entry.is_all() && selected.is_some() {
                         true => None,
                         false => subset.nav(model, "Elements"),
@@ -828,7 +846,10 @@ pub(super) fn save_subset_as(
     if let Some(set) = expression.take_if(|_| fixed) {
         let p = principal();
         let own = saltydb_core::security::ElementFilter::new(model, &p);
-        let filter = listing_filter(owner, &own, model);
+        // (By whose it will be, not whose it was: the caller's own list
+        // holds what the caller sees.)
+        let kept = if private { &SubsetOwner::Private } else { owner };
+        let filter = listing_filter(kept, &own, model);
         let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
         let axis = saltydb_core::mdx::execute_set_with(model, &set, svc.mdx, &filter, source)?;
         elements = axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect();
@@ -1017,7 +1038,7 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
 /// How many of a user's passwords before a new one the user keeps
 /// (`Security.PasswordHistory`, less the current one).
 pub(super) fn earlier_kept(db: &dyn Backend) -> u32 {
-    db.database().map_or(0, |d| d.config().security.password_history.saturating_sub(1))
+    db.settings_of().map_or(0, |d| d.config().security.password_history.saturating_sub(1))
 }
 
 pub(super) fn patch_ops(
@@ -1340,6 +1361,9 @@ pub(super) fn delete_listed_element(
         // (An element is deleted from its hierarchy alone.)
         _ => return Err(Reply::not_allowed("DELETE")),
     };
+    if matches!(owner, SubsetOwner::Public) {
+        may_change_model()?;
+    }
     let hh = hier(&d, &h);
     let listed: Vec<String> = match &s.expression {
         None => s.elements.clone(),

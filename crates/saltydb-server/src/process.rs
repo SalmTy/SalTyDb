@@ -212,7 +212,8 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                             .error_logs
                             .all()
                             .iter()
-                            .filter(|f| f.process.eq_ignore_ascii_case(&p.name))
+                            // (An administrator's to read, as `ErrorLogs` is.)
+                            .filter(|f| principal().admin && f.process.eq_ignore_ascii_case(&p.name))
                             .skip(e.options.skip.unwrap_or(0))
                             .take(e.options.top.unwrap_or(usize::MAX))
                             .map(|f| json!({ "Timestamp": f.timestamp }))

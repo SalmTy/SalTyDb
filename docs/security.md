@@ -92,7 +92,8 @@ As on the reference server (probed):
 * It may not be deleted: `DELETE Users('Admin')` is refused `400`, code `20` ("May not delete
   Admin.") by anyone, and a process's `DeleteClient` of it is a minor error. (The reference
   server answers `175`, "May not delete the active user", to the user itself.)
-* It may not be disabled: `PATCH` with `"Enabled": false` is refused `400`, code `67`. (The
+* It may not be disabled: `PATCH` with `"Enabled": false` is refused `400`, code `67`, and so is
+  its `IsDisabled` cell in `}ClientProperties` (another administrator's is an administrator's to write). (The
   reference server refuses enabling or disabling any administrator or security administrator;
   SalTyDB only this one, and takes `"Enabled": true`, so one disabled by
   `MaximumLoginAttempts` or `MaxInactiveDays` can be enabled again.)
@@ -305,7 +306,7 @@ server: a client obtains the token from the provider and sends it.
 | Group | May |
 | --- | --- |
 | `ADMIN` | Everything; security cubes do not apply. |
-| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets). Read and write every cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
+| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, a security cube's rules, its deletion (`400`, code `63`). Read and write every cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
 | `SecurityAdmin` | Manage users, groups and security cubes (written without an entry). See every element of every dimension, and list every other cube: its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. |
 | `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`403`, `ObjectSecurityNoAdminRights`). |
 | `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), set the loggers and the configuration that can change. The event log and the loggers are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries` and set loggers; another database's read the lines that name their database (`database=<name>`). |
@@ -483,11 +484,14 @@ for the caller until `tm1.Unlock`, as on the reference server. Locks apply to ev
 administrators and the lock holder included, and to process writes as well as REST writes:
 * a locked cube takes no cell writes (`400`, code 146; in a process, a minor error);
 * a locked element takes no writes to its cells in any cube (code 149);
-* a locked dimension takes no structure changes (code 67); its cubes' cells stay writable;
+* a locked dimension takes no structure changes, sorting among them (code 67); its cubes' cells
+  stay writable;
 * locked cells report `Updateable` 268435713.
 
 Locking needs `LOCK` (or `ADMIN`) on the object (`}CubeSecurity`, `}DimensionSecurity`,
-`}ElementSecurity_<dim>`); `WRITE` and `RESERVE` answer code 64. Only the holder or an
+`}ElementSecurity_<dim>`), of a security administrator too; `WRITE` and `RESERVE` answer code 64.
+An element is locked in its dimension's own hierarchy: a consolidation of another hierarchy is not
+locked (`400`). Only the holder or an
 administrator unlocks (others: code 63); unlocking an unlocked object answers code 248. Locks are
 logged, checkpointed and replicated with the catalog, and go away with their object and with
 the user who holds them, on every node of a cluster (the reference server keeps a deleted user's
@@ -530,7 +534,8 @@ dimension, joined by a delimiter (`'|'` by default; empty for any element), e.g.
   another user's reservation overlaps (except in `REQUIREDSHARED`); with `force` the overlapping
   reservations are removed instead. Acquiring the same address twice keeps one reservation.
 * `CubeDataReservationRelease(cube, user, address[, delimiter])` releases the reservation with
-  exactly that address (the user's, or else anyone's) and returns 1, or 0 when there is none.
+  exactly that address (the user's, or else, with `ManageDataReservation`, anyone's) and returns 1,
+  or 0 when there is none.
 * `CubeDataReservationReleaseAll(cube, user, address[, delimiter])` releases the user's (empty
   user: everyone's) reservations that lie within the address.
 * `CubeDataReservationGet(index, cube, user, delimiter)` gives the index-th reservation (newest

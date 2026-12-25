@@ -3,6 +3,8 @@
 //! and of a neighbour it lets through (a server that refuses everything
 //! passes no test here).
 
+mod accounts;
 #[allow(dead_code)]
 mod kit;
+mod objects;
 mod spreads;

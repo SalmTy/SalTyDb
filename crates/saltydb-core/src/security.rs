@@ -264,6 +264,49 @@ pub fn touches_security(op: &crate::Op) -> bool {
     }
 }
 
+/// Whether a change of the model is a change of the users, the groups or
+/// the security cubes, which data administrators (who change the model) do
+/// not make: the elements and hierarchies of `}Clients` and `}Groups`, and
+/// a security cube's rules, its clearing and its deletion. (Its cells are
+/// asked about as cells are; an attribute of a user, a name shown for one,
+/// is any attribute; a security cube made gives nobody a right.) Whoever
+/// manages security too (`manages_security`) may change the rules of a
+/// cube of rights, or delete it, but not of the two that say who is an
+/// administrator and who may sign in.
+pub fn is_administrators_change(op: &crate::Op, manages_security: bool) -> bool {
+    use crate::Op;
+    match op {
+        Op::SetRules { cube, .. } | Op::ClearCube { cube } | Op::DeleteCube { name: cube } => {
+            let who = [CLIENT_GROUPS, CLIENT_PROPERTIES].iter().any(|c| crate::name::names_equal(c, cube));
+            is_security_cube(cube) && (who || !manages_security)
+        }
+        Op::AddAttribute { .. }
+        | Op::PlaceAttribute { .. }
+        | Op::DeleteAttribute { .. }
+        | Op::SetAttribute { .. }
+        | Op::CreateCube { .. } => false,
+        Op::Addressed { op, .. } => is_administrators_change(op, manages_security),
+        op => touches_security(op),
+    }
+}
+
+/// The users whose account cells of `}ClientProperties` enable or disable
+/// (`IsDisabled`): the name, and whether the user is enabled then.
+pub fn enabled_by(model: &Model, cube: &str, cells: &[crate::ops::CellWrite]) -> Vec<(String, bool)> {
+    if !crate::name::names_equal(cube, CLIENT_PROPERTIES) {
+        return Vec::new();
+    }
+    let (Ok(clients), Ok(props)) = (model.dimension(CLIENTS), model.dimension(CLIENT_PROPERTIES)) else {
+        return Vec::new();
+    };
+    let Some(disabled) = props.lookup_default("IsDisabled") else { return Vec::new() };
+    cells
+        .iter()
+        .filter(|c| c.coords.len() == 2 && c.coords[1] == disabled && clients.element(c.coords[0]).is_some())
+        .map(|c| (clients.element_name(c.coords[0]).to_string(), c.value.as_number().unwrap_or(0.0) == 0.0))
+        .collect()
+}
+
 /// Refuses an operation that would take a built-in group out of the groups
 /// or the configured administrator out of the users as an element of
 /// `}Groups` or `}Clients` (deleted, taken out, left out of what replaces
@@ -859,6 +902,17 @@ impl Principal {
     /// Rights on an element of a dimension (shared by its hierarchies).
     pub fn element_level(&self, model: &Model, dim: &str, element: ElementId) -> Level {
         self.element_rights(model, dim, element, Level::Admin)
+    }
+
+    /// Whether the user may lock an element. A security administrator sees
+    /// every element, but is given the right to lock one as anyone is.
+    pub fn may_lock_element(&self, model: &Model, dim: &str, element: ElementId) -> bool {
+        if !self.every_element || self.can_change_model() {
+            return self.element_level(model, dim, element).can_lock();
+        }
+        model
+            .cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}"))
+            .is_ok_and(|c| self.level_in(model, c, element, Level::Lock).can_lock())
     }
 
     /// Whether the user has at least `need` on an element: the groups are

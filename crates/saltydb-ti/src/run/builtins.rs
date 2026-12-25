@@ -675,7 +675,12 @@ impl<'db> Run<'db, '_> {
                     );
                 }
                 let all = spec.op == Builtin::CubeDataReservationReleaseAll;
-                if !all && !self.model().reservations(&cube).any(|r| r.same_address(&address)) {
+                // (Its own, or with the capability anyone's of that address.)
+                let any = !all && self.capability("ManageDataReservation");
+                let there = |r: &saltydb_core::reservation::Reservation| {
+                    r.same_address(&address) && (any || names_equal(&r.user, &user))
+                };
+                if !all && !self.model().reservations(&cube).any(there) {
                     return Ok(Val::Num(0.0));
                 }
                 self.direct(f, vec![Op::ReleaseData { cube, user, address, all }])?;

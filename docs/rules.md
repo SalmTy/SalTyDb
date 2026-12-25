@@ -23,7 +23,7 @@ FEEDERS;                                       # everything after this is ignore
 | --- | --- |
 | `GET Cubes('c')?$select=Rules` | Rule text (`null` without rules) |
 | `PATCH Cubes('c')` `{"Rules": "..."}` | Sets the rules; `{"Rules": null}` removes them |
-| `POST Cubes('c')/tm1.CheckRules` | Compile errors: `[{"LineNumber", "Message"}]`, empty when valid |
+| `POST Cubes('c')/tm1.CheckRules` | Compile errors of the cube's rules, or of the `{"Rules": "..."}` given (by those who may change rules: else `400`, code `63`): `[{"LineNumber", "Message"}]`, empty when valid |
 
 As in TM1, rules that do not compile are stored but inactive (cells read as if there were no
 rules); `tm1.CheckRules` reports why. Rules are part of the catalog: they are logged,

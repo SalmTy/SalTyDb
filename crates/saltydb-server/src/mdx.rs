@@ -583,6 +583,10 @@ fn update_cellset_as(
             None => db.execute(ops).map_err(spread_error)?,
             // Another database: checked against the caller's rights there.
             Some(o) => {
+                let lately = crate::rest::signed_in_lately(&*db, svc) && crate::rest::signed_in_lately_to(o, svc);
+                if !lately && ops.iter().any(crate::rest::needs_fresh_sign_in) {
+                    return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
+                }
                 let identity = crate::rest::identity_in(&*db, svc, o)?;
                 crate::rest::check_ops(&o.model(), &identity.principal(), &ops)?;
                 saltydb_core::Database::execute(o, ops).map_err(spread_error)?;

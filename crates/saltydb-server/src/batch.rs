@@ -591,6 +591,11 @@ fn run_group(
             let group_name = group[0].group.clone().unwrap_or_default();
             let failed_id = group[at].id.clone();
             let error = replies.swap_remove(at);
+            // (Written once the transaction is over: see `rest::dispatch`,
+            // which writes the refusals of requests outside one.)
+            if error.denied {
+                crate::auth::audit_refusal(db, &svc.identity.user, &group[at].method, &group[at].url);
+            }
             group
                 .iter()
                 .enumerate()
