@@ -245,3 +245,46 @@ fn a_right_that_rests_on_a_total_is_the_same_each_time() {
         }
     }
 }
+
+/// A rule of a cell security cube that names the group by its placeholder
+/// (`!}Groups`) gives each group its own rights. (It did not compile, and
+/// rules that do not compile hide every cell from everyone.)
+#[test]
+fn a_cell_right_by_the_groups_placeholder() {
+    let s = secured_cells();
+    for group in ["!}Groups", "! }groups ", "!'}Groups'"] {
+        rules(
+            &s,
+            SEC,
+            &format!(
+                "['a'] = S: IF({group} @= 'G1', 'READ', 'NONE');\n['b'] = S: IF('G2' @= {group}, 'WRITE', 'NONE');"
+            ),
+        );
+        assert_eq!(row(&s, "u1"), [json!(1), Value::Null, json!(3)], "{group}");
+        assert_eq!(row(&s, "u2"), [Value::Null, json!(2), json!(3)], "{group}");
+        let written = |user| ["a", "b"].map(|at| write(&s, user, at) < 300);
+        assert_eq!((written("u1"), written("u2")), ([false, false], [false, true]), "{group}");
+        admin(&s, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update("b", "v", 2));
+    }
+}
+
+/// The same of an element security cube, with the element's placeholder
+/// beside the group's.
+#[test]
+fn an_element_right_by_the_groups_placeholder() {
+    let s = guarded();
+    admin(&s, "POST", "Cubes", cube("}ElementSecurity_A", &["A", "}Groups"]));
+    rules(
+        &s,
+        "%7DElementSecurity_A",
+        "[] = S: IF(!A | !}Groups @= 'aG1' % !A | !}Groups @= 'bG2', 'NONE', IF(!}Groups @= 'G1', 'READ', 'WRITE'));",
+    );
+    let seen = |user| {
+        let r = s.by(user, "GET", "Dimensions('A')/Hierarchies('A')/Elements?$select=Name", json!({}));
+        assert_eq!(r.status, 200, "{}", r.text);
+        r.body["value"].as_array().unwrap().iter().map(|e| e["Name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(seen("u1"), ["Tot", "b", "c"]);
+    assert_eq!(seen("u2"), ["Tot", "a", "c"]);
+    assert_eq!((write(&s, "u1", "c") < 300, write(&s, "u2", "c") < 300), (false, true));
+}

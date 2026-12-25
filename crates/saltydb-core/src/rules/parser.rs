@@ -106,7 +106,8 @@ pub enum RExpr {
     Str(String),
     /// `[...]`: a cell of the same cube with some coordinates replaced.
     Cell(Vec<ElemRef>),
-    /// `!Dim`: name of the current element of a dimension.
+    /// `!Dim`: name of the current element of a dimension (`!Dim:Hierarchy`:
+    /// its name where it is one of that hierarchy).
     DimElem(String),
     Neg(Box<RExpr>),
     Not(Box<RExpr>),
@@ -174,7 +175,55 @@ impl Tokens {
     }
 }
 
-fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
+/// The text in quotes that starts at `i` (a quote in it is written twice);
+/// `i` and `line` are left past it.
+fn quoted(src: &str, i: &mut usize, line: &mut usize) -> std::result::Result<String, RuleError> {
+    let b = src.as_bytes();
+    let mut s = String::new();
+    *i += 1;
+    loop {
+        let Some(&ch) = b.get(*i) else {
+            return Err(RuleError { line: *line, message: "unterminated string".into() });
+        };
+        if ch == b'\'' {
+            if b.get(*i + 1) == Some(&b'\'') {
+                s.push('\'');
+                *i += 2;
+                continue;
+            }
+            *i += 1;
+            return Ok(s);
+        }
+        if ch == b'\n' {
+            *line += 1;
+        }
+        // Keep multi-byte UTF-8 intact.
+        let w = utf8_width(ch);
+        s.push_str(&src[*i..*i + w]);
+        *i += w;
+    }
+}
+
+/// How much of a text that starts after a `!` names one of the cube's
+/// dimensions, when all of it up to what can only follow a name does. A
+/// name may hold characters that are operators elsewhere (`!Cost-Center`,
+/// `!R&D`) and go on in the next line; the reference server ends it at
+/// these characters whatever the cube's dimensions are.
+fn dimension_named(rest: &str, dims: &[String]) -> Option<usize> {
+    // (Names have at most 255 bytes: room for spaces, and a long text is
+    // not gone through again for every `!` in it.)
+    const LONGEST: usize = 1024;
+    let end = match rest.bytes().take(LONGEST).position(|c| b",);|@('\":".contains(&c)) {
+        Some(end) => end,
+        None if rest.len() <= LONGEST => rest.len(),
+        None => return None,
+    };
+    dims.iter().any(|d| crate::name::names_equal(d, &rest[..end])).then_some(end)
+}
+
+/// The tokens of a rules text of a cube with these dimensions (none given:
+/// not known, and a `!name` ends at the first operator).
+fn lex(src: &str, dims: &[String]) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
     let mut out = Tokens { t: Vec::new(), at_start: true, feeders: false };
     let b = src.as_bytes();
     let mut i = 0;
@@ -197,29 +246,7 @@ fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
             continue;
         }
         if c == b'\'' {
-            let mut s = String::new();
-            i += 1;
-            loop {
-                let Some(&ch) = b.get(i) else {
-                    return Err(RuleError { line, message: "unterminated string".into() });
-                };
-                if ch == b'\'' {
-                    if b.get(i + 1) == Some(&b'\'') {
-                        s.push('\'');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                if ch == b'\n' {
-                    line += 1;
-                }
-                // Keep multi-byte UTF-8 intact.
-                let w = utf8_width(ch);
-                s.push_str(&src[i..i + w]);
-                i += w;
-            }
+            let s = quoted(src, &mut i, &mut line)?;
             out.push(line, Tok::Str(s));
             continue;
         }
@@ -252,13 +279,27 @@ fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
                 }
                 i += 1;
             }
-            let start = i;
-            // Dimension names may contain spaces (`!Company Code`): read up to
-            // the next delimiter or operator.
-            while i < b.len() && !BANG_END.contains(&b[i]) {
+            // (`!'Company Code'`: any name can be written in quotes.)
+            if b.get(i) == Some(&b'\'') {
+                let name = quoted(src, &mut i, &mut line)?;
+                out.push(line, Tok::Bang(name.trim().to_string()));
+                continue;
+            }
+            let (start, at) = (i, line);
+            if let Some(len) = dimension_named(&src[i..], dims) {
+                line += src[i..i + len].matches('\n').count();
+                i += len;
+            }
+            // Dimension names may contain spaces (`!Company Code`) and start
+            // with a brace (`!}Groups`): read up to the next delimiter or
+            // operator. (Nothing but a `!` starts with one, so a brace ends
+            // no name of a rule. The feeders are only looked over: there it
+            // does, as before, and what follows it is read by itself.)
+            while i < b.len() && !BANG_END.contains(&b[i]) && !(out.feeders && b[i] == b'}') {
                 i += 1;
             }
-            out.push(line, Tok::Bang(src[start..i].trim_end().to_string()));
+            let name = src[start..i].split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push(at, Tok::Bang(name));
             continue;
         }
         if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
@@ -651,18 +692,20 @@ impl P {
     }
 }
 
-/// Bytes that end an unquoted `!Dimension` name.
-const BANG_END: &[u8] = b",)]};\r\n+-*/<>=&|@'\"\\";
+/// Bytes that end an unquoted `!Dimension` name that is not one of the
+/// cube's dimensions as written (see `dimension_named`).
+const BANG_END: &[u8] = b",)];\r\n+-*/<>=&|@'\"\\";
 
-/// Parses a rule file.
+/// Parses a rule file by itself, the cube's dimensions not known: a
+/// `!name` ends at the first operator.
 pub fn parse(src: &str) -> std::result::Result<Vec<Statement>, RuleError> {
-    parse_measured(src).map(|(statements, _)| statements)
+    parse_measured(src, &[]).map(|(statements, _)| statements)
 }
 
-/// The statements of a rules text, and the most operators it stacks on one
+/// The statements of the rules of a cube with these dimensions, and the most operators it stacks on one
 /// operand (how deep its deepest expression is, see `MAX_CHAIN`).
-pub fn parse_measured(src: &str) -> std::result::Result<(Vec<Statement>, usize), RuleError> {
-    let t = lex(&source(src))?;
+pub fn parse_measured(src: &str, dims: &[String]) -> std::result::Result<(Vec<Statement>, usize), RuleError> {
+    let t = lex(&source(src), dims)?;
     let mut p = P { t, i: 0, depth: 0, height: 0, tallest: 0 };
     let statements = p.statements()?;
     Ok((statements, p.tallest))
@@ -680,25 +723,25 @@ fn source(src: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Whether two rules texts calculate the same: the same tokens on the same
-/// lines up to `FEEDERS`, where `statements` stops reading, so comments,
-/// spacing within a line and the feeders may differ. (Lines count: compiled
+/// Whether two rules texts of a cube with these dimensions calculate the
+/// same: the same tokens on the same lines up to `FEEDERS`, where
+/// `statements` stops reading, so comments, spacing within a line and the
+/// feeders may differ. (Lines count: compiled
 /// statements carry them, and what is kept by the rules' identity, such as
 /// the areas a statement was found dense over, names the statement by its
 /// line in errors.) A text that does not lex is never the same as another:
 /// its rules do not compile, and an edit to the feeders can be what broke it.
 /// (Whether they declare `UNDEFVALS` is compared too: `declares_undefvals`
 /// reads the text as written, a rule file's header line included.)
-pub fn same_calculation(a: &str, b: &str) -> bool {
-    fn calculation(src: &str) -> Option<(Vec<(usize, Tok)>, bool)> {
-        Some((lex(&source(src)).ok()?, declares_undefvals(src)))
-    }
+pub fn same_calculation(a: &str, b: &str, dims: &[String]) -> bool {
+    let calculation = |src: &str| Some((lex(&source(src), dims).ok()?, declares_undefvals(src, dims)));
     matches!((calculation(a), calculation(b)), (Some(a), Some(b)) if a == b)
 }
 
-/// Whether the rules declare `UNDEFVALS` (before `FEEDERS`).
-pub fn declares_undefvals(src: &str) -> bool {
-    let Ok(t) = lex(src) else { return false };
+/// Whether the rules of a cube with these dimensions declare `UNDEFVALS`
+/// (before `FEEDERS`).
+pub fn declares_undefvals(src: &str, dims: &[String]) -> bool {
+    let Ok(t) = lex(src, dims) else { return false };
     let mut at_start = true;
     for (_, tok) in &t {
         match tok {
@@ -725,11 +768,11 @@ mod tests {
     fn the_feeders_section_is_not_kept_as_tokens() {
         let feeders: String = (0..1000).map(|i| format!("['a{i}'] => ['b{i}'];\n")).collect();
         let text = format!("SKIPCHECK;\n['a'] = N: ['b'] * 2;\nFEEDERS;\n{feeders}");
-        let t = lex(&text).unwrap();
+        let t = lex(&text, &[]).unwrap();
         assert_eq!(t.len(), 14, "{:?}", t.last());
         assert_eq!(parse(&text).unwrap().len(), 1);
         // A word FEEDERS inside a statement is not the section.
-        assert!(lex("['a'] = FEEDERS + 1;").unwrap().len() > 6);
+        assert!(lex("['a'] = FEEDERS + 1;", &[]).unwrap().len() > 6);
         assert!(parse(&format!("{text}['x'] => 'unterminated")).is_err());
         assert!(parse(&format!("{text}['x'] => $;")).is_err());
     }
@@ -807,7 +850,7 @@ mod tests {
             "SKIPCHECK;\n['a'] = N: ['b'] * 2;\nfeeders;",
             "\u{feff}SKIPCHECK;\n['a'] = N: ['b'] * 2;",
         ] {
-            assert!(same_calculation(a, same), "{same:?}");
+            assert!(same_calculation(a, same, &[]), "{same:?}");
         }
         for other in [
             "SKIPCHECK;\n['a'] = N: ['b'] * 3;\nFEEDERS;\n['b'] => ['a'];",
@@ -816,13 +859,129 @@ mod tests {
             "SKIPCHECK;\n['a'] = N: ['b'] * 2;\nFEEDERS;\n['b'] => ['a'] $;",
             "SKIPCHECK;\n['a'] = N: ['b'] * 2;\n['c'] = N: 1;",
         ] {
-            assert!(!same_calculation(a, other), "{other:?}");
+            assert!(!same_calculation(a, other, &[]), "{other:?}");
         }
         // (The header of a rule file is blanked as `parse` blanks it.)
-        assert!(same_calculation("FORMAT==100\n['a'] = N: 1;", "\n['a'] = N: 1;"));
+        assert!(same_calculation("FORMAT==100\n['a'] = N: 1;", "\n['a'] = N: 1;", &[]));
         // (Which `declares_undefvals` does not do: the declaration after
         // the header is not seen, and these two do not calculate the same.)
-        assert_ne!(declares_undefvals("FORMAT==100\nUNDEFVALS;"), declares_undefvals("\nUNDEFVALS;"));
-        assert!(!same_calculation("FORMAT==100\nUNDEFVALS;\n['a'] = N: 1;", "\nUNDEFVALS;\n['a'] = N: 1;"));
+        assert_ne!(declares_undefvals("FORMAT==100\nUNDEFVALS;", &[]), declares_undefvals("\nUNDEFVALS;", &[]));
+        assert!(!same_calculation("FORMAT==100\nUNDEFVALS;\n['a'] = N: 1;", "\nUNDEFVALS;\n['a'] = N: 1;", &[]));
+    }
+
+    /// The names after a `!` in the expression of one text statement, of a
+    /// cube with these dimensions.
+    fn placeholders(expression: &str, dims: &[&str]) -> std::result::Result<Vec<String>, RuleError> {
+        fn within(e: &RExpr, out: &mut Vec<String>) {
+            match e {
+                RExpr::DimElem(d) => out.push(d.clone()),
+                RExpr::Neg(x) | RExpr::Not(x) => within(x, out),
+                RExpr::Bin(_, a, b) => [a, b].into_iter().for_each(|x| within(x, out)),
+                RExpr::Call(_, args) => args.iter().for_each(|x| within(x, out)),
+                _ => {}
+            }
+        }
+        let dims: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
+        let (statements, _) = parse_measured(&format!("['s'] = S: {expression};"), &dims)?;
+        let mut out = Vec::new();
+        statements.iter().for_each(|s| within(&s.expr, &mut out));
+        Ok(out)
+    }
+
+    /// A placeholder may start with a brace and hold them, whatever the
+    /// cube's dimensions are; what ends a name ends it there too.
+    #[test]
+    fn a_placeholder_may_hold_braces() {
+        for (written, names) in [
+            ("!}Groups", &["}Groups"][..]),
+            ("! }Groups", &["}Groups"]),
+            ("!\n}Groups", &["}Groups"]),
+            ("!}Groups  ", &["}Groups"]),
+            ("!}Groups\r\n| 'x'", &["}Groups"]),
+            ("!}Groups|'/'|!}Clients", &["}Groups", "}Clients"]),
+            ("(!}Groups)", &["}Groups"]),
+            ("DB('C', !}Clients,!}Groups , 'x')", &["}Clients", "}Groups"]),
+            ("IF(!}Groups@='G1' & 'G2'@<>!}Groups & 1 = 1, 'a', !A)", &["}Groups", "}Groups", "A"]),
+            ("!}ElementAttributes_A", &["}ElementAttributes_A"]),
+            ("!{A", &["{A"]),
+            ("!}}A", &["}}A"]),
+            ("!A}B|!A{B|!A}", &["A}B", "A{B", "A}"]),
+            ("!}9 b.c_d", &["}9 b.c_d"]),
+        ] {
+            assert_eq!(placeholders(written, &[]).unwrap(), names, "{written:?}");
+            assert_eq!(placeholders(written, &["A", "}Groups"]).unwrap(), names, "{written:?}");
+        }
+        // The statement after it is on its own line still.
+        let s = parse("['s'] = S: !\n}Groups;\n['s'] = S: 'x';").unwrap();
+        assert_eq!((s[0].line, s[1].line), (1, 3));
+        assert_eq!(parse("['s'] = S: !}Groups\n;\n['s'] = S: !}Groups 'x';").unwrap_err().line, 3);
+        // (A set is of names in quotes.)
+        assert!(parse("['s', {!A}] = S: 'x';").is_err());
+    }
+
+    /// Any name can be written in quotes, its characters not looked at.
+    #[test]
+    fn a_placeholder_may_be_in_quotes() {
+        for (written, name) in [
+            ("!'}Groups' | 'x'", "}Groups"),
+            ("! 'Company Code'", "Company Code"),
+            ("!'R&D (old), 2'", "R&D (old), 2"),
+            ("!'A:By-Region'", "A:By-Region"),
+            ("!'it''s'", "it's"),
+        ] {
+            assert_eq!(placeholders(written, &[]).unwrap(), [name], "{written}");
+        }
+        assert!(placeholders("!'A'x", &[]).is_err());
+        assert!(placeholders("!'A", &[]).unwrap_err().message.contains("unterminated"));
+    }
+
+    /// Characters that are operators elsewhere are part of a name that is
+    /// one of the cube's dimensions; of any other they are the operators
+    /// they were, so what a rule without such a dimension says is as before.
+    #[test]
+    fn a_placeholder_is_the_dimension_it_names() {
+        let dims = &["A", "A-B", "A}B", "A C", "R&D", "x+y=z", "k[1]", "P"][..];
+        for (written, names) in [
+            ("!A", &["A"][..]),
+            ("!A-B", &["A-B"]),
+            ("!a - b | 'x'", &["a - b"]),
+            ("!A}B|!A-B|!A C|!A", &["A}B", "A-B", "A C", "A"]),
+            ("!A\nC", &["A C"]),
+            ("!R&D @= 'x'", &["R&D"]),
+            ("TRIM(!x+y=z)", &["x+y=z"]),
+            ("TRIM(!k[1])", &["k[1]"]),
+            ("!A-B:Alt", &["A-B:Alt"]),
+            ("!A:Alt|!P", &["A:Alt", "P"]),
+            ("!A : My Alt", &["A : My Alt"]),
+            ("IF('x' @= !A & 'y' @= !P, 'a', 'b')", &["A", "P"]),
+            ("IF('x' @= !A:Alt & 1 = 1, 'a', 'b')", &["A:Alt"]),
+        ] {
+            assert_eq!(placeholders(written, dims).unwrap(), names, "{written:?}");
+        }
+        assert!(placeholders("!A-Q", dims).is_err());
+        assert!(placeholders("!A-B", &["A"]).is_err());
+        for as_before in
+            ["IF('x' @= !A & 1 = 1, 'a', 'b')", "TRIM(!A-1)", "TRIM(!A = 2)", "TRIM(!A)", "!A # no\n | 'x'"]
+        {
+            assert_eq!(placeholders(as_before, &["A", "A-B"]), placeholders(as_before, &[]), "{as_before}");
+        }
+        // The lines of a name count.
+        let dims = ["A C".to_string()];
+        let (s, _) = parse_measured("['s'] = S: !A\nC\n;\n['s'] = S: 'x';", &dims).unwrap();
+        assert_eq!(s[1].line, 4);
+        // What is read of the text beside its statements reads the names
+        // the same way: a `#` in one starts no comment.
+        let dims = ["A-1#x".to_string(), "A-1#y".to_string(), "A-$".to_string()];
+        assert!(!same_calculation("['s'] = S: !A-1#x\n;", "['s'] = S: !A-1#y\n;", &dims));
+        assert!(same_calculation("['s'] = S: !A-1#x;", "['s'] = S:  !A-1#x ; # more", &dims));
+        assert!(declares_undefvals("UNDEFVALS; ['s'] = S: !A-$;", &dims));
+    }
+
+    /// The feeders are looked over as they were: a brace ends a name there.
+    #[test]
+    fn a_brace_in_the_feeders_is_as_before() {
+        for feeders in ["['a'] => DB('C', !}Groups, 'b');", "['a'] => {!A} # it's\n;", "['a'] => DB('C', !'A');"] {
+            assert_eq!(parse(&format!("['a'] = N: 1;\nFEEDERS;\n{feeders}")).unwrap().len(), 1, "{feeders}");
+        }
     }
 }

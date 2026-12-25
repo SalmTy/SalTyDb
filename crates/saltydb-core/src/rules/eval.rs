@@ -1552,6 +1552,17 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
                 },
             })
         }
+        // (By the element, not its name: a consolidation of another
+        // hierarchy can have the same one.)
+        FuncKind::ElementIn => {
+            let (Some(CExpr::Str(of)), Some(CExpr::DimElem(p))) = (args.first(), args.get(1)) else { unreachable!() };
+            let d = &ctx.dims[*p];
+            let there = of
+                .split_once(':')
+                .and_then(|(_, h)| d.hierarchy(h))
+                .is_some_and(|h| h.index_of(ctx.coords[*p]).is_some());
+            RV::Str(if there && !ctx.total(*p) { d.element_name(ctx.coords[*p]).to_string() } else { String::new() })
+        }
         FuncKind::IsLeaf if ctx.totals.is_some() => RV::Num(0.0),
         FuncKind::IsLeaf => {
             // (Of a cell of text too.)

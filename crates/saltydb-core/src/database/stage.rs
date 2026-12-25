@@ -1334,7 +1334,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 // (they are then inactive; the rule check action reports why).
                 Some(text) => {
                     let rules = match model.rules.get(&key) {
-                        Some(old) => old.revised(text),
+                        Some(old) => old.revised(text, &c),
                         None => crate::rules::CubeRules::new(text.to_string()),
                     };
                     model.rules.insert(key, rules);

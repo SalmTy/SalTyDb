@@ -458,7 +458,8 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`
   268435713, and writes to them fail (`400`, code 149);
 * consolidations still include restricted cells;
-* rules on the cell security cube work as on any cube;
+* rules on the cell security cube work as on any cube; `!}Groups` is the group the right is
+  asked for (`['Bonus'] = S: IF(!}Groups @= 'Payroll', 'READ', 'NONE');`), in every security cube;
 * a right that cannot be worked out is `NONE`: a cell whose rule fails, is circular, reads a cell
   that has no value (a circular one), itself or through the rules of the cells it reads, or gives
   a number, and every cell where the cube's rules do not compile. A total the rule reads (or a
