@@ -1048,6 +1048,11 @@ impl Cube {
         start
     }
 
+    /// Whether this is a private copy: a transaction's or a sandbox's.
+    pub(crate) fn is_private(&self) -> bool {
+        self.base.is_some()
+    }
+
     /// The version this thread reads: its snapshot's, or the current one.
     pub fn read_version(&self) -> u64 {
         self.snapshot_version().unwrap_or_else(|| self.data_version())

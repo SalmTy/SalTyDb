@@ -1225,8 +1225,14 @@ fn share_table(
     table: &std::sync::Arc<RightsTable>,
 ) {
     // (A private copy's rights, a transaction's or a sandbox's, are its
-    // own: nobody else asks about them.)
-    if table.levels.len() > TABLE_ENTRIES_KEPT || sec.read_version() != sec.data_version() {
+    // own: nobody else asks about them. Nor is a table kept that is not
+    // the cube's of now, as `version` was: one written meanwhile may be in
+    // it, and keeping it would throw out the tables of the cube as it is.)
+    if table.levels.len() > TABLE_ENTRIES_KEPT
+        || sec.is_private()
+        || version != sec.data_version()
+        || version != sec.read_version()
+    {
         return;
     }
     let at = std::sync::Arc::as_ptr(sec);
@@ -1821,5 +1827,90 @@ mod gate_tests {
             assert!(!is_security_cube(other) && !touches_security(&Op::DeleteCube { name: other.into() }), "{other}");
         }
         assert!(!touches_security(&Op::DeleteDimension { name: "Clients".into() }));
+    }
+}
+
+#[cfg(test)]
+mod shared_table_tests {
+    use super::*;
+    use crate::{CellWrite, Database, DatabaseConfig, ElementType, Op};
+    use std::sync::Arc;
+
+    /// Moat over Pier (p0, p1) and Gauge, a group Wardens, and Moat's cell
+    /// security over Pier.
+    fn moat(dir: &std::path::Path) -> Arc<Database> {
+        let mut c = DatabaseConfig::in_dir("H", dir);
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let mut ops = vec![Op::CreateDimension { name: "Pier".into() }, Op::CreateDimension { name: "Gauge".into() }];
+        for (dimension, name) in [("Pier", "p0"), ("Pier", "p1"), ("Gauge", "Depth")] {
+            ops.push(Op::AddElement {
+                dimension: dimension.into(),
+                hierarchy: String::new(),
+                name: name.into(),
+                element_type: ElementType::Numeric,
+            });
+        }
+        ops.push(Op::CreateCube { name: "Moat".into(), dimensions: vec!["Pier".into(), "Gauge".into()] });
+        ops.push(Op::CreateGroup { name: "Wardens".into() });
+        ops.push(Op::CreateCube { name: "}CellSecurity_Moat".into(), dimensions: vec!["Pier".into(), GROUPS.into()] });
+        db.execute(ops).unwrap();
+        db
+    }
+
+    fn right(model: &Model, pier: &str, level: &str) -> Op {
+        let sec = model.cube("}CellSecurity_Moat").unwrap();
+        let coords = model.resolve(sec, &[pier.into(), "Wardens".into()]).unwrap();
+        Op::WriteCells {
+            cube: "}CellSecurity_Moat".into(),
+            cells: vec![CellWrite { coords, value: CellValue::String(level.into()) }],
+        }
+    }
+
+    fn warden() -> Principal {
+        Principal::new("kim".into(), vec!["Wardens".into()], false)
+    }
+
+    /// The versions of the tables kept of a cube.
+    fn kept(sec: &Arc<Cube>) -> Vec<u64> {
+        TABLES.lock().iter().filter(|(k, ..)| k.as_ptr() == Arc::as_ptr(sec)).map(|(_, v, ..)| *v).collect()
+    }
+
+    /// A right written between a request's first question about a cube's
+    /// cell security and its pass over the stored rights: the table is not
+    /// filed under the version before the write, and does not throw out the
+    /// table of the cube as it is, which another request filed meanwhile.
+    #[test]
+    fn a_table_is_kept_only_of_the_cube_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = moat(dir.path());
+        let model = db.model();
+        db.execute(vec![right(&model, "p0", "READ")]).unwrap();
+        let (moat, sec) = (model.cube("Moat").unwrap(), model.cube("}CellSecurity_Moat").unwrap());
+        let (first, second, late) = (warden(), warden(), warden());
+        let first = first.cell_security(&model, moat).unwrap();
+        let second = second.cell_security(&model, moat).unwrap();
+        db.execute(vec![right(&model, "p0", "NONE")]).unwrap();
+        assert!(first.restricts(Level::Read), "the request's own table is of the rights as they are");
+        assert_eq!(kept(sec), Vec::<u64>::new(), "filed under the version before the write");
+        assert!(late.cell_security(&model, moat).unwrap().restricts(Level::Read));
+        assert_eq!(kept(sec), [sec.data_version()]);
+        assert!(second.restricts(Level::Read));
+        assert_eq!(kept(sec), [sec.data_version()], "the table of the cube as it is went");
+    }
+
+    /// A transaction's own copy of the rights is asked about by nobody
+    /// else: its table takes no place among those kept.
+    #[test]
+    fn no_table_of_a_private_copy_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = moat(dir.path());
+        let mut tx = db.begin();
+        tx.execute(vec![right(&db.model(), "p1", "NONE")]).unwrap();
+        let model = tx.model();
+        let sec = model.cube("}CellSecurity_Moat").unwrap();
+        assert!(sec.is_private());
+        assert!(warden().cell_security(&model, model.cube("Moat").unwrap()).unwrap().restricts(Level::Read));
+        assert_eq!(kept(sec), Vec::<u64>::new());
     }
 }
