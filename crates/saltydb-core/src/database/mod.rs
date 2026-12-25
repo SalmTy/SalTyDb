@@ -265,6 +265,13 @@ impl Database {
     }
 }
 
+impl Database {
+    /// Whether the database is part of a cluster.
+    pub fn is_clustered(&self) -> bool {
+        self.remote.read().is_some()
+    }
+}
+
 impl crate::mdx::CellSource for Database {
     fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         self.routed(|| self.read_one(model, cube, coords))

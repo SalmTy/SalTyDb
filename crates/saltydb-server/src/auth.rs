@@ -38,6 +38,11 @@ impl Identity {
         Principal::new(self.user.clone(), self.groups.clone(), self.admin)
     }
 
+    /// The same, for rights asked in `db` (see `Principal::in_database`).
+    pub fn principal_in(&self, db: &Database) -> Principal {
+        self.principal().in_database(db)
+    }
+
     fn from_principal(p: &Principal) -> Identity {
         Identity { user: p.user.clone(), groups: p.groups.clone(), admin: p.admin }
     }

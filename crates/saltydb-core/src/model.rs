@@ -300,6 +300,12 @@ impl Model {
         self.compiled_rules(cube).is_some()
     }
 
+    /// Whether the cube has rules that do not compile (it is read as one
+    /// without rules).
+    pub fn rules_broken(&self, cube: &Cube) -> bool {
+        self.cube_rules(cube).is_some_and(|r| r.compiled(self, cube).is_err())
+    }
+
     /// Compiled rules of an attribute cube, if it has rules that compile.
     pub(crate) fn compiled_attribute_rules(
         &self,

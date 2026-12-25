@@ -809,7 +809,7 @@ impl<'db> Run<'db, '_> {
     fn capability(&self, feature: &str) -> bool {
         let model = self.model();
         saltydb_core::security::Principal::for_user(&model, &self.env.user)
-            .is_none_or(|p| p.capability(&model, feature))
+            .is_none_or(|p| p.in_database(self.tx.database()).capability(&model, feature))
     }
 
     /// The names of the run's user's own sandboxes, in creation order.

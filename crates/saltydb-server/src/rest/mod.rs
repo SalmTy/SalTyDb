@@ -487,7 +487,12 @@ pub(crate) fn read_only_user(model: &Model, user: &str) -> bool {
     else {
         return false;
     };
-    matches!(model.read_cell(cube, &[u, p]), Ok(saltydb_core::CellValue::Number(n)) if n != 0.0)
+    match model.read_cell(cube, &[u, p]) {
+        Ok(saltydb_core::CellValue::Number(n)) => n != 0.0,
+        Ok(_) => false,
+        // (A rule that cannot be told may say so.)
+        Err(_) => true,
+    }
 }
 
 pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, ops: &[Op]) -> saltydb_core::Result<()> {
@@ -551,6 +556,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     }
                     let security = p.cell_security(model, c);
                     let overlay = p.overlay(model, c);
+                    if let Some(security) = &security {
+                        security.read_ahead(cells.iter().map(|cell| &cell.coords[..]));
+                    }
                     for cell in cells {
                         if security
                             .as_ref()
@@ -1403,19 +1411,27 @@ fn not_found(reply: &Reply, req: &Request) -> bool {
 }
 
 fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
-    let principal = std::rc::Rc::new(svc.identity.principal());
+    // (A request of a change set has no database of its own to say.)
+    let home = db.database().cloned().or_else(|| (svc.resolve)(&svc.database));
+    let as_of = |identity: &crate::auth::Identity, db: &Option<Arc<Database>>| {
+        std::rc::Rc::new(match db {
+            Some(db) => identity.principal_in(db),
+            None => identity.principal(),
+        })
+    };
+    let principal = as_of(&svc.identity, &home);
     // A cellset of another database's cube is read there.
     let elsewhere = match cellset_elsewhere(&*db, svc, req) {
         Ok(e) => e,
         Err(reply) => return reply,
     };
-    let (scoped, attributes, identity) = match &elsewhere {
-        Some((target, identity)) => (
-            std::rc::Rc::new(identity.principal()),
-            attributes_of(target.model(), Some(target.clone())),
-            identity.clone(),
-        ),
-        None => (principal.clone(), attributes_of(db.model(), db.database().cloned()), svc.identity.clone()),
+    let (scoped, attributes, identity, home) = match &elsewhere {
+        Some((target, identity)) => {
+            let there = Some(target.clone());
+            let attributes = attributes_of(target.model(), there.clone());
+            (as_of(identity, &there), attributes, identity.clone(), there)
+        }
+        None => (principal.clone(), attributes_of(db.model(), db.database().cloned()), svc.identity.clone(), home),
     };
     let scope = RequestScope::enter(scoped, svc.sessions.clone(), attributes.clone());
     let fresh = signed_in_lately(&*db, svc);
@@ -1442,8 +1458,7 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     if let Body::Stream(f) = &reply.body {
         let (f, sessions) = (f.clone(), svc.sessions.clone());
         reply.body = Body::Stream(Arc::new(move |w| {
-            let _scope =
-                RequestScope::enter(std::rc::Rc::new(identity.principal()), sessions.clone(), attributes.clone());
+            let _scope = RequestScope::enter(as_of(&identity, &home), sessions.clone(), attributes.clone());
             f(w)
         }));
     }

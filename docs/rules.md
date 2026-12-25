@@ -26,7 +26,10 @@ FEEDERS;                                       # everything after this is ignore
 | `POST Cubes('c')/tm1.CheckRules` | Compile errors: `[{"LineNumber", "Message"}]`, empty when valid |
 
 As in TM1, rules that do not compile are stored but inactive (cells read as if there were no
-rules); `tm1.CheckRules` reports why. Rules are part of the catalog: they are logged,
+rules); `tm1.CheckRules` reports why. Three security cubes are the exception, where a cell without
+an entry lets the user through: with rules that do not compile, `}CellSecurity_<cube>` hides every
+cell, `}SecurityOverlayGlobal_<cube>` locks every cell and `}Capabilities` refuses every feature,
+to all but administrators (see [security](security.md#cell-security)). Rules are part of the catalog: they are logged,
 checkpointed and replicated like other model changes.
 
 ## Semantics

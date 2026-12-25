@@ -622,7 +622,12 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
 
 pub(super) fn cell_rv(v: CellValue) -> RV {
     match v {
-        CellValue::Number(n) => RV::Num(n),
+        CellValue::Number(n) => {
+            if n.is_nan() {
+                note_undefined();
+            }
+            RV::Num(n)
+        }
         CellValue::String(s) => RV::Str(s),
     }
 }

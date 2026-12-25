@@ -1,0 +1,180 @@
+//! Security cubes whose cells cannot be worked out: a rule that goes round
+//! in a circle, that reads a cube that is gone, that no longer compiles. A
+//! right that cannot be told is none: the cell is hidden and not written,
+//! the feature is refused, the lock holds.
+
+use super::*;
+
+const SEC: &str = "%7DCellSecurity_C";
+
+/// Sets rules that compile.
+#[track_caller]
+fn rules(s: &Server, cube: &str, text: &str) {
+    broken_rules(s, cube, text, false);
+}
+
+/// Sets rules, and sees that they compile or do not.
+#[track_caller]
+fn broken_rules(s: &Server, cube: &str, text: &str, broken: bool) {
+    admin(s, "PATCH", &format!("Cubes('{cube}')"), json!({ "Rules": text }));
+    let errors = admin(s, "POST", &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.CheckRules"), json!({})).body;
+    assert_eq!(!errors["value"].as_array().unwrap().is_empty(), broken, "{cube}: {text}: {errors}");
+}
+
+fn auth(user: &str) -> String {
+    basic(user, if user == "Admin" { ADMIN_PASSWORD } else { "pw" })
+}
+
+/// Cube C of A x M with a = 1, b = 2, c = 3 at v, and a cell security
+/// cube of A x }Groups.
+fn secured_cells() -> Server {
+    let s = guarded();
+    for (at, v) in [("a", 1), ("b", 2), ("c", 3)] {
+        admin(&s, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update(at, "v", v));
+    }
+    admin(&s, "POST", "Cubes", cube("}CellSecurity_C", &["A", "}Groups"]));
+    s
+}
+
+/// The values of v at a, b and c as a user reads them.
+fn row(s: &Server, user: &str) -> Vec<Value> {
+    values_at(
+        s,
+        "",
+        &[("Authorization", &auth(user))],
+        "SELECT {[A].[A].[a],[A].[A].[b],[A].[A].[c]} ON 0 FROM [C] WHERE ([M].[M].[v])",
+    )
+}
+
+/// The status and code a write of v at `at` is answered with.
+fn write(s: &Server, user: &str, at: &str) -> u16 {
+    s.by(user, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update(at, "v", 9)).status
+}
+
+/// Cell security given by rules that cannot be worked out at some cells:
+/// those are `NONE` for the user (no value shown, not written), those the
+/// rules can tell are what they say, those they say nothing of are open;
+/// another group's right still counts.
+#[test]
+fn a_cell_whose_right_cannot_be_worked_out_is_hidden() {
+    let s = secured_cells();
+    admin(&s, "POST", "Cubes", cube("Gone", &["A", "M"]));
+    let null = Value::Null;
+    for (what, rule) in [
+        ("itself", "['a'] = S: DB('}CellSecurity_C', 'a', 'G1');"),
+        (
+            "round two cells",
+            "['a'] = S: DB('}CellSecurity_C', 'c', 'G1'); ['c'] = S: DB('}CellSecurity_C', 'a', 'G1');",
+        ),
+        ("in a condition", "['a'] = S: IF(DB('}CellSecurity_C', 'a', 'G1') @= 'NONE', 'NONE', '');"),
+        ("a number round itself", "['a'] = S: IF(DB('C', 'a', 'w') > 0, 'NONE', '');"),
+        ("a cube that is not there", "['a'] = S: DB('Gone' | 'r', 'a', 'v');"),
+    ] {
+        rules(&s, "C", "['w'] = N: ['w'] + 1;");
+        rules(&s, SEC, &format!("{rule} ['b'] = S: 'READ';"));
+        let c = if what == "round two cells" { null.clone() } else { json!(3) };
+        assert_eq!(row(&s, "u1"), [null.clone(), json!(2), c], "{what}");
+        assert_eq!(write(&s, "u1", "a"), 400, "{what}: written");
+        assert_eq!(write(&s, "u1", "b"), 400, "{what}: b is read only");
+        // The administrator reads and writes it.
+        assert_eq!(row(&s, "Admin"), [json!(1), json!(2), json!(3)], "{what}");
+    }
+    // Two groups: the right the other one is given counts.
+    rules(&s, SEC, "['a', 'G1'] = S: DB('}CellSecurity_C', 'a', 'G1'); ['a', 'G2'] = S: 'READ';");
+    add_user(&s, "u3", &["G1", "G2"]);
+    assert_eq!(row(&s, "u1")[0], null);
+    assert_eq!(row(&s, "u2")[0], json!(1));
+    assert_eq!(row(&s, "u3")[0], json!(1));
+}
+
+/// Rules of a cell security cube that compiled when they were written and
+/// do not any more (an element they name was deleted): no cell is told
+/// open for it, and all are as before once they compile again.
+#[test]
+fn cell_security_whose_rules_do_not_compile_hides_every_cell() {
+    let s = secured_cells();
+    let rule = "['b'] = S: 'NONE'; ['c'] = S: 'READ';";
+    rules(&s, SEC, rule);
+    assert_eq!(row(&s, "u1"), [json!(1), Value::Null, json!(3)]);
+    broken_rules(&s, SEC, "['b'] = S: 'NONE'; ['nowhere'] = S: 'READ';", true);
+    assert_eq!(row(&s, "u1"), [Value::Null, Value::Null, Value::Null]);
+    assert_eq!(write(&s, "u1", "a"), 400);
+    assert_eq!(row(&s, "Admin"), [json!(1), json!(2), json!(3)]);
+    rules(&s, SEC, rule);
+    assert_eq!(row(&s, "u1"), [json!(1), Value::Null, json!(3)]);
+    assert_eq!(write(&s, "u1", "a"), 204);
+}
+
+/// A capability whose cell cannot be worked out is refused, as one denied
+/// is; another group's `GRANT` gives it.
+#[test]
+fn a_capability_that_cannot_be_worked_out_is_refused() {
+    let s = guarded();
+    let sandbox = |user: &str, name: &str| {
+        let a = s.by(user, "POST", "Sandboxes", json!({ "Name": name }));
+        assert!(a.status == 201 || a.text.contains("CapabilityDenied: UseSandbox"), "{} {}", a.status, a.text);
+        a.status == 201
+    };
+    let capabilities = "%7DCapabilities";
+    assert!(sandbox("u1", "S1"));
+    for rule in [
+        "['UseSandbox', 'EXECUTE', 'G1'] = S: DB('}Capabilities', 'UseSandbox', 'EXECUTE', 'G1');",
+        "['UseSandbox', 'EXECUTE', 'G1'] = S: DB('Gone' | 'r', 'a');",
+    ] {
+        rules(&s, capabilities, rule);
+        assert!(!sandbox("u1", "S2"), "{rule}");
+        assert!(sandbox("Admin", &format!("S{}", rule.len())), "{rule}");
+    }
+    rules(
+        &s,
+        capabilities,
+        "['UseSandbox', 'EXECUTE', 'G1'] = S: DB('Gone' | 'r', 'a'); ['UseSandbox', 'EXECUTE', 'G2'] = S: 'GRANT';",
+    );
+    assert!(!sandbox("u1", "S2"));
+    add_user(&s, "u3", &["G1", "G2"]);
+    assert!(sandbox("u3", "S3"), "granted to another of its groups");
+    broken_rules(&s, capabilities, "['UseSandbox', 'EXECUTE', 'nowhere'] = S: 'DENY';", true);
+    assert!(!sandbox("u1", "S2"), "rules that do not compile");
+}
+
+/// A security overlay whose cell cannot be worked out locks the cell.
+#[test]
+fn an_overlay_that_cannot_be_worked_out_locks_the_cell() {
+    let s = guarded();
+    admin(&s, "POST", "Dimensions", dimension("}SecurityOverlay", "OverlayData:S", ""));
+    admin(&s, "POST", "Cubes", cube("}SecurityOverlayGlobal_C", &["A", "}SecurityOverlay"]));
+    let overlay = "%7DSecurityOverlayGlobal_C";
+    assert_eq!(write(&s, "u1", "a"), 204);
+    rules(&s, overlay, "['b'] = S: '1';");
+    assert_eq!((write(&s, "u1", "a"), write(&s, "u1", "b")), (204, 400));
+    for rule in ["['a'] = S: DB('}SecurityOverlayGlobal_C', 'a', 'OverlayData');", "['a'] = S: DB('Gone' | 'r', 'a');"]
+    {
+        rules(&s, overlay, rule);
+        assert_eq!((write(&s, "u1", "a"), write(&s, "u1", "b")), (400, 204), "{rule}");
+        assert_eq!(write(&s, "Admin", "a"), 204);
+    }
+    broken_rules(&s, overlay, "['nowhere'] = S: '1';", true);
+    assert_eq!((write(&s, "u1", "a"), write(&s, "u1", "b")), (400, 400), "rules that do not compile");
+}
+
+/// Element rights given by a rule that goes round in a circle are none,
+/// asked element by element and of a whole listing.
+#[test]
+fn an_element_whose_right_cannot_be_worked_out_is_not_seen() {
+    let s = guarded();
+    let many: Vec<String> = (0..300).map(|i| format!("e{i}")).collect();
+    admin(&s, "POST", "Dimensions", dimension("Big", &many.join(" "), ""));
+    admin(&s, "POST", "Cubes", cube("}ElementSecurity_Big", &["Big", "}Groups"]));
+    rules(
+        &s,
+        "%7DElementSecurity_Big",
+        "['e207'] = S: IF(DB('}ElementSecurity_Big', 'e207', 'G1') @= 'NONE', 'NONE', 'READ'); ['G1'] = S: 'READ';",
+    );
+    let big = "Dimensions('Big')/Hierarchies('Big')/Elements";
+    assert_eq!(s.by("u1", "GET", &format!("{big}('e6')?$select=Name"), Value::Null).status, 200);
+    assert_eq!(s.by("u1", "GET", &format!("{big}('e207')?$select=Name"), Value::Null).status, 404);
+    // (The listing asks of so many that they are read together, e207 by then.)
+    let seen = names(&s.by("u1", "GET", &format!("{big}?$select=Name"), Value::Null).body);
+    assert_eq!(seen.len(), 299);
+    assert!(!seen.contains(&"e207".to_string()));
+}

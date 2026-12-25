@@ -323,7 +323,8 @@ server: a client obtains the token from the provider and sends it.
 As on the reference server, `}Capabilities` (`}Features` x `}Permissions` x `}Groups`) grants
 or takes away features per group, with the cell at permission `EXECUTE`: `GRANT` or `DENY`. A
 group's `GRANT` gives the feature; otherwise a group's `DENY` takes it away; an empty cell grants
-it. `ADMIN` has every feature. The cube appears with the security objects.
+it. A cell that cannot be worked out (its rule fails or is circular, or the cube's rules do not
+compile) counts as `DENY`. `ADMIN` has every feature. The cube appears with the security objects.
 
 | Feature | Takes away |
 | --- | --- |
@@ -456,7 +457,11 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`
   268435713, and writes to them fail (`400`, code 149);
 * consolidations still include restricted cells;
-* rules on the cell security cube work as on any cube.
+* rules on the cell security cube work as on any cube;
+* a right that cannot be worked out is `NONE`: a cell whose rule fails, is circular, reads a cell
+  that has no value (a circular one) or gives a number, and every cell where the cube's rules do
+  not compile. (Another group's right at the cell counts as always.) The event log names the cube
+  and a cell, once a minute a cube.
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may
@@ -472,7 +477,8 @@ has no row to keep.
 ## Security overlays
 
 A security overlay locks cells against writes by users outside `ADMIN` (administrators still
-write them), as on the reference server. Processes maintain it:
+write them), as on the reference server. A cell whose lock cannot be worked out (as a right that
+cannot, under [cell security](#cell-security)) is locked. Processes maintain it:
 * `SecurityOverlayCreateGlobalDefault(cube, mask)` creates `}SecurityOverlayGlobal_<cube>` over the
   cube's dimensions the mask (`1:0:1`) picks, plus `}SecurityOverlay`;
 * `SecurityOverlayGlobalLockCell(1|0, cube, elements...)` and `SecurityOverlayGlobalLockNode` lock or

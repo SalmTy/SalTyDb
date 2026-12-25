@@ -616,3 +616,96 @@ fn members_of_a_cellset_of_the_other_databases_cube_are_its_own_on_every_node() 
         assert_eq!(read(n, &id), want, "node {} after east's attribute changed", IDS[i]);
     }
 }
+
+/// Cell security given by a rule that reads a cube the other node leads:
+/// the cells are hidden and refused at both nodes as the rule says, not as
+/// a node's empty copy of that cube would have it.
+#[test]
+fn cell_security_that_reads_a_cube_of_another_node_is_the_same_at_every_node() {
+    let cl = model_of(true);
+    let a = cl.n(0);
+    a.ok(E, "POST", "Groups", json!({ "Name": "G" }));
+    a.ok(E, "POST", "Users", json!({ "Name": "u", "Password": "pw", "Groups@odata.bind": ["Groups('G')"] }));
+    for (cube, other) in [("C0", "C1"), ("C1", "C0")] {
+        let sec = format!("CellSecurity_{cube}");
+        a.ok(E, "POST", "Cubes", json!({ "Name": format!("}}{sec}"), "Dimensions@odata.bind": ["Dimensions('R')", "Dimensions('}Groups')"] }));
+        let rule = format!("['r2'] = S: IF(DB('{other}', !R, 'v') > 0, 'NONE', '');");
+        a.ok(E, "PATCH", &format!("Cubes('%7D{sec}')"), json!({ "Rules": rule }));
+    }
+    cl.settle();
+    for n in &cl.nodes {
+        *n.as_user.lock().unwrap() = Some(("u".into(), "pw".into()));
+    }
+    for (cube, plus) in [("C0", 0), ("C1", 10)] {
+        for i in 0..2 {
+            let n = cl.n(i);
+            assert_eq!(
+                n.values(E, "", &grid(&format!("[{cube}]"))),
+                [json!(1 + plus), Value::Null, json!(6 + 3 * plus)],
+                "{cube} at node {}",
+                IDS[i]
+            );
+            let (s, v) = n.call(
+                E,
+                "POST",
+                &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
+                json!({ "Cells": [{ "Tuple": ["r2", "v"] }], "Value": 7 }),
+            );
+            assert_eq!(s, 400, "{cube} written at node {}: {v}", IDS[i]);
+        }
+    }
+}
+
+/// The rights of a grid's cells, given by a rule that reads a cube of the
+/// other node, are asked for together: a few round trips, not one a cell.
+#[test]
+fn cell_security_that_reads_another_node_asks_it_once_for_a_grid() {
+    let cl = model_of(true);
+    let a = cl.n(0);
+    let days: Vec<String> = (0..300).map(|i| format!("d{i}")).collect();
+    a.ok(E, "POST", "Dimensions", dimension("Day", &days.iter().map(String::as_str).collect::<Vec<_>>()));
+    a.ok(
+        E,
+        "POST",
+        "Cubes",
+        json!({ "Name": "Log", "Dimensions@odata.bind": ["Dimensions('Day')", "Dimensions('M')"] }),
+    );
+    a.ok(E, "POST", "Groups", json!({ "Name": "G" }));
+    a.ok(E, "POST", "Users", json!({ "Name": "u", "Password": "pw", "Groups@odata.bind": ["Groups('G')"] }));
+    a.ok(
+        E,
+        "POST",
+        "Cubes",
+        json!({ "Name": "Closed", "Dimensions@odata.bind": ["Dimensions('Day')", "Dimensions('M')"] }),
+    );
+    let sec = "}CellSecurity_Log";
+    a.ok(
+        E,
+        "POST",
+        "Cubes",
+        json!({ "Name": sec, "Dimensions@odata.bind": ["Dimensions('Day')", "Dimensions('}Groups')"] }),
+    );
+    a.ok(
+        E,
+        "PATCH",
+        "Cubes('%7DCellSecurity_Log')",
+        json!({ "Rules": "[] = S: IF(DB('Closed', !Day, 'v') > 0, 'NONE', '');" }),
+    );
+    cl.settle();
+    for (cube, every) in [("Log", 1), ("Closed", 3)] {
+        for d in days.iter().step_by(every * 30) {
+            put(a, E, cube, d, "", json!(1));
+        }
+    }
+    let (_, other) = cl.leader_of(E, "Closed");
+    let n = cl.n(other);
+    *n.as_user.lock().unwrap() = Some(("u".into(), "pw".into()));
+    let trips = || -> u64 { cl.nodes.iter().map(|n| n.registry.get(E).unwrap().remote_read_requests()).sum() };
+    let before = trips();
+    let mdx = "SELECT {[M].[M].[v]} ON 0, {[Day].[Day].Members} ON 1 FROM [Log]";
+    let shown = n.values(E, "", mdx).iter().filter(|v| !v.is_null()).count();
+    // (Ten days are written, four of them closed, and the total with them.)
+    assert_eq!(shown, 6);
+    let trips = trips() - before;
+    assert!((1..=6).contains(&trips), "{trips} round trips for a grid of 301 cells");
+}

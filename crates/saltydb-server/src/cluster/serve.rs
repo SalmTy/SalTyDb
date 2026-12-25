@@ -749,14 +749,14 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
                     let (m, d) = (model.clone(), db.clone());
                     ex.run(move || {
                         pin.run(|| {
-                            let p = identity.principal();
+                            let p = identity.principal_in(&d);
                             let filter = saltydb_core::security::ElementFilter::new(&m, &p);
                             mdx::execute_taken(&m, &query, opts, &filter, Some(&*d), Some(&*others), Some(taken))
                         })
                     })
                 }
                 None => pin.run(|| {
-                    let p = identity.principal();
+                    let p = identity.principal_in(&db);
                     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
                     mdx::execute_taken(&model, &query, opts, &filter, Some(&*db), Some(&*others), None)
                 }),

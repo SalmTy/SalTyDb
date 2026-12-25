@@ -210,11 +210,11 @@ impl mdx::Databases for OtherDatabases {
         let identity = crate::auth::identity_in(self.mode, &self.own, &self.identity, &target).ok_or_else(denied)?;
         let model = target.model();
         let name = model.cube(cube)?.name().to_string();
-        let principal = identity.principal();
+        let principal = identity.principal_in(&target);
         if !principal.cube_level(&model, &name).can_read() {
             return Err(denied());
         }
-        let cells = parking_lot::Mutex::new(identity.principal());
+        let cells = parking_lot::Mutex::new(identity.principal_in(&target));
         Ok(Some(mdx::ForeignCube {
             filter: Box::new(ForeignFilter { model: model.clone(), principal: parking_lot::Mutex::new(principal) }),
             model,
@@ -306,7 +306,7 @@ fn execute_query(
                 // token, see `saltydb_core::context`.)
                 ex.run(move || {
                     pin.run(|| {
-                        let p = identity.principal();
+                        let p = identity.principal_in(&d);
                         let filter = saltydb_core::security::ElementFilter::new(&m, &p);
                         mdx::execute_taken(&m, &q, opts_mdx, &filter, Some(&*d), Some(&*others), Some(taken))
                     })
@@ -579,7 +579,7 @@ fn update_cellset_as(
             // Another database: checked against the caller's rights there.
             Some(o) => {
                 let identity = crate::rest::identity_in(&*db, svc, o)?;
-                crate::rest::check_ops(&o.model(), &identity.principal(), &ops)?;
+                crate::rest::check_ops(&o.model(), &identity.principal_in(o), &ops)?;
                 saltydb_core::Database::execute(o, ops).map_err(spread_error)?;
             }
         };
@@ -650,6 +650,7 @@ fn hide_cells(model: &saltydb_core::Model, cube: &saltydb_core::Cube, cells: &mu
     if !security.restricts(saltydb_core::security::Level::Write) {
         return;
     }
+    security.read_ahead((0..n).filter_map(|i| cells.coords(i)));
     for i in 0..n {
         let Some(level) = cells.coords(i).and_then(|k| security.level(k)) else { continue };
         if !level.can_write() {

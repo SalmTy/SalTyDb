@@ -22,6 +22,7 @@ mod client_calls_more;
 mod client_writes;
 mod databases;
 mod display_flags;
+mod failing_rights;
 mod filters;
 mod model;
 mod process_library;

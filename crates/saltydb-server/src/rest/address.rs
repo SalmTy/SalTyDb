@@ -44,7 +44,7 @@ pub(crate) fn names_nothing(db: &Arc<Database>, svc: &Services, path: &str) -> b
     if !of_the_model || !segs.iter().enumerate().all(by_name) || crate::annotations::handles(&segs) {
         return false;
     }
-    let principal = std::rc::Rc::new(svc.identity.principal());
+    let principal = std::rc::Rc::new(svc.identity.principal_in(db));
     let _scope = RequestScope::enter(principal, svc.sessions.clone(), attributes_of(db.model(), Some(db.clone())));
     resolve(&db.model(), svc, &segs).is_err_and(|reply| reply.status == 404)
 }

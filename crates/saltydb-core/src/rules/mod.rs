@@ -314,12 +314,34 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
     /// Whether `SCRATCH` holds anything.
     static SCRATCH_USED: Cell<bool> = const { Cell::new(false) };
+    /// Cells without a value (a circular reference, a chain too deep) that
+    /// rules read on this thread (see `undefined_read`).
+    static UNDEFINED: Cell<u64> = const { Cell::new(0) };
     static ROUTER: Cell<Option<*const (dyn CellRouter + 'static)>> = const { Cell::new(None) };
     /// Where this thread's work stands to a router (see `remote::Hop`).
     static HOP: Cell<remote::Hop> = const { Cell::new(remote::Hop::Here) };
     /// Under this thread's router, some cube's reads were found to be all
     /// on this node (`reads_here`).
     static CHECKED_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// As `UNDEFINED`, on every thread together.
+static UNDEFINED_ANYWHERE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A rule read a cell that has no value.
+#[cold]
+fn note_undefined() {
+    UNDEFINED.with(|n| n.set(n.get() + 1));
+    UNDEFINED_ANYWHERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many cells without a value rules have read so far, on this thread
+/// and on every thread: a text that a rule makes of one does not show it
+/// (`IF(DB(...) @= 'NONE', ...)` round itself is as if the cell were
+/// empty), and what is decided by such a text has to know (see
+/// `security::read_right`).
+pub(crate) fn undefined_read() -> (u64, u64) {
+    (UNDEFINED.with(Cell::get), UNDEFINED_ANYWHERE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 mod remote;
