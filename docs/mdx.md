@@ -306,6 +306,12 @@ Order(set, [Entities].[Entities].CurrentMember.Properties('Order', TYPED), BASC)
 * Without `TYPED` the result is text: a string or alias attribute as it is, a numeric attribute
   with six decimals (`3.000000`), nothing (`''`) where the element has no value or the name is
   unknown. With `TYPED` a numeric attribute is a number, or empty.
+* An intrinsic property is read under its name also where the dimension has an attribute of the same
+  name, in `.Properties` and as `[Dim].[Hier].[MEMBER_NAME]` (which needs the attribute: without one it
+  names no member). The other way round, an attribute called `NAME`, `KEY`, `UNIQUE_NAME`,
+  `MEMBER_KEY` or, unless there is an attribute `Caption`, `MEMBER_CAPTION` is read in place of the
+  property. The attribute's own value is in the attribute cube:
+  `[}ElementAttributes_Dim].([}ElementAttributes_Dim].[MEMBER_NAME])`.
 * The intrinsic properties are text with or without `TYPED`:
 
 | Property | Value |
@@ -324,6 +330,7 @@ Order(set, [Entities].[Entities].CurrentMember.Properties('Order', TYPED), BASC)
 | `ELEMENT_LEVEL` | The level counted from the leaves (leaf = 0) |
 | `HIERARCHY_UNIQUE_NAME`, `DIMENSION_UNIQUE_NAME` | `[Dim]` (`[Dim].[Hier]` for an alternate hierarchy) |
 | `MEMBER_KEY`, `KEY` | `''` |
+| `NAME`, `UNIQUE_NAME` | As `MEMBER_NAME` and `MEMBER_UNIQUE_NAME` |
 
 **Cell properties.** A cell has `Ordinal`, `Status`, `Value`, `FormatString`, `FormattedValue`,
 `Updateable`, `RuleDerived`, `Annotated`, `Consolidated`, `NullIntersected`, `Language`,

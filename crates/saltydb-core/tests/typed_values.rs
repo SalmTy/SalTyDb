@@ -411,6 +411,89 @@ fn a_case_compares_by_type() {
     }
 }
 
+/// A built-in property is read under its name whatever attributes the
+/// dimension has; the key, the caption and the names the reference server
+/// has none by are the attribute's where there is one.
+#[test]
+fn a_built_in_property_wins_over_an_attribute_of_its_name() {
+    let db = build();
+    let forms = |name: &str| {
+        [
+            format!("[P].[P].CurrentMember.Properties(\"{name}\")"),
+            format!("[P].[P].CurrentMember.Properties(\"{name}\", TYPED)"),
+            format!("[P].[P].[{name}]"),
+            format!("[P].[{name}]"),
+        ]
+    };
+    let at = |e: &str, m: &str| -> String {
+        db.cells(&format!("WITH MEMBER [M].[M].[x] AS {e} SELECT {{[M].[M].[x]}} ON 0 FROM [C] WHERE ([P].[P].[{m}])"))
+            .concat()
+    };
+    let attribute = |name: &str, kind: AttributeKind| {
+        db.db.execute(vec![Op::AddAttribute { dimension: "P".into(), name: name.into(), kind }]).unwrap();
+    };
+    let built_in = [
+        ("MEMBER_NAME", "'a'"),
+        ("MEMBER_UNIQUE_NAME", "'[P].[a]'"),
+        ("LEVEL_NUMBER", "'2'"),
+        ("CHILDREN_CARDINALITY", "'0'"),
+        ("PARENT_UNIQUE_NAME", "'[P].[X]'"),
+        ("PARENT_LEVEL", "'1'"),
+        ("PARENT_COUNT", "'1'"),
+        ("MEMBER_WEIGHT", "'1.000000'"),
+        ("MEMBER_TYPE", "'1'"),
+        ("MEMBER_ORDINAL", "'3'"),
+        ("ELEMENT_INDEX", "'3'"),
+        ("DIMENSION_UNIQUE_NAME", "'[P]'"),
+        ("HIERARCHY_UNIQUE_NAME", "'[P]'"),
+        ("LEVEL_UNIQUE_NAME", "'[P].[level002]'"),
+        ("ELEMENT_TYPE", "'1'"),
+        ("ELEMENT_LEVEL", "'0'"),
+    ];
+    for (i, (name, want)) in built_in.into_iter().enumerate() {
+        // Without such an attribute the implicit form names no member.
+        for e in &forms(name)[2..] {
+            let q = format!("WITH MEMBER [M].[M].[x] AS {e} SELECT {{[M].[M].[x]}} ON 0 FROM [C]");
+            assert!(db.run(&q, false).is_err(), "{e}");
+        }
+        for e in &forms(name)[..2] {
+            assert_eq!(at(e, "a"), want, "{e}, no attribute");
+        }
+        // (A text attribute and a number: neither is read.)
+        let number = i % 2 == 1;
+        attribute(name, if number { AttributeKind::Numeric } else { AttributeKind::String });
+        let value = if number { CellValue::from(77.0) } else { CellValue::from("own") };
+        write(&db.db, ATTRIBUTES, ["a", name], value);
+        for e in forms(name).into_iter().chain(forms(&name.to_lowercase())) {
+            assert_eq!(at(&e, "a"), want, "{e}, beside the attribute");
+        }
+    }
+    assert_eq!(db.set(&format!("Filter({EIGHT}, [P].[P].[MEMBER_NAME] = \"a\")")), "a");
+    assert_eq!(db.set(&format!("Order({EIGHT}, [P].[P].[MEMBER_NAME], BDESC)")), "hgfedcba");
+    // The attribute's: its value, and nothing where it has none.
+    for (name, without) in
+        [("NAME", "'a'"), ("KEY", "''"), ("UNIQUE_NAME", "'[P].[a]'"), ("MEMBER_KEY", "''"), ("MEMBER_CAPTION", "'a'")]
+    {
+        for e in &forms(name)[..2] {
+            assert_eq!(at(e, "a"), without, "{e}, no attribute");
+        }
+        let written = if name == "NAME" { "Name" } else { name };
+        attribute(written, AttributeKind::String);
+        write(&db.db, ATTRIBUTES, ["a", written], "own");
+        for e in forms(name) {
+            assert_eq!((at(&e, "a"), at(&e, "b")), ("'own'".into(), "''".into()), "{e}");
+        }
+    }
+    // (`.Name` is the member's name still.)
+    assert_eq!(at("[P].[P].CurrentMember.Name", "a"), "'a'");
+    // A caption attribute comes before one called MEMBER_CAPTION.
+    attribute("Caption", AttributeKind::Alias);
+    write(&db.db, ATTRIBUTES, ["a", "Caption"], "shown");
+    for e in forms("MEMBER_CAPTION") {
+        assert_eq!(at(&e, "a"), "'shown'", "{e}");
+    }
+}
+
 /// A sort of many texts and numbers together has one order: the texts, then
 /// the numbers. (Each two were compared as their kinds asked for, which is
 /// no order, and the sort could panic.)

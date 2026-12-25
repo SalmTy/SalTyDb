@@ -388,8 +388,41 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    /// `Properties(name)`: a built-in property or an attribute, as text.
     pub(super) fn property(&self, m: Mem, p: &str) -> Result<V> {
-        Ok(match p.to_ascii_uppercase().as_str() {
+        if let Some(v) = self.built_in_property(m, p)? {
+            return Ok(v);
+        }
+        Ok(match m.id {
+            MId::Element(e) => match self.model.attribute(&self.hiers[m.h as usize].dim, p, e)?.as_deref() {
+                Some(AttrValue::Text(t)) => V::Str(t.clone()),
+                // A numeric attribute read as text has six decimals.
+                Some(AttrValue::Number(n)) => V::Str(format!("{n:.6}")),
+                None => V::Str(String::new()),
+            },
+            MId::Calc(_) => V::Str(String::new()),
+        })
+    }
+
+    /// A built-in property of a member (`MEMBER_NAME`, `LEVEL_NUMBER`, ...);
+    /// `None`: none is called so. It is read also where the dimension has an
+    /// attribute of its name, as on the reference server, but for the key
+    /// and the caption (there an attribute `Caption` comes before one called
+    /// `MEMBER_CAPTION`, and that before the member's name) and the names
+    /// that server has none by (`NAME`, `KEY`, `UNIQUE_NAME`): `None` then,
+    /// for the attribute.
+    fn built_in_property(&self, m: Mem, p: &str) -> Result<Option<V>> {
+        let name = p.to_ascii_uppercase();
+        let dim = &self.hiers[m.h as usize].dim;
+        let yields = match name.as_str() {
+            "NAME" | "KEY" | "UNIQUE_NAME" | "MEMBER_KEY" => true,
+            "MEMBER_CAPTION" => dim.attribute("Caption").is_none(),
+            _ => false,
+        };
+        if yields && matches!(m.id, MId::Element(_)) && dim.attribute(p).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(match name.as_str() {
             "MEMBER_NAME" | "NAME" => V::Str(self.member_name(m)),
             // The reference server leaves out the hierarchy when it is named like the dimension.
             // (With or without strict names.)
@@ -430,16 +463,8 @@ impl<'a> Evaluator<'a> {
                 MId::Element(e) => self.hiers[m.h as usize].dim.element_level(self.h(m.h), e).to_string(),
                 MId::Calc(_) => "0".into(),
             }),
-            _ => match m.id {
-                MId::Element(e) => match self.model.attribute(&self.hiers[m.h as usize].dim, p, e)?.as_deref() {
-                    Some(AttrValue::Text(t)) => V::Str(t.clone()),
-                    // A numeric attribute read as text has six decimals.
-                    Some(AttrValue::Number(n)) => V::Str(format!("{n:.6}")),
-                    None => V::Str(String::new()),
-                },
-                MId::Calc(_) => V::Str(String::new()),
-            },
-        })
+            _ => return Ok(None),
+        }))
     }
 
     /// A member's weight under its parent (0 without one).
@@ -481,11 +506,19 @@ impl<'a> Evaluator<'a> {
         format!("[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier))
     }
 
-    /// `Properties(name, TYPED)`: numeric attributes as numbers.
+    /// `Properties(name, TYPED)`: numeric attributes as numbers. (The
+    /// built-in properties are texts all the same.)
     pub(super) fn typed_property(&self, m: Mem, p: &str) -> Result<V> {
         if let MId::Element(e) = m.id {
             let dim = &self.hiers[m.h as usize].dim;
             if let Some(def) = dim.attribute(p) {
+                // (Every built-in name an attribute gives way to has an
+                // underscore: the others are not looked for.)
+                if p.contains('_') {
+                    if let Some(v) = self.built_in_property(m, p)? {
+                        return Ok(v);
+                    }
+                }
                 return Ok(match (def.kind, self.model.attribute(dim, p, e)?.as_deref()) {
                     (_, Some(AttrValue::Number(n))) => V::Num(*n),
                     // (One never written is 0, as on the reference server.)
