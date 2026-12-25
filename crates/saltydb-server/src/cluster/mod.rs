@@ -302,7 +302,7 @@ use wire::*;
 // ---------------------------------------------------------------------------
 
 struct Peer {
-    id: String,
+    name: String,
     address: String,
     pool: Mutex<Vec<Wire>>,
     /// The node could not be reached: until this time a connection to it is
@@ -319,14 +319,15 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(name: &str, address: &str) -> Arc<Peer> {
+    fn new(node: &MemberNode) -> Arc<Peer> {
+        let MemberNode { name, address, .. } = node.clone();
         Arc::new(Peer {
-            id: name.into(),
-            address: address.into(),
+            name,
+            resolver: resolve::Resolver::new(&address, resolve::system_lookup),
+            address,
             pool: Mutex::new(Vec::new()),
             down_until: Mutex::new(None),
             wire: Refused::default(),
-            resolver: resolve::Resolver::new(address, resolve::system_lookup),
         })
     }
 
@@ -560,13 +561,15 @@ pub struct Cluster {
     /// The nodes and shard placement as last applied through a catalog
     /// (seeded from the configuration).
     membership: RwLock<ClusterMembership>,
-    peers: RwLock<HashMap<String, Arc<Peer>>>,
+    /// The other nodes, by number: a request is for a number, never for
+    /// whoever has a name by now.
+    peers: RwLock<HashMap<NodeId, Arc<Peer>>>,
     /// Connections refused here for their wire version (see `version`).
     turned: Turned,
     /// How far each other node's clock was from this one's when last
     /// asked (milliseconds, positive: ahead), and whether that was out of
     /// step (see `measure_clocks`).
-    clocks: Mutex<HashMap<String, (i64, bool)>>,
+    clocks: Mutex<HashMap<NodeId, (i64, bool)>>,
     stop: AtomicBool,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
@@ -705,12 +708,8 @@ impl Cluster {
                 .map(|s| config.replicas(s).iter().filter_map(|n| config.raft_id(&n.id)).collect())
                 .collect(),
         };
-        let peers = membership
-            .nodes
-            .iter()
-            .filter(|n| n.name != config.node_id)
-            .map(|n| (n.name.clone(), Peer::new(&n.name, &n.address)))
-            .collect();
+        let peers =
+            membership.nodes.iter().filter(|n| n.name != config.node_id).map(|n| (n.id, Peer::new(n))).collect();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("saltydb-raft")
@@ -855,7 +854,7 @@ impl Cluster {
         if !self.config.may_speak_to(&peer.address) {
             return Err(Error::invalid(format!(
                 "Node {} ({}) is reached from other machines and the cluster has no Cluster.Tls: nothing is sent to it in clear (give every node Cluster.Tls, or set Cluster.AllowUnencrypted on every node).",
-                peer.id, peer.address
+                peer.name, peer.address
             )));
         }
         // (A node of another wire version is not asked again at once, and
@@ -876,7 +875,7 @@ impl Cluster {
         // of its own, and one of a node gone from its network took 16 s.)
         let opened = peer.resolver.resolve(timeout).map_err(|e| io_err(e.to_string())).and_then(|addr| {
             TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| io_err(format!("node {} ({}) unreachable: {e}", peer.id, peer.address)))
+                .map_err(|e| io_err(format!("node {} ({}) unreachable: {e}", peer.name, peer.address)))
         });
         let s = match opened {
             Ok(s) => s,
@@ -894,16 +893,16 @@ impl Cluster {
         let mut s = match self.peer_tls()? {
             None => Wire::Plain(s),
             // The node reached shows a certificate that names it.
-            Some(tls) => match tls.connect(s, &peer.id) {
+            Some(tls) => match tls.connect(s, &peer.name) {
                 Ok(wire) => wire,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     peer.mark_down();
-                    return Err(io_err(format!("node {} ({}) did not answer: {e}", peer.id, peer.address)));
+                    return Err(io_err(format!("node {} ({}) did not answer: {e}", peer.name, peer.address)));
                 }
                 Err(e) => {
                     return Err(io_err(format!(
                         "node {} ({}) refused the TLS connection, or its certificate does not name it: {e}",
-                        peer.id, peer.address
+                        peer.name, peer.address
                     )))
                 }
             },
@@ -914,7 +913,7 @@ impl Cluster {
                 Ok(s)
             }
             Err(Introduced::Version(theirs)) => {
-                Err(peer.wire.refuse(Instant::now(), &peer.id, &peer.address, theirs, WIRE_VERSION))
+                Err(peer.wire.refuse(Instant::now(), &peer.name, &peer.address, theirs, WIRE_VERSION))
             }
             // A node that accepts connections and does not answer (frozen).
             Err(Introduced::Silent(e)) => {
@@ -926,14 +925,25 @@ impl Cluster {
         }
     }
 
+    /// Another node by its number.
+    fn peer(&self, node: NodeId) -> Option<Arc<Peer>> {
+        self.peers.read().get(&node).cloned()
+    }
+
+    /// Whether another node could not be reached a moment ago.
+    fn is_down(&self, node: NodeId) -> bool {
+        self.peers.read().get(&node).is_some_and(|p| p.is_down())
+    }
+
     /// Sends one request to a node and waits for the reply as `wait` says.
     ///
     /// A request that did not reach the node is an `unsent` error (and is
     /// tried once more on a fresh connection when a kept one had gone
     /// stale). Once a request was sent, only an idempotent one is sent
     /// again: of any other it is not known whether the node applied it.
-    fn call(&self, node: &str, msg: &Msg, idempotent: bool, wait: Wait<'_>) -> Result<Msg> {
-        let peer = self.peers.read().get(node).cloned().ok_or_else(|| io_err(format!("unknown node {node}")))?;
+    fn call(&self, node: NodeId, msg: &Msg, idempotent: bool, wait: Wait<'_>) -> Result<Msg> {
+        let peer = self.peer(node).ok_or_else(|| unsent(io_err(format!("no address of node {node} is known"))))?;
+        let node = &peer.name;
         let mut last = None;
         for attempt in 0..2 {
             // A kept connection the node has closed is not used.
@@ -1063,9 +1073,9 @@ impl Cluster {
                 let n = name(id);
                 serde_json::json!({
                     "Id": n,
-                    "Address": addresses.get(&n).map(|p| p.address.clone()).or_else(|| self.config.node(&n).map(|c| c.address.clone())),
+                    "Address": addresses.get(&id).map(|p| p.address.clone()).or_else(|| self.config.node(&n).map(|c| c.address.clone())),
                     // (How far its clock is from this node's, as last measured.)
-                    "ClockOffsetMs": if n == self.config.node_id { Some(0) } else { clocks.get(&n).map(|(o, _)| *o) },
+                    "ClockOffsetMs": if n == self.config.node_id { Some(0) } else { clocks.get(&id).map(|(o, _)| *o) },
                 })
             }).collect::<Vec<_>>(),
             "Groups": groups,
@@ -1078,10 +1088,10 @@ impl Cluster {
     /// when it is back in step. The times in the nodes' logs (audit, event,
     /// transaction) are their own clocks', and are compared across nodes.
     pub fn measure_clocks(&self) {
-        let names: Vec<String> = self.peers.read().keys().cloned().collect();
-        for node in names {
+        let nodes: Vec<(NodeId, String)> = self.peers.read().iter().map(|(id, p)| (*id, p.name.clone())).collect();
+        for (id, node) in nodes {
             let before = saltydb_core::time::now_ms();
-            let Ok(Msg::ClockAt(there)) = self.call(&node, &Msg::Clock, true, Wait::For(CLOCK_ASK)) else { continue };
+            let Ok(Msg::ClockAt(there)) = self.call(id, &Msg::Clock, true, Wait::For(CLOCK_ASK)) else { continue };
             let after = saltydb_core::time::now_ms();
             let offset = there as i64 - (before as i64 + after as i64) / 2;
             // (A round trip longer than the step says nothing either way.)
@@ -1089,7 +1099,7 @@ impl Cluster {
                 continue;
             }
             let off = offset.abs() > CLOCK_STEP_MS;
-            let was = self.clocks.lock().insert(node.clone(), (offset, off)).is_some_and(|(_, o)| o);
+            let was = self.clocks.lock().insert(id, (offset, off)).is_some_and(|(_, o)| o);
             if off && !was {
                 tracing::warn!(node = %node, offset_ms = offset, "another node's clock is out of step with this one's: times in the logs of the two do not compare; keep every node's clock synchronized");
             } else if was && !off {
@@ -1114,9 +1124,7 @@ impl Cluster {
     /// those on their way out with them, but none that is down.
     fn other_nodes(&self, members: &[NodeId]) -> Vec<NodeId> {
         let nodes = self.membership().nodes.into_iter().chain(self.leaving());
-        let peers = self.peers.read();
-        let down = |name: &String| peers.get(name).is_some_and(|p| p.is_down());
-        nodes.filter(|n| !members.contains(&n.id) && !down(&n.name)).map(|n| n.id).collect()
+        nodes.map(|n| n.id).filter(|id| !members.contains(id) && !self.is_down(*id)).collect()
     }
 
     fn raft(&self, db: &str, group: Group) -> Option<Raft> {
@@ -1292,8 +1300,8 @@ impl Cluster {
                     None => Ok(Msg::NotLeader { leader: None }),
                 }
             } else {
-                match self.node_name(target) {
-                    Some(name) => self.call(&name, remote, idempotent, Wait::Leading(db, group, target)),
+                match self.peer(target) {
+                    Some(_) => self.call(target, remote, idempotent, Wait::Leading(db, group, target)),
                     None => Ok(Msg::NotLeader { leader: None }),
                 }
             };
@@ -1472,8 +1480,7 @@ impl Cluster {
         };
         let applied = |n: &NodeId| -> bool {
             let msg = Msg::AppliedHere { db: database.into(), shard, index };
-            let asked = self.node_name(*n).map(|name| self.call(&name, &msg, true, Wait::For(CATALOG_ASK)));
-            matches!(asked, Some(Ok(Msg::Applied(true))))
+            matches!(self.call(*n, &msg, true, Wait::For(CATALOG_ASK)), Ok(Msg::Applied(true)))
         };
         if !logged || !self.applied_here(database, shard, index) {
             return Ok(Msg::Applied(false));
@@ -1599,13 +1606,9 @@ impl Cluster {
     /// The cube ownerships of a shard the other nodes know of (see
     /// `settle_owners`).
     fn ask_owners(&self, database: &str, shard: u32) -> Vec<saltydb_core::ShardOwners> {
-        let others: Vec<String> = {
-            let m = self.membership.read();
-            m.nodes.iter().filter(|n| n.id != self.me).map(|n| n.name.clone()).collect()
-        };
+        let others: Vec<NodeId> = self.members(None).into_iter().filter(|n| *n != self.me).collect();
         let msg = Msg::ShardOwners { db: database.into(), shard };
-        let down = |node: &String| self.peers.read().get(node).is_some_and(|p| p.is_down());
-        let ask = |node: &String| match down(node) {
+        let ask = |node: NodeId| match self.is_down(node) {
             true => None,
             false => match self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
                 Ok(Msg::Owners(owners)) => Some(owners),
@@ -1613,7 +1616,7 @@ impl Cluster {
             },
         };
         std::thread::scope(|s| {
-            let asking: Vec<_> = others.iter().map(|n| s.spawn(|| ask(n))).collect();
+            let asking: Vec<_> = others.into_iter().map(|n| s.spawn(move || ask(n))).collect();
             asking.into_iter().filter_map(|a| a.join().ok().flatten()).collect()
         })
     }
@@ -1644,7 +1647,7 @@ impl Cluster {
     pub fn catch_up_catalog(&self, db: &Database) {
         let ask = |id: NodeId| -> Option<u64> {
             let msg = Msg::CatalogPosition { db: db.name().to_string() };
-            match self.call(&self.node_name(id)?, &msg, true, Wait::For(CATALOG_ASK)) {
+            match self.call(id, &msg, true, Wait::For(CATALOG_ASK)) {
                 Ok(Msg::CatalogAt(at)) => Some(at),
                 _ => None,
             }

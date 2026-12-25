@@ -85,9 +85,8 @@ impl Net {
         take: impl FnOnce(Msg) -> Option<T>,
     ) -> std::result::Result<T, Unreachable<TypeConfig>> {
         let cluster = self.cluster.upgrade().ok_or_else(|| unreachable("cluster stopped"))?;
-        let name = cluster.node_name(self.target).ok_or_else(|| unreachable("unknown node"))?;
-        let limit = option.hard_ttl().max(Duration::from_millis(200));
-        let reply = tokio::task::spawn_blocking(move || cluster.call(&name, &msg, true, Wait::For(limit)))
+        let (target, limit) = (self.target, option.hard_ttl().max(Duration::from_millis(200)));
+        let reply = tokio::task::spawn_blocking(move || cluster.call(target, &msg, true, Wait::For(limit)))
             .await
             .map_err(unreachable)?
             .map_err(unreachable)?;

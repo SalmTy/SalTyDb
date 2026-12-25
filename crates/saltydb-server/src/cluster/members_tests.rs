@@ -60,7 +60,7 @@ fn a_node_is_added_once_the_one_removed_before_it_is_forgotten() {
             _ => Msg::Ok,
         }
     });
-    let m = with_b_at(&cluster, &answering.peers.read().get("b").unwrap().address.clone());
+    let m = with_b_at(&cluster, &answering.peers.read().get(&2).unwrap().address.clone());
     let settled = settled_on_b(&cluster, 9);
     assert_eq!(settled.groups.len(), 1);
     assert_eq!(cluster.forgotten(3, &m, &settled), None);
@@ -151,11 +151,13 @@ fn a_node_on_its_way_out_is_let_in_until_it_is_gone() {
     reached.apply_membership(&without);
     assert!(let_in(&reached, "d") && reached.counted("d"), "a node on its way out is refused");
     assert!(!let_in(&reached, "e"));
+    assert!(reached.peers.read().contains_key(&3), "a node on its way out is still spoken to");
     reached.gone_for_good(3);
     assert!(!reached.counted("d"), "a node that has left is one of the cluster");
+    assert!(!reached.peers.read().contains_key(&3), "a node that has left is still asked its time");
     assert!(reached.counted("b"));
     reached.apply_membership(&with);
-    assert!(reached.counted("d"), "added again");
+    assert!(reached.counted("d") && reached.peers.read().contains_key(&3), "added again");
     reached.apply_membership(&without);
     assert!(reached.counted("d"), "on its way out again");
 }
@@ -182,7 +184,7 @@ fn a_node_that_started_meanwhile_learns_who_is_on_its_way_out() {
     }
     assert!(started.counted("d"));
     assert_eq!(started.node_name(3).as_deref(), Some("d"));
-    assert_eq!(started.peers.read().get("d").map(|p| p.address.clone()).as_deref(), Some("127.0.0.1:33"));
+    assert_eq!(started.peers.read().get(&3).map(|p| p.address.clone()).as_deref(), Some("127.0.0.1:33"));
 }
 
 /// A group's leader changes its members to those its catalog has, and to
@@ -277,7 +279,7 @@ fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
         Msg::GroupMembers { .. } if !told.lock().is_empty() => members_at(5, &told.lock()),
         _ => Msg::MembersAt(None),
     });
-    let address = answering.peers.read().get("b").unwrap().address.clone();
+    let address = answering.peers.read().get(&2).unwrap().address.clone();
     let mut m = with_b_at(&cluster, &address);
     let raft = || cluster.raft("P", Some(mine));
     wait_for(|| raft().is_some());

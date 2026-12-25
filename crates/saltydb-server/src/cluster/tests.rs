@@ -380,11 +380,11 @@ fn a_saved_member_on_another_machine_is_not_spoken_to_in_clear() {
     let mut m = cluster.membership();
     m.nodes.push(MemberNode { id: 9, name: "far".into(), address: "192.0.2.7:7101".into() });
     cluster.apply_membership(&m);
-    let peer = cluster.peers.read().get("far").cloned().expect("the saved member is a peer");
+    let peer = cluster.peers.read().get(&9).cloned().expect("the saved member is a peer");
     let refused = cluster.connect(&peer).err().expect("refused").to_string();
     assert!(refused.contains("Cluster.Tls") && refused.contains("192.0.2.7:7101"), "{refused}");
     // (One on this machine is tried as before.)
-    let near = cluster.peers.read().get("b").cloned().unwrap();
+    let near = cluster.peers.read().get(&2).cloned().unwrap();
     let tried = cluster.connect(&near).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(!tried.contains("Cluster.Tls"), "{tried}");
 }
@@ -402,16 +402,16 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
     }
     let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
     let peer = Arc::new(Peer {
-        id: "b".into(),
+        name: "b".into(),
         address: "localhost:2".into(),
         pool: Mutex::new(Vec::new()),
         down_until: Mutex::new(None),
         wire: Refused::default(),
         resolver: resolve::Resolver::new("localhost:2", stalled),
     });
-    cluster.peers.write().insert("b".into(), peer.clone());
+    cluster.peers.write().insert(2, peer.clone());
     let began = Instant::now();
-    let e = cluster.call("b", &Msg::Clock, true, Wait::For(Duration::from_secs(1))).unwrap_err();
+    let e = cluster.call(2, &Msg::Clock, true, Wait::For(Duration::from_secs(1))).unwrap_err();
     assert!(matches!(e, Error::Cluster { sent: false, .. }), "{e}");
     assert!(began.elapsed() < CONNECT_TIMEOUT * 2, "the first attempt waited {:?}", began.elapsed());
     let began = Instant::now();
@@ -971,7 +971,7 @@ fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
         }
         _ => Msg::Ok,
     });
-    let address = answering.peers.read().get("b").unwrap().address.clone();
+    let address = answering.peers.read().get(&2).unwrap().address.clone();
     let mut m = cluster.membership();
     m.nodes.iter_mut().find(|n| n.name == "b").unwrap().address = address;
     m.shards[mine as usize] = vec![2];
@@ -1409,16 +1409,14 @@ fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
         }
     });
     let a = Cluster::new(config("a"));
-    let peer = a.peers.read().get("b").cloned().unwrap();
+    let peer = a.peers.read().get(&2).cloned().unwrap();
     let said = format!(
         "node b ({addr}) speaks wire version {} and this node speaks wire version {WIRE_VERSION}: nodes of different releases do not talk to each other. Run the same release on every node (a cluster is upgraded all at once).",
         WIRE_VERSION + 1
     );
     let started = Instant::now();
     let (errors, log) = logged(|| {
-        (0..500)
-            .map(|_| a.call("b", &Msg::Ok, true, Wait::For(Duration::from_secs(5))).unwrap_err())
-            .collect::<Vec<_>>()
+        (0..500).map(|_| a.call(2, &Msg::Ok, true, Wait::For(Duration::from_secs(5))).unwrap_err()).collect::<Vec<_>>()
     });
     assert!(started.elapsed() < WIRE_RETRY, "the requests took {:?}", started.elapsed());
     for e in &errors {
@@ -1562,7 +1560,7 @@ fn at_once(a: &Arc<Cluster>, n: usize) -> Vec<Result<Msg>> {
             let (a, together) = (a.clone(), together.clone());
             std::thread::spawn(move || {
                 together.wait();
-                a.call("b", &Msg::Ok, true, Wait::For(Duration::from_secs(5)))
+                a.call(2, &Msg::Ok, true, Wait::For(Duration::from_secs(5)))
             })
         })
         .collect();
@@ -1576,7 +1574,7 @@ fn connected_at_once(a: &Arc<Cluster>, n: usize) -> Vec<Result<()>> {
         .map(|_| {
             let (a, together) = (a.clone(), together.clone());
             std::thread::spawn(move || {
-                let peer = a.peers.read().get("b").cloned().unwrap();
+                let peer = a.peers.read().get(&2).cloned().unwrap();
                 together.wait();
                 a.connect(&peer).map(|_| ())
             })
@@ -1652,7 +1650,7 @@ fn a_connection_that_tells_no_version_does_not_take_the_line_of_a_node_of_anothe
 fn requests_at_once_for_a_node_of_another_wire_version_open_one_connection() {
     let b = NodeB::listening(WIRE_VERSION + 1, || {});
     let a = Cluster::new(one_of_two("a", b.addr));
-    let peer = a.peers.read().get("b").cloned().unwrap();
+    let peer = a.peers.read().get(&2).cloned().unwrap();
     let said = format!(
         "node b ({}) speaks wire version {} and this node speaks wire version {WIRE_VERSION}",
         b.addr,
@@ -1718,7 +1716,7 @@ fn a_node_of_another_wire_version_is_told_the_version_every_time() {
 fn a_node_refused_again_after_it_was_reached_is_logged_again() {
     let b = NodeB::listening(WIRE_VERSION + 1, || {});
     let a = Cluster::new(one_of_two("a", b.addr));
-    let peer = a.peers.read().get("b").cloned().unwrap();
+    let peer = a.peers.read().get(&2).cloned().unwrap();
     let said = format!("node b ({}) speaks wire version {}", b.addr, WIRE_VERSION + 1);
     let refused = || logged(|| a.connect(&peer).map(|_| ()).unwrap_err().to_string());
     let (e, log) = refused();
@@ -1788,7 +1786,7 @@ fn a_node_of_this_wire_version_is_connected_to_by_many_at_once() {
         }
     });
     let a = Cluster::new(one_of_two("a", b.addr));
-    let peer = a.peers.read().get("b").cloned().unwrap();
+    let peer = a.peers.read().get(&2).cloned().unwrap();
     // Not known yet: the requests made at once all connect, the first
     // before the others.
     assert!(!peer.wire.open());
@@ -1814,7 +1812,7 @@ fn a_node_of_this_wire_version_is_connected_to_by_many_at_once() {
 fn a_node_that_could_not_be_reached_is_asked_its_wire_version_again_by_one() {
     let b = NodeB::listening(WIRE_VERSION, || std::thread::sleep(Duration::from_millis(300)));
     let a = Cluster::new(one_of_two("a", b.addr));
-    let peer = a.peers.read().get("b").cloned().unwrap();
+    let peer = a.peers.read().get(&2).cloned().unwrap();
     // It closes what reaches it, 300 ms later: one connection for eight
     // requests, and one error.
     b.closes.store(true, Ordering::Release);
@@ -2035,7 +2033,7 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
         }
         _ => Msg::CellsAt { cells: vec![CellValue::Number(1.5); 4], positions: Vec::new() },
     });
-    let ask = |msg: &Msg| a.call("b", msg, true, Wait::For(Duration::from_secs(5)));
+    let ask = |msg: &Msg| a.call(2, msg, true, Wait::For(Duration::from_secs(5)));
     let read = |places: usize| Msg::ReadCells {
         db: "P".into(),
         cube: "C".into(),

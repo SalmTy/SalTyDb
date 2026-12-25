@@ -57,9 +57,9 @@ impl Cluster {
         self.gone.write().retain(|id| m.node(*id).is_none());
         {
             let mut peers = self.peers.write();
-            for n in m.nodes.iter().filter(|n| n.name != self.config.node_id) {
-                if peers.get(&n.name).is_none_or(|p| p.address != n.address) {
-                    peers.insert(n.name.clone(), Peer::new(&n.name, &n.address));
+            for n in m.nodes.iter().filter(|n| n.id != self.me) {
+                if peers.get(&n.id).is_none_or(|p| p.address != n.address || p.name != n.name) {
+                    peers.insert(n.id, Peer::new(n));
                 }
             }
         }
@@ -259,9 +259,8 @@ impl Cluster {
         if n == self.me {
             return Ok(self.committed_members(db, group));
         }
-        let name = self.node_name(n).ok_or_else(|| io_err(format!("unknown node {n}")))?;
         let msg = Msg::GroupMembers { db: db.into(), group };
-        match self.call(&name, &msg, true, Wait::For(CATALOG_ASK))? {
+        match self.call(n, &msg, true, Wait::For(CATALOG_ASK))? {
             Msg::MembersAt(v) => Ok(v),
             other => Err(io_err(format!("unexpected reply {}", other.kind()))),
         }
@@ -357,10 +356,12 @@ impl Cluster {
     /// itself for a node of the cluster still, and called elections in every
     /// group it had been in.)
     fn told_to_leave(&self, db: &Database, node: NodeId) {
-        let Some(name) = self.node_name(node).filter(|_| node != self.me) else { return };
+        if node == self.me {
+            return;
+        }
         let (at, until) = (db.last_lsn(), Instant::now() + CATALOG_ASK);
         let msg = Msg::CatalogPosition { db: db.name().to_string() };
-        while let Ok(Msg::CatalogAt(there)) = self.call(&name, &msg, true, Wait::For(CATALOG_ASK)) {
+        while let Ok(Msg::CatalogAt(there)) = self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
             if there >= at || Instant::now() >= until || self.stop.load(Ordering::Acquire) {
                 return;
             }
@@ -383,7 +384,7 @@ impl Cluster {
             .filter(|(id, name)| m.node(*id).is_none() && m.id_of(name).is_none())
             .map(|(id, name)| MemberNode {
                 id,
-                address: peers.get(&name).map(|p| p.address.clone()).unwrap_or_default(),
+                address: peers.get(&id).map(|p| p.address.clone()).unwrap_or_default(),
                 name,
             })
             .collect()
@@ -410,17 +411,13 @@ impl Cluster {
         if self.names.read().values().any(|known| known == name) {
             return None;
         }
-        let others: Vec<String> = {
-            let m = self.membership.read();
-            m.nodes.iter().filter(|n| n.id != self.me).map(|n| n.name.clone()).collect()
-        };
-        let down = |node: &String| self.peers.read().get(node).is_some_and(|p| p.is_down());
-        let ask = |node: &String| match self.call(node, &Msg::Leaving, true, Wait::For(LEAVING_ASK)) {
+        let others = self.members(None).into_iter().filter(|n| *n != self.me && !self.is_down(*n));
+        let ask = |node: NodeId| match self.call(node, &Msg::Leaving, true, Wait::For(LEAVING_ASK)) {
             Ok(Msg::LeavingNodes(nodes)) => nodes.into_iter().find(|n| n.name == name),
             _ => None,
         };
         let told = std::thread::scope(|s| {
-            let asking: Vec<_> = others.iter().filter(|n| !down(n)).map(|n| s.spawn(|| ask(n))).collect();
+            let asking: Vec<_> = others.map(|n| s.spawn(move || ask(n))).collect();
             let told: Vec<Option<MemberNode>> = asking.into_iter().filter_map(|a| a.join().ok()).collect();
             told.into_iter().flatten().next()
         })?;
@@ -433,8 +430,7 @@ impl Cluster {
             self.gone.write().remove(&told.id);
         }
         if !told.address.is_empty() {
-            let peer = || Peer::new(&told.name, &told.address);
-            self.peers.write().entry(told.name.clone()).or_insert_with(peer);
+            self.peers.write().entry(told.id).or_insert_with(|| Peer::new(&told));
         }
         self.see_off();
         Some(told.id)
@@ -467,6 +463,7 @@ impl Cluster {
         let m = self.membership.read();
         if m.node(id).is_none() {
             self.gone.write().insert(id);
+            self.peers.write().remove(&id);
         }
     }
 
@@ -742,8 +739,7 @@ impl Cluster {
         let mut last = known;
         let mut out = false;
         for n in self.members(group).into_iter().filter(|n| *n != self.me) {
-            let asked = self.node_name(n).map(|name| self.call(&name, &msg, true, Wait::For(CATALOG_ASK)));
-            if let Some(Ok(Msg::MembersAt(Some((at, members))))) = asked {
+            if let Ok(Msg::MembersAt(Some((at, members)))) = self.call(n, &msg, true, Wait::For(CATALOG_ASK)) {
                 // (The newest members told count.)
                 if Some(at) >= last {
                     last = Some(at);

@@ -309,7 +309,7 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
                 Ok(Ok(Hello::Proof { mac })) if proven(secret, CLIENT_ROLE, &node, &ours, &theirs, &mac) => {
                     // (A member that told another version before speaks
                     // this one now: this node asks it again at once.)
-                    if let Some(peer) = cluster.peers.read().get(&node) {
+                    for peer in cluster.peers.read().values().filter(|p| p.name == node) {
                         peer.wire.clear();
                     }
                     write_hello(s, &Hello::Ok).is_ok().then_some(node)
