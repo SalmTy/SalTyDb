@@ -2213,12 +2213,21 @@ fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
     let db = c.db();
     let mut tx = db.begin();
     tx.lock_cube("C0").unwrap();
-    // a stops; b takes the shard over (c's member is held meanwhile).
+    // a stops; b takes the shard over (c's member is held meanwhile: with an
+    // entry b lacks it would not vote for b).
+    let applied = |n: &Node| n.db().applied_lsn(Some(shard));
+    wait_until("the write on b", || applied(&nodes[1]) >= applied(&nodes[0]));
     hold(&c, true);
     let a = nodes.remove(0);
     let b = nodes.pop().unwrap();
     a.stop();
-    wait_until("b to lead the shard", || led_here(&b));
+    wait_for("b to lead the shard", || {
+        if led_here(&b) {
+            Ok(())
+        } else {
+            Err(format!("{}\n{}", reports(std::slice::from_ref(&b)), reports(std::slice::from_ref(&c))))
+        }
+    });
     hold(&c, false);
     let written = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
