@@ -39,7 +39,7 @@ pub(super) fn of_values(func: Func, vals: &[V]) -> V {
                 })
             }
         },
-        Func::Round if matches!(vals[0], V::Str(_)) => V::Empty,
+        Func::Round if vals.iter().any(|v| matches!(v, V::Str(_))) => V::Empty,
         Func::Round => {
             let n = Evaluator::num(&vals[0]);
             let d = vals.get(1).map_or(0, |d| Evaluator::num(d) as i32);
@@ -80,7 +80,7 @@ impl<'a> Evaluator<'a> {
                     return Ok(V::Num(set.len() as f64));
                 }
                 let i = args.and_then(|a| a.first()).ok_or_else(|| err("Item() expects an index"))?;
-                let i = place_asked(Self::num(&self.eval_scalar(i, ctx)?), "ITEM", 241)?;
+                let i = place_asked(self.number_given(i, ctx, "ITEM", 246)?, "ITEM", 241)?;
                 return Ok(item_of(set.get(i)));
             }
         }
@@ -149,7 +149,7 @@ impl<'a> Evaluator<'a> {
                     ("nextmember", _) => 1,
                     ("prevmember", _) => -1,
                     (l, Some(a)) => {
-                        let k = Self::num(&self.eval_scalar(a, ctx)?) as i64;
+                        let k = self.number_given(a, ctx, l, 211)? as i64;
                         if l == "lag" {
                             k.saturating_neg()
                         } else {
@@ -230,7 +230,7 @@ impl<'a> Evaluator<'a> {
             ("count", v) => V::Num(self.to_set(v)?.len() as f64),
             ("item", v) => {
                 let i = arg(0).ok_or_else(|| err("Item() expects an index"))?;
-                let i = place_asked(Self::num(&self.eval_scalar(i, ctx)?), "ITEM", 241)?;
+                let i = place_asked(self.number_given(i, ctx, "ITEM", 246)?, "ITEM", 241)?;
                 match v {
                     V::Tuple(t) => V::Member(t.get(i).copied()),
                     other => item_of(self.to_set(other)?.get(i)),
@@ -319,11 +319,20 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// A number given to a function (a count, a place, a distance, a total
+    /// to reach): a text there is an error of the query.
+    fn number_given(&mut self, a: &Expr, ctx: &[Mem], function: &str, code: u32) -> Result<f64> {
+        number_of(&self.eval_scalar(a, ctx)?, function, code)
+    }
+
     /// A count given to a function, or 1 where none is (`Head`, `Tail`):
     /// below 0 is 0.
-    fn count_or_one(&mut self, a: Option<&Expr>, ctx: &[Mem]) -> Result<usize> {
+    fn count_or_one(&mut self, a: Option<&Expr>, ctx: &[Mem], function: &str) -> Result<usize> {
         Ok(match a {
-            Some(a) => Self::num(&self.count_arg(a, ctx)?).max(0.0) as usize,
+            Some(a) => {
+                let n = self.count_arg(a, ctx)?;
+                number_of(&n, function, 305)?.max(0.0) as usize
+            }
             None => 1,
         })
     }
@@ -845,7 +854,7 @@ impl<'a> Evaluator<'a> {
                 // percentage of the set's total.
                 need(3)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let target = Self::num(&self.eval_scalar(&args[1], ctx)?);
+                let target = self.number_given(&args[1], ctx, lname, 175)?;
                 // (Texts are in the order of texts, and add nothing to the
                 // total.)
                 let mut keys = Keys::with_capacity(set.len());
@@ -1081,7 +1090,7 @@ impl<'a> Evaluator<'a> {
             Func::Isgeneration => {
                 need(2)?;
                 let v = self.eval(&args[0], ctx, None)?;
-                let n = Self::num(&self.eval_scalar(&args[1], ctx)?) as i64;
+                let n = self.number_given(&args[1], ctx, "ISGENERATION", 345)? as i64;
                 // Generations count from the leaves (0).
                 V::Bool(self.to_member(v)?.is_some_and(|m| self.generation(m) as i64 == n))
             }
@@ -1321,22 +1330,22 @@ impl<'a> Evaluator<'a> {
             }
             Func::Head => {
                 need(1)?;
-                let n = self.count_or_one(args.get(1), ctx)?;
+                let n = self.count_or_one(args.get(1), ctx, lname)?;
                 let n = limit.map_or(n, |l| l.min(n));
                 V::Set(self.eval_set(&args[0], ctx, Some(n))?)
             }
             Func::Tail => {
                 need(1)?;
-                let n = self.count_or_one(args.get(1), ctx)?;
+                let n = self.count_or_one(args.get(1), ctx, lname)?;
                 let s = self.set_to_read(&args[0], ctx)?;
                 let start = s.len().saturating_sub(n);
                 V::Set(self.secure(s[start..].to_vec(), limit))
             }
             Func::Subset => {
                 need(2)?;
-                let start = Self::num(&self.eval_scalar(&args[1], ctx)?);
+                let start = self.number_given(&args[1], ctx, "SUBSET", 306)?;
                 let count = match args.get(2) {
-                    Some(a) => Some(place_asked(Self::num(&self.eval_scalar(a, ctx)?), "SUBSET", 305)?),
+                    Some(a) => Some(place_asked(self.number_given(a, ctx, "SUBSET", 306)?, "SUBSET", 305)?),
                     None => None,
                 };
                 // (Before the first there is nothing.)
@@ -1408,7 +1417,8 @@ impl<'a> Evaluator<'a> {
             }
             Func::Topcount | Func::Bottomcount => {
                 need(2)?;
-                let n = place_asked(Self::num(&self.eval_scalar(&args[1], ctx)?), &lname.to_ascii_uppercase(), 174)?;
+                let function = lname.to_ascii_uppercase();
+                let n = place_asked(self.number_given(&args[1], ctx, &function, 173)?, &function, 174)?;
                 // Without a value to order by: the first n as they come
                 // for the top, the last n, the last first, for the bottom
                 // (the reference server; they were ordered by the cell
@@ -1718,7 +1728,14 @@ impl<'a> Evaluator<'a> {
                     let v = self.eval(a, ctx, None)?;
                     match v {
                         V::Flag(f) => flag = f,
-                        V::Str(s) => flag = s.to_ascii_uppercase(),
+                        V::Str(s) => {
+                            flag = s.to_ascii_uppercase();
+                            // (Any other text was passed over, a distance
+                            // written as one too.)
+                            if !DESCENDANTS_FLAGS.contains(&flag.as_str()) {
+                                return Err(no_number("DESCENDANTS", 168));
+                            }
+                        }
                         V::Empty => {}
                         other => depth_arg = Some(other),
                     }
@@ -1750,7 +1767,7 @@ impl<'a> Evaluator<'a> {
                 let target = match v {
                     V::Level(_, d) => d,
                     // (Above the root there is nothing.)
-                    other => match self.mdepth(m).checked_sub(Self::num(&other) as u32) {
+                    other => match self.mdepth(m).checked_sub(number_of(&other, "ANCESTOR", 163)? as u32) {
                         Some(target) => target,
                         None if lname == "ancestor" => return Ok(V::Member(None)),
                         None => return Ok(V::Set(vec![])),
@@ -1810,7 +1827,7 @@ impl<'a> Evaluator<'a> {
                 need(3)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
                 let targets = self.first_members(&args[1], ctx)?;
-                let n = Self::num(&self.eval_scalar(&args[2], ctx)?).max(0.0) as usize;
+                let n = self.number_given(&args[2], ctx, lname, 130)?.max(0.0) as usize;
                 let top = lname.ends_with("top");
                 let mut out = Vec::new();
                 for t in set {
@@ -1825,7 +1842,7 @@ impl<'a> Evaluator<'a> {
             Func::Drilldownleveltop | Func::Drilldownlevelbottom => {
                 need(2)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let n = Self::num(&self.eval_scalar(&args[1], ctx)?).max(0.0) as usize;
+                let n = self.number_given(&args[1], ctx, lname, 122)?.max(0.0) as usize;
                 let level = match args.get(2) {
                     Some(Expr::Null) | None => None,
                     Some(a) => match self.eval(a, ctx, None)? {
@@ -1897,7 +1914,7 @@ impl<'a> Evaluator<'a> {
             }
             Func::Lastperiods => {
                 need(1)?;
-                let n = Self::num(&self.eval_scalar(&args[0], ctx)?) as i64;
+                let n = self.number_given(&args[0], ctx, "LASTPERIODS", 310)? as i64;
                 let m = match args.get(1) {
                     Some(a) => {
                         let v = self.eval(a, ctx, None)?;
@@ -1919,7 +1936,7 @@ impl<'a> Evaluator<'a> {
             Func::Parallelperiod => {
                 let lv = self.eval(&args[0], ctx, None)?;
                 let n = match args.get(1) {
-                    Some(a) => Self::num(&self.eval_scalar(a, ctx)?) as i64,
+                    Some(a) => self.number_given(a, ctx, "PARALLELPERIOD", 312)? as i64,
                     None => 1,
                 };
                 let m = match args.get(2) {
@@ -1969,11 +1986,8 @@ impl<'a> Evaluator<'a> {
                 let mut set = self.eval_set(&args[0], ctx, ask)?;
                 let mut levels = Vec::new();
                 for a in &args[1..] {
-                    levels.push(place_asked(
-                        Self::num(&self.eval_scalar(a, ctx)?),
-                        &crate::compat::FILTER_BY_LEVEL.to_ascii_uppercase(),
-                        191,
-                    )? as u32);
+                    let function = crate::compat::FILTER_BY_LEVEL.to_ascii_uppercase();
+                    levels.push(place_asked(self.number_given(a, ctx, &function, 191)?, &function, 191)? as u32);
                 }
                 let s = loop {
                     let got = set.len();
@@ -2016,7 +2030,7 @@ impl<'a> Evaluator<'a> {
             // The member at an index (from 0) of a member or a tuple.
             Func::ExtMember => {
                 need(2)?;
-                let i = Self::num(&self.eval_scalar(&args[1], ctx)?);
+                let i = self.number_given(&args[1], ctx, lname, 349)?;
                 let t: Tuple = match self.eval(&args[0], ctx, None)? {
                     V::Member(Some(m)) => vec![m],
                     V::Member(None) | V::Empty => vec![],
@@ -2310,15 +2324,15 @@ impl<'a> Evaluator<'a> {
             Func::Left | Func::Right => {
                 need(2)?;
                 let s: Vec<char> = Self::text(&self.eval_scalar(&args[0], ctx)?).chars().collect();
-                let n = (Self::num(&self.eval_scalar(&args[1], ctx)?).max(0.0) as usize).min(s.len());
+                let n = (self.number_given(&args[1], ctx, lname, 391)?.max(0.0) as usize).min(s.len());
                 V::Str(if lname == "left" { s[..n].iter().collect() } else { s[s.len() - n..].iter().collect() })
             }
             Func::Mid => {
                 need(2)?;
                 let s: Vec<char> = Self::text(&self.eval_scalar(&args[0], ctx)?).chars().collect();
-                let start = (Self::num(&self.eval_scalar(&args[1], ctx)?).max(1.0) as usize - 1).min(s.len());
+                let start = (self.number_given(&args[1], ctx, "MID", 391)?.max(1.0) as usize - 1).min(s.len());
                 let len = match args.get(2) {
-                    Some(a) => Self::num(&self.eval_scalar(a, ctx)?).max(0.0) as usize,
+                    Some(a) => self.number_given(a, ctx, "MID", 391)?.max(0.0) as usize,
                     None => s.len(),
                 };
                 V::Str(s[start..start.saturating_add(len).min(s.len())].iter().collect())
@@ -2328,10 +2342,7 @@ impl<'a> Evaluator<'a> {
                 // (From a place on, where one is named.)
                 let (start, rest) = match args.len() {
                     0..=2 => (1.0, args),
-                    _ => match self.eval_scalar(&args[0], ctx)? {
-                        V::Str(_) => return Err(Error::invalid("INSTR: Incorrect parameter type(s) (rte 143)")),
-                        start => (Self::num(&start), &args[1..]),
-                    },
+                    _ => (self.number_given(&args[0], ctx, "INSTR", 143)?, &args[1..]),
                 };
                 if start < 1.0 {
                     return Err(Error::invalid("INSTR: Start position must be greater than zero (rte 144)"));
@@ -2388,6 +2399,23 @@ pub(super) fn all_different(tuples: &[Tuple]) -> bool {
         }
         _ => false,
     })
+}
+
+/// The texts `Descendants` takes for a flag, as the words themselves.
+const DESCENDANTS_FLAGS: [&str; 8] =
+    ["SELF", "AFTER", "BEFORE", "BEFORE_AND_AFTER", "SELF_AND_AFTER", "SELF_AND_BEFORE", "SELF_BEFORE_AFTER", "LEAVES"];
+
+/// A text given where a function takes a number.
+fn no_number(function: &str, code: u32) -> Error {
+    Error::invalid(format!("{}: Incorrect parameter type(s) (rte {code})", function.to_ascii_uppercase()))
+}
+
+/// The number a function is given, no text whatever is written in it.
+fn number_of(v: &V, function: &str, code: u32) -> Result<f64> {
+    match v {
+        V::Str(_) => Err(no_number(function, code)),
+        v => Ok(Evaluator::num(v)),
+    }
 }
 
 /// A place or a count a function is given: one below 0 is an error of the

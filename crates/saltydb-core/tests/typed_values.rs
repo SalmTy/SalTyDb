@@ -750,3 +750,105 @@ fn many_texts_and_numbers_are_ordered_together() {
         assert!(got == want[..n], "{}: {got:?}", &set[..60]);
     }
 }
+
+/// A count, a place, a distance or a total to reach is a number: a text
+/// there is refused, whatever is written in it (2 was read, and 0 of a
+/// word), and the same number as a number is taken.
+#[test]
+fn a_text_is_no_count_and_no_place() {
+    let db = build();
+    // (h has the text "2" and the number 2, as attributes and as cells.)
+    write(&db.db, ATTRIBUTES, ["h", "Num"], 2.0);
+    write(&db.db, ATTRIBUTES, ["h", "Str"], "2");
+    write(&db.db, "C", ["h", "t"], "2");
+    write(&db.db, "C", ["h", "v"], 2.0);
+    const S: &str = "{[P].[P].[a],[P].[P].[b],[P].[P].[c],[P].[P].[e]}";
+    let by = |f: &str| format!("{f}({S}, @, [P].[P].[Num])");
+    let mut sets = vec![
+        // a 10, b 9, c 2.5, e -1: 20.5 in all.
+        (by("TopCount"), "ab"),
+        (by("BottomCount"), "ec"),
+        (by("TopSum"), "a"),
+        (by("TopPercent"), "a"),
+        (by("BottomSum"), "ecb"),
+        (by("BottomPercent"), "ec"),
+    ];
+    let filter = format!("{}FilterByLevel([P].[P].Members, @)", saltydb_core::compat::NAME_PREFIX);
+    let member = format!("{}Member(([P].[P].[a], [M].[M].[v]), @ - 2)", saltydb_core::compat::NAME_PREFIX);
+    sets.extend(
+        [
+            ("TopCount(#, @)", "ab"),
+            ("BottomCount(#, @)", "ec"),
+            ("Head(#, @)", "ab"),
+            ("Tail(#, @)", "ce"),
+            ("Subset(#, @)", "ce"),
+            ("Subset(#, 1, @)", "bc"),
+            ("#.Item(@)", "c"),
+            ("Order(#, 1, BASC).Item(@)", "c"),
+            ("[P].[P].[c].Lag(@)", "a"),
+            ("[P].[P].[c].Lead(@)", "e"),
+            ("LastPeriods(@, [P].[P].[c])", "bc"),
+            ("ParallelPeriod([P].[P].[c].Level, @, [P].[P].[c])", "a"),
+            ("Descendants([P].[P].[T], @)", "abcdefghkl"),
+            ("Ancestor([P].[P].[a], @)", "T"),
+            ("Ancestors([P].[P].[a], @)", "T"),
+            (filter.as_str(), "T"),
+            ("Filter([P].[P].Members, IsGeneration([P].[P].CurrentMember, @))", "T"),
+            ("DrilldownMemberTop({[P].[P].[X]}, {[P].[P].[X]}, @, [P].[P].[Num])", "Xab"),
+            ("DrilldownMemberBottom({[P].[P].[X]}, {[P].[P].[X]}, @, [P].[P].[Num])", "Xed"),
+            ("DrilldownLevelTop({[P].[P].[X]}, @, , [P].[P].[Num])", "Xab"),
+            ("DrilldownLevelBottom({[P].[P].[X]}, @, , [P].[P].[Num])", "Xed"),
+        ]
+        .map(|(set, want)| (set.replace('#', S), want)),
+    );
+    let numbers = ["2", "[P].[P].[h].Properties(\"Num\", TYPED)", "Val(\"2\")", "1 + 1"];
+    let texts =
+        ["\"2\"", "\"abc\"", "[P].[P].[h].Properties(\"Num\")", "[P].[P].[h].Properties(\"Str\", TYPED)", "CStr(2)"];
+    let refused = |q: String| match db.run(&q, false) {
+        Err(e) => assert!(e.to_string().contains("Incorrect parameter type(s)"), "{q}: {e}"),
+        Ok(_) => panic!("answered: {q}"),
+    };
+    for (set, want) in &sets {
+        for n in numbers {
+            let set = set.replace('@', n);
+            assert_eq!(db.set(&set), *want, "{set}");
+        }
+        for t in texts {
+            refused(format!("SELECT {{{}}} ON 0 FROM [C]", set.replace('@', t)));
+        }
+    }
+    // (A text cell of the cube is a text too, a number cell a number.)
+    assert_eq!(db.set(&format!("Head({S}, ([P].[P].[h], [M].[M].[v]))")), "ab");
+    refused(format!("SELECT {{Head({S}, ([P].[P].[h], [M].[M].[t]))}} ON 0 FROM [C]"));
+    // (d has no text: an empty one, no 0.)
+    refused(format!("SELECT {{Head({S}, ([P].[P].[d], [M].[M].[t]))}} ON 0 FROM [C]"));
+    assert_eq!(db.set(&member.replace("@ - 2", "0")), "a");
+    refused(format!("SELECT {{{}}} ON 0 FROM [C]", member.replace("@ - 2", "\"0\"")));
+    // In a calculated member: the text of its cell.
+    let got = db.value(&format!("Count(Head({S}, \"2\"))"));
+    assert!(got.contains("HEAD: Incorrect parameter type(s)"), "{got}");
+    // Nothing given is 0, as before.
+    assert_eq!(db.set(&format!("Head({S}, NULL)")), "");
+    assert_eq!(db.set(&format!("TopCount({S}, NULL, [P].[P].[Num])")), "");
+    // A flag of Descendants in quotes is read as the word.
+    assert_eq!(db.set("Descendants([P].[P].[T], 1, \"SELF\")"), "XY");
+    for (f, want) in [
+        ("Left(\"wxyz\", @)", "'wx'"),
+        ("Right(\"wxyz\", @)", "'yz'"),
+        ("Mid(\"wxyz\", @)", "'xyz'"),
+        ("Mid(\"wxyz\", 1, @)", "'wx'"),
+        ("InStr(@, \"wxyz\", \"y\")", "3"),
+        ("Round(1.23456, @)", "1.23"),
+    ] {
+        for n in numbers {
+            assert_eq!(db.value(&f.replace('@', n)), want, "{f} {n}");
+        }
+        for t in texts {
+            let got = db.value(&f.replace('@', t));
+            // (Arithmetic with a text has no value.)
+            let right =
+                if f.starts_with("Round") { got == "null" } else { got.contains("Incorrect parameter type(s)") };
+            assert!(right, "{f} {t}: {got}");
+        }
+    }
+}

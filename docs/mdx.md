@@ -264,6 +264,13 @@ the same rows and columns on every run.
   has both, an empty value among texts as an empty text. A text adds nothing to the total of `TopSum`
   and the like: over texts alone `TopSum` gives the whole set (a target above 0 is never reached) and
   `TopPercent` nothing.
+* A count, a place, a distance or a total to reach is a number: a text there (`Head(set, "2")`,
+  `TopCount(set, [Dim].[Hier].[a].Properties('Size'), ...)`) is an error of the query (`400`), as in TM1,
+  in `TopCount`, `TopSum` and their like, `Head`, `Tail`, `Subset`, `Item`, `Lag`, `Lead`,
+  `LastPeriods`, `ParallelPeriod`, `Descendants`, `Ancestor`, `IsGeneration`, `TM1FilterByLevel`,
+  `TM1Member`, `Drilldown...Top` and `...Bottom`. In a calculated member it is the text of the cell, as
+  other errors are, also for `Left`, `Right`, `Mid` and `InStr`; `Round` to a text gives an empty value.
+  `NULL` is 0.
 * `Order(..., ASC)` and `DESC` order within the hierarchy, as in TM1: a member stands by the
   values of its ancestors, whether or not the set has them, ancestors first (`DESC`: the whole
   the other way round); of a tuple, every member but the last keeps its hierarchy's order. Ties

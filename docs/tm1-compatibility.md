@@ -106,6 +106,8 @@ same error code.
   `TopSum`, `TopPercent` and after a minus sign, and `TopCount`, `BottomCount` and `Rank` put texts in
   the order of texts. A comparison of a number with a text is false whichever it is (`<>` too), and
   `CASE x WHEN y` matches as `=` does. `.Properties("Size")` of a numeric attribute is a text there too.
+* MDX: a text given as a count, a place, a distance or a total to reach (`Head(set, "2")`,
+  `TopSum(set, "2", ...)`, `.Lag("1")`) is refused with `400`; `NULL` there is 0.
 * MDX: `MEMBER_NAME`, `LEVEL_NUMBER` and the other built-in member properties are read under their
   names where the dimension has an attribute of the same name, in `.Properties` and in
   `[Dim].[Hier].[MEMBER_NAME]` (without the attribute that is no member); an attribute called
