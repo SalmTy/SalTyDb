@@ -1024,7 +1024,7 @@ impl Database {
                 return self.commit_two_phase(&model, ops);
             }
             let r = remote.execute(self.name(), None, ops)?;
-            self.wait_catalog(r.catalog_lsn, CATALOG_WAIT)?;
+            self.wait_made(r.catalog_lsn, CATALOG_WAIT)?;
             return Ok(r.lsn);
         }
         let model = self.model();
@@ -1427,7 +1427,11 @@ impl Database {
         if lsn == 0 || self.visible_catalog() >= lsn {
             return Ok(());
         }
-        self.wait_catalog(lsn, most)
+        // (Nothing of what was asked is done yet: it can be asked again.)
+        self.wait_catalog(lsn, most).map_err(|e| match e {
+            Error::Cluster { message, .. } => Error::Cluster { sent: false, message },
+            e => e,
+        })
     }
 
     /// Waits, to apply a catalog record that takes cells written through a
@@ -1513,15 +1517,29 @@ impl Database {
         )
     }
 
-    /// Waits until this node's catalog includes `lsn` (read-your-writes
-    /// after a change forwarded to the catalog node).
+    /// Waits until this node's catalog includes `lsn`, a model change it
+    /// forwarded and that is made (read-your-writes).
+    pub(super) fn wait_made(&self, lsn: u64, most: Duration) -> Result<()> {
+        self.wait_catalog(lsn, most).map_err(|e| match e {
+            Error::Cluster { message, .. } => Error::Cluster {
+                sent: true,
+                message: format!("the change is made and not seen through this node yet ({message})"),
+            },
+            e => e,
+        })
+    }
+
+    /// Waits until this node's catalog includes `lsn`.
     pub(crate) fn wait_catalog(&self, lsn: u64, timeout: Duration) -> Result<()> {
         let _waiting = crate::cancel::waiting_for(|| format!("this node's catalog to reach LSN {lsn}"));
         let deadline = std::time::Instant::now() + timeout;
         while self.wal.last_lsn() < lsn {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return Err(Error::Remote(format!("catalog replication did not reach LSN {lsn}")));
+                return Err(Error::Cluster {
+                    sent: true,
+                    message: format!("this node's catalog did not reach LSN {lsn} in time"),
+                });
             }
             // (For the record before it to be passed, not for the last one
             // as it is read here: with the record applied between the check

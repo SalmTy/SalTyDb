@@ -777,6 +777,21 @@ fn the_visible_catalog_position_is_one_the_model_shows() {
     assert_eq!((db.last_lsn(), db.visible_catalog(), there(&db)), (last, last, true));
 }
 
+/// A node whose catalog does not come as far in time says that the cluster
+/// cannot do it now (`503`, not the `500` of a broken server): of a change
+/// that is made, that it is; of a request that waits for the catalog before
+/// anything is done, that it can be sent again.
+#[test]
+fn a_catalog_that_stays_behind_says_whether_the_change_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let (next, wait) = (db.last_lsn() + 1, Duration::from_millis(10));
+    let made = db.wait_made(next, wait).unwrap_err();
+    assert!(matches!(&made, Error::Cluster { sent: true, message } if message.contains("is made")), "{made:?}");
+    let asked = db.await_catalog_for(next, wait).unwrap_err();
+    assert!(matches!(&asked, Error::Cluster { sent: false, .. }), "{asked:?}");
+}
+
 /// The leader of shard 0 on another node, which has another node's model
 /// change already: it refuses the first write it is sent.
 struct Ahead {
