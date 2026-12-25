@@ -975,9 +975,9 @@ fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     let mut m = cluster.membership();
     m.nodes.iter_mut().find(|n| n.name == "b").unwrap().address = address;
     m.shards[mine as usize] = vec![2];
-    assert_eq!(cluster.left_out_by_the_others("P", Some(mine)), None, "no member of the group but this node's");
+    assert!(!cluster.left_out_by_the_others("P", Some(mine)), "no member of the group but this node's");
     cluster.apply_membership(&m);
-    assert_eq!(cluster.left_out_by_the_others("P", Some(mine)), None, "left out by members of before its own");
+    assert!(!cluster.left_out_by_the_others("P", Some(mine)), "left out by members of before its own");
     // (The thread that retires it asks every second.)
     std::thread::sleep(Duration::from_millis(2500));
     assert!(cluster.is_leader(&raft) && cluster.raft("P", Some(mine)).is_some(), "shut down");

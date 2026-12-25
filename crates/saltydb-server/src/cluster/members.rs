@@ -710,24 +710,24 @@ impl Cluster {
     /// in its log, and nobody told it that it is committed): another node's
     /// may be from before this one was taken in. Nor does an answer of a
     /// member that has this node taken in anew, if only to be caught up,
-    /// after those: `Some(false)`, and `None` where nobody says either.
+    /// after those; nor is this one left out where nobody says so.
     /// (Every answer counted: a node that had yet to
     /// hear that the shard was placed back here left this one out, whose
     /// member shut down as a voter, or the leader, of the group. With one
     /// member fewer than it counted on, the group elected a node that was
     /// behind, and entries it had committed were gone.)
-    pub(super) fn left_out_by_the_others(&self, db: &str, group: Group) -> Option<bool> {
+    pub(super) fn left_out_by_the_others(&self, db: &str, group: Group) -> bool {
         let known = self.raft(db, group).and_then(|raft| *raft.metrics().borrow_watched().membership_config.log_id());
         let msg = Msg::GroupMembers { db: db.to_string(), group };
         let mut last = known;
-        let mut out = None;
+        let mut out = false;
         for n in self.members(group).into_iter().filter(|n| *n != self.me) {
             let asked = self.node_name(n).map(|name| self.call(&name, &msg, true, Wait::For(CATALOG_ASK)));
             if let Some(Ok(Msg::MembersAt(Some((at, members))))) = asked {
                 // (The newest members told count.)
                 if Some(at) >= last {
                     last = Some(at);
-                    out = Some(!members.contains(&self.me));
+                    out = !members.contains(&self.me);
                 }
             }
         }
@@ -737,9 +737,10 @@ impl Cluster {
     /// Shuts down this node's member of a group once the catalog no longer
     /// places the group here (an added node took a shard's replica over;
     /// for the catalog's group: the node was removed) and the group has
-    /// committed a change of members that leaves this node out, as its
-    /// member here applied it or, where that member never heard of the
-    /// change, as a member the catalog places the group on applied it.
+    /// committed a change of members that leaves this node out, as a member
+    /// the catalog places the group on applied it. (What the member here
+    /// applied itself does not say so: it may be a removal of long ago, of
+    /// a node added again since that has yet to read so.)
     /// Left running, it named itself the leader where it had led (its
     /// requests for the shard waited for that leader until they gave up),
     /// and a member that missed the change kept calling elections. A
@@ -759,16 +760,15 @@ impl Cluster {
         // that it was removed once: the leader writes to it, which it does
         // to no node left out. Shut down for it, its member of the catalog's
         // group was never started again, as the catalog it had stopped at
-        // had no such node: `AddNode` waited out its time.)
+        // had no such node: `AddNode` waited out its time. Nor while nobody
+        // can be asked: cut off, it asks again.)
         use openraft::Instant as _;
         let heard = raft.metrics().borrow_watched().last_leader_contact;
         if heard.is_some_and(|at| at.elapsed() < CONTACT_FRESH) {
             return false;
         }
-        match self.left_out_by_the_others(db, group) {
-            Some(true) => {}
-            None if self.left_out(&raft).is_some() => {}
-            _ => return false,
+        if !self.left_out_by_the_others(db, group) {
+            return false;
         }
         let key = (db.to_string(), group);
         // (Under the lock groups are started with: the group is not started

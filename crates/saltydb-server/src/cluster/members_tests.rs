@@ -262,7 +262,9 @@ fn the_catalogs_leader_catches_up_with_what_it_committed() {
 /// reading so. The catalog's was then never started again, as the catalog it
 /// had stopped at had no such node, and `AddNode` answered that the node did
 /// not catch up: about one time in ten where the node was added at once
-/// after its removal.) Left out for good, it is shut down.
+/// after its removal.) So it is while nobody can be asked: cut off from the
+/// others for a few seconds in between, it was shut down too. Left out for
+/// good, it is shut down.
 #[test]
 fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
     use openraft::EntryPayload;
@@ -275,7 +277,8 @@ fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
         Msg::GroupMembers { .. } if !told.lock().is_empty() => members_at(5, &told.lock()),
         _ => Msg::MembersAt(None),
     });
-    let mut m = with_b_at(&cluster, &answering.peers.read().get("b").unwrap().address.clone());
+    let address = answering.peers.read().get("b").unwrap().address.clone();
+    let mut m = with_b_at(&cluster, &address);
     let raft = || cluster.raft("P", Some(mine));
     wait_for(|| raft().is_some());
     m.shards[mine as usize] = vec![2];
@@ -310,6 +313,10 @@ fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
     *says.lock() = vec![1, 2];
     std::thread::sleep(Duration::from_millis(3000));
     assert!(raft().is_some(), "shut down while it is being taken in");
+    with_b_at(&cluster, "127.0.0.1:1");
+    std::thread::sleep(Duration::from_millis(3000));
+    assert!(raft().is_some(), "shut down while it is cut off");
+    with_b_at(&cluster, &address);
     *says.lock() = vec![2];
     wait_for(|| raft().is_none());
     drop(registry);
