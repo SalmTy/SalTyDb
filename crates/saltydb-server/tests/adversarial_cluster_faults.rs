@@ -2720,6 +2720,41 @@ fn a_follower_that_never_heard_it_was_voted_out_shuts_its_member_down() {
     assert!(given_up.iter().all(|s| term(*s) == json!(0)), "c's member started again");
 }
 
+/// A node cut off from the others is removed (the removal does not wait for
+/// it), and hears nothing of it: back in touch, the groups it left keep
+/// their leaders, what it reads is what was acknowledged without it, and it
+/// learns from the others that it was taken out: its members of the groups
+/// are shut down. (They called elections for good.)
+#[test]
+fn a_node_removed_while_it_is_cut_off_leaves_its_groups_once_it_is_back() {
+    let fleet = Fleet::new(4, 3);
+    fleet.model(4, 1, 40);
+    let mut ledger = Ledger::default();
+    ledger.fill_again(&fleet, &[0, 1, 2, 3], "K0", 0..8);
+    let d = fleet.n(3);
+    let terms = |n: &Node| -> Vec<Value> {
+        let status = n.status().unwrap_or(Value::Null);
+        status["Groups"].as_array().into_iter().flatten().map(|g| g["Term"].clone()).collect()
+    };
+    fleet.isolate(3);
+    // (Asked again where a group had no leader yet after the cut.)
+    fleet.n(0).ok_again("POST", "/saltydb.RemoveNode", json!({ "Id": "d" }));
+    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 8..20);
+    assert!(terms(&d).iter().filter(|t| **t != json!(0)).count() > 1, "d has members of its groups: {:?}", terms(&d));
+    let up: Vec<Arc<Node>> = [0, 1, 2].iter().map(|i| fleet.n(*i)).collect();
+    fleet.rejoin(3);
+    wait_until("d's members of the groups to shut down", || {
+        // (The configurations name it: it may ask the shard's leader.)
+        assert_eq!(d.leaves("K0").and_then(|read| ledger.wrong(&read)), None, "read through d");
+        terms(&d).iter().all(|t| *t == json!(0))
+    });
+    let before: Vec<_> = up.iter().map(|n| terms(n)).collect();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(up.iter().map(|n| terms(n)).collect::<Vec<_>>(), before, "a term moved");
+    fleet.stop(3);
+    ledger.check(&fleet, "K0");
+}
+
 /// A node joins, and the moment the request is answered the node that
 /// led a cube's shard stops: the new node counts for the majority it was
 /// made a voter of, and the three nodes left have every write.

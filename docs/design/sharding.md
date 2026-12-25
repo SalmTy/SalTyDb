@@ -567,7 +567,10 @@ node left on another release stays out of the cluster until it runs the same one
   whose member is still being shut down is started there once that member has applied what it had
   begun. A removed node's member of the catalog's group is shut down the same
   way once the catalog's members leave the node out (its process is meant to stop; left
-  running, it called elections and its own term rose). A removed node still answering requests
+  running, it called elections and its own term rose). A node removed while it was down or cut
+  off is sent neither: after four terms without a leader a voter asks the group's other members
+  the same question, and shuts its member down (with an error in the event log) where members
+  that came after those it knows leave it out. A removed node still answering requests
   serves its catalog as it was when it left. A
   node that does not lead a group never takes itself for the leader from an old vote, nor a
   node the group's committed members leave out. Consensus groups a node is newly placed in

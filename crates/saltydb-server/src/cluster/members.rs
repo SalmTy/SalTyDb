@@ -851,8 +851,16 @@ impl Cluster {
     /// shard's is started again as any group is, when the shard is placed
     /// here again. `true` once nothing is left to do (shut down, or the
     /// group placed here again).
+    ///
+    /// Also where the catalog here still has the node, but no election it
+    /// calls brings a leader: a node removed while it was down or cut off is
+    /// sent nothing any more, the catalog's record of it neither, and called
+    /// elections nobody answers for good. (Numbers are not given twice: a
+    /// group whose members were changed after the last this voter knows, and
+    /// do not have it, is one it was taken out of.)
     fn retire_if_removed(&self, db: &str, group: Group) -> bool {
-        if self.members(group).contains(&self.me()) {
+        let placed = self.members(group).contains(&self.me());
+        if placed && !self.raft(db, group).is_some_and(|raft| self.calls_in_vain(&raft)) {
             return true;
         }
         #[cfg(feature = "test-support")]
@@ -871,7 +879,8 @@ impl Cluster {
             return false;
         }
         if !self.left_out_by_the_others(db, group) {
-            return false;
+            // (Placed here, it is asked again after its next election.)
+            return placed;
         }
         let key = (db.to_string(), group);
         // (Under the lock groups are started with: the group is not started
@@ -883,8 +892,15 @@ impl Cluster {
             return true;
         }
         let Some(raft) = self.raft(db, group) else { return true };
-        if self.members(group).contains(&self.me()) {
+        if !placed && self.members(group).contains(&self.me()) {
             return true;
+        }
+        if placed {
+            tracing::error!(
+                group = %group_name(db, group),
+                node = %self.config.node_id,
+                "this node was removed from the group while it was down or cut off: it takes no more part in it. Stop the node, or empty its data folders and add it again (AddNode)"
+            );
         }
         self.groups.write().remove(&key);
         self.contact.lock().remove(&key);
@@ -895,6 +911,14 @@ impl Cluster {
         tracing::info!(group = %group_name(db, group), "this node left a consensus group: its member here is shut down");
         let _ = self.run(async move { raft.shutdown().await });
         true
+    }
+
+    /// Whether this node's member of a group is a voter that knows of no
+    /// leader.
+    fn calls_in_vain(&self, raft: &Raft) -> bool {
+        let m = raft.metrics();
+        let m = m.borrow_watched();
+        m.current_leader.is_none() && m.membership_config.membership().voter_ids().any(|v| v == self.me())
     }
 
     /// Retires, on a thread of its own, this node's member of a group if it

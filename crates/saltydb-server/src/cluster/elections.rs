@@ -40,6 +40,10 @@ pub(super) fn vote_for(timeout: Duration, saved: Duration) -> Duration {
     longest(timeout, saved) * 2
 }
 
+/// After this many terms in a row without a leader a member asks the others
+/// whether it is one of the group still (see `Cluster::retire_if_removed`).
+const IN_VAIN: u32 = 4;
+
 /// How long a member waits before it may call another election, after
 /// `failed` terms in a row without a leader that stayed: nothing after the
 /// first (two members called one at once: the library's own time is enough,
@@ -97,7 +101,14 @@ pub(super) fn is_ahead(asked: &VoteRequest<TypeConfig>, answer: &VoteResponse<Ty
 /// refuses the other's vote for the same term; the other then has to ask
 /// twice before it asks again, and with waits alike the two went from term
 /// to term without a leader.)
-pub(super) async fn space_elections(raft: Raft, log: LogStore, campaign: Arc<Campaign>, timeout: Duration) {
+pub(super) async fn space_elections(
+    cluster: Weak<Cluster>,
+    raft: Raft,
+    log: LogStore,
+    campaign: Arc<Campaign>,
+    timeout: Duration,
+    (db, group): (String, Group),
+) {
     use tokio::time::Instant;
     let mut metrics = raft.metrics();
     let mut term = metrics.borrow_watched().current_term;
@@ -149,6 +160,9 @@ pub(super) async fn space_elections(raft: Raft, log: LogStore, campaign: Arc<Cam
                         failed = 0;
                     }
                     failed += 1;
+                    if let Some(cluster) = cluster.upgrade().filter(|_| failed >= IN_VAIN) {
+                        cluster.retire_later(&db, group);
+                    }
                     let wait = pause(failed, timeout, saved, anywhere());
                     // (Not one that is to call no election: see
                     // `Cluster::hold`.)

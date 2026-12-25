@@ -247,7 +247,15 @@ pub(super) fn start_group(
     let timeout = Duration::from_millis(cfg.election_timeout_ms);
     let campaign = Arc::new(elections::Campaign::default());
     cluster.campaigns.lock().insert((db.name().to_string(), group), campaign.clone());
-    cluster.handle.spawn(elections::space_elections(raft.clone(), log_of_group.clone(), campaign.clone(), timeout));
+    let of = (db.name().to_string(), group);
+    cluster.handle.spawn(elections::space_elections(
+        Arc::downgrade(cluster),
+        raft.clone(),
+        log_of_group.clone(),
+        campaign.clone(),
+        timeout,
+        of,
+    ));
     // A group that stops on this node (a storage error) takes part in nothing
     // more until the server restarts: said, not left silent (robustness D1).
     let watched = raft.clone();
