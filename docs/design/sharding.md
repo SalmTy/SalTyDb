@@ -446,7 +446,8 @@ node left on another release stays out of the cluster until it runs the same one
   behind could have the new node's vote and lead without what the others had committed;
   `AddNode` is refused (`503`) where one has not. A member that cannot be reached for two
   seconds is passed over.
-  A change is recorded in the catalog first and made in each group after. One that failed
+  A change is recorded in the catalog of every database first, one that a catalog has yet to get
+  from the change before it included, and made in each group after. One that failed
   halfway is finished by asking for it again, and by the next `AddNode`, which brings every
   group to what the catalog records before it begins. The catalog takes a membership only as a
   step from the one it has (a node added above every number there, or one removed; no number

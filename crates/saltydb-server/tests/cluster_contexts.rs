@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 const E: &str = "east";
 const W: &str = "west";
-const IDS: [&str; 2] = ["a", "b"];
+const IDS: [&str; 3] = ["a", "b", "c"];
 const ADMIN_PASSWORD: &str = "admin-pw";
 
 /// The clusters of this binary take turns: side by side they starve each
@@ -91,11 +91,15 @@ fn retry<T>(what: &str, mut f: impl FnMut() -> Result<T, String>) -> T {
 
 impl Cluster {
     fn start(secured: bool) -> Cluster {
+        Cluster::of(2, secured)
+    }
+
+    fn of(nodes: usize, secured: bool) -> Cluster {
         let turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
-        let peers: Vec<u16> = IDS.iter().map(|_| free_port()).collect();
-        let nodes = (0..IDS.len())
+        let peers: Vec<u16> = (0..nodes).map(|_| free_port()).collect();
+        let nodes = (0..nodes)
             .map(|me| {
                 let registry = Arc::new(Registry::open(&config(me, dir.path(), &peers, secured)).unwrap());
                 retry("the cluster node", || registry.start_cluster().map_err(|e| e.to_string()));
@@ -299,6 +303,40 @@ fn grid(from: &str) -> String {
 
 fn nums(v: &[i64]) -> Vec<Value> {
     v.iter().map(|v| json!(v)).collect()
+}
+
+/// A change of the cluster's nodes that was recorded in one database's
+/// catalog and not in the other's (the node asked died, or the other's had no
+/// leader) does not keep the next one from being made. (The second database
+/// was two steps behind the change then, and refused it for good: no node
+/// could be added or removed any more.)
+#[test]
+fn a_node_is_removed_after_a_change_that_one_database_has_only() {
+    let cl = Cluster::of(3, false);
+    let a = cl.n(0);
+    let db = |name: &str| a.registry.get(name).unwrap().clone();
+    let record = |name: &str, m: &saltydb_core::config::ClusterMembership| {
+        retry("the change", || {
+            db(name)
+                .execute(vec![saltydb_core::Op::SetClusterMembership { membership: m.clone() }])
+                .map_err(|e| e.to_string())
+        });
+    };
+    let m = a.registry.cluster().unwrap().membership();
+    for name in [E, W] {
+        record(name, &m);
+    }
+    let mut without_c = m.clone();
+    without_c.nodes.retain(|n| n.name != "c");
+    without_c.shards.iter_mut().filter(|on| **on == [3]).for_each(|on| *on = vec![1]);
+    record(E, &without_c);
+    let (s, body) = a.call(E, "POST", "saltydb.RemoveNode", json!({ "Id": "b" }));
+    assert_eq!(s, 204, "{body}");
+    for name in [E, W] {
+        let left = db(name).model().cluster.clone().unwrap();
+        assert_eq!(left.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["a"], "{name}");
+        a.ok(name, "POST", "Dimensions", dimension("After", &["x"]));
+    }
 }
 
 /// West's cubes, asked at east on each node, by a query the node runs

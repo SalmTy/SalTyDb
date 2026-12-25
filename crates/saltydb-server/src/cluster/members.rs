@@ -171,7 +171,10 @@ impl Cluster {
                     }
                 }
             }
-            match self.record(&left) {
+            // (Every database's catalog has the one this one follows first: a
+            // change recorded in the first only made this one two steps for
+            // the second, which refused it for good.)
+            match self.level(&m).and_then(|_| self.record(&left)) {
                 Ok(_) => {
                     let settled = self.change_groups(&left)?;
                     self.left(id, name, &left, &settled);
@@ -299,11 +302,17 @@ impl Cluster {
         Ok(changed)
     }
 
+    /// Brings the catalogs a change did not reach to the recorded membership
+    /// `m`: whether one had another. (None has one where the
+    /// configuration's is still what counts.)
+    fn level(&self, m: &ClusterMembership) -> Result<bool> {
+        Ok(self.databases()?.iter().any(|db| db.model().cluster.is_some()) && self.record(m)?)
+    }
+
     /// Finishes a change to the membership `m` that was left halfway, if
     /// there is one: every catalog has it and every group its members.
     pub(super) fn settle(&self, m: &ClusterMembership) -> Result<Settled> {
-        // (None has one where the configuration's is still what counts.)
-        let recorded = self.databases()?.iter().any(|db| db.model().cluster.is_some()) && self.record(m)?;
+        let recorded = self.level(m)?;
         let mut settled = self.change_groups(m)?;
         settled.changed |= recorded;
         Ok(settled)
