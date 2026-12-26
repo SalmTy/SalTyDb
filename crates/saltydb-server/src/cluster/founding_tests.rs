@@ -15,12 +15,37 @@ pub(super) struct Nodes {
     pub(super) dir: tempfile::TempDir,
     pub(super) ports: HashMap<&'static str, u16>,
     pub(super) replicas: u32,
+    _turn: Turn,
+}
+
+/// The clusters of these tests that run at once: more of them, each of three
+/// to five nodes, starve each other's elections on a machine of a few cores.
+const AT_ONCE: usize = 3;
+static RUNNING: (Mutex<usize>, parking_lot::Condvar) = (Mutex::new(0), parking_lot::Condvar::new());
+
+struct Turn;
+
+impl Turn {
+    fn wait() -> Turn {
+        let mut running = RUNNING.0.lock();
+        RUNNING.1.wait_while(&mut running, |n| *n >= AT_ONCE);
+        *running += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *RUNNING.0.lock() -= 1;
+        RUNNING.1.notify_one();
+    }
 }
 
 impl Nodes {
     pub(super) fn new(names: &[&'static str], replicas: u32) -> Nodes {
+        let _turn = Turn::wait();
         let ports = names.iter().map(|n| (*n, free_port())).collect();
-        Nodes { dir: tempfile::tempdir().unwrap(), ports, replicas }
+        Nodes { dir: tempfile::tempdir().unwrap(), ports, replicas, _turn }
     }
 
     pub(super) fn folder(&self, me: &str, db: &str) -> PathBuf {
