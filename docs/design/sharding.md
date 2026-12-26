@@ -229,7 +229,10 @@ cubes that exceed one machine.
   rest of the lease.)
   A node that does not answer within 2 s, or that the new leader could not reach a moment
   before, is not waited for: what its transactions own lapses then, as it does when such a node
-  is cut off from the leader for longer than a lease.
+  is cut off from the leader for longer than a lease. Where a connection has to be opened first,
+  that takes up to 1 s to a node that is gone, and 3 s to one that is silent (it takes the
+  connection and says nothing): the first write or cube taken through a new leader waits so
+  long beyond the election, once.
 
 ## Consensus and failover
 
