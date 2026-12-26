@@ -237,6 +237,8 @@ pub struct Services {
     pub cluster: Option<Arc<crate::cluster::Cluster>>,
     /// Who the request runs as.
     pub identity: crate::auth::Identity,
+    /// What the request signed in with.
+    pub means: crate::auth::Means,
     /// Which user of that name asks, as the database had them when the
     /// request came (see `server::principal_of`).
     pub principal: Option<ElementId>,

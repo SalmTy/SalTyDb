@@ -7,11 +7,7 @@ use crate::auth::Acting;
 
 /// The administrator who acts as the request's user, if somebody does.
 pub(crate) fn acting(svc: &Services) -> Option<Acting> {
-    means(svc)?.acting
-}
-
-fn means(svc: &Services) -> Option<crate::auth::Means> {
-    svc.sessions.as_ref()?.means_of(svc.session.as_deref()?)
+    svc.means.acting.clone()
 }
 
 /// Whether an operation gives a way to sign in as a user, or says who a
@@ -35,7 +31,6 @@ fn is_the_users_own(op: &Op) -> bool {
 /// [`is_the_users_own`], unless they manage security themselves: a data
 /// administrator had the password or a token of any user, which outlasted
 /// its own rights.
-/// (Who acts is asked of the session only for such an operation.)
 pub(crate) fn check_acting(
     model: &Model,
     acting: impl FnOnce() -> Option<Acting>,
@@ -55,12 +50,14 @@ pub(crate) fn check_acting(
 
 /// Whether a change of a user's credentials may be made, asked before
 /// anything that looks at a password: by the rights, then by a recent
-/// sign-in.
+/// sign-in, with a token that is still there (a session goes on once the
+/// token it was opened by is revoked, and is left no way in for later).
 pub(super) fn may_change(db: &dyn Backend, svc: &Services, model: &Model, change: &Op) -> R<()> {
     let change = std::slice::from_ref(change);
     check_ops(model, &principal(), change)?;
     check_acting(model, || acting(svc), change)?;
-    if needs_fresh_sign_in(&change[0]) && !signed_in_lately(db, svc) {
+    let fresh = !needs_fresh_sign_in(&change[0]) || signed_in_lately(db, svc);
+    if !fresh || !svc.means.holds(model, &svc.identity.user) {
         return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
     }
     Ok(())
@@ -98,21 +95,5 @@ pub(super) fn ask_current(
     match right {
         true => Ok(()),
         false => Err(Reply::error(403, "278", format!("Give your current password ('CurrentPassword') to {what}."))),
-    }
-}
-
-/// When a token made by the request ends at the latest, where it signed in
-/// with an application token that ends: a token cannot make itself last by
-/// making another.
-pub(super) fn latest_end(db: &dyn Backend, svc: &Services) -> R<Option<u64>> {
-    let secured =
-        db.settings_of().is_some_and(|d| crate::config::security(d).mode != crate::config::SecurityMode::None);
-    if !secured {
-        return Ok(None);
-    }
-    match means(svc) {
-        Some(means) => Ok(means.token_ends),
-        // (Its session closed meanwhile: what it signed in with is not known.)
-        None => Err(Error::sign_in_again("A change to users, groups, security or tokens").into()),
     }
 }

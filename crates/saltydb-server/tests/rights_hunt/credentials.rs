@@ -168,6 +168,51 @@ fn a_data_administrator_acting_as_a_user_leaves_no_way_in_as_them() {
     }
 }
 
+/// The requests of a `$batch` that signs its session out first, one after
+/// another: what the others are answered.
+#[track_caller]
+fn signed_out_first(s: &Server, who: &str, user: &str, requests: &[(&str, &str, Value)]) -> Vec<(u16, Value)> {
+    let close = act("ActiveSession", "Close");
+    let all = std::iter::once(("POST", &*close, json!({}))).chain(requests.iter().cloned());
+    let of = |(i, (method, url, body)): (usize, (&str, &str, Value))| {
+        json!({ "id": i.to_string(), "method": method, "url": url, "headers": { "Content-Type": "application/json" },
+            "body": body })
+    };
+    let all: Vec<Value> = all.enumerate().map(of).collect();
+    let r = s.acting(who, user, "POST", "$batch", json!({ "requests": all }));
+    let one = |r: &Value| (r["status"].as_u64().unwrap() as u16, r["body"].clone());
+    let mut answers: Vec<_> = r.ok().body["responses"].as_array().unwrap().iter().map(one).collect();
+    assert_eq!(answers.remove(0).0, 204, "{}", r.text);
+    answers
+}
+
+#[test]
+fn who_acts_as_a_user_is_known_once_the_session_is_closed() {
+    let s = needing_current(2);
+    s.user("da", &["DataAdmin"]);
+    s.attribute("}Clients", "Desk", "String");
+    s.rights("}CubeSecurity", "G1", "}ElementAttributes_}Clients:WRITE C:WRITE");
+    let password = |given: &str| ("PATCH", "ActiveUser", json!({ "Password": "taken", "CurrentPassword": given }));
+    let desk = act(&at_cube("}ElementAttributes_}Clients"), "Update");
+    let desk = ("POST", &*desk, json!({ "Cells": [{ "Tuple": ["u1", "Desk"] }], "Value": "theirs" }));
+    let token = ("POST", MAKE, json!({ "Name": "t", "CurrentPassword": "pw" }));
+    for (status, body) in signed_out_first(&s, "da", "u1", &[password("pw"), token.clone(), desk]) {
+        assert_eq!(status, 400, "{body}");
+        assert!(["63", "285"].contains(&body["error"]["code"].as_str().unwrap()), "{body}");
+    }
+    // An administrator's wrong guesses count towards nobody's account.
+    for (status, body) in signed_out_first(&s, ADMIN, "u1", &[password("x"), password("x"), password("x")]) {
+        assert_eq!((status, &body["error"]["code"]), (403, &json!("278")), "{body}");
+    }
+    assert_eq!(enabled(&s, "u1"), true);
+    assert_eq!((s.sign_in("u1", "pw").status, s.sign_in("u1", "taken").status), (200, 401));
+    assert_eq!(s.get(ADMIN, "Users('u1')/saltydb.ApiTokens").body["value"], json!([]));
+    // Nobody acting, the user sets it so.
+    let answers = signed_out_first(&s, "u1", "", &[token, password("pw")]);
+    assert_eq!(answers.iter().map(|a| a.0).collect::<Vec<_>>(), [201, 200], "{answers:?}");
+    s.sign_in("u1", "taken").ok();
+}
+
 #[test]
 fn who_manages_security_sets_a_password_and_a_token_acting_as_the_user() {
     // They set both without acting, too.
@@ -210,6 +255,35 @@ fn a_users_tokens_outlive_a_change_of_their_password_until_revoked() {
     let id = list.body["value"].as_array().unwrap().iter().find(|t| t["Name"] == "revoked").unwrap()["ID"].clone();
     s.admin("POST", "Users('u1')/saltydb.RevokeApiToken", json!({ "ID": id }));
     assert!(signs_in(&s, &kept) && !signs_in(&s, &revoked));
+}
+
+#[test]
+fn a_session_of_a_revoked_token_leaves_no_way_in() {
+    let s = started();
+    let (first, _) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "first" })));
+    let cookie = cookie_of(&bearer(&s, &first, "GET", "ActiveUser", Value::Null));
+    made(&s.with(&cookie, "POST", MAKE, json!({ "Name": "while it is there" })));
+    let (admins, _) = made(&s.by(ADMIN, "POST", MAKE, json!({ "Name": "first" })));
+    let headers = [("Authorization", &*format!("Bearer {admins}")), (saltydb_server::compat::IMPERSONATE_HEADER, "u1")];
+    let acting = cookie_of(&s.plain("db", &headers, "GET", "ActiveUser", b""));
+    made(&s.with(&acting, "POST", MAKE, json!({ "Name": "while that is there" })));
+    let revoke = |user: &str| {
+        let list = s.get(ADMIN, &format!("Users('{user}')/saltydb.ApiTokens"));
+        let first = list.body["value"].as_array().unwrap().iter().find(|t| t["Name"] == "first").unwrap()["ID"].clone();
+        s.admin("POST", &format!("Users('{user}')/saltydb.RevokeApiToken"), json!({ "ID": first }));
+    };
+    revoke("u1");
+    revoke(ADMIN);
+    for cookie in [&cookie, &acting] {
+        for (method, path, body) in
+            [("POST", MAKE, json!({ "Name": "after" })), ("PATCH", "ActiveUser", json!({ "Password": "taken" }))]
+        {
+            assert_eq!(s.with(cookie, method, path, body).status, 401, "{path}");
+        }
+    }
+    assert_eq!((s.sign_in("u1", "pw").status, s.sign_in("u1", "taken").status), (200, 401));
+    // By the password there is one.
+    made(&s.by("u1", "POST", MAKE, json!({ "Name": "after" })));
 }
 
 // ----- a wrong current password is a wrong sign-in -----

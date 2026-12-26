@@ -36,7 +36,8 @@ pub(super) fn create_api_token(
         ),
     };
     let (secret, mut record) = crate::auth::new_api_token(&token_name, days);
-    if let Some(latest) = credentials::latest_end(&*db, call.svc)? {
+    // (A token cannot make itself last by making another.)
+    if let Some(latest) = call.svc.means.token_ends {
         record.expires_ms = Some(record.expires_ms.map_or(latest, |ends| ends.min(latest)));
     }
     let make = Op::CreateApiToken { user: u.name.clone(), token: record.clone() };

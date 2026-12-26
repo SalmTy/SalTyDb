@@ -38,8 +38,22 @@ pub struct Identity {
 pub struct Means {
     /// The administrator who acts as the user (the impersonation header).
     pub acting: Option<Acting>,
-    /// When the application token ends (milliseconds since the Unix epoch).
+    /// The hash of the application token they signed in with.
+    token: Option<String>,
+    /// When that token ends (milliseconds since the Unix epoch).
     pub token_ends: Option<u64>,
+}
+
+impl Means {
+    /// Whether what a request of `user` signed in with is still there: an
+    /// application token neither revoked nor past its end since.
+    pub fn holds(&self, model: &saltydb_core::Model, user: &str) -> bool {
+        let Some(hash) = &self.token else { return true };
+        let owner = self.acting.as_ref().map_or(user, |a| &a.by);
+        model
+            .user(owner)
+            .is_some_and(|u| u.tokens.iter().any(|t| t.hash == *hash && t.expires_ms.is_none_or(|end| end > now_ms())))
+    }
 }
 
 /// An administrator who acts as another user.
@@ -535,7 +549,7 @@ impl Sessions {
     }
 
     /// What an open session's user signed in with last.
-    pub fn means_of(&self, token: &str) -> Option<Means> {
+    fn means_of(&self, token: &str) -> Option<Means> {
         let (sid, _) = self.decode(token)?;
         let open = self.open.lock();
         open.map.contains_key(&sid).then(|| open.means.get(&sid).cloned())?
@@ -1080,7 +1094,14 @@ impl Jwks {
 }
 
 pub enum Outcome {
-    Allowed { identity: Identity, new_session: Option<String> },
+    /// (`means`: what the request, or the session of its cookie, signed in
+    /// with, as it was when the request was let in. Asked of the session
+    /// later, nobody acted as the user once it was closed.)
+    Allowed {
+        identity: Identity,
+        means: Means,
+        new_session: Option<String>,
+    },
     Denied(Reply),
 }
 
@@ -1116,12 +1137,13 @@ pub fn authenticate(
 ) -> Outcome {
     let cfg = crate::config::security(db);
     if cfg.mode == SecurityMode::None {
-        return Outcome::Allowed { identity: Identity::system(), new_session: None };
+        return Outcome::Allowed { identity: Identity::system(), means: Means::default(), new_session: None };
     }
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
     if auth.is_empty() {
-        if let Some(identity) = sessions.id_of(headers).and_then(|id| sessions.current(&id, db)) {
-            return Outcome::Allowed { identity, new_session: None };
+        let open = |id: String| Some((sessions.means_of(&id)?, sessions.current(&id, db)?));
+        if let Some((means, identity)) = sessions.id_of(headers).and_then(open) {
+            return Outcome::Allowed { identity, means, new_session: None };
         }
         return Outcome::Denied(unauthorized(cfg.mode));
     }
@@ -1142,6 +1164,7 @@ pub fn authenticate(
         // Application tokens sign in whatever the mode (there is security).
         "bearer" if value.starts_with(API_TOKEN_PREFIX) => {
             stateless = true;
+            means.token = Some(token_hash(value));
             means.token_ends = token_ends(db, value);
             api_token(db, value)
         }
@@ -1207,14 +1230,14 @@ pub fn authenticate(
             };
             let session = new_session.clone().or_else(|| sessions.id_of(headers));
             if let Some(session) = session {
-                sessions.signed_in_by(&session, means);
+                sessions.signed_in_by(&session, means.clone());
             }
             // A sign-in is a new session (a session's later requests, and a
             // token's, are not sign-ins of their own).
             if opened && first_sign_in_lately(db, &identity.user, &from, how) {
                 db.audit_event(&identity.user, "User", &identity.user, format!("Signed in with {how} from {from}"));
             }
-            Outcome::Allowed { identity, new_session }
+            Outcome::Allowed { identity, means, new_session }
         }
         None => {
             // (The name asked for, as given: it may be no user's.)

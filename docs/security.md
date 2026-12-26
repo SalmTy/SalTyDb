@@ -189,7 +189,8 @@ application signs in with it instead of the user's password:
   revoke the tokens too, since whoever had the password may have made one: `GET
   ActiveUser/saltydb.ApiTokens` lists them with their `Created` times (`Users('name')/...` for a
   security administrator), and `RevokeApiToken` takes each by its `ID`. Disabling the user stops
-  all of them at once, until the user is enabled again. The access review
+  all of them at once, until the user is enabled again. A session a token opened makes no token and
+  sets no password once that token is revoked or has ended (`401`). The access review
   (`saltydb.AccessReview`) counts every user's tokens.
 * A token made by a request that signed in with an application token (or by the session it
   opened, or for another user, or acting as one) expires no later than that token, whatever
@@ -230,8 +231,8 @@ Who may act as whom, and the answers (plain text), are as the reference server's
 Three things are not done with the user's rights but with those of who acts, since they outlast
 the acting: setting the user's password, making an application token for them, and writing the
 attributes of `}Clients` and `}Groups` where the user may. A data administrator acting as a user
-is refused them (`400`, code `63`), in the request, in a change set, and in the session it
-opened; the reference server lets it set the password. `ADMIN`, and a data administrator in
+is refused them (`400`, code `63`), in the request, in a change set, in the session it
+opened, and in the rest of a `$batch` that closes that session; the reference server lets it set the password. `ADMIN`, and a data administrator in
 `SecurityAdmin` too, do them, as they may without acting (a data administrator taken out of
 `SecurityAdmin` no more, in an open session either). `SecurityAdmin` and `OperationsAdmin` alone
 act as nobody.
