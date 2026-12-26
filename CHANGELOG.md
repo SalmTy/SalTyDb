@@ -44,6 +44,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rights: the names of a hidden dimension's attributes were listed as the dimension `}ElementAttributes_<dim>`, which no right could be written for: it is hidden with the dimension.
 - Rights: the `Cardinality` of a hierarchy and of a level, the list of levels (and `Levels.Count` and `Levels(n)` in queries) counted elements hidden from the user, and a member under several parents was listed once more for each hidden one. They count what the user may read; nothing of a hidden dimension.
 - Rights: a private or session subset, or a private view, that names an element hidden from its user is refused as one that names no element (`404`), when it is made and when it is changed. It was made without the element, which told a hidden element from none. One whose element was hidden since opens without it, as before.
+- Rights: a value written where the picklist is `dimension:` or `subset:` of a dimension hidden from the user was taken where the dimension has an element of the name and refused where it has none. Every value but an empty one is refused now.
 
 ## 0.9.0-beta.27
 

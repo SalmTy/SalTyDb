@@ -233,8 +233,10 @@ picklist comes from the `}PickList_<cube>` control cube (the cube's dimensions p
 with element `Value`) when it defines one for the cell, otherwise from the `Picklist` attribute of
 the first coordinate element that has one. Definitions: `static:A:B` (the character after
 `static` is the separator), `dimension:Dim`, `subset:Dim:Subset`. A list of a dimension or a
-subset offers the elements the user who asks may read (none of a dimension they may not read; element security applies, to a dynamic
-subset's query too), and a value one may not read is refused as one not in the list. A value
+subset offers the elements the user who asks may read (element security applies, to a dynamic
+subset's query too), and a value one may not read is refused as one not in the list. A list of a
+dimension they may not read offers none and refuses every value, whether or not the dimension has
+an element of the name. A value
 written to such a cell that is not in its list is refused (`tm1.Update`, `tm1.UpdateCells`: `285`
 for text, `243` for a number; through a cellset's `tm1.Update` action `278 ValueNotInPickList`,
 its `PATCH` `243 ValueNotInPickList`); an empty value is taken, and what a process writes is not

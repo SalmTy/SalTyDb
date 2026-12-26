@@ -11,7 +11,8 @@
 //! * `subset:Dim:Subset`: the members of a public subset
 //!
 //! A list naming a dimension or a subset is the elements the user who asks
-//! may read: worked out with the request's element security (a dynamic
+//! may read (none of a dimension hidden from them: it takes no value then,
+//! whether or not the dimension has an element of the name): worked out with the request's element security (a dynamic
 //! subset's query too), as any other list of elements is. A user who may
 //! not read the cube's control cube is shown no picklist of its cells (of
 //! the attribute neither), as on the reference server; a value written is
@@ -71,8 +72,6 @@ pub struct Sources<'a> {
     model: &'a Model,
     /// The asking user's element security.
     filter: &'a dyn MemberFilter,
-    /// The lists are those the user is shown (see `of`).
-    shown: bool,
     /// The control cube, with the element of its last dimension the
     /// definitions are held at.
     control: Option<(&'a Cube, ElementId)>,
@@ -118,7 +117,6 @@ impl<'a> Sources<'a> {
         Some(Sources {
             model,
             filter,
-            shown,
             control,
             dims,
             with_attribute,
@@ -161,7 +159,9 @@ impl<'a> Sources<'a> {
     }
 
     /// Whether a definition lists elements of a dimension the user may not
-    /// read: it offers them none.
+    /// read: it offers them none, and takes no value of theirs. (Held to
+    /// the whole list, a value written was a question whether the dimension
+    /// has the element.)
     fn of_a_hidden_dimension(&self, def: &str) -> bool {
         let lower = def.to_ascii_lowercase();
         let named = match (lower.strip_prefix("dimension:"), lower.strip_prefix("subset:")) {
@@ -178,7 +178,7 @@ impl<'a> Sources<'a> {
             return known.clone();
         }
         // (Outside the lock: a dynamic subset's members are a query.)
-        let made = match self.shown && self.of_a_hidden_dimension(def) {
+        let made = match self.of_a_hidden_dimension(def) {
             true => Some(Arc::new(Vec::new())),
             false => parse(self.model, def, self.filter).map(Arc::new),
         };

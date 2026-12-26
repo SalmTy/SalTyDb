@@ -484,3 +484,70 @@ fn a_private_view_of_a_hidden_element_is_as_one_of_none() {
     s.elements("A", "G1", "b:NONE");
     s.by("u1", "PATCH", "Cubes('C')/PrivateViews('New')", json!({ "SuppressEmptyRows": true })).ok();
 }
+
+// ----- picklists -----
+
+#[test]
+fn a_picklist_of_a_hidden_dimension_takes_no_value() {
+    let s = over_h();
+    s.dim("P", "p1 p2", "");
+    s.cube("L", &["P", "A", "M"]);
+    let subsets = |d: &str| format!("{}/Subsets", hier(d));
+    for (d, e) in [("H", "h1"), ("A", "a")] {
+        s.admin("POST", &subsets(d), json!({ "Name": "some", "Elements@odata.bind": bind(&[(d, e)]) }));
+        s.admin("POST", &subsets(d), json!({ "Name": "every", "Expression": format!("{{[{d}].[{d}].Members}}") }));
+    }
+    s.attribute("P", "Picklist", "String");
+    s.rights("}DimensionSecurity", "G1", "A:READ M:READ P:READ");
+    let write = |p: &str, v: &str| s.write("u1", "L", &[p, "a", "s"], v);
+    let by_attribute = |def: &str| {
+        for d in ["", def] {
+            s.put("}ElementAttributes_P", &["p1", "Picklist"], d);
+        }
+    };
+    let held = |def: &str| {
+        let refused = [write("p1", "h1"), write("p1", "nope")];
+        for r in &refused {
+            r.refused(400, "285");
+            assert_eq!(r.text, refused[0].text, "{def}");
+        }
+        assert_eq!(write("p1", "").status, 204, "{def}");
+        // By a cellset, in a change set, and of many cells at once.
+        let q = "SELECT {[M].[M].[s]} ON 0 FROM [L] WHERE ([P].[P].[p1], [A].[A].[a])";
+        let id = s.cellset("u1", q);
+        for v in ["h1", "nope"] {
+            let one = json!([{ "Ordinal": 0, "Value": v }]);
+            s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), one.clone()).refused(400, "243");
+            let all = json!({ "Updates": one });
+            s.by("u1", "POST", &act(&format!("Cellsets('{id}')"), "UpdateCells"), all).refused(400, "278");
+            let cells = json!({ "Updates": [{ "Tuple": ["p2", "a", "s"], "Value": "x" }, { "Tuple": ["p1", "a", "s"], "Value": v }] });
+            s.by("u1", "POST", &act("Cubes('L')", "UpdateCells"), cells.clone()).refused(400, "285");
+            s.in_change_set("u1", "POST", &act("Cubes('L')", "UpdateCells"), cells).refused(400, "285");
+        }
+        let shown = s.mdx("u1", "$expand=Cells($select=PicklistValues)", q);
+        let shown = &shown.ok().body["Cells"][0]["PicklistValues"];
+        assert!(shown.as_array().is_none_or(Vec::is_empty), "{def}: {shown}");
+    };
+    for def in ["dimension:H", "subset:H:some", "subset:H:every"] {
+        by_attribute(def);
+        held(def);
+        assert_eq!(s.write(ADMIN, "L", &["p1", "a", "s"], "h1").status, 204, "{def}: an administrator's");
+        s.put("L", &["p1", "a", "s"], "");
+    }
+    for def in ["dimension:A", "subset:A:some", "subset:A:every"] {
+        by_attribute(def);
+        assert_eq!(write("p1", "a").status, 204, "{def}");
+        write("p1", "nope").refused(400, "285");
+    }
+    by_attribute("");
+    // From the cube of picklists, stored and by a rule.
+    let lists = "}PickList_L";
+    s.dim("}PickList", "Value:S", "");
+    s.cube(lists, &["P", "A", "M", "}PickList"]);
+    s.put(lists, &["p1", "a", "s", "Value"], "dimension:H");
+    held("the cell's own");
+    s.put(lists, &["p1", "a", "s", "Value"], "");
+    s.rules(lists, "['p1','a','s','Value'] = S: 'subset:H:every';");
+    held("by a rule");
+    assert_eq!(write("p2", "anything").status, 204);
+}
