@@ -237,8 +237,13 @@ impl Cluster {
     /// Asks a node about numbers, whichever it has, over a connection of its
     /// own.
     pub(super) fn ask_unnumbered(&self, node: &MemberNode, msg: &Msg) -> Result<Msg> {
-        let peer = Peer::new(&MemberNode { id: 0, ..node.clone() }, None);
-        let mut s = self.connect(&peer).map_err(unsent)?;
+        self.ask_whoever(&Peer::new(&MemberNode { id: 0, ..node.clone() }, None), msg)
+    }
+
+    /// Asks whichever node is at a peer's address, which has no number, about
+    /// numbers.
+    pub(super) fn ask_whoever(&self, peer: &Peer, msg: &Msg) -> Result<Msg> {
+        let mut s = self.connect(peer).map_err(unsent)?;
         write_msg(&mut s, msg).map_err(unsent)?;
         let until = Instant::now() + NUMBER_WAIT;
         let over = || Instant::now() >= until || self.stop.load(Ordering::Acquire);
@@ -256,8 +261,9 @@ impl Cluster {
         let places = self.places.lock();
         let used = places.values().find(|p| p.used()).map(|p| p.number);
         let without = names.filter(|name| !places.contains_key(name)).collect();
-        let founded = places.iter().filter(|(_, p)| p.used()).map(|(name, _)| name.clone()).collect();
-        Msg::NumberIs(NumberTold { held: self.held(), used, without, founded })
+        let of = |used| places.iter().filter(move |(_, p)| p.used() == used).map(|(name, _)| name.clone()).collect();
+        let node = self.config.node_id.clone();
+        Msg::NumberIs(NumberTold { node, held: self.held(), used, without, founded: of(true), given: of(false) })
     }
 
     /// Takes the number another node gives this one in these databases (see
@@ -372,6 +378,7 @@ impl Cluster {
                     started: BTreeSet::new(),
                     caught_up: false,
                     counted: m.nodes.clone(),
+                    gone: BTreeMap::new(),
                     had: BTreeSet::new(),
                 };
                 place.write(db)?;

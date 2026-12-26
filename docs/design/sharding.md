@@ -436,6 +436,9 @@ the database is empty or half there, and its users are those of an empty one. Th
 kept in `raft/node`, so a node that starts again serves what it has though the others are down.
 No chore runs on a node that does not serve the database. Why it does not is in the node's event
 log, and not in the answer: anyone may ask, and the reason names the other nodes and their addresses.
+A query sent on to the leader of its cube's shard that reads a database which that node does not
+serve yet is answered `503` at once, with the node named, and is not sent again: that lasts for as
+long as the node takes to be added.
 
 To upgrade a cluster, stop every node, install the release on every node, and start them: a
 node left on another release stays out of the cluster until it runs the same one.
@@ -502,7 +505,8 @@ node left on another release stays out of the cluster until it runs the same one
   joins the catalog group, fills
   shards below the replica count and takes replicas over from the fullest nodes until it
   holds about as many as the others; each group change adds it as a learner first and makes
-  it a voter once it has caught up, so quorums hold throughout. `POST /saltydb.RemoveNode
+  it a voter once it has caught up, so quorums hold throughout (a node that runs without a
+  database's folder counts for none: see below). `POST /saltydb.RemoveNode
   {"Id"}`: the shards the node held get another replica first, then it leaves every group
   (a leaving leader is still addressed, and let in by the others, until every group has
   committed the change) and its process can stop. The catalog's group takes the nodes
@@ -514,8 +518,10 @@ node left on another release stays out of the cluster until it runs the same one
   every member of every group has applied members without it, and answers it no more from then
   (but for the members of its groups, by which it shuts its own members down), unless its own
   configuration names it. Which nodes are on their way out, with their numbers and addresses, is
-  kept in `raft/node`: a node started again reaches them and answers them until then, and none
-  that had left before. A node that is refused as a stranger, being neither in the configuration
+  kept in `raft/node`: a node started again reaches them and answers them until then. Those that
+  have left are kept there too, by number and name: a node that was down as it was removed, and
+  comes back after the others were started again, is told the members of its groups by them, and
+  nothing else (a node added after it left does not know it). A node that is refused as a stranger, being neither in the configuration
   nor in the catalog of the one it speaks to, is asked for among the others (`Nodes`), and let in as
   it tries again where one of them knows it: a node on its way out that is unknown to one that
   started meanwhile, and a node added, which may lead the catalog, that is unknown to one that was
@@ -550,6 +556,15 @@ node left on another release stays out of the cluster until it runs the same one
   that are not founded yet are left out. A node that lost the folder of one of its databases (the
   folders of the others say that it had it), or that does not have one another node has, refuses a
   change of the nodes (`503`): that database would go on with the nodes of before.
+  So does every other node, where the change would leave one of that database's groups without a
+  majority that has it, or give the node that lacks it a group to take over: a group goes by its new
+  members as soon as the change is in its leader's log, so it would commit nothing any more, the
+  change included, and take no other. Every other node is asked first for its number and its
+  databases (`Number`), and one that does not answer for its number whether it runs without it.
+  Nothing is recorded then, and the answer names the node, the database and what to do: remove that
+  node first, which is never refused for its sake. Of three nodes one of which lacks a database, no
+  other can be removed; a fourth can be added. A node that does not answer at all counts as one that
+  is down and comes back.
   A membership says which cluster it is and
   the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
   takes a membership of its own cluster with a higher counter only, and no number goes from one

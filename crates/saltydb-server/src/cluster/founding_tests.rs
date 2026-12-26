@@ -304,10 +304,12 @@ fn takes_its_number_and_dies(nodes: &Nodes, me: &str, list: &[&str]) {
                 let _ = write_msg(
                     &mut s,
                     &Msg::NumberIs(NumberTold {
+                        node: "x".into(),
                         held: NO_NUMBER,
                         used: None,
                         without: Vec::new(),
                         founded: Vec::new(),
+                        given: Vec::new(),
                     }),
                 );
             }
@@ -1005,8 +1007,11 @@ fn a_database_not_served_yet_is_not_read_through_another() {
         assert_eq!(status, 503, "{text}");
         assert!(text.contains("The database 'Q' is not served by this node yet"), "{text}");
     }
-    let e = sent_on(tuple).expect_err("read on the node that leads the cube").to_string();
-    assert!(e.contains("The database 'Q' is not served by this node yet"), "{e}");
+    let answer = sent_on(tuple);
+    assert!(
+        matches!(&answer, Ok(Msg::NotServed(why)) if why.contains("'Q' is not served yet by node a, which leads")),
+        "{answer:?}"
+    );
     c.groups.write().insert(key, group);
     for mdx in [from, tuple] {
         let (status, text) = ask(mdx);
@@ -1014,4 +1019,58 @@ fn a_database_not_served_yet_is_not_read_through_another() {
     }
     assert!(matches!(sent_on(tuple), Ok(Msg::Cellset(_))));
     node.shutdown();
+}
+
+/// A query sent on to the node that leads its cube, which does not serve
+/// another database the query reads, is refused at once, and the answer names
+/// that node. (It was taken for a node that did not answer: sent again for
+/// 10 s, and the answer said that the node asked did not serve the database,
+/// which it did.)
+#[test]
+fn a_query_sent_on_is_not_repeated_for_a_database_not_served_there() {
+    use crate::testkit::{http, serve};
+    let nodes = Nodes::new(&["a", "b"], 1);
+    let [a, b] = ["a", "b"].map(|me| serve(&nodes.listing(me, &["a", "b"], "a", &["P", "Q"])));
+    [&b, &a].iter().for_each(|n| n.registry.start_cluster().unwrap());
+    let all = [&a.registry, &b.registry];
+    for db in ["P", "Q"] {
+        wait_long("a leader of every group", || led(&all, db), || said(&all));
+        model(&a.registry, db, 4);
+    }
+    let (ca, cb) = (cluster(&a.registry), cluster(&b.registry));
+    let there = |db: &str, on: &Arc<Cluster>| {
+        let model = a.registry.get(db).unwrap().model();
+        let m = ca.membership();
+        let on = |k: &String| m.shards[model.cube(k).unwrap().shard() as usize] == [on.me()];
+        (0..4).map(|k| format!("K{k}")).find(on).unwrap()
+    };
+    // (The other database's cube is one of node a's.)
+    let (cube, read) = (there("P", cb), there("Q", ca));
+    let mdx = format!(
+        "WITH MEMBER [M].[M].[There] AS [Q].[{read}].([D].[D].[x],[M].[M].[x]) SELECT {{[M].[M].[There]}} ON 0 FROM [P].[{cube}]"
+    );
+    let ask = || {
+        let body = serde_json::json!({ "MDX": mdx }).to_string();
+        let url = format!("{}/ExecuteMDX?$expand=Cells", a.api());
+        let answer = http::send("POST", &url, &[("Content-Type", "application/json")], Some(body.as_bytes())).unwrap();
+        (answer.code(), answer.into_string().unwrap())
+    };
+    // (As on a node whose catalog of Q is still behind.)
+    let key = ("Q".to_string(), None);
+    let group = cb.groups.write().remove(&key).unwrap();
+    cb.places.lock().get_mut("Q").unwrap().caught_up = false;
+    let began = Instant::now();
+    let (status, text) = ask();
+    assert!(began.elapsed() < ROUTE_TIMEOUT, "asked again and again: {text}");
+    assert!(
+        status == 503 && text.contains("The database 'Q' is not served yet by node b, which leads"),
+        "{status} {text}"
+    );
+    cb.groups.write().insert(key, group);
+    let answered = || {
+        let (status, text) = ask();
+        status == 201 && text.contains("\"Value\":7")
+    };
+    wait_long("the query answered once the database is served there", answered, || format!("{:?}", ask()));
+    [&b, &a].iter().for_each(|n| n.registry.shutdown());
 }

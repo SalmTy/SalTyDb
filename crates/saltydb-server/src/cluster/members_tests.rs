@@ -344,3 +344,42 @@ fn a_member_placed_here_again_that_reads_of_its_removal_is_not_shut_down() {
     wait_for(|| raft().is_none());
     drop(registry);
 }
+
+/// Which changes of the nodes are kept from being made by nodes that run
+/// without a database: those that would leave a group with no majority that
+/// has it, or give one of them a group it never catches up with. None that
+/// takes such a node out.
+#[test]
+fn a_change_is_kept_by_a_node_without_the_database_only_where_a_group_needs_it() {
+    use super::members::{kept_by, without_node};
+    let of = |nodes: u64, shards: &[&[u64]]| ClusterMembership {
+        cluster: 1,
+        next: nodes + 1,
+        nodes: (1..=nodes).map(|id| MemberNode { id, name: format!("n{id}"), address: String::new() }).collect(),
+        shards: shards.iter().map(|s| s.to_vec()).collect(),
+    };
+    let three = of(3, &[&[1, 2, 3]]);
+    assert_eq!(kept_by(&[], &three, &without_node(&three, 3)), None);
+    assert_eq!(kept_by(&[1], &three, &without_node(&three, 3)), Some((1, None)));
+    assert_eq!(kept_by(&[1], &three, &without_node(&three, 1)), None);
+    assert_eq!(kept_by(&[1], &three, &three), None, "two of three have it");
+    assert_eq!(kept_by(&[1, 2], &three, &three), Some((1, None)));
+    // The catalog keeps its majority, and a shard does not.
+    let four = of(4, &[&[2, 3, 4], &[1, 4], &[1, 2]]);
+    assert_eq!(kept_by(&[1], &four, &four), Some((1, Some(1))));
+    let four = of(4, &[&[2, 3, 4]]);
+    assert_eq!(kept_by(&[1], &four, &four), None);
+    // (Node 1 is the one to take the copy of node 4 over.)
+    assert_eq!(kept_by(&[1], &four, &without_node(&four, 4)), Some((1, Some(0))));
+    // Two of five lack it: either is taken out, and none of the others.
+    let five = of(5, &[&[1, 2, 3, 4, 5]]);
+    for (id, kept) in [(1, None), (2, None), (3, Some((1, None))), (5, Some((1, None)))] {
+        assert_eq!(kept_by(&[1, 2], &five, &without_node(&five, id)), kept, "without {id}");
+    }
+    // (Each is to take a copy of the other's over: were both kept in for it,
+    // neither could ever be taken out.)
+    let five = of(5, &[&[1, 3, 4], &[2, 3, 4]]);
+    for id in [1, 2] {
+        assert_eq!(kept_by(&[1, 2], &five, &without_node(&five, id)), None, "without {id}");
+    }
+}

@@ -19,6 +19,8 @@ pub(super) const NO_NUMBER: Numbered = Numbered { cluster: 0, number: 0 };
 /// What a node says of its number (see `Msg::Number`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct NumberTold {
+    /// The node's name.
+    pub(super) node: String,
     /// The number it has (`NO_NUMBER`: none).
     pub(super) held: Numbered,
     /// That number, where it is the node's for good (see `Place::used`).
@@ -27,6 +29,9 @@ pub(super) struct NumberTold {
     pub(super) without: Vec<String>,
     /// Those the cluster is founded in there.
     pub(super) founded: Vec<String>,
+    /// Those that have the number, and no group ran in yet: the first message
+    /// for it starts them.
+    pub(super) given: Vec<String>,
 }
 
 /// The file of a database's folder `raft` that says which node it is of.
@@ -54,6 +59,9 @@ pub(crate) struct Place {
     /// The nodes the groups may count, as this node last knew: the
     /// cluster's, and those on their way out of it (see `Cluster::leaving`).
     pub(super) counted: Vec<MemberNode>,
+    /// Those that have left every group, by number: they are told the members
+    /// of their groups still, and nothing else (see `Cluster::is_for_us`).
+    pub(super) gone: BTreeMap<NodeId, String>,
     /// The databases of the node that are founded, this one among them, in
     /// lower case: what the others' folders say of one whose own is gone
     /// (see `Cluster::has_lost`).
@@ -198,6 +206,10 @@ impl Cluster {
         let Some(registry) = self.serving() else { return };
         let mut places = self.places.lock();
         let counted: Vec<MemberNode> = self.membership().nodes.into_iter().chain(self.leaving()).collect();
+        let gone: BTreeMap<NodeId, String> = {
+            let gone = self.gone.read().clone();
+            gone.into_iter().filter_map(|id| Some((id, self.node_name(id)?))).collect()
+        };
         let lower = |db: &Arc<Database>| db.name().to_ascii_lowercase();
         let configured: BTreeSet<String> = registry.databases().map(lower).collect();
         let used = || places.iter().filter(|(_, p)| p.used());
@@ -205,11 +217,12 @@ impl Cluster {
         had.extend(used().flat_map(|(_, p)| p.had.intersection(&configured).cloned()));
         for db in registry.databases() {
             let Some(place) = places.get_mut(db.name()).filter(|p| p.used()) else { continue };
-            if (&place.had, &place.counted) == (&had, &counted) {
+            if (&place.had, &place.counted, &place.gone) == (&had, &counted, &gone) {
                 continue;
             }
             place.had.clone_from(&had);
             place.counted.clone_from(&counted);
+            place.gone.clone_from(&gone);
             if let Err(e) = place.write(db) {
                 tracing::warn!(database = db.name(), error = %e, "the folder does not keep the cluster's nodes and the node's databases of now");
             }

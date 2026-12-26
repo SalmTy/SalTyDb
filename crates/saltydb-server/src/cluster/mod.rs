@@ -18,7 +18,7 @@
 //! * `ReadCells`, `ExecuteMdx`: served by the leader of the shard (MDX
 //!   pushdown: the cellset is materialized next to the cells).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -238,6 +238,9 @@ enum Msg {
     },
     // (Boxed: a result is far larger than any other message.)
     Cellset(Box<WireCellset>),
+    /// The query reads another database, which the node asked does not serve
+    /// yet: what the user is told.
+    NotServed(String),
     Error(Error),
     /// How far the catalog of the node asked has got (its leader, as the
     /// node asking knows it).
@@ -767,7 +770,9 @@ impl Cluster {
     pub(crate) fn open(config: ClusterConfig, mut places: HashMap<String, Place>) -> Arc<Cluster> {
         let held = keep_one(&mut places);
         let known = places.values().map(|p| &p.membership).max_by_key(|m| m.next).cloned();
-        let counted: Vec<MemberNode> = places.values().flat_map(|p| p.counted.clone()).collect();
+        let gone: BTreeMap<NodeId, String> = places.values().flat_map(|p| p.gone.clone()).collect();
+        let counted: Vec<MemberNode> =
+            places.values().flat_map(|p| p.counted.clone()).filter(|n| !gone.contains_key(&n.id)).collect();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("saltydb-raft")
@@ -822,6 +827,8 @@ impl Cluster {
         });
         if let Some(m) = known {
             cluster.take_up(held, &m, &counted);
+            cluster.gone.write().extend(gone.keys());
+            cluster.names.write().extend(gone);
         }
         cluster
     }
@@ -1878,9 +1885,12 @@ impl Cluster {
             catalog,
         };
         let wire = self.route(db, Some(shard), true, &msg(), msg, |m| match m {
-            Msg::Cellset(w) => Some(*w),
+            Msg::Cellset(w) => Some(Ok(*w)),
+            // (Not asked again: that may last for as long as a node takes to
+            // be added.)
+            Msg::NotServed(why) => Some(Err(io_err(why))),
             _ => None,
-        })?;
+        })??;
         self.saw_positions(db, &wire.positions);
         wire.into_result(model)
     }

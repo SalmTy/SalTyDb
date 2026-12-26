@@ -71,6 +71,64 @@ pub(super) fn raised(m: &ClusterMembership) -> ClusterMembership {
     ClusterMembership { next: m.next + 1, ..m.clone() }
 }
 
+/// Of nodes that lack a database, one for which the change from `m` to
+/// `new` cannot be made in it, with the group that keeps it from that: a
+/// majority of the group's members would lack the database, or such a node is
+/// to take the group over and never catches up. (None where one of them is
+/// removed: every group has at least as many members with the database after
+/// as before, and nothing but that mends it.)
+pub(super) fn kept_by(lacking: &[NodeId], m: &ClusterMembership, new: &ClusterMembership) -> Option<(NodeId, Group)> {
+    if lacking.iter().any(|id| m.node(*id).is_some() && new.node(*id).is_none()) {
+        return None;
+    }
+    let catalog: Vec<NodeId> = new.nodes.iter().map(|n| n.id).collect();
+    let shards = new.shards.iter().enumerate().map(|(s, on)| (Some(s as u32), on));
+    std::iter::once((None, &catalog)).chain(shards).find_map(|(group, on)| {
+        let without: Vec<NodeId> = on.iter().copied().filter(|id| lacking.contains(id)).collect();
+        let had = |id: &NodeId| group.is_none_or(|s| m.shards.get(s as usize).is_some_and(|on| on.contains(id)));
+        let short = (on.len() - without.len()) * 2 <= on.len();
+        let kept = if short { without.first() } else { without.iter().find(|id| !had(id)) };
+        kept.map(|id| (*id, group))
+    })
+}
+
+/// What another member of the cluster says as it is asked for its databases
+/// (see `Cluster::ask_members`).
+pub(super) enum Says {
+    /// Nothing: it may be down, and have all of them.
+    Nothing,
+    Has(NumberTold),
+    /// It runs, and does not let this node in.
+    Refuses(String),
+}
+
+/// The other nodes of a membership, and what each says.
+type MembersSay = Vec<(MemberNode, Says)>;
+
+impl Says {
+    /// Why node `n` of cluster `cluster`, which says this, has no place for a
+    /// database's groups, if it has none, and what is to be done.
+    fn lacks(&self, n: &MemberNode, cluster: u64, db: &str) -> Option<(String, &'static str)> {
+        const AGAIN: &str = "Remove that node first (RemoveNode), empty all its data folders, start it and add it again (AddNode). Where that is refused for another node, add one more node before";
+        let (node, has) = (&n.name, |of: &[String]| of.iter().any(|name| name.eq_ignore_ascii_case(db)));
+        match self {
+            Says::Nothing => None,
+            Says::Refuses(why) => Some((why.clone(), "Send the request again in a moment, or to another node")),
+            Says::Has(told) if told.held != (Numbered { cluster, number: n.id }) => {
+                Some((format!("node {node} runs without the data folders it is number {} of the cluster by, that of database '{db}' among them", n.id), AGAIN))
+            }
+            Says::Has(told) if has(&told.founded) || has(&told.given) => None,
+            Says::Has(told) if has(&told.without) => {
+                Some((format!("node {node} has lost the data folder of database '{db}'"), AGAIN))
+            }
+            Says::Has(_) => Some((
+                format!("node {node} runs without database '{db}'"),
+                "Put the database back into its configuration and start it again, or remove that node first (RemoveNode)",
+            )),
+        }
+    }
+}
+
 /// The recorded membership with the highest counter in these databases'
 /// catalogs, of equals the first database's by name (`None`: no change was
 /// ever recorded).
@@ -163,10 +221,11 @@ impl Cluster {
         let _one = self.reshaping.lock();
         loop {
             let m = self.recorded()?;
-            self.refuse_in_part(&m)?;
+            let says = self.ask_members(&m);
+            self.refuse_in_part(&m, &says)?;
             let done = match m.nodes.iter().find(|n| n.name == name) {
-                Some(there) => self.add_member(&m, there, address)?,
-                None => self.add_new(&m, name, address)?,
+                Some(there) => self.add_member(&m, &says, there, address)?,
+                None => self.add_new(&m, &says, name, address)?,
             };
             // (Else changed through another node since it was read: begun
             // again on what it is.)
@@ -185,7 +244,7 @@ impl Cluster {
     /// they had given to a node added, removed and emptied since: a member
     /// that had missed the removal got that number's vote for the second
     /// time, and led without what they had committed.)
-    fn add_new(&self, m: &ClusterMembership, name: &str, address: &str) -> Result<bool> {
+    fn add_new(&self, m: &ClusterMembership, says: &MembersSay, name: &str, address: &str) -> Result<bool> {
         let node = MemberNode { id: m.next, name: name.into(), address: address.into() };
         if node.id > LAST_NUMBER {
             return Err(Error::invalid(format!(
@@ -205,6 +264,7 @@ impl Cluster {
                 "what runs at {address} is number {number} of a cluster already: a folder has one number for good. Stop it, empty all its data folders, start it and add it again"
             )));
         }
+        self.refuse_without_majority(says, m, &with_node(m, node.clone(), &self.config))?;
         self.stand_at(AddStep::Reserve);
         let Some(reserved) = self.reserve(m)? else { return Ok(false) };
         self.stand_at(AddStep::Push);
@@ -221,7 +281,7 @@ impl Cluster {
     /// already, and records its address where it has another: `false` as
     /// `add_new` has it. Never gives it a number: what runs there without the
     /// one it is known by has lost what it voted under that.
-    fn add_member(&self, m: &ClusterMembership, there: &MemberNode, address: &str) -> Result<bool> {
+    fn add_member(&self, m: &ClusterMembership, says: &MembersSay, there: &MemberNode, address: &str) -> Result<bool> {
         let at = MemberNode { address: address.into(), ..there.clone() };
         let told = self.number_at(&at)?;
         let lacks = |db: &Arc<Database>| told.without.iter().any(|w| w.eq_ignore_ascii_case(db.name()));
@@ -232,6 +292,7 @@ impl Cluster {
                 there.name, there.id
             )));
         }
+        self.refuse_without_majority(says, m, m)?;
         let mut m = m.clone();
         if there.address != address {
             m = raised(&m);
@@ -273,8 +334,10 @@ impl Cluster {
         let _one = self.reshaping.lock();
         loop {
             let m = self.recorded()?;
-            self.refuse_in_part(&m)?;
+            let says = self.ask_members(&m);
+            self.refuse_in_part(&m, &says)?;
             let Some(id) = m.id_of(name) else {
+                self.refuse_without_majority(&says, &m, &m)?;
                 let known = self.leaving().iter().any(|n| n.name == name) || self.learn_of(name).is_some();
                 return match self.settle(&m)? && known {
                     true => Ok(()),
@@ -285,6 +348,7 @@ impl Cluster {
                 return Err(Error::invalid("the last node cannot leave"));
             }
             let left = without_node(&m, id);
+            self.refuse_without_majority(&says, &m, &left)?;
             // (Not taken: as in `add_node`.)
             if self.record(&left)?.is_some() {
                 return self.change_groups(&left).map(drop);
@@ -353,19 +417,14 @@ impl Cluster {
     /// database of the cluster's that this one has not: it would go on with
     /// the nodes of before, and nobody be told so. (One that does not answer
     /// may be the one to be removed, and keeps nothing from being changed.)
-    fn refuse_in_part(&self, m: &ClusterMembership) -> Result<()> {
+    fn refuse_in_part(&self, m: &ClusterMembership, says: &MembersSay) -> Result<()> {
         let here = self.databases()?;
-        let has = |name: &String| here.iter().any(|db| db.name().eq_ignore_ascii_case(name));
-        let ask = |n: &MemberNode| match self.call(n.id, &Msg::Number, true, Wait::For(CATALOG_ASK)) {
-            Ok(Msg::NumberIs(told)) => told.founded.into_iter().find(|name| !has(name)),
+        let has = |name: &&String| here.iter().any(|db| db.name().eq_ignore_ascii_case(name));
+        let missing = says.iter().find_map(|(n, says)| match says {
+            Says::Has(told) if told.held.cluster == m.cluster => {
+                Some((n, told.founded.iter().find(|name| !has(name))?))
+            }
             _ => None,
-        };
-        let (me, ask) = (self.me(), &ask);
-        let missing = std::thread::scope(|s| {
-            let others = m.nodes.iter().filter(|n| n.id != me);
-            let asked: Vec<_> = others.map(|n| (n, s.spawn(move || ask(n)))).collect();
-            let told: Vec<_> = asked.into_iter().map(|(n, a)| (n, a.join().ok().flatten())).collect();
-            told.into_iter().find_map(|(n, db)| Some((n, db?)))
         });
         match missing {
             None => Ok(()),
@@ -374,6 +433,64 @@ impl Cluster {
                 self.config.node_id, node.name
             ))),
         }
+    }
+
+    /// Refuses a change of the nodes to `new` that would leave a group of a
+    /// database without a majority that has it, or with a member that never
+    /// catches up, for a node that runs without the database (see
+    /// `kept_by`): that node answers for its number no more. A group goes on
+    /// to its new members as the change is in its leader's log, before anyone
+    /// has it: it committed nothing any more, though all its data was there,
+    /// and no other change of the nodes could be made in it. (One that is only
+    /// down comes back, and keeps nothing from being changed.)
+    fn refuse_without_majority(&self, says: &MembersSay, m: &ClusterMembership, new: &ClusterMembership) -> Result<()> {
+        for db in self.databases()? {
+            let lacking: Vec<_> =
+                says.iter().filter_map(|(n, says)| Some((n.id, says.lacks(n, m.cluster, db.name())?))).collect();
+            let ids: Vec<NodeId> = lacking.iter().map(|(id, _)| *id).collect();
+            let Some((id, group)) = kept_by(&ids, m, new) else { continue };
+            let (why, what) = lacking.into_iter().find(|(n, _)| *n == id).map(|(_, l)| l).unwrap_or_default();
+            return Err(io_err(format!(
+                "the cluster's nodes are not changed: {why}, and {} could not go on with the members it would get. {what}",
+                group_name(db.name(), group)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Asks every other node of a membership, all at once, for its number and
+    /// its databases. One that does not answer for its number is asked once
+    /// more, whatever number it has: a node that runs without its data folders
+    /// is told so from one that is down.
+    pub(super) fn ask_members(&self, m: &ClusterMembership) -> MembersSay {
+        let ask = |n: &MemberNode| -> Says {
+            match self.call(n.id, &Msg::Number, true, Wait::For(CATALOG_ASK)) {
+                Ok(Msg::NumberIs(told)) => return Says::Has(told),
+                Err(Error::Config(why)) => return Says::Refuses(why),
+                _ => {}
+            }
+            let listed = self.config.node(&n.name).map(|l| l.address.clone()).filter(|l| *l != n.address);
+            for address in [Some(n.address.clone()), listed].into_iter().flatten() {
+                let peer = Peer::new(&MemberNode { id: 0, address, ..n.clone() }, None);
+                // (It was waited for a moment ago.)
+                if self.is_down(n.id) {
+                    peer.mark_down();
+                }
+                match self.ask_whoever(&peer, &Msg::Number) {
+                    // (Another node may be there by now.)
+                    Ok(Msg::NumberIs(told)) if told.node == n.name => return Says::Has(told),
+                    Err(Error::Config(why)) => return Says::Refuses(why),
+                    _ => {}
+                }
+            }
+            Says::Nothing
+        };
+        let (me, ask) = (self.me(), &ask);
+        std::thread::scope(|s| {
+            let others = m.nodes.iter().filter(|n| n.id != me);
+            let asked: Vec<_> = others.map(|n| (n.clone(), s.spawn(move || ask(n)))).collect();
+            asked.into_iter().map(|(n, a)| (n, a.join().unwrap_or(Says::Nothing))).collect()
+        })
     }
 
     /// The databases the cluster is founded in, by name: two nodes that
@@ -603,8 +720,7 @@ impl Cluster {
     }
 
     /// A node has left every group: it is answered no more (see `counted`).
-    /// The node's folders keep that too: started again, it does not answer
-    /// that one until every other node has told once more that it is gone.
+    /// The node's folders keep that too, for a start after this one.
     pub(super) fn gone_for_good(&self, id: NodeId) {
         {
             let m = self.membership.read();

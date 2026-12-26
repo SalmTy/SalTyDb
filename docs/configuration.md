@@ -304,7 +304,10 @@ A joining node is started with empty data directories and the existing nodes and
 `Nodes`, then added from any running node. **A node that lost its data folders** is not one of the
 cluster any more, whatever its list says, the `CatalogNode` neither: remove it
 (`saltydb.RemoveNode`), start it with all its data folders empty, and add it again
-(`saltydb.AddNode`). A majority of the nodes must be up for that.
+(`saltydb.AddNode`). A majority of the nodes must be up for that. Do so before any other node is
+removed: while a node runs without one of its data folders, or without a database the others have, a
+change of the nodes that would leave that database without a majority is refused (`503`), and the
+answer names the node and the database.
 
 **A node moves to another address** with all its data folders: stop it, move it, give the new
 address in every node's `Nodes` list, restart the nodes one after another, and ask any node to add
