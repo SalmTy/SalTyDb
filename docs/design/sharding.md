@@ -418,6 +418,9 @@ the database is empty or half there, and its users are those of an empty one. Th
 kept in `raft/node`, so a node that starts again serves what it has though the others are down.
 No chore runs on a node that does not serve the database. Why it does not is in the node's event
 log, and not in the answer: anyone may ask, and the reason names the other nodes and their addresses.
+A query sent on to the leader of its cube's shard that reads a database which that node does not
+serve yet is answered `503` at once, with the node named, and is not sent again: that lasts for as
+long as the node takes to be added.
 
 To upgrade a cluster, stop every node, install the release on every node, and start them: a
 node left on another release stays out of the cluster until it runs the same one.

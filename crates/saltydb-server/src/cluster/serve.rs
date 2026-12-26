@@ -930,11 +930,21 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             // (A query reading another database's cubes reads them here as
             // on the node that sent it.)
             let weak = cluster.registry.get().cloned().unwrap_or_default();
-            let others = Arc::new(crate::mdx::other_databases(
-                &db,
-                identity.clone(),
-                Arc::new(move |name: &str| weak.upgrade().ok_or_else(|| io_err("the node stops"))?.served(name)),
-            ));
+            // (One that is not served here yet is told apart from a node that
+            // does not answer: the query is not to be sent once more.)
+            let unserved = Arc::new(std::sync::OnceLock::new());
+            let (found, me) = (unserved.clone(), cluster.config.node_id.clone());
+            let served = move |name: &str| {
+                let registry = weak.upgrade().ok_or_else(|| io_err("the node stops"))?;
+                registry.served(name).inspect_err(|e| {
+                    if is_transport(e) {
+                        let _ = found.set(format!(
+                            "The database '{name}' is not served yet by node {me}, which leads the shard of the query's cube and answers the query: that node's event log says what it waits for."
+                        ));
+                    }
+                })
+            };
+            let others = Arc::new(crate::mdx::other_databases(&db, identity.clone(), Arc::new(served)));
             let result = match db.executor_for_cube(cube.name()) {
                 Some(ex) => {
                     // (The snapshot here, not on the shard's worker: see
@@ -954,7 +964,11 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
                     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
                     mdx::execute_taken(&model, &query, opts, &filter, Some(&*db), Some(&*others), None)
                 }),
-            }?;
+            };
+            let result = match (result, unserved.get()) {
+                (Err(_), Some(why)) => return Ok(Msg::NotServed(why.clone())),
+                (result, _) => result?,
+            };
             Msg::Cellset(Box::new(WireCellset { positions: db.positions_read(&read), ..result.into() }))
         }
         other => return Err(io_err(format!("unexpected request {}", other.kind()))),
