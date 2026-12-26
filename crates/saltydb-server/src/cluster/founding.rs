@@ -355,6 +355,7 @@ impl Cluster {
                     founds: founds.clone(),
                     started: BTreeSet::new(),
                     caught_up: false,
+                    counted: m.nodes.clone(),
                     had: BTreeSet::new(),
                 };
                 place.write(db)?;
@@ -363,7 +364,7 @@ impl Cluster {
             counted
         };
         if !counted {
-            self.take_up(new, m);
+            self.take_up(new, m, &m.nodes);
         }
         let m = self.membership();
         databases.iter().for_each(|db| self.place_shards(db, &m));

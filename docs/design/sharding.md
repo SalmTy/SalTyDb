@@ -494,7 +494,9 @@ node left on another release stays out of the cluster until it runs the same one
   catalog as a snapshot takes up the membership in it as it does from an entry. Each node watches a node on its way out until
   every member of every group has applied members without it, and answers it no more from then
   (but for the members of its groups, by which it shuts its own members down), unless its own
-  configuration names it. A node that is refused as a stranger, being neither in the configuration
+  configuration names it. Which nodes are on their way out, with their numbers and addresses, is
+  kept in `raft/node`: a node started again reaches them and answers them until then, and none
+  that had left before. A node that is refused as a stranger, being neither in the configuration
   nor in the catalog of the one it speaks to, is asked for among the others (`Nodes`), and let in as
   it tries again where one of them knows it: a node on its way out that is unknown to one that
   started meanwhile, and a node added, which may lead the catalog, that is unknown to one that was

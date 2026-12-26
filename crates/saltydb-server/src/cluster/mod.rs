@@ -636,8 +636,8 @@ pub struct Cluster {
     registry: std::sync::OnceLock<Weak<Registry>>,
     /// This cluster, to start groups from `&self`.
     this: Weak<Cluster>,
-    /// Every node ever in the membership, by id: a node on its way out is
-    /// still addressed until it has left every group.
+    /// The nodes that are or were in the membership, by id: a node on its
+    /// way out is still addressed until it has left every group.
     names: RwLock<HashMap<NodeId, String>>,
     /// Those of `names` no longer in the membership that have left every
     /// group: they are answered no more (see `counted`).
@@ -740,7 +740,7 @@ impl Cluster {
         let cluster = Cluster::open(config, HashMap::new());
         let m = cluster.listed(1);
         let number = m.id_of(&cluster.config.node_id).unwrap();
-        cluster.take_up(Numbered { cluster: 1, number }, &m);
+        cluster.take_up(Numbered { cluster: 1, number }, &m, &m.nodes);
         cluster
     }
 
@@ -751,6 +751,7 @@ impl Cluster {
     pub(crate) fn open(config: ClusterConfig, mut places: HashMap<String, Place>) -> Arc<Cluster> {
         let held = keep_one(&mut places);
         let known = places.values().map(|p| &p.membership).max_by_key(|m| m.next).cloned();
+        let counted: Vec<MemberNode> = places.values().flat_map(|p| p.counted.clone()).collect();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("saltydb-raft")
@@ -798,16 +799,19 @@ impl Cluster {
             waits: Mutex::new(String::new()),
         });
         if let Some(m) = known {
-            cluster.take_up(held, &m);
+            cluster.take_up(held, &m, &counted);
         }
         cluster
     }
 
-    /// This node is `held` of the cluster `m` from now on: what it knew of
-    /// one it was to be founded in before is forgotten.
-    fn take_up(&self, held: Numbered, m: &ClusterMembership) {
-        *self.peers.write() = m.nodes.iter().filter(|n| n.id != held.number).map(|n| (n.id, self.peer_at(n))).collect();
-        *self.names.write() = m.nodes.iter().map(|n| (n.id, n.name.clone())).collect();
+    /// This node is `held` of the cluster `m` from now on, whose groups may
+    /// count the nodes `counted`: what it knew of one it was to be founded in
+    /// before is forgotten.
+    fn take_up(&self, held: Numbered, m: &ClusterMembership, counted: &[MemberNode]) {
+        // (One that left has no address where it was never reached.)
+        let others = counted.iter().filter(|n| n.id != held.number && !n.address.is_empty());
+        *self.peers.write() = others.map(|n| (n.id, self.peer_at(n))).collect();
+        *self.names.write() = counted.iter().map(|n| (n.id, n.name.clone())).collect();
         self.gone.write().clear();
         self.membership.write().clone_from(m);
         *self.held.write() = held;

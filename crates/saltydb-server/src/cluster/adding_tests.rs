@@ -771,3 +771,80 @@ fn a_database_taken_away_and_put_back_is_founded_again() {
     wait_long("it to be served", || closed(&a, "Q").is_none(), || said(&[&a]));
     stopped(a);
 }
+
+/// A removal that stopped once the catalog had it is finished by asking again
+/// though every other node was started again since. The node that leaves was
+/// added after the others were given their numbers and holds the only copy of
+/// a shard: they still know it, reach it and answer it, and the shard's cells
+/// are read. (They knew it from memory only: nobody led the shard, `RemoveNode`
+/// answered 503 through every node, and `AddNode` said to empty the folder with
+/// the only copy.)
+#[test]
+fn a_removal_that_stopped_is_finished_though_the_others_were_started_again() {
+    let nodes = Nodes::new(&["a", "b", "c", "d"], 1);
+    let list = ["a", "b", "c"];
+    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, &list)).collect();
+    wait_led(&running.iter().collect::<Vec<_>>());
+    model(&running[0], "P", 6);
+    let d = nodes.start("d", &["a", "b", "c", "d"]);
+    // (No shard goes to a fourth node where three have one each.)
+    let through = cluster(&running[0]).clone();
+    add(&nodes, &running[0], "d");
+    let id = number(&d);
+    let mut m = raised(&again(|| through.recorded()));
+    m.shards[2] = vec![id];
+    let p = running[0].get("P").unwrap().clone();
+    assert!(again(|| through.propose_nodes(&p, &m)));
+    let on = vec![m.node(id).unwrap().clone()];
+    again(|| through.change_group("P", Some(2), on.clone(), false));
+    let left = without_node(&m, id);
+    assert!(again(|| through.propose_nodes(&p, &left)));
+    let has = |n: &Node| cluster(n).leaving().iter().any(|n| n.id == id);
+    wait_long("the removal on every node", || running.iter().all(has), || said(&running.iter().collect::<Vec<_>>()));
+    drop((p, through));
+    running.into_iter().for_each(stopped);
+
+    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, &list)).collect();
+    let all: Vec<&Node> = running.iter().chain([&d]).collect();
+    assert!(running.iter().all(has), "{}", said(&all));
+    let e = again(|| match cluster(&running[1]).add_node("d", &address(&nodes, "d")) {
+        Err(e) if !is_transport(&e) => Ok(e.to_string()),
+        other => other.map(|()| panic!("added with the folder of number {id}")),
+    });
+    assert!(e.contains("finish its removal first (RemoveNode)"), "{e}");
+    again(|| cluster(&running[1]).remove_node("d"));
+    let all: Vec<&Node> = running.iter().collect();
+    wait_led(&all);
+    // Every cube's cells are where its shard is now.
+    let m = cluster(all[0]).membership();
+    assert_ne!(m.shards[2], [id]);
+    for i in 0..6 {
+        let cube = format!("K{i}");
+        let shard = running[0].get("P").unwrap().model().cube(&cube).unwrap().shard();
+        let holder = all.iter().find(|n| m.shards[shard as usize].contains(&number(n))).unwrap();
+        wait_cell(&[holder], &cube, 7.0);
+    }
+    // Once it has left it is forgotten.
+    let gone = || running.iter().all(|n| !has(n) && !cluster(n).counted("d"));
+    wait_long("the node gone", gone, || said(&all));
+    drop(all);
+    running.into_iter().chain([d]).for_each(stopped);
+}
+
+/// A node that has left the cluster is answered no more by one that is
+/// started again, though the others do not run and cannot say so: one of
+/// those the cluster was founded with too. (It was known from the founding
+/// again, and answered until every member of every group had said that it was
+/// gone.)
+#[test]
+fn a_node_that_left_is_not_let_in_by_one_started_again() {
+    let (nodes, running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    remove(&running[0], "c");
+    let seen_off = |n: &Node| cluster(n).leaving().is_empty() && cluster(n).membership().nodes.len() == 2;
+    wait_long("the node gone", || running[..2].iter().all(seen_off), || said(&running.iter().collect::<Vec<_>>()));
+    running.into_iter().for_each(stopped);
+    let b = nodes.start("b", &["a", "b"]);
+    assert_eq!((numbering(&b).len(), number(&b)), (2, 2));
+    assert!(!cluster(&b).counted("c") && cluster(&b).node_name(3).is_none(), "{:?}", cluster(&b).leaving());
+    stopped(b);
+}

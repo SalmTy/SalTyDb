@@ -51,6 +51,9 @@ pub(crate) struct Place {
     /// Whether the catalog here was once as far as its leader's (see
     /// `Cluster::closed`).
     pub(super) caught_up: bool,
+    /// The nodes the groups may count, as this node last knew: the
+    /// cluster's, and those on their way out of it (see `Cluster::leaving`).
+    pub(super) counted: Vec<MemberNode>,
     /// The databases of the node that are founded, this one among them, in
     /// lower case: what the others' folders say of one whose own is gone
     /// (see `Cluster::has_lost`).
@@ -188,21 +191,27 @@ impl Cluster {
         )
     }
 
-    /// Brings what the folders keep of the node's databases up to date. One
-    /// that is configured no more is forgotten.
+    /// Brings what the folders keep of the cluster's nodes and of the node's
+    /// databases up to date. A database that is configured no more is
+    /// forgotten.
     pub(super) fn keep_known(&self) {
         let Some(registry) = self.serving() else { return };
         let mut places = self.places.lock();
+        let counted: Vec<MemberNode> = self.membership().nodes.into_iter().chain(self.leaving()).collect();
         let lower = |db: &Arc<Database>| db.name().to_ascii_lowercase();
         let configured: BTreeSet<String> = registry.databases().map(lower).collect();
         let used = || places.iter().filter(|(_, p)| p.used());
         let mut had: BTreeSet<String> = used().map(|(name, _)| name.to_ascii_lowercase()).collect();
         had.extend(used().flat_map(|(_, p)| p.had.intersection(&configured).cloned()));
         for db in registry.databases() {
-            let Some(place) = places.get_mut(db.name()).filter(|p| p.used() && p.had != had) else { continue };
+            let Some(place) = places.get_mut(db.name()).filter(|p| p.used()) else { continue };
+            if (&place.had, &place.counted) == (&had, &counted) {
+                continue;
+            }
             place.had.clone_from(&had);
+            place.counted.clone_from(&counted);
             if let Err(e) = place.write(db) {
-                tracing::warn!(database = db.name(), error = %e, "the folder does not keep which databases the node has");
+                tracing::warn!(database = db.name(), error = %e, "the folder does not keep the cluster's nodes and the node's databases of now");
             }
         }
     }

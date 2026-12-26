@@ -132,6 +132,7 @@ impl Cluster {
         for (db, group) in gone {
             self.retire_later(&db, group);
         }
+        self.keep_known();
         self.see_off();
     }
 
@@ -186,6 +187,12 @@ impl Cluster {
         // (Asked first: no number is spent on a node that is not there, or
         // has one for good, however often it is tried.)
         if let Some(number) = self.number_at(&node)?.used {
+            // (Emptied now, it may take the only copy of a shard with it.)
+            if self.leaving().iter().any(|n| n.id == number && n.name == name) {
+                return Err(Error::invalid(format!(
+                    "node '{name}' is on its way out of the cluster, and may hold what no other node has: finish its removal first (RemoveNode), then empty all its data folders, start it and add it again"
+                )));
+            }
             return Err(Error::invalid(format!(
                 "what runs at {address} is number {number} of a cluster already: a folder has one number for good. Stop it, empty all its data folders, start it and add it again"
             )));
@@ -555,6 +562,7 @@ impl Cluster {
         if !told.address.is_empty() {
             self.peers.write().entry(told.id).or_insert_with(|| self.peer_at(&told));
         }
+        self.keep_known();
         self.see_off();
         Some(told.id)
     }
@@ -582,12 +590,18 @@ impl Cluster {
     }
 
     /// A node has left every group: it is answered no more (see `counted`).
+    /// The node's folders keep that too: started again, it does not answer
+    /// that one until every other node has told once more that it is gone.
     pub(super) fn gone_for_good(&self, id: NodeId) {
-        let m = self.membership.read();
-        if m.node(id).is_none() {
+        {
+            let m = self.membership.read();
+            if m.node(id).is_some() {
+                return;
+            }
             self.gone.write().insert(id);
             self.peers.write().remove(&id);
         }
+        self.keep_known();
     }
 
     /// Whether every member of every group has applied members without a
