@@ -177,26 +177,42 @@ mod tests {
     /// A lookup begun a second after one that does not answer is taken
     /// when it answers (a node back on its network: its name answers at
     /// once, while the first lookup waits out its servers), and the first
-    /// one's answer, older, is dropped when it comes.
+    /// one's answer, older, is dropped when it comes. (The first answers
+    /// when it is told to, and the second is waited for as long as it takes:
+    /// each runs on a new thread, which on a busy machine begins when it
+    /// can, and one that began after more than the second it was given
+    /// failed the test.)
     #[test]
     fn a_later_lookup_answers_for_one_that_stalls() {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static STALLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        use std::sync::atomic::Ordering::SeqCst;
+        let wait_until = |what: &str, is: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !is() {
+                assert!(began.elapsed() < Duration::from_secs(60), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         fn first_stalls(_: &str) -> io::Result<SocketAddr> {
-            if CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                std::thread::sleep(Duration::from_secs(3));
+            if CALLS.fetch_add(1, SeqCst) == 0 {
+                while STALLS.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 return Err(io::Error::other("Temporary failure in name resolution"));
             }
             Ok(AT.parse().unwrap())
         }
         let r = Resolver::new("node-b:7101", first_stalls);
         assert!(r.resolve(Duration::from_millis(200)).is_err());
+        wait_until("the first lookup did not begin", &|| CALLS.load(SeqCst) == 1);
         std::thread::sleep(ASK_AGAIN_AFTER);
-        let began = Instant::now();
-        assert_eq!(r.resolve(Duration::from_secs(1)).unwrap(), AT.parse().unwrap());
-        assert!(began.elapsed() < Duration::from_millis(900), "waited {:?}", began.elapsed());
+        assert_eq!(r.resolve(Duration::from_secs(60)).unwrap(), AT.parse().unwrap());
         // (The first answers last, and changes nothing.)
-        std::thread::sleep(Duration::from_millis(2500));
-        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(r.state.lock().asking, 1, "the first has answered");
+        STALLS.store(false, SeqCst);
+        wait_until("the first lookup did not end", &|| r.state.lock().asking == 0);
+        assert_eq!(CALLS.load(SeqCst), 2);
         assert!(r.state.lock().failed.is_none(), "the older answer was taken");
         assert_eq!(r.resolve(Duration::ZERO).unwrap(), AT.parse().unwrap());
     }
