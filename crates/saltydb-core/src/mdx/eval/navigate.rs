@@ -264,7 +264,13 @@ impl<'a> Evaluator<'a> {
             // (A meeting of no members has none: see `nowhere`.)
             Some(p) => ctx.get(p).and_then(|m| match m.id {
                 MId::Calc(c) => match &self.calcs[c as usize].meet {
-                    Some(meet) => self.member_for(h, &meet.parts),
+                    Some(meet) => {
+                        // (Hidden from the user, which is not none.)
+                        if meet.parts.is_empty() {
+                            self.met_hidden.set(true);
+                        }
+                        self.member_for(h, &meet.parts)
+                    }
                     None => Some(*m),
                 },
                 MId::Element(_) => Some(*m),
@@ -524,7 +530,8 @@ impl<'a> Evaluator<'a> {
                 let i = *of.entry((prefix.clone(), m.id)).or_insert(next);
                 if i == next {
                     steps.push(Step { value: V::Empty, place: self.natural_place(m) });
-                    if !own {
+                    // (An ancestor hidden from the user has no value.)
+                    if !own && !(self.secured && self.hidden(m)) {
                         let mut tuple = prefix.clone();
                         tuple.push(Mem { via: NO_VIA, ..m });
                         asked.push((i, tuple));

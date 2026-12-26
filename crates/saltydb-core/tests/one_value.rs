@@ -554,7 +554,7 @@ fn a_function_over_a_set_leaves_out_its_own_hidden_cells() {
     let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
     // By hand, of a 1, b 2 (hidden), d 8, where w is one more: what
     // everybody is shown, and the user.
-    let of: [(&str, &str, Option<&str>); 38] = [
+    let of: [(&str, &str, Option<&str>); 41] = [
         ("Sum({s}, {v})", "11", Some("9")),
         ("Aggregate({s}, {v})", "11", Some("9")),
         ("Avg({s}, {v}) * 3", "11", Some("13.5")),
@@ -582,6 +582,12 @@ fn a_function_over_a_set_leaves_out_its_own_hidden_cells() {
         ("Sum({[P].[P].[b],[P].[P].[d]}, Sum({{v},[M].[M].[w]}))", "22", Some("20")),
         ("Sum({s}, Sum({{v},[M].[M].[w]}, ([P].[P].[b])))", "15", None),
         ("([P].[P].[X], [M].[M].[halves])", "3", Some("1")),
+        // The own cell of a member of the set also where a member of
+        // another dimension than the set's is named with it: that of v,
+        // and that of b, each at the other.
+        ("Sum({{v},[M].[M].[w]}, ([P].[P].[b]))", "5", Some("3")),
+        ("([P].[P].[T], {v}) - Sum({{v},[M].[M].[w]}, ([P].[P].[b]))", "10", Some("12")),
+        ("Sum({s}, ([P].[P].CurrentMember, {v}) + 0 * ([P].[P].[T], [M].[M].[w]))", "11", Some("9")),
         // A set made by the value: the axis's.
         ("Count(Filter({s}, {v} < 100))", "3", Some("3")),
         ("Count(Filter({s}, {v} > 1))", "2", Some("1")),
@@ -618,6 +624,23 @@ fn a_function_over_a_set_leaves_out_its_own_hidden_cells() {
                 assert_eq!(number(cell(&user)).as_deref(), own, "{x} (cell by cell: {cell_by_cell})");
             }
         }
+    }
+}
+
+/// Where every member of the set is hidden at the member of another
+/// dimension that is named, nothing is taken off.
+#[test]
+fn a_set_of_which_every_cell_is_hidden_has_no_value() {
+    let db = build();
+    let q = "WITH MEMBER [M].[M].[x] AS ([P].[P].[T],[M].[M].[v]) - Sum({[M].[M].[v],[M].[M].[w]},([P].[P].[b])) \
+             SELECT {[M].[M].[x]} ON 0, {[P].[P].[T]} ON 1 FROM [C]";
+    for cell_by_cell in [false, true] {
+        let cell = |user: &dyn MemberFilter| shown(&db, q, cell_by_cell, user).into_values().next().unwrap();
+        assert_eq!(cell(&AllowAll).as_deref(), Some("10"));
+        let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"]), ("C", ["b", "w"])] };
+        assert_eq!(cell(&user).as_deref(), Some("15"));
+        // (An element is another matter: it is named, and in no set.)
+        assert_eq!(cell(&User { db: &db, elements: vec!["b"], cells: vec![] }), None);
     }
 }
 
@@ -822,6 +845,44 @@ fn a_hidden_child_takes_no_place_among_the_first() {
     let two = |e: &str| [("Y".to_string(), "2".to_string()), (e.to_string(), "2".to_string())];
     assert_eq!(rows(&AllowAll), two("d"));
     assert_eq!(rows(&User { db: &db, elements: vec!["d"], cells: vec![] }), two("c"));
+}
+
+/// `Order` within the hierarchy asks for the values of the ancestors of
+/// what it orders: of one hidden from the user it asks for none, neither a
+/// cell nor an attribute. (Against a number of the user's own, the place of
+/// the rows under it told its value.)
+#[test]
+fn an_order_tells_nothing_of_a_hidden_ancestor() {
+    let db = build();
+    let names = |x: &str, key: &str, flag: &str, from: u32, user: &dyn MemberFilter| {
+        let set = format!(
+            "Order({{[P].[P].[a],[P].[P].[c]}}, IIF([P].[P].CurrentMember IS [P].[P].[Y], {from}, {key}), {flag})"
+        );
+        let q = format!(
+            "WITH MEMBER [M].[M].[x] AS Generate({set}, [P].[P].CurrentMember.Name, \",\") \
+             SELECT {{[M].[M].[x]}} ON 0, {set} ON 1 FROM [C]"
+        );
+        let q = saltydb_core::mdx::parse_query(&q).unwrap();
+        let r = saltydb_core::mdx::execute(&db.db.model(), &q, MdxOptions::default(), user).unwrap();
+        if x == "axis" {
+            r.axes[1].tuples.iter().map(|t| t[0].name.to_string()).collect::<Vec<_>>().join(",")
+        } else {
+            r.cells.get(0).unwrap().value.as_str().unwrap().to_string()
+        }
+    };
+    // X holds 3, and 30 as its attribute.
+    for (key, below, above) in [("[M].[M].[v]", 2, 4), ("[P].[P].[Num]", 29, 31)] {
+        for flag in ["ASC", "DESC"] {
+            for x in ["axis", "formula"] {
+                let both = |user: &dyn MemberFilter| [below, above].map(|n| names(x, key, flag, n, user));
+                let [b, a] = both(&AllowAll);
+                assert_ne!(b, a, "{key} {flag} {x}");
+                let [b, a] = both(&User { db: &db, elements: vec!["X"], cells: vec![] });
+                assert_eq!(b, a, "{key} {flag} {x}");
+                assert_eq!(b.len(), 3, "{b}");
+            }
+        }
+    }
 }
 
 /// A set is the user's: the elements hidden from them are in none, by

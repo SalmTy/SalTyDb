@@ -535,7 +535,10 @@ impl<'a> Evaluator<'a> {
         for i in items {
             match there.eval_hiding(i, &start, None)? {
                 (v, true) if Self::is_nowhere(&v) => {
-                    row.clear();
+                    // (`CurrentMember` is the row's own.)
+                    if !matches!(i, Expr::Method { name, .. } if name.eq_ignore_ascii_case("currentmember")) {
+                        row.clear();
+                    }
                     return there.hidden_cell();
                 }
                 (V::Member(None), false) => return Ok(V::Empty),

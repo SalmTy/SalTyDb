@@ -582,6 +582,46 @@ fn a_row_hidden_from_the_user_there_reads_nothing_there() {
             assert_eq!(u[0], null, "{at}");
             assert_ne!(admin[0], null, "{at}");
         }
+        // A formula over such a cell gives nothing, not what is left of it,
+        // also where the tuple asks something of the row's member. (a: 1,
+        // under X with 3; the user's rows but c are everybody's.)
+        let here = "[P].[P].CurrentMember";
+        for (x, of_c, of_a) in [
+            (format!("100 + [b].[C].({here},{v})"), 104, 101),
+            (format!("100 + [b].[C].({here}.Parent,{v})"), 112, 103),
+            (format!("100 + [b].[C].({{{here}}},{v})"), 104, 101),
+            (format!("IIF([b].[C].({here},{v}) > 0, 1, 2)"), 1, 1),
+            (format!("IIF([b].[C].({here}.PrevMember,{v}) > 0, 1, 2)"), 1, 2),
+            (format!("100 + [b].[C].(IIF({here}.Name = \"c\", [P].[P].[a], [P].[P].[b]),{v})"), 101, 102),
+            (
+                format!("100 + [b].[C].(IIF({here}.Properties(\"Size\") = \"\", [P].[P].[b], [P].[P].[a]),{v})"),
+                101,
+                101,
+            ),
+            (format!("100 + [b].[C].(IIF({here} IS NULL, [P].[P].[b], [P].[P].[a]),{v})"), 101, 101),
+        ] {
+            let q = format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {plain} ON 1 FROM [C]");
+            let (path, body) = ("ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
+            let admin = cells_read(s.ok("a", "POST", path, body.clone()));
+            assert_eq!(admin[..2], [json!(of_c), json!(of_a)], "{x}");
+            let u = cells_read(ok_u(&s, "a", "POST", path, body));
+            assert_eq!((&u[0], &u[1], &u[3]), (&null, &admin[1], &admin[3]), "{x}");
+        }
+        // Over a set it is the own cell of the member stood at, as without
+        // `CurrentMember`: left out. What is reached from it is another's.
+        for (x, all, own) in [
+            (format!("[b].[C].({v})"), 5, json!(1)),
+            (format!("[b].[C].({here},{v})"), 5, json!(1)),
+            (format!("[b].[C].({here}.Parent,{v})"), 15, null.clone()),
+        ] {
+            let q = format!(
+                "WITH MEMBER [M].[M].[x] AS Sum({{[P].[P].[a],[P].[P].[c]}}, {x}) \
+                 SELECT {{[M].[M].[x]}} ON 0, {{[P].[P].[Y]}} ON 1 FROM [C]"
+            );
+            let (path, body) = ("ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
+            assert_eq!(cells_read(s.ok("a", "POST", path, body.clone())), [json!(all)], "{x}");
+            assert_eq!(cells_read(ok_u(&s, "a", "POST", path, body)), [own], "{x}");
+        }
         // A member the tuple names stands, whatever the row; what a
         // condition beside it asks of the row's is asked of none.
         let (u, admin) = read(&format!("[P].[P].[a],{v}"), plain);
