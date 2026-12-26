@@ -146,6 +146,22 @@ fn recursive_rules_are_reported() {
     }
 }
 
+/// Nothing times a cell without a value is nothing, at the leaf and in the
+/// total over it, which is worked out without its leaves.
+#[test]
+fn a_factor_of_zero_leaves_an_error_cell_out_of_a_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(cfg(dir.path())).unwrap();
+    build(&db, 2);
+    let round = "['Units'] = N: ['Units'] + 1;";
+    for revenue in ["0 * ['Units'] + 3", "3 - ['Units'] * 0", "0 * (['Units'] + ['Price']) + 3"] {
+        set_rules(&db, Some(&format!("{round} ['Revenue'] = N: {revenue};")));
+        assert_eq!((num(&db, "i0", "Revenue"), num(&db, "Total", "Revenue")), (3.0, 6.0), "{revenue}");
+    }
+    set_rules(&db, Some(&format!("{round} ['Revenue'] = N: 2 * ['Units'] + 3;")));
+    assert!(num(&db, "Total", "Revenue").is_nan());
+}
+
 #[test]
 fn sparse_rule_consolidation_is_fast() {
     let dir = tempfile::tempdir().unwrap();

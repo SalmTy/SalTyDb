@@ -2341,6 +2341,11 @@ pub(super) fn linear(e: &CExpr, dims: &[Arc<Dimension>]) -> Option<Vec<Term>> {
     };
     let mut out = out;
     for t in out.iter_mut() {
+        // (Nothing times a cell is nothing, whatever the cell: see `times`.
+        // The total over it took in what an error cell gave.)
+        if t.coef == 0.0 {
+            *t = Term { coef: 0.0, factor: None, cell: None, db: None };
+        }
         if let Some((_, positions)) = t.factor.as_mut() {
             positions.sort_unstable();
             positions.dedup();
