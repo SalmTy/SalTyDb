@@ -23,6 +23,7 @@ mod client_writes;
 mod databases;
 mod display_flags;
 mod filters;
+mod meetings;
 mod model;
 mod process_library;
 mod reference_clients;

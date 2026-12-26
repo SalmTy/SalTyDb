@@ -34,6 +34,10 @@ FROM [cube] | [database].[cube]
   total of the cube is (its rules apply); a leaf that is not under a total of the other
   hierarchy gives an empty cell. A hierarchy the query does not name restricts nothing. The
   slicer axis lists every member of the `WHERE` tuple. Such queries are worked out cell by cell.
+  Leaves whose weights under the members are not all 1 are read one by one and added up, each with
+  its weight: a rule that gives totals does not give this one. Such a cell is not written to, and
+  is shown by the rights of the leaf, or of the members that meet
+  ([security](security.md#cell-security)).
 * Comments: `-- ...`, `// ...`, `/* ... */`. Strings: `'...'` or `"..."` (double the quote to
   escape it). Bracketed names escape `]` as `]]`.
 * Old-style quoted formulas (`AS '[M].[M].[A] * 2'`) are accepted when single-quoted.
@@ -75,8 +79,14 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
   `[Rates].([Version].[Version].[Actual], [Period].[Period].CurrentMember)`. Where the row has
   members of several hierarchies of a dimension the tuple leaves out, none is named and they
   meet, in queries, set expressions and dynamic subsets alike: the cell is that of the leaves
-  under all of them, empty where there are none. (The default member counts as no member when
-  another comes after it, as above.) For the query's
+  under all of them, empty where there are none. (The default member, where it has every leaf,
+  counts as no member when another comes after it.) A member the tuple names takes the place of the
+  row's member of the same hierarchy and meets those of the others, in queries of that cube, of
+  another and in set expressions alike: over a row `[Entities].[Entities].[North]`,
+  `[Sales].([Entities].[By Size].[Small], ...)` is the cell of the leaves of `Small` under
+  `North`. The rules of the cube that is read apply to the total. (An attribute is its element's
+  own: `[}ElementAttributes_Entities].([Entities].[By Size].[Small], ...)` reads that of `Small`
+  over every row.) For the query's
   own cube the tuple may hold calculated members of the query (named, or as a current
   member): the cell is then the tuple's as it is without the cube's name, the member's
   formula worked out there. In another cube that has the member's dimension too, the formula

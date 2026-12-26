@@ -421,9 +421,9 @@ fn a_tuple_that_leaves_the_dimension_out_reads_where_the_rows_members_meet() {
         Op::CreateHierarchy { dimension: "G".into(), name: "B".into() },
     ];
     ops.extend(["Z", "e", "f", "g"].map(|n| element("G", "", n, n != "Z")));
-    ops.extend(["U", "V", "e", "f"].map(|n| element("G", "B", n, n == "e" || n == "f")));
+    ops.extend(["U", "V", "I", "e", "f"].map(|n| element("G", "B", n, n == "e" || n == "f")));
     ops.extend([edge("", "Z", "e", 1.0), edge("", "Z", "f", 1.0)]);
-    ops.extend([edge("B", "U", "e", 1.0), edge("B", "U", "f", 1.0)]);
+    ops.extend([edge("B", "U", "e", 1.0), edge("B", "U", "f", 1.0), edge("B", "I", "e", 1.0)]);
     ops.extend([edge("B", "V", "e", 1.0), edge("B", "V", "f", -1.0)]);
     ops.extend([cube("Q", "M L"), cube("R", "P K"), cube("W", "P G M")]);
     ops.push(Op::SetRules { cube: "R".into(), rules: Some("['r'] = ['p'] \\ ['q'];".into()) });
@@ -490,7 +490,8 @@ fn a_tuple_that_leaves_the_dimension_out_reads_where_the_rows_members_meet() {
         assert_eq!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "XO", "{q}");
     }
 
-    // The leaves the user may not read are not in what is read.
+    // A total includes the leaves under it the user may not read, as every
+    // total does; the cell of one such leaf is not read.
     struct Masks(u32);
     impl MemberFilter for Masks {
         fn visible(&self, _: &str, _: &str, _: u32) -> bool {
@@ -506,12 +507,26 @@ fn a_tuple_that_leaves_the_dimension_out_reads_where_the_rows_members_meet() {
     let model = db.db.model();
     let a = model.resolve(model.cube("C").unwrap(), &["a".into(), "v".into()]).unwrap()[0];
     for (row, cell, want) in [
-        (x_o, amount, 2),
+        (x_o, amount, 3),
         ("[P].[P].[X],[P].[Alt].[S]", amount, 0),
-        (&format!("{x_o},[G].[G].[Z],[G].[B].[U]"), "[W].([M].[M].[v])", 12),
+        (&format!("{x_o},[G].[G].[Z],[G].[B].[U]"), "[W].([M].[M].[v])", 15),
+        ("[P].[P].[X],[P].[Alt].[S],[G].[G].[Z],[G].[B].[U]", "[W].([M].[M].[v])", 0),
+        ("[P].[P].[X],[P].[Alt].[R],[G].[G].[Z],[G].[B].[U]", "[W].([M].[M].[v])", 12),
     ] {
         let set = format!("Filter({{({row})}}, {cell} = {want})");
         assert_ne!(db.alone_as(&set, false, &Masks(a)), "", "{set}");
+    }
+    // Of two dimensions, one with several leaves (a and b), the other with
+    // one (e: 1 + 4), an element hidden from the user.
+    let of = |m: &str| {
+        format!(
+            "WITH MEMBER [M].[M].[x] AS Aggregate({{[M].[M].[v]}}) SELECT {{[M].[M].[{m}]}} ON 0, \
+                 {{({x_o},[G].[G].[Z],[G].[B].[I])}} ON 1 FROM [W]"
+        )
+    };
+    for q in [of("v"), of("x")] {
+        assert_eq!(cells(&db, &q, &AllowAll), "5", "{q}");
+        assert_eq!(cells(&db, &q, &Rights(&db, &[], &["e"])), "-", "{q}");
     }
 }
 
@@ -636,5 +651,252 @@ fn a_process_reads_the_rows_member_in_its_subsets() {
             other => panic!("{other:?}"),
         };
         assert_eq!(said.trim(), "N a R / d c S b a R N / d c S b a R N /", "{num}");
+    }
+}
+
+/// Cells hidden by cell security (a cube and its elements' names), and
+/// elements hidden from the user.
+struct Rights<'a>(&'a Db, &'a [(&'a str, [&'a str; 2])], &'a [&'a str]);
+
+impl Rights<'_> {
+    fn name(&self, dimension: &str, e: u32) -> String {
+        self.0.db.model().dimension(dimension).unwrap().element_name(e).to_string()
+    }
+}
+
+impl MemberFilter for Rights<'_> {
+    fn visible(&self, dimension: &str, _: &str, e: u32) -> bool {
+        !self.2.contains(&&*self.name(dimension, e))
+    }
+    fn restricts_elements(&self) -> bool {
+        !self.2.is_empty()
+    }
+    fn hides_cells(&self, cube: &saltydb_core::Cube) -> bool {
+        self.1.iter().any(|(c, _)| *c == cube.name())
+    }
+    fn cell_hidden(&self, cube: &saltydb_core::Cube, at: &[u32]) -> bool {
+        let names: Vec<String> = cube.dimensions().iter().zip(at).map(|(d, e)| self.name(d, *e)).collect();
+        self.1.iter().any(|(c, k)| *c == cube.name() && k[..] == names[..])
+    }
+}
+
+/// The cells of a query, by both paths: a value, `-` for an empty cell,
+/// `#` for one hidden from the user (which must hold nothing).
+fn cells(db: &Db, q: &str, filter: &dyn MemberFilter) -> String {
+    let shown = |cell_by_cell| {
+        let r = db.query(q, cell_by_cell, filter);
+        let one = |i: usize| {
+            let c = r.cells.get(i).unwrap();
+            assert!(!c.hidden || c.is_null && c.formatted().is_empty() && c.value == CellValue::Number(0.0), "{q}");
+            match c.value {
+                _ if c.hidden => "#".to_string(),
+                _ if c.is_null => "-".to_string(),
+                CellValue::Number(n) => n.to_string(),
+                CellValue::String(s) => s,
+            }
+        };
+        (0..r.cells.len()).map(one).collect::<Vec<_>>().join(" ")
+    };
+    let got = shown(false);
+    assert_eq!(got, shown(true), "one by one: {q}");
+    got
+}
+
+/// A cell at which members of two hierarchies meet: at one leaf it is that
+/// leaf's, hidden where it is; at several it is a total, which includes a
+/// hidden leaf, and is hidden where a cell of the members that meet is.
+#[test]
+fn a_cell_where_members_meet_is_read_by_the_rights_of_what_it_stands_at() {
+    let db = build();
+    // Y and S meet at c (3), X and R at b (2), X and S at a (1); X and O at
+    // a and b (3), Y and O at c and d (7), S and O at a and c (4).
+    let rows = "([P].[P].[Y],[P].[Alt].[S]), ([P].[P].[X],[P].[Alt].[R]), ([P].[P].[X],[P].[Alt].[S])";
+    let totals = "([P].[P].[X],[P].[Oth].[O]), ([P].[P].[Y],[P].[Oth].[O])";
+    let grid = |set: &str| format!("SELECT {{[M].[M].[v]}} ON 0, {{{set}}} ON 1 FROM [C]");
+    // Y in the slicer, and c alone.
+    let sliced = "SELECT {[P].[Alt].[S],[P].[Alt].[R]} ON 0, {[M].[M].[v]} ON 1 FROM [C] WHERE ([P].[P].[Y])";
+    let everyone = &AllowAll as &dyn MemberFilter;
+    let c = Rights(&db, &[("C", ["c", "v"])], &[]);
+    let c_y = Rights(&db, &[("C", ["c", "v"]), ("C", ["Y", "v"])], &[]);
+    let o = Rights(&db, &[("C", ["O", "v"])], &[]);
+    let unseen = Rights(&db, &[], &["c"]);
+    for (filter, alone, total, slicer) in [
+        (everyone, "3 2 1", "3 7", "3 4"),
+        // (d, which is readable, does not hide the total.)
+        (&c, "# 2 1", "3 7", "# 4"),
+        (&c_y, "# 2 1", "3 #", "# 4"),
+        // (A right on a total does not reach the one leaf.)
+        (&o, "3 2 1", "# #", "3 4"),
+        // (An element that is hidden: as if there were no leaf.)
+        (&unseen, "- 2 1", "3 7", "- 4"),
+    ] {
+        assert_eq!(cells(&db, &grid(rows), filter), alone);
+        assert_eq!(cells(&db, &grid(totals), filter), total);
+        assert_eq!(cells(&db, sliced, filter), slicer);
+        // What an expression of the query reads is empty where it is hidden.
+        let read = |shown: &str| shown.replace('#', "-");
+        for (set, want) in [(rows, alone), (totals, total)] {
+            let x = format!(
+                "WITH MEMBER [M].[M].[x] AS [C].([M].[M].[v]) SELECT {{[M].[M].[x]}} ON 0, {{{set}}} ON 1 FROM [C]"
+            );
+            assert_eq!(cells(&db, &x, filter), read(want), "{x}");
+            let x = x.replace("AS [C].([M].[M].[v])", "AS [M].[M].[v] + 0");
+            assert_eq!(cells(&db, &x, filter), read(want), "{x}");
+        }
+        let hidden = !std::ptr::addr_eq(filter, everyone) && !std::ptr::addr_eq(filter, &o);
+        let v = "[M].[M].[v]";
+        for (set, want) in [
+            (format!("Filter({{{rows}}}, {v} = 3)"), if hidden { "" } else { "YS" }),
+            (format!("Filter({{{rows}}}, {v} > 0)"), if hidden { "XR XS" } else { "YS XR XS" }),
+            (format!("TopCount({{{rows}}}, 1, {v})"), if hidden { "XR" } else { "YS" }),
+            (format!("Order({{{rows}}}, {v}, BDESC)"), if hidden { "XR XS YS" } else { "YS XR XS" }),
+            (
+                format!("Filter({{([P].[P].[X],[P].[Alt].[R])}}, Sum({{{rows}}}, {v}) = 3)"),
+                if hidden { "XR" } else { "" },
+            ),
+            (
+                format!("Filter({{([P].[P].[X],[P].[Alt].[R])}}, Max({{{rows}}}, {v}) = 2)"),
+                if hidden { "XR" } else { "" },
+            ),
+        ] {
+            for cell_by_cell in [false, true] {
+                let q = format!("SELECT {{{set}}} ON 0 FROM [C]");
+                assert_eq!(names(&db.query(&q, cell_by_cell, filter).axes[0]), want, "{q}");
+                let alone = set.replace(v, "[C].([M].[M].[v])");
+                assert_eq!(db.alone_as(&alone, cell_by_cell, filter), want, "{alone}");
+            }
+        }
+        // The row of a hidden cell that holds a value stays; that of an
+        // element which is hidden is none.
+        let kept = grid(rows).replace("ON 0, ", "ON 0, NON EMPTY ");
+        let want = if std::ptr::addr_eq(filter, &unseen) { "XR XS" } else { "YS XR XS" };
+        assert_eq!(names(&db.query(&kept, false, filter).axes[1]), want);
+    }
+}
+
+/// A cell of a cube with rules where members meet at several leaves is
+/// worked out as a total, in a query of that cube, of another, and by
+/// itself, whoever reads it.
+#[test]
+fn a_cubes_rules_apply_where_members_meet_whichever_cube_the_query_is_of() {
+    let db = build();
+    let cube = |name: &str| Op::CreateCube { name: name.into(), dimensions: vec!["P".into(), "K".into()] };
+    let mut ops = vec![Op::CreateDimension { name: "K".into() }];
+    ops.extend(["p", "q", "r"].map(|n| Op::AddElement {
+        dimension: "K".into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type: ElementType::Numeric,
+    }));
+    ops.extend([cube("R"), cube("E")]);
+    ops.push(Op::SetRules { cube: "R".into(), rules: Some("['r'] = ['p'] \\ ['q'];".into()) });
+    db.db.execute(ops).unwrap();
+    for (e, p, q) in [("a", 1.0, 1.0), ("b", 5.0, 2.0), ("c", 9.0, 3.0), ("d", 6.0, 1.0)] {
+        write(&db.db, "R", [e, "p"], p);
+        write(&db.db, "R", [e, "q"], q);
+    }
+    // X and N: 6 to 3 (the leaves' ratios add up to 3.5). Y and N: 15 to 4
+    // (to 9). T and S: 10 to 4 (to 4). X and S: a alone. a and R: nothing.
+    let rows = "([P].[P].[X],[P].[Alt].[N]), ([P].[P].[Y],[P].[Alt].[N]), ([P].[P].[T],[P].[Alt].[S]), \
+                ([P].[P].[X],[P].[Alt].[S]), ([P].[P].[a],[P].[Alt].[R])";
+    // (Cells hidden elsewhere in the cube change no total.)
+    let some = Rights(&db, &[("R", ["d", "p"]), ("C", ["a", "v"]), ("E", ["a", "r"])], &[]);
+    for filter in [&AllowAll as &dyn MemberFilter, &some] {
+        let ratio = "2 3.75 2.5 1 -";
+        let own = format!("SELECT {{[K].[K].[r]}} ON 0, {{{rows}}} ON 1 FROM [R]");
+        assert_eq!(cells(&db, &own, filter), ratio);
+        for (from, at) in [("R", "[K].[K].[x]"), ("E", "[K].[K].[x]"), ("C", "[M].[M].[x]")] {
+            let q =
+                format!("WITH MEMBER {at} AS [R].([K].[K].[r]) SELECT {{{at}}} ON 0, {{{rows}}} ON 1 FROM [{from}]");
+            assert_eq!(cells(&db, &q, filter), ratio, "{q}");
+        }
+        // At a calculated member of the query's, worked out in the cube read.
+        let twice = "WITH MEMBER [K].[K].[x] AS [K].[K].[r] * 2 MEMBER [K].[K].[y] AS [R].([K].[K].[x])";
+        let q = format!("{twice} SELECT {{[K].[K].[y]}} ON 0, {{{rows}}} ON 1 FROM [E]");
+        assert_eq!(cells(&db, &q, filter), "4 7.5 5 2 -", "{q}");
+        for (row, n) in [("([P].[P].[X],[P].[Oth].[O])", 2.0), ("([P].[Alt].[S],[P].[P].[T])", 2.5)] {
+            for cell_by_cell in [false, true] {
+                let set = format!("Filter({{{row}}}, [R].([K].[K].[r]) = {n})");
+                assert_ne!(db.alone_as(&set, cell_by_cell, filter), "", "{set}");
+            }
+        }
+    }
+    // Hidden there: the leaf's cell, and the total of a member's.
+    let hides = Rights(&db, &[("R", ["a", "r"]), ("R", ["Y", "r"])], &[]);
+    let q = |x: &str| {
+        format!("WITH MEMBER [K].[K].[x] AS [K].[K].[r] MEMBER [K].[K].[y] AS [R].([K].[K].[{x}]) SELECT {{[K].[K].[y]}} ON 0, {{{rows}}} ON 1 FROM [E]")
+    };
+    for x in ["r", "x"] {
+        assert_eq!(cells(&db, &q(x), &hides), "2 - 2.5 - -", "{x}");
+    }
+}
+
+/// A tuple that names its cube and a member of another hierarchy than the
+/// row's reads where the two meet, whatever cube the query is of; one of
+/// the same hierarchy takes the row's place.
+#[test]
+fn a_member_named_with_its_cube_meets_the_rows() {
+    let db = build();
+    db.db
+        .execute(vec![
+            Op::CreateDimension { name: "L".into() },
+            Op::AddElement {
+                dimension: "L".into(),
+                hierarchy: String::new(),
+                name: "l".into(),
+                element_type: ElementType::Numeric,
+            },
+            Op::CreateCube { name: "Q".into(), dimensions: vec!["M".into(), "L".into()] },
+            Op::CreateCube { name: "D".into(), dimensions: vec!["P".into(), "M".into()] },
+        ])
+        .unwrap();
+    for (e, n) in [("a", 1.0), ("b", 2.0), ("c", 3.0), ("d", 4.0)] {
+        write(&db.db, "D", [e, "v"], n * 10.0);
+    }
+    for (row, named, want) in [
+        ("[P].[P].[X]", "[P].[Alt].[S]", 1.0),
+        ("[P].[Alt].[S]", "[P].[P].[X]", 1.0),
+        ("[P].[P].[X]", "[P].[Alt].[N]", 3.0),
+        ("[P].[P].[b]", "[P].[Alt].[S]", 0.0),
+        ("[P].[P].[X]", "[P].[P].[Y]", 7.0),
+        ("[P].[P].[T]", "[P].[Alt].[S]", 4.0),
+        ("[P].[Alt].[S]", "[P].[P].[T]", 4.0),
+        ("[P].[P].[X],[P].[Alt].[S]", "[P].[Alt].[R]", 2.0),
+        ("[P].[P].[X],[P].[Alt].[S]", "[P].[P].[Y]", 3.0),
+        ("[P].[P].[X],[P].[Alt].[S]", "[P].[Oth].[O]", 1.0),
+        // Two named, of which one meets the other.
+        ("[P].[P].[Y]", "[P].[P].[X],[P].[Alt].[R]", 2.0),
+        ("[P].[Alt].[S]", "[P].[P].[X],[P].[Oth].[O]", 1.0),
+    ] {
+        for (cube, want) in [("C", want), ("D", want * 10.0)] {
+            let set = format!("Filter({{({row})}}, [{cube}].({named},[M].[M].[v]) = {want})");
+            assert_ne!(db.alone(&set), "", "alone: {set}");
+            for from in ["C", "D", "Q"] {
+                for cell_by_cell in [false, true] {
+                    let q = format!("SELECT {{{set}}} ON 0 FROM [{from}]");
+                    assert_ne!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "", "{q}");
+                }
+            }
+        }
+    }
+    // Two named where the row has no member of the dimension.
+    let q = "WITH MEMBER [M].[M].[x] AS [C].([P].[P].[X],[P].[Alt].[S],[M].[M].[v])
+             MEMBER [M].[M].[y] AS [D].([P].[Alt].[R],[P].[P].[X],[M].[M].[v])
+             SELECT {[M].[M].[x],[M].[M].[y]} ON 0 FROM ";
+    for from in ["[C]", "[D]", "[Q]"] {
+        assert_eq!(cells(&db, &format!("{q}{from}"), &AllowAll), "1 20", "{from}");
+    }
+    // An attribute is the named element's own, beside any row.
+    let number = "[}ElementAttributes_P].([P].[Alt].[S],[}ElementAttributes_P].[}ElementAttributes_P].[Num]) = 3";
+    for row in ["[P].[P].[X]", "[P].[P].[b]", "[P].[Alt].[R]", "[P].[P].[X],[P].[Alt].[R]"] {
+        let set = format!("Filter({{({row})}}, {number})");
+        assert_ne!(db.alone(&set), "", "{set}");
+        for from in ["C", "Q"] {
+            assert_ne!(
+                names(&db.query(&format!("SELECT {{{set}}} ON 0 FROM [{from}]"), false, &AllowAll).axes[0]),
+                "",
+                "{set}"
+            );
+        }
     }
 }

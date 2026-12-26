@@ -448,7 +448,13 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`
   268435713, and writes to them fail (`400`, code 149);
 * consolidations still include restricted cells;
-* rules on the cell security cube work as on any cube.
+* rules on the cell security cube work as on any cube;
+* a cell at which members of two hierarchies of one dimension meet (rows of one against columns of
+  the other: [MDX](mdx.md)) is, where they share one leaf, that leaf's cell, and shows no value
+  where the leaf is `NONE`. Where they share several it is a total: it includes the leaves among
+  them the user may not read, and shows no value where the cell of any of the members that meet is
+  `NONE`. (No entry can name such a cell; who restricts the totals above a hidden leaf restricts it
+  too.) It is written by nobody.
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may
@@ -459,7 +465,8 @@ other expression of a query reads such a cell as empty, see
 [compatibility](tm1-compatibility.md#zero-suppression)). Where the first may not be known,
 restrict the totals above the cell as well. Where the second may not, keep the user from the
 element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
-has no row to keep.
+has no row to keep. Where such an element is the one leaf two members share, their cell is
+empty, as where they share none, and counts as empty.
 
 ## Security overlays
 

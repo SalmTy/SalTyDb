@@ -187,6 +187,25 @@ impl mdx::MemberFilter for ForeignFilter {
     fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
         self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
     }
+
+    fn hides_cells(&self, _: &saltydb_core::Cube) -> bool {
+        true
+    }
+
+    fn cell_hidden(&self, cube: &saltydb_core::Cube, coords: &[saltydb_core::ElementId]) -> bool {
+        !may_read(&self.principal.lock(), &self.model, cube, coords)
+    }
+}
+
+/// Whether `p` may read a cell of a cube it may read (one read with its
+/// values masked shows none: see `Principal::masks_values`).
+fn may_read(
+    p: &saltydb_core::security::Principal,
+    model: &saltydb_core::Model,
+    cube: &saltydb_core::Cube,
+    coords: &[saltydb_core::ElementId],
+) -> bool {
+    !p.masks_values(model, cube.name()) && p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
 }
 
 /// The other databases a query run in `own` by `identity` reads
@@ -219,12 +238,7 @@ impl mdx::Databases for OtherDatabases {
             filter: Box::new(ForeignFilter { model: model.clone(), principal: parking_lot::Mutex::new(principal) }),
             model,
             source: Some(target),
-            // (A cube read with its values masked there shows none: see
-            // `Principal::masks_values`.)
-            readable: Some(Box::new(move |model, cube, coords| {
-                let p = cells.lock();
-                !p.masks_values(model, cube.name()) && p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
-            })),
+            readable: Some(Box::new(move |model, cube, coords| may_read(&cells.lock(), model, cube, coords))),
         }))
     }
 }

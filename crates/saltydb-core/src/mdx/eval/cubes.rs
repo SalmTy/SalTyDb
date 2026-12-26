@@ -37,15 +37,23 @@ impl<'a> Evaluator<'a> {
         // laid out by: looking the dimensions up by name for every tuple
         // made an ORDER of 2,000 members by such a cell a third slower.)
         let n = self.dims.len();
-        if self.cube.is_some_and(|c| std::ptr::eq(c, &*target)) && ctx.len() >= n {
+        // (Several members of one dimension meet, whichever the tuple names
+        // and whichever are the row's: see `beside`. An attribute is its
+        // element's own: of the member the tuple names it is read as it is.)
+        let own = self.cube.is_some_and(|c| std::ptr::eq(c, &*target)) && ctx.len() >= n;
+        let meet = given.iter().any(|g| self.beside(*g, &given, ctx) && (own || !self.attribute_of(&target, *g)));
+        if own && meet {
+            let c = self.apply_tuple(ctx, &given);
+            return self.cell(&c);
+        }
+        if own {
             let mut ids = Vec::with_capacity(n);
             for (p, current) in ctx[..n].iter().enumerate() {
                 let m = given.iter().rev().find(|m| self.hiers[m.h as usize].pos == Some(p)).unwrap_or(current);
                 match m.id {
-                    MId::Element(e) if m == current || !self.must_meet(*current, *m) => ids.push(e),
-                    // (A calculated member, or a member of another
-                    // hierarchy than the cell's: met.)
-                    MId::Element(_) | MId::Calc(_) => {
+                    MId::Element(e) => ids.push(e),
+                    // (A calculated member, or the row's members that meet.)
+                    MId::Calc(_) => {
                         let c = self.apply_tuple(ctx, &given);
                         return self.cell(&c);
                     }
@@ -61,22 +69,34 @@ impl<'a> Evaluator<'a> {
         // looked up in a cube of rates is the difference of their rates).
         let mut calculated = false;
         let mut met = Vec::new();
+        // (The row with the tuple's members put to it, as a cell of the
+        // query's own cube is found.)
+        let merged = meet.then(|| self.apply_tuple(ctx, &given));
         for d in &tdims {
             let key = NameKey::new(d.name());
             let of_dim = |m: &Mem| NameKey::new(self.hiers[m.h as usize].dim.name()) == key;
-            let m = match given.iter().rev().find(|m| of_dim(m)) {
-                Some(m) => Some(*m),
-                None => self.member_left_out(d.name(), ctx)?,
+            let m = match (given.iter().rev().find(|m| of_dim(m)), &merged) {
+                (Some(m), None) => Some(*m),
+                (Some(m), _) if self.attribute_of(&target, *m) => Some(*m),
+                (_, Some(merged)) => self.member_left_out(d.name(), merged)?,
+                (None, None) => self.member_left_out(d.name(), ctx)?,
             };
             let id = match m {
                 Some(Mem { id: MId::Element(e), .. }) => e,
-                Some(Mem { id: MId::Calc(c), h, .. }) => {
-                    match &self.calcs[c as usize].meet {
-                        Some(meet) if self.hiers[h as usize].pos.is_none() => met.push((ids.len(), meet.clone())),
-                        _ => calculated = true,
+                Some(Mem { id: MId::Calc(c), .. }) => match &self.calcs[c as usize].meet {
+                    Some(meet) => {
+                        // (One alone is its own cell: see `placed`.)
+                        let alone = meet.alone();
+                        if alone.is_none() {
+                            met.push((ids.len(), meet.clone()));
+                        }
+                        alone.unwrap_or(0)
                     }
-                    0
-                }
+                    None => {
+                        calculated = true;
+                        0
+                    }
+                },
                 None => {
                     let h = names::main_hierarchy(d)?;
                     h.roots()
@@ -88,7 +108,7 @@ impl<'a> Evaluator<'a> {
             ids.push(id);
         }
         if calculated {
-            let at = tdims
+            let at: Vec<std::result::Result<usize, ElementId>> = tdims
                 .iter()
                 .zip(&ids)
                 .map(|(d, id)| {
@@ -96,7 +116,9 @@ impl<'a> Evaluator<'a> {
                     self.dims.iter().position(|q| NameKey::new(q.name()) == key).ok_or(*id)
                 })
                 .collect();
-            let c = self.apply_tuple(ctx, &given);
+            // (Where the query's cube has the dimension, the cell's own.)
+            met.retain(|(p, _)| at[*p].is_err());
+            let c = merged.unwrap_or_else(|| self.apply_tuple(ctx, &given));
             self.elsewhere = Some(Elsewhere { cube: target, at, met });
             let v = self.cell_unmasked(&c);
             self.elsewhere = None;
@@ -116,8 +138,8 @@ impl<'a> Evaluator<'a> {
             .iter()
             .filter_map(|p| match p {
                 Ok(p) => match coords[*p].id {
-                    MId::Calc(c) => Some(c),
-                    MId::Element(_) => None,
+                    MId::Calc(c) if self.calcs[c as usize].meet.is_none() => Some(c),
+                    _ => None,
                 },
                 Err(_) => None,
             })
@@ -125,18 +147,21 @@ impl<'a> Evaluator<'a> {
         if let Some(c) = calc {
             return Ok(self.calc_cell(c, coords)?.unwrap_or_else(|| V::Str(RECURSION.into())));
         }
-        let ids: Vec<ElementId> = there
-            .at
-            .iter()
-            .map(|p| match p {
-                Ok(p) => match coords[*p].id {
-                    MId::Element(e) => e,
-                    MId::Calc(_) => unreachable!("no calculated member is left"),
+        // (Members that meet do so in that cube: its rules apply to them.)
+        let (target, mut met) = (there.cube.clone(), there.met.clone());
+        let mut ids: Vec<ElementId> = Vec::with_capacity(there.at.len());
+        for (i, p) in there.at.iter().enumerate() {
+            ids.push(match p {
+                Ok(p) => match self.element_or_meet(coords[*p]) {
+                    Ok(e) => e,
+                    Err(meet) => {
+                        met.push((i, meet.expect("no calculated member is left")));
+                        0
+                    }
                 },
                 Err(e) => *e,
-            })
-            .collect();
-        let (target, met) = (there.cube.clone(), there.met.clone());
+            });
+        }
         self.met_cell(&target, ids, &met)
     }
 
@@ -164,6 +189,12 @@ impl<'a> Evaluator<'a> {
         if self.named_cube(target)? && self.filter.cell_hidden(target, &ids) {
             return Ok(V::Empty);
         }
+        self.read_held(target, ids)
+    }
+
+    /// The same as it is, whoever asks: a leaf of a total the user may read
+    /// (see `met_cell`).
+    fn read_held(&mut self, target: &Arc<Cube>, ids: Vec<ElementId>) -> Result<V> {
         let key = (target.name().to_string(), ids);
         if let Some(v) = self.foreign.get(&key) {
             return Ok(v.clone());
@@ -208,17 +239,108 @@ impl<'a> Evaluator<'a> {
         Ok(Some(if let [one] = parts[..] { one } else { self.meeting(parts) }))
     }
 
+    /// Whether a cube holds the attributes of a member's dimension.
+    fn attribute_of(&self, target: &Cube, m: Mem) -> bool {
+        target.attribute_dimension().is_some_and(|d| names_equal(d, self.hiers[m.h as usize].dim.name()))
+    }
+
+    /// Whether a member meets another where it is put on a row: of another
+    /// hierarchy of its dimension, named beside it or the row's own.
+    fn beside(&self, m: Mem, named: &[Mem], ctx: &[Mem]) -> bool {
+        if matches!(m.id, MId::Calc(_)) {
+            return false;
+        }
+        let other = |x: &Mem| x.h != m.h && self.same_dimension(x.h, m.h);
+        named.iter().any(other)
+            || match self.hiers[m.h as usize].pos {
+                Some(p) => ctx.get(p).is_some_and(|base| self.must_meet(*base, m)),
+                None => ctx.get(self.dims.len()..).unwrap_or_default().iter().any(other),
+            }
+    }
+
+    /// The element a cell has at a position, or the members that meet there
+    /// (`None`: a calculated member of the query's).
+    fn element_or_meet(&self, m: Mem) -> std::result::Result<ElementId, Option<Arc<Meet>>> {
+        match m.id {
+            MId::Element(e) => Ok(e),
+            MId::Calc(c) => match &self.calcs[c as usize].meet {
+                Some(meet) => meet.alone().ok_or_else(|| Some(meet.clone())),
+                None => Err(None),
+            },
+        }
+    }
+
+    /// Whether members meet at one leaf alone, an element hidden from the
+    /// user: the cell is that element's, which the user is to know nothing
+    /// of, so it is empty to everything a query asks. (Under a total it
+    /// counts, as under every total: see docs/security.md.)
+    pub(super) fn at_hidden_leaf(&self, meet: &Meet) -> bool {
+        match meet.leaves[..] {
+            [(leaf, _)] if self.secured && meet.alone().is_none() => {
+                meet.parts.iter().any(|m| !self.visible(Mem::el(m.h, leaf)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the user may not read a cell of `cube` at which members
+    /// meet: at one leaf it is the leaf's cell; at several it is a total,
+    /// which includes the leaves hidden from the user as every total does,
+    /// and which the user may read who may read the cells of all the
+    /// members that meet. (No entry of the security cube is for such a
+    /// cell: who restricts the totals above a hidden leaf means it too.)
+    fn met_hidden(&self, cube: &Cube, ids: &[ElementId], met: &[(usize, Arc<Meet>)]) -> bool {
+        if met.iter().any(|(_, meet)| meet.leaves.is_empty()) {
+            return false;
+        }
+        let at: Vec<Vec<ElementId>> = met.iter().map(|(_, meet)| meet.stands_at()).collect();
+        let (mut ids, mut idx) = (ids.to_vec(), vec![0; met.len()]);
+        for _ in 0..at.iter().map(Vec::len).product() {
+            for (((p, _), at), i) in met.iter().zip(&at).zip(&idx) {
+                ids[*p] = at[*i];
+            }
+            if self.filter.cell_hidden(cube, &ids) {
+                return true;
+            }
+            grid::next_index(&mut idx, at.iter().map(Vec::len));
+        }
+        false
+    }
+
+    /// Whether cell security hides from the user a cell of the query's
+    /// cube. (Of a calculated member, no: what its formula reads is.)
+    pub(super) fn cell_masked(&self, coords: &[Mem]) -> bool {
+        let Some(cube) = self.cube.filter(|_| self.masks) else { return false };
+        let mut met = Vec::new();
+        let mut ids = Vec::with_capacity(self.dims.len());
+        for (p, m) in coords.iter().take(self.dims.len()).enumerate() {
+            ids.push(match self.element_or_meet(*m) {
+                Ok(e) => e,
+                Err(Some(meet)) => {
+                    met.push((p, meet));
+                    0
+                }
+                Err(None) => return false,
+            });
+        }
+        if met.is_empty() {
+            self.filter.cell_hidden(cube, &ids)
+        } else {
+            self.met_hidden(cube, &ids, &met)
+        }
+    }
+
     /// A cell of a cube at which the row's members of several hierarchies
     /// meet, at the positions `met` (see `member_left_out`): what a query
-    /// of that cube reads (see `meet_value`), each leaf as the user may
-    /// read it.
+    /// of that cube reads (see `meet_value`), as the user may read it (see
+    /// `met_hidden`).
     pub(super) fn met_cell(
         &mut self,
         target: &Arc<Cube>,
         mut ids: Vec<ElementId>,
         met: &[(usize, Arc<Meet>)],
     ) -> Result<V> {
-        if met.iter().any(|(_, meet)| meet.leaves.is_empty()) {
+        if met.iter().any(|(_, meet)| meet.leaves.is_empty() || self.at_hidden_leaf(meet)) {
             return Ok(V::Empty);
         }
         for (p, meet) in met {
@@ -227,9 +349,12 @@ impl<'a> Evaluator<'a> {
         if met.iter().all(|(_, meet)| matches!(meet.leaves[..], [(_, w)] if w == 1.0)) {
             return self.read_named(target, ids);
         }
+        if self.named_cube(target)? && self.met_hidden(target, &ids, met) {
+            return Ok(V::Empty);
+        }
         // As a total of the cube is worked out, where it can be.
         let whole = met.iter().all(|(_, meet)| meet.set.is_some());
-        if whole && self.collecting.is_none() && !self.named_cube(target)? {
+        if whole && self.collecting.is_none() {
             let mut totals: Vec<Option<Arc<[ElementId]>>> = vec![None; ids.len()];
             for (p, meet) in met.iter().filter(|(_, meet)| meet.leaves.len() > 1) {
                 totals[*p] = Some(meet.leaves.iter().map(|(leaf, _)| *leaf).collect());
@@ -253,7 +378,7 @@ impl<'a> Evaluator<'a> {
                 ids[*p] = leaf;
                 weight *= w;
             }
-            if let V::Num(x) = self.read_named(target, ids.clone())? {
+            if let V::Num(x) = self.read_held(target, ids.clone())? {
                 sum += x * weight;
             }
             let Some(next) = (0..met.len()).rev().find(|k| at[*k] + 1 < met[*k].1.leaves.len()) else { break };
@@ -284,16 +409,30 @@ impl<'a> Evaluator<'a> {
         for p in 0..there.dims.len() {
             let dim = there.dims[p].clone();
             let Some(m) = self.member_left_out(dim.name(), ctx)? else { continue };
-            let MId::Element(e) = m.id else { continue };
-            let here = &self.hiers[m.h as usize];
-            if dim.hierarchy(&here.hier).is_none() {
-                continue;
+            // (Members that meet here do so there, each of its hierarchy.)
+            let parts = match m.id {
+                MId::Element(_) => vec![m],
+                MId::Calc(c) => self.calcs[c as usize].meet.as_ref().map_or_else(Vec::new, |x| x.parts.clone()),
+            };
+            let mut same = Vec::with_capacity(parts.len());
+            for m in parts {
+                let MId::Element(e) = m.id else { continue };
+                let here = &self.hiers[m.h as usize];
+                if dim.hierarchy(&here.hier).is_none() {
+                    continue;
+                }
+                let h = there.hier_index(&dim, &here.hier.clone());
+                same.extend(there.find_member(h, here.dim.element_name(e)));
             }
-            let h = there.hier_index(&dim, &here.hier.clone());
-            if let Some(same) = there.find_member(h, here.dim.element_name(e)) {
-                c[p] = same;
+            match same[..] {
+                [] => {}
+                [one] => c[p] = one,
+                _ => c = there.apply_tuple(&c, &same),
             }
         }
+        // (An attribute is its element's own, whatever the row: see
+        // `cube_tuple_cell`.)
+        let own = target.attribute_dimension().and_then(|d| there.dims.iter().position(|x| names_equal(x.name(), d)));
         let start = c.clone();
         for i in items {
             match there.eval(i, &start, None)? {
@@ -301,10 +440,20 @@ impl<'a> Evaluator<'a> {
                 other => {
                     let t = there.to_tuple(other)?;
                     c = there.apply_tuple(&c, &t);
+                    if let (Some(p), Some(m)) = (own, t.iter().rev().find(|m| there.hiers[m.h as usize].pos == own)) {
+                        c[p] = *m;
+                    }
                 }
             }
         }
-        let Some(ids) = element_ids(&c[..there.dims.len()]) else { return Ok(V::Empty) };
+        let Some(ids) = element_ids(&c[..there.dims.len()]) else {
+            // (Members that meet: read there as a cell of its own cube is.)
+            return Ok(match there.cell(&c)? {
+                V::Num(n) => V::Num(n),
+                V::Str(s) => V::Str(s),
+                _ => V::Empty,
+            });
+        };
         if foreign.readable.as_ref().is_some_and(|readable| !readable(&foreign.model, &target, &ids)) {
             return Ok(V::Empty);
         }

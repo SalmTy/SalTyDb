@@ -208,9 +208,18 @@ impl<'a> Evaluator<'a> {
     /// for a hierarchy outside the cube, and where cells may be hidden
     /// from the user (each cell is then read as the user may read it).
     pub(super) fn aggregate_cell(&mut self, set: &[Tuple], ctx: &[Mem]) -> Result<Option<V>> {
+        if self.masks {
+            return Ok(None);
+        }
+        self.total_cell(set, ctx)
+    }
+
+    /// The same whoever asks: a total includes the cells under it the user
+    /// may not read (see `meet_value`, whose reader has been asked about).
+    pub(super) fn total_cell(&mut self, set: &[Tuple], ctx: &[Mem]) -> Result<Option<V>> {
         let Some(cube) = self.cube else { return Ok(None) };
         let n = self.dims.len();
-        if self.masks || self.collecting.is_some() || self.elsewhere.is_some() || ctx.len() < n {
+        if self.collecting.is_some() || self.elsewhere.is_some() || ctx.len() < n {
             return Ok(None);
         }
         let mut at: Vec<Option<Vec<ElementId>>> = vec![None; n];
@@ -224,13 +233,24 @@ impl<'a> Evaluator<'a> {
             }
             // (Members of several hierarchies: the leaves under them all.)
             if let Some(meet) = self.calcs[c as usize].meet.clone() {
+                if self.at_hidden_leaf(&meet) {
+                    return Ok(Some(V::Empty));
+                }
                 match &meet.set {
+                    _ if meet.alone().is_some() => {
+                        at[p] = meet.alone().map(|e| vec![e]);
+                        continue;
+                    }
                     Some(set) if !set.is_empty() && self.totals_of(set, &mut at) && at[p].is_some() => continue,
                     _ => return Ok(None),
                 }
             }
             let expr = self.calcs[c as usize].expr.clone();
             let Expr::Call { name, args } = &*expr else { return Ok(None) };
+            // (Its members are read one by one, as the user may read each.)
+            if self.masks {
+                return Ok(None);
+            }
             if name.func() != Some(Func::Aggregate) || args.len() != 1 {
                 return Ok(None);
             }

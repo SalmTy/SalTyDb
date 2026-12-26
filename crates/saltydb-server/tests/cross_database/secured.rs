@@ -419,3 +419,57 @@ fn dimension_properties_and_localized_attributes_are_those_there() {
         assert_eq!(again, want, "{db} again");
     }
 }
+
+/// Members of two hierarchies of one dimension meet in a cell of another
+/// database's cube as in one of the query's own, whether the row has them
+/// or the tuple names them, and by the rights the user has there: the cell
+/// of one leaf hidden there is empty, a total includes it.
+#[test]
+fn members_meet_in_a_cube_there_by_the_rights_there() {
+    let s = Server::start(&["b", "a"], true);
+    for (db, group) in [("b", "Gb"), ("a", "Ga")] {
+        s.ok(db, "POST", "Groups", json!({ "Name": group }));
+        let user = json!({ "Name": "u", "Password": "p", "Groups@odata.bind": [format!("Groups('{group}')")] });
+        s.ok(db, "POST", "Users", user);
+        let h = |v: Value| v["Hierarchies"][0].clone();
+        let mut alt = h(dimension("Alt", "N:C S:C Q:C a b c d", "N>S N>Q S>a S>c Q>b Q>d"));
+        alt["Name"] = json!("Alt");
+        // (Other places for the same names in each.)
+        let main = if db == "b" { "T:C X:C Y:C a b c d" } else { "d c T:C Y:C X:C b a" };
+        let own = h(dimension("P", main, "T>X T>Y X>a X>b Y>c Y>d"));
+        s.ok(db, "POST", "Dimensions", json!({ "Name": "P", "Hierarchies": [own, alt] }));
+        s.dim(db, "M", "v", "");
+        s.cube(db, "C", &["P", "M"]);
+    }
+    for (e, n) in [("a", 1), ("b", 2), ("c", 4), ("d", 8)] {
+        s.put("b", "C", &[("P", e), ("M", "v")], json!(n));
+    }
+    s.cube("b", "}CellSecurity_C", &["P", "M", "}Groups"]);
+    s.put("b", "}CellSecurity_C", &[("P", "c"), ("M", "v"), ("}Groups", "Gb")], json!("NONE"));
+    // Y and S meet at c, X and Q at b, Y and N at c and d.
+    let rows = "{([P].[P].[Y],[P].[Alt].[S]),([P].[P].[X],[P].[Alt].[Q]),([P].[P].[Y],[P].[Alt].[N])}";
+    let row =
+        format!("WITH MEMBER [M].[M].[x] AS [b].[C].([M].[M].[v]) SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [C]");
+    let named = "WITH MEMBER [M].[M].[x] AS [b].[C].([P].[P].[Y],[P].[Alt].[S],[M].[M].[v])
+                 MEMBER [M].[M].[y] AS [b].[C].([P].[Alt].[Q],[P].[P].[X],[M].[M].[v])
+                 MEMBER [M].[M].[z] AS [b].[C].([P].[Alt].[N],[P].[P].[Y],[M].[M].[v])
+                 SELECT {[M].[M].[x],[M].[M].[y],[M].[M].[z]} ON 0 FROM [C]";
+    let read = |v: Value| -> Vec<Value> { v["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect() };
+    for q in [row.as_str(), named] {
+        let path = "ExecuteMDX?$expand=Cells($select=Value)";
+        assert_eq!(read(ok_u(&s, "a", "POST", path, json!({ "MDX": q }))), [Value::Null, json!(2), json!(12)], "{q}");
+        assert_eq!(read(s.ok("a", "POST", path, json!({ "MDX": q }))), [json!(4), json!(2), json!(12)], "{q}");
+    }
+    // An attribute is the named element's own, beside any row.
+    let attribute = json!({ "Name": "Size", "Type": "Numeric" });
+    s.ok("b", "POST", "Dimensions('P')/Hierarchies('P')/ElementAttributes", attribute);
+    s.put("b", "}ElementAttributes_P", &[("P", "Y"), ("}ElementAttributes_P", "Size")], json!(7));
+    let q = "WITH MEMBER [M].[M].[x] AS [b].[}ElementAttributes_P].([P].[P].[Y],[}ElementAttributes_P].[}ElementAttributes_P].[Size])
+             SELECT {[M].[M].[x]} ON 0, {[P].[Alt].[S],[P].[Alt].[Q]} ON 1 FROM [C]";
+    let path = "ExecuteMDX?$expand=Cells($select=Value)";
+    assert_eq!(read(s.ok("a", "POST", path, json!({ "MDX": q }))), [json!(7), json!(7)]);
+    // A query of the cube there itself.
+    let there = format!("SELECT {{[M].[M].[v]}} ON 0, {rows} ON 1 FROM [b].[C]");
+    let path = "ExecuteMDX?$expand=Cells($select=Value)";
+    assert_eq!(read(ok_u(&s, "a", "POST", path, json!({ "MDX": there }))), [Value::Null, json!(2), json!(12)]);
+}

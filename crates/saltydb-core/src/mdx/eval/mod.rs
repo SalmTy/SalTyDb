@@ -327,6 +327,13 @@ impl Mem {
         Mem { h, id: MId::Calc(c), via: NO_VIA }
     }
 
+    fn element(&self) -> Option<ElementId> {
+        match self.id {
+            MId::Element(e) => Some(e),
+            MId::Calc(_) => None,
+        }
+    }
+
     fn same_element(&self, o: &Mem) -> bool {
         self.h == o.h && self.id == o.id
     }
@@ -679,6 +686,26 @@ struct Meet {
     /// The leaves as a set (of the first part's hierarchy), when every
     /// weight is 1: read as one total.
     set: Option<Arc<Vec<Tuple>>>,
+}
+
+impl Meet {
+    /// The element of one member alone (see `Evaluator::placed`): its own
+    /// cell.
+    fn alone(&self) -> Option<ElementId> {
+        match self.parts[..] {
+            [Mem { id: MId::Element(e), .. }] => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The elements whose cells say who may read the cell: the leaf where
+    /// there is one, else the members that meet.
+    fn stands_at(&self) -> Vec<ElementId> {
+        match self.leaves[..] {
+            [(leaf, _)] if self.parts.len() > 1 => vec![leaf],
+            _ => self.parts.iter().filter_map(|m| m.element()).collect(),
+        }
+    }
 }
 
 struct Calc {
@@ -1213,6 +1240,9 @@ impl<'a> Evaluator<'a> {
     /// of the leaves under all of them, worked out as a total of the cube
     /// is (its rules apply); leaf by leaf where the leaves have weights.
     fn meet_value(&mut self, meet: &Meet, coords: &[Mem]) -> Result<V> {
+        if self.at_hidden_leaf(meet) {
+            return Ok(V::Empty);
+        }
         let h = meet.parts[0].h;
         let Some(p) = self.hiers[h as usize].pos else { return Ok(V::Empty) };
         // One member alone (see `placed`): its own cell.
@@ -1231,7 +1261,7 @@ impl<'a> Evaluator<'a> {
             // One leaf: its cell, text too.
             ([(leaf, w)], _) if *w == 1.0 => return self.cell_unmasked(&at(*leaf)),
             (_, Some(set)) => {
-                if let Some(v) = self.aggregate_cell(set, coords)? {
+                if let Some(v) = self.total_cell(set, coords)? {
                     return Ok(v);
                 }
             }
@@ -1367,13 +1397,9 @@ impl<'a> Evaluator<'a> {
     /// reference server reads such a cell as empty.)
     fn cell(&mut self, coords: &[Mem]) -> Result<V> {
         let v = self.cell_unmasked(coords)?;
-        if self.masks && !matches!(v, V::Empty) {
-            let ids = element_ids(&coords[..self.dims.len().min(coords.len())]);
-            if let (Some(ids), Some(cube)) = (ids, self.cube) {
-                if self.filter.cell_hidden(cube, &ids) {
-                    return Ok(V::Empty);
-                }
-            }
+        // (A cell of another cube was asked about there: see `met_cell`.)
+        if self.masks && self.elsewhere.is_none() && !matches!(v, V::Empty) && self.cell_masked(coords) {
+            return Ok(V::Empty);
         }
         Ok(v)
     }

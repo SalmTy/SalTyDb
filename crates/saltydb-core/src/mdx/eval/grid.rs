@@ -1184,6 +1184,10 @@ impl<'a> Evaluator<'a> {
             _ => false,
         };
         let is_null = is_null && !(rule_derived && undefvals);
+        // (A cell of the cube's own elements is hidden by the server, by
+        // its elements. One at which members meet has none to go by.)
+        let hidden = calculated && self.cell_masked(coords);
+        let (value, is_null) = if hidden { (CellValue::Number(0.0), true) } else { (value, is_null) };
         let picklist = match (&element_coords, self.cube) {
             _ if calculated || rule_derived || consolidated && !string_cell => None,
             (Some(ids), Some(cube)) if self.opts.cell_flags && crate::picklist::has_sources(self.model, cube) => {
@@ -1200,8 +1204,8 @@ impl<'a> Evaluator<'a> {
             rule_derived,
             picklist,
             format_string,
-            hidden: false,
-            restricted: false,
+            hidden,
+            restricted: hidden,
             annotated: false,
         })
     }
