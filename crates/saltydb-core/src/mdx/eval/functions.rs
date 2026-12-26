@@ -21,6 +21,9 @@ pub(super) fn is_of_values(func: Func, args: usize) -> bool {
         )
 }
 
+/// See `Evaluator::eval_level`.
+const NO_LEVEL: u32 = u32::MAX;
+
 /// The value of a function of its arguments' values alone (`is_of_values`),
 /// for the interpreter and for a block program alike.
 pub(super) fn of_values(func: Func, vals: &[V]) -> V {
@@ -112,34 +115,19 @@ impl<'a> Evaluator<'a> {
                     "Could not execute MDX expression. Error Code:rte100. Error:\"{missing}\""
                 )));
             }
-            // (The level of a member hidden from the user, in a condition
-            // of an axis: nothing, and the axis goes on.)
-            Err(Error::Invalid(_))
-                if hidden && !self.in_formula && matches!(lname.as_str(), "ordinal" | "name" | "uniquename") =>
-            {
-                return Ok(V::Empty)
-            }
             other => other?,
         };
         // (What is asked of a member hidden from the user, or of its cell.)
-        if hidden
-            && self.in_formula
-            && Self::is_nowhere(&tv)
-            && matches!(
-                lname.as_str(),
-                "name"
-                    | "uniquename"
-                    | "caption"
-                    | "properties"
-                    | "level"
-                    | "hierarchy"
-                    | "dimension"
-                    | "ordinal"
-                    | "membervalue"
-                    | "value"
-            )
-        {
-            return self.hidden_cell();
+        // An axis is told nothing of it, and goes on.
+        if hidden && Self::is_nowhere(&tv) {
+            match lname.as_str() {
+                "name" | "uniquename" | "caption" | "properties" | "value" if !self.in_formula => {}
+                "level" | "hierarchy" | "dimension" if !self.in_formula => return Ok(V::Member(None)),
+                "members" => return Ok(V::Set(Vec::new())),
+                "name" | "uniquename" | "caption" | "properties" | "level" | "hierarchy" | "dimension" | "ordinal"
+                | "membervalue" | "value" => return self.hidden_cell(),
+                _ => {}
+            }
         }
         let arg = |i: usize| args.and_then(|a| a.get(i));
         Ok(match (lname.as_str(), tv) {
@@ -341,6 +329,16 @@ impl<'a> Evaluator<'a> {
         let Some((h, used)) = self.resolve_hierarchy(parts, false)? else { return Ok(false) };
         Ok(used < parts.len()
             && self.hiers[h as usize].dim.try_lookup_in(self.h(h), &parts[parts.len() - 1].name).is_some())
+    }
+
+    /// A level given to a function. That of a member hidden from the user is
+    /// one that no member is at: the axis goes on without it. (It failed
+    /// the query.)
+    fn eval_level(&mut self, a: &Expr, ctx: &[Mem]) -> Result<V> {
+        Ok(match self.eval_hiding(a, ctx, None)? {
+            (v, true) if Self::is_nowhere(&v) => V::Level(0, NO_LEVEL),
+            (v, _) => v,
+        })
     }
 
     /// A count given to a function (`Head`, `Tail`): a set there is an
@@ -707,7 +705,7 @@ impl<'a> Evaluator<'a> {
             // that is not there.
             Func::Periodstodate | Func::Openingperiod | Func::Closingperiod if args.is_empty() => V::Member(None),
             Func::Periodstodate | Func::Openingperiod | Func::Closingperiod => {
-                let lv = self.eval(&args[0], ctx, None)?;
+                let lv = self.eval_level(&args[0], ctx)?;
                 let V::Level(h, depth) = lv else {
                     return Err(err(format!("{}() expects a level", name.to_ascii_uppercase())));
                 };
@@ -718,7 +716,7 @@ impl<'a> Evaluator<'a> {
                     }
                     None => self.current_member(h, ctx),
                 };
-                let Some(m) = m else {
+                let Some(m) = m.filter(|_| depth != NO_LEVEL) else {
                     return Ok(Some(if lname == "periodstodate" { V::Set(vec![]) } else { V::Member(None) }));
                 };
                 if lname == "periodstodate" {
@@ -814,7 +812,7 @@ impl<'a> Evaluator<'a> {
                 need(1)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
                 let level = match args.get(1) {
-                    Some(a) => match self.eval(a, ctx, None)? {
+                    Some(a) => match self.eval_level(a, ctx)? {
                         V::Level(_, d) => Some(d),
                         _ => None,
                     },
@@ -1548,8 +1546,9 @@ impl<'a> Evaluator<'a> {
                 let mut flag = "SELF_BEFORE_AFTER".to_string();
                 let mut depth_arg: Option<V> = None;
                 for a in &args[1..] {
-                    let v = self.eval(a, ctx, None)?;
+                    let v = self.eval_level(a, ctx)?;
                     match v {
+                        V::Level(_, NO_LEVEL) => return Ok(V::Set(Vec::new())),
                         V::Flag(f) => flag = f,
                         V::Str(s) => {
                             flag = s.to_ascii_uppercase();
@@ -1586,7 +1585,7 @@ impl<'a> Evaluator<'a> {
                 need(2)?;
                 let m = self.eval(&args[0], ctx, None)?;
                 let Some(m) = self.to_member(m)? else { return Ok(V::Member(None)) };
-                let v = self.eval(&args[1], ctx, None)?;
+                let v = self.eval_level(&args[1], ctx)?;
                 let target = match v {
                     V::Level(_, d) => d,
                     // (Above the root there is nothing.)
@@ -1668,7 +1667,7 @@ impl<'a> Evaluator<'a> {
                 let n = self.number_given(&args[1], ctx, lname, 122)?.max(0.0) as usize;
                 let level = match args.get(2) {
                     Some(Expr::Null) | None => None,
-                    Some(a) => match self.eval(a, ctx, None)? {
+                    Some(a) => match self.eval_level(a, ctx)? {
                         V::Level(_, d) => Some(d),
                         _ => None,
                     },
@@ -1757,7 +1756,7 @@ impl<'a> Evaluator<'a> {
             }
             Func::Parallelperiod if args.is_empty() => V::Member(None),
             Func::Parallelperiod => {
-                let lv = self.eval(&args[0], ctx, None)?;
+                let lv = self.eval_level(&args[0], ctx)?;
                 let n = match args.get(1) {
                     Some(a) => self.number_given(a, ctx, "PARALLELPERIOD", 312)? as i64,
                     None => 1,

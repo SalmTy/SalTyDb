@@ -548,7 +548,7 @@ fn a_function_over_a_set_leaves_out_its_own_hidden_cells() {
     let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
     // By hand, of a 1, b 2 (hidden), d 8, where w is one more: what
     // everybody is shown, and the user.
-    let of: [(&str, &str, Option<&str>); 37] = [
+    let of: [(&str, &str, Option<&str>); 38] = [
         ("Sum({s}, {v})", "11", Some("9")),
         ("Aggregate({s}, {v})", "11", Some("9")),
         ("Avg({s}, {v}) * 3", "11", Some("13.5")),
@@ -561,6 +561,7 @@ fn a_function_over_a_set_leaves_out_its_own_hidden_cells() {
         ("Count({s})", "3", Some("3")),
         ("Rank([P].[P].[a], {s}, {v})", "3", Some("2")),
         ("Rank([P].[P].[b], {s}, {v})", "2", None),
+        ("Rank([P].[P].[a], {s}, 0 - {v})", "1", Some("1")),
         ("Generate({s}, CStr({v}), \",\")", "1,2,8", Some("1,,8")),
         // (Not twice nothing, less 3; nor the branch for no value.)
         ("Sum({s}, {v} * 2 - [M].[M].[w])", "8", Some("7")),
@@ -629,6 +630,168 @@ fn a_hidden_cell_read_ahead_hides_no_error() {
         let got = shown(&db, q, cell_by_cell, &user).into_values().next().unwrap();
         assert!(got.as_ref().is_some_and(|v| v.contains("(rte 144)")), "{got:?}");
     }
+}
+
+/// The same where the set's members meet the row's: of the leaf there, also
+/// in another cube, by its name.
+#[test]
+fn a_function_over_a_set_leaves_out_the_hidden_leaf_its_member_meets() {
+    let db = build();
+    let q = "WITH MEMBER [M].[M].[x] AS Sum({[P].[Alt].[S],[P].[Alt].[R]}, [D].([M].[M].[v])) \
+             SELECT {[M].[M].[x]} ON 0, {[P].[P].[X]} ON 1 FROM [C]";
+    let cell = |user: &dyn MemberFilter| shown(&db, q, false, user).into_values().next().unwrap();
+    // (a and b there: 10 and 20.)
+    assert_eq!(cell(&AllowAll).as_deref(), Some("30"));
+    assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("D", ["b", "v"])] }).as_deref(), Some("10"));
+}
+
+/// A member hidden from the user empties cells, or is not in a set: it
+/// never fails a query that is answered for everybody else.
+#[test]
+fn no_hidden_member_fails_a_query() {
+    let db = build();
+    let v = "[M].[M].[v]";
+    let current = "[P].[P].CurrentMember";
+    let mut values = Vec::new();
+    let mut sets = Vec::new();
+    for e in
+        ["T", "X", "a", "b"].map(own).into_iter().chain([format!("{current}.Parent"), format!("{current}.FirstChild")])
+    {
+        for x in [
+            "{e}.Level.Ordinal",
+            "{e}.Level.Name",
+            "{e}.Level.UniqueName",
+            "{e}.Name",
+            "{e}.UniqueName",
+            "{e}.Caption",
+            "{e}.MemberValue",
+            "{e}.Value",
+            "{e}.Hierarchy.Name",
+            "{e}.Dimension.Name",
+            "{e}.Properties(\"MEMBER_NAME\")",
+            "{e}.Properties(\"Num\", TYPED)",
+            "{e}.Children.Count",
+            "{e}.Siblings.Count",
+            "Ancestors({e}).Count",
+            "Ancestors({e}, [P].[P].Levels(0)).Count",
+            "MemberToStr({e})",
+            "TupleToStr(({e},{v}))",
+            "SetToStr({{e}})",
+            "IsLeaf({e})",
+            "IsGeneration({e}, 0)",
+            "IsAncestor({e}, {e})",
+            "IsSibling({e}, {e})",
+            "{e} IS {e}",
+            "{e}.Level IS {e}.Level",
+            "{e}.Hierarchy IS {e}.Hierarchy",
+            "Rank({e}, {[P].[P].[a],[P].[P].[b]})",
+            "Rank({e}, {[P].[P].[a],[P].[P].[b]}, {v})",
+            "({{e}},{v})",
+            "[C].({{e}},{v})",
+            "[D].({e},{v})",
+            "CoalesceEmpty({e}, 1)",
+            "IIF({e} IS NULL, 1, 2)",
+            "StrToMember(\"{e}\").Name",
+            "StrToValue(\"({e},{v})\")",
+            "LookupCube(\"C\", \"({e},{v})\")",
+            "Aggregate({{e}}, {v})",
+            "Median({{e}}, {v})",
+            "Generate({{e}}, {e}.Name, \",\")",
+            "Format({e}, \"0\")",
+            "CStr({e})",
+            "CASE {e} WHEN 1 THEN 2 ELSE 3 END",
+            "NOT {e}",
+            "-{e}",
+            "Len({e}.Name)",
+            "Left({e}.Name, 1)",
+            "Abs({e})",
+        ] {
+            values.push(x.replace("{v}", v).replace("{e}", &e));
+        }
+        for x in [
+            "{{e}}",
+            "{e}.Children",
+            "{e}.Siblings",
+            "Descendants({e})",
+            "Descendants({e}, 1, LEAVES)",
+            "Descendants({e}, {e}.Level)",
+            "Descendants({e}, {e}.Level, SELF_AND_AFTER)",
+            "{e}.Level.Members",
+            "Ascendants({e})",
+            "Ancestors({e}, 1)",
+            "{Ancestor({e}, 1)}",
+            "{Ancestor({e}, {e}.Level)}",
+            "{Cousin({e}, [P].[P].[Y])}",
+            "{Cousin([P].[P].[a], {e})}",
+            "LastPeriods(2, {e})",
+            "{ParallelPeriod({e}.Level, 1, {e})}",
+            "PeriodsToDate({e}.Level, {e})",
+            "{OpeningPeriod({e}.Level, {e})}",
+            "{ClosingPeriod([P].[P].Levels(2), {e})}",
+            "{e}:[P].[P].[b]",
+            "[P].[P].[a]:{e}",
+            "{{e}.NextMember}",
+            "{{e}.Lag(1)}",
+            "{{e}.Lead(1)}",
+            "{{e}.Parent.Parent}",
+            "{{e}.LastChild}",
+            "{{e}.FirstSibling}",
+            "DrilldownMember({{e}}, {{e}})",
+            "DrilldownLevel({{e}}, {e}.Level)",
+            "DrillupMember({{e},[P].[P].[c]}, {{e}})",
+            "DrilldownMemberTop({{e}}, {{e}}, 1, {v})",
+            "ToggleDrillState({{e}}, {{e}})",
+            "Hierarchize({{e},[P].[P].[a]})",
+            "Order({{e}}, {e}.Name)",
+            "Filter([P].[P].Members, {e}.Name = \"a\")",
+            "Filter([P].[P].Members, {e}.Level.Ordinal = 1)",
+            "Filter([P].[P].Members, {e} IS [P].[P].[a])",
+            "TopCount([P].[P].Members, 2, ({e},{v}))",
+            "Except({{e}}, {[P].[P].[a]})",
+            "Union({{e}}, {[P].[P].[a]})",
+            "Exists({{e}}, {[P].[P].[a]})",
+            "Extract({({e},{v})}, [P].[P])",
+            "Generate({{e}}, {{e}.Children})",
+            "{LinkMember({e}, [P].[Alt])}",
+            "NonEmpty({{e}}, {{v}})",
+            "StrToSet(\"{{e}}\")",
+            "NameToSet(\"{e}\")",
+            "AddCalculatedMembers({{e}})",
+            "Head({{e}}, {e})",
+            "{{{e}}.Item(0).Item(0)}",
+            "CrossJoin({{e}}, {{v}})",
+        ] {
+            sets.push(x.replace("{v}", v).replace("{e}", &e));
+        }
+    }
+    values.extend(sets.iter().map(|s| format!("Count({s})")));
+    values.extend(sets.iter().map(|s| format!("Sum({s}, {v}) + 1")));
+    let ask = |q: &str, user: &dyn MemberFilter| {
+        saltydb_core::mdx::parse_query(q)
+            .and_then(|q| saltydb_core::mdx::execute(&db.db.model(), &q, MdxOptions::default(), user))
+            .err()
+            .map(|e| e.to_string())
+    };
+    let mut asked = 0;
+    let rows = "{[P].[P].[T],[P].[P].[X],[P].[P].[a],[P].[P].[c]}";
+    let queries = values
+        .iter()
+        .map(|x| format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [C]"))
+        .chain(sets.iter().map(|s| format!("SELECT {{[M].[M].[v]}} ON 1, {s} ON 0 FROM [C]")));
+    let mut wrong = Vec::new();
+    for q in queries {
+        if ask(&q, &AllowAll).is_some() {
+            continue;
+        }
+        asked += 1;
+        for hidden in [vec!["T"], vec!["X"], vec!["a"], vec!["b"], vec!["X", "a", "b"], vec!["Y", "N"]] {
+            if let Some(e) = ask(&q, &User { db: &db, elements: hidden.clone(), cells: vec![] }) {
+                wrong.push(format!("{hidden:?} {q}: {e}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {asked}:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(asked > 700, "{asked}");
 }
 
 /// The best children of a member are the best of those the user may see.

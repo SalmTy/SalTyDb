@@ -132,19 +132,13 @@ impl<'a> Evaluator<'a> {
     /// alone is another: the cell is one the user may not read, and not
     /// the row's own in its place.
     pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<(V, bool)> {
-        let (v, hidden) = self.eval_noting(e, ctx, limit);
-        Ok((v?, hidden))
-    }
-
-    /// The same, where there may be no value.
-    fn eval_noting(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> (Result<V>, bool) {
         let before = self.met_hidden.replace(false);
         let v = self.eval(e, ctx, limit);
         let hidden = self.met_hidden.replace(before);
         if hidden {
             self.met_hidden.set(true);
         }
-        (v, hidden)
+        Ok((v?, hidden))
     }
 
     /// No member, or a set of none.
@@ -190,14 +184,12 @@ impl<'a> Evaluator<'a> {
     pub(super) fn is_same(&mut self, a: &Expr, b: &Expr, ctx: &[Mem]) -> Result<V> {
         let mut sides = [V::Empty, V::Empty];
         for (side, e) in sides.iter_mut().zip([a, b]) {
-            *side = match self.eval_noting(e, ctx, None) {
-                (Ok(v), true) if Self::is_nowhere(&v) => {
+            *side = match self.eval_hiding(e, ctx, None)? {
+                (v, true) if Self::is_nowhere(&v) => {
                     self.hidden_cell()?;
                     return Ok(V::Bool(false));
                 }
-                // (Its level: see `method`.)
-                (Err(Error::Invalid(_)), true) if !self.in_formula => return Ok(V::Bool(false)),
-                (v, _) => v?,
+                (v, _) => v,
             };
         }
         let [a, b] = sides;

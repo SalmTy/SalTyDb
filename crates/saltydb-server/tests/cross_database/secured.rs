@@ -480,6 +480,20 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     let there = format!("SELECT {{[M].[M].[v]}} ON 0, {rows} ON 1 FROM [b].[C]");
     let path = "ExecuteMDX?$expand=Cells($select=Value)";
     assert_eq!(read(ok_u(&s, "a", "POST", path, json!({ "MDX": there }))), [Value::Null, json!(2), json!(12)]);
+    // Over a set: the cell of its own member is left out, that of another,
+    // named, leaves nothing (7, and the cell of c, for everybody).
+    let read = |x: &str, user: bool| {
+        let q = format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {{[P].[P].[Y]}} ON 1 FROM [C]");
+        let (path, body) = ("ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
+        let got = if user { ok_u(&s, "a", "POST", path, body) } else { s.ok("a", "POST", path, body) };
+        cells_read(got)[0].as_f64()
+    };
+    let [c, d] = ["c", "d"].map(|e| read(&format!("[b].[C].([P].[P].[{e}],[M].[M].[v])"), false).unwrap());
+    let set = "{[P].[P].[c],[P].[P].[d]}";
+    let own = format!("Sum({set}, [b].[C].([M].[M].[v]))");
+    assert_eq!((read(&own, false), read(&own, true)), (Some(c + d), Some(d)));
+    let named = format!("Sum({set}, IIF([P].[P].CurrentMember.Name = \"d\", [b].[C].([P].[P].[c],[M].[M].[v]), 7))");
+    assert_eq!((read(&named, false), read(&named, true)), (Some(c + 7.0), None));
 }
 
 fn cells_read(v: Value) -> Vec<Value> {
@@ -682,6 +696,11 @@ fn a_hidden_row_beside_members_that_meet_there_gives_a_formula_nothing() {
         ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]))", 10, json!(5)),
         ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[k],[M].[M].[v]))", 10, Value::Null),
         ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[l],[M].[M].[v]))", 10, json!(10)),
+        (
+            "Sum({[K].[K].[k],[K].[K].[l]}, IIF([K].[K].CurrentMember.Name = \"l\", [b].[R].([K].[K].[k],[M].[M].[v]), 7))",
+            12,
+            Value::Null,
+        ),
         ("Count(Filter({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]) > 1))", 2, json!(1)),
         ("Count(Filter({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[k],[M].[M].[v]) > 1))", 2, Value::Null),
     ] {
