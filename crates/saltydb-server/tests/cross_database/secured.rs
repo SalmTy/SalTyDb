@@ -494,6 +494,9 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     assert_eq!((read(&own, false), read(&own, true)), (Some(c + d), Some(d)));
     let named = format!("Sum({set}, IIF([P].[P].CurrentMember.Name = \"d\", [b].[C].([P].[P].[c],[M].[M].[v]), 7))");
     assert_eq!((read(&named, false), read(&named, true)), (Some(c + 7.0), None));
+    // (A set made there by a value takes the hidden cell as an empty one.)
+    let top = format!("[b].[C].(TopCount({set}, 1, [M].[M].[v]).Item(0).Item(0),[M].[M].[v])");
+    assert_eq!((read(&top, false), read(&top, true)), (Some(d), Some(d)));
 }
 
 fn cells_read(v: Value) -> Vec<Value> {

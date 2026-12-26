@@ -898,6 +898,13 @@ pub struct Evaluator<'a> {
     standing: Vec<hiding::Standing>,
     stands: usize,
     standing_from: usize,
+    /// Whether they are noted: from the start where cells or elements of
+    /// the query's cube may be hidden from the user, else from the first
+    /// hidden cell on (of another cube). Who sees everything pays nothing
+    /// for them.
+    watched: bool,
+    /// The tuples stood at that were not noted.
+    unwatched: usize,
 }
 
 /// See `Evaluator::kept_aggregates`: the set's and the expression's
@@ -956,6 +963,7 @@ impl<'a> Evaluator<'a> {
         ev.dims = model.cube_dimensions(cube)?;
         ev.cube = Some(cube);
         ev.masks = filter.hides_cells(cube);
+        ev.watched |= ev.masks;
         Ok(ev)
     }
 
@@ -1018,6 +1026,8 @@ impl<'a> Evaluator<'a> {
             standing: Vec::new(),
             stands: 0,
             standing_from: 0,
+            watched: filter.restricts_elements(),
+            unwatched: 0,
         }
     }
 
@@ -1336,8 +1346,13 @@ impl<'a> Evaluator<'a> {
         let expr = self.calcs[c as usize].expr.clone();
         let in_formula = std::mem::replace(&mut self.in_formula, true);
         let standing_from = std::mem::replace(&mut self.standing_from, self.stands);
-        let v = crate::with_stack(|| self.eval_scalar(&expr, coords));
-        (self.in_formula, self.standing_from) = (in_formula, standing_from);
+        let unwatched = if in_formula { self.unwatched } else { std::mem::take(&mut self.unwatched) };
+        let mut v = crate::with_stack(|| self.eval_scalar(&expr, coords));
+        if v.is_err() && self.hid == hiding::Hid::Unknown && !in_formula {
+            self.hid = hiding::Hid::No;
+            v = crate::with_stack(|| self.eval_scalar(&expr, coords));
+        }
+        (self.in_formula, self.standing_from, self.unwatched) = (in_formula, standing_from, unwatched);
         match v {
             Err(e) if self.hid != hiding::Hid::No => Err(e),
             // What is wrong with one cell is what that cell says: the query

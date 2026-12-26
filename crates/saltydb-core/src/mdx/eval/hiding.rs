@@ -15,6 +15,9 @@ pub(super) enum Hid {
     Own(usize),
     /// It is any other: the formula gives nothing.
     Other,
+    /// It is, and which of the two is not known: the formula is worked out
+    /// again with its tuples noted (see `Evaluator::watched`).
+    Unknown,
 }
 
 /// A tuple a function over a set stands at while an expression is worked
@@ -50,6 +53,12 @@ impl<'a> Evaluator<'a> {
         // (Outside a formula a hidden cell is an empty one.)
         if !self.in_formula {
             return f(self).map(Some);
+        }
+        if !self.watched {
+            self.unwatched += 1;
+            let r = f(self);
+            self.unwatched -= 1;
+            return r.map(Some);
         }
         let i = self.stands;
         if i == self.standing.len() {
@@ -122,10 +131,17 @@ impl<'a> Evaluator<'a> {
     }
 
     fn hidden_of(&mut self, hid: Hid) -> Result<V> {
-        if !self.in_formula || self.reads_on(hid) {
+        if !self.in_formula {
             return Ok(V::Empty);
         }
-        self.hid = hid;
+        self.hid = if self.unwatched > 0 {
+            self.watched = true;
+            Hid::Unknown
+        } else if self.reads_on(hid) {
+            return Ok(V::Empty);
+        } else {
+            hid
+        };
         Err(err("a cell the formula reads is hidden from the user"))
     }
 

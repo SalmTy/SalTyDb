@@ -643,6 +643,14 @@ fn a_function_over_a_set_leaves_out_the_hidden_leaf_its_member_meets() {
     // (a and b there: 10 and 20.)
     assert_eq!(cell(&AllowAll).as_deref(), Some("30"));
     assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("D", ["b", "v"])] }).as_deref(), Some("10"));
+    // And in a set made while a formula is worked out: X, with 10, is in it.
+    let q = "WITH MEMBER [M].[M].[y] AS Sum({[P].[P].[a],[P].[P].[b]}, [D].([M].[M].[v])) \
+             SET [Kept] AS Filter({[P].[P].[X],[P].[P].[Y]}, [M].[M].[y] = 10) \
+             MEMBER [M].[M].[x] AS Sum({[P].[P].[X],[P].[P].[Y]}, Count([Kept])) \
+             SELECT {[M].[M].[x]} ON 0, {[P].[P].[X]} ON 1 FROM [C]";
+    let cell = |user: &dyn MemberFilter| shown(&db, q, false, user).into_values().next().unwrap();
+    assert_eq!(cell(&AllowAll), None);
+    assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("D", ["b", "v"])] }).as_deref(), Some("4"));
 }
 
 /// A member hidden from the user empties cells, or is not in a set: it

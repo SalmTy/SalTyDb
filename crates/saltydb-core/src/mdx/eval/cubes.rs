@@ -462,6 +462,7 @@ impl<'a> Evaluator<'a> {
         }
         // (What is hidden there ends the formula here.)
         there.in_formula = self.in_formula;
+        there.watched = true;
         let mut row = Vec::with_capacity(there.dims.len());
         match self.foreign_cell(database, cube, &foreign, &target, &mut there, items, ctx, &mut row) {
             // (Hidden there. The cell of a member of the row, not of one the
