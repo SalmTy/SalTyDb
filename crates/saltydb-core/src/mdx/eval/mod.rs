@@ -695,6 +695,7 @@ struct Calc {
     format: Option<String>,
 }
 
+mod cubes;
 mod display;
 mod keys;
 mod names;
