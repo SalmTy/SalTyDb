@@ -83,9 +83,9 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
                         continue;
                     }
                     let (c, handshakes, peers, tls) = (c.clone(), handshakes.clone(), peers.clone(), tls.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("saltydb-peer".into())
-                        .spawn(move || serve(stream, tls, c, handshakes, peers, PEER_FRAME_TIMEOUT));
+                    // (On a thread used again: see `thread_pool`.)
+                    let threads = c.peer_threads.clone();
+                    let _ = threads.run(move || serve(stream, tls, c, handshakes, peers, PEER_FRAME_TIMEOUT));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => {

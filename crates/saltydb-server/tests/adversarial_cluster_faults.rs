@@ -108,7 +108,7 @@ impl Net {
                 match listener.accept() {
                     Ok((s, _)) => {
                         let net = net.clone();
-                        std::thread::spawn(move || net.connection(s, to, target));
+                        saltydb_server::testkit::on_a_thread(move || net.connection(s, to, target));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
@@ -166,7 +166,7 @@ impl Net {
         }
         for (mut src, mut dst) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
             let (net, live) = (self.clone(), live.clone());
-            std::thread::spawn(move || {
+            saltydb_server::testkit::on_a_thread(move || {
                 let _live = live;
                 let _ = src.set_read_timeout(Some(Duration::from_millis(20)));
                 let mut buf = vec![0u8; 64 << 10];

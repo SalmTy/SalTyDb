@@ -376,6 +376,9 @@ impl Peer {
 /// How long a connection to another node may take to open (they are on one
 /// network: a node that does not answer in this time is down).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a thread that served another node's connection waits for the
+/// next before it ends.
+const PEER_THREAD_WAITS: Duration = Duration::from_secs(60);
 /// How long a node that could not be reached is taken to be down: it is
 /// still tried, but with the short timeout of a probe.
 const DOWN_FOR: Duration = Duration::from_secs(1);
@@ -620,6 +623,8 @@ pub struct Cluster {
     /// The connections of the other nodes served here, closed when the
     /// node stops (see `serve::Served`).
     served: Mutex<(u64, HashMap<u64, TcpStream>)>,
+    /// The threads that serve them.
+    peer_threads: Arc<crate::thread_pool::Threads>,
     /// Per group started here, what its member's state machine still works
     /// with (see `StateMachine::working`): dead once nothing of the member
     /// touches the group's files any more.
@@ -782,6 +787,7 @@ impl Cluster {
             groups: RwLock::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
             served: Mutex::new((0, HashMap::new())),
+            peer_threads: crate::thread_pool::Threads::new("saltydb-peer", PEER_THREAD_WAITS),
             working: Mutex::new(HashMap::new()),
             receiving: Mutex::new(HashMap::new()),
             starting: Mutex::new(()),
@@ -1893,6 +1899,7 @@ impl Cluster {
         }
         // What the other nodes still wait for here is not coming: they are
         // told at once, as when the process ends.
+        self.peer_threads.close();
         for (_, s) in self.served.lock().1.drain() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }

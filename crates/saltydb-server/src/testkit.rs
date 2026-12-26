@@ -489,6 +489,15 @@ pub mod http {
     }
 }
 
+/// Runs `job` on a thread of this process that is used again (the relays
+/// between a test's nodes: see `crate::thread_pool`).
+pub fn on_a_thread(job: impl FnOnce() + Send + 'static) {
+    static THREADS: std::sync::OnceLock<Arc<crate::thread_pool::Threads>> = std::sync::OnceLock::new();
+    let threads =
+        THREADS.get_or_init(|| crate::thread_pool::Threads::new("test-relay", std::time::Duration::from_secs(30)));
+    threads.run(job).expect("a thread of a relay");
+}
+
 /// Tells the threads of a scope to stop as it ends, by a panic too. (A wait
 /// that ran out beside writers that go on until told left them running, for
 /// minutes, and with them the test: its message was never seen.)
