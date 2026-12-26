@@ -517,6 +517,10 @@ pub(crate) fn check_cells<'c>(
     if !p.cube_level(model, c.name()).can_write() {
         return Err(Error::denied(Denial::CubeNoWrite));
     }
+    // (A cube over a dimension hidden from the user.)
+    if !p.reads_cells(model, c) {
+        return Err(Error::denied(Denial::NoRead));
+    }
     let dims = model.cube_dimensions(c)?;
     // Data reservations (administrators write anyway, as on the reference server).
     let checker = reservations.then(|| model.reservation_checker(c.name(), &dims, &p.user)).flatten();

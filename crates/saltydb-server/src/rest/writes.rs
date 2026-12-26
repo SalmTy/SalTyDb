@@ -649,6 +649,12 @@ pub(super) fn axis_entries(
 fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view::View> {
     use saltydb_core::view::{NativeView, Placed, View, ViewKind};
     let name = str_field(body, "Name")?.to_string();
+    // (No view is made of a cube its maker may not query, as on the
+    // reference server: what is wrong with one would tell the names of the
+    // dimension hidden from them.)
+    if !principal().reads_cells(model, cube) {
+        return Err(Error::denied(Denial::NoRead).into());
+    }
     let ty = body.get("@odata.type").and_then(Value::as_str).unwrap_or("");
     if ty.ends_with("MDXView") || (ty.is_empty() && body.get("MDX").is_some()) {
         let mdx = str_field(body, "MDX")?.to_string();
@@ -1445,6 +1451,10 @@ pub(super) fn check_control_cube_write<'c>(
     }
     if !level.can_read() {
         return Err(Error::not_found("Cube", c.name()));
+    }
+    // (The attributes of a dimension hidden from the user among them.)
+    if !p.reads_cells(model, c) {
+        return Err(Error::denied(Denial::NoRead));
     }
     // (An element not read is not found before the cube's right is asked
     // about, as on the reference server.)

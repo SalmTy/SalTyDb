@@ -341,10 +341,10 @@ sets the format of the cells it calculates.
   read for its value gives the cell without it (as for the member before a level's first),
   a slicer at it is an error, and a dimension the query leaves out stands at the first of its
   members the user may read.
-  A dimension the user may not read that is not of the query's cube fails the query where it is
-  named (`400`, code 65).
+  A dimension the user may not read fails the query where it is named (`400`, code 65), and
+  every query of a cube that has it, named or not.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
-  as the cube of a query: without `READ` on it the query fails (`400`, code 65,
+  as the cube of a query: without `READ` on it and on each of its dimensions the query fails (`400`, code 65,
   `ObjectSecurityNoReadRights`), and a cell that cell security hides is empty there, by the
   query's own cube's name as well.
 * **Short-circuiting:** operators that need only a prefix pass that limit down. For example,

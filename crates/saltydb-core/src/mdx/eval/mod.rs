@@ -48,8 +48,8 @@ pub trait MemberFilter: Send + Sync {
     fn private_subset(&self, _dimension: &str, _hierarchy: &str, _name: &str) -> Option<crate::dimension::Subset> {
         None
     }
-    /// Whether the user may read `cube` at all: asked for a cube an
-    /// expression names (`[cube].(tuple)`, `LookupCube`), which need not
+    /// Whether the user may read cells of `cube` at all (the cube and each
+    /// of its dimensions): asked for a cube an expression names (`[cube].(tuple)`, `LookupCube`), which need not
     /// be the one the query is of.
     fn cube_readable(&self, _cube: &Cube) -> bool {
         true

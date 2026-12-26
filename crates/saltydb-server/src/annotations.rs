@@ -282,7 +282,7 @@ fn made(model: &Model, body: Map<String, Value>) -> R<Annotation> {
         "Dimensional context for element annotation can only contain one element for one dimension!";
     let cube_name = cube_of(&body).ok_or_else(|| failed(one_per_dimension))?;
     let cube = match model.cube(&cube_name) {
-        Ok(c) if p.cube_level(model, c.name()).can_read() => c.clone(),
+        Ok(c) if p.reads_cells(model, c) => c.clone(),
         _ => return Err(failed(format!("User does not have access to cube {cube_name}!"))),
     };
     let dims = model.cube_dimensions(&cube)?;

@@ -195,7 +195,7 @@ impl mdx::MemberFilter for ForeignFilter {
     }
 
     fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
-        self.principal.lock().cube_level(&self.model, cube.name()).can_read()
+        self.principal.lock().reads_cells(&self.model, cube)
     }
 
     fn dimension_readable(&self, dimension: &str) -> bool {
@@ -239,9 +239,8 @@ impl mdx::Databases for OtherDatabases {
         let target = (self.resolve)(database).ok_or_else(|| Error::not_found("Database", database))?;
         let identity = crate::auth::identity_in(self.mode, &self.own, &self.identity, &target).ok_or_else(denied)?;
         let model = target.model();
-        let name = model.cube(cube)?.name().to_string();
         let principal = identity.principal();
-        if !principal.cube_level(&model, &name).can_read() {
+        if !principal.reads_cells(&model, model.cube(cube)?) {
             return Err(denied());
         }
         let cells = parking_lot::Mutex::new(identity.principal());
@@ -297,7 +296,9 @@ fn execute_query(
         ..svc.mdx
     };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();
-    if !crate::rest::principal().cube_level(&model, cube.name()).can_read() {
+    // (Nor of a cube over a dimension hidden from the user, whether or not
+    // the query names it, as on the reference server.)
+    if !crate::rest::principal().reads_cells(&model, &cube) {
         return Err(Error::denied(Denial::NoRead).into());
     }
     let others = Arc::new(OtherDatabases {
@@ -495,7 +496,7 @@ fn update_cellset_as(
             && !masked_cube
             && set.is_some_and(|(other, m, c)| {
                 let level = principal.cube_level(m, c.name());
-                other.is_none() && level.can_read() && !level.can_write()
+                other.is_none() && level.can_read() && !(level.can_write() && principal.reads_cells(m, c))
             });
         // A cell of a control cube with an element read but not written is
         // refused 149 in a `PATCH`, as a data cube's is (the update action
@@ -756,7 +757,10 @@ pub(crate) fn restrict_writes(
         return;
     }
     // A user who may write nothing of the cube.
-    if crate::rest::read_only_user(model, &p.user) || !p.cube_level(model, cube.name()).can_write() {
+    if crate::rest::read_only_user(model, &p.user)
+        || !p.cube_level(model, cube.name()).can_write()
+        || !p.reads_cells(model, cube)
+    {
         for i in 0..n {
             cells.restrict(i);
         }

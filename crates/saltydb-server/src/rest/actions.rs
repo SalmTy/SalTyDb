@@ -12,6 +12,12 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
     // (An element the caller may not read is not found, by the name it was
     // asked for: its own name, for an alias, is not theirs to know.)
     let p = principal();
+    // (Of a cube over a dimension hidden from the caller no cell is found by
+    // any name: which of the names given are elements there, and which of
+    // the dimensions is hidden, is not told.)
+    if !p.reads_cells(model, cube) {
+        return Err(Error::denied(Denial::NoRead).into());
+    }
     let seen = |at: usize, id: ElementId, name: &str| -> R<ElementId> {
         match p.element_allows(model, dims[at].name(), id, saltydb_core::security::Level::Read) {
             true => Ok(id),
@@ -304,6 +310,9 @@ pub(super) fn action(
     }
     if let Node::View(c, v, private) = parent {
         if crate::compat::unqualify(name).as_deref() == Some("execute") {
+            if !principal().reads_cells(model, c) {
+                return Err(Error::denied(Denial::NoRead).into());
+            }
             let text = crate::mdx::view_text(db, svc, v, c.name(), !private)?;
             return crate::mdx::execute_mdx_text(db, svc, &text, opts, "../../");
         }
@@ -1037,6 +1046,9 @@ pub(super) fn load_cells(db: &mut dyn Backend, model: &Model, cube: &Cube, body:
     let arity = c.u32()? as usize;
     if arity != dims.len() {
         return Err(Error::WrongArity { expected: dims.len(), got: arity }.into());
+    }
+    if !principal().reads_cells(model, cube) {
+        return Err(Error::denied(Denial::NoRead).into());
     }
     // Each position's names, looked up once.
     // (One the caller may not read is not found, by the name it was sent as.)

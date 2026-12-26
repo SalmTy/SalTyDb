@@ -43,6 +43,7 @@ fn a_cube_of_rights_is_over_its_objects_and_the_groups_in_that_order() {
     s.put("}ElementSecurity_M", &["v", "G1"], "READ");
     s.put("}DimensionSecurity", &["A", "G1"], "READ");
     assert_eq!(s.names("u1", "ModelDimensions()"), ["A"]);
+    s.put("}DimensionSecurity", &["M", "G1"], "READ");
     assert_eq!(s.grid("u1", "SELECT {[M].[M].Members} ON 0 FROM [C] WHERE ([A].[A].[a])"), [json!(10)]);
 }
 

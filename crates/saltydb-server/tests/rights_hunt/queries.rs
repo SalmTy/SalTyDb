@@ -208,7 +208,8 @@ fn a_hidden_dimension_gives_a_formula_nothing() {
 
 #[test]
 fn a_hidden_dimension_is_not_read_by_way_of_a_note() {
-    // A cell's note leads to its members, their level, and its members.
+    // A cell's note leads to its members, their level, and its members: a
+    // note of a cube over the dimension is none of the user's.
     let s = started();
     s.rights("}DimensionSecurity", "G1", "A:READ");
     s.attribute("M", "Note", "String");
@@ -216,11 +217,13 @@ fn a_hidden_dimension_is_not_read_by_way_of_a_note() {
     let made = s.admin("POST", "Annotations", note("n", &[("A", "a"), ("M", "v")]));
     let at = format!("Annotations('{}')/DimensionalContext", made.body["ID"].as_str().unwrap());
     let all = format!("{at}?$expand=Level($expand=Members($select=Name,Attributes))");
-    let r = s.get("u1", &all);
-    r.ok().silent_of("hush");
-    let members = |i: usize| names(&r.body["value"][i]["Level"]["Members"]);
-    assert_eq!((members(0), members(1)), (vec!["a".into(), "b".into(), "c".into()], vec![]));
+    s.get("u1", &all).refused(400, "248").silent_of("hush");
+    assert_eq!(s.get("u1", "Annotations").ok().body["value"], json!([]));
     assert!(s.get(ADMIN, &all).ok().text.contains("hush"));
+    s.rights("}DimensionSecurity", "G1", "M:READ");
+    let r = s.get("u1", &all);
+    let members = |i: usize| names(&r.ok().body["value"][i]["Level"]["Members"]);
+    assert_eq!((members(0), members(1).len()), (vec!["a".into(), "b".into(), "c".into()], 4));
 }
 
 // ----- names -----

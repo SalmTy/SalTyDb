@@ -578,6 +578,9 @@ pub struct Principal {
     /// Rights per cube, and whether its values are masked (see
     /// `masks_values`).
     cubes: RefCell<HashMap<NameKey, (Level, bool)>>,
+    /// Whether the cells of a cube are the user's to read (see
+    /// `reads_cells`).
+    whole: RefCell<HashMap<NameKey, bool>>,
     dimensions: RefCell<HashMap<NameKey, Level>>,
     /// The user's groups as elements of `}Groups`, for the `}Groups`
     /// dimension they were looked up in (by its address).
@@ -626,6 +629,7 @@ impl Principal {
             every_element,
             elements: RefCell::new(HashMap::new()),
             cubes: RefCell::new(HashMap::new()),
+            whole: RefCell::new(HashMap::new()),
             dimensions: RefCell::new(HashMap::new()),
             group_ids: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
@@ -764,6 +768,25 @@ impl Principal {
         self.cube_rights(model, cube).0
     }
 
+    /// Whether the user may read cells of a cube at all: the cube, and each
+    /// of its dimensions. A cube over a dimension hidden from them is
+    /// listed by its own right, and answers no query, no view and no cell,
+    /// as on the reference server: any cell of it is at an element they may
+    /// not know of. (Element security does not reach the administrators,
+    /// nor does this.)
+    pub fn reads_cells(&self, model: &Model, cube: &Cube) -> bool {
+        if self.admin {
+            return true;
+        }
+        if let Some(whole) = crate::name::with_key(cube.name(), |k| self.whole.borrow().get(k).copied()) {
+            return whole;
+        }
+        let whole = self.cube_level(model, cube.name()).can_read()
+            && (self.every_element || cube.dimensions().iter().all(|d| self.dimension_level(model, d).can_read()));
+        self.whole.borrow_mut().insert(NameKey::new(cube.name()), whole);
+        whole
+    }
+
     /// Whether a cube the user lists and reads shows them no values: any
     /// cube but the security cubes, to a security administrator, whatever
     /// its other groups have on it in `}CubeSecurity` (cells shown empty
@@ -846,13 +869,13 @@ impl Principal {
         self.listed_level(model, PROCESS_SECURITY, PROCESSES, process)
     }
 
-    /// Whether the user may read a cell: the cube, each element of the
-    /// cell, then cell security (an administrator every cell).
+    /// Whether the user may read a cell: the cube and its dimensions, each
+    /// element of the cell, then cell security (an administrator every cell).
     pub fn cell_access(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<(), CellDenial> {
         if self.admin {
             return Ok(());
         }
-        if !self.cube_level(model, cube.name()).can_read() {
+        if !self.reads_cells(model, cube) {
             return Err(CellDenial::Cube);
         }
         let dims = model.cube_dimensions(cube).map_err(|_| CellDenial::Arity)?;
@@ -964,7 +987,9 @@ impl Principal {
         }
     }
 
-    /// Rights on a dimension.
+    /// Rights on a dimension. A dimension of attributes
+    /// (`}ElementAttributes_<dim>`), which no right can be written for, is
+    /// hidden with the dimension its elements are the attributes of.
     pub fn dimension_level(&self, model: &Model, dim: &str) -> Level {
         if self.admin {
             return Level::Admin;
@@ -975,7 +1000,14 @@ impl Principal {
         let level = match (model.cube(DIMENSION_SECURITY), model.dimension(DIMENSIONS)) {
             (Ok(sec), Ok(dims)) => match dims.lookup_default(dim) {
                 Some(id) => self.level_in(model, sec, id, Level::Admin),
-                None if dim.starts_with('}') => Level::Read,
+                None if dim.starts_with('}') => match crate::cube::is_attribute_object_name(dim) {
+                    true if !self.every_element
+                        && !self.dimension_level(model, &dim[crate::cube::ATTRIBUTES_PREFIX.len()..]).can_read() =>
+                    {
+                        Level::None
+                    }
+                    _ => Level::Read,
+                },
                 None => Level::None,
             },
             _ => Level::Write,
@@ -1532,7 +1564,7 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
 
     fn cube_readable(&self, cube: &Cube) -> bool {
         self.on_its_thread_when_asked();
-        self.principal.cube_level(self.model, cube.name()).can_read()
+        self.principal.reads_cells(self.model, cube)
     }
 
     fn dimension_readable(&self, dimension: &str) -> bool {

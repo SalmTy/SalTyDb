@@ -3358,8 +3358,9 @@ fn queries_and_writes_on_dedicated_shard_workers_all_finish() {
 }
 
 /// A dimension the caller may not read stays closed when it is reached
-/// through a cube that uses it: its name shows, its hierarchies, elements
-/// and attributes do not (security M6).
+/// through a cube that uses it: the cube answers no query, and a cellset
+/// kept from before shows the dimension's name, not its hierarchies,
+/// elements and attributes (security M6).
 #[test]
 fn unreadable_dimensions_stay_closed_through_their_cubes() {
     use base64::Engine;
@@ -3432,21 +3433,38 @@ fn unreadable_dimensions_stay_closed_through_their_cubes() {
         json!({}),
     );
     assert_eq!(names(&a), ["Fee", "Tax"], "{}", a.text);
-    // A cellset's hierarchy of that dimension gives its name and no elements.
-    let a = call(
-        &odile,
-        "POST",
-        "ExecuteMDX?$expand=Axes($expand=Hierarchies($select=Name;$expand=Elements($select=Name),Subsets($select=Name)))",
-        json!({ "MDX": "SELECT {[Slipway].[Slipway].Members} ON 0, {[Hoistfee].[Hoistfee].Members} ON 1 FROM [Launches]" }),
-    );
+    // No query of the cube is answered, whether or not it names the
+    // dimension.
+    let both = json!({ "MDX": "SELECT {[Slipway].[Slipway].Members} ON 0, {[Hoistfee].[Hoistfee].Members} ON 1 FROM [Launches]" });
+    for query in [both.clone(), json!({ "MDX": "SELECT {[Hoistfee].[Hoistfee].Members} ON 0 FROM [Launches]" })] {
+        let a = call(&odile, "POST", "ExecuteMDX", query);
+        assert_eq!((a.status, a.json()["error"]["code"].as_str()), (400, Some("65")), "{}", a.text);
+    }
+    // A cellset's hierarchy of that dimension, kept from when it was read,
+    // gives its name and no elements.
+    let may_read = |right: &str| {
+        let a = call(
+            &admin,
+            "POST",
+            concat!("Cubes('%7DDimensionSecurity')/", schema_alias!(), ".UpdateCells"),
+            json!({ "Updates": [{ "Tuple": ["Slipway", "slipcrew"], "Value": right }] }),
+        );
+        assert!(a.status < 300, "{} {}", a.status, a.text);
+    };
+    may_read("READ");
+    let a = call(&odile, "POST", "ExecuteMDX", both);
     assert_eq!(a.status, 201, "{}", a.text);
+    let id = a.json()["ID"].as_str().unwrap().to_string();
+    may_read("NONE");
+    let shown = "$expand=Axes($expand=Hierarchies($select=Name;$expand=Elements($select=Name),Subsets($select=Name)))";
+    let a = call(&odile, "GET", &format!("Cellsets('{id}')?{shown}"), json!({}));
+    assert_eq!(a.status, 200, "{}", a.text);
     let v = a.json();
     let h = &v["Axes"][0]["Hierarchies"][0];
     assert_eq!((h["Name"].as_str(), h["Elements"].as_array().map(Vec::len)), (Some("Slipway"), Some(0)), "{}", a.text);
     let h = &v["Axes"][1]["Hierarchies"][0];
     assert_eq!((h["Name"].as_str(), h["Elements"].as_array().map(Vec::len)), (Some("Hoistfee"), Some(2)), "{}", a.text);
     // Nor as a page of them, nor counted.
-    let id = v["ID"].as_str().unwrap().to_string();
     let at = |what: &str| format!("Cellsets('{id}')/Axes(0)/Hierarchies('Slipway')/Elements{what}");
     let a = call(&odile, "GET", &at("?$top=1&$select=Name"), json!({}));
     assert_eq!((a.status, names(&a).len()), (200, 0), "{}", a.text);

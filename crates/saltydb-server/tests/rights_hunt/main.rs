@@ -7,6 +7,7 @@ mod accounts;
 mod change;
 mod elsewhere;
 mod groups;
+mod hidden;
 mod kit;
 mod objects;
 mod queries;

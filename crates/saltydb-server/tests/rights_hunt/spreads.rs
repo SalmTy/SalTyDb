@@ -381,7 +381,7 @@ fn a_groups_grant_gives_what_anothers_deny_takes_away() {
 }
 
 /// The body of `saltydb.LoadCells`: numbers at (A, M).
-fn load(cells: &[(&str, &str, f64)]) -> Vec<u8> {
+pub fn load(cells: &[(&str, &str, f64)]) -> Vec<u8> {
     let mut out = b"SDLC\x01".to_vec();
     out.extend(2u32.to_le_bytes());
     for d in 0..2 {

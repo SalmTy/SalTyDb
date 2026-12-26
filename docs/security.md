@@ -404,7 +404,10 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
 * A user's right is the highest right of any of their groups.
 * While a security cube does not exist, everything it would govern is fully accessible. Once it
   exists, an object without an entry for any of the user's groups is `NONE`.
-* Control dimensions (`}...`) are not listed in `}Dimensions` and are readable. Control cubes are
+* Control dimensions (`}...`) are not listed in `}Dimensions` and are readable, but for the
+  attributes of a dimension: `}ElementAttributes_<dim>` is hidden from whoever may not read
+  `<dim>` (no right can be written for it). `}Cubes` and `}Dimensions` list every name, those of
+  hidden cubes and dimensions too. Control cubes are
   listed in `}Cubes` and read by their rights: see [Users and groups](#users-and-groups). Without
   `}CubeSecurity`, every user reads the control cubes and `DataAdmin` writes them.
 
@@ -413,6 +416,7 @@ Effect of the rights (checked against the reference server):
 | Situation | Result |
 | --- | --- |
 | Cube or dimension below `READ` | Hidden from collections. Direct access returns `404`. MDX returns `400`, code `65`. |
+| Cube with `READ` over a dimension below `READ` | Listed, without the dimension. Every query and view of it returns `400`, code `65`, whether or not it names the dimension, as on the reference server; so does a query that reads it from another cube or another database. No private view is made of it (`400`, `65`), no cell of it written, traced or annotated, whatever names are given (`400`, `65`; a kept cellset's `PATCH` `188`; an annotation `248`). `DataAdmin` and `SecurityAdmin`, whom element security does not reach, query it as ever. The attribute cube of the dimension is such a cube: listed by its own right, its cells closed. |
 | Cell write to a cube below `WRITE` | `400`, code `144` |
 | Cell write to a control cube with `READ`, or to an element of it at `READ` | `400`, code `285`, as on the reference server (a string cell read only); a number in a cube read but not written other than an attribute cube (`}ClientProperties`): `144`; a cellset's `PATCH` of a cell with an element at `READ`: `149` |
 | Cell write to a cube read with its values masked (`SecurityAdmin`, any cube but the security cubes) | `400`, code `67`, before the value is looked at (a picklist, a string to a numeric cell); a cellset's `PATCH` too |

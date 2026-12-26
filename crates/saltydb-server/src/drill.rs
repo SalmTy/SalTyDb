@@ -235,9 +235,11 @@ fn reply(
             let model = db.model();
             let c = model.cube(&cube).map_err(Reply::from)?;
             let v = model.view(c, &view).map_err(Reply::from)?;
-            let level = principal().cube_level(&model, &cube);
-            if !level.can_read() {
+            if !principal().cube_level(&model, &cube).can_read() {
                 return Err(Reply::from(saltydb_core::Error::not_found("Cube", cube)));
+            }
+            if !principal().reads_cells(&model, c) {
+                return Err(Reply::from(saltydb_core::Error::denied(saltydb_core::Denial::NoRead)));
             }
             let text = crate::mdx::view_text(db, svc, &v, c.name(), true)?;
             crate::mdx::execute_mdx_text(db, svc, &text, opts, prefix)

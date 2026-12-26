@@ -298,8 +298,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Whether the user may name a dimension in the query: one they may
-    /// read, or one of the query's own cube (which is read by the cube's
-    /// right, whatever the right on the dimension alone).
+    /// read, or one of the query's own cube (a query of a cube over a
+    /// dimension hidden from its user is refused whole: here it is an
+    /// administrator's).
     pub(super) fn may_name(&self, dim: &Dimension) -> bool {
         self.dims.iter().any(|d| names_equal(d.name(), dim.name())) || self.filter.dimension_readable(dim.name())
     }
