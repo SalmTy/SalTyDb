@@ -1080,11 +1080,12 @@ fn a_cube_given_up_by_the_leader_with_its_read_lease_run_out_is_told_nobody() {
 /// given up on it as the leader does, and the leader's writes are this
 /// database's (`OneNode`). `leads`: whether this node leads the shard.
 /// `transfers`: the cubes passed at the leader from one transaction to
-/// another.
+/// another. `slowest`: the longest a shard's leader took to answer a write.
 struct Led {
     node: OneNode,
     leads: AtomicBool,
     transfers: parking_lot::Mutex<Vec<(String, u64, u64)>>,
+    slowest: parking_lot::Mutex<Duration>,
 }
 
 impl Led {
@@ -1093,6 +1094,7 @@ impl Led {
             node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(db)) },
             leads: AtomicBool::new(leads),
             transfers: parking_lot::Mutex::new(Vec::new()),
+            slowest: Default::default(),
         });
         db.set_remote(led.clone());
         led
@@ -1104,6 +1106,13 @@ impl Led {
 }
 
 impl Remote for Led {
+    fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+        let began = std::time::Instant::now();
+        let answered = self.node.execute_as(d, s, ops, h);
+        let mut slowest = self.slowest.lock();
+        *slowest = began.elapsed().max(*slowest);
+        answered
+    }
     fn lock_cube(&self, _: &str, _: u32, cube: &str, holder: u64, wait: Duration, lease: Duration) -> Result<u64> {
         let db = self.db();
         let c = db.model().cube(cube)?.clone();
@@ -1130,7 +1139,7 @@ impl Remote for Led {
     fn serves_reads(&self, _: &str, _: u32) -> bool {
         self.leads.load(Ordering::Acquire)
     }
-    forward!(node: execute_as cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+    forward!(node: cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
 }
 
 /// A transaction that took a cube while its node led the cube's shard
@@ -1446,7 +1455,7 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         c.engine.lock_wait_seconds = 1;
         c.sharding.shards = 2;
     });
-    let _led = Led::of(&db, true);
+    let led = Led::of(&db, true);
     db.execute(vec![Op::CreateCube { name: "Costs".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
         .unwrap();
     let shard = |c: &str| db.model().cube(c).unwrap().shard();
@@ -1454,30 +1463,16 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         db.move_cube("Costs", 1 - shard("Sales")).unwrap();
     }
     assert_ne!(shard("Costs"), shard("Sales"));
-    // (When each came to its steps. The commits alone are timed: on a busy
-    // machine the threads began 1.3 s late, and this one went on 5.3 s after
-    // the last of them had ended.)
-    let steps = parking_lot::Mutex::new(Vec::new());
-    let began = std::time::Instant::now();
     let run = |mine: &str, theirs: &str, both: Option<&std::sync::Barrier>| {
-        let at_step = |step: &str| steps.lock().push(format!("{mine}: {step} at {:?}", began.elapsed()));
-        at_step("begins");
         let mut t = db.begin();
         t.lock_cube(mine).unwrap();
-        at_step("owned");
         let north = at(&t, mine, &["North", "Units"]);
         t.write_one(mine, north.clone(), CellValue::Number(1.0), false).unwrap();
         t.write_one(theirs, north, CellValue::Number(10.0), true).unwrap();
         if let Some(both) = both {
             both.wait();
         }
-        at_step("commits");
-        let since = std::time::Instant::now();
-        let committed = t.commit();
-        let took = since.elapsed();
-        at_step(&format!("ended {committed:?}"));
-        assert!(took < Duration::from_secs(10), "{took:?}: {:#?}", steps.lock());
-        committed
+        t.commit()
     };
     let both = std::sync::Barrier::new(2);
     let (a, b) = std::thread::scope(|s| {
@@ -1490,6 +1485,10 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     assert!(matches!(a, Ok(_) | Err(Error::LockTimeout(_))), "{a:?}");
     assert!(matches!(b, Ok(_) | Err(Error::LockTimeout(_))), "{b:?}");
     assert!(a.is_err() || b.is_err(), "both commits went through");
+    // (Of the leaders' answers, not of the commits: these send each prepare
+    // from a new thread, which on a busy machine began up to 6 s late.)
+    let slowest = *led.slowest.lock();
+    assert!(slowest < Duration::from_secs(10), "a leader held a commit up for {slowest:?}");
     assert_eq!(db.prepared_transactions(), 0);
     let north = |c: &str| db.read_cell(c, &["North".into(), "Units".into()]).unwrap().as_number().unwrap_or(0.0);
     let seen = match (a.is_ok(), b.is_ok()) {
