@@ -713,3 +713,33 @@ fn a_long_row_of_operators_beneath_a_total() {
     let asked = std::thread::Builder::new().stack_size(512 << 10).spawn(move || levels(&db)).unwrap();
     assert_eq!(asked.join().unwrap(), [NONE, NONE, READ]);
 }
+
+/// A cube a rule reads, deleted, made again and written as often, has the
+/// versions of the first and other cells: a right is of those.
+#[test]
+fn a_cube_made_again_beneath_a_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    let make = |on: f64| {
+        let dimensions = vec!["Berth".into(), "Item".into()];
+        db.execute(vec![Op::CreateCube { name: "Switch".into(), dimensions }]).unwrap();
+        write(&db, "Switch", &["b1", "on"], on);
+    };
+    make(0.0);
+    rules(
+        &db,
+        "Mid",
+        "['loop'] = N: IF(DB('Switch', !Berth, 'on') = 1, ['loop'], 1); ['hide'] = N: IF(['loop'] > 0, 9, 5);",
+    );
+    secure(&db, "DB('Mid', 'All', 'hide')", "DB('Mid', 'South', 'hide')");
+    for on in [1.0, 0.0, 1.0] {
+        let before = 1.0 - on;
+        let closed = if before == 1.0 { NONE } else { READ };
+        assert_eq!(levels(&db), [closed, closed, READ], "before {on}");
+        db.execute(vec![Op::DeleteCube { name: "Switch".into() }]).unwrap();
+        make(on);
+        let closed = if on == 1.0 { NONE } else { READ };
+        assert_eq!(levels(&db), [closed, closed, READ], "{on}");
+        assert_eq!(number(&db, "Mid", &["All", "hide"]), if on == 1.0 { 32.0 } else { 36.0 });
+    }
+}
