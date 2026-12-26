@@ -192,16 +192,23 @@ impl Cluster {
     }
 
     /// Asks every node of `m` but this one, all at once: what each answered,
-    /// or what those that did not failed with.
+    /// or what those that did not failed with. Where this node is one of a
+    /// cluster already, so are they, and each is asked by its number,
+    /// wherever it is found (see `Cluster::reach`): a node that moved was
+    /// looked for at the address recorded only, where another one may run.
     fn each_other<'a>(
         &self,
         m: &'a ClusterMembership,
         msg: impl Fn(&MemberNode) -> Msg + Sync,
     ) -> Result<Vec<(&'a MemberNode, Msg)>> {
         let others: Vec<&MemberNode> = m.nodes.iter().filter(|n| n.name != self.config.node_id).collect();
-        let msg = &msg;
+        let (msg, numbered) = (&msg, self.places.lock().values().any(Place::used));
         let answers: Vec<Result<Msg>> = std::thread::scope(|s| {
-            let asked: Vec<_> = others.iter().map(|n| s.spawn(move || self.ask_unnumbered(n, &msg(n)))).collect();
+            let ask = |n: &MemberNode| match numbered {
+                true => self.call(n.id, &msg(n), true, Wait::For(NUMBER_WAIT)),
+                false => self.ask_unnumbered(n, &msg(n)),
+            };
+            let asked: Vec<_> = others.iter().map(|n| s.spawn(move || ask(n))).collect();
             asked.into_iter().map(|a| a.join().unwrap_or_else(|_| Err(io_err("asking a node failed")))).collect()
         });
         let failed: Vec<String> = others

@@ -569,7 +569,8 @@ fn recorded_at(node: &Node, me: &str) -> String {
 }
 
 /// Nodes whose addresses were exchanged in every list find each other, though
-/// at each address the cluster has recorded another one answers. Asked to add
+/// at each address the cluster has recorded another one answers, also where
+/// a database configured since is to be founded with them. Asked to add
 /// a node it has, at the address the node has now, the cluster records that
 /// one, and the node keeps its number.
 #[test]
@@ -581,8 +582,10 @@ fn nodes_that_exchanged_their_addresses_find_each_other() {
     running.into_iter().for_each(stopped);
     let (b, c) = (nodes.ports["b"], nodes.ports["c"]);
     nodes.ports.extend([("b", c), ("c", b)]);
-    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, &list)).collect();
+    let start = |me: &&str| started(&nodes.listing(me, &list, "a", &["P", "Budget"]));
+    let running: Vec<Node> = list.iter().map(start).collect();
     let all: Vec<&Node> = running.iter().collect();
+    wait_long("the database founded", || led(&all, "Budget"), || said(&all));
     // (None is passed over: each has what every other wrote.)
     for (i, node) in all.iter().enumerate() {
         let (cube, value) = (format!("K{i}"), 10.0 + i as f64);
