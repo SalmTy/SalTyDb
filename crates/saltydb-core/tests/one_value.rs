@@ -111,6 +111,12 @@ impl User<'_> {
 }
 
 impl MemberFilter for User<'_> {
+    /// (Everybody has a private subset `Mine`, of what is in `Kids`.)
+    fn private_subset(&self, d: &str, h: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
+        let model = self.db.db.model();
+        let kids = model.dimension(d).ok()?.hierarchy(h)?.subset("Kids").filter(|_| name == "Mine");
+        kids.map(|s| saltydb_core::dimension::Subset { name: "Mine".into(), ..s.clone() })
+    }
     fn visible(&self, dimension: &str, _: &str, e: u32) -> bool {
         dimension != "P" || !self.elements.contains(&&*self.name(dimension, e))
     }
@@ -824,14 +830,18 @@ fn a_hidden_child_takes_no_place_among_the_first() {
 #[test]
 fn a_function_over_a_set_goes_without_hidden_elements() {
     let db = build();
+    let subset = |name: &str, expression: Option<&str>, elements: &[&str]| Op::CreateSubset {
+        dimension: "P".into(),
+        hierarchy: "P".into(),
+        name: name.into(),
+        expression: expression.map(Into::into),
+        elements: elements.iter().map(|e| (*e).into()).collect(),
+    };
     db.db
-        .execute(vec![Op::CreateSubset {
-            dimension: "P".into(),
-            hierarchy: "P".into(),
-            name: "Kids".into(),
-            expression: None,
-            elements: vec!["a".into(), "b".into(), "d".into()],
-        }])
+        .execute(vec![
+            subset("Kids", None, &["a", "b", "d"]),
+            subset("Found", Some("{[P].[P].[X].Children,[P].[P].[d]}"), &[]),
+        ])
         .unwrap();
     let user = User { db: &db, elements: vec!["b"], cells: vec![] };
     // a 1, b 2, d 8; v of X 3, b in it.
@@ -842,6 +852,12 @@ fn a_function_over_a_set_goes_without_hidden_elements() {
         "Except(Descendants([P].[P].[T],2),{[P].[P].[c]})",
         "[Few]",
         "[P].[P].[Kids]",
+        "[P].[P].[Found]",
+        "Except([P].[P].[a]:[P].[P].[d],{[P].[P].[c]})",
+        "Union({[P].[P].[a]},{[P].[P].[b],[P].[P].[d]})",
+        "Intersect([P].[P].Members,{[P].[P].[a],[P].[P].[b],[P].[P].[d]})",
+        "{Generate({[P].[P].[X]},[P].[P].CurrentMember.Children),[P].[P].[d]}",
+        "{Head([P].[P].[X].Children,9),[P].[P].[d]}",
         "Filter({[P].[P].[a],[P].[P].[b],[P].[P].[d]}, 1 = 1)",
     ] {
         let q = format!(
@@ -866,6 +882,15 @@ fn a_function_over_a_set_goes_without_hidden_elements() {
             assert_eq!(all, of(["11", "11", "3", "avg", "2", "10", "14"]), "{set}");
             assert_eq!(cells(&user), of(["9", "9", "2", "4.5", "1", "9", "12"]), "{set}");
         }
+    }
+    // The user's own subset.
+    let q =
+        "WITH MEMBER [M].[M].[sum] AS Sum([P].[P].[Mine],[M].[M].[v]) MEMBER [M].[M].[count] AS Count([P].[P].[Mine]) \
+             SELECT {[M].[M].[sum],[M].[M].[count]} ON 0, {[P].[P].[T]} ON 1 FROM [C]";
+    for (hidden, sum, count) in [(vec![], "11", "3"), (vec!["b"], "9", "2")] {
+        let got = shown(&db, q, false, &User { db: &db, elements: hidden, cells: vec![] });
+        let of = |c: &str| got[&("T".to_string(), c.to_string())].as_deref();
+        assert_eq!((of("sum"), of("count")), (Some(sum), Some(count)));
     }
 }
 
@@ -977,6 +1002,46 @@ fn a_formula_over_cells_the_user_reads_has_one_value() {
         let user = User { db: &db, elements: vec![], cells: vec![("C", hidden)] };
         assert_eq!(shown(&db, q, false, &user).into_values().collect::<Vec<_>>(), [Some("12".to_string())]);
     }
+}
+
+/// An aggregate of a set of which the user may not read every cell is no
+/// cell at the total: it is the sum of the others, for a ratio the sum of
+/// their ratios. Of one that hides nothing of the set it is everybody's.
+#[test]
+fn an_aggregate_with_a_hidden_cell_is_the_sum_of_the_others() {
+    let db = build();
+    let q = "WITH MEMBER [P].[P].[z] AS Aggregate({[P].[P].[a],[P].[P].[b],[P].[P].[d]}) \
+             MEMBER [P].[P].[one] AS Aggregate({[P].[P].[b]}) \
+             MEMBER [M].[M].[y] AS Aggregate({[M].[M].[v],[M].[M].[w]}) \
+             SELECT {[M].[M].[v],[M].[M].[ratio],[M].[M].[y]} ON 0, {[P].[P].[z],[P].[P].[one]} ON 1 FROM [C]";
+    // v 1, 2, 8 and w 2, 3, 9 of a, b, d; one's are those of b.
+    let (total, of_b) = (11.0 / 14.0, 2.0 / 3.0);
+    let cases: [(&[&str], [Option<f64>; 6]); 4] = [
+        (&[], [Some(11.0), Some(total), Some(25.0), Some(2.0), Some(of_b), Some(5.0)]),
+        (&["v"], [Some(9.0), Some(total), Some(23.0), None, Some(of_b), Some(3.0)]),
+        (&["ratio"], [Some(11.0), Some(1.0 / 2.0 + 8.0 / 9.0), Some(25.0), Some(2.0), None, Some(5.0)]),
+        (&["v", "ratio", "w"], [Some(9.0), Some(1.0 / 2.0 + 8.0 / 9.0), Some(20.0), None, None, None]),
+    ];
+    for (hidden, want) in cases {
+        let user = User { db: &db, elements: vec![], cells: hidden.iter().map(|m| ("C", ["b", *m])).collect() };
+        for cell_by_cell in [false, true] {
+            let got = shown(&db, q, cell_by_cell, &user);
+            let at = |row: &str, column: &str| got[&(row.to_string(), column.to_string())].clone();
+            let got =
+                ["z", "one"].map(|row| ["v", "ratio", "y"].map(|c| at(row, c).map(|v| v.parse::<f64>().unwrap())));
+            for (i, (got, want)) in got.as_flattened().iter().zip(want).enumerate() {
+                let same = match (got, want) {
+                    (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                    (a, b) => a.is_none() && b.is_none(),
+                };
+                assert!(same, "{i} without {hidden:?} of b: {got:?} for {want:?} (cell by cell: {cell_by_cell})");
+            }
+        }
+    }
+    // (b itself hidden is in no set: the cell at the total of a and d.)
+    let got = shown(&db, q, false, &User { db: &db, elements: vec!["b"], cells: vec![] });
+    let ratio: f64 = got[&("z".to_string(), "ratio".to_string())].as_ref().unwrap().parse().unwrap();
+    assert!((ratio - 9.0 / 11.0).abs() < 1e-9, "{ratio}");
 }
 
 /// Everybody's default member decides whether the row that names it is the
