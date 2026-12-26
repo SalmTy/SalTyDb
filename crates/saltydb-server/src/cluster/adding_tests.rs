@@ -504,6 +504,18 @@ fn a_removed_node_is_not_added_with_its_old_folder() {
             remove(&running[1], "d");
         }
         let d = nodes.start("d", &list);
+        // (The others' terms stay: nobody gives it a vote, or gives way to
+        // it. Looked at a few times: a busy machine elects by itself.)
+        let terms = || {
+            let term = |n: &Node, g: Group| cluster(n).raft("P", g).map(|r| r.metrics().borrow_watched().current_term);
+            running.iter().flat_map(|n| [None, Some(0), Some(1), Some(2)].map(|g| term(n, g))).collect::<Vec<_>>()
+        };
+        let still = |_| {
+            let before = terms();
+            std::thread::sleep(Duration::from_millis(1500));
+            terms() == before
+        };
+        assert!((0..6).any(still), "the terms move: {:?}", terms());
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(3) {
             for group in [None, Some(0), Some(1), Some(2)] {
@@ -644,4 +656,52 @@ fn a_copy_of_a_node_that_runs_does_not_start() {
     assert_eq!(number(&c), there);
     assert_ne!(recorded_at(&c, "c"), config.cluster.unwrap().nodes[2].address);
     stopped(c);
+}
+
+/// The node that founds a database configured later has missed that a node was
+/// added: it is told so by the others and founds nothing before it has caught
+/// up, and the database has every node then.
+#[test]
+fn a_later_database_is_founded_with_a_node_its_founder_missed() {
+    let (nodes, mut running) = founded(&["a", "b", "c", "d"], &["a", "b", "c"]);
+    let lists = |me: &str| if me == "d" { vec!["a", "b", "c", "d"] } else { vec!["a", "b", "c"] };
+    let start = |me| started(&nodes.listing(me, &lists(me), "a", &["P", "Budget"]));
+    wait_cell(&running.iter().collect::<Vec<_>>(), "K2", 7.0);
+    stopped(running.remove(0));
+    let d = nodes.start("d", &lists("d"));
+    // (With node a down the shards it was to give up change once it is back.)
+    let through = cluster(&running[0]).clone();
+    let _ = through.add_node("d", &address(&nodes, "d"));
+    wait_long("the node recorded", || through.membership().id_of("d").is_some(), || said(&[&running[0], &d]));
+    assert_ne!(number(&d), 0);
+    drop(through);
+    running.into_iter().chain([d]).for_each(stopped);
+
+    let others = ["b", "c", "d"].map(start);
+    // Node a, with its catalog as it was: it plans as it knows the cluster.
+    let a = Arc::new(Registry::open(&nodes.listing("a", &lists("a"), "a", &["P", "Budget"])).unwrap());
+    let ca = cluster(&a);
+    let _ = ca.registry.set(Arc::downgrade(&a));
+    let m = again(|| ca.planned());
+    assert!(m.id_of("d").is_none(), "nothing was missed: {m:?}");
+    let e = ca.found_database(a.get("Budget").unwrap(), &m).expect_err("founded without a node").to_string();
+    assert!(e.contains("the cluster's nodes were changed since"), "{e}");
+    assert!(!ca.has_place("Budget"));
+    stopped(a);
+    // (The node it does not know leads the catalog: it learns of it.)
+    lead_catalog(&others[2], &[&others[0], &others[1]]);
+    let hold = |held| others[..2].iter().for_each(|n| cluster(n).hold("P", None, held).unwrap());
+    hold(true);
+    let a = start("a");
+    let all: Vec<&Node> = others.iter().chain([&a]).collect();
+    wait_long("the members on node a", || numbering(&a).len() == 4, || said(&all));
+    hold(false);
+    wait_long("the database founded", || led(&all, "Budget"), || said(&all));
+    for node in &all {
+        let place = cluster(node).places.lock().get("Budget").unwrap().clone();
+        assert_eq!((place.membership.nodes.len(), place.number), (4, number(node)));
+    }
+    model(&others[2], "Budget", 3);
+    drop(all);
+    others.into_iter().chain([a]).for_each(stopped);
 }

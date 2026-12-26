@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// How long the other nodes are asked for the nodes on their way out (see
-/// `Cluster::learn_leaving`).
-const LEAVING_ASK: Duration = Duration::from_secs(1);
+/// How long the other nodes are asked for the nodes they know (see
+/// `Cluster::learn_of`).
+const NODES_ASK: Duration = Duration::from_secs(1);
 
 /// The last number a node can have: a transaction's id has room for no
 /// higher one.
@@ -253,7 +253,7 @@ impl Cluster {
         loop {
             let m = self.recorded()?;
             let Some(id) = m.id_of(name) else {
-                let known = self.leaving().iter().any(|n| n.name == name) || self.learn_leaving(name).is_some();
+                let known = self.leaving().iter().any(|n| n.name == name) || self.learn_of(name).is_some();
                 return match self.settle(&m)? && known {
                     true => Ok(()),
                     false => Err(Error::not_found("Node", name)),
@@ -486,33 +486,36 @@ impl Cluster {
         member || self.leaving().iter().any(|n| n.name == node)
     }
 
-    /// Asks the other nodes whether a node this one does not know is on its
-    /// way out: its number, if so. (A node that starts while another is
-    /// removed finds that one neither in its configuration nor in the
-    /// catalog. It refused it, which led a shard's group and was to bring
-    /// this node up to date with the shard: the removal could not be made.)
+    /// Asks the other nodes for a node this one does not know: its number, if
+    /// it is one of the cluster's for them, or on its way out. (A node that
+    /// starts while another is removed finds that one neither in its
+    /// configuration nor in the catalog. It refused it, which led a shard's
+    /// group and was to bring this node up to date with the shard: the
+    /// removal could not be made. And one that was away while another was
+    /// added refused that one, which led the catalog by now and was to tell
+    /// it so: it was without the cluster for as long as that node led.)
     /// Not of one this node saw leave: others may have yet to.
-    pub(super) fn learn_leaving(&self, name: &str) -> Option<NodeId> {
-        if self.names.read().values().any(|known| known == name) {
+    pub(super) fn learn_of(&self, name: &str) -> Option<NodeId> {
+        if self.membership.read().id_of(name).is_some() || self.leaving().iter().any(|n| n.name == name) {
             return None;
         }
         let others = self.members(None).into_iter().filter(|n| *n != self.me() && !self.is_down(*n));
-        let ask = |node: NodeId| match self.call(node, &Msg::Leaving, true, Wait::For(LEAVING_ASK)) {
-            Ok(Msg::LeavingNodes(nodes)) => nodes.into_iter().find(|n| n.name == name),
+        let ask = |node: NodeId| match self.call(node, &Msg::Nodes, true, Wait::For(NODES_ASK)) {
+            Ok(Msg::NodesAre(nodes)) => nodes.into_iter().find(|n| n.name == name),
             _ => None,
         };
         let told = std::thread::scope(|s| {
             let asking: Vec<_> = others.map(|n| s.spawn(move || ask(n))).collect();
             let told: Vec<Option<MemberNode>> = asking.into_iter().filter_map(|a| a.join().ok()).collect();
-            told.into_iter().flatten().next()
+            // (The number it was given last.)
+            told.into_iter().flatten().max_by_key(|n| n.id)
         })?;
         {
             let m = self.membership.read();
-            if m.node(told.id).is_some() || m.id_of(&told.name).is_some() {
+            if m.node(told.id).is_some() || m.id_of(&told.name).is_some() || self.gone.read().contains(&told.id) {
                 return None;
             }
             self.names.write().insert(told.id, told.name.clone());
-            self.gone.write().remove(&told.id);
         }
         if !told.address.is_empty() {
             self.peers.write().entry(told.id).or_insert_with(|| self.peer_at(&told));
@@ -522,7 +525,7 @@ impl Cluster {
     }
 
     /// Asks for a node that was refused as a stranger (see
-    /// `learn_leaving`), on a thread of its own: one at a time and no more
+    /// `learn_of`), on a thread of its own: one at a time and no more
     /// than one a second, as anyone may give a name.
     pub(super) fn learn_later(&self, name: String) {
         if self.learning.swap(true, Ordering::AcqRel) {
@@ -531,7 +534,7 @@ impl Cluster {
         let this = self.this.clone();
         let started = std::thread::Builder::new().name("saltydb-stranger".into()).spawn(move || {
             if let Some(c) = this.upgrade().filter(|c| !c.stop.load(Ordering::Acquire)) {
-                c.learn_leaving(&name);
+                c.learn_of(&name);
             }
             std::thread::sleep(Duration::from_secs(1));
             if let Some(c) = this.upgrade() {
@@ -840,8 +843,8 @@ impl Cluster {
     /// for the catalog's group: the node was removed) and the group has
     /// committed a change of members that leaves this node out, as a member
     /// the catalog places the group on applied it. (What the member here
-    /// applied itself does not say so: it may be a removal of long ago, of
-    /// a node added again since that has yet to read so.)
+    /// applied itself does not say so: it may be a change of long ago, and the
+    /// shard placed here again since, which this node has yet to read.)
     /// Left running, it named itself the leader where it had led (its
     /// requests for the shard waited for that leader until they gave up),
     /// and a member that missed the change kept calling elections. A
@@ -857,11 +860,10 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(10));
         }
         let Some(raft) = self.raft(db, group) else { return true };
-        // (A node added again reads in the log it is brought up to date with
-        // that it was removed once: the leader writes to it, which it does
-        // to no node left out. Shut down for it, its member of the catalog's
-        // group was never started again, as the catalog it had stopped at
-        // had no such node: `AddNode` waited out its time. Nor while nobody
+        // (A node a shard is placed on again reads in the logs it is brought
+        // up to date with that it gave the shard up once: the leader writes to
+        // it, which it does to no node left out. Shut down for it, the change
+        // of the group's members waited out its time. Nor while nobody
         // can be asked: cut off, it asks again.)
         use openraft::Instant as _;
         let heard = raft.metrics().borrow_watched().last_leader_contact;

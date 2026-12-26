@@ -332,7 +332,9 @@ pub struct ClusterRole {
 /// A node of a cluster as the cluster knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberNode {
-    /// Consensus node id, below the membership's `next`.
+    /// The number the cluster gave the node, or rather its data folder, for
+    /// good: it is counted under it in the consensus groups, and no other
+    /// folder is ever given it. Below the membership's `next`.
     pub id: u64,
     pub name: String,
     /// Peer protocol address.

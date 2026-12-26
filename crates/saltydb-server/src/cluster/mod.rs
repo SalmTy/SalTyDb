@@ -273,10 +273,10 @@ enum Msg {
         group: Group,
     },
     MembersAt(Option<(LogId, Vec<NodeId>)>),
-    /// The nodes the node asked knows to be on their way out of the cluster
-    /// (see `Cluster::leaving`).
-    Leaving,
-    LeavingNodes(Vec<MemberNode>),
+    /// The nodes the node asked knows: the cluster's, and those on their way
+    /// out of it (see `Cluster::learn_of`).
+    Nodes,
+    NodesAre(Vec<MemberNode>),
     /// Which number the node asked has. Asked, as `TakeNumber` is, over a
     /// connection for no number.
     Number,

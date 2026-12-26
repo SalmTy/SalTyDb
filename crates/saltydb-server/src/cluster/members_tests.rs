@@ -77,8 +77,13 @@ fn a_node_on_its_way_out_is_let_in_until_it_is_gone() {
 /// know either is refused.
 #[test]
 fn a_node_that_started_meanwhile_learns_who_is_on_its_way_out() {
-    let started = node_b_answering(|asked| match asked {
-        Msg::Leaving => Msg::LeavingNodes(vec![MemberNode { id: 3, name: "d".into(), address: "127.0.0.1:33".into() }]),
+    let number = Arc::new(std::sync::atomic::AtomicU64::new(3));
+    let known = number.clone();
+    let started = node_b_answering(move |asked| match asked {
+        Msg::Nodes => {
+            let id = known.load(Ordering::Acquire);
+            Msg::NodesAre(vec![MemberNode { id, name: "d".into(), address: "127.0.0.1:33".into() }])
+        }
         _ => Msg::MembersAt(None),
     });
     assert!(!started.counted("d"));
@@ -92,6 +97,18 @@ fn a_node_that_started_meanwhile_learns_who_is_on_its_way_out() {
     assert!(started.counted("d"));
     assert_eq!(started.node_name(3).as_deref(), Some("d"));
     assert_eq!(started.peers.read().get(&3).map(|p| p.address.clone()).as_deref(), Some("127.0.0.1:33"));
+    // Gone, it is refused, though another node has yet to see it go, until it
+    // is one of the cluster's again, under another number.
+    started.gone_for_good(3);
+    let asks = || started.is_for_us(&Caller { node: "d".into(), to: started.held() }, &Msg::Clock).is_ok();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(2500) {
+        assert!(!asks(), "a node that has left");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    number.store(6, Ordering::Release);
+    wait_for(asks);
+    assert_eq!(started.node_name(6).as_deref(), Some("d"));
 }
 
 /// The shards a node's databases have are those of the cluster's membership,
@@ -179,18 +196,17 @@ fn the_catalogs_leader_catches_up_with_what_it_committed() {
     drop(registry);
 }
 
-/// A node added again reads in the log it is brought up to date with that
-/// it was removed once: its member of the group is kept while the leader
+/// A node a shard is placed on again reads in the logs it is brought up to
+/// date with that it gave it up once: its member of the group is kept while the leader
 /// writes to it, and while a member that is ahead has it among the group's
 /// (the entry that takes it in is still to come here). (It was shut down on
-/// reading so. The catalog's was then never started again, as the catalog it
-/// had stopped at had no such node, and `AddNode` answered that the node did
-/// not catch up: about one time in ten where the node was added at once
-/// after its removal.) So it is while nobody can be asked: cut off from the
+/// reading so, as was the catalog's on a node added again, which had its
+/// number of before then: `AddNode` answered that the node did not catch up,
+/// about one time in ten where it was added at once after its removal.) So it is while nobody can be asked: cut off from the
 /// others for a few seconds in between, it was shut down too. Left out for
 /// good, it is shut down.
 #[test]
-fn a_node_added_again_that_reads_of_its_removal_is_not_shut_down() {
+fn a_member_placed_here_again_that_reads_of_its_removal_is_not_shut_down() {
     use openraft::EntryPayload;
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);

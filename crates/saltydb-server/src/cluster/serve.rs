@@ -716,6 +716,8 @@ impl Cluster {
         // (A node that has left, on a connection of before too, is told the
         // members of its groups, by which it shuts its own down.)
         if !matches!(msg, Msg::GroupMembers { .. }) && !self.counted(node) {
+            // (Or it is back, which this node has yet to hear.)
+            self.learn_later(node.clone());
             return Err(io_err(format!("node {node} has left the cluster")));
         }
         Ok(())
@@ -843,7 +845,10 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         Msg::ChangeGroup { db, group, members, joining, catalog } => {
             cluster.change_group_local(&db, group, &members, joining, catalog)?
         }
-        Msg::Leaving => Msg::LeavingNodes(cluster.leaving()),
+        Msg::Nodes => {
+            let nodes = cluster.membership().nodes;
+            Msg::NodesAre(nodes.into_iter().chain(cluster.leaving()).collect())
+        }
         Msg::ShardOwners { db, shard } => Msg::Owners(cluster.database(&db)?.owners_of_shard(shard)),
         Msg::ReadCells { db, cube, coords, sandbox, catalog } => {
             let refs = coords.refs();
