@@ -82,7 +82,7 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
 }
 
 /// The element a name is of in a hierarchy, for the caller: one hidden from
-/// them is not found, as one that is not there, by the name it was asked
+/// them, or of a dimension hidden from them, is not found, as one that is not there, by the name it was asked
 /// for.
 pub(crate) fn element_seen(
     model: &Model,
@@ -90,9 +90,11 @@ pub(crate) fn element_seen(
     h: &saltydb_core::Hierarchy,
     name: &str,
 ) -> saltydb_core::Result<ElementId> {
+    let p = principal();
     d.lookup_in(h, name)
         .ok()
-        .filter(|e| principal().element_allows(model, d.name(), *e, saltydb_core::security::Level::Read))
+        .filter(|_| p.dimension_level(model, d.name()).can_read())
+        .filter(|e| p.element_allows(model, d.name(), *e, saltydb_core::security::Level::Read))
         .ok_or_else(|| Error::not_found("Element", name))
 }
 

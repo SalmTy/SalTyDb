@@ -489,6 +489,44 @@ fn a_private_view_of_a_hidden_element_is_as_one_of_none() {
     s.by("u1", "PATCH", "Cubes('C')/PrivateViews('New')", json!({ "SuppressEmptyRows": true })).ok();
 }
 
+#[test]
+fn a_view_and_a_subset_tell_no_name_of_a_hidden_dimension() {
+    let s = over_h();
+    let id = s.cellset("u1", K_BY_V);
+    s.attribute("H", "Other", "Alias");
+    s.put("}ElementAttributes_H", &["h1", "Other"], "first");
+    hide_h(&s);
+    // (Of another cube than the view's, and its elements without rights of
+    // their own.)
+    let of_h = |e: &str| native("Guess", json!([listing("A", &["a"]), listing("H", &[e])]), json!([]));
+    let titled = |e: &str| {
+        let mut t = listing("H", &[]);
+        t["Selected@odata.bind"] = bind(&[("H", e)])[0].clone();
+        native("Guess", json!([listing("A", &["a"])]), json!([t]))
+    };
+    s.by("u1", "POST", "Cubes('C')/PrivateViews", native("Own", json!([listing("A", &["a"])]), json!([]))).ok();
+    let answers = |e: &str| {
+        let of = |r: Answer| {
+            assert!(r.status >= 400, "{}", r.text);
+            (r.status, r.text.replace(e, "*"))
+        };
+        let rows = json!({ "Rows": [listing("H", &[e])] });
+        let subset = json!({ "Subset": { "Name": "Guess", "Elements@odata.bind": bind(&[("H", e)]) } });
+        let from = format!("Cellsets('{id}')/Axes(0)/Hierarchies('H')");
+        [
+            of(s.by("u1", "POST", "Cubes('C')/PrivateViews", of_h(e))),
+            of(s.by("u1", "POST", "Cubes('C')/PrivateViews", titled(e))),
+            of(s.by("u1", "PATCH", "Cubes('C')/PrivateViews('Own')", rows)),
+            of(s.by("u1", "POST", &act(&from, "CreateSessionSubset"), subset.clone())),
+            of(s.by("u1", "POST", &act(&hier("H"), "CreateSessionSubset"), subset)),
+        ]
+    };
+    let none = answers("nope");
+    assert_eq!((none[0].0, none[1].0, none[2].0), (400, 400, 400), "{none:?}");
+    assert_eq!(answers("h1"), none);
+    assert_eq!(answers("first"), none);
+}
+
 // ----- picklists -----
 
 #[test]

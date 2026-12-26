@@ -647,13 +647,18 @@ pub(super) fn axis_entries(
 
 /// Refuses the elements that a view's definition names and the caller may
 /// not read, with those that are not there: both are not found, the first
-/// of them told.
+/// of them told. (What it names of a dimension that is not the cube's is
+/// refused for that, whether or not it is there: `NativeView::check`.)
 fn refuse_hidden<'v>(
     model: &Model,
+    cube: &Cube,
     axes: impl Iterator<Item = &'v saltydb_core::view::ViewAxis>,
     titles: impl Iterator<Item = &'v saltydb_core::view::ViewTitle>,
 ) -> R<()> {
     let seen = |axis: &saltydb_core::view::ViewAxis, names: &[String]| -> R<()> {
+        if cube.dimension_position(&axis.dimension).is_none() {
+            return Ok(());
+        }
         let Ok(d) = model.dimension(&axis.dimension) else { return Ok(()) };
         let Some(h) = d.hierarchy(&axis.hierarchy) else { return Ok(()) };
         names.iter().try_for_each(|e| element_seen(model, d, h, e).map(drop)).map_err(Reply::from)
@@ -710,7 +715,12 @@ fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view:
     };
     // (What is not there is told first, as on the reference server.)
     let titles = native.titles.iter();
-    refuse_hidden(model, native.columns.iter().chain(&native.rows).chain(titles.clone().map(|t| &t.axis)), titles)?;
+    refuse_hidden(
+        model,
+        cube,
+        native.columns.iter().chain(&native.rows).chain(titles.clone().map(|t| &t.axis)),
+        titles,
+    )?;
     native.check(model, cube)?;
     match native.placed(cube) {
         Placed::Once => Ok(View { name, kind: ViewKind::Native(native) }),
@@ -1268,6 +1278,7 @@ pub(super) fn patch_ops(
                 let titles = parsed.titles.iter().flatten();
                 refuse_hidden(
                     model,
+                    c,
                     parsed.columns.iter().chain(&parsed.rows).flatten().chain(titles.clone().map(|t| &t.axis)),
                     titles,
                 )?;
