@@ -112,8 +112,8 @@ These expectations are a contract: if one changes, client compatibility has chan
 HTTP servers): routed writes, MDX pushdown, remote cell reads, transaction limits, catch-up
 of a restarted node, and leader failover (the leader of the catalog and a shard is stopped;
 writes and reads continue on the other nodes and the old leader rejoins).
-The `on_a_cluster` tests replay the whole blackbox suite through the non-bootstrap node
-of a two-node cluster; expected outputs are the same as on a single node.
+The `on_a_cluster` tests replay the whole blackbox suite through the node
+of a two-node cluster that did not found it; expected outputs are the same as on a single node.
 
 ### A cluster in containers
 

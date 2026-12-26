@@ -417,8 +417,16 @@ server started on the folder does not open it. A database that is shut down take
 older vote and a shorter log than the node has already acknowledged to the others, and nothing
 reports it. To bring a node back, remove it from the cluster (`RemoveNode`), empty its data
 folders, start it and add it again (`AddNode`): it gets a number no node had, and is sent a
-snapshot. Started on emptied folders alone it takes part in nothing. A backup of a data folder restores a single server, or a whole cluster stopped
-and restored together.
+snapshot. Started on emptied folders alone it takes part in nothing.
+
+**A whole cluster is restored** from copies of all its nodes' data folders, all made while every
+node was stopped. Put each node's copy in the place of its folder; no node goes on with the folder
+it had, a node added since the copies neither (empty its folders and add it again). Give the
+cluster a new `Cluster.Secret` in every node's configuration before the first start. Without one, a
+node left on its own folder, or a node of the cluster the copies were made of that still runs, is
+taken for one of the restored cluster: its number and its log are genuine, of a history that was
+given up, and it could bring that back over what was committed since. Nothing detects it. The same
+goes for a copy of a cluster that is to run beside it.
 
 The catalog log and the shard logs are merged on the
 catalog LSN tag: a shard record tagged `L` is applied after catalog record `L` and before
