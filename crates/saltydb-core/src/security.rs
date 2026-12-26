@@ -367,7 +367,9 @@ pub fn kept_when_cleared(model: &Model, cube: &str) -> Option<impl Fn(&[ElementI
 /// (see `KEPT_WHEN_CLEARED`): of a disabled user `IsDisabled` whatever the
 /// cell said, so that no clear enables one, but where the transaction has
 /// written the cell (`written`), whose users follow as it commits. (One a
-/// rule gives is not written: it is as it was.)
+/// rule gives is not written: it is as it was. Nor is one at a total of
+/// users, whose value is that of the users under it: written, it was
+/// refused, and the clear with it.)
 pub(crate) fn cells_kept(
     model: &Model,
     written: impl Fn(&[ElementId]) -> bool,
@@ -375,7 +377,8 @@ pub(crate) fn cells_kept(
     let cube = model.cube(CLIENT_PROPERTIES)?;
     let clients = model.dimension(CLIENTS)?;
     let mut out = Vec::new();
-    for u in clients.default_hierarchy().into_iter().flat_map(|h| h.members()) {
+    let totals = |u: &ElementId| clients.element_type(*u) == crate::ElementType::Consolidated;
+    for u in clients.default_hierarchy().into_iter().flat_map(|h| h.members()).filter(|u| !totals(u)) {
         let disabled = model.user(clients.element_name(u)).map(|user| !user.enabled);
         for property in KEPT_WHEN_CLEARED {
             let Some(p) = model.control_id(CLIENT_PROPERTIES, property) else { continue };

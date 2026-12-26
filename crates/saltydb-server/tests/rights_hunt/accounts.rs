@@ -485,6 +485,32 @@ fn a_clear_of_the_users_properties_enables_nobody() {
 }
 
 #[test]
+fn users_under_a_total_are_kept_by_a_clear() {
+    for clear in [
+        "CubeClearData('}ClientProperties');",
+        "ViewCreate('}ClientProperties', 'v'); ViewZeroOut('}ClientProperties', 'v');",
+    ] {
+        let s = with_properties();
+        everyone(&s);
+        assert_eq!(property(&s, "Everyone", "MaximumPorts"), 7);
+        s.run(clear);
+        kept(&s, clear);
+        assert_eq!(property(&s, "Everyone", "MaximumPorts"), Value::Null, "{clear}");
+        assert_eq!(property(&s, "Everyone", "IsDisabled"), 1, "{clear}");
+    }
+}
+
+/// The users beneath one total.
+fn everyone(s: &Server) {
+    let everyone = json!({ "Name": "Everyone", "Type": "Consolidated" });
+    s.admin("POST", &format!("{}/Elements", hier("}Clients")), everyone);
+    for u in ["u1", "u2", "u3"] {
+        let edge = json!({ "ParentName": "Everyone", "ComponentName": u, "Weight": 1 });
+        s.admin("POST", &format!("{}/Edges", hier("}Clients")), edge);
+    }
+}
+
+#[test]
 fn a_clear_in_a_run_leaves_accounts_as_the_run_had_them() {
     let s = with_properties();
     s.run(
@@ -499,13 +525,7 @@ fn a_clear_in_a_run_leaves_accounts_as_the_run_had_them() {
 #[test]
 fn a_spread_that_clears_enables_nobody() {
     let s = with_properties();
-    // Everyone beneath one total.
-    let everyone = json!({ "Name": "Everyone", "Type": "Consolidated" });
-    s.admin("POST", &format!("{}/Elements", hier("}Clients")), everyone);
-    for u in ["u1", "u2", "u3"] {
-        let edge = json!({ "ParentName": "Everyone", "ComponentName": u, "Weight": 1 });
-        s.admin("POST", &format!("{}/Edges", hier("}Clients")), edge);
-    }
+    everyone(&s);
     let clear = |at: &str, property: &str| {
         s.write(ADMIN, "}ClientProperties", &[at, property], "C").ok();
     };
