@@ -301,8 +301,15 @@ fn takes_its_number_and_dies(nodes: &Nodes, me: &str, list: &[&str]) {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         match read_msg(&mut s) {
             Ok(Msg::Number) => {
-                let _ =
-                    write_msg(&mut s, &Msg::NumberIs(NumberTold { held: NO_NUMBER, used: None, without: Vec::new() }));
+                let _ = write_msg(
+                    &mut s,
+                    &Msg::NumberIs(NumberTold {
+                        held: NO_NUMBER,
+                        used: None,
+                        without: Vec::new(),
+                        founded: Vec::new(),
+                    }),
+                );
             }
             Ok(Msg::TakeNumber { .. }) => {
                 let _ = write_msg(&mut s, &Msg::Ok);
@@ -511,6 +518,9 @@ fn a_number_is_taken_only_where_none_counts() {
     give("c", &["Q".into()], 6, &joined, false).unwrap();
     let late = with(|m| (m.cluster, m.next, m.nodes[1].id, m.shards[1]) = (12, 6, 5, vec![5]));
     refused(give("c", &p, 5, &late, false), "it was given a later one");
+    // Nor does a founding take the place of that: node a lost its folders.
+    refused(give("a", &p, 2, &with(|m| m.cluster = 13), true), "it is being added to a cluster that runs");
+    assert_eq!((b.held(), kept(dir.path(), "P")), (held(12, 6), Some(held(12, 6))));
 
     // Once a group ran in the folder of P the number stays.
     let db = registry.get("P").unwrap().clone();
@@ -624,7 +634,7 @@ fn a_membership_of_before_is_passed_over() {
 /// back, under a number no node had.
 #[test]
 fn a_node_whose_folder_was_emptied_waits_to_be_added_again() {
-    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let nodes = Nodes::new(&["a", "b", "c", "d"], 3);
     let list = ["a", "b", "c"];
     let mut running: Vec<(&str, Arc<Registry>)> = list.iter().map(|me| (*me, nodes.start(me, &list))).collect();
     let all = |running: &[(&str, Arc<Registry>)]| {
@@ -637,7 +647,11 @@ fn a_node_whose_folder_was_emptied_waits_to_be_added_again() {
         let at = running.iter().position(|(n, _)| *n == me).unwrap();
         stopped(running.remove(at).1);
         std::fs::remove_dir_all(nodes.folder(me, "P")).unwrap();
-        let wiped = nodes.start(me, &list);
+        // (The founder tells nobody a number: node d, which is new and may
+        // be about to be added, among them.)
+        let with_new = ["a", "b", "c", "d"];
+        let new = (me == "a").then(|| nodes.start("d", &with_new));
+        let wiped = nodes.start(me, if me == "a" { &with_new } else { &list });
         std::thread::sleep(Duration::from_millis(1200));
         let refs: Vec<&Arc<Registry>> = running.iter().map(|(_, n)| n).chain([&wiped]).collect();
         assert_eq!(cluster(&wiped).held(), NO_NUMBER, "{}", said(&refs));
@@ -645,6 +659,12 @@ fn a_node_whose_folder_was_emptied_waits_to_be_added_again() {
         assert!(!groups_in(&nodes.folder(me, "P")) && cluster(&wiped).raft("P", None).is_none());
         let why = cluster(&wiped).waiting();
         assert!(why.contains("RemoveNode") && why.contains("AddNode"), "{why}");
+        if let Some(new) = new {
+            let says = || cluster(&wiped).waiting().contains("of a cluster already");
+            wait_long("every node to answer", says, || said(&refs));
+            assert_eq!(cluster(&new).held(), NO_NUMBER, "a number of a second cluster");
+            stopped(new);
+        }
         let through = cluster(&running[0].1);
         again(|| through.remove_node(me));
         again(|| through.add_node(me, &format!("127.0.0.1:{}", nodes.ports[me])));
@@ -681,6 +701,17 @@ fn a_database_configured_later_is_founded_with_the_nodes_of_now() {
     let some: Vec<Arc<Registry>> = ["a", "c", "d"].iter().map(|me| start(me, &["Budget", "P"])).collect();
     let refs: Vec<&Arc<Registry>> = some.iter().collect();
     wait_led(&refs);
+    // (The others are not to be emptied and added again for it.)
+    let why = closed(refs[1], "Budget").unwrap();
+    assert!(
+        why.contains("node a (Cluster.CatalogNode) founds it once every node") && !why.contains("AddNode"),
+        "{why}"
+    );
+    let m = cluster(refs[1]).membership();
+    cluster(refs[1]).membership.write().nodes.retain(|n| n.name != "a");
+    let why = closed(refs[1], "Budget").unwrap();
+    assert!(why.contains("is none of the cluster's nodes: name one of them as the CatalogNode"), "{why}");
+    *cluster(refs[1]).membership.write() = m;
     wait_long("the reason", || cluster(refs[0]).waiting().contains("node b ("), || said(&refs));
     assert!(refs.iter().all(|n| !cluster(n).has_place("Budget")));
     again(|| cluster(refs[1]).remove_node("b"));
@@ -700,8 +731,9 @@ fn a_database_configured_later_is_founded_with_the_nodes_of_now() {
     std::fs::remove_dir_all(nodes.folder("a", "Budget")).unwrap();
     some.insert(0, start("a", &["Budget", "P"]));
     let refs: Vec<&Arc<Registry>> = some.iter().collect();
-    let says = || cluster(refs[0]).waiting().contains("database 'Budget' is in a cluster there");
-    wait_long("the reason", says, || said(&refs));
+    let why = closed(refs[0], "Budget").unwrap();
+    assert!(why.contains("node a has lost the data folder of database 'Budget'"), "{why}");
+    std::thread::sleep(Duration::from_millis(1000));
     assert!(cluster(refs[0]).raft("Budget", None).is_none() && !groups_in(&nodes.folder("a", "Budget")));
     assert_eq!(cluster(refs[0]).held(), numbered[0]);
     write(refs[0], "P", "K0", 8.0);
@@ -815,9 +847,10 @@ fn the_word_of_a_leader_just_elected_opens_no_database() {
     stopped(registry);
 }
 
-/// Every request for a database a node does not serve yet is answered 503
-/// with the reason, before who asks is looked at: the first administrator of
-/// the configuration signs in to no empty database.
+/// Every request for a database a node does not serve yet is answered 503,
+/// before who asks is looked at: the first administrator of the configuration
+/// signs in to no empty database. Nobody is told the reason there, which
+/// names the other nodes and their addresses: the event log has it.
 #[test]
 fn requests_for_a_database_not_served_yet_are_refused_before_a_sign_in() {
     use crate::testkit::{http, serve};
@@ -851,12 +884,18 @@ fn requests_for_a_database_not_served_yet_are_refused_before_a_sign_in() {
         ] {
             let (status, cookie, text) = ask(api, method, path, signed, body);
             assert_eq!((status, cookie), (503, false), "{method} {path}: {text}");
-            assert!(text.contains("The database 'P' is not served here yet") && text.contains("AddNode"), "{text}");
+            assert!(text.contains("The database 'P' is not served by this node yet"), "{text}");
+            assert!(!text.contains("127.0.0.1") && !text.contains("node a"), "{text}");
         }
     };
     refused(&b.api());
+    b.registry.shutdown();
     let a = serve(&config("a"));
     a.registry.start_cluster().unwrap();
+    assert!(closed(&a.registry, "P").unwrap().contains("node b (127.0.0.1:"));
+    refused(&a.api());
+    let b = serve(&config("b"));
+    b.registry.start_cluster().unwrap();
     for api in [a.api(), b.api()] {
         let serves = || ask(&api, "GET", "Cubes", Some(&signed), "").0 == 200;
         wait_long("the database served", serves, || said(&[&a.registry, &b.registry]));
@@ -917,5 +956,62 @@ fn no_chore_runs_while_the_database_is_not_served() {
     let before = count();
     node.run_startup_chores();
     assert!(count() > before);
+    node.shutdown();
+}
+
+/// Nor is such a database read through another one of the node's: a query
+/// of that one's that names it is refused as a request sent to it would be,
+/// also one that another node sent on. (Its cells were read as far as the
+/// node had them, with the rights its users had by then.)
+#[test]
+fn a_database_not_served_yet_is_not_read_through_another() {
+    use crate::testkit::{http, serve};
+    let nodes = Nodes::new(&["a"], 1);
+    let served = serve(&nodes.listing("a", &["a"], "a", &["P", "Q"]));
+    let node = &served.registry;
+    node.start_cluster().unwrap();
+    for db in ["P", "Q"] {
+        wait_long("a leader of every group", || led(&[node], db), || said(&[node]));
+        model(node, db, 1);
+    }
+    let c = cluster(node);
+    let key = ("Q".to_string(), None);
+    let group = c.groups.write().remove(&key).unwrap();
+    c.places.lock().get_mut("Q").unwrap().caught_up = false;
+    let from = "SELECT {[D].[D].[x]} ON 0 FROM [Q].[K0]";
+    let tuple =
+        "WITH MEMBER [M].[M].[There] AS [Q].[K0].([D].[D].[x],[M].[M].[x]) SELECT {[M].[M].[There]} ON 0 FROM [P].[K0]";
+    let ask = |mdx: &str| {
+        let body = serde_json::json!({ "MDX": mdx }).to_string();
+        let url = format!("{}/ExecuteMDX?$expand=Cells", served.api());
+        let json = [("Content-Type", "application/json")];
+        let answer = http::send("POST", &url, &json, Some(body.as_bytes())).unwrap();
+        (answer.code(), answer.into_string().unwrap())
+    };
+    let sent_on = |mdx: &str| {
+        let msg = Msg::ExecuteMdx {
+            db: "P".into(),
+            mdx: mdx.into(),
+            strict_names: false,
+            identity: None,
+            sandbox: None,
+            session_subsets: Vec::new(),
+            catalog: 0,
+        };
+        handle(c, msg, 1)
+    };
+    for mdx in [from, tuple] {
+        let (status, text) = ask(mdx);
+        assert_eq!(status, 503, "{text}");
+        assert!(text.contains("The database 'Q' is not served by this node yet"), "{text}");
+    }
+    let e = sent_on(tuple).expect_err("read on the node that leads the cube").to_string();
+    assert!(e.contains("The database 'Q' is not served by this node yet"), "{e}");
+    c.groups.write().insert(key, group);
+    for mdx in [from, tuple] {
+        let (status, text) = ask(mdx);
+        assert!(status == 201 && text.contains("\"Value\":7"), "{status} {text}");
+    }
+    assert!(matches!(sent_on(tuple), Ok(Msg::Cellset(_))));
     node.shutdown();
 }

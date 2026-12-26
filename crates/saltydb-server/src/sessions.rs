@@ -82,7 +82,7 @@ pub fn dispatch(call: &Call<'_>) -> R<Reply> {
                 }
                 ("POST", 2) if crate::compat::unqualify(&segs[1].name).as_deref() == Some("close") => {
                     sessions.close_number(s.number);
-                    if let Some(db) = (svc.resolve)(&svc.database) {
+                    if let Ok(db) = (svc.resolve)(&svc.database) {
                         db.audit_event(&svc.identity.user, "User", &s.user, format!("Session {} closed", s.number));
                     }
                     Ok(Reply::no_content())

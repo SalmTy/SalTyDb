@@ -172,7 +172,8 @@ fn a_nodes_folder_without_a_number_to_read_is_refused_as_it_is() {
 /// A node's folder opens as a single server's only once its consensus
 /// folder was taken away, with the cells the node had, and goes back into no
 /// cluster then: it would bring records no group had. Nor does a single
-/// server's into one. Nothing is written to a folder refused.
+/// server's into one: that is found once the database is open, and no number
+/// or group is written there.
 #[test]
 fn a_nodes_folder_is_no_single_servers_and_none_goes_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -400,7 +401,7 @@ fn a_vote_under_another_nodes_number_is_refused() {
 fn a_group_is_not_started_for_a_number_the_node_no_longer_has() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
-    let mine = cluster.config().local_shards()[0];
+    let mine = cluster.membership().shards_of(cluster.me())[0];
     let vote =
         || Msg::Vote { db: "P".into(), group: Some(mine), req: VoteRequest::new(openraft::Vote::new(9, 2), None) };
     // (Between the check of the message and the start.)

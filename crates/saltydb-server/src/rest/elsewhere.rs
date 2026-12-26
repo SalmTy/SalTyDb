@@ -56,7 +56,7 @@ pub(super) fn cellset_elsewhere(
         return Ok(None);
     };
     let Some(d) = &cs.database else { return Ok(None) };
-    let target = (svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?;
+    let target = (svc.resolve)(d)?;
     let identity = identity_in(db, svc, &target)?;
     Ok(Some((target, identity)))
 }

@@ -25,6 +25,8 @@ pub(super) struct NumberTold {
     pub(super) used: Option<NodeId>,
     /// Its databases that have none.
     pub(super) without: Vec<String>,
+    /// Those the cluster is founded in there.
+    pub(super) founded: Vec<String>,
 }
 
 /// The file of a database's folder `raft` that says which node it is of.
@@ -49,6 +51,13 @@ pub(crate) struct Place {
     /// Whether the catalog here was once as far as its leader's (see
     /// `Cluster::closed`).
     pub(super) caught_up: bool,
+    /// The nodes the groups may count, as this node last knew: the
+    /// cluster's, and those on their way out of it (see `Cluster::leaving`).
+    pub(super) counted: Vec<MemberNode>,
+    /// The databases of the node that are founded, this one among them, in
+    /// lower case: what the others' folders say of one whose own is gone
+    /// (see `Cluster::has_lost`).
+    pub(super) had: BTreeSet<String>,
 }
 
 impl Place {
@@ -163,6 +172,50 @@ pub(super) fn refuse_data(db: &Database) -> Result<()> {
 }
 
 impl Cluster {
+    /// Whether a database was founded here and its folder has nothing of it
+    /// any more, as the folders of the node's other databases say. (Taken
+    /// for one that is not founded yet, it was passed over as the cluster's
+    /// nodes were changed, and counted a node that was gone; and the node
+    /// that founds the cluster, once the others were removed, founded it
+    /// again, empty.)
+    pub(super) fn has_lost(&self, db: &str) -> bool {
+        let (places, name) = (self.places.lock(), db.to_ascii_lowercase());
+        !places.get(db).is_some_and(Place::used) && places.values().any(|p| p.used() && p.had.contains(&name))
+    }
+
+    /// What is to be done about a database that is lost here.
+    pub(super) fn lost(&self, db: &str) -> String {
+        let me = &self.config.node_id;
+        format!(
+            "node {me} has lost the data folder of database '{db}', which was founded: through another node remove it from the cluster (RemoveNode), empty all its data folders, start it and add it again (AddNode). (A database that is to begin again empty is taken out of every node's configuration, and put back once each node was started without it.)"
+        )
+    }
+
+    /// Brings what the folders keep of the cluster's nodes and of the node's
+    /// databases up to date. A database that is configured no more is
+    /// forgotten.
+    pub(super) fn keep_known(&self) {
+        let Some(registry) = self.serving() else { return };
+        let mut places = self.places.lock();
+        let counted: Vec<MemberNode> = self.membership().nodes.into_iter().chain(self.leaving()).collect();
+        let lower = |db: &Arc<Database>| db.name().to_ascii_lowercase();
+        let configured: BTreeSet<String> = registry.databases().map(lower).collect();
+        let used = || places.iter().filter(|(_, p)| p.used());
+        let mut had: BTreeSet<String> = used().map(|(name, _)| name.to_ascii_lowercase()).collect();
+        had.extend(used().flat_map(|(_, p)| p.had.intersection(&configured).cloned()));
+        for db in registry.databases() {
+            let Some(place) = places.get_mut(db.name()).filter(|p| p.used()) else { continue };
+            if (&place.had, &place.counted) == (&had, &counted) {
+                continue;
+            }
+            place.had.clone_from(&had);
+            place.counted.clone_from(&counted);
+            if let Err(e) = place.write(db) {
+                tracing::warn!(database = db.name(), error = %e, "the folder does not keep the cluster's nodes and the node's databases of now");
+            }
+        }
+    }
+
     /// Opens a group's log, and notes the group as one that ran in this
     /// folder: one that did before and whose own folder has nothing any more is
     /// refused. (Begun again empty it would give the votes it gave before

@@ -569,7 +569,8 @@ fn recorded_at(node: &Node, me: &str) -> String {
 }
 
 /// Nodes whose addresses were exchanged in every list find each other, though
-/// at each address the cluster has recorded another one answers. Asked to add
+/// at each address the cluster has recorded another one answers, also where
+/// a database configured since is to be founded with them. Asked to add
 /// a node it has, at the address the node has now, the cluster records that
 /// one, and the node keeps its number.
 #[test]
@@ -581,8 +582,10 @@ fn nodes_that_exchanged_their_addresses_find_each_other() {
     running.into_iter().for_each(stopped);
     let (b, c) = (nodes.ports["b"], nodes.ports["c"]);
     nodes.ports.extend([("b", c), ("c", b)]);
-    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, &list)).collect();
+    let start = |me: &&str| started(&nodes.listing(me, &list, "a", &["P", "Budget"]));
+    let running: Vec<Node> = list.iter().map(start).collect();
     let all: Vec<&Node> = running.iter().collect();
+    wait_long("the database founded", || led(&all, "Budget"), || said(&all));
     // (None is passed over: each has what every other wrote.)
     for (i, node) in all.iter().enumerate() {
         let (cube, value) = (format!("K{i}"), 10.0 + i as f64);
@@ -704,4 +707,167 @@ fn a_later_database_is_founded_with_a_node_its_founder_missed() {
     model(&others[2], "Budget", 3);
     drop(all);
     others.into_iter().chain([a]).for_each(stopped);
+}
+
+/// A node that lost the folder of one database, and still has another's,
+/// neither changes the cluster's nodes, which would leave those of the lost
+/// one as they were with nobody told so, nor founds that one again once it is
+/// the only node left: it is number 1 in the groups of that one already, and
+/// what they had committed is on the other node. (`RemoveNode` of the other was
+/// answered 204, and the database was served empty a moment later.) Nor are
+/// the nodes changed through one that never had a database the others have.
+#[test]
+fn a_node_that_lost_a_database_changes_no_nodes_and_founds_it_no_more() {
+    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let start = |me: &str, databases: &[&str]| started(&nodes.listing(me, &["a", "b", "c"], "a", databases));
+    let first: Vec<Node> = ["a", "b", "c"].iter().map(|me| start(me, &["P", "Q"])).collect();
+    let all: Vec<&Node> = first.iter().collect();
+    for db in ["P", "Q"] {
+        wait_long("a leader of every group", || led(&all, db), || said(&all));
+    }
+    model(all[1], "Q", 1);
+    let refused = |node: &Node, why: &str| {
+        let at = address(&nodes, "b");
+        for change in [cluster(node).remove_node("b"), cluster(node).add_node("b", &at)] {
+            let e = change.expect_err("the nodes changed in one database of two");
+            assert!(is_transport(&e) && e.to_string().contains(why), "{e}");
+        }
+    };
+    drop(all);
+    let [a, b, c] = <[Node; 3]>::try_from(first).ok().unwrap();
+    stopped(a);
+    std::fs::remove_dir_all(nodes.folder("a", "Q")).unwrap();
+    let a = start("a", &["P", "Q"]);
+    wait_long("the others to lead", || led(&[&a, &b, &c], "P") && led(&[&a, &b, &c], "Q"), || said(&[&a, &b, &c]));
+    refused(&a, "node a has lost the data folder of database 'Q'");
+    let m = cluster(&a).membership();
+    let e = cluster(&a).take_number("a", &["Q".into()], 1, &m, true).unwrap_err().to_string();
+    assert!(e.contains("has lost the data folder"), "{e}");
+    stopped(c);
+    let c = start("c", &["P"]);
+    wait_long("a leader of P", || led(&[&a, &b, &c], "P"), || said(&[&a, &b, &c]));
+    refused(&c, "node b has database 'Q' of the cluster");
+
+    // Node a is the only one of P.
+    let alone = without_node(&without_node(&cluster(&b).membership(), 2), 3);
+    assert!(again(|| cluster(&b).propose_nodes(b.get("P").unwrap(), &alone)));
+    wait_long("the only member", || numbering(&a).len() == 1, || said(&[&a, &b, &c]));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!cluster(&a).has_place("Q") && !groups_in(&nodes.folder("a", "Q")), "founded a second time");
+    assert!(closed(&a, "Q").unwrap().contains("has lost the data folder"));
+    [a, b, c].into_iter().for_each(stopped);
+}
+
+/// A database that is taken out of the configuration, and put back with an
+/// empty folder once the node ran without it, is a new one, and is founded.
+#[test]
+fn a_database_taken_away_and_put_back_is_founded_again() {
+    let nodes = Nodes::new(&["a"], 1);
+    let start = |databases: &[&str]| started(&nodes.listing("a", &["a"], "a", databases));
+    let a = start(&["P", "Q"]);
+    wait_long("a leader of every group", || led(&[&a], "Q"), || said(&[&a]));
+    stopped(a);
+    std::fs::remove_dir_all(nodes.folder("a", "Q")).unwrap();
+    let a = start(&["P", "Q"]);
+    assert!(closed(&a, "Q").unwrap().contains("put back once each node was started without it"));
+    stopped(a);
+    stopped(start(&["P"]));
+    let a = start(&["P", "Q"]);
+    wait_long("the database founded", || led(&[&a], "Q"), || said(&[&a]));
+    wait_long("it to be served", || closed(&a, "Q").is_none(), || said(&[&a]));
+    stopped(a);
+}
+
+/// A removal that stopped once the catalog had it is finished by asking again
+/// though every other node was started again since. The node that leaves was
+/// added after the others were given their numbers and holds the only copy of
+/// a shard: they still know it, reach it and answer it, and the shard's cells
+/// are read. (They knew it from memory only: nobody led the shard, `RemoveNode`
+/// answered 503 through every node, and `AddNode` said to empty the folder with
+/// the only copy.)
+#[test]
+fn a_removal_that_stopped_is_finished_though_the_others_were_started_again() {
+    let nodes = Nodes::new(&["a", "b", "c", "d"], 1);
+    let list = ["a", "b", "c"];
+    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, &list)).collect();
+    wait_led(&running.iter().collect::<Vec<_>>());
+    model(&running[0], "P", 6);
+    let d = nodes.start("d", &["a", "b", "c", "d"]);
+    // (No shard goes to a fourth node where three have one each.)
+    let through = cluster(&running[0]).clone();
+    add(&nodes, &running[0], "d");
+    let id = number(&d);
+    let mut m = raised(&again(|| through.recorded()));
+    m.shards[2] = vec![id];
+    let p = running[0].get("P").unwrap().clone();
+    assert!(again(|| through.propose_nodes(&p, &m)));
+    let on = vec![m.node(id).unwrap().clone()];
+    again(|| through.change_group("P", Some(2), on.clone(), false));
+    let left = without_node(&m, id);
+    assert!(again(|| through.propose_nodes(&p, &left)));
+    let has = |n: &Node| cluster(n).leaving().iter().any(|n| n.id == id);
+    wait_long("the removal on every node", || running.iter().all(has), || said(&running.iter().collect::<Vec<_>>()));
+    drop((p, through));
+    running.into_iter().for_each(stopped);
+
+    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, &list)).collect();
+    let all: Vec<&Node> = running.iter().chain([&d]).collect();
+    assert!(running.iter().all(has), "{}", said(&all));
+    let e = again(|| match cluster(&running[1]).add_node("d", &address(&nodes, "d")) {
+        Err(e) if !is_transport(&e) => Ok(e.to_string()),
+        other => other.map(|()| panic!("added with the folder of number {id}")),
+    });
+    assert!(e.contains("finish its removal first (RemoveNode)"), "{e}");
+    again(|| cluster(&running[1]).remove_node("d"));
+    let all: Vec<&Node> = running.iter().collect();
+    wait_led(&all);
+    // Every cube's cells are where its shard is now.
+    let m = cluster(all[0]).membership();
+    assert_ne!(m.shards[2], [id]);
+    for i in 0..6 {
+        let cube = format!("K{i}");
+        let shard = running[0].get("P").unwrap().model().cube(&cube).unwrap().shard();
+        let holder = all.iter().find(|n| m.shards[shard as usize].contains(&number(n))).unwrap();
+        wait_cell(&[holder], &cube, 7.0);
+    }
+    // Once it has left it is forgotten.
+    let gone = || running.iter().all(|n| !has(n) && !cluster(n).counted("d"));
+    wait_long("the node gone", gone, || said(&all));
+    drop(all);
+    running.into_iter().chain([d]).for_each(stopped);
+}
+
+/// A node that has left the cluster is answered no more by one that is
+/// started again, though the others do not run and cannot say so: one of
+/// those the cluster was founded with too. (It was known from the founding
+/// again, and answered until every member of every group had said that it was
+/// gone.)
+#[test]
+fn a_node_that_left_is_not_let_in_by_one_started_again() {
+    let (nodes, running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    remove(&running[0], "c");
+    let seen_off = |n: &Node| cluster(n).leaving().is_empty() && cluster(n).membership().nodes.len() == 2;
+    wait_long("the node gone", || running[..2].iter().all(seen_off), || said(&running.iter().collect::<Vec<_>>()));
+    running.into_iter().for_each(stopped);
+    let b = nodes.start("b", &["a", "b"]);
+    assert_eq!((numbering(&b).len(), number(&b)), (2, 2));
+    assert!(!cluster(&b).counted("c") && cluster(&b).node_name(3).is_none(), "{:?}", cluster(&b).leaving());
+    stopped(b);
+}
+
+/// A node that is to be added and whose own list lacks the node the request
+/// was sent to refuses that one: the answer says so, and which node to ask.
+/// (It was 500, "peer authentication failed", of no node.)
+#[test]
+fn a_node_that_does_not_name_the_one_asked_is_said_to() {
+    let (nodes, running) = founded(&["a", "b", "c", "d"], &["a", "b", "c"]);
+    let d = nodes.start("d", &["a", "b", "d"]);
+    let e = cluster(&running[2]).add_node("d", &address(&nodes, "d")).expect_err("added by a stranger");
+    let says = format!("node d ({}) refused node c", address(&nodes, "d"));
+    assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    let e = e.to_string();
+    assert!(e.contains(&says) && e.contains("Cluster.Nodes") && e.contains("a node that is in its list"), "{e}");
+    add(&nodes, &running[1], "d");
+    wait_cell(&[&d], "K0", 7.0);
+    running.into_iter().chain([d]).for_each(stopped);
 }

@@ -53,12 +53,24 @@ impl Cluster {
         registry.databases().filter(|db| !self.has_place(db.name())).try_for_each(|db| refuse_data(db))
     }
 
-    /// What this node waits for, where it is no node of a cluster yet.
+    /// What this node waits for, where it is no node of a cluster yet, or a
+    /// database of its is not founded.
     pub(crate) fn waiting(&self) -> String {
         let (me, founder) = (&self.config.node_id, &self.config.catalog_node);
         let why = self.waits.lock().clone();
         if !why.is_empty() {
             return why;
+        }
+        // (Told to be added, a node of a cluster would be emptied for nothing.)
+        if self.held() != NO_NUMBER {
+            return match self.membership.read().id_of(founder) {
+                Some(_) => format!(
+                    "the database is not founded yet: node {founder} (Cluster.CatalogNode) founds it once every node of the cluster runs and has it in its configuration, and its event log says which it waits for"
+                ),
+                None => format!(
+                    "the database is not founded yet, and node {founder} (Cluster.CatalogNode), which would, is none of the cluster's nodes: name one of them as the CatalogNode in every node's configuration and start the nodes again"
+                ),
+            };
         }
         format!(
             "node {me} has no number in the cluster yet. Node {founder} (Cluster.CatalogNode) gives it one as the cluster starts for the first time, once every node runs; a cluster that runs already, as it is added (AddNode; a node whose data folders were emptied is removed first, RemoveNode)"
@@ -70,9 +82,6 @@ impl Cluster {
     /// tries until they do.
     pub(super) fn found_or_wait(self: &Arc<Self>, registry: &Arc<Registry>) -> Result<()> {
         if !self.config.is_catalog() {
-            if registry.databases().any(|db| !self.has_place(db.name())) {
-                tracing::info!("{}", self.waiting());
-            }
             return Ok(());
         }
         let step = |cluster: &Arc<Cluster>, registry: &Registry| -> Result<bool> {
@@ -114,7 +123,9 @@ impl Cluster {
     /// another database is founded already: those founded, and why others
     /// are not.
     fn found(&self, registry: &Registry) -> (Vec<Arc<Database>>, Option<Error>) {
-        let without: Vec<&Arc<Database>> = registry.databases().filter(|db| !self.has_place(db.name())).collect();
+        // (Not one that was, and is lost here.)
+        let without: Vec<&Arc<Database>> =
+            registry.databases().filter(|db| !self.has_place(db.name()) && !self.has_lost(db.name())).collect();
         if without.is_empty() {
             return (Vec::new(), None);
         }
@@ -144,10 +155,16 @@ impl Cluster {
         }
         let mut m = if used { self.membership() } else { self.listed(0) };
         let mut above = self.held().cluster;
-        for told in self.each_other(&m, |_| Msg::Number)? {
+        for (node, told) in self.each_other(&m, |_| Msg::Number)? {
             let Msg::NumberIs(told) = told else {
                 return Err(io_err(format!("unexpected reply {}", told.kind())));
             };
+            // (No first start: the others are told nothing. Told their
+            // numbers all the same, a node that was just being added to the
+            // cluster that runs, and was not in it yet, took this one.)
+            if let Some(number) = told.used.filter(|_| !used) {
+                return Err(io_err(format!("node {} is number {number} of a cluster already. {AFRESH}", node.name)));
+            }
             above = above.max(told.held.cluster);
         }
         if !used {
@@ -184,12 +201,23 @@ impl Cluster {
     }
 
     /// Asks every node of `m` but this one, all at once: what each answered,
-    /// or what those that did not failed with.
-    fn each_other(&self, m: &ClusterMembership, msg: impl Fn(&MemberNode) -> Msg + Sync) -> Result<Vec<Msg>> {
+    /// or what those that did not failed with. Where this node is one of a
+    /// cluster already, so are they, and each is asked by its number,
+    /// wherever it is found (see `Cluster::reach`): a node that moved was
+    /// looked for at the address recorded only, where another one may run.
+    fn each_other<'a>(
+        &self,
+        m: &'a ClusterMembership,
+        msg: impl Fn(&MemberNode) -> Msg + Sync,
+    ) -> Result<Vec<(&'a MemberNode, Msg)>> {
         let others: Vec<&MemberNode> = m.nodes.iter().filter(|n| n.name != self.config.node_id).collect();
-        let msg = &msg;
+        let (msg, numbered) = (&msg, self.places.lock().values().any(Place::used));
         let answers: Vec<Result<Msg>> = std::thread::scope(|s| {
-            let asked: Vec<_> = others.iter().map(|n| s.spawn(move || self.ask_unnumbered(n, &msg(n)))).collect();
+            let ask = |n: &MemberNode| match numbered {
+                true => self.call(n.id, &msg(n), true, Wait::For(NUMBER_WAIT)),
+                false => self.ask_unnumbered(n, &msg(n)),
+            };
+            let asked: Vec<_> = others.iter().map(|n| s.spawn(move || ask(n))).collect();
             asked.into_iter().map(|a| a.join().unwrap_or_else(|_| Err(io_err("asking a node failed")))).collect()
         });
         let failed: Vec<String> = others
@@ -201,7 +229,7 @@ impl Cluster {
             })
             .collect();
         match failed.is_empty() {
-            true => answers.into_iter().collect(),
+            true => others.into_iter().zip(answers).map(|(n, a)| Ok((n, a?))).collect(),
             false => Err(io_err(failed.join("; "))),
         }
     }
@@ -228,7 +256,8 @@ impl Cluster {
         let places = self.places.lock();
         let used = places.values().find(|p| p.used()).map(|p| p.number);
         let without = names.filter(|name| !places.contains_key(name)).collect();
-        Msg::NumberIs(NumberTold { held: self.held(), used, without })
+        let founded = places.iter().filter(|(_, p)| p.used()).map(|(name, _)| name.clone()).collect();
+        Msg::NumberIs(NumberTold { held: self.held(), used, without, founded })
     }
 
     /// Takes the number another node gives this one in these databases (see
@@ -267,6 +296,9 @@ impl Cluster {
                 m.shards.len()
             ));
         }
+        if let Some(db) = databases.iter().find(|db| self.has_lost(db)) {
+            return refused(self.lost(db));
+        }
         let (new, held) = (Numbered { cluster: m.cluster, number }, self.held());
         let mut given = Vec::new();
         {
@@ -279,6 +311,8 @@ impl Cluster {
                 if founding && m.next != next {
                     return refused(format!("the cluster's nodes were changed since ({next}, not {})", m.next));
                 }
+            } else if founding && places.values().any(|p| p.joined) {
+                return refused("it is being added to a cluster that runs".into());
             } else if (founding && new.cluster < held.cluster)
                 || (new.cluster == held.cluster && new.number < held.number)
             {
@@ -337,6 +371,8 @@ impl Cluster {
                     founds: founds.clone(),
                     started: BTreeSet::new(),
                     caught_up: false,
+                    counted: m.nodes.clone(),
+                    had: BTreeSet::new(),
                 };
                 place.write(db)?;
                 places.insert(db.name().to_string(), place);
@@ -344,7 +380,7 @@ impl Cluster {
             counted
         };
         if !counted {
-            self.take_up(new, m);
+            self.take_up(new, m, &m.nodes);
         }
         let m = self.membership();
         databases.iter().for_each(|db| self.place_shards(db, &m));
@@ -396,8 +432,10 @@ impl Cluster {
     /// password of the configuration.) A node that was that far serves what
     /// it has, though nobody else runs.
     pub(crate) fn closed(&self, db: &Database) -> Option<String> {
+        // (One that has a number and is not founded has yet to hear of it.)
         let place = self.places.lock().get(db.name()).map(|p| (p.caught_up, p.number));
         let number = match place {
+            None if self.has_lost(db.name()) => return Some(self.lost(db.name())),
             None => return Some(self.waiting()),
             Some((true, _)) => return None,
             Some((false, number)) => number,

@@ -523,10 +523,6 @@ impl ClusterConfig {
             .unwrap_or_else(|| &self.nodes[shard as usize % self.nodes.len()])
     }
 
-    pub fn local_shards(&self) -> Vec<u32> {
-        (0..self.shard_count()).filter(|s| self.replicas(*s).iter().any(|n| n.id == self.node_id)).collect()
-    }
-
     pub fn is_catalog(&self) -> bool {
         self.node_id == self.catalog_node
     }

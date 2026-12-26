@@ -113,7 +113,7 @@ fn root_action_inner(
             let query = mdx::parser::parse_query_of(text).map_err(mdx_error)?;
             // `FROM [database].[cube]`: runs as the caller's user in that database.
             if let Some(d) = query.cube.database.as_ref().filter(|d| !names_equal(d, &svc.database)) {
-                let target = (svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?;
+                let target = (svc.resolve)(d)?;
                 let identity = crate::rest::identity_in(&*db, svc, &target)?;
                 return crate::rest::in_database(&target, &identity, || {
                     execute_query(db, svc, query, text, opts, &identity)
@@ -170,7 +170,7 @@ struct OtherDatabases {
     own: String,
     mode: crate::config::SecurityMode,
     identity: crate::auth::Identity,
-    resolve: Arc<dyn Fn(&str) -> Option<Arc<saltydb_core::Database>> + Send + Sync>,
+    resolve: Arc<dyn Fn(&str) -> saltydb_core::Result<Arc<saltydb_core::Database>> + Send + Sync>,
 }
 
 /// A caller's view of another database's members.
@@ -195,7 +195,7 @@ impl mdx::MemberFilter for ForeignFilter {
 pub(crate) fn other_databases(
     own: &saltydb_core::Database,
     identity: crate::auth::Identity,
-    resolve: Arc<dyn Fn(&str) -> Option<Arc<saltydb_core::Database>> + Send + Sync>,
+    resolve: Arc<dyn Fn(&str) -> saltydb_core::Result<Arc<saltydb_core::Database>> + Send + Sync>,
 ) -> impl mdx::Databases {
     OtherDatabases { own: own.name().to_string(), mode: crate::config::security(own).mode, identity, resolve }
 }
@@ -206,7 +206,7 @@ impl mdx::Databases for OtherDatabases {
             return Ok(None);
         }
         let denied = || Error::denied(Denial::NoRead);
-        let target = (self.resolve)(database).ok_or_else(|| Error::not_found("Database", database))?;
+        let target = (self.resolve)(database)?;
         let identity = crate::auth::identity_in(self.mode, &self.own, &self.identity, &target).ok_or_else(denied)?;
         let model = target.model();
         let name = model.cube(cube)?.name().to_string();
@@ -240,9 +240,7 @@ fn execute_query(
 ) -> R<Reply> {
     // `FROM [database].[cube]` queries another hosted database.
     let target: Option<Arc<saltydb_core::Database>> = match &query.cube.database {
-        Some(d) if !names_equal(d, &svc.database) => {
-            Some((svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?)
-        }
+        Some(d) if !names_equal(d, &svc.database) => Some((svc.resolve)(d)?),
         _ => db.database().cloned(),
     };
     let database = query.cube.database.as_ref().and_then(|d| {
@@ -411,7 +409,7 @@ fn update_cellset_as(
     let target = (|| -> R<_> {
         let other = match &cs.database {
             None => None,
-            Some(d) => Some((svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?),
+            Some(d) => Some((svc.resolve)(d)?),
         };
         let target_model = match &other {
             None => db.model(),

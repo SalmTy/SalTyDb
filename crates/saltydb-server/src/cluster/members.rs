@@ -140,6 +140,7 @@ impl Cluster {
         for (db, group) in gone {
             self.retire_later(&db, group);
         }
+        self.keep_known();
         self.see_off();
     }
 
@@ -162,6 +163,7 @@ impl Cluster {
         let _one = self.reshaping.lock();
         loop {
             let m = self.recorded()?;
+            self.refuse_in_part(&m)?;
             let done = match m.nodes.iter().find(|n| n.name == name) {
                 Some(there) => self.add_member(&m, there, address)?,
                 None => self.add_new(&m, name, address)?,
@@ -193,6 +195,12 @@ impl Cluster {
         // (Asked first: no number is spent on a node that is not there, or
         // has one for good, however often it is tried.)
         if let Some(number) = self.number_at(&node)?.used {
+            // (Emptied now, it may take the only copy of a shard with it.)
+            if self.leaving().iter().any(|n| n.id == number && n.name == name) {
+                return Err(Error::invalid(format!(
+                    "node '{name}' is on its way out of the cluster, and may hold what no other node has: finish its removal first (RemoveNode), then empty all its data folders, start it and add it again"
+                )));
+            }
             return Err(Error::invalid(format!(
                 "what runs at {address} is number {number} of a cluster already: a folder has one number for good. Stop it, empty all its data folders, start it and add it again"
             )));
@@ -237,9 +245,14 @@ impl Cluster {
 
     /// What the node at an address says of its number.
     fn number_at(&self, node: &MemberNode) -> Result<NumberTold> {
-        match self.ask_unnumbered(node, &Msg::Number)? {
-            Msg::NumberIs(told) => Ok(told),
-            other => Err(io_err(format!("unexpected reply {}", other.kind()))),
+        match self.ask_unnumbered(node, &Msg::Number) {
+            Ok(Msg::NumberIs(told)) => Ok(told),
+            // (A node that is new knows those of its own list only.)
+            Err(Error::Config(why)) => Err(Error::invalid(format!(
+                "{why}. Send the request to a node that is in its list, or name this one there and start it again"
+            ))),
+            Err(e) => Err(e),
+            Ok(other) => Err(io_err(format!("unexpected reply {}", other.kind()))),
         }
     }
 
@@ -260,6 +273,7 @@ impl Cluster {
         let _one = self.reshaping.lock();
         loop {
             let m = self.recorded()?;
+            self.refuse_in_part(&m)?;
             let Some(id) = m.id_of(name) else {
                 let known = self.leaving().iter().any(|n| n.name == name) || self.learn_of(name).is_some();
                 return match self.settle(&m)? && known {
@@ -314,6 +328,12 @@ impl Cluster {
             return Err(io_err("the node stops"));
         }
         let databases = self.databases()?;
+        if let Some(db) = self.serving().iter().flat_map(|r| r.databases()).find(|db| self.has_lost(db.name())) {
+            return Err(io_err(format!(
+                "the cluster's nodes are not changed through this node: {}",
+                self.lost(db.name())
+            )));
+        }
         for db in &databases {
             if let Some(why) = self.closed(db) {
                 return Err(io_err(format!("the cluster's nodes are not changed through this node: {why}")));
@@ -327,6 +347,33 @@ impl Cluster {
             )));
         }
         Ok(m)
+    }
+
+    /// Refuses a change of the nodes through this one where another node has a
+    /// database of the cluster's that this one has not: it would go on with
+    /// the nodes of before, and nobody be told so. (One that does not answer
+    /// may be the one to be removed, and keeps nothing from being changed.)
+    fn refuse_in_part(&self, m: &ClusterMembership) -> Result<()> {
+        let here = self.databases()?;
+        let has = |name: &String| here.iter().any(|db| db.name().eq_ignore_ascii_case(name));
+        let ask = |n: &MemberNode| match self.call(n.id, &Msg::Number, true, Wait::For(CATALOG_ASK)) {
+            Ok(Msg::NumberIs(told)) => told.founded.into_iter().find(|name| !has(name)),
+            _ => None,
+        };
+        let (me, ask) = (self.me(), &ask);
+        let missing = std::thread::scope(|s| {
+            let others = m.nodes.iter().filter(|n| n.id != me);
+            let asked: Vec<_> = others.map(|n| (n, s.spawn(move || ask(n)))).collect();
+            let told: Vec<_> = asked.into_iter().map(|(n, a)| (n, a.join().ok().flatten())).collect();
+            told.into_iter().find_map(|(n, db)| Some((n, db?)))
+        });
+        match missing {
+            None => Ok(()),
+            Some((node, db)) => Err(io_err(format!(
+                "the cluster's nodes are not changed through node {}: node {} has database '{db}' of the cluster, and this node has not (yet). Send the request to a node that has every database",
+                self.config.node_id, node.name
+            ))),
+        }
     }
 
     /// The databases the cluster is founded in, by name: two nodes that
@@ -528,6 +575,7 @@ impl Cluster {
         if !told.address.is_empty() {
             self.peers.write().entry(told.id).or_insert_with(|| self.peer_at(&told));
         }
+        self.keep_known();
         self.see_off();
         Some(told.id)
     }
@@ -555,12 +603,18 @@ impl Cluster {
     }
 
     /// A node has left every group: it is answered no more (see `counted`).
+    /// The node's folders keep that too: started again, it does not answer
+    /// that one until every other node has told once more that it is gone.
     pub(super) fn gone_for_good(&self, id: NodeId) {
-        let m = self.membership.read();
-        if m.node(id).is_none() {
+        {
+            let m = self.membership.read();
+            if m.node(id).is_some() {
+                return;
+            }
             self.gone.write().insert(id);
             self.peers.write().remove(&id);
         }
+        self.keep_known();
     }
 
     /// Whether every member of every group has applied members without a

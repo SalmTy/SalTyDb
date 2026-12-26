@@ -425,13 +425,14 @@ A node added to a cluster that runs is given its number by `AddNode`. A node who
 were emptied has none, and takes part in nothing (no group, no vote) until it is removed
 (`RemoveNode`) and added again: its number of before gave votes that it knows nothing of.
 
-**When a node serves a database.** Every request for it is answered `503` with the reason, before
-who asks is looked at, until the node's catalog was as far as its leader's one time: the node
+**When a node serves a database.** Every request for it is answered `503`, before
+who asks is looked at, as is a query of another database's that reads it, until the node's catalog was as far as its leader's one time: the node
 leads the catalog and has applied an entry of its own, or has applied all that a leader which had
 committed an entry of its own had committed when this node first took entries from it. Until then
 the database is empty or half there, and its users are those of an empty one. That it was so is
 kept in `raft/node`, so a node that starts again serves what it has though the others are down.
-No chore runs on a node that does not serve the database.
+No chore runs on a node that does not serve the database. Why it does not is in the node's event
+log, and not in the answer: anyone may ask, and the reason names the other nodes and their addresses.
 
 To upgrade a cluster, stop every node, install the release on every node, and start them: a
 node left on another release stays out of the cluster until it runs the same one.
@@ -509,7 +510,9 @@ node left on another release stays out of the cluster until it runs the same one
   catalog as a snapshot takes up the membership in it as it does from an entry. Each node watches a node on its way out until
   every member of every group has applied members without it, and answers it no more from then
   (but for the members of its groups, by which it shuts its own members down), unless its own
-  configuration names it. A node that is refused as a stranger, being neither in the configuration
+  configuration names it. Which nodes are on their way out, with their numbers and addresses, is
+  kept in `raft/node`: a node started again reaches them and answers them until then, and none
+  that had left before. A node that is refused as a stranger, being neither in the configuration
   nor in the catalog of the one it speaks to, is asked for among the others (`Nodes`), and let in as
   it tries again where one of them knows it: a node on its way out that is unknown to one that
   started meanwhile, and a node added, which may lead the catalog, that is unknown to one that was
@@ -541,7 +544,9 @@ node left on another release stays out of the cluster until it runs the same one
   One that failed halfway is finished by asking for it again, through any node: every catalog is
   brought to the newest membership recorded, one that has yet to get the change before it
   included, and every group to its members. The next change of the nodes does so too. Databases
-  that are not founded yet are left out.
+  that are not founded yet are left out. A node that lost the folder of one of its databases (the
+  folders of the others say that it had it), or that does not have one another node has, refuses a
+  change of the nodes (`503`): that database would go on with the nodes of before.
   A membership says which cluster it is and
   the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
   takes a membership of its own cluster with a higher counter only, and no number goes from one

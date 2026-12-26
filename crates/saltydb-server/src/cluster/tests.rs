@@ -649,7 +649,7 @@ fn the_secret_is_proven_not_sent() {
 fn a_group_is_started_once_and_only_for_a_shard_held() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
-    let held = cluster.config().local_shards();
+    let held = cluster.membership().shards_of(cluster.me());
     assert_eq!(held.len(), 1, "{held:?}");
     let (mine, other) = (held[0], 1 - held[0]);
     let db = registry.get("P").unwrap().clone();
@@ -699,7 +699,7 @@ fn a_group_is_started_once_and_only_for_a_shard_held() {
 fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
-    let mine = cluster.config().local_shards()[0];
+    let mine = cluster.membership().shards_of(cluster.me())[0];
     let db = registry.get("P").unwrap().clone();
     start_group(&cluster, &db, Some(mine), None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -766,7 +766,7 @@ fn a_transfer_written_while_another_began_does_not_give_that_one_up() {
 fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
-    let mine = cluster.config().local_shards()[0];
+    let mine = cluster.membership().shards_of(cluster.me())[0];
     let db = registry.get("P").unwrap().clone();
     start_group(&cluster, &db, Some(mine), None).unwrap();
     let raft = cluster.raft("P", Some(mine)).unwrap();
@@ -964,7 +964,7 @@ fn a_group_shut_down_while_it_applies_an_entry_is_started_again_only_after_it() 
 fn a_member_is_not_shut_down_for_the_members_of_a_node_that_is_behind() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
-    let mine = cluster.config().local_shards()[0];
+    let mine = cluster.membership().shards_of(cluster.me())[0];
     let db = registry.get("P").unwrap().clone();
     start_group(&cluster, &db, Some(mine), None).unwrap();
     let raft = cluster.raft("P", Some(mine)).unwrap();

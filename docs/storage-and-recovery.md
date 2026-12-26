@@ -239,10 +239,11 @@ that names both, in the event log of each ([sharding](design/sharding.md#inter-n
 
 **A cluster node's folder is that node's.** `DataDirectory/raft/node` keeps the node's `NodeId`, the
 number it is counted under in the consensus groups, the cluster as it was when the number was
-taken, and the groups that ever ran in the folder. The node gets it as the cluster is founded, or
+taken, the groups that ever ran in the folder, which databases the node has, and the
+nodes of the cluster with those on their way out of it. The node gets it as the cluster is founded, or
 as it is added ([sharding](design/sharding.md#inter-node-protocol)). A node votes under the number of its folder,
 whatever its `Nodes` list has become since. A start is refused, with nothing written to the
-folder, where:
+folder but in the last case, where:
 
 * the folder is another node's (another `NodeId`), or the folders of two databases were counted
   under two numbers;
@@ -250,7 +251,13 @@ folder, where:
 * the configuration has no `Cluster` section. To go on with such a folder as a single server remove
   its `raft` folder: the last writes, acknowledged ones too, may then be missing, and the folder
   cannot go back to the cluster;
-* the database holds data and was no cluster node's.
+* the database holds data and was no cluster node's. (This is seen once the database is open: its
+  recovery and the `Started` line of its audit log are written as at any start, no number and no
+  group is, and it still opens without a `Cluster` section.)
+
+A folder that was a cluster node's and went on as a single server's under 0.9.0-beta.27 or earlier
+does not open, nor does a backup of it, where nodes had been added to that cluster or removed: its
+model holds the cluster's nodes without the numbers this version needs.
 
 A group that ran in the folder and whose own folder (`raft/<group>/`) is gone stops the start as
 well: begun again empty, the node would give votes it has given.
