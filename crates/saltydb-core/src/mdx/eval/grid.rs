@@ -560,6 +560,9 @@ impl<'a> Evaluator<'a> {
                     }
                     match self.eval(item, ctx, None)? {
                         V::Member(Some(m)) => members.push(m),
+                        // (Hidden from the user: the whole formula gives
+                        // nothing, see `hidden_cell`.)
+                        V::Member(None) if self.secured => return Ok(None),
                         // A member that does not exist: no tuple, no value.
                         V::Member(None) => return Ok(Some(BlockExpr::Const(V::Empty))),
                         _ => return Ok(None),

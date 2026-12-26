@@ -20,10 +20,10 @@ impl<'a> Evaluator<'a> {
         self.named_cube(&target)?;
         let mut given: Vec<Mem> = Vec::new();
         for i in items {
-            let v = self.eval(i, ctx, None)?;
-            match v {
-                V::Member(None) => return Ok(V::Empty),
-                other => given.extend(self.to_tuple(other)?),
+            match self.eval_hiding(i, ctx, None)? {
+                (V::Member(None), true) => return self.hidden_cell(),
+                (V::Member(None), false) => return Ok(V::Empty),
+                (other, _) => given.extend(self.to_tuple(other)?),
             }
         }
         // The query's own cube, at a calculated member of the query (named
@@ -113,7 +113,7 @@ impl<'a> Evaluator<'a> {
                         .first_root_of(h, |_| true)
                         .ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?;
                     if self.secured && self.hidden(default) {
-                        return Ok(V::Empty);
+                        return self.hidden_cell();
                     }
                     default.element().expect("an element is a hierarchy's default member")
                 }
@@ -200,7 +200,7 @@ impl<'a> Evaluator<'a> {
         // A cell the user may not read is empty to an expression, by its
         // cube's name as by its members alone (see `cell`).
         if self.named_cube(target)? && self.filter.cell_hidden(target, &ids) {
-            return Ok(V::Empty);
+            return self.hidden_cell();
         }
         self.read_held(target, ids)
     }
@@ -378,8 +378,11 @@ impl<'a> Evaluator<'a> {
         mut ids: Vec<ElementId>,
         met: &[(usize, Arc<Meet>)],
     ) -> Result<V> {
-        if met.iter().any(|(_, meet)| meet.leaves.is_empty() || self.at_hidden_leaf(target, meet)) {
+        if met.iter().any(|(_, meet)| meet.leaves.is_empty()) {
             return Ok(V::Empty);
+        }
+        if met.iter().any(|(_, meet)| self.at_hidden_leaf(target, meet)) {
+            return self.hidden_cell();
         }
         for (p, meet) in met {
             ids[*p] = meet.leaves[0].0;
@@ -389,7 +392,7 @@ impl<'a> Evaluator<'a> {
         }
         let hides = self.named_cube(target)?;
         if hides && self.met_hidden(target, &ids, met) {
-            return Ok(V::Empty);
+            return self.hidden_cell();
         }
         // As a total of the cube is worked out, where it can be. (The
         // leaves' cells of another node's cube without rules add up to the
@@ -452,6 +455,24 @@ impl<'a> Evaluator<'a> {
         if let Some(source) = &foreign.source {
             there = there.with_source(&**source);
         }
+        // (What is hidden there ends the formula here.)
+        there.in_formula = self.in_formula;
+        let v = self.foreign_cell(database, cube, &foreign, &target, &mut there, items, ctx);
+        self.hid |= there.hid;
+        v
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn foreign_cell(
+        &mut self,
+        database: &str,
+        cube: &str,
+        foreign: &ForeignCube,
+        target: &Arc<Cube>,
+        there: &mut Evaluator<'_>,
+        items: &[Expr],
+        ctx: &[Mem],
+    ) -> Result<V> {
         let mut c = there.default_context()?;
         for p in 0..there.dims.len() {
             let dim = there.dims[p].clone();
@@ -496,9 +517,10 @@ impl<'a> Evaluator<'a> {
         let own = target.attribute_dimension().and_then(|d| there.dims.iter().position(|x| names_equal(x.name(), d)));
         let start = c.clone();
         for i in items {
-            match there.eval(i, &start, None)? {
-                V::Member(None) => return Ok(V::Empty),
-                other => {
+            match there.eval_hiding(i, &start, None)? {
+                (V::Member(None), true) => return there.hidden_cell(),
+                (V::Member(None), false) => return Ok(V::Empty),
+                (other, _) => {
                     let t = there.to_tuple(other)?;
                     c = there.apply_tuple(&c, &t);
                     if let (Some(p), Some(m)) = (own, t.iter().rev().find(|m| there.hiers[m.h as usize].pos == own)) {
@@ -515,14 +537,14 @@ impl<'a> Evaluator<'a> {
                 _ => V::Empty,
             });
         };
-        if foreign.readable.as_ref().is_some_and(|readable| !readable(&foreign.model, &target, &ids)) {
-            return Ok(V::Empty);
+        if foreign.readable.as_ref().is_some_and(|readable| !readable(&foreign.model, target, &ids)) {
+            return self.hidden_cell();
         }
         let key = (format!("{database}\u{0}{cube}"), ids);
         if let Some(v) = self.foreign.get(&key) {
             return Ok(v.clone());
         }
-        let v = V::from(there.read_raw(&target, &key.1)?);
+        let v = V::from(there.read_raw(target, &key.1)?);
         self.foreign.insert(key, v.clone());
         Ok(v)
     }

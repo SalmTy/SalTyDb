@@ -468,7 +468,7 @@ on the reference server. A total the user may read includes the cells below it t
 not: with the other cells of the total readable, the hidden one is the difference. And zero
 suppression (`NON EMPTY`, `NonEmpty`, a view's suppressed rows) keeps the row of a hidden cell
 that holds a value, its cells shown empty: the user learns that the cell is not zero (every
-other expression of a query reads such a cell as empty, see
+condition, order and set of a query takes such a cell as empty, see
 [compatibility](tm1-compatibility.md#zero-suppression)). Where the first may not be known,
 restrict the totals above the cell as well. Where the second may not, keep the user from the
 element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
@@ -489,14 +489,16 @@ shown; one who may not is shown none. No cell is worked out for one user alone:
   with `[cube].(tuple)` show everybody's value or none. A member hidden from the user makes a tuple
   an empty cell, not the cell without that member, and a default member hidden from the user is
   not replaced by the first the user may see (a query that leaves a dimension out stands at that
-  one, and says so on its slicer axis).
+  one, and says so on its slicer axis);
+* the formula of a calculated member of a query gives nothing where one of the cells it reads is
+  hidden from the user: `[Sales] + [Bonus]` is not the sales alone where the bonus is hidden, nor
+  `IIF([Bonus] > 0, ...)` the branch for no bonus.
 
-What a user writes in a sandbox differs, as it is meant to. So does a calculated member of a query
+What a user writes in a sandbox differs, as it is meant to. So does a function of a query's formula
 that works over a set of members (`Sum`, `Aggregate`, `Count`, `Avg`, `Min`, `Max`, `Median`,
 `Stdev`, `TopSum`, `Rank`, `.Item(n)`, ...): the members hidden from the user are not in the set, and
-cells hidden from the user are empty in it. And a formula that reads a hidden cell reads it as
-empty (`[Sales] + [Bonus]` is the sales alone where the bonus is hidden). Use a consolidation of the
-dimension, or a rule, where a figure must be the same for everybody.
+cells hidden from the user are empty in it. Use a consolidation of the dimension, or a rule, where
+a figure must be the same for everybody.
 
 ## Security overlays
 

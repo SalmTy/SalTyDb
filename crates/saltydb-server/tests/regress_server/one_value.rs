@@ -185,16 +185,29 @@ fn queries_and_views_show_the_user_everybodys_value_or_none() {
         "[C].([P].[P].[c],[M].[M].[v])",
         "[C].([P].[P].DefaultMember,[M].[M].[v])",
         "[M].[M].[v] / ([P].[P].[T],[M].[M].[v])",
+        "([P].[P].[c],[M].[M].[v]) + 100",
+        "IIF(([P].[P].[a],[M].[M].[v]) > 0, 1, 2)",
+        "([P].[P].[a],[M].[M].[cell]) + 100",
     ];
     let members: Vec<String> =
         formulas.iter().enumerate().map(|(i, f)| format!("MEMBER [M].[M].[x{i}] AS {f}")).collect();
     let names: Vec<String> = (0..formulas.len()).map(|i| format!("[M].[M].[x{i}]")).collect();
     let (all, hidden) =
         ask(format!("WITH {} SELECT {{{}}} ON 0, {{[P].[P].[d]}} ON 1 FROM [C]", members.join(" "), names.join(",")));
-    for (at, want) in [("d x0", 4), ("d x1", 4), ("d x2", 4), ("d x3", 8), ("d x4", 4), ("d x5", 15)] {
+    for (at, want) in [
+        ("d x0", 4),
+        ("d x1", 4),
+        ("d x2", 4),
+        ("d x3", 8),
+        ("d x4", 4),
+        ("d x5", 15),
+        ("d x7", 104),
+        ("d x8", 1),
+        ("d x9", 101),
+    ] {
         assert_eq!(all[at], json!(want), "{at}");
     }
-    assert_eq!(hidden, ["d x0", "d x1", "d x2", "d x3", "d x4"]);
+    assert_eq!(hidden, ["d x0", "d x1", "d x2", "d x3", "d x4", "d x7", "d x8"]);
     let view = json!({ "@odata.type": format!("#{}.MDXView", saltydb_server::type_namespace!()), "Name": "V",
         "MDX": format!("SELECT {MEASURES} ON 0, {ROWS} ON 1 FROM [C]") });
     admin(&s, "POST", "Cubes('C')/Views", view);

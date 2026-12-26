@@ -257,8 +257,10 @@ of the engine (`zero_suppression`).
 * Spreading through a zero-suppressed cellset (`P`, `S`, `R`, `C` at a total) reaches the same
   cells as through the whole grid: the rows suppression left out take part.
 * Cell security: `NON EMPTY` and `NonEmpty` keep the row of a cell the user may not read (it
-  counts by the value it holds; its cells are shown empty). Every expression of a query reads
-  such a cell as empty: a `Filter` on its value, a `TopCount` by it, a calculated member over it.
+  counts by the value it holds; its cells are shown empty). Conditions, orders and
+  functions over a set take such a cell as empty: a `Filter` on its value, a `TopCount` by it, a
+  `Sum` over it. A formula that reads it as a value (`[a] + [b]`, `IIF([b] > 0, ...)`) gives
+  nothing; the reference server works it out with the cell as empty.
 * A native view as a process's data source: empty and consolidated cells are skipped and rule
   values given unless the `ViewExtractSkip...Set` functions say otherwise, and what they say is kept
   with the view (a view made by another process, or over REST, is read with its own settings).
@@ -409,6 +411,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | An element hidden from the user (`NONE`) named alone on an axis, or reached alone (`.LastChild`, `.NextMember`, `.Item`, `StrToMember`) | An axis of no tuples and no cells (a member that is not there, `{Root.Parent}`, is one tuple of no members and a cell) | One tuple of no members and one cell, the user's own at the first member of the dimension it reads, as for a member that is not there | No value of the hidden element either way; the answers do not tell a hidden element from none. Test `regress_server security_cubes::an_element_at_none_is_read_and_written_by_no_route` |
 | A hidden element in a tuple read for its value (`([c], [m])` in a formula), in a range (`[a]:[c]`), in `Aggregate({[a], [c]})`, by `.Properties`, `.Name` | The tuple empty; the range without it; `Aggregate` with its value in and `.Properties`, `.Name` with its attribute and name (the reference server shows them to the user) | The tuple empty; the range and `.Siblings` of it empty; `Aggregate` without it; `.Properties`, `.Name` empty | Nothing of a hidden element is shown |
 | A dimension `[cube].(tuple)` leaves out, or `DefaultMember` in a formula, where the default member is hidden from the user | The cell at the first member the user reads | Empty (a query that leaves the dimension out stands at the first member the user reads, on both) | A cell has one value for everybody, or none |
+| A formula that reads a cell or an element hidden from the user (`([b], [m]) + 100`, `IIF(([b], [m]) > 0, 1, 2)`) | Worked out with the cell as empty: 100, 2, where others are shown 102, 1 | Empty | A cell has one value for everybody, or none ([security](security.md#one-value-for-everybody)) |
 | A spread at a total by a user with a leaf under it at `READ` or `NONE` | Spread over the leaves the user may write | Refused (`400`, `149`) | |
 | A private subset bound to a hidden element | `404` | Made without it | |
 | A cellset made while the user read an element, read again after the element is hidden from the user | The cell read again: no value, read-only; a write to it refused (`400`, `149`) | The cell as it was read then (a cellset is not read again: no value written since), read-only; a write to it not found (`404`, `278`) | Queries read consistent snapshots |

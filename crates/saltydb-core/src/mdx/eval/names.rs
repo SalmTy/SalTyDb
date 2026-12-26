@@ -194,11 +194,12 @@ impl<'a> Evaluator<'a> {
                 // (A set of its own, not what a value makes of it: see
                 // `default_named`.)
                 let in_value = std::mem::replace(&mut self.in_value, false);
+                let in_formula = std::mem::replace(&mut self.in_formula, false);
                 let r = e.and_then(|e| {
                     let base = self.default_context()?;
                     self.eval_set(&e, &base, None)
                 });
-                self.in_value = in_value;
+                (self.in_value, self.in_formula) = (in_value, in_formula);
                 self.making_subsets.pop();
                 r?
             }
@@ -353,8 +354,9 @@ impl<'a> Evaluator<'a> {
         };
         self.making_sets.push(key.clone());
         let in_value = std::mem::replace(&mut self.in_value, false);
+        let in_formula = std::mem::replace(&mut self.in_formula, false);
         let made = crate::with_stack(|| self.set_kept(|me| me.eval_set(&expr, &ctx, None)));
-        self.in_value = in_value;
+        (self.in_value, self.in_formula) = (in_value, in_formula);
         self.making_sets.pop();
         let set = made?;
         NAMED_SETS_MADE.with(|n| n.set(n.get() + 1));

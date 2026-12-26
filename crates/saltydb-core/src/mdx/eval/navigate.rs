@@ -133,14 +133,23 @@ impl<'a> Evaluator<'a> {
     /// member before the first) is one thing; what does for this user
     /// alone is another: the cell is one the user may not read, and not
     /// the row's own in its place.
-    pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem]) -> Result<(V, bool)> {
+    pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<(V, bool)> {
         let before = self.met_hidden.replace(false);
-        let v = self.eval(e, ctx, None);
+        let v = self.eval(e, ctx, limit);
         let hidden = self.met_hidden.replace(before);
         if hidden {
             self.met_hidden.set(true);
         }
         Ok((v?, hidden))
+    }
+
+    /// A part of a formula: a member hidden from the user is a hidden cell
+    /// there.
+    pub(super) fn eval_part(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<V> {
+        match self.eval_hiding(e, ctx, limit)? {
+            (V::Member(None), true) => self.hidden_cell(),
+            (v, _) => Ok(v),
+        }
     }
 
     /// A set made to be kept: whether hidden elements were left out of it

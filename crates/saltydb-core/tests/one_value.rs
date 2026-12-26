@@ -259,6 +259,53 @@ fn reads() -> Vec<String> {
     out
 }
 
+/// What a formula makes of cells of which any may be hidden from the user:
+/// what it makes of them for everybody, or nothing.
+fn formulas() -> Vec<String> {
+    let v = "[M].[M].[v]";
+    let b = format!("([P].[P].[b],{v})");
+    let mut out: Vec<String> = [
+        "{v} + 100",
+        "{v} - ([P].[P].CurrentMember.PrevMember,{v})",
+        "{v} / ([P].[P].[T],{v})",
+        "{v} / ([P].[P].DefaultMember,{v})",
+        "{b} + ([P].[P].[a],{v})",
+        "{b} * 0 + 1",
+        "-{b} + 5",
+        "[P].[P].[b] + 1",
+        "[C].([P].[P].[b],{v}) + 1",
+        "[D].({v}) + {v}",
+        "[}ElementAttributes_P].([P].[P].[b],[}ElementAttributes_P].[}ElementAttributes_P].[Num]) + 1",
+        "[P].[P].[b].Properties(\"Num\", TYPED) + 1",
+        "[P].[Num] + 1",
+        "IIF({b} > 0, 1, 2)",
+        "IIF({v} > 1, [P].[P].[c], [P].[P].[d])",
+        "IIF([P].[P].[b].Name = \"b\", 1, 2)",
+        "IIF(IsEmpty({v}), 1, 2)",
+        "CoalesceEmpty({b}, 7)",
+        "Abs({b}) + 1",
+        "IIF([P].[P].[b] IS NULL, 1, 2)",
+        "IIF({b} IS EMPTY, 1, 2)",
+        "Round({v} / {b}, 1) + 1",
+        "CASE WHEN {v} > 1 THEN 3 ELSE 4 END",
+        "CASE {b} WHEN 2 THEN 3 ELSE 4 END",
+        "{v} > 1 AND 1 = 1",
+        "[M].[M].[inner] * 2 + 1",
+        "([P].[P].[b],[M].[M].[inner]) + 1",
+        "[C].([P].[P].[b],[M].[M].[inner]) + 1",
+        "[C].([P].[P].[X],[P].[Alt].[S],{v}) + 1",
+        "{v} + Count({[P].[P].[Y],[P].[P].[X].Parent.Children.Item(0)}) * 0",
+    ]
+    .iter()
+    .map(|x| x.replace("{v}", v).replace("{b}", &b))
+    .collect();
+    // (Asked again once it is known: a hidden cell is not kept as an empty
+    // one.)
+    out.push("[M].[M].[inner]".into());
+    out.push("[M].[M].[inner] + 3".into());
+    out
+}
+
 /// Asks everything of a query of `from` as every user, by both paths, and
 /// holds it against what everybody else is shown.
 #[track_caller]
@@ -267,8 +314,10 @@ fn hold(db: &Db, from: &str, measure: &str, reads: &[String], rows: &str, more: 
         let members: Vec<String> =
             some.iter().enumerate().map(|(i, x)| format!("MEMBER {measure}.[x{i}] AS {x}")).collect();
         let columns: Vec<String> = (0..some.len()).map(|i| format!("{measure}.[x{i}]")).collect();
+        let inner =
+            if measure == "[M].[M]" { "MEMBER [M].[M].[inner] AS [M].[M].[v] + ([P].[P].[b],[M].[M].[v])" } else { "" };
         let q = format!(
-            "WITH SET [Kept] AS {{[P].[P].[b]}} {} SELECT {{{}{more}}} ON 0, {rows} ON 1 FROM [{from}]",
+            "WITH SET [Kept] AS {{[P].[P].[b]}} {inner} {} SELECT {{{}{more}}} ON 0, {rows} ON 1 FROM [{from}]",
             members.join(" "),
             columns.join(",")
         );
@@ -299,6 +348,42 @@ fn a_cell_read_in_any_form_has_one_value() {
     let measures = ",[M].[M].[v],[M].[M].[ratio],[M].[M].[num],[M].[M].[calc],[M].[M].[far],[M].[M].[t]";
     for rows in rows() {
         hold(&db, "C", "[M].[M]", &reads(), &rows, measures);
+    }
+}
+
+#[test]
+fn a_formula_over_hidden_cells_has_one_value() {
+    let db = build();
+    for rows in rows() {
+        hold(&db, "C", "[M].[M]", &formulas(), &rows, ",[M].[M].[v]");
+    }
+    // Over enough cells, and of formulas alone that name their members, a
+    // grid reads its cells together.
+    let (b, v) = ("([P].[P].[b],[M].[M].[v])", "[M].[M].[v]");
+    let named = [format!("{b} + ([P].[P].[a],{v})"), format!("IIF({b} > 1, {v}, 5)"), format!("{v} * 2")];
+    let names = "[P].[P].[T],[P].[P].[X],[P].[P].[Y],[P].[P].[a],[P].[P].[c],[P].[P].[d]";
+    let rows = format!("{{{}}}", [names; 20].join(","));
+    hold(&db, "C", "[M].[M]", &named, &rows, "");
+}
+
+/// A condition of an axis goes on where a cell is hidden, as empty: the
+/// rows are the user's, their cells everybody's. And what works over a set
+/// goes on without what is hidden in it.
+#[test]
+fn a_condition_and_a_set_go_on_without_hidden_cells() {
+    let db = build();
+    let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
+    let q =
+        "WITH MEMBER [M].[M].[x] AS [M].[M].[v] + 10 MEMBER [M].[M].[y] AS Sum({[P].[P].[X].Children}, [M].[M].[x]) \
+             MEMBER [M].[M].[z] AS Count(Filter({[P].[P].[X].Children}, [M].[M].[x] > 10)) \
+             SELECT {[M].[M].[x],[M].[M].[y],[M].[M].[z]} ON 0, \
+             {Filter({[P].[P].[a],[P].[P].[b],[P].[P].[c]}, [M].[M].[x] > 10), [P].[P].[b]} ON 1 FROM [C]";
+    for cell_by_cell in [false, true] {
+        let got = shown(&db, q, cell_by_cell, &user);
+        let at = |row: &str, column: &str| got[&(row.to_string(), column.to_string())].clone();
+        assert_eq!(got.len(), 9);
+        assert_eq!([at("a", "x"), at("b", "x"), at("c", "x")], [Some("11".into()), None, Some("14".into())]);
+        assert_eq!([at("a", "y"), at("a", "z")], [Some("11".into()), Some("1".into())]);
     }
 }
 

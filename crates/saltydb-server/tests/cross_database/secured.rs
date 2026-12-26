@@ -630,6 +630,11 @@ fn a_default_member_hidden_from_the_user_there_is_no_other_cell() {
     }
     assert_eq!(read(&lookup), (vec![Value::Null], vec![json!(15)]));
     assert_eq!(read(&looked_up), (vec![Value::Null], vec![json!(9)]));
+    // A formula that reads such a cell, or one of an element hidden there,
+    // gives nothing either: not 100.
+    for (x, want) in [("[C].([M].[M].[v]) + 100", 115), ("[C].([P].[P].[c],[M].[M].[v]) + 100", 104)] {
+        assert_eq!(read(&q("E", "[K].[K].[k]", x)), (vec![Value::Null], vec![json!(want)]), "{x}");
+    }
     // A member named takes the place of none.
     assert_eq!(read(&q("E", "[K].[K].[k]", "[C].([P].[P].[X],[M].[M].[v])")), (vec![json!(3)], vec![json!(3)]));
     // X and N: a and b, 11; Y and N: c and d, 15, or none.

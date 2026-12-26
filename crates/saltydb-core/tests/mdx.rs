@@ -482,7 +482,7 @@ fn hidden_elements_are_not_read_by_naming_them() {
         (format!("Sum({{{R}.[North], {R}.[South]}}, {ME}.[Sales])"), "15", "10"),
         (format!("Sum({{{R}.[South]}}, {ME}.[Sales])"), "5", "null"),
         (format!("Count({{{R}.[South]}})"), "1", "null"),
-        (format!("{R}.[North].NextMember.Name"), "'South'", "''"),
+        (format!("{R}.[North].NextMember.Name"), "'South'", "null"),
     ] {
         assert_eq!(cell(&AllowAll, &member(&formula)).unwrap(), [seen], "{formula}");
         assert_eq!(cell(&south, &member(&formula)).unwrap(), [unseen], "{formula}");

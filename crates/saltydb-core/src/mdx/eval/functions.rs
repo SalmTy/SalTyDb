@@ -21,6 +21,27 @@ pub(super) fn is_of_values(func: Func, args: usize) -> bool {
         )
 }
 
+/// Whether a function works over a set: what is hidden from the user is not
+/// in the set, or empty in it, and the function goes on without it. (Any
+/// other function, and arithmetic, gives nothing where one of the cells it
+/// reads is hidden: see `Evaluator::hidden_cell`.)
+pub(super) fn is_over_a_set(func: Func) -> bool {
+    #[rustfmt::skip]
+    let over = matches!(
+        func,
+        Func::Sum | Func::Aggregate | Func::Avg | Func::Count | Func::Distinctcount | Func::Min | Func::Max
+            | Func::Median | Func::Stdev | Func::Stddev | Func::Stdevp | Func::Stddevp | Func::Var | Func::Variance
+            | Func::Varp | Func::Variancep | Func::Covariance | Func::Covariancen | Func::Correlation | Func::Rank
+            | Func::Filter | Func::Order | Func::Unorder | Func::Topcount | Func::Topsum | Func::Toppercent
+            | Func::Bottomcount | Func::Bottomsum | Func::Bottompercent | Func::Head | Func::Tail | Func::Subset
+            | Func::Generate | Func::Nonempty | Func::Nonemptycrossjoin | Func::Crossjoin | Func::Union
+            | Func::Except | Func::Intersect | Func::Exists | Func::Extract | Func::Distinct | Func::Hierarchize
+            | Func::Drilldownlevelbottom | Func::Drilldownleveltop | Func::Drilldownmemberbottom
+            | Func::Drilldownmembertop | Func::Settostr
+    );
+    over
+}
+
 /// The value of a function of its arguments' values alone (`is_of_values`),
 /// for the interpreter and for a block program alike.
 pub(super) fn of_values(func: Func, vals: &[V]) -> V {
@@ -99,7 +120,13 @@ impl<'a> Evaluator<'a> {
             }
             _ => None,
         };
-        let tv = match self.eval(target, ctx, upto) {
+        let before = self.met_hidden.replace(false);
+        let tv = self.eval(target, ctx, upto);
+        let hidden = self.met_hidden.replace(before);
+        if hidden {
+            self.met_hidden.set(true);
+        }
+        let tv = match tv {
             // `[d].[h].[x].Members` with no member or level x: the reference server's runtime error.
             Err(Error::NotFound { kind: "Element", name: missing }) if lname == "members" => {
                 return Err(Error::MdxRuntime(format!(
@@ -178,6 +205,10 @@ impl<'a> Evaluator<'a> {
             ("name", V::Member(Some(m))) => V::Str(self.member_name(m)),
             ("uniquename", V::Member(Some(m))) => V::Str(self.unique_name_text(m)),
             ("caption", V::Member(Some(m))) => V::Str(self.caption(m)?),
+            // (A text or a number of a member hidden from the user.)
+            ("name" | "uniquename" | "caption" | "properties", V::Member(None)) if hidden && self.in_formula => {
+                return self.hidden_cell()
+            }
             ("name" | "uniquename" | "caption", V::Member(None)) => V::Str(String::new()),
             // From a member that does not exist there is nowhere to go.
             (
@@ -572,6 +603,8 @@ impl<'a> Evaluator<'a> {
         }
         Ok(Some(match self.current_member(h, ctx) {
             Some(m) => self.typed_property(m, attr)?,
+            // (The default member, hidden from the user: see `default_named`.)
+            None if self.secured => self.hidden_cell()?,
             None => V::Empty,
         }))
     }
@@ -1889,7 +1922,7 @@ impl<'a> Evaluator<'a> {
                 for a in args {
                     // (A cell without text is empty; a text of none is a
                     // text.)
-                    let found = self.eval(a, ctx, None)?;
+                    let found = self.eval_part(a, ctx, None)?;
                     let cell = matches!(found, V::Member(_) | V::Tuple(_));
                     let v = self.scalar(found, ctx)?;
                     if !(matches!(v, V::Empty) || cell && Self::is_empty(&v)) {

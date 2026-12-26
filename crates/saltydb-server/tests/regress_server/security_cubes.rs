@@ -977,7 +977,7 @@ fn an_element_at_none_is_read_and_written_by_no_route() {
     assert_eq!(calc("Sum({[A].[A].[c]}, [M].[M].[v])"), Value::Null);
     assert_eq!(calc("Aggregate({[A].[A].[a], [A].[A].[c]}, [M].[M].[v])"), json!(1));
     assert_eq!(calc("Sum([A].[A].Members, [M].[M].[v])"), json!(2));
-    assert_eq!(calc("[A].[A].[c].Properties(\"Note\")"), json!(""));
+    assert_eq!(calc("[A].[A].[c].Properties(\"Note\")"), Value::Null);
 
     // Values first and the write checks after, and the other way round.
     let made = || {

@@ -407,9 +407,9 @@ sets the format of the cells it calculates.
   the dimension, and a dimension `[cube].(tuple)` leaves out, are everybody's default member, or
   none where that is hidden from the user.
 * **One value for everybody:** a cell shows every user the value it shows the administrator, or
-  none ([security](security.md#one-value-for-everybody)). A calculated member that works over a
-  *set* (`Sum`, `Aggregate`, `Count`, `Avg`, `TopSum`, ...), or that reads a cell hidden from the
-  user, is worked out from what the user may see.
+  none ([security](security.md#one-value-for-everybody)). The formula of a calculated
+  member that reads a hidden cell gives nothing. A function over a *set* (`Sum`, `Aggregate`,
+  `Count`, `Avg`, `TopSum`, ...) is worked out from what the user may see of the set.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,
   `ObjectSecurityNoReadRights`), and a cell that cell security hides is empty there, by the

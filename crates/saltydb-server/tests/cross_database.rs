@@ -409,8 +409,9 @@ fn cubes_named_in_expressions_keep_their_security() {
         let (s, v) = ask(U, expr);
         assert_eq!((s, &v["Cells"][0]["Value"]), (201, &Value::Null), "{expr}: {v}");
     }
+    // (A condition on it gives nothing: not 2, where others are shown 1.)
     let (s, v) = ask(U, "IIF([Seen].([Berth].[Berth].[b2], [Tally].[Tally].[v]) > 5, 1, 2)");
-    assert_eq!((s, &v["Cells"][0]["Value"]), (201, &json!(2)), "{v}");
+    assert_eq!((s, &v["Cells"][0]["Value"]), (201, &Value::Null), "{v}");
     // A set worked out without a cube of its own: the same.
     let set = json!({ "MDX": "{Filter({[Berth].[Berth].Members}, [Kept].([Tally].[Tally].[v]) > 7)}" });
     let (s, v) = call(
