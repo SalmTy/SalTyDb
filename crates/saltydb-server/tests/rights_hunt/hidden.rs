@@ -47,12 +47,16 @@ fn listing(d: &str, elements: &[&str]) -> Value {
 #[test]
 fn a_cube_over_a_hidden_dimension_answers_no_query() {
     let s = over_h();
+    let all = format!(
+        "SELECT {{{}SUBSETALL([H].[H])}} ON 0, {{[M].[M].[v]}} ON 1 FROM [K]",
+        saltydb_core::compat::NAME_PREFIX
+    );
     let queries = [
         K_BY_V,
         "SELECT {[H].[H].[h1]} ON 0, {[M].[M].[v]} ON 1 FROM [K]",
         "SELECT {[M].[M].[v]} ON 0 FROM [K] WHERE ([H].[H].[h1])",
         "SELECT {[M].[M].[v]} ON 0 FROM [K]",
-        "SELECT {TM1SUBSETALL([H].[H])} ON 0, {[M].[M].[v]} ON 1 FROM [K]",
+        &all,
         "WITH MEMBER [M].[M].[f] AS COUNT([H].[H].Members) SELECT {[M].[M].[f]} ON 0 FROM [K]",
         "WITH MEMBER [M].[M].[f] AS [H].[H].[h1].Properties(\"Note\") SELECT {[M].[M].[f]} ON 0 FROM [K]",
         "SELECT {FILTER([M].[M].Members, [K].([H].[H].[h1], [M].[M].[v]) > 4)} ON 0 FROM [K]",
