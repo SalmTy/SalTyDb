@@ -2315,6 +2315,21 @@ fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
 /// old shard as it had them (architecture L-T8, on a running cluster).
 #[test]
 fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
+    given_an_image_after_a_missed_move(false);
+}
+
+/// The same with a snapshot of the new shard from between the move's copy
+/// and its switch: it has the cells under the staging cube's name, which is
+/// gone from the image of the catalog. (Writes to the shard before it put
+/// the copy where the leader takes a snapshot, every five entries. The cells
+/// were missing on the replica for good, `[10.0, 0.0, 0.0, 4.0]`, every
+/// time; without those writes now and then on a busy machine.)
+#[test]
+fn a_replica_given_a_snapshot_taken_during_a_missed_move_has_the_moved_cells() {
+    given_an_image_after_a_missed_move(true);
+}
+
+fn given_an_image_after_a_missed_move(snapshot_of_copy: bool) {
     let _turn = one_at_a_time();
     let dir = tempfile::tempdir().unwrap();
     let mut cl = Cluster::new(3, 3);
@@ -2349,6 +2364,26 @@ fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
         let file = dir.path().join(["a", "b", "c"][n]).join("raft").join("catalog").join("purged");
         std::fs::metadata(file).and_then(|m| m.modified()).ok()
     };
+    if snapshot_of_copy {
+        let there = (0..).map(|k| format!("Other{k}")).find(|name| {
+            a.ok("POST", "/Cubes", cube(name));
+            a.db().model().cube(name).unwrap().shard() == to
+        });
+        let path = format!("/Cubes('{}')/{SCHEMA_ALIAS}.Update", there.unwrap());
+        let shard = |what: &str| {
+            let status = a.ok("POST", "/saltydb.ClusterStatus", json!({}));
+            let groups = status["Groups"].as_array().unwrap();
+            groups.iter().find(|g| g["Shard"] == json!(to)).unwrap()[what].as_u64().unwrap()
+        };
+        let applied = || shard("AppliedIndex");
+        let mut value = 0.0;
+        // (A snapshot has the first five entries, 0 to 4, the next five more.)
+        while !(applied() + 2).is_multiple_of(cl.snapshot_every) {
+            value += 1.0;
+            a.ok_again("POST", &path, update("North", value));
+            wait_until("the write applied on a", || applied() == shard("LastLogIndex"));
+        }
+    }
     let purged_before = (purged(0), purged(1));
     c.stop();
 

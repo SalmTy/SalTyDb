@@ -204,7 +204,7 @@ impl Database {
                 let caps = model.capacities(c.dimensions())?;
                 loaders.push(CellStore::loader(caps.len(), &caps));
             }
-            // Image cube position -> local cube position (same name and incarnation).
+            // Image cube position -> local cube position (see `local_cube`).
             let map: std::cell::RefCell<Vec<Option<usize>>> = std::cell::RefCell::new(Vec::new());
             let image_prepared: std::cell::RefCell<Vec<(String, checkpoint::PreparedTx)>> =
                 std::cell::RefCell::new(Vec::new());
@@ -214,13 +214,7 @@ impl Database {
                 Some((&runs, Some(&ids))),
                 |h| {
                     *image_prepared.borrow_mut() = h.prepared.clone();
-                    *map.borrow_mut() = h
-                        .cubes
-                        .iter()
-                        .map(|s| {
-                            cubes.iter().position(|c| names_equal(&s.name, c.name()) && s.created_ms == c.created_ms())
-                        })
-                        .collect();
+                    *map.borrow_mut() = h.cubes.iter().map(|s| local_cube(&cubes, shard, s, &h.cubes)).collect();
                     Ok(())
                 },
                 |chunk| {
@@ -228,8 +222,25 @@ impl Database {
                     chunk.load_into(&mut loaders.borrow_mut()[i], "shard image")
                 },
             )?;
-            for (c, l) in cubes.iter().zip(loaders.into_inner()) {
-                c.load_store(l.finish());
+            let mut stores: Vec<Option<CellStore>> =
+                loaders.into_inner().into_iter().map(|l| Some(l.finish())).collect();
+            for (i, c) in cubes.iter().enumerate() {
+                let staged = cubes.iter().position(|s| is_copy_of(c, shard, s.name(), s.created_ms()));
+                let Some(staged) = staged else { continue };
+                // The move's staging cube is there still. The image has the
+                // moved cube too, or was taken before the switch: then the
+                // cube's cells are the staging cube's so far. (Two cubes over
+                // one store have it once: the cube's cells are the newer.)
+                let copy =
+                    if c.shares_cells_with(&cubes[staged]) { stores[staged].take() } else { stores[staged].clone() };
+                if !map.borrow().contains(&Some(i)) {
+                    stores[i] = copy;
+                }
+            }
+            for (c, store) in cubes.iter().zip(stores) {
+                if let Some(store) = store {
+                    c.load_store(store);
+                }
             }
             let mut m = (*self.model()).clone();
             let prepared = Arc::make_mut(&mut m.prepared);
@@ -253,4 +264,39 @@ impl Database {
 /// the catalog's).
 fn shard_cubes(model: &Model, shard: u32) -> Vec<Arc<Cube>> {
     model.cubes().filter(|c| c.attribute_dimension().is_none() && c.shard() == shard).cloned().collect()
+}
+
+/// Whether a staging cube (by name and creation time) is the one whose cells
+/// the move that brought cube `c` to `shard` gave it.
+fn is_copy_of(c: &Cube, shard: u32, name: &str, created_ms: u64) -> bool {
+    c.moved().is_some_and(|m| m.shard == shard && m.staged_created_ms == created_ms && names_equal(&m.staged, name))
+}
+
+/// The cube of this node's a cube of a shard's snapshot is loaded into, among
+/// those the shard has here. This node's catalog may be further than the
+/// snapshot's, and have a move the snapshot is from before (see
+/// `crate::cube::Moved`):
+///
+/// - Taken where the copy was being written, the snapshot has the cells under
+///   the staging cube's name. That cube may be gone here: the moved cube takes
+///   them. (They were dropped, and as the log goes on after the snapshot the
+///   node lacked them for good, though it said it was caught up.) Not where
+///   the snapshot has the moved cube as well, whose cells are newer.
+/// - What it has under the cube's own name is of an earlier stay of the cube
+///   on the shard: the copy comes with the log, and what was cleared
+///   meanwhile is not in it. Those cells are not the cube's.
+fn local_cube(
+    cubes: &[Arc<Cube>],
+    shard: u32,
+    s: &checkpoint::CubeSnapshot,
+    all: &[checkpoint::CubeSnapshot],
+) -> Option<usize> {
+    let same = |s: &checkpoint::CubeSnapshot, c: &Cube| {
+        names_equal(&s.name, c.name())
+            && s.created_ms == c.created_ms()
+            && (s.moved.as_ref() == c.moved() || c.moved().is_none_or(|m| m.shard != shard))
+    };
+    cubes.iter().position(|c| same(s, c)).or_else(|| {
+        cubes.iter().position(|c| is_copy_of(c, shard, &s.name, s.created_ms) && !all.iter().any(|s| same(s, c)))
+    })
 }

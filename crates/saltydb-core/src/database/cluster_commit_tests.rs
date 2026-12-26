@@ -2318,3 +2318,5 @@ fn a_shard_the_checkpoint_knows_is_kept_without_its_logs_folder() {
     assert!(db.holds_shard(0));
     assert_eq!((db.applied_lsn(Some(0)), units(&db, "North")), (at, 7.0));
 }
+
+mod moved_snapshots;

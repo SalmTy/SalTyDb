@@ -2207,6 +2207,11 @@ impl Cube {
         c.store.complete_relayout(job, built)
     }
 
+    /// Whether the two are one set of cells under two names (see `adopting`).
+    pub(crate) fn shares_cells_with(&self, other: &Cube) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+    }
+
     /// Replaces every cell (snapshot readers then see the new cells).
     pub(crate) fn load_store(&self, mut store: CellStore) {
         store.compact();
