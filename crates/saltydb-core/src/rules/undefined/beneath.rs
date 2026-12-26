@@ -295,7 +295,7 @@ impl Walk<'_> {
             let keys = match (doubt, doubts) {
                 (Some(d), Some(doubts)) => crate::scoped(&FOR_A_RIGHT, false, || {
                     crate::scoped_ref(&FOLLOWED, Some(doubts.clone()), || {
-                        leads(self.model, self.cube, self.compiled, self.dims, (s, d), &area, 0)
+                        leads(self.model, self.cube, self.compiled, self.dims, d, &area, 0)
                     })
                 })?,
                 _ => None,
@@ -426,7 +426,7 @@ fn leads(
     cube: &Cube,
     compiled: &Compiled,
     dims: &[Arc<Dimension>],
-    (s, doubt): (&CStmt, &Doubt),
+    doubt: &Doubt,
     area: &Region,
     depth: u32,
 ) -> Result<Option<KeySet>> {
@@ -434,14 +434,10 @@ fn leads(
         return Ok(None);
     }
     let read = support_keys(model, cube, compiled, dims, &doubt.reads, area, depth)?;
-    // (Those its own arithmetic gives none hold something, as a number
-    // does: listed as they are for a total.)
-    let own = match doubt.own {
-        true => {
-            crate::scoped_ref(&FOLLOWED, None, || support_keys(model, cube, compiled, dims, &s.support, area, depth))?
-        }
-        false => Some(KeySet::empty(dims.len())),
-    };
+    // (Those its own arithmetic gives none follow from the numbers it
+    // reads: listed as for a total.)
+    let own =
+        crate::scoped_ref(&FOLLOWED, None, || support_keys(model, cube, compiled, dims, &doubt.own, area, depth))?;
     Ok(read.zip(own).map(|(a, b)| a.union(b)))
 }
 
@@ -469,7 +465,7 @@ pub(in crate::rules) fn doubtful_keys(
         if routed(|r| r.is_some_and(|r| !r.local(cube))) {
             return Ok(None);
         }
-        match leads(model, cube, compiled, dims, (s, d), &area, depth)? {
+        match leads(model, cube, compiled, dims, d, &area, depth)? {
             Some(keys) => out = out.union(keys),
             None => return Ok(None),
         }

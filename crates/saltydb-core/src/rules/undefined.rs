@@ -38,8 +38,8 @@ pub(super) struct Doubt {
     pub(super) gives: bool,
     /// Its cells may rest on one without a value and not show it.
     pub(super) hides: bool,
-    /// Its own arithmetic may give no value.
-    own: bool,
+    /// Where its own arithmetic may give no value.
+    own: Support,
     /// It may lead back to the cell itself.
     circle: bool,
     /// The cells it reads that may have no value or rest on one.
@@ -87,6 +87,34 @@ impl Here<'_> {
             totals: None,
         };
         eval(&ctx, e).ok()
+    }
+
+    /// Where one of the cells an expression reads holds something, if the
+    /// expression has a value where all of them are empty. `None`: it has
+    /// none there, or looks at more than numbers and cells.
+    fn where_read(&self, model: &Model, e: &CExpr) -> Option<Support> {
+        fn emptied(e: &CExpr, read: &mut Support) -> Option<CExpr> {
+            let mut of = |e: &CExpr| emptied(e, read);
+            Some(match e {
+                CExpr::Num(_) => e.clone(),
+                CExpr::Cell(..) | CExpr::Db(..) => {
+                    *read = union(std::mem::replace(read, Support::Empty), support(e));
+                    CExpr::Num(0.0)
+                }
+                CExpr::Neg(x) => CExpr::Neg(Box::new(of(x)?)),
+                CExpr::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::SafeDiv | Op::Pow), a, b) => {
+                    CExpr::Bin(*op, Box::new(of(a)?), Box::new(of(b)?))
+                }
+                CExpr::Call(f, args) if matches!(f.as_str(), "ABS" | "MIN" | "MAX" | "EXP" | "LN" | "LOG" | "SQRT") => {
+                    CExpr::Call(*f, args.iter().map(of).collect::<Option<_>>()?)
+                }
+                _ => return None,
+            })
+        }
+        let mut read = Support::Empty;
+        let empty = emptied(e, &mut read)?;
+        let value = self.value(model, &empty, &vec![0; self.dims.len()])?;
+        matches!(value, RV::Num(n) if n.is_finite()).then_some(read)
     }
 }
 
@@ -432,6 +460,35 @@ fn state(model: &Model, e: &CExpr, at: &impl Fn(usize) -> (bool, State)) -> Stat
     }
 }
 
+/// Where an expression's own arithmetic may give no value, the cells it
+/// reads having theirs: for a quotient where there is something to divide
+/// (0 over 0 is 0), not wherever the statement holds a number (`1 - ['cost']
+/// / ['revenue']` is 1 at every empty cell), nor where all it reads is empty
+/// if it has a value there (`1 / (1 + ['rate'])`). `at` as for `state`, of
+/// cells that have values.
+fn fails_where(model: &Model, here: &Here<'_>, e: &CExpr, at: &impl Fn(usize) -> (bool, State)) -> Support {
+    let of = |e: &CExpr| fails_where(model, here, e, at);
+    // (What has no value holds something, as a number does.)
+    let holds = |held: &CExpr| match support(held) {
+        Support::All => here.where_read(model, e).unwrap_or(Support::All),
+        known => known,
+    };
+    match e {
+        CExpr::Neg(x) => of(x),
+        CExpr::Bin(Op::Add | Op::Sub | Op::Mul | Op::SafeDiv, a, b) => union(of(a), of(b)),
+        CExpr::Bin(Op::Div, a, b) => {
+            let zero = !matches!(**b, CExpr::Num(n) if n != 0.0 && n.is_finite());
+            union(union(of(a), of(b)), if zero { holds(a) } else { Support::Empty })
+        }
+        CExpr::Call(f, args) if f.kind == FuncKind::If && args.len() == 3 => {
+            union(inter(condition(&args[0]), of(&args[1])), inter(cond_not(&args[0]), of(&args[2])))
+        }
+        CExpr::Call(f, args) if FINITE.contains(&f.as_str()) => args.iter().map(of).fold(Support::Empty, union),
+        e if state(model, e, at).bad => holds(e),
+        _ => Support::Empty,
+    }
+}
+
 /// Doubts kept, for the structures asked about last.
 const DOUBTS_KEPT: usize = 256;
 
@@ -580,7 +637,18 @@ fn work_out(model: &Model, here: &[Here<'_>]) -> Doubts {
         Doubt {
             gives: states[i].bad,
             hides: states[i].cell == 2,
-            own: told(i, &states, true).bad,
+            own: match told(i, &states, true).bad {
+                true => {
+                    let clean = |node| {
+                        (
+                            places[i].get(&node).is_none_or(|at| at.iter().all(|n| read[i][*n].0.certain)),
+                            State::default(),
+                        )
+                    };
+                    inter(s.support.clone(), fails_where(model, &here[own], &s.expr, &clean))
+                }
+                false => Support::Empty,
+            },
             circle: circles[i],
             reads,
         }

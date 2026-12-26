@@ -477,7 +477,10 @@ total can pass over a cell without a value, only the total is read. That is so f
 conditions over cells that always have a value (stored ones, and those worked out from them with
 `+`, `-`, `*`, `\` and the like), and for balances carried forward along the elements of one or two
 dimensions. Otherwise the leaves that can lead to such a cell are gone through, once until something
-they read is written, and after a write those the write leads to. Of a total with more than about
+they read is written, and after a write those the write leads to. A division leads to one only where
+there is something to divide (of `1 - ['Cost'] / ['Revenue']` the cells with a cost), or, where it
+divides a constant (`1 / (1 + ['Rate'])`), where something it reads is not empty: empty cells are not
+gone through and close nothing. Of a total with more than about
 four million such leaves it is not told, and the right is `NONE`: let the rule read a smaller total,
 or a cell that a process writes. (A number too large to hold, made by `+`, `-` or `*` alone, is
 found where it shows in the total, not where a rule passes over it.)

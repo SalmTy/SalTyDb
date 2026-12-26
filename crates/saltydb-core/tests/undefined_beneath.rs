@@ -835,3 +835,78 @@ fn a_cube_made_again_beneath_a_total() {
         assert_eq!(number(&db, "Mid", &["All", "hide"]), if on == 1.0 { 32.0 } else { 36.0 });
     }
 }
+
+/// The cells arithmetic can leave without a value are those with a number
+/// to divide: a margin over 30 million cells, 600 of them filled, is told
+/// from those 600.
+#[test]
+fn a_margin_is_followed_from_what_it_divides() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    let mut ops: Vec<Op> = ["Make", "Buyer"].map(|d| Op::CreateDimension { name: d.into() }).into();
+    for (d, n) in [("Make", 6000), ("Buyer", 5000)] {
+        ops.push(element(d, "Any", ElementType::Consolidated));
+        ops.push(element(d, "Some", ElementType::Consolidated));
+        for i in 0..n {
+            ops.push(element(d, &format!("e{i}"), ElementType::Numeric));
+            ops.push(under(d, "Any", &format!("e{i}"), 1.0));
+            if i >= 600 {
+                ops.push(under(d, "Some", &format!("e{i}"), 1.0));
+            }
+        }
+    }
+    for i in ["cost", "revenue", "margin", "good"] {
+        ops.push(element("Item", i, ElementType::Numeric));
+    }
+    ops.push(Op::CreateCube { name: "Sales".into(), dimensions: ["Make", "Buyer", "Item"].map(String::from).into() });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let sales = model.cube("Sales").unwrap();
+    let mut cells = Vec::new();
+    for i in 0..600 {
+        let e = format!("e{i}");
+        for (item, v) in [("cost", 2.0), ("revenue", 4.0)] {
+            let coords = model.resolve(sales, &[e.as_str().into(), e.as_str().into(), item.into()]).unwrap();
+            cells.push(CellWrite { coords, value: v.into() });
+        }
+    }
+    db.execute(vec![Op::WriteCells { cube: "Sales".into(), cells }]).unwrap();
+    for margin in [
+        "1 - ['cost'] / ['revenue']",
+        "100 * (1 - ['cost'] / ['revenue']) + 5",
+        "IF(['cost'] = 0, 1, 1 - ['cost'] / ['revenue'])",
+        "MIN(1, 1 - (['cost'] * 1) / ['revenue'])",
+    ] {
+        rules(&db, "Sales", &format!("['margin'] = N: {margin}; ['good'] = N: IF(['margin'] > 0.3, ['revenue'], 0);"));
+        write(&db, "Sales", &["e7", "e7", "revenue"], 4.0);
+        assert_eq!(number(&db, "Sales", &["Any", "Any", "good"]), 2400.0, "{margin}");
+        secure(&db, "DB('Sales', 'Any', 'Any', 'good')", "DB('Sales', 'Some', 'Any', 'good')");
+        stats::take();
+        assert_eq!(levels(&db), [READ, READ, READ], "{margin}");
+        let gone_through = stats::take().undefined_leaves;
+        assert!((600..=1200).contains(&gone_through), "{margin}: {gone_through}");
+        // A cost without a revenue.
+        write(&db, "Sales", &["e7", "e7", "revenue"], 0.0);
+        assert_eq!(levels(&db), [NONE, NONE, READ], "{margin}");
+        rules(
+            &db,
+            "Sales",
+            &format!("['margin'] = N: 0 + {margin}; ['good'] = N: IF(['margin'] > 0.3, ['cost'], ['cost'] * 2);"),
+        );
+        secure(&db, "DB('Sales', 'Any', 'Any', 'good')", "DB('Sales', 'Some', 'Any', 'good')");
+        assert_eq!(levels(&db), [NONE, NONE, READ], "{margin}: asked first");
+    }
+    // A quotient that has a value where all it reads is empty: as many
+    // cells can have none as hold something it reads.
+    for margin in ["1 / (3 - ['cost'])", "ABS(-1 / (3 - ['cost']))", "LN(3 - ['cost']) + 1"] {
+        write(&db, "Sales", &["e7", "e7", "cost"], 2.0);
+        rules(&db, "Sales", &format!("['margin'] = N: {margin}; ['good'] = N: IF(['margin'] > 0.3, ['revenue'], 0);"));
+        secure(&db, "DB('Sales', 'Any', 'Any', 'good')", "DB('Sales', 'Some', 'Any', 'good')");
+        stats::take();
+        assert_eq!(levels(&db), [READ, READ, READ], "{margin}");
+        let gone_through = stats::take().undefined_leaves;
+        assert!((600..=1200).contains(&gone_through), "{margin}: {gone_through}");
+        write(&db, "Sales", &["e7", "e7", "cost"], 3.0);
+        assert_eq!(levels(&db), [NONE, NONE, READ], "{margin}");
+    }
+}
