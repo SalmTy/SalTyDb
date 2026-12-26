@@ -103,14 +103,19 @@ impl<'a> Evaluator<'a> {
                         0
                     }
                 },
-                // (Its default member: the first the user may see, whose
-                // cells and attributes are theirs to read.)
+                // Its default member. (Nothing where that is hidden from the
+                // user: not the cell of the first the user may see, which
+                // is another cell than the one everybody else reads here.)
                 None => {
                     let name = names::main_hierarchy(d)?.name().to_string();
                     let h = self.hier_index(d, &name);
-                    self.first_root(h)
-                        .and_then(|m| m.element())
-                        .ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?
+                    let default = self
+                        .first_root_of(h, |_| true)
+                        .ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?;
+                    if self.secured && self.hidden(default) {
+                        return Ok(V::Empty);
+                    }
+                    default.element().expect("an element is a hierarchy's default member")
                 }
             };
             ids.push(id);
@@ -272,7 +277,11 @@ impl<'a> Evaluator<'a> {
     /// there takes.
     fn nowhere(&mut self, h: u16) -> Mem {
         self.calcs.push(Calc {
-            meet: Some(Arc::new(Meet { parts: Vec::new(), leaves: Vec::new(), set: None })),
+            meet: Some(Arc::new(Meet {
+                parts: Vec::new(),
+                leaves: Vec::new(),
+                total: crate::rules::Total::met(&[], &[]),
+            })),
             parent: None,
             h,
             name: String::new(),
@@ -299,23 +308,17 @@ impl<'a> Evaluator<'a> {
     /// user: the cell is that element's, which the user is to know nothing
     /// of, so it is empty to everything a query asks. (Under a total it
     /// counts, as under every total: see docs/security.md.)
-    pub(super) fn at_hidden_leaf(&self, meet: &Meet) -> bool {
-        match meet.leaves[..] {
-            [(leaf, _)] if self.secured && meet.alone().is_none() => {
-                meet.parts.iter().any(|m| !self.visible(Mem::el(m.h, leaf)))
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether each of several leaves under members that meet in `cube` is
-    /// asked about before it is summed (`hides`: cells of the cube may be
-    /// hidden from the user). So for attributes: a total of cells holds
-    /// what is hidden under it, as every consolidation does, but no
-    /// consolidation sums its elements' attributes, and a sum here would
-    /// be the one place to show those of an element hidden from the user.
-    pub(super) fn asks_each_leaf(&self, cube: &Cube, hides: bool) -> bool {
-        (self.secured || hides) && cube.attribute_dimension().is_some()
+    ///
+    /// In an attribute cube also where a hidden element is one of several:
+    /// no consolidation sums its elements' attributes, and the sum would
+    /// be the one place to show those of a hidden element. The user is
+    /// shown none, and not the sum of the others: a cell has one value,
+    /// whoever asks.
+    pub(super) fn at_hidden_leaf(&self, cube: &Cube, meet: &Meet) -> bool {
+        self.secured
+            && meet.alone().is_none()
+            && (meet.leaves.len() == 1 || cube.attribute_dimension().is_some())
+            && meet.leaves.iter().any(|(leaf, _)| meet.parts.iter().any(|m| !self.visible(Mem::el(m.h, *leaf))))
     }
 
     /// Whether the user may not read a cell of `cube` at which members
@@ -328,7 +331,7 @@ impl<'a> Evaluator<'a> {
         if met.iter().any(|(_, meet)| meet.leaves.is_empty()) {
             return false;
         }
-        let at: Vec<Vec<ElementId>> = met.iter().map(|(_, meet)| meet.stands_at()).collect();
+        let at: Vec<Vec<ElementId>> = met.iter().map(|(_, meet)| meet.stands_at(cube)).collect();
         let (mut ids, mut idx) = (ids.to_vec(), vec![0; met.len()]);
         for _ in 0..at.iter().map(Vec::len).product() {
             for (((p, _), at), i) in met.iter().zip(&at).zip(&idx) {
@@ -375,7 +378,7 @@ impl<'a> Evaluator<'a> {
         mut ids: Vec<ElementId>,
         met: &[(usize, Arc<Meet>)],
     ) -> Result<V> {
-        if met.iter().any(|(_, meet)| meet.leaves.is_empty() || self.at_hidden_leaf(meet)) {
+        if met.iter().any(|(_, meet)| meet.leaves.is_empty() || self.at_hidden_leaf(target, meet)) {
             return Ok(V::Empty);
         }
         for (p, meet) in met {
@@ -391,16 +394,15 @@ impl<'a> Evaluator<'a> {
         // As a total of the cube is worked out, where it can be. (The
         // leaves' cells of another node's cube without rules add up to the
         // same, and are read ahead together.)
-        let asked = self.asks_each_leaf(target, hides);
         let apart =
             self.source.is_some_and(|s| s.is_remote(self.model, target)) && self.model.compiled_rules(target).is_none();
-        if !asked && !apart && met.iter().all(|(_, meet)| meet.set.is_some()) {
+        if !apart {
             if self.collecting.is_some() {
                 return Ok(V::Empty);
             }
-            let mut totals: Vec<Option<Arc<[ElementId]>>> = vec![None; ids.len()];
-            for (p, meet) in met.iter().filter(|(_, meet)| meet.leaves.len() > 1) {
-                totals[*p] = Some(meet.leaves.iter().map(|(leaf, _)| *leaf).collect());
+            let mut totals: Vec<Option<crate::rules::Total>> = vec![None; ids.len()];
+            for (p, meet) in met.iter().filter(|(_, meet)| meet.total.alone().is_none()) {
+                totals[*p] = Some(meet.total.clone());
             }
             return Ok(V::from(match self.source {
                 Some(s) => s.read_total(self.model, target, &ids, &totals)?,
@@ -412,18 +414,19 @@ impl<'a> Evaluator<'a> {
         let mut sum = 0.0;
         for n in 0.. {
             crate::cancel::check_every(n, 1024)?;
-            let (mut weight, mut shown) = (1.0, true);
+            let mut weight = 1.0;
             for ((p, meet), i) in met.iter().zip(&at) {
                 let (leaf, w) = meet.leaves[*i];
                 ids[*p] = leaf;
                 weight *= w;
-                shown &= !asked || meet.parts.iter().all(|m| self.visible(Mem::el(m.h, leaf)));
             }
-            shown &= !(asked && hides && self.filter.cell_hidden(target, &ids));
-            if shown {
-                if let V::Num(x) = self.read_held(target, ids.clone())? {
-                    sum += x * weight;
+            match self.read_held(target, ids.clone())? {
+                V::Num(x) => sum += x * weight,
+                // (The text of a leaf that is itself one of the members.)
+                text @ V::Str(_) if met.iter().all(|(_, meet)| meet.leaves.len() == 1 && meet.total.is_leaf()) => {
+                    return Ok(text)
                 }
+                _ => {}
             }
             let Some(next) = (0..met.len()).rev().find(|k| at[*k] + 1 < met[*k].1.leaves.len()) else { break };
             at[next] += 1;
@@ -452,6 +455,11 @@ impl<'a> Evaluator<'a> {
         let mut c = there.default_context()?;
         for p in 0..there.dims.len() {
             let dim = there.dims[p].clone();
+            // (Where the default member there is hidden from the user: see
+            // `cube_tuple_cell`.)
+            if there.secured && there.first_root_of(c[p].h, |_| true) != Some(c[p]) {
+                c[p] = there.nowhere(c[p].h);
+            }
             let Some(m) = self.member_left_out(dim.name(), ctx)? else { continue };
             // (Members that meet here do so there, each of its hierarchy.)
             let parts = match m.id {

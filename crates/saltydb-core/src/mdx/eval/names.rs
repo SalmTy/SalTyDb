@@ -191,10 +191,14 @@ impl<'a> Evaluator<'a> {
                 }
                 self.making_subsets.push(making);
                 let e = crate::mdx::parser::parse_expression(src);
+                // (A set of its own, not what a value makes of it: see
+                // `default_named`.)
+                let in_value = std::mem::replace(&mut self.in_value, false);
                 let r = e.and_then(|e| {
                     let base = self.default_context()?;
                     self.eval_set(&e, &base, None)
                 });
+                self.in_value = in_value;
                 self.making_subsets.pop();
                 r?
             }
@@ -330,8 +334,9 @@ impl<'a> Evaluator<'a> {
     /// itself needs: before that), with the members the user may not see
     /// left out.
     pub(super) fn query_set(&mut self, key: &NameKey) -> Result<Option<Arc<Vec<Tuple>>>> {
-        if let Some(set) = self.sets.get(key) {
-            return Ok(Some(set.clone()));
+        if let Some(set) = self.sets.get(key).cloned() {
+            self.met_set(&set);
+            return Ok(Some(set));
         }
         let Some(expr) = self.set_exprs.get(key).cloned() else { return Ok(None) };
         if self.making_sets.contains(key) {
@@ -347,9 +352,11 @@ impl<'a> Evaluator<'a> {
             None => self.default_context()?,
         };
         self.making_sets.push(key.clone());
-        let made = crate::with_stack(|| self.eval_set(&expr, &ctx, None));
+        let in_value = std::mem::replace(&mut self.in_value, false);
+        let made = crate::with_stack(|| self.set_kept(|me| me.eval_set(&expr, &ctx, None)));
+        self.in_value = in_value;
         self.making_sets.pop();
-        let set = Arc::new(made?);
+        let set = made?;
         NAMED_SETS_MADE.with(|n| n.set(n.get() + 1));
         self.sets.insert(key.clone(), set.clone());
         Ok(Some(set))
@@ -435,6 +442,7 @@ impl<'a> Evaluator<'a> {
                     // (Answered as a hidden element's name is: see
                     // `MdxOptions::conceal_unknown_members`.)
                     None if self.conceals(h) => {
+                        self.met_hidden.set(true);
                         self.hidden_ids.insert(parts.to_vec());
                         Ok(V::Member(None))
                     }

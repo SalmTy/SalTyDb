@@ -709,12 +709,17 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
             if coords.len() != dims.len() || totals.len() != dims.len() {
                 return Err(Error::WrongArity { expected: dims.len(), got: coords.len().min(totals.len()) });
             }
-            for ((d, id), members) in dims.iter().zip(&coords).zip(&totals) {
-                if let Some(id) = members.iter().flatten().chain([id]).find(|id| d.element(**id).is_none()) {
+            for ((d, id), total) in dims.iter().zip(&coords).zip(&totals) {
+                let members = total.iter().flat_map(|t| t.members.iter().chain(&t.of));
+                if let Some(id) = members.chain([id]).find(|id| d.element(**id).is_none()) {
                     return Err(Error::not_found("Element", format!("{id} of {}", d.name())));
                 }
             }
-            let totals: Vec<Option<Arc<[ElementId]>>> = totals.into_iter().map(|t| t.map(Arc::from)).collect();
+            let total = |told| {
+                saltydb_core::rules::Total::from_parts(told)
+                    .ok_or_else(|| Error::invalid("a total whose weights are not its members'"))
+            };
+            let totals = totals.into_iter().map(|t| t.map(total).transpose()).collect::<Result<Vec<_>>>()?;
             let cell = pin.run(|| db.routed(|| saltydb_core::rules::read_total(&model, c, &coords, &totals)))?;
             Msg::CellsAt { cells: vec![cell], positions: db.positions_read(&pin) }
         }

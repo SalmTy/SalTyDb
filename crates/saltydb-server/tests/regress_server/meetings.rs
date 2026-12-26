@@ -42,7 +42,7 @@ fn model() -> Server {
 
 /// A request as a user, in one session a user of a server. (A password
 /// checked for each request took most of a test's time.)
-fn by(s: &Server, who: &str, method: &str, path: &str, body: Value) -> Answer {
+pub fn by(s: &Server, who: &str, method: &str, path: &str, body: Value) -> Answer {
     thread_local! {
         static SESSIONS: std::cell::RefCell<std::collections::HashMap<(String, String), String>> = Default::default();
     }
@@ -332,9 +332,9 @@ fn an_element_hidden_from_the_user_is_shown_by_no_members_that_meet_there() {
     let all = ask(&s, "Admin", &format!("SELECT {{[M].[M].[v]}} ON 0, NON EMPTY {LEAF_ROWS} ON 1 FROM [C]"));
     assert_eq!(values_of(&all), [json!(4), json!(2), json!(1)]);
 
-    // An attribute summed where members meet at several leaves is that of
-    // the elements the user may see: 1 of d, and not c's 2.5 (X and N: 30
-    // of a and b).
+    // An attribute summed where members meet at several leaves is the same
+    // for everyone who is shown it: 30 of a and b, and of c and d 3.5, or
+    // none to the one from whom c is hidden (not d's 1).
     admin(
         &s,
         "POST",
@@ -345,7 +345,7 @@ fn an_element_hidden_from_the_user_is_shown_by_no_members_that_meet_there() {
         write(&s, "Admin", "}ElementAttributes_P", &[e, "Num"], json!(n));
     }
     let num = "[}ElementAttributes_P].[}ElementAttributes_P].[Num]";
-    for (who, want) in [("u1", [json!(30), json!(1)]), ("Admin", [json!(30), json!(3.5)])] {
+    for (who, want) in [("u1", [json!(30), Value::Null]), ("Admin", [json!(30), json!(3.5)])] {
         for from in ["C", "D"] {
             let q = format!(
                 "WITH MEMBER [M].[M].[x] AS [}}ElementAttributes_P].({num}) SELECT {{[M].[M].[x]}} ON 0, {TOTAL_ROWS} ON 1 FROM [{from}]"
@@ -357,7 +357,7 @@ fn an_element_hidden_from_the_user_is_shown_by_no_members_that_meet_there() {
         // A set by itself, a private subset, and one the administrator made.
         let expression = format!(
             "Filter({{[P].[Alt].[N]}}, [}}ElementAttributes_P].([P].[P].[Y],{num}) >= 0 AND \
-                                  Count(Filter({{[P].[P].[Y]}}, [}}ElementAttributes_P].({num}) = 3.5)) = 1)"
+                                  Count(Filter({{[P].[P].[Y]}}, [}}ElementAttributes_P].({num}) > 0)) = 1)"
         );
         let h = "Dimensions('P')/Hierarchies('Alt')";
         for (maker, subsets) in [(who, "PrivateSubsets"), ("Admin", "Subsets")] {

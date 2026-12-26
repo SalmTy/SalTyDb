@@ -469,14 +469,14 @@ fn hidden_elements_are_not_read_by_naming_them() {
         mdx::execute(&model, &q, MdxOptions::default(), filter).map(|r| values(&r))
     };
     // South's sales in Jan are 5: whoever sees South reads them every way.
-    // Whoever does not reads what a member that is not there gives: the
-    // cell without it (a tuple read for its value, as for the member before
-    // a level's first: here the total, which the user sees), or no cell.
+    // Whoever does not reads no cell: a tuple read for its value is not the
+    // cell without it, as it is where there is no member for anybody (that
+    // before a level's first: here it would be the total's 15).
     for (formula, seen, unseen) in [
-        (format!("({R}.[South], {ME}.[Sales])"), "5", "15"),
-        (format!("({R}.[North].NextMember, {ME}.[Sales])"), "5", "15"),
-        (format!("({R}.[Other].PrevMember, {ME}.[Sales])"), "5", "15"),
-        (format!("(StrToMember(\"{R}.[South]\"), {ME}.[Sales])"), "5", "15"),
+        (format!("({R}.[South], {ME}.[Sales])"), "5", "null"),
+        (format!("({R}.[North].NextMember, {ME}.[Sales])"), "5", "null"),
+        (format!("({R}.[Other].PrevMember, {ME}.[Sales])"), "5", "null"),
+        (format!("(StrToMember(\"{R}.[South]\"), {ME}.[Sales])"), "5", "null"),
         (format!("[Sales].({R}.[South], {MO}.[Jan], {ME}.[Sales])"), "5", "null"),
         (format!("({R}.[North].Lead(1), {ME}.[Sales]) + 0"), "5", "null"),
         (format!("Sum({{{R}.[North], {R}.[South]}}, {ME}.[Sales])"), "15", "10"),
@@ -535,17 +535,18 @@ fn hidden_elements_are_not_read_by_naming_them() {
         }
     }
     // The default member (the first root, Total: 15 in Jan) hidden: the
-    // first member the user sees stands for the dimension.
+    // first member the user sees stands for the dimension the query leaves
+    // out. A formula that asks for it, or reaches it, reads no cell.
     let total = hide("Total");
     let unnamed = format!("SELECT {{{ME}.[Sales]}} ON 0 FROM [Sales] WHERE ({MO}.[Jan])");
     assert_eq!(cell(&AllowAll, &unnamed).unwrap(), ["15"]);
     assert_eq!(cell(&total, &unnamed).unwrap(), ["10"]);
     let default = member(&format!("({R}.DefaultMember, {ME}.[Sales])"));
     assert_eq!(cell(&AllowAll, &default).unwrap(), ["15"]);
-    assert_eq!(cell(&total, &default).unwrap(), ["10"]);
+    assert_eq!(cell(&total, &default).unwrap(), ["null"]);
     let parent = member(&format!("({R}.[North].Parent, {ME}.[Sales])"));
     assert_eq!(cell(&AllowAll, &parent).unwrap(), ["15"]);
-    assert_eq!(cell(&total, &parent).unwrap(), ["10"]);
+    assert_eq!(cell(&total, &parent).unwrap(), ["null"]);
 }
 
 /// A set of the query (`WITH SET`) is worked out once, however often the

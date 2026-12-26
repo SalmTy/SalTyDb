@@ -459,8 +459,9 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
   rights on `North` whatever `Total`'s are; that of `North` and then `Total` asks for both. It is
   written by nobody;
 * attributes have no cell security, and no total of cells sums them. Where a query does
-  (`[}ElementAttributes_Dim].(...)` over a row whose members share several leaves), the elements
-  hidden from the user are left out.
+  (`[}ElementAttributes_Dim].(...)` over a row whose members share several leaves), the cell shows
+  no value to a user from whom one of the elements it sums is hidden (it cannot include the hidden
+  one, as other totals do: the attributes of a hidden element are not shown).
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may
@@ -473,6 +474,29 @@ restrict the totals above the cell as well. Where the second may not, keep the u
 element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
 has no row to keep. Where such an element is the one leaf two members share, their cell is
 empty, as where they share none, and counts as empty.
+
+## One value for everybody
+
+A cell of a cube has one value. A user who may see it is shown the value the administrator is
+shown; one who may not is shown none. No cell is worked out for one user alone:
+
+* totals include the leaves hidden from the user, by element security and by cell security;
+* rules read every cell, element and attribute they name as they are, whoever asks, also in cubes
+  the user may not read;
+* processes read and write as they do for the administrator, and a value spread over leaves of
+  which the user may not write one is refused as a whole;
+* a cell where members of several hierarchies meet, an attribute summed there, and a cell looked up
+  with `[cube].(tuple)` show everybody's value or none. A member hidden from the user makes a tuple
+  an empty cell, not the cell without that member, and a default member hidden from the user is
+  not replaced by the first the user may see (a query that leaves a dimension out stands at that
+  one, and says so on its slicer axis).
+
+What a user writes in a sandbox differs, as it is meant to. So does a calculated member of a query
+that works over a set of members (`Sum`, `Aggregate`, `Count`, `Avg`, `Min`, `Max`, `Median`,
+`Stdev`, `TopSum`, `Rank`, `.Item(n)`, ...): the members hidden from the user are not in the set, and
+cells hidden from the user are empty in it. And a formula that reads a hidden cell reads it as
+empty (`[Sales] + [Bonus]` is the sales alone where the bonus is hidden). Use a consolidation of the
+dimension, or a rule, where a figure must be the same for everybody.
 
 ## Security overlays
 

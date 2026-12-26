@@ -593,3 +593,46 @@ fn a_tuple_there_reads_no_cube_the_user_may_not_read_there() {
                SELECT {[M].[M].[x]} ON 0 FROM [C]";
     assert_eq!(cells_read(ok_u(&s, "a", "POST", path, json!({ "MDX": who }))), [json!(2)]);
 }
+
+/// A dimension the query has not and the tuple leaves out stands at the
+/// other database's default member, everybody's: where the user may not see
+/// it there the cell is empty, not that of the first member they may.
+/// (The sum of a and b, X, was shown in place of all four's.) And an
+/// attribute summed there over leaves of which one is hidden is empty.
+#[test]
+fn a_default_member_hidden_from_the_user_there_is_no_other_cell() {
+    let s = of_two_hierarchies(false);
+    s.dim("a", "K", "k", "");
+    s.cube("a", "E", &["K", "M"]);
+    let attribute = json!({ "Name": "Size", "Type": "Numeric" });
+    s.ok("b", "POST", "Dimensions('P')/Hierarchies('P')/ElementAttributes", attribute);
+    for (e, n) in [("a", 5), ("b", 6), ("c", 7), ("d", 8), ("T", 9), ("X", 3)] {
+        s.put("b", "}ElementAttributes_P", &[("P", e), ("}ElementAttributes_P", "Size")], json!(n));
+    }
+    let size = "[}ElementAttributes_P].[}ElementAttributes_P].[Size]";
+    let q = |from: &str, rows: &str, x: &str| {
+        format!("WITH MEMBER [M].[M].[x] AS [b].{x} SELECT {{[M].[M].[x]}} ON 0, {{{rows}}} ON 1 FROM [{from}]")
+    };
+    let path = "ExecuteMDX?$expand=Cells($select=Value)";
+    let read = |q: &str| {
+        let body = json!({ "MDX": q });
+        (cells_read(ok_u(&s, "a", "POST", path, body.clone())), cells_read(s.ok("a", "POST", path, body)))
+    };
+    let (value, attribute) = ("[C].([M].[M].[v])".to_string(), format!("[}}ElementAttributes_P].({size})"));
+    let lookup = q("E", "[K].[K].[k]", &value);
+    let looked_up = q("E", "[K].[K].[k]", &attribute);
+    assert_eq!(read(&lookup), (vec![json!(15)], vec![json!(15)]));
+    s.cube("b", "}ElementSecurity_P", &["P", "}Groups"]);
+    for e in ["T", "X", "Y", "a", "b", "c", "d", "Alt:N", "Alt:S", "Alt:Q"] {
+        let level = if ["T", "c"].contains(&e) { "NONE" } else { "READ" };
+        let right = json!({ "Cells": [{ "Tuple": [e, "Gb"] }], "Value": level });
+        s.ok("b", "POST", &format!("Cubes('%7DElementSecurity_P')/{SCHEMA_ALIAS}.Update"), right);
+    }
+    assert_eq!(read(&lookup), (vec![Value::Null], vec![json!(15)]));
+    assert_eq!(read(&looked_up), (vec![Value::Null], vec![json!(9)]));
+    // A member named takes the place of none.
+    assert_eq!(read(&q("E", "[K].[K].[k]", "[C].([P].[P].[X],[M].[M].[v])")), (vec![json!(3)], vec![json!(3)]));
+    // X and N: a and b, 11; Y and N: c and d, 15, or none.
+    let rows = "([P].[P].[X],[P].[Alt].[N]),([P].[P].[Y],[P].[Alt].[N])";
+    assert_eq!(read(&q("C", rows, &attribute)), (vec![json!(11), Value::Null], vec![json!(11), json!(15)]));
+}

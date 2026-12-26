@@ -88,13 +88,18 @@ impl<'a> Evaluator<'a> {
     }
 
     /// First root of a hierarchy: The reference server's default member.
+    /// (For a user some elements are hidden from: the first the user sees.
+    /// A cell at a hidden default member would show what its element's
+    /// security keeps back.)
     pub(super) fn first_root(&self, h: u16) -> Option<Mem> {
+        self.first_root_of(h, |e| !self.secured || self.visible(Mem::el(h, *e)))
+    }
+
+    /// The default member of a hierarchy among the elements `shown`.
+    pub(super) fn first_root_of(&self, h: u16, shown: impl Fn(&ElementId) -> bool) -> Option<Mem> {
         // The }HierarchyProperties default member, when it names an element.
         let hier = self.h(h);
-        // (For a user some elements are hidden from: the first of each
-        // that the user sees. A cell at a hidden default member would show
-        // what its element's security keeps back.)
-        let shown = |e: &ElementId| !self.secured || self.visible(Mem::el(h, *e));
+        let shown = &shown;
         if let Some(e) =
             hier.default_member_name().and_then(|n| self.hiers[h as usize].dim.find_in(hier, n)).filter(shown)
         {
@@ -109,12 +114,71 @@ impl<'a> Evaluator<'a> {
     /// about here: the cells at it are not the user's to read.
     pub(super) fn hidden(&mut self, m: Mem) -> bool {
         let MId::Element(e) = m.id else { return false };
-        if let Some(h) = self.hidden_seen.get(&(m.h, e)) {
-            return *h;
+        let hidden = match self.hidden_seen.get(&(m.h, e)) {
+            Some(h) => *h,
+            None => {
+                let hidden = !self.visible(m);
+                self.hidden_seen.insert((m.h, e), hidden);
+                hidden
+            }
+        };
+        if hidden {
+            self.met_hidden.set(true);
         }
-        let hidden = !self.visible(m);
-        self.hidden_seen.insert((m.h, e), hidden);
         hidden
+    }
+
+    /// An expression's value, and whether an element hidden from the user
+    /// was met in working it out. What names no member for everybody (the
+    /// member before the first) is one thing; what does for this user
+    /// alone is another: the cell is one the user may not read, and not
+    /// the row's own in its place.
+    pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem]) -> Result<(V, bool)> {
+        let before = self.met_hidden.replace(false);
+        let v = self.eval(e, ctx, None);
+        let hidden = self.met_hidden.replace(before);
+        if hidden {
+            self.met_hidden.set(true);
+        }
+        Ok((v?, hidden))
+    }
+
+    /// A set made to be kept: whether hidden elements were left out of it
+    /// is remembered with it (see `met_set`).
+    pub(super) fn set_kept(&mut self, make: impl FnOnce(&mut Self) -> Result<Vec<Tuple>>) -> Result<Arc<Vec<Tuple>>> {
+        let before = self.met_hidden.replace(false);
+        let set = make(self);
+        let hidden = self.met_hidden.replace(before);
+        let set = Arc::new(set?);
+        if hidden {
+            self.cut_sets.insert(Arc::as_ptr(&set) as usize);
+            self.met_hidden.set(true);
+        }
+        Ok(set)
+    }
+
+    /// Notes that a kept set is read.
+    pub(super) fn met_set(&self, set: &Arc<Vec<Tuple>>) {
+        if self.cut_sets.contains(&(Arc::as_ptr(set) as usize)) {
+            self.met_hidden.set(true);
+        }
+    }
+
+    /// The default member of a hierarchy where an expression asks for it.
+    /// An axis or a set has the first the user may see, as the query has
+    /// where it leaves the dimension out. A value has everybody's: a
+    /// share of the default member's cell is not to be another share for
+    /// a user from whom that member is hidden, but none.
+    pub(super) fn default_named(&self, h: u16) -> Option<Mem> {
+        if !(self.secured && self.in_value) {
+            return self.first_root(h);
+        }
+        let everyones = self.first_root_of(h, |_| true)?;
+        if self.visible(everyones) {
+            return Some(everyones);
+        }
+        self.met_hidden.set(true);
+        None
     }
 
     /// A value an expression gave, for a user some elements are hidden
@@ -148,7 +212,7 @@ impl<'a> Evaluator<'a> {
                 },
                 MId::Element(_) => Some(*m),
             }),
-            None => self.member_for(h, behind).or_else(|| self.first_root(h)),
+            None => self.member_for(h, behind).or_else(|| self.default_named(h)),
         }
     }
 

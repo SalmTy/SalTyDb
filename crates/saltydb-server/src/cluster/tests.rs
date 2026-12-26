@@ -1904,7 +1904,7 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
         db: "P".into(),
         cube: "C".into(),
         coords: vec![0, 1],
-        totals: vec![Some(vec![0, 1]), None],
+        totals: vec![Some(saltydb_core::rules::Total::met(&[2, 3], &[(0, 1.0), (1, -2.0)]).parts()), None],
         catalog: 0,
     };
     assert_eq!(total.most_cells(), 1);

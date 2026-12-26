@@ -34,9 +34,12 @@ FROM [cube] | [database].[cube]
   total of the cube is (its rules apply); a leaf that is not under a total of the other
   hierarchy gives an empty cell. A hierarchy the query does not name restricts nothing. The
   slicer axis lists every member of the `WHERE` tuple. Such queries are worked out cell by cell.
-  Leaves whose weights under the members are not all 1 are read one by one and added up, each with
-  its weight: a rule that gives totals does not give this one. Such a cell is not written to, and
-  is shown by the rights of the leaf, or of the members that meet
+  Leaves count by their weights: a rule is worked out once, of the weighted totals, as at a
+  consolidation with those weights (a ratio of two totals of `3a - b` is the ratio of the two). The
+  one leaf two members share is read as itself where it counts once; where it counts by another
+  weight it is a total of one leaf, but where one of the two members is that leaf: its cell is a
+  leaf's then (`N:` rules, its text), of its numbers times the weight. Such a cell is not written
+  to, and is shown by the rights of the leaf, or of the members that meet
   ([security](security.md#cell-security)).
 * Comments: `-- ...`, `// ...`, `/* ... */`. Strings: `'...'` or `"..."` (double the quote to
   escape it). Bracketed names escape `]` as `]]`.
@@ -74,7 +77,7 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
   the dimension (`[Version].[Actual]`), as TM1 does.
 * `[cube].(member, ...)` reads a cell of any cube of the database. Dimensions the tuple
   leaves out take the current member of the same dimension in the query context, otherwise
-  their default member: `[}ElementAttributes_Entities].([}ElementAttributes_Entities].[Region])`,
+  their default member (everybody's: a user from whom it is hidden is shown an empty cell): `[}ElementAttributes_Entities].([}ElementAttributes_Entities].[Region])`,
   `[Rates].([Version].[Version].[Actual], [Period].[Period].CurrentMember)`. Where the row has
   members of several hierarchies of a dimension the tuple leaves out, none is named and they
   meet, in queries, set expressions and dynamic subsets alike: the cell is that of the leaves
@@ -87,8 +90,8 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
   holds the cube. (An attribute is its element's
   own: `[}ElementAttributes_Entities].([Entities].[By Size].[Small], ...)` reads that of `Small`
   over every row, in a query of the attribute cube too. Where no element is named and the row's
-  members share several leaves, a numeric attribute is the sum over those of them the user may
-  see.) For the query's
+  members share several leaves, a numeric attribute is the sum over them, and empty to a user from
+  whom one of them is hidden.) For the query's
   own cube the tuple may hold calculated members of the query (named, or as a current
   member): the cell is then the tuple's as it is without the cube's name, the member's
   formula worked out there. In another cube that has the member's dimension too, the formula
@@ -256,8 +259,8 @@ The set is summed instead, tuple by tuple, in the cases that are no total:
 tuples that are not every combination of their members, a set with a
 calculated member in it, an aggregate beside a calculated member that is no
 aggregate, `Aggregate(<set>, <expression>)`, a set over a hierarchy outside
-the cube, a user who may not read every cell (each cell is read as the user
-may read it).
+the cube, a user who may not read every cell of the set's members (each cell is
+read as the user may read it). Cells hidden elsewhere in the cube change nothing.
 
 `NON EMPTY` keeps an aggregate by its cells, like any other member, and gives
 the same rows and columns on every run.
@@ -398,9 +401,15 @@ sets the format of the cells it calculates.
   element and cell security let them read (see [security.md](security.md)).
   An element the user may not read is no member where a query names it or reaches it
   (`[Region].[South]`, `.Parent`, `.NextMember`, `StrToMember`): a set is without it, a tuple
-  read for its value gives the cell without it (as for the member before a level's first),
-  a slicer at it is an error, and a dimension the query leaves out stands at the first of its
-  members the user may read.
+  read for its value is an empty cell, a slicer at it is an error, and a dimension the query
+  leaves out stands at the first of its members the user may read (the slicer axis names it).
+  In a formula or a condition `DefaultMember`, `CurrentMember` where the query has no member of
+  the dimension, and a dimension `[cube].(tuple)` leaves out, are everybody's default member, or
+  none where that is hidden from the user.
+* **One value for everybody:** a cell shows every user the value it shows the administrator, or
+  none ([security](security.md#one-value-for-everybody)). A calculated member that works over a
+  *set* (`Sum`, `Aggregate`, `Count`, `Avg`, `TopSum`, ...), or that reads a cell hidden from the
+  user, is worked out from what the user may see.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,
   `ObjectSecurityNoReadRights`), and a cell that cell security hides is empty there, by the
@@ -473,7 +482,8 @@ FROM [Sales]
 * The tuple is resolved in the other database: its dimensions, hierarchies, members, subsets.
 * A dimension the tuple leaves out takes the query's current member of the dimension of the
   same name, when the other database's dimension has a member of that name in a hierarchy of the
-  same name. Otherwise it takes its default member there. Above, each period's rate is read at
+  same name. Otherwise it takes its default member there (the cell is empty where that is hidden
+  from the user there). Above, each period's rate is read at
   the same period of `Finance`'s `Period` dimension.
 * Where the query's current member is an element hidden from the user in the other database, the
   dimension has no member there: the cell is empty, unless the tuple names a member of the

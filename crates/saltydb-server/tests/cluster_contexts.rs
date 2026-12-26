@@ -636,7 +636,11 @@ fn totals_made_for_a_query_in_a_cube_led_by_another_node() {
     };
     let p = hierarchy("P", &[("T", &["X", "Y"]), ("X", &["a", "b"]), ("Y", &["c", "d"])]);
     let alt = hierarchy("Alt", &[("N", &["a", "b", "c", "d"])]);
-    nodes[0].ok(E, "POST", "Dimensions", json!({ "Name": "P", "Hierarchies": [p, alt] }));
+    // And in Dif, Net(a -b 2c).
+    let edge = |c: &str, w: f64| json!({ "ParentName": "Net", "ComponentName": c, "Weight": w });
+    let mut dif = hierarchy("Dif", &[("Net", &[])]);
+    dif["Edges"] = json!([edge("a", 1.0), edge("b", -1.0), edge("c", 2.0)]);
+    nodes[0].ok(E, "POST", "Dimensions", json!({ "Name": "P", "Hierarchies": [p, alt, dif] }));
     nodes[0].ok(E, "POST", "Dimensions", dimension("K", &["p", "q", "r", "z"]));
     // E reads R; R has a ratio; U is as R and has no rules.
     for name in ["E", "R", "U"] {
@@ -691,6 +695,21 @@ fn totals_made_for_a_query_in_a_cube_led_by_another_node() {
         }
         let own = format!("SELECT {{[K].[K].[r]}} ON 0, {rows} ON 1 FROM [R]");
         assert_eq!(n.values(E, "", &own), [json!(2), json!(3.75)], "{}", n.origin);
+        // By weights: a and -b, -4 to -1 (the leaves' ratios give 1 - 2.5);
+        // 2c, 18 to 6; b itself at -1, -5 to -2, a leaf's cell, which the
+        // rules of E for totals do not give.
+        let rows = "{([P].[P].[X],[P].[Dif].[Net]),([P].[P].[Y],[P].[Dif].[Net]),([P].[P].[b],[P].[Dif].[Net])}";
+        for (x, want) in [
+            ("[R].([K].[K].[r])", [json!(4), json!(3), json!(2.5)]),
+            ("[U].([K].[K].[p])", [json!(-4), json!(18), json!(-5)]),
+            ("[K].[K].[z] + 0", [json!(4), json!(3), Value::Null]),
+            ("[K].[K].[p] + 0", [json!(-4), json!(18), Value::Null]),
+        ] {
+            let q = format!("WITH MEMBER [K].[K].[x] AS {x} SELECT {{[K].[K].[x]}} ON 0, {rows} ON 1 FROM [E]");
+            assert_eq!(n.values(E, "", &q), want, "{} {q}", n.origin);
+        }
+        let own = format!("SELECT {{[K].[K].[r]}} ON 0, {rows} ON 1 FROM [R]");
+        assert_eq!(n.values(E, "", &own), [json!(4), json!(3), json!(2.5)], "{}", n.origin);
         // An aggregate made for the query, read by E's rule.
         let q = "WITH MEMBER [P].[P].[both] AS Aggregate({[P].[P].[a],[P].[P].[b]}) SELECT {[K].[K].[z]} ON 0, {[P].[P].[both]} ON 1 FROM [E]";
         assert_eq!(n.values(E, "", q), [json!(2)], "{}", n.origin);

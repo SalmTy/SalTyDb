@@ -682,9 +682,10 @@ struct Meet {
     /// The leaves under every one of them, each with the product of its
     /// weights under them.
     leaves: Vec<(ElementId, f64)>,
-    /// The leaves as a set (of the first part's hierarchy), when every
-    /// weight is 1: read as one total.
-    set: Option<Arc<Vec<Tuple>>>,
+    /// The leaves as one total of the cube, each by its weight (see
+    /// `rules::Total`): the leaf itself where one of the members is that
+    /// leaf, a consolidation of them otherwise.
+    total: crate::rules::Total,
 }
 
 impl Meet {
@@ -697,12 +698,18 @@ impl Meet {
         }
     }
 
-    /// The elements whose cells say who may read the cell: the leaf where
-    /// there is one, else the members that meet.
-    fn stands_at(&self) -> Vec<ElementId> {
+    /// The elements whose cells of `cube` say who may read the cell: the
+    /// leaf where there is one, else the members that meet. (A sum of
+    /// attributes, which no other total of the cube shows, by its leaves
+    /// too: see `Evaluator::at_hidden_leaf`.)
+    fn stands_at(&self, cube: &Cube) -> Vec<ElementId> {
+        let parts = self.parts.iter().filter_map(|m| m.element());
         match self.leaves[..] {
             [(leaf, _)] if self.parts.len() > 1 => vec![leaf],
-            _ => self.parts.iter().filter_map(|m| m.element()).collect(),
+            _ if self.parts.len() > 1 && cube.attribute_dimension().is_some() => {
+                parts.chain(self.leaves.iter().map(|(leaf, _)| *leaf)).collect()
+            }
+            _ => parts.collect(),
         }
     }
 }
@@ -870,6 +877,14 @@ pub struct Evaluator<'a> {
     /// or first child of a leaf, the parent of a root, an item past the
     /// end): see `eval_axes`.
     missing_member: std::cell::Cell<bool>,
+    /// What is being evaluated met an element hidden from the user: named,
+    /// reached from another, or left out of a set (see `eval_hiding`).
+    met_hidden: std::cell::Cell<bool>,
+    /// The kept sets, by their addresses, hidden elements were left out of.
+    cut_sets: rustc_hash::FxHashSet<usize>,
+    /// A value is being worked out, not the members of an axis or a set
+    /// (see `default_named`).
+    in_value: bool,
 }
 
 /// See `Evaluator::kept_aggregates`: the set's and the expression's
@@ -980,6 +995,9 @@ impl<'a> Evaluator<'a> {
             limited: Default::default(),
             distinct: HashMap::default(),
             missing_member: std::cell::Cell::new(false),
+            met_hidden: std::cell::Cell::new(false),
+            cut_sets: Default::default(),
+            in_value: false,
         }
     }
 
@@ -1181,9 +1199,14 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Whether the default member of a dimension holds every leaf of it
-    /// once.
+    /// once. (It is everyone's default member that a row is read without:
+    /// a user from whom that one is hidden has another, and what the cells
+    /// of the rows that name it are must not depend on who asks.)
     fn holds_every_leaf(&mut self, default: Mem) -> bool {
         let MId::Element(e) = default.id else { return true };
+        if self.secured && self.first_root_of(default.h, |_| true) != Some(default) {
+            return false;
+        }
         let hi = &self.hiers[default.h as usize];
         if let Some(covers) = self.covers.get(&hi.first) {
             return *covers;
@@ -1217,15 +1240,12 @@ impl<'a> Evaluator<'a> {
             }
         }
         leaves.retain(|(_, w)| *w != 0.0);
-        let h = parts[0].h;
-        let set = leaves
-            .iter()
-            .all(|(_, w)| *w == 1.0)
-            .then(|| Arc::new(leaves.iter().map(|(l, _)| vec![Mem::el(h, *l)]).collect()));
+        let of: Vec<ElementId> = parts.iter().filter_map(|m| m.element()).collect();
+        let total = crate::rules::Total::met(&of, &leaves);
         let name = parts.iter().map(|x| self.member_name(*x)).collect::<Vec<_>>().join(" & ");
         let key = parts.clone();
         self.calcs.push(Calc {
-            meet: Some(Arc::new(Meet { parts, leaves, set })),
+            meet: Some(Arc::new(Meet { parts, leaves, total })),
             parent: None,
             h: last.h,
             name,
@@ -1241,10 +1261,11 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The cell of members of several hierarchies (see `Meet`): the total
-    /// of the leaves under all of them, worked out as a total of the cube
-    /// is (its rules apply); leaf by leaf where the leaves have weights.
+    /// of the leaves under all of them, each by its weights, worked out as
+    /// a total of the cube is (its rules apply).
     fn meet_value(&mut self, meet: &Meet, coords: &[Mem]) -> Result<V> {
-        if self.at_hidden_leaf(meet) {
+        let Some(cube) = self.cube else { return Ok(V::Empty) };
+        if self.at_hidden_leaf(cube, meet) {
             return Ok(V::Empty);
         }
         let Some(h) = meet.parts.first().map(|m| m.h) else { return Ok(V::Empty) };
@@ -1260,26 +1281,27 @@ impl<'a> Evaluator<'a> {
             c[p] = Mem::el(h, leaf);
             c
         };
-        let asked = self.cube.is_some_and(|c| self.asks_each_leaf(c, self.masks));
-        match (meet.leaves.as_slice(), &meet.set) {
-            ([], _) => return Ok(V::Empty),
+        match meet.leaves.as_slice() {
+            [] => return Ok(V::Empty),
             // One leaf: its cell, text too.
-            ([(leaf, w)], _) if *w == 1.0 => return self.cell_unmasked(&at(*leaf)),
-            (_, Some(set)) if !asked => {
-                if let Some(v) = self.total_cell(set, coords)? {
-                    return Ok(v);
-                }
-            }
+            [(leaf, w)] if *w == 1.0 => return self.cell_unmasked(&at(*leaf)),
             _ => {}
         }
+        // (Not read ahead: it is read as one cell.)
+        if self.collecting.is_some() {
+            return Ok(V::Empty);
+        }
+        let mut totals = vec![None; self.dims.len()];
+        totals[p] = Some(meet.total.clone());
+        if let Some(v) = self.total_cell(totals, coords)? {
+            return Ok(v);
+        }
+        // Beside a calculated member worked out within it (of the lowest
+        // solve order there is): leaf by leaf.
         let mut sum = 0.0;
         for (n, (leaf, w)) in meet.leaves.iter().enumerate() {
             crate::cancel::check_every(n, 1024)?;
-            let c = at(*leaf);
-            if asked && (!self.visible(Mem::el(h, *leaf)) || self.cell_masked(&c)) {
-                continue;
-            }
-            if let V::Num(x) = self.cell_unmasked(&c)? {
+            if let V::Num(x) = self.cell_unmasked(&at(*leaf))? {
                 sum += x * w;
             }
         }
@@ -1389,8 +1411,14 @@ impl<'a> Evaluator<'a> {
     fn secure(&self, set: Vec<Tuple>, limit: Option<usize>) -> Vec<Tuple> {
         // (Nobody's elements are hidden from an administrator: the set as
         // it is, not asked about member by member.)
-        let mut out: Vec<Tuple> =
-            if self.secured { set.into_iter().filter(|t| t.iter().all(|m| self.visible(*m))).collect() } else { set };
+        let mut out = set;
+        if self.secured {
+            let all = out.len();
+            out.retain(|t| t.iter().all(|m| self.visible(*m)));
+            if out.len() < all {
+                self.met_hidden.set(true);
+            }
+        }
         if let Some(l) = limit {
             out.truncate(l);
         }
@@ -1557,11 +1585,14 @@ impl<'a> Evaluator<'a> {
             }
         };
         Ok(match known {
-            Some(InlineSet::Kept(set)) => Some(set),
+            Some(InlineSet::Kept(set)) => {
+                self.met_set(&set);
+                Some(set)
+            }
             Some(InlineSet::Varies) => None,
             Some(InlineSet::Seen) if visit => {
                 if self.same_everywhere(e)? {
-                    let set = Arc::new(self.eval_set_anew(e, ctx, None)?);
+                    let set = self.set_kept(|me| me.eval_set_anew(e, ctx, None))?;
                     INLINE_SETS_KEPT.with(|n| n.set(n.get() + 1));
                     put(self, InlineSet::Kept(set.clone()));
                     Some(set)
@@ -1664,6 +1695,7 @@ impl<'a> Evaluator<'a> {
                     return Ok(V::Member(Some(*m)));
                 }
                 if self.secured && self.hidden_ids.contains(parts.as_slice()) {
+                    self.met_hidden.set(true);
                     return Ok(V::Member(None));
                 }
                 // Bare flag words used as function arguments (ASC, SELF, ...).

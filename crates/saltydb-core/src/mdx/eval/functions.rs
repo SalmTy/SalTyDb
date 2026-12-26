@@ -226,7 +226,7 @@ impl<'a> Evaluator<'a> {
             ("hierarchy" | "dimension", V::Member(Some(m))) => V::Hier(m.h),
             ("hierarchy" | "dimension", V::Level(h, _)) => V::Hier(h),
             ("currentmember", V::Hier(h)) => V::Member(self.current_member(h, ctx)),
-            ("defaultmember", V::Hier(h)) => V::Member(self.first_root(h)),
+            ("defaultmember", V::Hier(h)) => V::Member(self.default_named(h)),
             ("count", v) => V::Num(self.to_set(v)?.len() as f64),
             ("item", v) => {
                 let i = arg(0).ok_or_else(|| err("Item() expects an index"))?;

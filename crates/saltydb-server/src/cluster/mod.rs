@@ -194,14 +194,14 @@ enum Msg {
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
     },
-    /// A cell at totals made for a query: the members each total stands for
-    /// at its position (see `rules::read_total`). Answered `CellsAt`, the
+    /// A cell at totals made for a query: what each total stands for at its
+    /// position (`rules::Total::parts`; see `rules::read_total`). Answered `CellsAt`, the
     /// one cell.
     ReadTotal {
         db: String,
         cube: String,
         coords: Vec<ElementId>,
-        totals: Vec<Option<Vec<ElementId>>>,
+        totals: Vec<Option<saltydb_core::rules::TotalParts>>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -2029,7 +2029,7 @@ impl Remote for Cluster {
             db: database.into(),
             cube: cube.into(),
             coords: coords.to_vec(),
-            totals: totals.iter().map(|t| t.as_ref().map(|t| t.to_vec())).collect(),
+            totals: totals.iter().map(|t| t.as_ref().map(|t| t.parts())).collect(),
             catalog,
         };
         self.route(database, Some(shard), true, &msg(), msg, |m| match m {
