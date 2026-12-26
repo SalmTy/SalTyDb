@@ -252,6 +252,8 @@ impl<'a> Evaluator<'a> {
                     return Ok(Some(V::Empty));
                 }
                 match &meet.set {
+                    // (Its leaves are asked about one by one.)
+                    _ if meet.leaves.len() > 1 && self.asks_each_leaf(cube, self.masks) => return Ok(None),
                     _ if meet.alone().is_some() => {
                         at[p] = meet.alone().map(|e| vec![e]);
                         continue;

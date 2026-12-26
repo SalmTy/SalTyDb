@@ -203,6 +203,14 @@ impl<'a> Evaluator<'a> {
         Ok(self.secure(s, limit))
     }
 
+    /// Whether a name that is no element of a hierarchy is answered as a
+    /// hidden element's name is (see `MdxOptions::conceal_unknown_members`).
+    pub(super) fn conceals(&self, h: u16) -> bool {
+        self.opts.conceal_unknown_members
+            && self.secured
+            && self.filter.restricts_dimension(self.hiers[h as usize].dim.name())
+    }
+
     pub(super) fn find_member(&self, h: u16, name: &str) -> Option<Mem> {
         // An element whose own name has a caret in it: the name as it is,
         // before it is read as a path. (`[x^y]` answered with the element
@@ -426,10 +434,7 @@ impl<'a> Evaluator<'a> {
                     None if self.lenient_members => Ok(V::Member(None)),
                     // (Answered as a hidden element's name is: see
                     // `MdxOptions::conceal_unknown_members`.)
-                    None if self.opts.conceal_unknown_members
-                        && self.secured
-                        && self.filter.restricts_dimension(self.hiers[h as usize].dim.name()) =>
-                    {
+                    None if self.conceals(h) => {
                         self.hidden_ids.insert(parts.to_vec());
                         Ok(V::Member(None))
                     }

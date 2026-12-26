@@ -889,13 +889,27 @@ fn a_member_named_with_its_cube_meets_the_rows() {
     for row in ["[P].[P].[X]", "[P].[P].[b]", "[P].[Alt].[R]", "[P].[P].[X],[P].[Alt].[R]"] {
         let set = format!("Filter({{({row})}}, {number})");
         assert_ne!(db.alone(&set), "", "{set}");
-        for from in ["C", "Q"] {
-            assert_ne!(
-                names(&db.query(&format!("SELECT {{{set}}} ON 0 FROM [{from}]"), false, &AllowAll).axes[0]),
-                "",
-                "{set}"
-            );
+        for from in ["C", "Q", "}ElementAttributes_P"] {
+            for cell_by_cell in [false, true] {
+                let q = format!("SELECT {{{set}}} ON 0 FROM [{from}]");
+                assert_ne!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "", "{q}");
+            }
         }
+    }
+    // (Of the attribute cube too: X and S meet at a, whose own is 10. The
+    // default member named is read as itself, and of two named the last.)
+    let at = "[}ElementAttributes_P].[}ElementAttributes_P]";
+    for (named, want) in [
+        ("[P].[Alt].[S]", "3 3 3"),
+        ("[P].[P].[T]", "5 5 5"),
+        ("[P].[P].[X],[P].[Alt].[S]", "3 3 3"),
+        ("[P].[Alt].[S],[P].[P].[X]", "30 30 30"),
+    ] {
+        let q = format!(
+            "WITH MEMBER {at}.[x] AS [}}ElementAttributes_P].({named},{at}.[Num]) \
+             SELECT {{{at}.[x]}} ON 0, {{[P].[P].[X],[P].[P].[b],[P].[P].[T]}} ON 1 FROM [}}ElementAttributes_P]"
+        );
+        assert_eq!(cells(&db, &q, &AllowAll), want, "{q}");
     }
 }
 
@@ -958,4 +972,119 @@ fn a_default_member_beside_another_is_read_where_its_hierarchy_is_named() {
     let r = db.query("SELECT {[P].[Alt].[a]} ON 0, {[M].[M].[v]} ON 1 FROM [C] WHERE ([P].[P].[T])", true, &AllowAll);
     let c = r.cells.get(0).unwrap();
     assert!(!c.calculated && c.coords.is_some() && c.value == CellValue::Number(1.0), "{c:?}");
+}
+
+/// A numeric attribute read through its cube where members meet at several
+/// leaves is their sum: of the leaves the user may see. (No total of the
+/// engine sums attributes, so that nothing else shows a hidden element's
+/// in one, and no right on cells reaches the attribute cube.)
+#[test]
+fn an_attribute_summed_where_members_meet_leaves_hidden_elements_out() {
+    let db = build();
+    db.db
+        .execute(vec![
+            Op::CreateDimension { name: "L".into() },
+            Op::AddElement {
+                dimension: "L".into(),
+                hierarchy: String::new(),
+                name: "l".into(),
+                element_type: ElementType::Numeric,
+            },
+            Op::CreateCube { name: "Q".into(), dimensions: vec!["M".into(), "L".into()] },
+        ])
+        .unwrap();
+    // X and N meet at a (10) and b (9), Y and N at c (2.5) and d (none), X
+    // and S at a alone.
+    let rows = "([P].[P].[X],[P].[Alt].[N]), ([P].[P].[Y],[P].[Alt].[N]), ([P].[P].[X],[P].[Alt].[S])";
+    let num = "[}ElementAttributes_P].[}ElementAttributes_P].[Num]";
+    let no_a = Rights(&db, &[], &["a"]);
+    let no_c = Rights(&db, &[], &["c"]);
+    let no_ac = Rights(&db, &[], &["a", "c"]);
+    // (As a public subset asks: every element is one, and the cells at a
+    // hidden one are not to be read.)
+    let cell_a = Rights(&db, &[("}ElementAttributes_P", ["a", "Num"])], &[]);
+    for (filter, want) in [
+        (&AllowAll as &dyn MemberFilter, "19 2.5 10"),
+        (&no_a, "9 2.5 -"),
+        (&no_c, "19 - 10"),
+        (&no_ac, "9 - -"),
+        (&cell_a, "9 2.5 -"),
+    ] {
+        let q = format!(
+            "WITH MEMBER [M].[M].[x] AS [}}ElementAttributes_P].({num}) \
+             SELECT {{[M].[M].[x]}} ON 0, {{{rows}}} ON 1 FROM [C]"
+        );
+        assert_eq!(cells(&db, &q, filter), want, "{q}");
+        // The attribute cube itself, and an aggregate and a sum there.
+        let q = |x: &str| {
+            format!(
+                "WITH MEMBER [}}ElementAttributes_P].[}}ElementAttributes_P].[x] AS {x} \
+                 SELECT {{[}}ElementAttributes_P].[}}ElementAttributes_P].[x]}} ON 0, {{{rows}}} ON 1 \
+                 FROM [}}ElementAttributes_P]"
+            )
+        };
+        for x in [format!("{num} + 0"), format!("Aggregate({{{num}}})"), format!("[}}ElementAttributes_P].({num})")] {
+            let want = if x.ends_with("+ 0") { want.replace('-', "0") } else { want.to_string() };
+            let got = cells(&db, &q(&x), filter);
+            assert_eq!(got.replace('-', "0"), want.replace('-', "0"), "{x}");
+        }
+        let grid = format!("SELECT {{{num}}} ON 0, {{{rows}}} ON 1 FROM [}}ElementAttributes_P]");
+        assert_eq!(cells(&db, &grid, filter).replace('#', "-"), want, "{grid}");
+        // By itself, and in a dynamic subset's condition.
+        let first: f64 = want.split(' ').next().unwrap().parse().unwrap();
+        for n in [first, first + 10.0, first - 10.0] {
+            let set = format!("Filter({{([P].[P].[X],[P].[Oth].[O])}}, [}}ElementAttributes_P].({num}) = {n})");
+            assert_eq!(!db.alone_as(&set, false, filter).is_empty(), n == first, "{set}");
+            let q = format!("SELECT {{{set}}} ON 0 FROM [Q]");
+            assert_eq!(!names(&db.query(&q, false, filter).axes[0]).is_empty(), n == first, "{q}");
+        }
+    }
+}
+
+/// A dimension neither the tuple nor the query has stands at its default
+/// member: the first the user may see, as in a query of the cube.
+#[test]
+fn a_dimension_left_out_everywhere_stands_at_a_member_the_user_may_see() {
+    let db = build();
+    db.db
+        .execute(vec![
+            Op::CreateDimension { name: "L".into() },
+            Op::AddElement {
+                dimension: "L".into(),
+                hierarchy: String::new(),
+                name: "l".into(),
+                element_type: ElementType::Numeric,
+            },
+            Op::CreateCube { name: "Q".into(), dimensions: vec!["M".into(), "L".into()] },
+        ])
+        .unwrap();
+    let (no_t, no_y) = (Rights(&db, &[], &["T"]), Rights(&db, &[], &["Y"]));
+    let num = "[}ElementAttributes_P].([}ElementAttributes_P].[}ElementAttributes_P].[Num])";
+    let everyone = &AllowAll as &dyn MemberFilter;
+    for (default, filter, amount, attribute) in [
+        ("", everyone, "10", "5"),
+        ("", &no_t, "3", "30"),
+        // (The one the hierarchy's properties name.)
+        ("Y", everyone, "7", "1"),
+        ("Y", &no_y, "10", "5"),
+    ] {
+        db.db
+            .execute(vec![Op::SetHierarchyProperties {
+                dimension: "P".into(),
+                hierarchy: "P".into(),
+                level_names: Vec::new(),
+                default_member: default.into(),
+            }])
+            .unwrap();
+        assert_eq!(cells(&db, "SELECT {[M].[M].[v]} ON 0 FROM [C]", filter), amount);
+        let q = format!(
+            "WITH MEMBER [M].[M].[x] AS [C].([M].[M].[v]) MEMBER [M].[M].[y] AS {num} \
+             SELECT {{[M].[M].[x],[M].[M].[y]}} ON 0 FROM [Q]"
+        );
+        assert_eq!(cells(&db, &q, filter), format!("{amount} {attribute}"));
+        for cell_by_cell in [false, true] {
+            let set = format!("Filter({{[L].[L].[l]}}, [C].([M].[M].[v]) = {amount} AND {num} = {attribute})");
+            assert_ne!(db.alone_as(&set, cell_by_cell, filter), "", "{set}");
+        }
+    }
 }

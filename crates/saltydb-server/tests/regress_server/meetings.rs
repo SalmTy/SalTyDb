@@ -331,4 +331,43 @@ fn an_element_hidden_from_the_user_is_shown_by_no_members_that_meet_there() {
     assert_eq!(tuples(&kept, 1), ["XR", "XS"]);
     let all = ask(&s, "Admin", &format!("SELECT {{[M].[M].[v]}} ON 0, NON EMPTY {LEAF_ROWS} ON 1 FROM [C]"));
     assert_eq!(values_of(&all), [json!(4), json!(2), json!(1)]);
+
+    // An attribute summed where members meet at several leaves is that of
+    // the elements the user may see: 1 of d, and not c's 2.5 (X and N: 30
+    // of a and b).
+    admin(
+        &s,
+        "POST",
+        "Dimensions('P')/Hierarchies('P')/ElementAttributes",
+        json!({ "Name": "Num", "Type": "Numeric" }),
+    );
+    for (e, n) in [("a", 10.0), ("b", 20.0), ("c", 2.5), ("d", 1.0)] {
+        write(&s, "Admin", "}ElementAttributes_P", &[e, "Num"], json!(n));
+    }
+    let num = "[}ElementAttributes_P].[}ElementAttributes_P].[Num]";
+    for (who, want) in [("u1", [json!(30), json!(1)]), ("Admin", [json!(30), json!(3.5)])] {
+        for from in ["C", "D"] {
+            let q = format!(
+                "WITH MEMBER [M].[M].[x] AS [}}ElementAttributes_P].({num}) SELECT {{[M].[M].[x]}} ON 0, {TOTAL_ROWS} ON 1 FROM [{from}]"
+            );
+            assert_eq!(values_of(&ask(&s, who, &q)), want, "{who} {q}");
+        }
+        let q = format!("SELECT {{{num}}} ON 0, {TOTAL_ROWS} ON 1 FROM [}}ElementAttributes_P]");
+        assert_eq!(values_of(&ask(&s, who, &q)), want, "{who} {q}");
+        // A set by itself, a private subset, and one the administrator made.
+        let expression = format!(
+            "Filter({{[P].[Alt].[N]}}, [}}ElementAttributes_P].([P].[P].[Y],{num}) >= 0 AND \
+                                  Count(Filter({{[P].[P].[Y]}}, [}}ElementAttributes_P].({num}) = 3.5)) = 1)"
+        );
+        let h = "Dimensions('P')/Hierarchies('Alt')";
+        for (maker, subsets) in [(who, "PrivateSubsets"), ("Admin", "Subsets")] {
+            let made =
+                by(&s, maker, "POST", &format!("{h}/{subsets}"), json!({ "Name": "Sum", "Expression": expression }));
+            assert_eq!(made.status, 201, "{}", made.text);
+            let read = by(&s, who, "GET", &format!("{h}/{subsets}('Sum')/Elements?$select=Name"), Value::Null);
+            let want = if who == "Admin" { vec!["N"] } else { vec![] };
+            assert_eq!(names(&read.body), want, "{who} {subsets}: {}", read.text);
+            assert_eq!(by(&s, maker, "DELETE", &format!("{h}/{subsets}('Sum')"), Value::Null).status, 204);
+        }
+    }
 }

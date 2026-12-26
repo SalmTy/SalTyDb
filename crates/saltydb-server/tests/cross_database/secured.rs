@@ -420,13 +420,11 @@ fn dimension_properties_and_localized_attributes_are_those_there() {
     }
 }
 
-/// Members of two hierarchies of one dimension meet in a cell of another
-/// database's cube as in one of the query's own, whether the row has them
-/// or the tuple names them, and by the rights the user has there: the cell
-/// of one leaf hidden there is empty, a total includes it.
-#[test]
-fn members_meet_in_a_cube_there_by_the_rights_there() {
-    let s = Server::start(&["b", "a"], true);
+/// `b` and `a`, each with C of P and M: P is `T(X(a b) Y(c d))` and, in
+/// hierarchy Alt, `N(S(a c) Q(b d))`; v of a to d is 1, 2, 4, 8 in b. u is
+/// in Gb there and in Ga here.
+fn of_two_hierarchies(conceal: bool) -> Server {
+    let s = Server::start_with(&["b", "a"], true, |d| d.security.hide_unknown_members = conceal);
     for (db, group) in [("b", "Gb"), ("a", "Ga")] {
         s.ok(db, "POST", "Groups", json!({ "Name": group }));
         let user = json!({ "Name": "u", "Password": "p", "Groups@odata.bind": [format!("Groups('{group}')")] });
@@ -444,6 +442,16 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     for (e, n) in [("a", 1), ("b", 2), ("c", 4), ("d", 8)] {
         s.put("b", "C", &[("P", e), ("M", "v")], json!(n));
     }
+    s
+}
+
+/// Members of two hierarchies of one dimension meet in a cell of another
+/// database's cube as in one of the query's own, whether the row has them
+/// or the tuple names them, and by the rights the user has there: the cell
+/// of one leaf hidden there is empty, a total includes it.
+#[test]
+fn members_meet_in_a_cube_there_by_the_rights_there() {
+    let s = of_two_hierarchies(false);
     s.cube("b", "}CellSecurity_C", &["P", "M", "}Groups"]);
     s.put("b", "}CellSecurity_C", &[("P", "c"), ("M", "v"), ("}Groups", "Gb")], json!("NONE"));
     // Y and S meet at c, X and Q at b, Y and N at c and d.
@@ -472,4 +480,116 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     let there = format!("SELECT {{[M].[M].[v]}} ON 0, {rows} ON 1 FROM [b].[C]");
     let path = "ExecuteMDX?$expand=Cells($select=Value)";
     assert_eq!(read(ok_u(&s, "a", "POST", path, json!({ "MDX": there }))), [Value::Null, json!(2), json!(12)]);
+}
+
+fn cells_read(v: Value) -> Vec<Value> {
+    v["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect()
+}
+
+/// The query's current member is an element hidden from the user in the
+/// other database: no cell there is read at it, by whatever the tuple says,
+/// but where the tuple names another member itself. (The hidden element's
+/// cell was shown, and conditions within the tuple read its attributes.)
+#[test]
+fn a_row_hidden_from_the_user_there_reads_nothing_there() {
+    for conceal in [false, true] {
+        let s = of_two_hierarchies(conceal);
+        let attribute = json!({ "Name": "Size", "Type": "Numeric" });
+        s.ok("b", "POST", "Dimensions('P')/Hierarchies('P')/ElementAttributes", attribute);
+        for (e, n) in [("a", 5), ("c", 7), ("T", 9)] {
+            s.put("b", "}ElementAttributes_P", &[("P", e), ("}ElementAttributes_P", "Size")], json!(n));
+        }
+        s.cube("b", "}ElementSecurity_P", &["P", "}Groups"]);
+        for (e, level) in [
+            ("T", "READ"),
+            ("X", "READ"),
+            ("Y", "READ"),
+            ("a", "READ"),
+            ("b", "READ"),
+            ("d", "READ"),
+            ("c", "NONE"),
+            ("Alt:N", "READ"),
+            ("Alt:S", "NONE"),
+            ("Alt:Q", "READ"),
+        ] {
+            let right = json!({ "Cells": [{ "Tuple": [e, "Gb"] }], "Value": level });
+            s.ok("b", "POST", &format!("Cubes('%7DElementSecurity_P')/{SCHEMA_ALIAS}.Update"), right);
+        }
+        // e is an element here and none there.
+        let e = json!({ "Name": "e", "Type": "Numeric" });
+        s.ok("a", "POST", "Dimensions('P')/Hierarchies('P')/Elements", e);
+        // c hidden there, a, e (none there: the default member T, 15, but
+        // where names that are none are answered as hidden ones), Y and N
+        // (c and d: a total), X and S (S hidden there), Y and Q (d).
+        let rows = "{([P].[P].[c],[P].[Alt].[N]),([P].[P].[a],[P].[Alt].[N]),([P].[P].[e],[P].[Alt].[N]),\
+                     ([P].[P].[Y],[P].[Alt].[N]),([P].[P].[X],[P].[Alt].[S]),([P].[P].[Y],[P].[Alt].[Q])}";
+        let plain = "{[P].[P].[c],[P].[P].[a],[P].[P].[e],[P].[P].[Y]}";
+        let q = |x: &str, rows: &str| {
+            format!("WITH MEMBER [M].[M].[x] AS [b].[C].({x}) SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [C]")
+        };
+        let read = |x: &str, rows: &str| {
+            let body = json!({ "MDX": q(x, rows) });
+            let path = "ExecuteMDX?$expand=Cells($select=Value)";
+            (cells_read(ok_u(&s, "a", "POST", path, body.clone())), cells_read(s.ok("a", "POST", path, body)))
+        };
+        let null = Value::Null;
+        let v = "[M].[M].[v]";
+        let e = if conceal { null.clone() } else { json!(15) };
+        let (u, admin) = read(v, plain);
+        assert_eq!(u, [null.clone(), json!(1), e.clone(), json!(12)]);
+        assert_eq!(admin, [json!(4), json!(1), json!(15), json!(12)]);
+        let (u, admin) = read(v, rows);
+        assert_eq!(u[0], null);
+        assert_eq!((&u[1], &u[3], &u[4], &u[5]), (&json!(1), &json!(12), &null, &json!(8)));
+        assert_eq!((&admin[0], &admin[4], &admin[5]), (&json!(4), &json!(1), &json!(8)));
+        // The current member itself, and what is reached from it.
+        for at in ["[P].[P].CurrentMember", "[P].[P].CurrentMember.Parent", "[P].[P].CurrentMember.PrevMember"] {
+            let (u, admin) = read(&format!("{at},{v}"), plain);
+            assert_eq!(u[0], null, "{at}");
+            assert_ne!(admin[0], null, "{at}");
+        }
+        // A member the tuple names stands, whatever the row; what a
+        // condition beside it asks of the row's is asked of none.
+        let (u, admin) = read(&format!("[P].[P].[a],{v}"), plain);
+        assert_eq!((u, admin), (vec![json!(1); 4], vec![json!(1); 4]));
+        for asked in [
+            "[P].[P].[Size] = 7",
+            "[P].[P].CurrentMember.Properties(\"Size\", TYPED) = 7",
+            "[P].[P].CurrentMember.Name = \"c\"",
+        ] {
+            let x = format!("[P].[P].[a],Filter({{{v}}}, {asked}).Item(0)");
+            let (u, admin) = read(&x, plain);
+            assert_eq!((&u[0], &admin[0]), (&null, &json!(1)), "{asked}");
+        }
+        // (The same of a row the user may see there.)
+        let (u, _) = read(&format!("[P].[P].[b],Filter({{{v}}}, [P].[P].[Size] = 5).Item(0)"), plain);
+        assert_eq!((&u[0], &u[1]), (&null, &json!(2)));
+    }
+}
+
+/// An expression within the tuple of another database's cube reads no
+/// other cube there that the user may not read, as a query there reads
+/// none; and it knows who asks.
+#[test]
+fn a_tuple_there_reads_no_cube_the_user_may_not_read_there() {
+    let s = of_two_hierarchies(false);
+    s.cube("b", "Secret", &["P", "M"]);
+    s.put("b", "Secret", &[("P", "b"), ("M", "v")], json!(5));
+    s.cube("b", "}CubeSecurity", &["}Cubes", "}Groups"]);
+    s.put("b", "}CubeSecurity", &[("}Cubes", "C"), ("}Groups", "Gb")], json!("READ"));
+    let inner = "Filter({[P].[P].[a],[P].[P].[b]}, [Secret].([M].[M].[v]) = 5).Item(0).Item(0)";
+    let there = format!("SELECT {{{inner}}} ON 0 FROM [C] WHERE ([M].[M].[v])");
+    let here = format!("WITH MEMBER [M].[M].[x] AS [b].[C].({inner},[M].[M].[v]) SELECT {{[M].[M].[x]}} ON 0 FROM [C]");
+    let path = "ExecuteMDX?$expand=Cells($select=Value)";
+    let (status, refused) = by_u(&s, "b", "POST", path, json!({ "MDX": there }));
+    assert_eq!((status, &refused["error"]["code"]), (400, &json!("65")), "{refused}");
+    let (status, v) = by_u(&s, "a", "POST", path, json!({ "MDX": here }));
+    assert_eq!((status, &v["error"]), (400, &refused["error"]), "{v}");
+    assert_eq!(cells_read(s.ok("a", "POST", path, json!({ "MDX": here }))), [json!(2)]);
+    // One who may read it there.
+    s.put("b", "}CubeSecurity", &[("}Cubes", "Secret"), ("}Groups", "Gb")], json!("READ"));
+    assert_eq!(cells_read(ok_u(&s, "a", "POST", path, json!({ "MDX": here }))), [json!(2)]);
+    let who = "WITH MEMBER [M].[M].[x] AS [b].[C].([P].[P].[b],Filter({[M].[M].[v]}, USERNAME = \"u\").Item(0))
+               SELECT {[M].[M].[x]} ON 0 FROM [C]";
+    assert_eq!(cells_read(ok_u(&s, "a", "POST", path, json!({ "MDX": who }))), [json!(2)]);
 }

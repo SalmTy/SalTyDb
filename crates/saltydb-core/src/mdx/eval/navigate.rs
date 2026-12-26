@@ -140,12 +140,13 @@ impl<'a> Evaluator<'a> {
             // (The default member of a row that has another beside it: see
             // `apply_tuple`.)
             Some(_) if behind.iter().any(|m| m.h == h) => behind.iter().find(|m| m.h == h).copied(),
-            Some(p) => ctx.get(p).map(|m| match m.id {
+            // (A meeting of no members has none: see `nowhere`.)
+            Some(p) => ctx.get(p).and_then(|m| match m.id {
                 MId::Calc(c) => match &self.calcs[c as usize].meet {
-                    Some(meet) => self.member_for(h, &meet.parts).unwrap_or(*m),
-                    None => *m,
+                    Some(meet) => self.member_for(h, &meet.parts),
+                    None => Some(*m),
                 },
-                MId::Element(_) => *m,
+                MId::Element(_) => Some(*m),
             }),
             None => self.member_for(h, behind).or_else(|| self.first_root(h)),
         }

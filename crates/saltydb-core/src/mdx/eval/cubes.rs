@@ -41,9 +41,14 @@ impl<'a> Evaluator<'a> {
         // and whichever are the row's: see `beside`. An attribute is its
         // element's own: of the member the tuple names it is read as it is.)
         let own = self.cube.is_some_and(|c| std::ptr::eq(c, &*target)) && ctx.len() >= n;
-        let meet = given.iter().any(|g| self.beside(*g, &given, ctx) && (own || !self.attribute_of(&target, *g)));
+        let meet = given.iter().any(|g| self.beside(*g, &given, ctx));
         if own && meet {
-            let c = self.apply_tuple(ctx, &given);
+            let mut c = self.apply_tuple(ctx, &given);
+            if let Some(m) = given.iter().rev().find(|m| self.attribute_of(&target, **m)) {
+                if let Some(p) = self.hiers[m.h as usize].pos {
+                    c[p] = *m;
+                }
+            }
             return self.cell(&c);
         }
         if own {
@@ -71,7 +76,8 @@ impl<'a> Evaluator<'a> {
         let mut met = Vec::new();
         // (The row with the tuple's members put to it, as a cell of the
         // query's own cube is found.)
-        let merged = meet.then(|| self.apply_tuple(ctx, &given));
+        let merged = (meet && given.iter().any(|g| self.beside(*g, &given, ctx) && !self.attribute_of(&target, *g)))
+            .then(|| self.apply_tuple(ctx, &given));
         for d in &tdims {
             let key = NameKey::new(d.name());
             let of_dim = |m: &Mem| NameKey::new(self.hiers[m.h as usize].dim.name()) == key;
@@ -97,11 +103,13 @@ impl<'a> Evaluator<'a> {
                         0
                     }
                 },
+                // (Its default member: the first the user may see, whose
+                // cells and attributes are theirs to read.)
                 None => {
-                    let h = names::main_hierarchy(d)?;
-                    h.roots()
-                        .next()
-                        .or_else(|| h.members().next())
+                    let name = names::main_hierarchy(d)?.name().to_string();
+                    let h = self.hier_index(d, &name);
+                    self.first_root(h)
+                        .and_then(|m| m.element())
                         .ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?
                 }
             };
@@ -258,6 +266,23 @@ impl<'a> Evaluator<'a> {
             }
     }
 
+    /// What a context holds at a position where the row's member is none
+    /// of the user's: a meeting of no members, whose cells are empty, which
+    /// is no hierarchy's current member, and whose place any member put
+    /// there takes.
+    fn nowhere(&mut self, h: u16) -> Mem {
+        self.calcs.push(Calc {
+            meet: Some(Arc::new(Meet { parts: Vec::new(), leaves: Vec::new(), set: None })),
+            parent: None,
+            h,
+            name: String::new(),
+            expr: Arc::new(Expr::Null),
+            solve_order: i64::MIN,
+            format: None,
+        });
+        Mem::calc(h, self.calcs.len() as u32 - 1)
+    }
+
     /// The element a cell has at a position, or the members that meet there
     /// (`None`: a calculated member of the query's).
     fn element_or_meet(&self, m: Mem) -> std::result::Result<ElementId, Option<Arc<Meet>>> {
@@ -281,6 +306,16 @@ impl<'a> Evaluator<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether each of several leaves under members that meet in `cube` is
+    /// asked about before it is summed (`hides`: cells of the cube may be
+    /// hidden from the user). So for attributes: a total of cells holds
+    /// what is hidden under it, as every consolidation does, but no
+    /// consolidation sums its elements' attributes, and a sum here would
+    /// be the one place to show those of an element hidden from the user.
+    pub(super) fn asks_each_leaf(&self, cube: &Cube, hides: bool) -> bool {
+        (self.secured || hides) && cube.attribute_dimension().is_some()
     }
 
     /// Whether the user may not read a cell of `cube` at which members
@@ -349,15 +384,17 @@ impl<'a> Evaluator<'a> {
         if met.iter().all(|(_, meet)| matches!(meet.leaves[..], [(_, w)] if w == 1.0)) {
             return self.read_named(target, ids);
         }
-        if self.named_cube(target)? && self.met_hidden(target, &ids, met) {
+        let hides = self.named_cube(target)?;
+        if hides && self.met_hidden(target, &ids, met) {
             return Ok(V::Empty);
         }
-        // As a total of the cube is worked out, where it can be.
-        // (The leaves' cells of another node's cube without rules add up to
-        // the same, and are read ahead together.)
+        // As a total of the cube is worked out, where it can be. (The
+        // leaves' cells of another node's cube without rules add up to the
+        // same, and are read ahead together.)
+        let asked = self.asks_each_leaf(target, hides);
         let apart =
             self.source.is_some_and(|s| s.is_remote(self.model, target)) && self.model.compiled_rules(target).is_none();
-        if !apart && met.iter().all(|(_, meet)| meet.set.is_some()) {
+        if !asked && !apart && met.iter().all(|(_, meet)| meet.set.is_some()) {
             if self.collecting.is_some() {
                 return Ok(V::Empty);
             }
@@ -375,14 +412,18 @@ impl<'a> Evaluator<'a> {
         let mut sum = 0.0;
         for n in 0.. {
             crate::cancel::check_every(n, 1024)?;
-            let mut weight = 1.0;
+            let (mut weight, mut shown) = (1.0, true);
             for ((p, meet), i) in met.iter().zip(&at) {
                 let (leaf, w) = meet.leaves[*i];
                 ids[*p] = leaf;
                 weight *= w;
+                shown &= !asked || meet.parts.iter().all(|m| self.visible(Mem::el(m.h, leaf)));
             }
-            if let V::Num(x) = self.read_held(target, ids.clone())? {
-                sum += x * weight;
+            shown &= !(asked && hides && self.filter.cell_hidden(target, &ids));
+            if shown {
+                if let V::Num(x) = self.read_held(target, ids.clone())? {
+                    sum += x * weight;
+                }
             }
             let Some(next) = (0..met.len()).rev().find(|k| at[*k] + 1 < met[*k].1.leaves.len()) else { break };
             at[next] += 1;
@@ -417,6 +458,10 @@ impl<'a> Evaluator<'a> {
                 MId::Element(_) => vec![m],
                 MId::Calc(c) => self.calcs[c as usize].meet.as_ref().map_or_else(Vec::new, |x| x.parts.clone()),
             };
+            // (Hidden from the user there, or a name to be answered as if it
+            // were: nothing is read at it, as at a hidden element named in
+            // the tuple, unless the tuple names another member.)
+            let mut hidden = false;
             let mut same = Vec::with_capacity(parts.len());
             for m in parts {
                 let MId::Element(e) = m.id else { continue };
@@ -425,9 +470,14 @@ impl<'a> Evaluator<'a> {
                     continue;
                 }
                 let h = there.hier_index(&dim, &here.hier.clone());
-                same.extend(there.find_member(h, here.dim.element_name(e)));
+                match there.find_member(h, here.dim.element_name(e)) {
+                    Some(m) if there.secured && there.hidden(m) => hidden = true,
+                    None if there.conceals(h) => hidden = true,
+                    found => same.extend(found),
+                }
             }
             match same[..] {
+                _ if hidden => c[p] = there.nowhere(c[p].h),
                 [] => {}
                 [one] => c[p] = one,
                 _ => c = there.apply_tuple(&c, &same),

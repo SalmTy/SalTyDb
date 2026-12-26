@@ -176,6 +176,7 @@ struct OtherDatabases {
 /// A caller's view of another database's members.
 struct ForeignFilter {
     model: Arc<saltydb_core::Model>,
+    user: String,
     principal: parking_lot::Mutex<saltydb_core::security::Principal>,
 }
 
@@ -186,6 +187,27 @@ impl mdx::MemberFilter for ForeignFilter {
 
     fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
         self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
+    }
+
+    fn restricts_elements(&self) -> bool {
+        !self.principal.lock().sees_every_element()
+    }
+
+    fn restricts_dimension(&self, dimension: &str) -> bool {
+        self.restricts_elements()
+            && self.model.cube(&format!("{}{dimension}", saltydb_core::security::ELEMENT_SECURITY_PREFIX)).is_ok()
+    }
+
+    fn user(&self) -> &str {
+        &self.user
+    }
+
+    fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
+        self.principal.lock().cube_level(&self.model, cube.name()).can_read()
+    }
+
+    fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
+        self.principal.lock().masks_values(&self.model, cube.name())
     }
 
     fn hides_cells(&self, _: &saltydb_core::Cube) -> bool {
@@ -235,7 +257,11 @@ impl mdx::Databases for OtherDatabases {
         }
         let cells = parking_lot::Mutex::new(identity.principal());
         Ok(Some(mdx::ForeignCube {
-            filter: Box::new(ForeignFilter { model: model.clone(), principal: parking_lot::Mutex::new(principal) }),
+            filter: Box::new(ForeignFilter {
+                model: model.clone(),
+                user: principal.user.clone(),
+                principal: parking_lot::Mutex::new(principal),
+            }),
             model,
             source: Some(target),
             readable: Some(Box::new(move |model, cube, coords| may_read(&cells.lock(), model, cube, coords))),

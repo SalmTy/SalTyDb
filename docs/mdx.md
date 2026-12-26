@@ -86,7 +86,9 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
   `North`. The rules of the cube that is read apply to the total, whichever node of a cluster
   holds the cube. (An attribute is its element's
   own: `[}ElementAttributes_Entities].([Entities].[By Size].[Small], ...)` reads that of `Small`
-  over every row.) For the query's
+  over every row, in a query of the attribute cube too. Where no element is named and the row's
+  members share several leaves, a numeric attribute is the sum over those of them the user may
+  see.) For the query's
   own cube the tuple may hold calculated members of the query (named, or as a current
   member): the cell is then the tuple's as it is without the cube's name, the member's
   formula worked out there. In another cube that has the member's dimension too, the formula
@@ -473,6 +475,11 @@ FROM [Sales]
   same name, when the other database's dimension has a member of that name in a hierarchy of the
   same name. Otherwise it takes its default member there. Above, each period's rate is read at
   the same period of `Finance`'s `Period` dimension.
+* Where the query's current member is an element hidden from the user in the other database, the
+  dimension has no member there: the cell is empty, unless the tuple names a member of the
+  dimension, and conditions within the tuple read nothing of it. (With
+  `Security.HideUnknownMembers` a name that is no element there is answered the same way, in
+  dimensions with element security there.)
 * `CurrentMember` and the other functions inside the tuple work on the other database's
   hierarchies, starting from those current members.
 * Naming the query's own database is the same as `[cube].(...)`.
@@ -481,7 +488,8 @@ FROM [Sales]
   a query a cluster hands to another node.
 
 The caller's rights in the other database apply, as described next. A cell that cell security
-there hides reads as empty.
+there hides reads as empty, and an expression within the tuple that names another cube of that
+database is refused where the user may not read it, as in a query run there.
 
 ### Rights
 

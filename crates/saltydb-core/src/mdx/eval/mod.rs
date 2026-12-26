@@ -1247,7 +1247,7 @@ impl<'a> Evaluator<'a> {
         if self.at_hidden_leaf(meet) {
             return Ok(V::Empty);
         }
-        let h = meet.parts[0].h;
+        let Some(h) = meet.parts.first().map(|m| m.h) else { return Ok(V::Empty) };
         let Some(p) = self.hiers[h as usize].pos else { return Ok(V::Empty) };
         // One member alone (see `placed`): its own cell.
         if let [one] = meet.parts.as_slice() {
@@ -1260,11 +1260,12 @@ impl<'a> Evaluator<'a> {
             c[p] = Mem::el(h, leaf);
             c
         };
+        let asked = self.cube.is_some_and(|c| self.asks_each_leaf(c, self.masks));
         match (meet.leaves.as_slice(), &meet.set) {
             ([], _) => return Ok(V::Empty),
             // One leaf: its cell, text too.
             ([(leaf, w)], _) if *w == 1.0 => return self.cell_unmasked(&at(*leaf)),
-            (_, Some(set)) => {
+            (_, Some(set)) if !asked => {
                 if let Some(v) = self.total_cell(set, coords)? {
                     return Ok(v);
                 }
@@ -1274,7 +1275,11 @@ impl<'a> Evaluator<'a> {
         let mut sum = 0.0;
         for (n, (leaf, w)) in meet.leaves.iter().enumerate() {
             crate::cancel::check_every(n, 1024)?;
-            if let V::Num(x) = self.cell_unmasked(&at(*leaf))? {
+            let c = at(*leaf);
+            if asked && (!self.visible(Mem::el(h, *leaf)) || self.cell_masked(&c)) {
+                continue;
+            }
+            if let V::Num(x) = self.cell_unmasked(&c)? {
                 sum += x * w;
             }
         }

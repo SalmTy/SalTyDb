@@ -454,7 +454,13 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
   where the leaf is `NONE`. Where they share several it is a total: it includes the leaves among
   them the user may not read, and shows no value where the cell of any of the members that meet is
   `NONE`. (No entry can name such a cell; who restricts the totals above a hidden leaf restricts it
-  too.) It is written by nobody.
+  too.) The dimension's default member, where it holds every leaf, counts as no member when another
+  comes after it: the cell of `Total` and then `North` is that of `North` alone, shown by the
+  rights on `North` whatever `Total`'s are; that of `North` and then `Total` asks for both. It is
+  written by nobody;
+* attributes have no cell security, and no total of cells sums them. Where a query does
+  (`[}ElementAttributes_Dim].(...)` over a row whose members share several leaves), the elements
+  hidden from the user are left out.
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may
