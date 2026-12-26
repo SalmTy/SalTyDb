@@ -387,3 +387,100 @@ fn a_kept_cellset_counts_the_elements_by_their_rights_now() {
     assert_eq!(count(&s, "u1", &format!("{h}/Elements")), "2");
     assert_eq!(cardinality(&s, "u1", &h), 2);
 }
+
+// ----- subsets and views of one's own -----
+
+/// The answers for a hidden name and for one that is not there: the same,
+/// but for the name.
+#[track_caller]
+fn no_such(r: &Answer, name: &str) {
+    r.refused(404, "278");
+    assert_eq!(r.body["error"]["message"], format!("Element '{name}' does not exist."), "{}", r.text);
+}
+
+#[test]
+fn a_private_subset_of_a_hidden_element_is_as_one_of_none() {
+    let s = c_hidden();
+    s.attribute("A", "Cap", "Alias");
+    s.put("}ElementAttributes_A", &["c", "Cap"], "Sea");
+    let subsets = format!("{}/PrivateSubsets", hier("A"));
+    let made = |name: &str, of: &[&str]| {
+        let at: Vec<(&str, &str)> = of.iter().map(|e| ("A", *e)).collect();
+        json!({ "Name": name, "Elements@odata.bind": bind(&at) })
+    };
+    s.by("u1", "POST", &subsets, made("Own", &["a"])).ok();
+    let own = format!("{subsets}('Own')");
+    let at = |e: &str| bind(&[("A", e)]);
+    // (By the alias of the hidden one, its name stays untold.)
+    for e in ["c", "nope", "Sea"] {
+        no_such(&s.by("u1", "POST", &subsets, made("New", &["a", e])), e);
+        no_such(&s.by("u1", "PATCH", &own, json!({ "Elements@odata.bind": at(e) })), e);
+        no_such(&s.by("u1", "PUT", &format!("{own}/Elements/$ref"), json!([{ "@odata.id": at(e)[0] }])), e);
+        no_such(&s.by("u1", "DELETE", &format!("{own}/Elements('{e}')"), Value::Null), e);
+        let session = json!({ "Subset": made("Now", &["b", e]) });
+        no_such(&s.by("u1", "POST", &act(&hier("A"), "CreateSessionSubset"), session), e);
+        no_such(&s.in_change_set("u1", "POST", &subsets, made("New", &["a", e])), e);
+    }
+    // Of a hidden one and one that is not there, the first is told of.
+    no_such(&s.by("u1", "POST", &subsets, made("New", &["nope", "c"])), "nope");
+    no_such(&s.by("u1", "POST", &subsets, made("New", &["c", "nope"])), "c");
+    assert_eq!(s.names("u1", &subsets), ["Own"]);
+    s.by("u1", "PATCH", &own, json!({ "Elements@odata.bind": at("b") })).ok();
+    assert_eq!(s.names("u1", &format!("{own}/Elements")), ["a", "b"]);
+    s.by("u1", "POST", &act(&hier("A"), "CreateSessionSubset"), json!({ "Subset": made("Now", &["b"]) })).ok();
+    s.by(ADMIN, "POST", &subsets, made("New", &["c"])).ok();
+}
+
+#[test]
+fn a_private_subset_whose_element_was_hidden_since_is_kept_without_it() {
+    let s = started();
+    let subsets = format!("{}/PrivateSubsets", hier("A"));
+    s.by("u1", "POST", &subsets, json!({ "Name": "Own", "Elements@odata.bind": bind(&[("A", "a"), ("A", "c")]) })).ok();
+    s.admin(
+        "POST",
+        &format!("{}/Subsets", hier("A")),
+        json!({ "Name": "All", "Elements@odata.bind": bind(&[("A", "b"), ("A", "c")]) }),
+    );
+    s.elements("A", "G1", "Tot:READ a:READ b:READ c:NONE");
+    let s = s.restarted();
+    let of = |name: &str| s.names("u1", &format!("{subsets}('{name}')/Elements"));
+    assert_eq!(of("Own"), ["a"]);
+    // Changed, added to, and saved under another name (a public one too).
+    s.by("u1", "PATCH", &format!("{subsets}('Own')"), json!({ "Expression": null })).ok();
+    s.by("u1", "PATCH", &format!("{subsets}('Own')"), json!({ "Elements@odata.bind": bind(&[("A", "b")]) })).ok();
+    assert_eq!(of("Own"), ["a", "b"]);
+    let save = |from: String| {
+        s.by("u1", "POST", &act(&from, "SaveAs"), json!({ "Name": "Copy", "MakePrivate": true })).ok().silent_of("'c'");
+    };
+    save(format!("{subsets}('Own')"));
+    assert_eq!(of("Copy"), ["a", "b"]);
+    save(format!("{}/Subsets('All')", hier("A")));
+    assert_eq!(of("Copy"), ["b"]);
+    s.put("}ElementSecurity_A", &["c", "G1"], "READ");
+    assert_eq!((of("Own"), of("Copy")), (vec!["a".to_string(), "b".into()], vec!["b".to_string()]));
+}
+
+#[test]
+fn a_private_view_of_a_hidden_element_is_as_one_of_none() {
+    let s = c_hidden();
+    let titled = |e: &str| {
+        let mut t = listing("A", &["a"]);
+        t["Selected@odata.bind"] = bind(&[("A", e)])[0].clone();
+        t
+    };
+    let post = |v: Value| s.by("u1", "POST", "Cubes('C')/PrivateViews", v);
+    for e in ["c", "nope"] {
+        no_such(&post(native("New", json!([listing("A", &["a", e])]), json!([]))), e);
+        no_such(&post(native("New", json!([]), json!([titled(e)]))), e);
+    }
+    post(native("New", json!([listing("A", &["a"])]), json!([]))).ok();
+    let patch =
+        |e: &str| s.by("u1", "PATCH", "Cubes('C')/PrivateViews('New')", json!({ "Rows": [listing("A", &[e])] }));
+    for e in ["c", "nope"] {
+        no_such(&patch(e), e);
+    }
+    patch("b").ok();
+    // One hidden since stays in the view: another part of it is changed.
+    s.elements("A", "G1", "b:NONE");
+    s.by("u1", "PATCH", "Cubes('C')/PrivateViews('New')", json!({ "SuppressEmptyRows": true })).ok();
+}

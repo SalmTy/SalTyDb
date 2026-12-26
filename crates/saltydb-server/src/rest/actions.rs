@@ -81,6 +81,21 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
     Ok(coords.into_iter().map(|c| c.expect("all positions filled")).collect())
 }
 
+/// The element a name is of in a hierarchy, for the caller: one hidden from
+/// them is not found, as one that is not there, by the name it was asked
+/// for.
+pub(crate) fn element_seen(
+    model: &Model,
+    d: &Dimension,
+    h: &saltydb_core::Hierarchy,
+    name: &str,
+) -> saltydb_core::Result<ElementId> {
+    d.lookup_in(h, name)
+        .ok()
+        .filter(|e| principal().element_allows(model, d.name(), *e, saltydb_core::security::Level::Read))
+        .ok_or_else(|| Error::not_found("Element", name))
+}
+
 /// The three names of a tuple binding in its usual form (no doubled quotes
 /// or spaces to interpret; anything else goes through the path parser).
 fn plain_binding(s: &str) -> Option<(&str, &str, &str)> {
@@ -394,7 +409,7 @@ pub(super) fn action(
         let mut elements = Vec::new();
         for b in spec.get("Elements@odata.bind").and_then(Value::as_array).into_iter().flatten() {
             let e = bound_element(b)?;
-            d.lookup_in(hh, &e)?;
+            element_seen(model, d, hh, &e)?;
             elements.push(e);
         }
         let name = match spec.get("Name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) {

@@ -645,6 +645,33 @@ pub(super) fn axis_entries(
     Ok(out)
 }
 
+/// Refuses the elements that a view's definition names and the caller may
+/// not read, with those that are not there: both are not found, the first
+/// of them told.
+fn refuse_hidden<'v>(
+    model: &Model,
+    axes: impl Iterator<Item = &'v saltydb_core::view::ViewAxis>,
+    titles: impl Iterator<Item = &'v saltydb_core::view::ViewTitle>,
+) -> R<()> {
+    let seen = |axis: &saltydb_core::view::ViewAxis, names: &[String]| -> R<()> {
+        let Ok(d) = model.dimension(&axis.dimension) else { return Ok(()) };
+        let Some(h) = d.hierarchy(&axis.hierarchy) else { return Ok(()) };
+        names.iter().try_for_each(|e| element_seen(model, d, h, e).map(drop)).map_err(Reply::from)
+    };
+    if principal().sees_every_element() {
+        return Ok(());
+    }
+    for a in axes {
+        if let saltydb_core::view::SubsetRef::Elements(names) = &a.subset {
+            seen(a, names)?;
+        }
+    }
+    for t in titles {
+        seen(&t.axis, t.selected.as_slice())?;
+    }
+    Ok(())
+}
+
 /// Parses a reference server view definition (MDXView or NativeView).
 fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view::View> {
     use saltydb_core::view::{NativeView, Placed, View, ViewKind};
@@ -682,6 +709,8 @@ fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view:
         ))
     };
     // (What is not there is told first, as on the reference server.)
+    let titles = native.titles.iter();
+    refuse_hidden(model, native.columns.iter().chain(&native.rows).chain(titles.clone().map(|t| &t.axis)), titles)?;
     native.check(model, cube)?;
     match native.placed(cube) {
         Placed::Once => Ok(View { name, kind: ViewKind::Native(native) }),
@@ -862,6 +891,9 @@ pub(super) fn save_subset_as(
         elements = axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect();
     }
     let hh = hier(d, h);
+    if private {
+        elements = still_seen(model, d, hh, elements);
+    }
     let (dimension, hierarchy) = (d.name().to_string(), hh.name().to_string());
     let kept = saltydb_core::dimension::Subset { name: name.clone(), expression, elements };
     let (expression, elements) = (kept.expression.clone(), kept.elements.clone());
@@ -879,6 +911,12 @@ pub(super) fn save_subset_as(
     let mut v = render_entity(model, &node, opts)?;
     prepend_context(&mut v, format!("../../../$metadata#{}/$entity", node.context_path()));
     Ok(Reply::json(201, v))
+}
+
+/// The elements of a list kept from before without those that are gone or
+/// hidden from the caller since: what a private subset made of it holds.
+fn still_seen(model: &Model, d: &Dimension, h: &saltydb_core::Hierarchy, elements: Vec<String>) -> Vec<String> {
+    elements.into_iter().filter(|e| element_seen(model, d, h, e).is_ok()).collect()
 }
 
 /// The changes that make a subset again with another expression or list:
@@ -1143,7 +1181,10 @@ pub(super) fn patch_ops(
         // subset's elements; an expression replaces the definition.
         Node::Subset(d, h, sub, owner @ (SubsetOwner::Public | SubsetOwner::Private)) => {
             let mut expression = sub.expression.clone();
-            let mut elements = sub.elements.clone();
+            let mut elements = match owner {
+                SubsetOwner::Private => still_seen(model, d, hier(d, h), sub.elements.clone()),
+                _ => sub.elements.clone(),
+            };
             // Elements bound to a static subset, its expression untouched:
             // appended to the subset as the catalog holds it when the change
             // lands. (The whole list made here, from this node's copy, put
@@ -1221,6 +1262,15 @@ pub(super) fn patch_ops(
             let mut view = (**v).clone();
             if let saltydb_core::view::ViewKind::Native(_) = &view.kind {
                 let parsed = parse_native_parts(body)?;
+                if !principal().reads_cells(model, c) {
+                    return Err(Error::denied(Denial::NoRead).into());
+                }
+                let titles = parsed.titles.iter().flatten();
+                refuse_hidden(
+                    model,
+                    parsed.columns.iter().chain(&parsed.rows).flatten().chain(titles.clone().map(|t| &t.axis)),
+                    titles,
+                )?;
                 patch.columns = parsed.columns;
                 patch.rows = parsed.rows;
                 patch.titles = parsed.titles;
@@ -1394,9 +1444,7 @@ pub(super) fn delete_listed_element(
                 .collect()
         }
     };
-    let named = |name: &str| -> R<saltydb_core::ElementId> {
-        d.lookup_in(hh, name).map_err(|_| Reply::from(Error::not_found("Element", name.to_string())))
-    };
+    let named = |name: &str| element_seen(model, &d, hh, name).map_err(Reply::from);
     let out = match &last.key {
         Some(Key::Single(name)) => Some(named(name)?),
         Some(_) => return Err(bad_request("an element is named by its name")),

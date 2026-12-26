@@ -168,13 +168,13 @@ POST Cubes('}ElementAttributes_Period')/tm1.Update
 | `DELETE .../Subsets('s')/Elements('e')`, `.../Elements('e')/$ref` | Takes the element out of the subset (every time it is listed; `404` when it is not), never out of its dimension. `DELETE .../Subsets('s')/Elements/$ref` takes them all out. Out of a static subset as it is when the change lands: elements added at once by others, through any node of a cluster, stay. A subset of an expression lists its members from then on |
 | `POST .../Subsets('s')/tm1.SaveAs` (also on `PrivateSubsets('s')`) | `{"Name": "copy", "MakePrivate": bool, "MakeStatic": bool}`: the subset kept under `Name` (its own when none is given) among the public subsets, or the caller's own with `MakePrivate`; with `MakeStatic` a subset of an expression is kept as the list of what the expression gives the caller now. A subset already there under that name is replaced. `201` with the subset |
 | `PUT .../Subsets('s')/Elements/$ref` | `[{"@odata.id": "Dimensions('d')/Hierarchies('h')/Elements('e')"}, ...]`: the subset becomes the static list of these elements, in this order (`204`) |
-| `.../Hierarchies('h')/PrivateSubsets` | The same requests for the caller's private subsets |
+| `.../Hierarchies('h')/PrivateSubsets` | The same requests for the caller's private subsets. An element the caller may not read is `404`, as one that is not there |
 
 **Session subsets** belong to one session:
 
 | Request | Description |
 | --- | --- |
-| `POST .../Hierarchies('h')/tm1.CreateSessionSubset` | `{"Subset": {"Name"?, "Expression" \| "Elements@odata.bind"}}`: `201` with the subset (a name is made up when none is given) |
+| `POST .../Hierarchies('h')/tm1.CreateSessionSubset` | `{"Subset": {"Name"?, "Expression" \| "Elements@odata.bind"}}`: `201` with the subset (a name is made up when none is given); an element the caller may not read is `404` |
 | `GET .../Hierarchies('h')/SessionSubsets`, `SessionSubsets('s')` | The session's subsets; `Elements` as for other subsets |
 | `DELETE .../SessionSubsets('s')` | Deletes it |
 

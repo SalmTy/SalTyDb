@@ -655,6 +655,17 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 if !p.dimension_level(model, dimension).can_read() {
                     return Err(Error::not_found("Dimension", dimension.clone()));
                 }
+                // (In the order given, those that are not there with those
+                // that are hidden: neither tells which it is.)
+                if let Op::CreatePrivateSubset { hierarchy, elements, .. }
+                | Op::AddPrivateSubsetElements { hierarchy, elements, .. } = op
+                {
+                    let d = model.dimension(dimension)?;
+                    let h = d.hierarchy_or_err(if hierarchy.is_empty() { d.name() } else { hierarchy })?;
+                    for name in elements {
+                        element_seen(model, d, h, name)?;
+                    }
+                }
             }
             Op::SetLock { target, owner } => {
                 use saltydb_core::ops::LockTarget;
