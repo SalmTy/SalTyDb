@@ -238,3 +238,90 @@ fn a_filter_asked_on_another_thread_refuses() {
     let elsewhere = std::thread::scope(|s| s.spawn(|| filter.hides_cells(cube)).join());
     assert!(elsewhere.is_err());
 }
+
+/// Totals and cells of rules are kept once for everybody: asked by an
+/// administrator, by users from whom other cells are hidden (each in a
+/// group of their own) and by the administrator again, nothing is worked
+/// out after the first, and no user is shown a cell hidden from them.
+#[test]
+fn users_with_hidden_cells_share_the_totals_kept() {
+    const USERS: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let db = harbor(dir.path());
+    let element = |d: &str, n: &str, element_type| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n.into(),
+        element_type,
+    };
+    let mut ops = vec![element("Pier", "All", ElementType::Consolidated)];
+    ops.extend((0..PIERS).map(|i| Op::AddEdge {
+        dimension: "Pier".into(),
+        hierarchy: String::new(),
+        parent: "All".into(),
+        child: format!("p{i}"),
+        weight: 1.0,
+    }));
+    ops.push(element("Gauge", "Twice", ElementType::Numeric));
+    ops.push(element("Gauge", "Share", ElementType::Numeric));
+    let rules = "['Twice'] = N: ['Depth'] * 2; ['Share'] = ['Twice'] \\ ['Depth'];";
+    ops.push(Op::SetRules { cube: "Harbor".into(), rules: Some(rules.into()) });
+    ops.extend((0..USERS).map(|u| Op::CreateGroup { name: format!("g{u}") }));
+    db.execute(ops).unwrap();
+    let own: Vec<String> = (0..USERS).map(|u| format!("g{u}")).collect();
+    grant(&db, &own.iter().enumerate().map(|(u, g)| (u, g.as_str(), "NONE")).collect::<Vec<_>>());
+    let model = db.model();
+    let q = mdx::parse_query(
+        "WITH MEMBER [Gauge].[Gauge].[Seen] AS [Gauge].[Gauge].[Depth] + [Gauge].[Gauge].[Twice] \
+         SELECT {[Gauge].[Gauge].[Seen], [Gauge].[Gauge].[Share], [Gauge].[Gauge].[Twice]} ON 0, \
+         {[Pier].[Pier].[All], [Pier].[Pier].Members} ON 1 FROM [Harbor]",
+    )
+    .unwrap();
+    let ask = |p: &Principal| {
+        let _ = saltydb_core::rules::stats::take();
+        let filter = ElementFilter::new(&model, p);
+        let r = mdx::execute(&model, &q, MdxOptions::default(), &filter).unwrap();
+        let s = saltydb_core::rules::stats::take();
+        let work = [
+            s.reads,
+            s.consolidations,
+            s.nonzero_sets,
+            s.dense_cells,
+            s.consolidated_cells,
+            s.stored_scans,
+            s.kernel_rounds,
+            s.slices_computed,
+            s.rule_leaves_computed,
+        ];
+        let rows: Vec<String> =
+            r.axes[1].tuples.iter().map(|t| t.iter().map(|m| m.name.to_string()).collect()).collect();
+        let cells: Vec<Option<f64>> = r
+            .cells
+            .iter()
+            .map(|c| match c.value {
+                _ if c.is_null => None,
+                CellValue::Number(n) => Some(n),
+                CellValue::String(ref s) => panic!("{s}"),
+            })
+            .collect();
+        (rows, cells, work)
+    };
+    let admin = Principal::new("a".into(), vec!["ADMIN".into()], true);
+    let (rows, all, first) = ask(&admin);
+    assert_eq!(all[..3], [Some(900.0), Some(2.0), Some(600.0)]);
+    let (_, again, kept) = ask(&admin);
+    assert_eq!(again, all);
+    assert!(kept.iter().sum::<u64>() < first.iter().sum::<u64>(), "{kept:?} after {first:?}");
+    for (u, group) in own.iter().enumerate() {
+        let (_, cells, work) = ask(&Principal::new(format!("u{u}"), vec![group.clone()], false));
+        assert_eq!(work, kept, "{group}");
+        for (i, (cell, all)) in cells.iter().zip(&all).enumerate() {
+            // (The formula over the hidden cell; the total is everybody's.
+            // The cube's own hidden cells are the server's to blank.)
+            let hidden = i % 3 == 0 && rows[i / 3] == format!("p{u}");
+            assert_eq!(*cell, all.filter(|_| !hidden), "{group} {}", rows[i / 3]);
+        }
+    }
+    let (_, last, work) = ask(&admin);
+    assert_eq!((last, work), (all, kept));
+}

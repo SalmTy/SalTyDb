@@ -26,7 +26,8 @@ pub(super) const BLOCK_PROGRAM_DEPTH: usize = 8;
 
 /// A block program's value for one cell, given the values of its leaves:
 /// what the interpreter gives for the same expression (`Evaluator::eval`,
-/// `Evaluator::binary`).
+/// `Evaluator::binary`), reading no leaf the interpreter does not read: one
+/// whose cell is hidden from the user leaves the formula without a value.
 pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
     match e {
         BlockExpr::Const(v) => v.clone(),
@@ -40,6 +41,22 @@ pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
                 run_block(b, leaf)
             }
         }
+        BlockExpr::OfValues(Func::Coalesceempty, args) => {
+            // (Up to the first that is not empty. A cell without text is
+            // empty, also one an `IIF` chose; a text of none is a text.)
+            for a in args {
+                let mut a = a;
+                while let BlockExpr::Iif(c, x, y) = a {
+                    a = if Evaluator::truthy(&run_block(c, leaf)) { x } else { y };
+                }
+                let v = run_block(a, leaf);
+                let cell = matches!(a, BlockExpr::Leaf(_) | BlockExpr::Calc(_));
+                if !(matches!(v, V::Empty) || cell && Evaluator::is_empty(&v)) {
+                    return v;
+                }
+            }
+            V::Empty
+        }
         BlockExpr::OfValues(func, args) => {
             // (One or two arguments, as a rule: no list is made for them.)
             match args.as_slice() {
@@ -52,6 +69,12 @@ pub(super) fn run_block(e: &BlockExpr, leaf: &dyn Fn(usize) -> V) -> V {
             V::Num(0.0) => V::Empty,
             v => v,
         },
+        BlockExpr::Binary(BinOp::And, _, l, r) => {
+            V::Bool(Evaluator::truthy(&run_block(l, leaf)) && Evaluator::truthy(&run_block(r, leaf)))
+        }
+        BlockExpr::Binary(BinOp::Or, _, l, r) => {
+            V::Bool(Evaluator::truthy(&run_block(l, leaf)) || Evaluator::truthy(&run_block(r, leaf)))
+        }
         BlockExpr::Binary(op, exact, l, r) => scalar_binary(*op, *exact, &run_block(l, leaf), &run_block(r, leaf)),
     }
 }

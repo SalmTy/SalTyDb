@@ -25,7 +25,8 @@ pub(super) fn is_of_values(func: Func, args: usize) -> bool {
 const NO_LEVEL: u32 = u32::MAX;
 
 /// The value of a function of its arguments' values alone (`is_of_values`),
-/// for the interpreter and for a block program alike.
+/// for the interpreter and for a block program alike. (Not of
+/// `CoalesceEmpty`, which reads its arguments only as far as it needs.)
 pub(super) fn of_values(func: Func, vals: &[V]) -> V {
     match func {
         Func::Abs | Func::Int | Func::Fix | Func::Sqr | Func::Sgn => match &vals[0] {
@@ -49,9 +50,7 @@ pub(super) fn of_values(func: Func, vals: &[V]) -> V {
             let f = 10f64.powi(d);
             V::Num((n * f).round() / f)
         }
-        Func::Isempty => V::Bool(Evaluator::is_empty(&vals[0])),
-        // The first of them that is not empty.
-        _ => vals.iter().find(|v| !matches!(v, V::Empty)).cloned().unwrap_or(V::Empty),
+        _ => V::Bool(Evaluator::is_empty(&vals[0])),
     }
 }
 
