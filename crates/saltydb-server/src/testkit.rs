@@ -509,6 +509,17 @@ impl Drop for Stops<'_> {
     }
 }
 
+/// Waits until writers have made more than `count` changes, for 40 s at most
+/// or until they are `done`: how many are made in a fixed time goes by what
+/// else the machine does, and a test that needs some of them to be about
+/// anything had too few on a busy one.
+pub fn more_than(made: &std::sync::atomic::AtomicUsize, count: usize, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while made.load(std::sync::atomic::Ordering::Relaxed) <= count && !done() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// What every node of a cluster is at, for the message of a test that
 /// failed: each group's state, leader, term and positions, what the node
 /// went through lately (terms, votes and connections, each with the time it
