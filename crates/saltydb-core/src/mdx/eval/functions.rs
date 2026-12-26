@@ -21,27 +21,6 @@ pub(super) fn is_of_values(func: Func, args: usize) -> bool {
         )
 }
 
-/// Whether a function works over a set: what is hidden from the user is not
-/// in the set, or empty in it, and the function goes on without it. (Any
-/// other function, and arithmetic, gives nothing where one of the cells it
-/// reads is hidden: see `Evaluator::hidden_cell`.)
-pub(super) fn is_over_a_set(func: Func) -> bool {
-    #[rustfmt::skip]
-    let over = matches!(
-        func,
-        Func::Sum | Func::Aggregate | Func::Avg | Func::Count | Func::Distinctcount | Func::Min | Func::Max
-            | Func::Median | Func::Stdev | Func::Stddev | Func::Stdevp | Func::Stddevp | Func::Var | Func::Variance
-            | Func::Varp | Func::Variancep | Func::Covariance | Func::Covariancen | Func::Correlation | Func::Rank
-            | Func::Filter | Func::Order | Func::Unorder | Func::Topcount | Func::Topsum | Func::Toppercent
-            | Func::Bottomcount | Func::Bottomsum | Func::Bottompercent | Func::Head | Func::Tail | Func::Subset
-            | Func::Generate | Func::Nonempty | Func::Nonemptycrossjoin | Func::Crossjoin | Func::Union
-            | Func::Except | Func::Intersect | Func::Exists | Func::Extract | Func::Distinct | Func::Hierarchize
-            | Func::Drilldownlevelbottom | Func::Drilldownleveltop | Func::Drilldownmemberbottom
-            | Func::Drilldownmembertop | Func::Settostr
-    );
-    over
-}
-
 /// The value of a function of its arguments' values alone (`is_of_values`),
 /// for the interpreter and for a block program alike.
 pub(super) fn of_values(func: Func, vals: &[V]) -> V {
@@ -133,8 +112,35 @@ impl<'a> Evaluator<'a> {
                     "Could not execute MDX expression. Error Code:rte100. Error:\"{missing}\""
                 )));
             }
+            // (The level of a member hidden from the user, in a condition
+            // of an axis: nothing, and the axis goes on.)
+            Err(Error::Invalid(_))
+                if hidden && !self.in_formula && matches!(lname.as_str(), "ordinal" | "name" | "uniquename") =>
+            {
+                return Ok(V::Empty)
+            }
             other => other?,
         };
+        // (What is asked of a member hidden from the user, or of its cell.)
+        if hidden
+            && self.in_formula
+            && Self::is_nowhere(&tv)
+            && matches!(
+                lname.as_str(),
+                "name"
+                    | "uniquename"
+                    | "caption"
+                    | "properties"
+                    | "level"
+                    | "hierarchy"
+                    | "dimension"
+                    | "ordinal"
+                    | "membervalue"
+                    | "value"
+            )
+        {
+            return self.hidden_cell();
+        }
         let arg = |i: usize| args.and_then(|a| a.get(i));
         Ok(match (lname.as_str(), tv) {
             ("members" | "allmembers", V::Hier(h)) => {
@@ -205,10 +211,6 @@ impl<'a> Evaluator<'a> {
             ("name", V::Member(Some(m))) => V::Str(self.member_name(m)),
             ("uniquename", V::Member(Some(m))) => V::Str(self.unique_name_text(m)),
             ("caption", V::Member(Some(m))) => V::Str(self.caption(m)?),
-            // (A text or a number of a member hidden from the user.)
-            ("name" | "uniquename" | "caption" | "properties", V::Member(None)) if hidden && self.in_formula => {
-                return self.hidden_cell()
-            }
             ("name" | "uniquename" | "caption", V::Member(None)) => V::Str(String::new()),
             // From a member that does not exist there is nowhere to go.
             (
@@ -344,7 +346,7 @@ impl<'a> Evaluator<'a> {
     /// A count given to a function (`Head`, `Tail`): a set there is an
     /// error, as on the reference server, not a number of 0.
     fn count_arg(&mut self, a: &Expr, ctx: &[Mem]) -> Result<V> {
-        match self.eval(a, ctx, None)? {
+        match self.eval_read(a, ctx)? {
             V::Set(_) => Err(err("a set is given where a number is taken")),
             v => self.scalar(v, ctx),
         }
@@ -671,7 +673,7 @@ impl<'a> Evaluator<'a> {
                 let mut keys = Keys::with_capacity(set.len());
                 for t in &set {
                     let c = self.apply_tuple(ctx, t);
-                    keys.push(self.eval_scalar(&args[2], &c)?);
+                    keys.push(self.select_by(&args[2], t, &c)?);
                 }
                 let has_text = keys.has_text();
                 let amounts = keys.amounts().to_vec();
@@ -900,10 +902,10 @@ impl<'a> Evaluator<'a> {
             }
             Func::Isgeneration => {
                 need(2)?;
-                let v = self.eval(&args[0], ctx, None)?;
+                let m = self.member_asked(&args[0], ctx)?;
                 let n = self.number_given(&args[1], ctx, "ISGENERATION", 345)? as i64;
                 // Generations count from the leaves (0).
-                V::Bool(self.to_member(v)?.is_some_and(|m| self.generation(m) as i64 == n))
+                V::Bool(m.is_some_and(|m| self.generation(m) as i64 == n))
             }
             Func::Distinctcount => {
                 // Distinct tuples (like the reference server, without
@@ -921,11 +923,15 @@ impl<'a> Evaluator<'a> {
                 let mut pairs = Vec::new();
                 for t in &set {
                     let c = self.apply_tuple(ctx, t);
-                    let y = self.eval_scalar(&args[1], &c)?;
-                    let x = match args.get(2) {
-                        Some(e) => self.eval_scalar(e, &c)?,
-                        None => self.cell(&c)?,
-                    };
+                    let both = self.at_tuple(t, &c, false, |me| {
+                        let y = me.eval_scalar(&args[1], &c)?;
+                        let x = match args.get(2) {
+                            Some(e) => me.eval_scalar(e, &c)?,
+                            None => me.cell(&c)?,
+                        };
+                        Ok((y, x))
+                    })?;
+                    let Some((y, x)) = both else { continue };
                     // (A text is no number: left out as an empty one is.)
                     if [&y, &x].iter().all(|v| !matches!(v, V::Empty | V::Str(_))) {
                         pairs.push((Self::num(&y), Self::num(&x)));
@@ -1049,7 +1055,7 @@ impl<'a> Evaluator<'a> {
                                 break;
                             }
                             let c = self.apply_tuple(ctx, t);
-                            if Self::truthy(&self.eval_scalar(&args[1], &c)?) {
+                            if Self::truthy(&self.select_by(&args[1], t, &c)?) {
                                 out.push(t.clone());
                                 passed.push((at + i) as u32);
                             }
@@ -1121,7 +1127,7 @@ impl<'a> Evaluator<'a> {
                             Some(p) => p,
                             None => {
                                 let c = self.apply_tuple(ctx, &t);
-                                let p = Self::truthy(&self.eval_scalar(&args[1], &c)?);
+                                let p = Self::truthy(&self.select_by(&args[1], &t, &c)?);
                                 if let Some(k) = key {
                                     asked.insert(k, p);
                                 }
@@ -1205,7 +1211,7 @@ impl<'a> Evaluator<'a> {
                 let mut values = Vec::with_capacity(set.len());
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
-                    values.push(self.eval_scalar(&args[1], &c)?);
+                    values.push(self.select_by(&args[1], t, &c)?);
                 }
                 let cmp = |a: &V, b: &V| {
                     let o = keys::sort_order(a, b);
@@ -1263,7 +1269,7 @@ impl<'a> Evaluator<'a> {
                 self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&value_expr, c).map(|_| ()))?;
                 // (Texts as `Order` puts them, not by the number written
                 // in them.)
-                let values = self.rank_keys(&set, &args[2], ctx)?;
+                let (values, _) = self.rank_keys(&set, &args[2], ctx, true)?;
                 // The tuples' places in order of their values, equal ones
                 // as they stand in the set. (The tuples were sorted, a
                 // copy of a set held elsewhere, and the result copied again
@@ -1483,7 +1489,8 @@ impl<'a> Evaluator<'a> {
                     None => all && !named_all,
                     Some(t) => {
                         let c = self.apply_tuple(ctx, t);
-                        matches!(self.eval(&args[1], &c, Some(1))?, V::Str(_) | V::Num(_) | V::Bool(_))
+                        let first = self.at_tuple(t, &c, false, |me| me.eval(&args[1], &c, Some(1)))?;
+                        matches!(first, Some(V::Str(_) | V::Num(_) | V::Bool(_)))
                     }
                 };
                 if of_text {
@@ -1497,7 +1504,9 @@ impl<'a> Evaluator<'a> {
                             made.push_str(&delimiter);
                         }
                         let c = self.apply_tuple(ctx, t);
-                        made.push_str(&Self::text(&self.eval_scalar(&args[1], &c)?));
+                        // (A cell hidden from the user: a text of none.)
+                        let text = self.at_tuple(t, &c, false, |me| me.eval_scalar(&args[1], &c))?;
+                        made.push_str(&text.map_or_else(String::new, |v| Self::text(&v)));
                     }
                     return Ok(V::Str(made));
                 }
@@ -1513,7 +1522,7 @@ impl<'a> Evaluator<'a> {
                     let c = self.apply_tuple(ctx, t);
                     // (With ALL every tuple counts towards a limit.)
                     let rest = if all { limit.map(|l| l.saturating_sub(out.len())) } else { None };
-                    let s = self.eval_set(&args[1], &c, rest)?;
+                    let s = self.at_tuple(t, &c, false, |me| me.eval_set(&args[1], &c, rest))?.unwrap_or_default();
                     if all {
                         // (Generates of generates with ALL: a thousand times
                         // a million tuples were gathered until memory ran
@@ -1922,7 +1931,7 @@ impl<'a> Evaluator<'a> {
                 for a in args {
                     // (A cell without text is empty; a text of none is a
                     // text.)
-                    let found = self.eval_part(a, ctx, None)?;
+                    let found = self.eval_read(a, ctx)?;
                     let cell = matches!(found, V::Member(_) | V::Tuple(_));
                     let v = self.scalar(found, ctx)?;
                     if !(matches!(v, V::Empty) || cell && Self::is_empty(&v)) {
@@ -1964,10 +1973,12 @@ impl<'a> Evaluator<'a> {
                 let mut vals = Vec::new();
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
-                    let v = match args.get(1) {
-                        Some(e) if lname != "count" => self.eval_scalar(e, &c)?,
-                        _ => self.cell(&c)?,
-                    };
+                    let v = self.at_tuple(t, &c, false, |me| match args.get(1) {
+                        Some(e) if lname != "count" => me.eval_scalar(e, &c),
+                        _ => me.cell(&c),
+                    })?;
+                    // (Its cell is hidden from the user.)
+                    let Some(v) = v else { continue };
                     // (An empty string is an empty cell: `Count(set,
                     // EXCLUDEEMPTY)` over a string measure counted every
                     // tuple.)
@@ -2018,10 +2029,11 @@ impl<'a> Evaluator<'a> {
                 let mut vals = Vec::new();
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
-                    let v = match args.get(1) {
-                        Some(e) => self.eval_scalar(e, &c)?,
-                        None => self.cell(&c)?,
-                    };
+                    let v = self.at_tuple(t, &c, false, |me| match args.get(1) {
+                        Some(e) => me.eval_scalar(e, &c),
+                        None => me.cell(&c),
+                    })?;
+                    let Some(v) = v else { continue };
                     // (An empty cell counts as 0, as on the reference
                     // server; a text is no number and is left out.)
                     if !matches!(v, V::Str(_)) {
@@ -2049,36 +2061,33 @@ impl<'a> Evaluator<'a> {
             }
             Func::Isleaf => {
                 need(1)?;
-                let m = self.eval(&args[0], ctx, None)?;
-                V::Bool(self.to_member(m)?.is_some_and(|m| self.children(m).is_empty()))
+                V::Bool(self.member_asked(&args[0], ctx)?.is_some_and(|m| self.children(m).is_empty()))
             }
             Func::Isancestor => {
                 need(2)?;
-                let a = self.eval(&args[0], ctx, None)?;
-                let b = self.eval(&args[1], ctx, None)?;
-                V::Bool(match (self.to_member(a)?, self.to_member(b)?) {
+                V::Bool(match (self.member_asked(&args[0], ctx)?, self.member_asked(&args[1], ctx)?) {
                     (Some(a), Some(b)) => self.is_ancestor(a, b),
                     _ => false,
                 })
             }
             Func::Issibling => {
                 need(2)?;
-                let a = self.eval(&args[0], ctx, None)?;
-                let b = self.eval(&args[1], ctx, None)?;
                 // (A member is a sibling of itself, as on the reference server.)
-                V::Bool(match (self.to_member(a)?, self.to_member(b)?) {
+                V::Bool(match (self.member_asked(&args[0], ctx)?, self.member_asked(&args[1], ctx)?) {
                     (Some(a), Some(b)) => a.same_element(&b) || self.siblings(a).contains(&b),
                     _ => false,
                 })
             }
             Func::Rank => {
                 need(2)?;
-                let t = self.eval(&args[0], ctx, None)?;
-                let t = self.to_tuple(t)?;
+                let t = match self.eval_hiding(&args[0], ctx, None)? {
+                    (v, true) if Self::is_nowhere(&v) => return self.hidden_cell(),
+                    (v, _) => self.to_tuple(v)?,
+                };
                 let set = self.set_to_read(&args[1], ctx)?;
                 if let SetRead::Shared(shared) = &set {
                     if let Some(r) = self.ranked(shared.clone(), args.get(2), ctx, &t)? {
-                        return Ok(V::Num(r));
+                        return Ok(r);
                     }
                 }
                 match args.get(2) {
@@ -2086,15 +2095,21 @@ impl<'a> Evaluator<'a> {
                     Some(e) => {
                         // Rank by value, descending; ties share a rank.
                         let Some(own) = set.iter().position(|x| *x == t) else { return Ok(V::Num(0.0)) };
-                        let keys = self.rank_keys(&set, e, ctx)?;
+                        let (keys, hidden) = self.rank_keys(&set, e, ctx, false)?;
+                        if hidden.contains(&(own as u32)) {
+                            let c = self.apply_tuple(ctx, &t);
+                            return self.hidden_at(&c);
+                        }
                         V::Num((keys.iter().filter(|k| **k > keys[own]).count() + 1) as f64)
                     }
                 }
             }
             Func::Membertostr | Func::Tupletostr => {
                 need(1)?;
-                let v = self.eval(&args[0], ctx, None)?;
-                V::Str(self.tuple_text(&self.to_tuple(v)?))
+                match self.eval_hiding(&args[0], ctx, None)? {
+                    (v, true) if Self::is_nowhere(&v) => return self.hidden_cell(),
+                    (v, _) => V::Str(self.tuple_text(&self.to_tuple(v)?)),
+                }
             }
             Func::Settostr => {
                 need(1)?;

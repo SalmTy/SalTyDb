@@ -491,14 +491,26 @@ shown; one who may not is shown none. No cell is worked out for one user alone:
   not replaced by the first the user may see (a query that leaves a dimension out stands at that
   one, and says so on its slicer axis);
 * the formula of a calculated member of a query gives nothing where one of the cells it reads is
-  hidden from the user: `[Sales] + [Bonus]` is not the sales alone where the bonus is hidden, nor
-  `IIF([Bonus] > 0, ...)` the branch for no bonus.
+  hidden from the user, whatever that cell holds, an empty one too: `[Sales] + [Bonus]` is not the
+  sales alone where the bonus is hidden, nor `IIF([Bonus] > 0, ...)` the branch for no bonus. So
+  it is within a function over a set, where the cell is of another member than the set's own:
+  `Sum(<set>, [Sales] - ([South], [Sales]))` gives nothing where the sales of South are hidden;
+* a formula that asks something of a member hidden from the user (`IS`, `IsAncestor`, `IsSibling`,
+  `IsLeaf`, `IsGeneration`, `Rank`, its name, level or attribute) gives nothing: it is not told no.
 
-What a user writes in a sandbox differs, as it is meant to. So does a function of a query's formula
-that works over a set of members (`Sum`, `Aggregate`, `Count`, `Avg`, `Min`, `Max`, `Median`,
-`Stdev`, `TopSum`, `Rank`, `.Item(n)`, ...): the members hidden from the user are not in the set, and
-cells hidden from the user are empty in it. Use a consolidation of the dimension, or a rule, where
-a figure must be the same for everybody.
+What a user writes in a sandbox differs, as it is meant to. So do the sets of a query: a set holds
+the members the user may see, on an axis and in a formula alike, by whatever road it is made
+(members named one by one, functions, named sets, subsets). `Sum`, `Aggregate`, `Count`, `Avg`,
+`Min`, `Max`, `Median`, `Stdev`, `Rank`, `.Item(n)` and the like over a set that would hold a member
+hidden from the user are worked out over the others. A total among them that the user may see has
+everybody's value. So are the members of the set left out whose own cell is hidden by cell security:
+`Sum({[North], [South]}, [Sales])` is the sales of North where those of South are hidden, and so is
+`Sum({[North], [South]}, [Sales] - [Cost])` the margin of North where either is. And where a set is
+made by the values of cells (`Filter`, `Order`, `TopCount`, `TopSum`, `NonEmpty`), such a cell
+counts as empty in the condition, in a formula as on an axis (`NonEmpty` keeps a hidden cell that
+holds a value, as `NON EMPTY` does): `Count(Filter(...))` is the number of rows the user would be
+shown. Use a consolidation of the
+dimension, or a rule, where a figure must be the same for everybody.
 
 ## Security overlays
 

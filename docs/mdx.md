@@ -259,8 +259,8 @@ The set is summed instead, tuple by tuple, in the cases that are no total:
 tuples that are not every combination of their members, a set with a
 calculated member in it, an aggregate beside a calculated member that is no
 aggregate, `Aggregate(<set>, <expression>)`, a set over a hierarchy outside
-the cube, a user who may not read every cell of the set's members (each cell is
-read as the user may read it). Cells hidden elsewhere in the cube change nothing.
+the cube, a user who may not read every cell of the set's members (those cells
+are left out). Cells hidden elsewhere in the cube change nothing.
 
 `NON EMPTY` keeps an aggregate by its cells, like any other member, and gives
 the same rows and columns on every run.
@@ -408,8 +408,13 @@ sets the format of the cells it calculates.
   none where that is hidden from the user.
 * **One value for everybody:** a cell shows every user the value it shows the administrator, or
   none ([security](security.md#one-value-for-everybody)). The formula of a calculated
-  member that reads a hidden cell gives nothing. A function over a *set* (`Sum`, `Aggregate`,
-  `Count`, `Avg`, `TopSum`, ...) is worked out from what the user may see of the set.
+  member that reads a hidden cell, or asks something of a hidden member (`IS`, `IsAncestor`,
+  `IsLeaf`, ...), gives nothing. A *set* holds the members the user may see, however it is made
+  (named one by one, functions, named sets, subsets), and `Sum`, `Aggregate`, `Count`, `Avg` and
+  the like are worked out over those, leaving out the ones whose own cell is hidden by cell
+  security. An expression in such a function that names another hidden cell gives nothing for the
+  whole formula. Where a set is made by a condition or an order (`Filter`, `TopCount`, ...) the
+  hidden cell of one of its members counts as empty in it, on an axis and in a formula.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,
   `ObjectSecurityNoReadRights`), and a cell that cell security hides is empty there, by the

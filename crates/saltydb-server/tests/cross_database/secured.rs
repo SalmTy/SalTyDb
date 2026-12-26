@@ -632,7 +632,12 @@ fn a_default_member_hidden_from_the_user_there_is_no_other_cell() {
     assert_eq!(read(&looked_up), (vec![Value::Null], vec![json!(9)]));
     // A formula that reads such a cell, or one of an element hidden there,
     // gives nothing either: not 100.
-    for (x, want) in [("[C].([M].[M].[v]) + 100", 115), ("[C].([P].[P].[c],[M].[M].[v]) + 100", 104)] {
+    for (x, want) in [
+        ("[C].([M].[M].[v]) + 100", 115),
+        ("[C].([P].[P].[c],[M].[M].[v]) + 100", 104),
+        ("[C].({[P].[P].[c]},[M].[M].[v]) + 100", 104),
+        ("[C].(IIF([P].[P].[c].Parent IS [P].[P].[Y],[P].[P].[a],[P].[P].[b]),[M].[M].[v]) + 100", 101),
+    ] {
         assert_eq!(read(&q("E", "[K].[K].[k]", x)), (vec![Value::Null], vec![json!(want)]), "{x}");
     }
     // A member named takes the place of none.
@@ -640,4 +645,50 @@ fn a_default_member_hidden_from_the_user_there_is_no_other_cell() {
     // X and N: a and b, 11; Y and N: c and d, 15, or none.
     let rows = "([P].[P].[X],[P].[Alt].[N]),([P].[P].[Y],[P].[Alt].[N])";
     assert_eq!(read(&q("C", rows, &attribute)), (vec![json!(11), Value::Null], vec![json!(11), json!(15)]));
+}
+
+/// A row's member hidden from the user in the other database gives nothing
+/// there also beside members of an earlier dimension that meet at several
+/// leaves: a formula that reads such a cell is no sum of the rest. (It was
+/// taken for a cell that is empty for everybody: 10, for 10 and 5.)
+#[test]
+fn a_hidden_row_beside_members_that_meet_there_gives_a_formula_nothing() {
+    let s = of_two_hierarchies(false);
+    for db in ["b", "a"] {
+        s.dim(db, "K", "k l", "");
+        s.cube(db, "R", &["P", "K", "M"]);
+    }
+    for k in ["k", "l"] {
+        s.put("a", "R", &[("P", "d"), ("K", k), ("M", "v")], json!(10));
+        for (e, n) in [("c", 2), ("d", 3)] {
+            s.put("b", "R", &[("P", e), ("K", k), ("M", "v")], json!(n));
+        }
+    }
+    s.cube("b", "}ElementSecurity_K", &["K", "}Groups"]);
+    for (e, level) in [("k", "NONE"), ("l", "READ")] {
+        s.put("b", "}ElementSecurity_K", &[("K", e), ("}Groups", "Gb")], json!(level));
+    }
+    // Y and N are c and d there: 2 + 3. In this database d holds 10.
+    let rows = "{[P].[P].[Y]} * {[P].[Alt].[N]} * {[K].[K].[k],[K].[K].[l]}";
+    for x in ["[M].[M].[v] + [b].[R].([M].[M].[v])", "[M].[M].[v] + [b].[R].([P].[P].[Y],[P].[Alt].[N],[M].[M].[v])"] {
+        let q = format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [R]");
+        let (path, body) = ("ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
+        assert_eq!(cells_read(s.ok("a", "POST", path, body.clone())), [json!(15), json!(15)], "{x}");
+        assert_eq!(cells_read(ok_u(&s, "a", "POST", path, body)), [Value::Null, json!(15)], "{x}");
+    }
+    // Over a set, its own member hidden there is left out (5 of 5 and 5),
+    // and one named beside the set's gives nothing.
+    for (x, all, own) in [
+        ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]))", 10, json!(5)),
+        ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[k],[M].[M].[v]))", 10, Value::Null),
+        ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[l],[M].[M].[v]))", 10, json!(10)),
+        ("Count(Filter({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]) > 1))", 2, json!(1)),
+        ("Count(Filter({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[k],[M].[M].[v]) > 1))", 2, Value::Null),
+    ] {
+        let rows = "{[P].[P].[Y]} * {[P].[Alt].[N]}";
+        let q = format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [R]");
+        let (path, body) = ("ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
+        assert_eq!(cells_read(s.ok("a", "POST", path, body.clone())), [json!(all)], "{x}");
+        assert_eq!(cells_read(ok_u(&s, "a", "POST", path, body)), [own], "{x}");
+    }
 }

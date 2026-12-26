@@ -150,13 +150,12 @@ impl<'a> Evaluator<'a> {
             let mut missing = false;
             for i in items {
                 match self.eval_hiding(i, ctx, None)? {
-                    // (One that is there for others and hidden from the
-                    // user: no cell.)
-                    (V::Member(None), true) => return self.hidden_cell(),
                     (V::Member(None), false) => missing = true,
                     // (Nothing at all, or an empty set: no cell, as before.)
                     (V::Empty, _) => return Ok(V::Empty),
-                    (V::Set(s), true) if s.is_empty() => return self.hidden_cell(),
+                    // (One that is there for others and hidden from the
+                    // user: no cell.)
+                    (v, true) if Self::is_nowhere(&v) => return self.hidden_cell(),
                     (V::Set(s), _) if s.is_empty() => return Ok(V::Empty),
                     (v, _) => t.extend(self.to_tuple(v)?),
                 }
@@ -167,7 +166,7 @@ impl<'a> Evaluator<'a> {
             }
             return self.scalar(V::Tuple(t), ctx);
         }
-        let v = self.eval_part(e, ctx, None)?;
+        let v = self.eval_read(e, ctx)?;
         self.scalar(v, ctx)
     }
 
@@ -272,8 +271,11 @@ impl<'a> Evaluator<'a> {
             }
             // (Members of several hierarchies: the leaves under them all.)
             if let Some(meet) = self.calcs[c as usize].meet.clone() {
-                if self.at_hidden_leaf(cube, &meet) || meet.leaves.is_empty() && meet.alone().is_none() {
-                    return if meet.leaves.is_empty() { Ok(Some(V::Empty)) } else { self.hidden_cell().map(Some) };
+                if self.at_hidden_leaf(cube, &meet) {
+                    return self.hidden_at(ctx).map(Some);
+                }
+                if meet.leaves.is_empty() && meet.alone().is_none() {
+                    return Ok(Some(V::Empty));
                 }
                 at[p] = Some(meet.alone().map_or_else(|| meet.total.clone(), |e| Total::of([e])));
                 if asks {

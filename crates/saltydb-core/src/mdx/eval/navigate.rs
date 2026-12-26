@@ -14,18 +14,16 @@ impl<'a> Evaluator<'a> {
         top: bool,
         ctx: &[Mem],
     ) -> Result<Vec<Tuple>> {
-        let children = self.children(m);
-        let mut keys = Keys::with_capacity(children.len());
-        let mut tuples = Vec::with_capacity(children.len());
-        for c in children {
-            let t = vec![c];
-            let cc = self.apply_tuple(ctx, &t);
-            let v = match expr {
-                Some(Expr::Null) | None => self.cell(&cc)?,
-                Some(e) => self.eval_scalar(e, &cc)?,
-            };
-            keys.push(v);
-            tuples.push(t);
+        // (Those the user may see: one hidden took a place among the `n`.)
+        let tuples = self.secure(self.children(m).into_iter().map(|c| vec![c]).collect(), None);
+        let mut keys = Keys::with_capacity(tuples.len());
+        for t in &tuples {
+            let cc = self.apply_tuple(ctx, t);
+            let v = self.at_tuple(t, &cc, true, |me| match expr {
+                Some(Expr::Null) | None => me.cell(&cc),
+                Some(e) => me.eval_scalar(e, &cc),
+            })?;
+            keys.push(v.unwrap_or(V::Empty));
         }
         let mut keyed: Vec<(f64, Tuple)> = keys.into_keys().into_iter().zip(tuples).collect();
         if top {
@@ -134,13 +132,24 @@ impl<'a> Evaluator<'a> {
     /// alone is another: the cell is one the user may not read, and not
     /// the row's own in its place.
     pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<(V, bool)> {
+        let (v, hidden) = self.eval_noting(e, ctx, limit);
+        Ok((v?, hidden))
+    }
+
+    /// The same, where there may be no value.
+    fn eval_noting(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> (Result<V>, bool) {
         let before = self.met_hidden.replace(false);
         let v = self.eval(e, ctx, limit);
         let hidden = self.met_hidden.replace(before);
         if hidden {
             self.met_hidden.set(true);
         }
-        Ok((v?, hidden))
+        (v, hidden)
+    }
+
+    /// No member, or a set of none.
+    pub(super) fn is_nowhere(v: &V) -> bool {
+        matches!(v, V::Member(None)) || matches!(v, V::Set(s) if s.is_empty())
     }
 
     /// A part of a formula: a member hidden from the user is a hidden cell
@@ -150,6 +159,53 @@ impl<'a> Evaluator<'a> {
             (V::Member(None), true) => self.hidden_cell(),
             (v, _) => Ok(v),
         }
+    }
+
+    /// An expression read for its value: also a set of the one member that
+    /// is hidden from the user is a hidden cell.
+    pub(super) fn eval_read(&mut self, e: &Expr, ctx: &[Mem]) -> Result<V> {
+        match self.eval_hiding(e, ctx, None)? {
+            (v, true) if Self::is_nowhere(&v) => self.hidden_cell(),
+            (v, _) => Ok(v),
+        }
+    }
+
+    /// A member a function asks something about (`IsLeaf`, `IsAncestor`):
+    /// of one hidden from the user a formula is told nothing. (It was told
+    /// no, and took the branch for that.) A condition of an axis is told
+    /// no.
+    pub(super) fn member_asked(&mut self, e: &Expr, ctx: &[Mem]) -> Result<Option<Mem>> {
+        let (v, hidden) = self.eval_hiding(e, ctx, None)?;
+        if hidden && Self::is_nowhere(&v) {
+            self.hidden_cell()?;
+            return Ok(None);
+        }
+        self.to_member(v)
+    }
+
+    /// Whether two members, levels or hierarchies are the same. One hidden
+    /// from the user is not known to be: a formula is told nothing, and a
+    /// condition of an axis no. (It was no member, and the same as any
+    /// other that is none.)
+    pub(super) fn is_same(&mut self, a: &Expr, b: &Expr, ctx: &[Mem]) -> Result<V> {
+        let mut sides = [V::Empty, V::Empty];
+        for (side, e) in sides.iter_mut().zip([a, b]) {
+            *side = match self.eval_noting(e, ctx, None) {
+                (Ok(v), true) if Self::is_nowhere(&v) => {
+                    self.hidden_cell()?;
+                    return Ok(V::Bool(false));
+                }
+                // (Its level: see `method`.)
+                (Err(Error::Invalid(_)), true) if !self.in_formula => return Ok(V::Bool(false)),
+                (v, _) => v?,
+            };
+        }
+        let [a, b] = sides;
+        Ok(V::Bool(match (&a, &b) {
+            (V::Level(h, d), V::Level(k, e)) => (h, d) == (k, e),
+            (V::Hier(h), V::Hier(k)) => h == k,
+            _ => self.to_member(a)? == self.to_member(b)?,
+        }))
     }
 
     /// A set made to be kept: whether hidden elements were left out of it
@@ -500,7 +556,7 @@ impl<'a> Evaluator<'a> {
         }
         for (i, tuple) in asked {
             let c = self.apply_tuple(ctx, &tuple);
-            steps[i].value = self.eval_scalar(key, &c)?;
+            steps[i].value = self.select_by(key, &tuple, &c)?;
         }
         if keys::both_kinds(steps.iter().map(|s| &s.value)) {
             let values = steps.iter_mut().map(|s| std::mem::replace(&mut s.value, V::Empty)).collect();

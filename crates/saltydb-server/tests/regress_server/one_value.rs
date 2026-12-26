@@ -188,6 +188,11 @@ fn queries_and_views_show_the_user_everybodys_value_or_none() {
         "([P].[P].[c],[M].[M].[v]) + 100",
         "IIF(([P].[P].[a],[M].[M].[v]) > 0, 1, 2)",
         "([P].[P].[a],[M].[M].[cell]) + 100",
+        "IIF([P].[P].CurrentMember.PrevMember IS [P].[P].[c], 1, 2)",
+        "IIF(IsAncestor([P].[P].[Y], [P].[P].[c]), 1, 2)",
+        "Sum({[P].[P].[Y]}, [M].[M].[v] - ([P].[P].[c],[M].[M].[v]))",
+        "Sum({[P].[P].[X]}, [M].[M].[v])",
+        "[C].({[P].[P].[c]},[M].[M].[v])",
     ];
     let members: Vec<String> =
         formulas.iter().enumerate().map(|(i, f)| format!("MEMBER [M].[M].[x{i}] AS {f}")).collect();
@@ -204,10 +209,16 @@ fn queries_and_views_show_the_user_everybodys_value_or_none() {
         ("d x7", 104),
         ("d x8", 1),
         ("d x9", 101),
+        ("d x10", 1),
+        ("d x11", 1),
+        ("d x12", 8),
+        ("d x13", 3),
+        ("d x14", 4),
     ] {
         assert_eq!(all[at], json!(want), "{at}");
     }
-    assert_eq!(hidden, ["d x0", "d x1", "d x2", "d x3", "d x4", "d x7", "d x8"]);
+    // (In the order of their names.)
+    assert_eq!(hidden, ["d x0", "d x1", "d x10", "d x11", "d x12", "d x14", "d x2", "d x3", "d x4", "d x7", "d x8"]);
     let view = json!({ "@odata.type": format!("#{}.MDXView", saltydb_server::type_namespace!()), "Name": "V",
         "MDX": format!("SELECT {MEASURES} ON 0, {ROWS} ON 1 FROM [C]") });
     admin(&s, "POST", "Cubes('C')/Views", view);

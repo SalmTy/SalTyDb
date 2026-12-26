@@ -730,6 +730,7 @@ struct Calc {
 
 mod cubes;
 mod display;
+mod hiding;
 mod keys;
 mod names;
 mod result;
@@ -888,8 +889,15 @@ pub struct Evaluator<'a> {
     /// The formula of a calculated member is being worked out: a cell in
     /// it that is hidden from the user ends it (see `hidden_cell`).
     in_formula: bool,
-    /// The error on its way is that one.
-    hid: bool,
+    /// Whether the error on its way is that one.
+    hid: hiding::Hid,
+    /// The tuples functions over sets stand at, outermost first (see
+    /// `at_tuple`): the first `stands` of them (the others are there to be
+    /// used again), those of the formula being worked out from
+    /// `standing_from` on.
+    standing: Vec<hiding::Standing>,
+    stands: usize,
+    standing_from: usize,
 }
 
 /// See `Evaluator::kept_aggregates`: the set's and the expression's
@@ -931,6 +939,8 @@ struct RankTable {
     places: HashMap<Tuple, (usize, f64)>,
     /// The values (not NaN), largest first.
     values: Vec<f64>,
+    /// The places of those whose value is hidden from the user.
+    hidden: rustc_hash::FxHashSet<u32>,
 }
 
 /// Calculated members worked out inside each other at most. A member that
@@ -1004,7 +1014,10 @@ impl<'a> Evaluator<'a> {
             cut_sets: Default::default(),
             in_value: false,
             in_formula: false,
-            hid: false,
+            hid: hiding::Hid::No,
+            standing: Vec::new(),
+            stands: 0,
+            standing_from: 0,
         }
     }
 
@@ -1272,9 +1285,8 @@ impl<'a> Evaluator<'a> {
     /// a total of the cube is (its rules apply).
     fn meet_value(&mut self, meet: &Meet, coords: &[Mem]) -> Result<V> {
         let Some(cube) = self.cube else { return Ok(V::Empty) };
-        // (Of no members: see `nowhere`.)
-        if self.at_hidden_leaf(cube, meet) || meet.parts.is_empty() {
-            return self.hidden_cell();
+        if self.at_hidden_leaf(cube, meet) {
+            return self.hidden_at(coords);
         }
         let Some(h) = meet.parts.first().map(|m| m.h) else { return Ok(V::Empty) };
         let Some(p) = self.hiers[h as usize].pos else { return Ok(V::Empty) };
@@ -1323,10 +1335,11 @@ impl<'a> Evaluator<'a> {
         }
         let expr = self.calcs[c as usize].expr.clone();
         let in_formula = std::mem::replace(&mut self.in_formula, true);
+        let standing_from = std::mem::replace(&mut self.standing_from, self.stands);
         let v = crate::with_stack(|| self.eval_scalar(&expr, coords));
-        self.in_formula = in_formula;
+        (self.in_formula, self.standing_from) = (in_formula, standing_from);
         match v {
-            Err(e) if self.hid => Err(e),
+            Err(e) if self.hid != hiding::Hid::No => Err(e),
             // What is wrong with one cell is what that cell says: the query
             // is answered.
             Err(e) => match cell_error(&e) {
@@ -1445,14 +1458,21 @@ impl<'a> Evaluator<'a> {
     /// calculated member over it told the user what the cell holds. The
     /// reference server reads such a cell as empty.)
     fn cell(&mut self, coords: &[Mem]) -> Result<V> {
-        let v = self.cell_unmasked(coords)?;
+        let v = self.cell_unmasked(coords);
+        let v = self.read_on(v)?;
         // (A cell of another cube was asked about there: see `met_cell`.)
-        if self.masks && self.elsewhere.is_none() && !matches!(v, V::Empty) && self.cell_masked(coords) {
-            return self.hidden_cell();
+        // (A formula gives nothing whatever the hidden cell holds: that it
+        // went on over an empty one told the user which are.)
+        if self.masks
+            && self.elsewhere.is_none()
+            && (self.in_formula || !matches!(v, V::Empty))
+            && self.cell_masked(coords)
+        {
+            return self.hidden_at(coords);
         }
         // (Shown empty before, and kept so.)
         if self.secured && self.in_formula && matches!(v, V::Empty) && self.stands_at_hidden_leaf(coords) {
-            return self.hidden_cell();
+            return self.hidden_at(coords);
         }
         Ok(v)
     }
@@ -1464,19 +1484,6 @@ impl<'a> Evaluator<'a> {
             MId::Calc(c) => self.calcs[c as usize].meet.as_ref().is_some_and(|meet| self.at_hidden_leaf(cube, meet)),
             MId::Element(_) => false,
         })
-    }
-
-    /// What reading a cell hidden from the user gives: nothing, and
-    /// nothing is what a formula that reads it gives. (It read as empty in
-    /// a sum, a ratio or a condition: the sales alone where the bonus was
-    /// hidden, a figure nobody else was shown.) A condition or an order of
-    /// an axis goes on, the cell as empty.
-    fn hidden_cell(&mut self) -> Result<V> {
-        if !self.in_formula {
-            return Ok(V::Empty);
-        }
-        self.hid = true;
-        Err(err("a cell the formula reads is hidden from the user"))
     }
 
     /// Of two calculated members a cell names (`a` of the earlier dimension
@@ -1512,8 +1519,8 @@ impl<'a> Evaluator<'a> {
             // (A calculated member whose formula reads a hidden cell, read
             // by no other formula. It is not kept: one that reads it later
             // gives nothing either.)
-            Err(_) if self.hid && !self.in_formula => {
-                self.hid = false;
+            Err(_) if self.hid != hiding::Hid::No && !self.in_formula => {
+                self.hid = hiding::Hid::No;
                 Ok(V::Empty)
             }
             v => v,
@@ -1872,7 +1879,7 @@ impl<'a> Evaluator<'a> {
             }
             Expr::Is { expr, what } => {
                 if matches!(**what, Expr::Null) {
-                    let v = self.eval_part(expr, ctx, None)?;
+                    let v = self.eval_read(expr, ctx)?;
                     return Ok(V::Bool(match v {
                         V::Member(m) => m.is_none(),
                         other => matches!(self.scalar(other, ctx)?, V::Empty),
@@ -1882,27 +1889,13 @@ impl<'a> Evaluator<'a> {
                     let v = self.eval_scalar(expr, ctx)?;
                     return Ok(V::Bool(Self::is_empty(&v)));
                 }
-                let a = self.eval(expr, ctx, None)?;
-                let b = self.eval(what, ctx, None)?;
-                // (Levels and hierarchies are compared too.)
-                match (&a, &b) {
-                    (V::Level(h, d), V::Level(k, e)) => return Ok(V::Bool((h, d) == (k, e))),
-                    (V::Hier(h), V::Hier(k)) => return Ok(V::Bool(h == k)),
-                    _ => {}
-                }
-                V::Bool(self.to_member(a)? == self.to_member(b)?)
+                self.is_same(expr, what, ctx)?
             }
             Expr::Method { target, name, args } => {
                 crate::with_stack(|| self.method(target, name, args.as_deref(), ctx, limit))?
             }
             // (As deep as calls are nested: a ladder of conditions.)
-            Expr::Call { name, args } => {
-                let in_formula = self.in_formula;
-                self.in_formula &= !name.func().is_some_and(functions::is_over_a_set);
-                let v = crate::with_stack(|| self.call(name, args, ctx, limit));
-                self.in_formula = in_formula;
-                v?
-            }
+            Expr::Call { name, args } => crate::with_stack(|| self.call(name, args, ctx, limit))?,
         })
     }
 
