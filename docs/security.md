@@ -493,8 +493,8 @@ shown; one who may not is shown none. No cell is worked out for one user alone:
 * the formula of a calculated member of a query gives nothing where one of the cells it reads is
   hidden from the user, whatever that cell holds, an empty one too: `[Sales] + [Bonus]` is not the
   sales alone where the bonus is hidden, nor `IIF([Bonus] > 0, ...)` the branch for no bonus. So
-  it is within a function over a set, where the cell is of another member than the set's own:
-  `Sum(<set>, [Sales] - ([South], [Sales]))` gives nothing where the sales of South are hidden;
+  it is within a function over a set, where the cell stands at another member than the set's own:
+  `Sum({[North]}, [Sales] - ([South], [Sales]))` gives nothing where the sales of South are hidden;
 * a formula that asks something of a member hidden from the user (`IS`, `IsAncestor`, `IsSibling`,
   `IsLeaf`, `IsGeneration`, `Rank`, its name, level or attribute) gives nothing: it is not told no.
 
@@ -507,8 +507,10 @@ everybody's value. So are the members of the set left out whose own cell is hidd
 `Sum({[North], [South]}, [Sales])` is the sales of North where those of South are hidden, and so is
 `Sum({[North], [South]}, [Sales] - [Cost])` the margin of North where either is; `Aggregate` of a
 set is then the sum of the other cells, for a ratio by a rule the sum of their ratios (see
-[MDX](mdx.md)). And where a set is
-made by the values of cells (`Filter`, `Order`, `TopCount`, `TopSum`, `NonEmpty`), such a cell
+[MDX](mdx.md)). The own cell of a member is the one that stands at it, also where the expression
+names a member of another dimension: `Sum({[Jan], [Feb]}, ([South], [Sales]))` is that of February
+where the sales of South in January are hidden, and no value where both are, so that a figure it is
+taken from is shown whole. And where a set is made by the values of cells (`Filter`, `Order`, `TopCount`, `TopSum`, `NonEmpty`), such a cell
 counts as empty in the condition, in a formula as on an axis (`NonEmpty` keeps a hidden cell that
 holds a value, as `NON EMPTY` does): `Count(Filter(...))` is the number of rows the user would be
 shown. Use a consolidation of the

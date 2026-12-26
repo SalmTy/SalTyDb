@@ -416,9 +416,10 @@ sets the format of the cells it calculates.
   `IsLeaf`, ...), gives nothing. A *set* holds the members the user may see, however it is made
   (named one by one, functions, named sets, subsets), and `Sum`, `Aggregate`, `Count`, `Avg` and
   the like are worked out over those, leaving out the ones whose own cell is hidden by cell
-  security. An expression in such a function that names another hidden cell gives nothing for the
-  whole formula. Where a set is made by a condition or an order (`Filter`, `TopCount`, ...) the
-  hidden cell of one of its members counts as empty in it, on an axis and in a formula.
+  security (the cell at that member, also with a member of another dimension the expression names).
+  An expression in such a function that reads a hidden cell at none of the set's members gives
+  nothing for the whole formula. Where a set is made by a condition or an order (`Filter`,
+  `TopCount`, ...) the hidden cell of one of its members counts as empty in it, on an axis and in a formula.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,
   `ObjectSecurityNoReadRights`), and a formula that reads a cell that cell security hides there
