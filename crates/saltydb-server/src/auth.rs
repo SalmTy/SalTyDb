@@ -52,13 +52,23 @@ impl Means {
     }
 
     /// Whether what a request of `user` signed in with is still there: an
-    /// application token neither revoked nor past its end since.
+    /// application token neither revoked nor past its end since, of a user
+    /// who may sign in.
     pub fn holds(&self, model: &saltydb_core::Model, user: &str) -> bool {
         let Some(hash) = &self.token else { return true };
         let owner = self.acting.as_ref().map_or(user, |a| &a.by);
         model
             .user(owner)
+            .filter(|u| u.enabled)
             .is_some_and(|u| u.tokens.iter().any(|t| t.hash == *hash && t.expires_ms.is_none_or(|end| end > now_ms())))
+    }
+
+    /// Whether these are the means a session was opened with (`held`): its
+    /// cookie is everybody's who has its token, and would be of the
+    /// password, or of another token, once that was given beside it.
+    fn those_of(&self, held: &Means) -> bool {
+        let by = |m: &Means| m.acting.as_ref().map(|a| a.by.to_lowercase());
+        self.token == held.token && by(self) == by(held)
     }
 }
 
@@ -1147,7 +1157,16 @@ pub fn authenticate(
     }
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
     if auth.is_empty() {
-        let open = |id: String| Some((sessions.means_of(&id)?, sessions.current(&id, db)?));
+        let open = |id: String| {
+            let (means, identity) = (sessions.means_of(&id)?, sessions.current(&id, db)?);
+            // (A session ends with the application token it was opened by:
+            // who had found one went on after it was revoked.)
+            if !means.holds(&db.model(), &identity.user) {
+                sessions.close(&id);
+                return None;
+            }
+            Some((means, identity))
+        };
         if let Some((means, identity)) = sessions.id_of(headers).and_then(open) {
             return Outcome::Allowed { identity, means, new_session: None };
         }
@@ -1207,9 +1226,11 @@ pub fn authenticate(
     };
     match identity {
         Some(identity) => {
-            // Reuse the client's session when it is still valid.
-            let (new_session, opened) = match sessions.id_of(headers).and_then(|id| sessions.get(&id).map(|i| (id, i)))
-            {
+            // Reuse the client's session when it is still valid, and was
+            // opened by what the request signs in with.
+            let session =
+                sessions.id_of(headers).filter(|id| sessions.means_of(id).is_some_and(|m| means.those_of(&m)));
+            let (new_session, opened) = match session.and_then(|id| sessions.get(&id).map(|i| (id, i))) {
                 Some((id, existing)) if existing == identity => {
                     sessions.proved(&id);
                     // (The credentials given now open it again.)

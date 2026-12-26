@@ -411,12 +411,20 @@ struct Secured<'a> {
 /// Whether the request's user gave their credentials lately enough for the
 /// changes and actions `Security.ReauthMinutes` guards: always without the
 /// setting or without security; otherwise when the request sent them, or
-/// its session was opened or sent them again within those minutes.
+/// its session was opened or sent them again within those minutes. Never
+/// once the application token it signed in with is gone, whatever the
+/// setting says: a request let in before (a batch) leaves no way in.
 pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
-    db.settings_of().is_none_or(|d| signed_in_lately_to(d, svc))
+    db.settings_of().is_none_or(|d| still_signed_in(d, svc))
 }
 
-/// [`signed_in_lately`], for a database.
+/// [`signed_in_lately`], for the request's own database.
+pub(crate) fn still_signed_in(db: &Database, svc: &Services) -> bool {
+    svc.means.holds(&db.model(), &svc.identity.user) && signed_in_lately_to(db, svc)
+}
+
+/// Whether the credentials were given lately enough for another database's
+/// `Security.ReauthMinutes`.
 pub(crate) fn signed_in_lately_to(db: &Database, svc: &Services) -> bool {
     let security = crate::config::security(db).clone();
     if security.reauth_minutes == 0 || security.mode == crate::config::SecurityMode::None {

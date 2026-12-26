@@ -432,9 +432,10 @@ pub(crate) fn ran(e: Error) -> Reply {
 
 /// What a run for the request may not change: users, groups and rights,
 /// when its session's user gave their credentials longer ago than
-/// `Security.ReauthMinutes` (as the request itself may not).
+/// `Security.ReauthMinutes`, or by a token gone since (as the request
+/// itself may not).
 fn refused_lately(db: &Database, svc: &Services) -> Option<fn(&Op) -> bool> {
-    (!crate::rest::signed_in_lately_to(db, svc)).then_some(crate::rest::needs_fresh_sign_in as fn(&Op) -> bool)
+    (!crate::rest::still_signed_in(db, svc)).then_some(crate::rest::needs_fresh_sign_in as fn(&Op) -> bool)
 }
 
 fn environment(db: &Arc<Database>, svc: &Services) -> ti::Env {

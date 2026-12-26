@@ -189,9 +189,16 @@ application signs in with it instead of the user's password:
   revoke the tokens too, since whoever had the password may have made one: `GET
   ActiveUser/saltydb.ApiTokens` lists them with their `Created` times (`Users('name')/...` for a
   security administrator), and `RevokeApiToken` takes each by its `ID`. Disabling the user stops
-  all of them at once, until the user is enabled again. A session a token opened makes no token and
-  sets no password once that token is revoked or has ended (`401`). The access review
+  all of them at once, until the user is enabled again. The access review
   (`saltydb.AccessReview`) counts every user's tokens.
+* **The session a token opened ends with it**: once the token is revoked or has expired, the
+  session's next request, with its cookie alone, is answered `401`. A request already admitted (a
+  `$batch`, a process) goes on, but what it does from then on makes no token, user or group, sets no
+  password and changes no right (`401`; a process asks as it starts).
+* The cookie of a token's session is the same for everybody who sends the token, so the session is
+  the token's alone: another credential sent beside the cookie (the user's password, another token,
+  an administrator acting as the user) opens a session of its own, with its own cookie, and what the
+  token's session may do stays the same.
 * A token made by a request that signed in with an application token (or by the session it
   opened, or for another user, or acting as one) expires no later than that token, whatever
   `ExpiresInDays` asks for: the answer's `Expires` is what it got. One made with a token that does not

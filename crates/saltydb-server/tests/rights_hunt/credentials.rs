@@ -286,6 +286,119 @@ fn a_session_of_a_revoked_token_leaves_no_way_in() {
     made(&s.by("u1", "POST", MAKE, json!({ "Name": "after" })));
 }
 
+/// Revokes the token of a user's that has a name.
+fn revoke(s: &Server, user: &str, name: &str) {
+    s.admin("POST", &format!("Users('{user}')/saltydb.RevokeApiToken"), json!({ "ID": id_of(s, user, name) }));
+}
+
+fn id_of(s: &Server, user: &str, name: &str) -> Value {
+    let list = s.get(ADMIN, &format!("Users('{user}')/saltydb.ApiTokens"));
+    list.body["value"].as_array().unwrap().iter().find(|t| t["Name"] == name).unwrap()["ID"].clone()
+}
+
+#[test]
+fn a_session_ends_with_the_token_it_was_opened_by() {
+    let s = started();
+    s.user("sa", &["SecurityAdmin"]);
+    let token = |who: &str| made(&s.by(who, "POST", MAKE, json!({ "Name": "found" }))).0;
+    let opened = |token: &str| cookie_of(&bearer(&s, token, "GET", "ActiveUser", Value::Null));
+    let (admins, security) = (token(ADMIN), token("sa"));
+    let headers = [("Authorization", &*format!("Bearer {admins}")), (saltydb_server::compat::IMPERSONATE_HEADER, "u1")];
+    let acting = cookie_of(&s.plain("db", &headers, "GET", "ActiveUser", b""));
+    let (admins, security) = (opened(&admins), opened(&security));
+    let password = s.session("sa", "pw");
+    let make = |cookie: &str, name: &str| s.with(cookie, "POST", "Users", json!({ "Name": name, "Password": "in" }));
+    make(&admins, "while1").ok();
+    make(&security, "while2").ok();
+    revoke(&s, ADMIN, "found");
+    revoke(&s, "sa", "found");
+    for cookie in [&admins, &security, &acting] {
+        assert_eq!(make(cookie, "back").status, 401);
+        assert_eq!(s.with(cookie, "GET", "ActiveUser", Value::Null).status, 401);
+    }
+    let run = json!({ "Process": { "Name": "x", "PrologProcedure": "AssignClientPassword('u1', 'taken');" } });
+    assert_eq!(s.with(&admins, "POST", "ExecuteProcessWithReturn", run).status, 401);
+    assert_eq!((s.sign_in("back", "in").status, s.sign_in("u1", "pw").status), (401, 200));
+    // One opened by the password goes on.
+    make(&password, "after").ok();
+    // Nor does a token go on whose user is disabled, acting as another.
+    s.user("da", &["DataAdmin"]);
+    let headers = |token: &str| {
+        [("Authorization", format!("Bearer {token}")), (saltydb_server::compat::IMPERSONATE_HEADER, "u1".into())]
+    };
+    let held = headers(&token("da"));
+    let held: Vec<(&str, &str)> = held.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let acting = cookie_of(&s.plain("db", &held, "GET", "ActiveUser", b""));
+    s.with(&acting, "GET", "ActiveUser", Value::Null).ok();
+    s.admin("PATCH", "Users('da')", json!({ "Enabled": false }));
+    assert_eq!(s.with(&acting, "GET", "ActiveUser", Value::Null).status, 401);
+}
+
+#[test]
+fn a_request_let_in_before_its_token_is_revoked_makes_no_way_in_after() {
+    let s = started();
+    let (token, _) = made(&s.by(ADMIN, "POST", MAKE, json!({ "Name": "found" })));
+    let run = json!({ "Process": { "Name": "x", "PrologProcedure": "AssignClientPassword('u1', 'taken');" } });
+    let requests = [
+        ("ActiveUser/saltydb.RevokeApiToken", json!({ "ID": id_of(&s, ADMIN, "found") })),
+        ("Users", json!({ "Name": "back", "Password": "in" })),
+        ("ExecuteProcessWithReturn", run),
+        (MAKE, json!({ "Name": "after" })),
+        ("Groups", json!({ "Name": "Mine" })),
+    ];
+    let of = |(i, (url, body)): (usize, &(&str, Value))| {
+        json!({ "id": i.to_string(), "method": "POST", "url": url, "headers": { "Content-Type": "application/json" },
+            "body": body })
+    };
+    let all: Vec<Value> = requests.iter().enumerate().map(of).collect();
+    let r = bearer(&s, &token, "POST", "$batch", json!({ "requests": all }));
+    let status: Vec<&Value> = r.ok().body["responses"].as_array().unwrap().iter().map(|r| &r["status"]).collect();
+    assert_eq!(status, [204, 401, 401, 401, 401], "{}", r.text);
+    assert_eq!((s.sign_in("back", "in").status, s.sign_in("u1", "pw").status), (401, 200));
+}
+
+#[test]
+fn a_session_a_token_opened_is_no_other_sign_ins() {
+    // Everybody who sends the token has its session's cookie.
+    let s = started();
+    let (token, ends) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "found", "ExpiresInDays": 2 })));
+    let cookie = cookie_of(&bearer(&s, &token, "GET", "ActiveUser", Value::Null));
+    let beside = |cookie: &str, authorization: &str, acting: &str| {
+        let mut headers = vec![("Cookie", cookie), ("Authorization", authorization)];
+        if !acting.is_empty() {
+            headers.push((saltydb_server::compat::IMPERSONATE_HEADER, acting));
+        }
+        let r = s.plain("db", &headers, "GET", "ActiveUser", b"");
+        assert_eq!(r.ok().body["Name"], "u1");
+        r
+    };
+    let kept_out = || {
+        s.with(&cookie, "PATCH", "ActiveUser", json!({ "Password": "taken" })).refused(403, "278");
+        assert_eq!(made(&s.with(&cookie, "POST", MAKE, json!({ "Name": "n" }))).1, ends);
+    };
+    kept_out();
+    let own = cookie_of(&beside(&cookie, &basic("u1", "pw"), ""));
+    assert_ne!(own, cookie);
+    kept_out();
+    // Nor another token's, nor an administrator's who acts as the user.
+    let (other, _) = made(&s.with(&own, "POST", MAKE, json!({ "Name": "other" })));
+    assert_ne!(cookie_of(&beside(&cookie, &format!("Bearer {other}"), "")), cookie);
+    kept_out();
+    assert_ne!(cookie_of(&beside(&cookie, &basic(ADMIN, "pw"), "u1")), cookie);
+    kept_out();
+    // The token sent again has the one it opened.
+    assert_eq!(beside(&cookie, &format!("Bearer {token}"), "").status, 200);
+    assert_eq!(cookie_of(&bearer(&s, &token, "GET", "ActiveUser", Value::Null)), cookie);
+    // The password's stays the password's, also with a token or an
+    // administrator's beside it.
+    beside(&own, &format!("Bearer {token}"), "");
+    assert_ne!(cookie_of(&beside(&own, &basic(ADMIN, "pw"), "u1")), own);
+    s.with(&own, "PATCH", "ActiveUser", json!({ "Password": "new" })).ok();
+    // With that change the token's session ends, and not the one that made it.
+    assert_eq!(s.with(&cookie, "GET", "ActiveUser", Value::Null).status, 401);
+    s.with(&own, "GET", "ActiveUser", Value::Null).ok();
+}
+
 // ----- a password set by a token -----
 
 #[test]
@@ -313,8 +426,7 @@ fn a_token_sets_its_users_password_with_the_current_one_alone() {
     // The password beside the cookie signs in anew; none is asked for then.
     let both = [("Cookie", &*cookie), ("Authorization", &*basic("u1", "third"))];
     s.plain("db", &both, "PATCH", "ActiveUser", json!({ "Password": "fourth" }).to_string().as_bytes()).ok();
-    s.with(&cookie, "PATCH", "ActiveUser", json!({ "Password": "fifth" })).ok();
-    s.sign_in("u1", "fifth").ok();
+    s.sign_in("u1", "fourth").ok();
 }
 
 #[test]

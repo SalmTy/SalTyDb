@@ -50,14 +50,12 @@ pub(crate) fn check_acting(
 
 /// Whether a change of a user's credentials may be made, asked before
 /// anything that looks at a password: by the rights, then by a recent
-/// sign-in, with a token that is still there (a session goes on once the
-/// token it was opened by is revoked, and is left no way in for later).
+/// sign-in, with a token that is still there (see `signed_in_lately`).
 pub(super) fn may_change(db: &dyn Backend, svc: &Services, model: &Model, change: &Op) -> R<()> {
     let change = std::slice::from_ref(change);
     check_ops(model, &principal(), change)?;
     check_acting(model, || acting(svc), change)?;
-    let fresh = !needs_fresh_sign_in(&change[0]) || signed_in_lately(db, svc);
-    if !fresh || !svc.means.holds(model, &svc.identity.user) {
+    if needs_fresh_sign_in(&change[0]) && !signed_in_lately(db, svc) {
         return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
     }
     Ok(())
