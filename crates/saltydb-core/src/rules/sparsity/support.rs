@@ -600,10 +600,21 @@ pub(in crate::rules) fn gen_keys(
                     Gen::Other { cube: name, args } => {
                         let Ok(other) = model.cube(name) else { return Ok(None) };
                         let Ok(odims) = model.cube_dimensions(other) else { return Ok(None) };
+                        // Elements here that are others there, by name.
+                        let mut maps: Vec<Option<ElementMap>> = (args.iter().zip(&odims))
+                            .map(|(a, od)| match a {
+                                DbArg::Dim(p) => named_otherwise(dims, *p, region[*p].as_deref(), od),
+                                _ => None,
+                            })
+                            .collect();
                         let mut src_region: Region = args
                             .iter()
                             .zip(&odims)
-                            .map(|(a, od)| match a {
+                            .zip(&maps)
+                            .map(|((a, od), map)| match a {
+                                DbArg::Dim(_) if map.is_some() => {
+                                    map.as_ref().map(|m| Arc::new(m.keys().copied().collect()))
+                                }
                                 DbArg::Lit(n) => match lookup(od, n) {
                                     // A consolidated element is non-zero where its leaves are.
                                     Some(id) => Some(Arc::new(leaves_of(od, id))),
@@ -648,7 +659,6 @@ pub(in crate::rules) fn gen_keys(
                                 })
                             })
                         };
-                        let mut maps: Vec<Option<ElementMap>> = (0..args.len()).map(|_| None).collect();
                         if exact {
                             for &i in &computed {
                                 let DbArg::Map { pos, expr } = &args[i] else { continue };
@@ -1092,6 +1102,67 @@ pub(in crate::rules) const MAP_DEPTH: u32 = 4;
 /// Source elements of a computed `DB` argument, each with the elements of
 /// the position it reads that lead to it.
 pub(in crate::rules) type ElementMap = FxHashMap<ElementId, Vec<ElementId>>;
+
+/// The source elements a `!dim` argument leads to, each with the elements of
+/// the position that lead to it, where they cannot be matched by name alone:
+/// where an element here has the name of a consolidation there (whose leaves
+/// it reads) or an alias of an element there. `None`: each leads to the leaf
+/// of its own name or to none. (They were matched by the names of the leaves
+/// alone, and a total over zones that read their berths was 0 while each
+/// zone showed its sum.)
+fn named_otherwise(
+    dims: &[Arc<Dimension>],
+    pos: usize,
+    allowed: Option<&FxHashSet<ElementId>>,
+    source: &Arc<Dimension>,
+) -> Option<ElementMap> {
+    /// By the versions of two dimensions: whether a leaf of the first is so.
+    type Known = FxHashMap<(u64, u64), bool>;
+    static KNOWN: std::sync::LazyLock<parking_lot::RwLock<Known>> = std::sync::LazyLock::new(Default::default);
+    const KNOWN_KEPT: usize = 1 << 10;
+    let own = &dims[pos];
+    if Arc::ptr_eq(own, source) {
+        return None;
+    }
+    let otherwise = |e: ElementId| {
+        let name = own.element_name(e);
+        lookup(source, name).is_some_and(|id| {
+            !source.element_type(id).is_leaf() || !crate::name::names_equal(source.element_name(id), name)
+        })
+    };
+    let members = || own.hierarchies().flat_map(|h| h.members());
+    let of_set = || allowed.is_some_and(|set| set.iter().any(|e| otherwise(*e)));
+    let key = (own.version(), source.version());
+    let known = KNOWN.read().get(&key).copied();
+    let any = match known {
+        Some(any) => any,
+        // (A few elements are looked at by themselves.)
+        None if allowed.is_some_and(|set| set.len() < own.id_capacity() / 8) => of_set(),
+        None => {
+            let any = members().filter(|e| own.element_type(*e).is_leaf()).any(otherwise);
+            let mut known = KNOWN.write();
+            if known.len() >= KNOWN_KEPT {
+                known.clear();
+            }
+            known.insert(key, any);
+            any
+        }
+    };
+    if !any || allowed.is_some() && !of_set() {
+        return None;
+    }
+    let leaves = || members().filter(|e| leaf_number(dims, pos, *e));
+    let mut domain: Vec<ElementId> = allowed.map_or_else(|| leaves().collect(), |set| set.iter().copied().collect());
+    domain.sort_unstable();
+    domain.dedup();
+    let mut map = ElementMap::default();
+    for e in domain {
+        for leaf in lookup(source, own.element_name(e)).into_iter().flat_map(|id| leaves_of(source, id)) {
+            map.entry(leaf).or_default().push(e);
+        }
+    }
+    Some(map)
+}
 
 /// Evaluates a `DB` argument that reads one position for every element
 /// allowed there (every leaf when the region is open). An element whose

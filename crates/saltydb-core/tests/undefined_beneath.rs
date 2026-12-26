@@ -396,14 +396,18 @@ fn a_chain_over_two_dimensions_is_no_circle() {
 }
 
 /// Rules made at random (conditions, products, quotients, references to
-/// leaves and to totals, of the cube itself and of another, circles as they
-/// come): a total rests on a cell without a value where a leaf beneath it
-/// does, asked of the total first or last, before and after writes.
+/// leaves and to totals, of the cube itself, of another and of one whose
+/// totals have the names of its leaves, circles as they come): a total rests
+/// on a cell without a value where a leaf beneath it does, asked of the total
+/// first or last, before and after writes, and is the sum of its leaves
+/// where none does.
 #[test]
 fn a_total_rests_on_what_its_leaves_rest_on() {
     use std::fmt::Write;
     let dir = tempfile::tempdir().unwrap();
     let db = wharf(dir.path());
+    zones(&db);
+    write(&db, "Zones", &["North", "qty"], 2.0);
     const ITEMS: [&str; 8] = ["loop", "hide", "ring", "prod", "over", "sum", "open", "close"];
     const PLACES: [&str; 5] = ["b1", "b2", "b3", "North", "South"];
     let mut seed = 0x51DE_CA5E_u64;
@@ -432,6 +436,7 @@ fn a_total_rests_on_what_its_leaves_rest_on() {
     fn cell(next: Next<'_>, cube: &str) -> String {
         let place = |n: usize, places: usize| match PLACES[..places].get(n) {
             Some(p) => format!("'{p}'"),
+            None if cube == "Zones" => "!Zone".into(),
             None => "!Berth".into(),
         };
         match next(6) {
@@ -439,12 +444,20 @@ fn a_total_rests_on_what_its_leaves_rest_on() {
             1 | 2 => "['qty']".into(),
             3 => format!("['{}']", ITEMS[next(ITEMS.len())]),
             4 if cube == "Mid" => format!("DB('Log', {}, '{}')", place(next(9), 5), ITEMS[next(ITEMS.len())]),
+            4 if cube == "Zones" => {
+                format!("DB('{}', {}, '{}')", ["Log", "Mid"][next(2)], place(next(9), 5), ITEMS[next(ITEMS.len())])
+            }
+            _ if cube == "Zones" => format!("DB('Log', !Zone, '{}')", ITEMS[next(ITEMS.len())]),
             _ => format!("DB('{cube}', {}, '{}')", place(next(6), 3), ITEMS[next(ITEMS.len())]),
         }
     }
+    let texts = |model: &saltydb_core::Model| {
+        let text = |c: &str| format!("{c}:\n{}\n", model.cube_rules(model.cube(c).unwrap()).unwrap().text);
+        ["Log", "Mid", "Zones"].map(text).concat()
+    };
     let (mut resting, mut passed_over, mut clean, mut listed) = (0, 0, 0, 0);
-    for round in 0..20 {
-        for cube in ["Log", "Mid"] {
+    for round in 0..15 {
+        for cube in ["Log", "Mid", "Zones"] {
             let mut text = String::new();
             for item in ITEMS {
                 // (Some items are left to what is stored.)
@@ -464,7 +477,7 @@ fn a_total_rests_on_what_its_leaves_rest_on() {
                 write(&db, cube, &[berth, item], [0.0, 1.0, 7.0][next(3)]);
             }
             let model = db.model();
-            for name in ["Log", "Mid"] {
+            for name in ["Log", "Mid", "Zones"] {
                 let c = model.cube(name).unwrap();
                 for item in ITEMS {
                     let tell = |berth: &str| {
@@ -474,11 +487,14 @@ fn a_total_rests_on_what_its_leaves_rest_on() {
                         saltydb_core::rules::read_telling(&model, c, &[&at])
                             .map_or((CellValue::Number(f64::NAN), true), |mut told| told.remove(0))
                     };
-                    for (total, beneath) in
-                        [("North", &["b1", "b2"][..]), ("All", &["b1", "b2", "b3", "b4"]), ("Spare", &["b3"])]
-                    {
+                    let totals: &[(&str, &[&str])] = match name {
+                        "Zones" => &[("Coast", &["North", "South", "b4"]), ("Shore", &["South"])],
+                        _ => &[("North", &["b1", "b2"]), ("All", &["b1", "b2", "b3", "b4"]), ("Spare", &["b3"])],
+                    };
+                    for (total, beneath) in totals {
                         let first = (next(2) == 0).then(|| tell(total));
-                        let rests = beneath.iter().any(|b| tell(b).1);
+                        let leaves: Vec<_> = beneath.iter().map(|b| tell(b)).collect();
+                        let rests = leaves.iter().any(|l| l.1);
                         stats::take();
                         let (v, told) = tell(total);
                         listed += stats::take().undefined_leaves;
@@ -487,13 +503,12 @@ fn a_total_rests_on_what_its_leaves_rest_on() {
                         // condition alone keeps it from a circle can have it
                         // over leaves that have theirs.)
                         let shown = matches!(v, CellValue::Number(n) if n.is_finite());
-                        assert_eq!(
-                            told,
-                            rests || !shown,
-                            "{round}: {name} {item} {total} = {v:?}\nLog:\n{}\nMid:\n{}",
-                            model.cube_rules(model.cube("Log").unwrap()).unwrap().text,
-                            model.cube_rules(model.cube("Mid").unwrap()).unwrap().text
-                        );
+                        assert_eq!(told, rests || !shown, "{round}: {name} {item} {total} = {v:?}\n{}", texts(&model));
+                        if !told {
+                            let sum = leaves.iter().map(|l| l.0.as_number().unwrap()).sum::<f64>();
+                            let near = v.as_number().is_some_and(|v| (v - sum).abs() <= 1e-9 * sum.abs().max(1.0));
+                            assert!(near, "{round}: {name} {item} {total} = {v:?}, not {sum}\n{}", texts(&model));
+                        }
                         match (told, v) {
                             (true, CellValue::Number(n)) if n.is_finite() => passed_over += 1,
                             (true, _) => resting += 1,
@@ -712,6 +727,55 @@ fn a_long_row_of_operators_beneath_a_total() {
     // (On a thread of a small stack, as a request's may have left.)
     let asked = std::thread::Builder::new().stack_size(512 << 10).spawn(move || levels(&db)).unwrap();
     assert_eq!(asked.join().unwrap(), [NONE, NONE, READ]);
+}
+
+/// Cube Zones of Zone x Item: North, South and b4 (a leaf of Berth) are
+/// leaves under Coast, South under Shore too.
+fn zones(db: &Db) {
+    let mut ops = vec![Op::CreateDimension { name: "Zone".into() }];
+    ops.extend(["Coast", "Shore"].map(|z| element("Zone", z, ElementType::Consolidated)));
+    for z in ["North", "South", "b4"] {
+        ops.push(element("Zone", z, ElementType::Numeric));
+        ops.push(under("Zone", "Coast", z, 1.0));
+    }
+    ops.push(under("Zone", "Shore", "South", 1.0));
+    ops.push(Op::CreateCube { name: "Zones".into(), dimensions: vec!["Zone".into(), "Item".into()] });
+    db.execute(ops).unwrap();
+}
+
+/// A cube of zones over a cube of berths: a leaf here has the name of a
+/// consolidation there, whose leaves are what it reads and what a right
+/// rests on.
+#[test]
+fn a_leaf_named_as_a_consolidation_of_the_cube_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    zones(&db);
+    for (berth, v) in [("b1", 3.0), ("b2", 4.0), ("b4", 5.0)] {
+        write(&db, "Log", &[berth, "qty"], v);
+    }
+    // An error cell and a circular one of a berth, passed over by a zone.
+    for text in [
+        "['ratio'] = N: ['qty'] / ['none'];",
+        "['b1', 'loop'] = N: ['loop'] + 1; ['ratio'] = N: IF(['loop'] > 0, 9, 5);",
+    ] {
+        for b in ["b2", "b4"] {
+            write(&db, "Log", &[b, "none"], 1.0);
+        }
+        rules(&db, "Log", text);
+        rules(&db, "Zones", "['over'] = N: IF(DB('Log', !Zone, 'ratio') > 1, 1, 2);");
+        assert_eq!(number(&db, "Zones", &["Coast", "over"]), 3.0);
+        told_apart(&db, "DB('Zones', 'North', 'over')", "DB('Zones', 'South', 'over')");
+        told_apart(&db, "DB('Zones', 'Coast', 'over')", "DB('Zones', 'Shore', 'over')");
+    }
+    // Followed from what is written, both ways.
+    rules(&db, "Log", "['loop'] = N: IF(['on'] = 1, ['loop'], ['qty']); ['ratio'] = N: IF(['loop'] > 0, 9, 5);");
+    for _ in 0..2 {
+        assert_eq!(levels(&db), [READ, READ, READ]);
+        write(&db, "Log", &["b1", "on"], 1.0);
+        assert_eq!(levels(&db), [NONE, NONE, READ]);
+        write(&db, "Log", &["b1", "on"], 0.0);
+    }
 }
 
 /// A cube a rule reads, deleted, made again and written as often, has the
