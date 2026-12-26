@@ -343,6 +343,18 @@ impl Registry {
         self.databases.get(&NameKey::new(name)).map(|h| &h.db)
     }
 
+    /// A database that a request sent to another one reads: refused where
+    /// the request would be, sent to that one itself. (It was read as far as
+    /// this node had it, with the rights its users had by then.)
+    pub(crate) fn served(&self, name: &str) -> saltydb_core::Result<Arc<Database>> {
+        let missing = || saltydb_core::Error::not_found("Database", name);
+        let hosted = self.databases.get(&NameKey::new(name)).ok_or_else(missing)?;
+        match self.closed(hosted) {
+            None => Ok(hosted.db.clone()),
+            Some(_) => Err(saltydb_core::Error::Cluster { sent: true, message: not_served(hosted) }),
+        }
+    }
+
     /// Moves back when every session's user last gave their credentials, by
     /// `by` (a test of `Security.ReauthMinutes` that does not wait).
     #[cfg(feature = "test-support")]
@@ -641,6 +653,15 @@ fn preferences(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     headers.get_all("prefer").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(str::trim)
 }
 
+/// What anyone is told who asks for a database this node does not serve yet:
+/// not why, as that names the other nodes and their addresses.
+fn not_served(hosted: &Hosted) -> String {
+    format!(
+        "The database '{}' is not served by this node yet: the server's event log says what it waits for.",
+        hosted.db.name()
+    )
+}
+
 /// Everything needed to execute a request, detached from the HTTP layer so
 /// it can run synchronously or as an async job.
 struct Work {
@@ -669,7 +690,7 @@ impl Work {
         rest::Services {
             database: self.hosted.db.name().to_string(),
             cellsets: self.hosted.cellsets.clone(),
-            resolve: Arc::new(move |name: &str| registry.get(name).cloned()),
+            resolve: Arc::new(move |name: &str| registry.served(name)),
             mdx: saltydb_core::mdx::MdxOptions {
                 strict_names: self.hosted.db.config().engine.mdx_strict_names,
                 conceal_unknown_members: crate::config::security(&self.hosted.db).hide_unknown_members,
@@ -878,11 +899,8 @@ async fn respond(
             Some((hosted, resource)) => {
                 // (Before who asks is looked at: the users of a database that
                 // is not there yet are those of an empty one.)
-                if let Some(why) = registry.closed(hosted) {
-                    let name = hosted.db.name();
-                    let reply =
-                        Reply::error(503, "278", format!("The database '{name}' is not served here yet: {why}"));
-                    return discarding(body, response_of(reply)).await;
+                if registry.closed(hosted).is_some() {
+                    return discarding(body, response_of(Reply::error(503, "278", not_served(hosted)))).await;
                 }
                 // Who asks, before anything of the request is taken in (a
                 // caller without credentials does not get its body held:

@@ -410,13 +410,14 @@ A node added to a cluster that runs is given its number by `AddNode`. A node who
 were emptied has none, and takes part in nothing (no group, no vote) until it is removed
 (`RemoveNode`) and added again: its number of before gave votes that it knows nothing of.
 
-**When a node serves a database.** Every request for it is answered `503` with the reason, before
-who asks is looked at, until the node's catalog was as far as its leader's one time: the node
+**When a node serves a database.** Every request for it is answered `503`, before
+who asks is looked at, as is a query of another database's that reads it, until the node's catalog was as far as its leader's one time: the node
 leads the catalog and has applied an entry of its own, or has applied all that a leader which had
 committed an entry of its own had committed when this node first took entries from it. Until then
 the database is empty or half there, and its users are those of an empty one. That it was so is
 kept in `raft/node`, so a node that starts again serves what it has though the others are down.
-No chore runs on a node that does not serve the database.
+No chore runs on a node that does not serve the database. Why it does not is in the node's event
+log, and not in the answer: anyone may ask, and the reason names the other nodes and their addresses.
 
 To upgrade a cluster, stop every node, install the release on every node, and start them: a
 node left on another release stays out of the cluster until it runs the same one.

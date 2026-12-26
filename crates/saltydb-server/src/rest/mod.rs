@@ -229,7 +229,7 @@ pub struct Services {
     pub database: String,
     pub cellsets: Arc<crate::cellset::CellsetStore>,
     /// Resolves another hosted database (cross-database MDX).
-    pub resolve: Arc<dyn Fn(&str) -> Option<Arc<Database>> + Send + Sync>,
+    pub resolve: Arc<dyn Fn(&str) -> saltydb_core::Result<Arc<Database>> + Send + Sync>,
     pub mdx: saltydb_core::mdx::MdxOptions,
     /// Cluster peers (MDX pushdown); `None` on a single node.
     pub cluster: Option<Arc<crate::cluster::Cluster>>,
@@ -272,7 +272,7 @@ impl Services {
     /// another; see `server::principal_of`).
     pub(crate) fn owner(&self) -> crate::cellset::Owner<'_> {
         let principal =
-            (self.resolve)(&self.database).and_then(|db| crate::server::principal_of(&db, &self.identity.user));
+            (self.resolve)(&self.database).ok().and_then(|db| crate::server::principal_of(&db, &self.identity.user));
         crate::cellset::Owner { user: &self.identity.user, principal }
     }
 }

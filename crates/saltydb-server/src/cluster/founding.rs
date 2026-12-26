@@ -53,12 +53,24 @@ impl Cluster {
         registry.databases().filter(|db| !self.has_place(db.name())).try_for_each(|db| refuse_data(db))
     }
 
-    /// What this node waits for, where it is no node of a cluster yet.
+    /// What this node waits for, where it is no node of a cluster yet, or a
+    /// database of its is not founded.
     pub(crate) fn waiting(&self) -> String {
         let (me, founder) = (&self.config.node_id, &self.config.catalog_node);
         let why = self.waits.lock().clone();
         if !why.is_empty() {
             return why;
+        }
+        // (Told to be added, a node of a cluster would be emptied for nothing.)
+        if self.held() != NO_NUMBER {
+            return match self.membership.read().id_of(founder) {
+                Some(_) => format!(
+                    "the database is not founded yet: node {founder} (Cluster.CatalogNode) founds it once every node of the cluster runs and has it in its configuration, and its event log says which it waits for"
+                ),
+                None => format!(
+                    "the database is not founded yet, and node {founder} (Cluster.CatalogNode), which would, is none of the cluster's nodes: name one of them as the CatalogNode in every node's configuration and start the nodes again"
+                ),
+            };
         }
         format!(
             "node {me} has no number in the cluster yet. Node {founder} (Cluster.CatalogNode) gives it one as the cluster starts for the first time, once every node runs; a cluster that runs already, as it is added (AddNode; a node whose data folders were emptied is removed first, RemoveNode)"
@@ -70,9 +82,6 @@ impl Cluster {
     /// tries until they do.
     pub(super) fn found_or_wait(self: &Arc<Self>, registry: &Arc<Registry>) -> Result<()> {
         if !self.config.is_catalog() {
-            if registry.databases().any(|db| !self.has_place(db.name())) {
-                tracing::info!("{}", self.waiting());
-            }
             return Ok(());
         }
         let step = |cluster: &Arc<Cluster>, registry: &Registry| -> Result<bool> {
@@ -423,6 +432,7 @@ impl Cluster {
     /// password of the configuration.) A node that was that far serves what
     /// it has, though nobody else runs.
     pub(crate) fn closed(&self, db: &Database) -> Option<String> {
+        // (One that has a number and is not founded has yet to hear of it.)
         let place = self.places.lock().get(db.name()).map(|p| (p.caught_up, p.number));
         let number = match place {
             None if self.has_lost(db.name()) => return Some(self.lost(db.name())),

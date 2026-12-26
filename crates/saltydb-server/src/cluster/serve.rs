@@ -104,7 +104,14 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
         cluster.apply_membership(&m);
     }
     registry.databases().filter(|db| cluster.has_place(db.name())).try_for_each(|db| cluster.start_groups(db))?;
-    cluster.found_or_wait(registry)
+    cluster.found_or_wait(registry)?;
+    // (Said here: who asks for the database is not told.)
+    for db in registry.databases() {
+        if let Some(why) = cluster.closed(db) {
+            tracing::info!(database = db.name(), "the database is not served by this node yet: {why}");
+        }
+    }
+    Ok(())
 }
 
 /// Longest wait for a node to acknowledge a piece of a snapshot (the last
@@ -926,7 +933,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let others = Arc::new(crate::mdx::other_databases(
                 &db,
                 identity.clone(),
-                Arc::new(move |name: &str| weak.upgrade()?.get(name).cloned()),
+                Arc::new(move |name: &str| weak.upgrade().ok_or_else(|| io_err("the node stops"))?.served(name)),
             ));
             let result = match db.executor_for_cube(cube.name()) {
                 Some(ex) => {
