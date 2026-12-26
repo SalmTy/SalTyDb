@@ -320,3 +320,93 @@ fn an_impersonated_users_password_needs_their_current_one() {
     assert_eq!((s.sign_in("u1", "pw").status, s.sign_in("u1", "taken").status), (200, 401));
     as_u1(json!({ "FriendlyName": "Uno" })).ok();
 }
+
+// ----- security cubes, and what users and groups are called -----
+
+#[test]
+fn a_data_administrator_makes_no_security_cube() {
+    let s = with_data_admin();
+    s.user("both", &["DataAdmin", "SecurityAdmin"]);
+    let make = |who: &str, name: &str, dims: &[&str]| {
+        let binds: Vec<String> = dims.iter().map(|d| format!("Dimensions('{d}')")).collect();
+        let body = json!({ "Name": name, "Dimensions@odata.bind": binds });
+        (s.by(who, "POST", "Cubes", body.clone()), body)
+    };
+    let cubes: [(&str, &[&str]); 5] = [
+        ("}CubeSecurity", &["}Cubes", "}Groups"]),
+        ("}DimensionSecurity", &["}Dimensions", "}Groups"]),
+        ("}ElementSecurity_A", &["A", "}Groups"]),
+        ("} element security_M", &["M", "}Groups"]),
+        ("}CellSecurity_C", &["A", "M", "}Groups"]),
+    ];
+    for (name, dims) in cubes {
+        let (r, body) = make("da", name, dims);
+        r.refused(400, "63");
+        s.in_change_set("da", "POST", "Cubes", body).refused(400, "63");
+        assert_eq!(s.get(ADMIN, &at_cube(name)).status, 404, "{name}");
+    }
+    assert_eq!(s.cell_of("u1", "C", &[("A", "a"), ("M", "v")]), 10, "an empty one hides everything");
+    make("da", "Mine", &["A", "M"]).0.ok();
+    make("both", "}ElementSecurity_A", &["A", "}Groups"]).0.ok();
+    make(ADMIN, "}CellSecurity_C", &["A", "M", "}Groups"]).0.ok();
+}
+
+#[test]
+fn a_data_administrator_gives_no_user_and_no_group_an_attribute() {
+    let s = with_data_admin();
+    for (d, element) in [("}Clients", "u1"), ("}Groups", "G1")] {
+        s.attribute(d, "Known as", "Alias");
+        let list = format!("{}/ElementAttributes", hier(d));
+        let cube = format!("}}ElementAttributes_{d}");
+        let new = json!({ "Name": "Mine", "Type": "Alias" });
+        s.by("da", "POST", &list, new.clone()).refused(400, "63");
+        s.in_change_set("da", "POST", &list, new).refused(400, "63");
+        s.by("da", "DELETE", &format!("{list}('Known%20as')"), Value::Null).refused(400, "63");
+        assert_eq!(s.names(ADMIN, &list), ["Known as"], "{d}");
+        s.by("da", "PATCH", &at_cube(&cube), json!({ "Rules": "['Known as'] = S: 'boss2';" })).refused(400, "63");
+        // Its cells it reads, and writes by no road.
+        s.put(&cube, &[element, "Known as"], "name");
+        s.write("da", &cube, &[element, "Known as"], "mine").refused(400, "285");
+        let body = json!({ "Cells": [{ "Tuple": [element, "Known as"] }], "Value": "mine" });
+        s.in_change_set("da", "POST", &act(&at_cube(&cube), "Update"), body).refused(400, "285");
+        let q = format!("SELECT {{[{d}].[{d}].[{element}]}} ON 0 FROM [{cube}] WHERE ([{cube}].[{cube}].[Known as])");
+        assert_eq!(s.grid("da", &q), ["name"]);
+        let id = s.cellset("da", &q);
+        s.by("da", "PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": "mine" }]))
+            .refused(400, "188");
+        assert_eq!(s.grid(ADMIN, &q), ["name"]);
+        s.write(ADMIN, &cube, &[element, "Known as"], "mine").ok();
+        assert_eq!(s.grid(ADMIN, &q), ["mine"]);
+    }
+    // Any other dimension's are its own.
+    s.by("da", "POST", &format!("{}/ElementAttributes", hier("A")), json!({ "Name": "Label", "Type": "String" })).ok();
+    s.write("da", "}ElementAttributes_A", &["a", "Label"], "text").ok();
+}
+
+#[test]
+fn a_process_without_security_access_makes_no_security_cube_and_no_users_attribute() {
+    let s = with_data_admin();
+    s.user("da2", &["DataAdmin", "G1"]);
+    s.attribute("}Clients", "Known as", "Alias");
+    let run = |code: &str, access: bool| {
+        s.by(ADMIN, "DELETE", "Processes('Do')", Value::Null);
+        s.admin("POST", "Processes", json!({ "Name": "Do", "PrologProcedure": code, "HasSecurityAccess": access }));
+        s.rights("}ProcessSecurity", "G1", "Do:READ");
+        let r = s.by("da2", "POST", &act("Processes('Do')", "ExecuteWithReturn"), Value::Null);
+        r.ok().body["ProcessExecuteStatusCode"] == "CompletedSuccessfully"
+    };
+    let steps = [
+        "CubeCreate('}ElementSecurity_A', 'A', '}Groups');",
+        "AttrInsert('}Groups', '', 'Mine', 'S');",
+        "AttrPutS('mine', '}Clients', 'boss2', 'Known as');",
+        "CellPutS('mine two', '}ElementAttributes_}Clients', 'boss2', 'Known as');",
+        "AttrDelete('}Clients', 'Known as');",
+    ];
+    for step in steps {
+        assert!(!run(step, false), "{step}");
+    }
+    assert_eq!(s.names(ADMIN, &format!("{}/ElementAttributes", hier("}Clients"))), ["Known as"]);
+    for step in steps {
+        assert!(run(step, true), "{step}");
+    }
+}

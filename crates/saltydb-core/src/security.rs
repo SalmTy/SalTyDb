@@ -14,8 +14,9 @@
 //!   - while a security cube does not exist, the objects it would govern
 //!     are fully accessible; once it exists, objects without an entry for
 //!     any of the user's groups are `NONE`.
-//! * `DataAdmin` reads and writes every cube but the security cubes, every
-//!   element and every cell, whatever the security cubes say; `SecurityAdmin`
+//! * `DataAdmin` reads and writes every cube but the security cubes and
+//!   the attributes of users and groups (which it reads), every element
+//!   and every cell, whatever the security cubes say; `SecurityAdmin`
 //!   writes the security cubes, sees every element and lists every other
 //!   cube, whose values it is shown empty and read-only whatever its other
 //!   groups have on the cube, `DataAdmin` too (as on the reference server).
@@ -229,7 +230,8 @@ fn is_dimension_of_rights(dimension: &str) -> bool {
         .any(|d| crate::name::names_equal(d, dimension))
 }
 
-fn is_security_attribute_cube(cube: &str) -> bool {
+/// Whether a cube holds the attributes of the users or of the groups.
+pub fn is_security_attribute_cube(cube: &str) -> bool {
     crate::name::with_key(cube, |k| {
         crate::name::with_key(crate::cube::ATTRIBUTES_PREFIX, |p| k.strip_prefix(p)).is_some_and(is_security_dimension)
     })
@@ -298,24 +300,28 @@ pub fn touches_security(op: &crate::Op) -> bool {
 /// Whether a change of the model is a change of the users, the groups or
 /// the security cubes, which data administrators (who change the model) do
 /// not make: the elements and hierarchies of `}Clients` and `}Groups`, an
-/// element taken out of the dimensions of rights, and a security cube's rules, its clearing and its deletion. (Its cells are
-/// asked about as cells are; an attribute of a user, a name shown for one,
-/// is any attribute; a security cube made gives nobody a right.) Whoever
-/// manages security too (`manages_security`) may change the rules of a
-/// cube of rights, or delete it, but not of the two that say who is an
-/// administrator and who may sign in.
+/// element taken out of the dimensions of rights, a security cube made
+/// (until rights are written in it, it hides what it is for from
+/// everybody), its rules, its clearing and its deletion, and the attributes
+/// of `}Clients` and `}Groups`, by their definitions or by the rules of
+/// their cube. (Cells are asked about as cells are.) Whoever manages
+/// security too (`manages_security`) may make a security cube, change the
+/// rules of one or delete it, but not change those of the two that say who
+/// is an administrator and who may sign in, nor delete them; and defines
+/// attributes of users and groups.
 pub fn is_administrators_change(op: &crate::Op, manages_security: bool) -> bool {
     use crate::Op;
     match op {
         Op::SetRules { cube, .. } | Op::ClearCube { cube } | Op::DeleteCube { name: cube } => {
             let who = [CLIENT_GROUPS, CLIENT_PROPERTIES].iter().any(|c| crate::name::names_equal(c, cube));
-            is_security_cube(cube) && (who || !manages_security)
+            (is_security_cube(cube) && (who || !manages_security))
+                || (is_security_attribute_cube(cube) && !manages_security)
         }
         Op::AddAttribute { .. }
         | Op::PlaceAttribute { .. }
         | Op::DeleteAttribute { .. }
         | Op::SetAttribute { .. }
-        | Op::CreateCube { .. } => false,
+        | Op::CreateCube { .. } => touches_security(op) && !manages_security,
         Op::Addressed { op, .. } => is_administrators_change(op, manages_security),
         op => touches_security(op),
     }
@@ -860,6 +866,12 @@ impl Principal {
                 entry.unwrap_or(Level::None)
             };
             return (level, false);
+        }
+        // The attributes of the users and of the groups: read-only to
+        // `DataAdmin`, as who they are is not its to change, whatever an
+        // entry of another of its groups gives.
+        if self.data_admin && !security_admin && is_security_attribute_cube(cube) {
+            return (Level::Read, false);
         }
         match entry {
             // `SecurityAdmin`: listed and read with no values, whatever its

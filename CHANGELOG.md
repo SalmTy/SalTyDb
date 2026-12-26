@@ -45,6 +45,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rights: the `Cardinality` of a hierarchy and of a level, the list of levels (and `Levels.Count` and `Levels(n)` in queries) counted elements hidden from the user, and a member under several parents was listed once more for each hidden one. They count what the user may read; nothing of a hidden dimension.
 - Rights: a private or session subset, or a private view, that names an element hidden from its user is refused as one that names no element (`404`), when it is made and when it is changed. It was made without the element, which told a hidden element from none. One whose element was hidden since opens without it, as before.
 - Rights: a value written where the picklist is `dimension:` or `subset:` of a dimension hidden from the user was taken where the dimension has an element of the name and refused where it has none. Every value but an empty one is refused now.
+- Rights: a data administrator who is neither in `ADMIN` nor in `SecurityAdmin` makes no security cube (an empty one hides what it is for from everybody else), and neither defines, writes nor deletes attributes of `}Clients` and `}Groups`, nor sets rules of their cubes, whose cells it reads: `400`, code 63 (285 for a cell). The reference server lets it.
 
 ## 0.9.0-beta.27
 
