@@ -740,6 +740,9 @@ fn a_node_that_lost_a_database_changes_no_nodes_and_founds_it_no_more() {
     let a = start("a", &["P", "Q"]);
     wait_long("the others to lead", || led(&[&a, &b, &c], "P") && led(&[&a, &b, &c], "Q"), || said(&[&a, &b, &c]));
     refused(&a, "node a has lost the data folder of database 'Q'");
+    let m = cluster(&a).membership();
+    let e = cluster(&a).take_number("a", &["Q".into()], 1, &m, true).unwrap_err().to_string();
+    assert!(e.contains("has lost the data folder"), "{e}");
     stopped(c);
     let c = start("c", &["P"]);
     wait_long("a leader of P", || led(&[&a, &b, &c], "P"), || said(&[&a, &b, &c]));
@@ -850,4 +853,21 @@ fn a_node_that_left_is_not_let_in_by_one_started_again() {
     assert_eq!((numbering(&b).len(), number(&b)), (2, 2));
     assert!(!cluster(&b).counted("c") && cluster(&b).node_name(3).is_none(), "{:?}", cluster(&b).leaving());
     stopped(b);
+}
+
+/// A node that is to be added and whose own list lacks the node the request
+/// was sent to refuses that one: the answer says so, and which node to ask.
+/// (It was 500, "peer authentication failed", of no node.)
+#[test]
+fn a_node_that_does_not_name_the_one_asked_is_said_to() {
+    let (nodes, running) = founded(&["a", "b", "c", "d"], &["a", "b", "c"]);
+    let d = nodes.start("d", &["a", "b", "d"]);
+    let e = cluster(&running[2]).add_node("d", &address(&nodes, "d")).expect_err("added by a stranger");
+    let says = format!("node d ({}) refused node c", address(&nodes, "d"));
+    assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    let e = e.to_string();
+    assert!(e.contains(&says) && e.contains("Cluster.Nodes") && e.contains("a node that is in its list"), "{e}");
+    add(&nodes, &running[1], "d");
+    wait_cell(&[&d], "K0", 7.0);
+    running.into_iter().chain([d]).for_each(stopped);
 }

@@ -225,7 +225,7 @@ fn a_member_placed_here_again_that_reads_of_its_removal_is_not_shut_down() {
     use openraft::EntryPayload;
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
-    let mine = cluster.config().local_shards()[0];
+    let mine = cluster.membership().shards_of(cluster.me())[0];
     let says = Arc::new(Mutex::new(Vec::<NodeId>::new()));
     let told = says.clone();
     let answering = node_b_answering(move |asked| match asked {

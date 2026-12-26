@@ -237,9 +237,14 @@ impl Cluster {
 
     /// What the node at an address says of its number.
     fn number_at(&self, node: &MemberNode) -> Result<NumberTold> {
-        match self.ask_unnumbered(node, &Msg::Number)? {
-            Msg::NumberIs(told) => Ok(told),
-            other => Err(io_err(format!("unexpected reply {}", other.kind()))),
+        match self.ask_unnumbered(node, &Msg::Number) {
+            Ok(Msg::NumberIs(told)) => Ok(told),
+            // (A node that is new knows those of its own list only.)
+            Err(Error::Config(why)) => Err(Error::invalid(format!(
+                "{why}. Send the request to a node that is in its list, or name this one there and start it again"
+            ))),
+            Err(e) => Err(e),
+            Ok(other) => Err(io_err(format!("unexpected reply {}", other.kind()))),
         }
     }
 

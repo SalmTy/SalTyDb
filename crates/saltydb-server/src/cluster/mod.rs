@@ -1035,6 +1035,10 @@ impl Cluster {
                 peer.wire.forget();
                 Err(io_err(format!("node {} ({address}): {}", peer.name, text_of(&e))))
             }
+            Err(Introduced::Refused(Error::Config(e))) => Err(Error::Config(format!(
+                "node {} ({address}) refused node {}: {e}. Its Cluster.Nodes does not name that node, or its Cluster.Secret or the certificate is another",
+                peer.name, self.config.node_id
+            ))),
             Err(Introduced::Refused(e)) => Err(e),
         }
     }
