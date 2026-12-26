@@ -1648,12 +1648,26 @@ fn installed_at(dir: &Path, index: u64) -> std::io::Result<Option<LogId>> {
 }
 
 /// The current snapshot's metadata, image file and directory of parts.
+///
+/// Read again where the image named is not there: another snapshot is being
+/// made the current one, and the image of the one before went between the
+/// two looks. (Told that there was none, though the log was purged up to it,
+/// the consensus of a leader about to send it to a member stopped for good:
+/// the group had a voter less until the server was started again.)
 fn current_snapshot(dir: &Path) -> std::io::Result<Option<(SnapshotMeta, PathBuf, PathBuf)>> {
-    let Some((meta, name, parts)) = read_kept::<(SnapshotMeta, String, String)>(&dir.join(SNAPSHOT_META))? else {
-        return Ok(None);
-    };
-    let path = dir.join(name);
-    Ok(path.exists().then_some((meta, path, dir.join(parts))))
+    for _ in 0..20 {
+        let Some((meta, name, parts)) = read_kept::<(SnapshotMeta, String, String)>(&dir.join(SNAPSHOT_META))? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        tests::AS_SNAPSHOT_IS_READ.with(|h| h.borrow_mut().take()).into_iter().for_each(|f| f());
+        let path = dir.join(name);
+        if path.exists() {
+            return Ok(Some((meta, path, dir.join(parts))));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(None)
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
@@ -1796,9 +1810,16 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
-        let Some((meta, path, parts)) = current_snapshot(&self.log.dir)? else { return Ok(None) };
-        let data = SnapshotData::open(&path, &parts)?;
-        Ok(Some(Snapshot { meta, snapshot: data }))
+        // (Again where another was made current as this one was opened.)
+        let mut tries = 0;
+        loop {
+            let Some((meta, path, parts)) = current_snapshot(&self.log.dir)? else { return Ok(None) };
+            match SnapshotData::open(&path, &parts) {
+                Ok(data) => return Ok(Some(Snapshot { meta, snapshot: data })),
+                Err(_) if tries < 3 && !path.exists() => tries += 1,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -2302,6 +2323,33 @@ mod tests {
         // And so does one of the same entry (the first there is, too).
         let (meta, _, _) = save_built_snapshot(dir.path(), at(20), &image("building", "again"), &parts("d")).unwrap();
         assert_eq!(meta.last_log_id.map(|l| l.index), Some(20));
+    }
+
+    thread_local! {
+        /// Run once as the current snapshot is read, between its metadata
+        /// and its image.
+        pub(super) static AS_SNAPSHOT_IS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A snapshot replaced by a later one while it is read is the later one,
+    /// not none: the consensus of a leader that is told there is none stops.
+    #[test]
+    fn a_snapshot_replaced_as_it_is_read_is_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |dir: &Path, index: u64| {
+            let last_log_id = Some(LogId::new(leader(2, 1), index));
+            let (image, parts) = (dir.join("building"), dir.join(format!("{PARTS_PREFIX}{index}")));
+            std::fs::write(&image, index.to_string()).unwrap();
+            std::fs::create_dir_all(&parts).unwrap();
+            let meta = SnapshotMeta { last_log_id, last_membership: StoredMembership::default() };
+            save_snapshot(dir, &meta, &image, &parts).unwrap();
+        };
+        save(dir.path(), 24);
+        let folder = dir.path().to_path_buf();
+        AS_SNAPSHOT_IS_READ.with(|h| *h.borrow_mut() = Some(Box::new(move || save(&folder, 29))));
+        let (meta, path, _) = current_snapshot(dir.path()).unwrap().expect("the snapshot of entry 29");
+        assert_eq!(meta.last_log_id.map(|l| l.index), Some(29));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "29");
     }
 
     /// A vote or a purged index that is kept and cannot be read stops the
