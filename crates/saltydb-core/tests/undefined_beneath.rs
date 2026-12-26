@@ -729,6 +729,34 @@ fn a_long_row_of_operators_beneath_a_total() {
     assert_eq!(asked.join().unwrap(), [NONE, NONE, READ]);
 }
 
+/// The cells of an attribute cube are text to its rules, those of a numeric
+/// attribute too: what they give is followed as any other cell is.
+#[test]
+fn a_numeric_attribute_given_by_a_rule_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    let (name, kind) = ("Score".to_string(), saltydb_core::dimension::AttributeKind::Numeric);
+    db.execute(vec![Op::AddAttribute { dimension: "Berth".into(), name, kind }]).unwrap();
+    const SCORES: &str = "}ElementAttributes_Berth";
+    rules(&db, "Log", LOG);
+    rules(&db, SCORES, "['Score'] = S: IF(DB('Log', !Berth, 'loop') > 0, '9', '5');");
+    let by_name = "ATTRN('Berth', !Berth, 'Score')";
+    let by_cell = "DB('}ElementAttributes_Berth', !Berth, 'Score')";
+    for score in [by_name, by_cell] {
+        rules(&db, "Mid", &format!("['sum'] = N: IF({score} > 6, 1, 2);"));
+        // (5 a berth: 2 each.)
+        assert_eq!(number(&db, "Mid", &["North", "sum"]), 4.0, "{score}");
+        told_apart(&db, "DB('Mid', 'b1', 'sum')", "DB('Mid', 'b2', 'sum')");
+        told_apart(&db, "DB('Mid', 'North', 'sum')", "DB('Mid', 'South', 'sum')");
+        told_apart(&db, "DB('Mid', 'All', 'sum')", "DB('Mid', 'b3', 'sum')");
+    }
+    // Round in a circle through the attribute itself.
+    rules(&db, "Mid", "['b1', 'ring'] = N: ATTRN('Berth', 'b1', 'Score') + 1; ['sum'] = N: IF(['ring'] > 0, 1, 2);");
+    rules(&db, SCORES, "['Score'] = S: IF(DB('Mid', !Berth, 'ring') > 0, '9', '5');");
+    told_apart(&db, "DB('Mid', 'b1', 'sum')", "DB('Mid', 'b2', 'sum')");
+    told_apart(&db, "DB('Mid', 'North', 'sum')", "DB('Mid', 'South', 'sum')");
+}
+
 /// Cube Zones of Zone x Item: North, South and b4 (a leaf of Berth) are
 /// leaves under Coast, South under Shore too.
 fn zones(db: &Db) {

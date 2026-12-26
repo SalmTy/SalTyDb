@@ -299,7 +299,8 @@ fn alive(d: &Dimension) -> impl Iterator<Item = ElementId> + '_ {
 
 /// Whether a cell at these elements, or a leaf under it, can be one the
 /// statement gives.
-fn lands(els: &[Els], dims: &[Arc<Dimension>], t: &CStmt, figure: bool) -> bool {
+fn lands(els: &[Els], there: &Here<'_>, t: &CStmt, figure: bool) -> bool {
+    let dims = &there.dims;
     let itself = || {
         t.area.iter().all(|(p, ids)| match &els[*p] {
             Els::All => true,
@@ -329,8 +330,11 @@ fn lands(els: &[Els], dims: &[Arc<Dimension>], t: &CStmt, figure: bool) -> bool 
             Els::Some(set) => set.iter().any(|e| !d.element_type(*e).is_leaf()),
         });
     let last = || els.last().zip(dims.last());
-    let of_text = |e: &ElementId, d: &Dimension| d.element_type(*e) == ElementType::String;
-    let numbers = last().is_none_or(|(at, d)| !matches!(at, Els::Some(set) if set.iter().all(|e| of_text(e, d))));
+    // (The cells of an attribute cube are all text to its rules: `kind_of`.)
+    let texts = there.is_attributes();
+    let of_text = |e: &ElementId, d: &Dimension| texts || d.element_type(*e) == ElementType::String;
+    let numbers =
+        !texts && last().is_none_or(|(at, d)| !matches!(at, Els::Some(set) if set.iter().all(|e| of_text(e, d))));
     match t.qualifier {
         Qualifier::Leaf => numbers && beneath(),
         Qualifier::Consolidated => numbers && consolidated && itself(),
@@ -339,7 +343,7 @@ fn lands(els: &[Els], dims: &[Arc<Dimension>], t: &CStmt, figure: bool) -> bool 
             !figure
                 && last().is_none_or(|(at, d)| match at {
                     Els::All => true,
-                    Els::Leaves => false,
+                    Els::Leaves => texts,
                     Els::Some(set) => set.iter().any(|e| of_text(e, d)),
                 })
                 && itself()
@@ -489,7 +493,7 @@ fn work_out(model: &Model, here: &[Here<'_>]) -> Doubts {
                         Some(to) => {
                             let leaf = s.qualifier == Qualifier::Leaf;
                             let (els, target) = (elements_of(model, here, own, s, &r, to, leaf), &here[to]);
-                            let lands = |t: &CStmt| lands(&els, &target.dims, t, r.figure);
+                            let lands = |t: &CStmt| lands(&els, target, t, r.figure);
                             let hit = target.statements().iter().enumerate().filter(|(_, t)| lands(t));
                             hit.map(|(i, _)| starts[to] + i).collect()
                         }
