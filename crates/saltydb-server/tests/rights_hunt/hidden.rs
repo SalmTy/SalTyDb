@@ -565,6 +565,24 @@ fn a_view_and_a_subset_tell_no_name_of_a_hidden_dimension() {
     assert_eq!(answers("first"), none);
 }
 
+/// As the documentation says of them (security.md, object security).
+#[test]
+fn positions_are_among_all_elements() {
+    let s = started();
+    s.elements("A", "G1", "Tot:READ b:READ c:READ a:NONE");
+    let places = |who: &str, of: &str, place: &str| {
+        let r = s.get(who, &format!("{}/{of}?$select=Name,{place}", hier("A")));
+        let one = |e: &Value| (e["Name"].as_str().unwrap().to_string(), e[place].as_u64().unwrap());
+        r.ok().body["value"].as_array().unwrap().iter().map(one).collect::<Vec<_>>()
+    };
+    for (of, place) in [("Elements", "Index"), ("Members", "Ordinal")] {
+        let mut all = places(ADMIN, of, place);
+        all.retain(|(name, _)| name != "a");
+        assert_eq!(all.len(), 3);
+        assert_eq!(places("u1", of, place), all, "{of}");
+    }
+}
+
 // ----- picklists -----
 
 #[test]

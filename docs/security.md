@@ -489,6 +489,12 @@ Effect of the rights (checked against the reference server):
 | Model change without `ADMIN` / `DataAdmin` | `400`, code `63` |
 | User or group management without `ADMIN` / `SecurityAdmin` | `400`, code `63` |
 
+**Positions tell that something is hidden.** An element's `Index` and a member's `Ordinal` are its
+place among all the elements of the dimension, hidden ones too, as on the reference server: a user
+shown 1, 3 and 4 learns that there is a second they may not read, and so how many are hidden before
+the last one shown; never a name, a value or an attribute of one. Where even that may not be known,
+have the hidden elements come last in the dimension, or keep them in a dimension of their own.
+
 MDX applies element security after every set is built, so `Members`, `TM1SUBSETALL`, filters and
 the axes of a cellset only show readable elements. In a cluster, pushed-down MDX carries the
 caller's identity and is filtered the same way on the node that runs it.
