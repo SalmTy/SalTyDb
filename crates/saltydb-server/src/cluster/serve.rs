@@ -662,9 +662,10 @@ impl Cluster {
         if to == NO_NUMBER || to == held {
             return None;
         }
-        Some(match to.cluster == held.cluster {
-            true => format!("node {me} is number {} of its cluster, not number {}", held.number, to.number),
-            false => format!("node {me} is of another cluster than the one asked for"),
+        Some(match held {
+            NO_NUMBER => format!("node {me} has no number in a cluster, and is not number {}", to.number),
+            _ if to.cluster != held.cluster => format!("node {me} is of another cluster than the one asked for"),
+            _ => format!("node {me} is number {} of its cluster, not number {}", held.number, to.number),
         })
     }
 

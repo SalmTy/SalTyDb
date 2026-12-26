@@ -111,6 +111,21 @@ fn a_node_that_started_meanwhile_learns_who_is_on_its_way_out() {
     assert_eq!(started.node_name(6).as_deref(), Some("d"));
 }
 
+/// A node that takes connections and does not answer is named where a request
+/// fails for it. (An `AddNode` that failed said "the node", and not which.)
+#[test]
+fn a_node_that_does_not_answer_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
+    // (Connections are taken by the system and never by a program.)
+    let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = frozen.local_addr().unwrap().to_string();
+    with_b_at(&cluster, &address);
+    let e = cluster.call(2, &Msg::Clock, true, Wait::For(CLOCK_ASK)).unwrap_err().to_string();
+    assert!(e.contains(&format!("node b ({address}): the node accepted the connection")), "{e}");
+    drop(registry);
+}
+
 /// The shards a node's databases have are those of the cluster's membership,
 /// however many its own configuration says: new cubes are placed on them
 /// only. (A node added whose list was longer than the cluster's placed cubes,

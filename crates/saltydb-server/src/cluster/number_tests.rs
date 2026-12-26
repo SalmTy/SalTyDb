@@ -284,6 +284,10 @@ fn a_request_for_another_number_is_not_done() {
         let e = cluster.is_for_us(&Caller { node: "b".into(), to }, &Msg::Clock).unwrap_err().to_string();
         assert!(e.contains(why) && e.contains("nothing was done with the request"), "{e}");
     }
+    *cluster.held.write() = NO_NUMBER;
+    let e = refusal(&mut right, &Msg::Clock);
+    assert!(e.contains("node a has no number in a cluster, and is not number 1"), "{e}");
+    *cluster.held.write() = NODE_A;
     // The node gets another number: the connection of before is for the old.
     cluster.held.write().number = 7;
     let e = refusal(&mut right, &Msg::Clock);

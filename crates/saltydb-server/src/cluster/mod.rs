@@ -1029,7 +1029,7 @@ impl Cluster {
             Err(Introduced::Silent(e)) => {
                 peer.mark_down();
                 peer.wire.forget();
-                Err(e)
+                Err(io_err(format!("node {} ({address}): {}", peer.name, text_of(&e))))
             }
             Err(Introduced::Refused(e)) => Err(e),
         }
