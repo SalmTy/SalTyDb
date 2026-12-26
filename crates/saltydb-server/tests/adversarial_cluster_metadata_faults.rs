@@ -5229,6 +5229,44 @@ fn a_hierarchy_destroyed_and_made_again_with_other_members() {
     fleet.agree(&["K0"]);
 }
 
+/// A request refused for what a node's catalog holds, where that stays
+/// behind the others' for longer than the node waits for it, is answered 503:
+/// the node knows by then that what it holds is of the past. (It answered
+/// 409, a view of that name being there, which had been deleted: seen in the
+/// test below where the catalog's leader changed meanwhile.) Sent again once
+/// the catalog has come, it is done.
+#[test]
+fn a_request_through_a_node_that_stays_behind_is_answered_503() {
+    let fleet = Fleet::new(3, 3);
+    fleet.model(3, 1, 4);
+    let cat = fleet.leader(None);
+    let (lag, third) = (fleet.others(cat)[0], fleet.others(cat)[1]);
+    let (a, l) = (fleet.n(cat), fleet.n(lag));
+    let view = json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Look", "MDX": q("K0", "R0", "Sales") });
+    soon(&a, "POST", "/Cubes('K0')/Views", view.clone());
+    fleet.settle();
+    // (No other leader comes to bring it up to date.)
+    let hold = |held| {
+        [lag, third].iter().for_each(|n| {
+            fleet.n(*n).registry.cluster().unwrap().hold("SalTyDB", None, held).unwrap();
+        })
+    };
+    hold(true);
+    fleet.net.stall[cat][lag].store(true, Ordering::SeqCst);
+    soon_delete(&a, "/Cubes('K0')/Views('Look')");
+    let (s, v) = l.call("POST", "/Cubes('K0')/Views", Some(view.clone()));
+    let (made, w) = l.call("GET", "/Cubes('K0')/Views('Look')", None);
+    fleet.net.stall[cat][lag].store(false, Ordering::SeqCst);
+    hold(false);
+    assert_eq!(s, 503, "{v}");
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(said.contains("Nothing was done") && said.contains("this node's catalog did not reach"), "{said}");
+    assert_eq!(made, 200, "the node held the deletion already: {w}");
+    fleet.settle();
+    soon(&l, "POST", "/Cubes('K0')/Views", view);
+    fleet.agree(&["K0"]);
+}
+
 /// Regression: a request naming what a node's catalog does not hold yet
 /// (an element made a moment before through the leader of the catalog), or
 /// naming as new what it still holds (a view, a process deleted so), while
@@ -5261,7 +5299,15 @@ fn a_request_through_a_node_held_behind_is_answered_once_its_catalog_caught_up()
                 std::thread::sleep(Duration::from_millis(150));
                 fleet.net.stall[cat][lag].store(false, Ordering::SeqCst);
             });
-            l.call(method, path, Some(body))
+            // (503: its catalog came no further in the time it waits, as
+            // where the catalog's leader changes meanwhile; nothing was done.)
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let (s, v) = l.call(method, path, Some(body.clone()));
+                if s != 503 || Instant::now() > until {
+                    break (s, v);
+                }
+            }
         });
         assert!((200..300).contains(&s), "{method} {path} through {} held behind: {s} {v}", IDS[lag]);
         fleet.settle();

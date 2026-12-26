@@ -1810,8 +1810,9 @@ impl Cluster {
     /// moment at most): a node that does not know what a request names may
     /// be the moment behind that the change takes to reach it. Where no
     /// leader is known, or it cannot be asked (a node just started), as far
-    /// as any of the other nodes.
-    pub fn catch_up_catalog(&self, db: &Database) {
+    /// as any of the other nodes. An error where it did not get there in
+    /// time: what this node holds is known to be of the past.
+    pub fn catch_up_catalog(&self, db: &Database) -> Result<()> {
         let ask = |id: NodeId| -> Option<u64> {
             let msg = Msg::CatalogPosition { db: db.name().to_string() };
             match self.call(id, &msg, true, Wait::For(CATALOG_ASK)) {
@@ -1823,11 +1824,11 @@ impl Cluster {
         if leader == Some(self.me()) {
             // (The leader itself may be behind: another node applied what
             // this one committed before this one did.)
-            let _ = db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK);
+            db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK)
         } else {
             let others = || self.members(None).into_iter().filter(|id| *id != self.me() && Some(*id) != leader);
             let furthest = leader.and_then(ask).or_else(|| others().filter_map(ask).max());
-            let _ = db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK);
+            db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK)
         }
     }
 
@@ -2058,7 +2059,7 @@ impl Remote for Cluster {
 
     fn follow_catalog(&self, database: &str) {
         if let Ok(db) = self.database(database) {
-            self.catch_up_catalog(&db);
+            let _ = self.catch_up_catalog(&db);
         }
     }
 

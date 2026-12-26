@@ -259,7 +259,7 @@ fn the_catalogs_leader_catches_up_with_what_it_committed() {
         wait_for(|| raft.metrics().borrow_watched().local_committed.is_some_and(|at| at.index >= next));
         behind += u32::from(db.visible_catalog() < next);
         assert_eq!(cluster.catalog_reached(&db), next);
-        cluster.catch_up_catalog(&db);
+        cluster.catch_up_catalog(&db).unwrap();
         assert_eq!(db.visible_catalog(), next);
         assert!(db.model().dimension(&name).is_ok());
     }

@@ -130,7 +130,9 @@ missed, the cells it holds are those of the shard the cube left. Such a cube sta
 the node has applied of the copy (in the staging cube, if the node has it), and as the node
 applies the shard's log from where it was, the copy's records are written to the cube, and
 what the log holds for the cube itself up to the copy's end (an earlier stay of the cube on
-that shard) is left out.
+that shard) is left out. A snapshot of that shard is read the same way: one taken before the
+switch has the copy under the staging cube's name, and the moved cube takes it, whether or not
+this node still has the staging cube; cells of an earlier stay are left out.
 
 A write that was waiting on the old shard's leader when the cube moved, or that is applied
 after the cube left, is refused as moved and sent again where the cube is (for up to five
@@ -563,7 +565,11 @@ node left on another release stays out of the cluster until it runs the same one
   leave it out (members that still count it, the joint ones on the way, keep it running: its
   vote may be needed; so do members from before those the node itself knows, told by a node
   that is behind). A member its group's leader writes to is never shut down: a node a shard is
-  placed on again reads that it gave the shard up in the logs it is brought up to date with. A shard placed back on a node
+  placed on again reads that it gave the shard up in the logs it is brought up to date with.
+  From the moment the catalog places the shard elsewhere, a member that hears from a leader calls
+  no elections until it is shut down, or until nobody says that it is left out and it has no
+  leader: a vote for itself in a later term, saved in that time, deposed the group's leader once
+  the shard was placed back on the node. A shard placed back on a node
   whose member is still being shut down is started there once that member has applied what it had
   begun. A removed node's member of the catalog's group is shut down the same
   way once the catalog's members leave the node out (its process is meant to stop; left

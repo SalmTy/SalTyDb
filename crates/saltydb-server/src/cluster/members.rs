@@ -318,7 +318,7 @@ impl Cluster {
             if let Some(why) = self.closed(db) {
                 return Err(io_err(format!("the cluster's nodes are not changed through this node: {why}")));
             }
-            self.catch_up_catalog(db);
+            let _ = self.catch_up_catalog(db);
         }
         let (m, me) = (newest(databases).unwrap_or_else(|| self.membership()), &self.config.node_id);
         if m.node(self.me()).is_none_or(|n| n.name != *me) {
