@@ -302,10 +302,12 @@ fn takes_its_number_and_dies(nodes: &Nodes, me: &str, list: &[&str]) {
                 let _ = write_msg(
                     &mut s,
                     &Msg::NumberIs(NumberTold {
+                        node: "x".into(),
                         held: NO_NUMBER,
                         used: None,
                         without: Vec::new(),
                         founded: Vec::new(),
+                        given: Vec::new(),
                     }),
                 );
             }

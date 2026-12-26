@@ -19,6 +19,8 @@ pub(super) const NO_NUMBER: Numbered = Numbered { cluster: 0, number: 0 };
 /// What a node says of its number (see `Msg::Number`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct NumberTold {
+    /// The node's name.
+    pub(super) node: String,
     /// The number it has (`NO_NUMBER`: none).
     pub(super) held: Numbered,
     /// That number, where it is the node's for good (see `Place::used`).
@@ -27,6 +29,9 @@ pub(super) struct NumberTold {
     pub(super) without: Vec<String>,
     /// Those the cluster is founded in there.
     pub(super) founded: Vec<String>,
+    /// Those that have the number, and no group ran in yet: the first message
+    /// for it starts them.
+    pub(super) given: Vec<String>,
 }
 
 /// The file of a database's folder `raft` that says which node it is of.

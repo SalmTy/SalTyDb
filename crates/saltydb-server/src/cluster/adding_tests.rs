@@ -1,7 +1,7 @@
 //! Nodes added and removed while the cluster runs: which number each gets, and what comes of a change that another one, or a stop, came between.
 
 use super::founding_tests::*;
-use super::members::{raised, with_node, without_node};
+use super::members::{raised, with_node, without_node, Says};
 use super::number_tests::{started, stopped};
 use super::*;
 
@@ -756,6 +756,133 @@ fn a_node_that_lost_a_database_changes_no_nodes_and_founds_it_no_more() {
     assert!(!cluster(&a).has_place("Q") && !groups_in(&nodes.folder("a", "Q")), "founded a second time");
     assert!(closed(&a, "Q").unwrap().contains("has lost the data folder"));
     [a, b, c].into_iter().for_each(stopped);
+}
+
+/// Where one node lost the folder of a database, or all of its folders, or
+/// runs without the database, no other node is removed, through whichever node
+/// it is asked for: the database would go on with two members of which one
+/// answers no more. Nothing is recorded, the answer names the node and the
+/// database, and the database goes on. That node itself is removed and added
+/// again, one that is only down too. (The change was recorded, and then at the
+/// head of the log of the database's first shard, on both nodes that had it:
+/// that shard took no write any more, for good, nor any other change.)
+#[test]
+fn no_node_is_removed_while_another_one_lacks_a_database() {
+    let mut nodes = Nodes::new(&["a", "b", "c"], 3);
+    nodes.ports.insert("x", nodes.ports["a"]);
+    let list = ["a", "b", "c"];
+    let start = |me: &str, databases: &[&str]| started(&nodes.listing(me, &list, "a", databases));
+    let mut a = start("a", &["P", "Q"]);
+    let (b, c) = (start("b", &["P", "Q"]), start("c", &["P", "Q"]));
+    let wait = |all: &[&Node]| {
+        for db in ["P", "Q"] {
+            wait_long("a leader of every group", || led(all, db), || said(all));
+        }
+    };
+    wait(&[&a, &b, &c]);
+    for db in ["P", "Q"] {
+        model(&b, db, 3);
+    }
+    let counters = || {
+        let of = |n: &Node| ["P", "Q"].map(|db| n.get(db).unwrap().model().cluster.as_ref().map(|m| m.next));
+        [&b, &c].map(of)
+    };
+    let mut value = 20.0;
+    for (lost, says) in [
+        (vec!["Q"], "node a has lost the data folder of database 'Q'"),
+        (vec!["P", "Q"], "node a runs without the data folders it is number"),
+        (vec![], "node a runs without database 'Q'"),
+    ] {
+        stopped(a);
+        for db in &lost {
+            std::fs::remove_dir_all(nodes.folder("a", db)).unwrap();
+        }
+        a = start("a", if lost.is_empty() { &["P"] } else { &["P", "Q"] });
+        wait(&[&a, &b, &c]);
+        let before = counters();
+        for (through, other) in [(&b, "c"), (&c, "b"), (&b, "b")] {
+            let e = cluster(through).remove_node(other).expect_err("a database left with one node of two");
+            assert!(is_transport(&e), "{e:?}");
+            let e = e.to_string();
+            assert!(e.contains(says) && e.contains("RemoveNode") && e.contains("/catalog could not go on"), "{e}");
+        }
+        assert_eq!(counters(), before, "something was recorded");
+        for db in ["P", "Q"] {
+            value += 1.0;
+            (0..3).for_each(|k| write(&b, db, &format!("K{k}"), value));
+        }
+        if lost.is_empty() {
+            // (Put back, it has the folder still.)
+            stopped(a);
+            a = start("a", &["P", "Q"]);
+        } else {
+            remove(&c, "a");
+            let left = cluster(&b).membership();
+            assert!(left.id_of("a").is_none() && left.nodes.len() == 2);
+            for db in ["P", "Q"] {
+                write(&c, db, "K0", value);
+            }
+            stopped(a);
+            for db in ["P", "Q"] {
+                let _ = std::fs::remove_dir_all(nodes.folder("a", db));
+            }
+            a = start("a", &["P", "Q"]);
+            add(&nodes, &b, "a");
+        }
+        let has = || {
+            let cells = (0..3).map(|k| own_cell(&a, "Q", &format!("K{k}")));
+            cells.into_iter().all(|v| v == Some(CellValue::Number(value)))
+        };
+        wait_long("the cells on node a", has, || said(&[&a, &b, &c]));
+    }
+    // Node a is down, and nothing more: a new node that runs at its address
+    // is not taken for it.
+    stopped(a);
+    let x = started(&nodes.listing("x", &["b", "c", "x"], "b", &["P", "Q"]));
+    let says = cluster(&b).ask_members(&cluster(&b).membership());
+    let of = |me: &str| says.iter().find(|(n, _)| n.name == me).map(|(_, says)| says);
+    assert!(matches!((of("a"), of("c")), (Some(Says::Nothing), Some(Says::Has(_)))));
+    stopped(x);
+    wait_long("the others to lead", || led(&[&b, &c], "P") && led(&[&b, &c], "Q"), || said(&[&b, &c]));
+    remove(&b, "a");
+    write(&c, "Q", "K0", 1.0);
+    [b, c].into_iter().for_each(stopped);
+}
+
+/// A node is added while another one lacks a database, as three of four have
+/// it; and not where a copy of each shard is on two nodes, as a shard would
+/// have one of two that has it.
+#[test]
+fn a_node_is_added_beside_one_that_lacks_a_database_where_a_majority_has_it() {
+    for (replicas, added) in [(3, true), (2, false)] {
+        let nodes = Nodes::new(&["a", "b", "c", "d"], replicas);
+        let start = |me: &str, list: &[&str]| started(&nodes.listing(me, list, "a", &["P", "Q"]));
+        let list = ["a", "b", "c"];
+        let a = start("a", &list);
+        let (b, c) = (start("b", &list), start("c", &list));
+        for db in ["P", "Q"] {
+            wait_long("a leader of every group", || led(&[&a, &b, &c], db), || said(&[&a, &b, &c]));
+        }
+        model(&b, "Q", 3);
+        stopped(a);
+        std::fs::remove_dir_all(nodes.folder("a", "Q")).unwrap();
+        let a = start("a", &list);
+        let d = start("d", &["a", "b", "c", "d"]);
+        wait_long("a leader of P", || led(&[&a, &b, &c], "P"), || said(&[&a, &b, &c]));
+        if added {
+            add(&nodes, &b, "d");
+            wait_long("the model on node d", || closed(&d, "Q").is_none(), || said(&[&b, &c, &d]));
+            // (Four nodes: node a goes, and nothing is short of a majority.)
+            remove(&d, "a");
+            (0..3).for_each(|k| write(&d, "Q", &format!("K{k}"), 8.0));
+        } else {
+            let (before, at) = (next(&b), address(&nodes, "d"));
+            let e = cluster(&b).add_node("d", &at).expect_err("a shard with one copy of two").to_string();
+            assert!(e.contains("node a has lost the data folder of database 'Q'") && e.contains("Q/shard"), "{e}");
+            assert_eq!((next(&b), number(&d)), (before, 0));
+        }
+        [a, b, c, d].into_iter().for_each(stopped);
+    }
 }
 
 /// A database that is taken out of the configuration, and put back with an
