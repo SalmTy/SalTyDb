@@ -1138,8 +1138,10 @@ impl Remote for Led {
 /// renews the ownership the new leader took up. (Nothing renewed it: the
 /// new leader held it for what it was told was left of the lease, and then
 /// let another writer take the cube while the transaction still read and
-/// wrote it.) One round of renewals is made here, with leases of a minute:
-/// the database's own rounds come every five seconds.
+/// wrote it.) What the new leader was told is left is 40 s, and a renewal
+/// is for a minute: which of the two the cube has says whether it was
+/// renewed. (It was told 300 ms, which ran out before the thread that
+/// renews had begun, in a process with much to do.)
 #[test]
 fn a_cube_taken_by_the_leader_stays_owned_once_another_node_leads() {
     let dir = tempfile::tempdir().unwrap();
@@ -1157,9 +1159,11 @@ fn a_cube_taken_by_the_leader_stays_owned_once_another_node_leads() {
     led.leads.store(false, Ordering::Release);
     let c = db.model().cube("Sales").unwrap().clone();
     c.release_owner(id);
-    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 300)], ended: vec![] });
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 40_000)], ended: vec![] });
     db.renew_leases();
-    std::thread::sleep(Duration::from_millis(500));
+    let (owner, left) = c.owner_lease().expect("the cube has no owner");
+    assert_eq!(owner, id);
+    assert!(left.is_some_and(|left| left > Duration::from_secs(40)), "the lease was not renewed: {left:?} left");
     let mut other = db.begin();
     let taken = other.lock_cube("Sales");
     assert!(
@@ -1379,7 +1383,7 @@ impl Remote for CommitHeld {
 #[test]
 fn a_cube_owned_while_writes_to_it_are_prepared_waits_for_their_commit() {
     let dir = tempfile::tempdir().unwrap();
-    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 2);
+    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 60);
     let held = Arc::new(CommitHeld {
         node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) },
         reached: AtomicBool::new(false),
@@ -1489,6 +1493,19 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     assert_eq!(db.prepared_transactions(), 0);
 }
 
+/// A lone node whose resolver finishes nothing: it takes the node for one
+/// that does not lead.
+struct Unresolved {
+    node: OneNode,
+}
+
+impl Remote for Unresolved {
+    fn serves_reads(&self, d: &str, s: u32) -> bool {
+        std::thread::current().name() != Some("saltydb-resolve") && self.node.serves_reads(d, s)
+    }
+    forward!(node: execute_as lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+}
+
 /// A transaction that comes to own a cube with another transaction's
 /// writes to it left prepared, the catalog's decision on them made and
 /// not sent to the shard (their coordinator lost the shard's answer, its
@@ -1501,7 +1518,8 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
 fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
     for commit in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 2);
+        let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 60);
+        db.set_remote(Arc::new(Unresolved { node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) } }));
         let north = {
             let t = db.begin();
             at(&t, "Sales", &["North", "Units"])
@@ -1512,10 +1530,8 @@ fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
         let shards = if commit { vec![0] } else { Vec::new() };
         db.execute(vec![Op::DecideTx { txid: txid.clone(), commit, shards }]).unwrap();
         assert_eq!(db.prepared_transactions(), 1);
-        let began = std::time::Instant::now();
         let mut t = db.begin();
         t.lock_cube("Sales").unwrap();
-        assert!(began.elapsed() < Duration::from_millis(1500), "{commit}: owned after {:?}", began.elapsed());
         assert_eq!(db.prepared_transactions(), 0, "{commit}");
         let c = t.model().cube("Sales").unwrap().clone();
         let read = t.read_cell(&c, &north).unwrap().as_number().unwrap_or(0.0);

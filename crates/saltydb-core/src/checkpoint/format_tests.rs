@@ -16,6 +16,7 @@ use super::*;
 use crate::ops::{cell_frame, AddressedElement, CellWrite, NamedCells, Op};
 use crate::store::CellStore;
 use crate::test_alloc::peak_of;
+use crate::test_panics::Quiet;
 use crate::value::CellValue;
 
 /// A seeded generator (xorshift).
@@ -49,10 +50,10 @@ fn tried<R>(f: impl FnOnce() -> R) -> (Option<R>, usize) {
 
 /// Runs `f` with panics kept off the test's output.
 fn quietly(f: impl FnOnce()) {
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    std::panic::set_hook(hook);
+    let r = {
+        let _quiet = Quiet::begin();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+    };
     if let Err(e) = r {
         // (Said again, now that panics are told.)
         let why = e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|s| s.to_string()));

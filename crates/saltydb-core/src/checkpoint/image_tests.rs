@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use super::golden_model::{as_run, cells_of, grid, relaid, Cells};
 use super::*;
 use crate::store::{CellStore, Layout};
+use crate::test_panics::Quiet;
 
 // ----- helpers -----
 
@@ -946,8 +947,7 @@ fn an_image_cut_or_flipped_anywhere_is_refused_or_unchanged() {
         heads.extend(at..at + 9);
         at += 9 + u32::from_le_bytes(image[at + 1..at + 5].try_into().unwrap()) as usize;
     }
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = Quiet::begin();
     let mut flipped = image.clone();
     let mut wrongs = Vec::new();
     for at in 0..image.len() {
@@ -960,7 +960,7 @@ fn an_image_cut_or_flipped_anywhere_is_refused_or_unchanged() {
             flipped[at] ^= 1 << bit;
         }
     }
-    std::panic::set_hook(hook);
+    drop(quiet);
     assert!(wrongs.is_empty(), "{} of {} bytes: {:#?}", wrongs.len(), image.len(), &wrongs[..wrongs.len().min(20)]);
 }
 

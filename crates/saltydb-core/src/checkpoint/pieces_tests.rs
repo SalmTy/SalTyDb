@@ -16,6 +16,7 @@ use super::*;
 use crate::dimension::{AttrValue, AttributeKind, ElementEntry, ElementType};
 use crate::name::{NameKey, Owner};
 use crate::ops::CellWrite;
+use crate::test_panics::Quiet;
 use crate::value::CellValue;
 
 // ----- helpers -----
@@ -704,8 +705,7 @@ fn written_again(buf: &[u8]) -> Option<Vec<u8>> {
 /// bytes). Every byte is given every value as well.
 #[test]
 fn every_piece_cut_or_changed_anywhere_is_refused_or_read() {
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = Quiet::begin();
     let mut wrongs = Vec::new();
     for (s, piece) in samples().iter().enumerate() {
         let whole = reading(piece).unwrap();
@@ -749,7 +749,7 @@ fn every_piece_cut_or_changed_anywhere_is_refused_or_read() {
             }
         }
     }
-    std::panic::set_hook(hook);
+    drop(quiet);
     assert!(wrongs.is_empty(), "{}: {:#?}", wrongs.len(), &wrongs[..wrongs.len().min(20)]);
 }
 
@@ -1183,8 +1183,7 @@ fn an_image_of_packed_pieces_with_a_kind_or_a_bit_changed_is_refused() {
         heads.extend(at..at + 9);
         at += 9 + u32::from_le_bytes(image[at + 1..at + 5].try_into().unwrap()) as usize;
     }
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = Quiet::begin();
     let mut flipped = image.clone();
     let mut wrongs = Vec::new();
     for at in 0..image.len() {
@@ -1202,7 +1201,7 @@ fn an_image_of_packed_pieces_with_a_kind_or_a_bit_changed_is_refused() {
             wrongs.push(format!("cut at {cut}: read"));
         }
     }
-    std::panic::set_hook(hook);
+    drop(quiet);
     assert!(wrongs.is_empty(), "{}: {:#?}", wrongs.len(), &wrongs[..wrongs.len().min(20)]);
 }
 
