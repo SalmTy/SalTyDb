@@ -200,7 +200,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                                 &chore,
                                 &principal().user,
                                 principal().admin,
-                                crate::process::refused_lately(&database, svc),
+                                Some(svc),
                             )?;
                             if failed {
                                 Err(Reply::error(500, "278", "Chore execution finished with errors."))
@@ -257,18 +257,17 @@ pub(crate) fn run_as_admin(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore) 
     run(db, logs, chore, &server_user(db), true, None)
 }
 
-/// Runs a chore and stores its tasks' error logs. Returns whether any task
-/// failed.
+/// Runs a chore (`asked_by`: for a request) and stores its tasks' error
+/// logs. Returns whether any task failed.
 fn run(
     db: &Arc<Database>,
     logs: &ErrorLogs,
     chore: &Chore,
     user: &str,
     security_access: bool,
-    refuse: Option<fn(&Op) -> bool>,
+    asked_by: Option<&crate::rest::Services>,
 ) -> R<bool> {
-    let mut env = crate::process::run_env(db, logs, user, security_access);
-    env.refuse = refuse;
+    let env = crate::process::run_env(db, logs, user, security_access, asked_by);
     let outcomes = ti::execute_chore(db, chore, &env).map_err(crate::process::ran)?;
     for t in &outcomes {
         if let Some(o) = &t.outcome {

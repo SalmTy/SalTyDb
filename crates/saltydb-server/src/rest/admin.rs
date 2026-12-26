@@ -42,7 +42,7 @@ pub(super) fn create_api_token(
     }
     let make = Op::CreateApiToken { user: u.name.clone(), token: record.clone() };
     credentials::may_change(&*db, call.svc, &db.model(), &make)?;
-    credentials::ask_current(&*db, call.svc, u, current, "make a token")?;
+    credentials::ask_current(&*db, call.svc, u, current, false, "make a token")?;
     db.execute(vec![make])?;
     let mut v = api_token_json(&u.name, &record);
     v["Token"] = json!(secret);

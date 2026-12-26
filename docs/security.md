@@ -197,6 +197,13 @@ application signs in with it instead of the user's password:
   `ExpiresInDays` asks for: the answer's `Expires` is what it got. One made with a token that does not
   expire may expire whenever it asks. (An identity provider's token does not bound the tokens its
   user makes: it is a sign-in, as a password is.)
+* A request that signed in with an application token, or by the session one opened, sets its user's
+  password only with their password as `CurrentPassword`, whatever
+  `Security.PasswordChangeNeedsCurrent` says (`403` without it, or with a wrong one, which counts as
+  a wrong sign-in, see [password policy](#password-policy)): who finds a token does not have the
+  user for good by it. A user without a password is refused; a security administrator sets one. A
+  process or chore run so does not set it either (`AssignClientPassword` of the user who runs it is
+  a minor error). Other users' passwords are set as the token's user may, without theirs.
 * With `Security.PasswordChangeNeedsCurrent`, a user making a token for themselves gives their
   password as `CurrentPassword` beside `Name`, as for a change of the password; without it, or with
   a wrong one, the token is refused (`403`). A security administrator making one for another user

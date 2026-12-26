@@ -140,7 +140,8 @@ Some functions do nothing, because the reasons for them don't exist in SalTyDB:
 * `SetInputCharacterSet`, `SetOutputCharacterSet`: files are UTF-8.
 
 These compile but report a minor error when they run: `SwapAliasWithPrincipalName`.
-`AssignClientPassword` changes a user's password when the procedure ends (it
+`AssignClientPassword` changes a user's password when the procedure ends (not that of the user who
+runs it signed in with an [application token](security.md#application-tokens), a minor error; it
 needs security access, like the other client functions).
 
 Behaviors worth knowing:

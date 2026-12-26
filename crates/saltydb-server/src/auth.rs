@@ -45,6 +45,12 @@ pub struct Means {
 }
 
 impl Means {
+    /// Whether it was an application token of the user the request is of:
+    /// not their password, whose place in setting another it does not take.
+    pub fn own_token(&self) -> bool {
+        self.token.is_some() && self.acting.is_none()
+    }
+
     /// Whether what a request of `user` signed in with is still there: an
     /// application token neither revoked nor past its end since.
     pub fn holds(&self, model: &saltydb_core::Model, user: &str) -> bool {

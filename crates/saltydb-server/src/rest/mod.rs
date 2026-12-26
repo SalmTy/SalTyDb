@@ -2288,7 +2288,9 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
             earlier_kept: 0,
         };
         credentials::may_change(&*db, svc, model, &set)?;
-        credentials::ask_current(&*db, svc, u, current.as_ref(), "change it")?;
+        // (An application token of theirs alone sets none: who found one
+        // had the user by it, for good.)
+        credentials::ask_current(&*db, svc, u, current.as_ref(), svc.means.own_token(), "change it")?;
         // (Hashed once, by the change itself.)
         password_allowed(&*db, Some(u), pw)?;
     }

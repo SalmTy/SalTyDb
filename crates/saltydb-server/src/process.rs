@@ -42,9 +42,13 @@ struct RunHooks {
     directory: String,
     threads: Option<Arc<crate::threads::Threads>>,
     database: String,
+    keeps_own_password: bool,
 }
 
 impl ti::Hooks for RunHooks {
+    fn keeps_own_password(&self) -> bool {
+        self.keeps_own_password
+    }
     fn error_log_name(&self, process: &str) -> Option<String> {
         let n = self.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(log_name(&time::now().compact, n, process))
@@ -72,7 +76,13 @@ fn log_name(compact: &str, n: u64, process: &str) -> String {
 }
 
 /// The settings a process run gets on this server.
-pub(crate) fn run_env(db: &Database, logs: &ErrorLogs, user: &str, security_access: bool) -> ti::Env {
+pub(crate) fn run_env(
+    db: &Database,
+    logs: &ErrorLogs,
+    user: &str,
+    security_access: bool,
+    asked_by: Option<&Services>,
+) -> ti::Env {
     let cfg = db.config();
     let file_root = cfg.file_directory().to_path_buf();
     // (Error logs are kept in memory: the directory named is the one
@@ -94,11 +104,12 @@ pub(crate) fn run_env(db: &Database, logs: &ErrorLogs, user: &str, security_acce
             directory,
             threads: logs.threads.clone(),
             database: db.name().to_string(),
+            keeps_own_password: asked_by.is_some_and(|svc| svc.means.own_token()),
         })),
         allow_commands: cfg.processes.allow_execute_command,
         commands_inherit_environment: cfg.processes.execute_command_inherits_environment,
         files_anywhere: cfg.processes.allow_files_outside_directory,
-        refuse: None,
+        refuse: asked_by.and_then(|svc| refused_lately(db, svc)),
     }
 }
 
@@ -402,7 +413,6 @@ pub(crate) fn run(db: &mut dyn Backend, svc: &Services, p: &Process, body: &Valu
         args.push((name.to_string(), value));
     }
     let mut env = environment(&database, svc);
-    env.refuse = refused_lately(&database, svc);
     // Run inside a sandbox (`!sandbox=`): its cell functions work there.
     env.sandbox = db.sandbox();
     let outcome = ti::execute_definition(&database, p, &args, &env).map_err(ran)?;
@@ -423,12 +433,12 @@ pub(crate) fn ran(e: Error) -> Reply {
 /// What a run for the request may not change: users, groups and rights,
 /// when its session's user gave their credentials longer ago than
 /// `Security.ReauthMinutes` (as the request itself may not).
-pub(crate) fn refused_lately(db: &Database, svc: &Services) -> Option<fn(&Op) -> bool> {
+fn refused_lately(db: &Database, svc: &Services) -> Option<fn(&Op) -> bool> {
     (!crate::rest::signed_in_lately_to(db, svc)).then_some(crate::rest::needs_fresh_sign_in as fn(&Op) -> bool)
 }
 
 fn environment(db: &Arc<Database>, svc: &Services) -> ti::Env {
-    run_env(db, &svc.error_logs, &principal().user, principal().admin)
+    run_env(db, &svc.error_logs, &principal().user, principal().admin, Some(svc))
 }
 
 /// `Execute` answers nothing but whether the run ended as a run does: one

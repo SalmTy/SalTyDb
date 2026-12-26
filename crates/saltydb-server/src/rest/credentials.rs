@@ -64,18 +64,20 @@ pub(super) fn may_change(db: &dyn Backend, svc: &Services, model: &Model, change
 }
 
 /// Asks for the current password of the request's own user (`given`:
-/// `CurrentPassword`), where `Security.PasswordChangeNeedsCurrent` asks
-/// for it: before `what` they do. A wrong one counts as a wrong sign-in
+/// `CurrentPassword`) before they do `what`, where
+/// `Security.PasswordChangeNeedsCurrent` asks for it, or whatever that says
+/// (`always`). A wrong one counts as a wrong sign-in
 /// (see `auth::gives_current`); one left out is no guess.
 pub(super) fn ask_current(
     db: &dyn Backend,
     svc: &Services,
     user: &saltydb_core::security::UserInfo,
     given: Option<&Value>,
+    always: bool,
     what: &str,
 ) -> R<()> {
     let Some(settings) = db.settings_of() else { return Ok(()) };
-    if !crate::config::security(settings).password_change_needs_current
+    if !(always || crate::config::security(settings).password_change_needs_current)
         || !user.name.eq_ignore_ascii_case(&svc.identity.user)
     {
         return Ok(());

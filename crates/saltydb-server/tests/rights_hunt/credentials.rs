@@ -286,6 +286,106 @@ fn a_session_of_a_revoked_token_leaves_no_way_in() {
     made(&s.by("u1", "POST", MAKE, json!({ "Name": "after" })));
 }
 
+// ----- a password set by a token -----
+
+#[test]
+fn a_token_sets_its_users_password_with_the_current_one_alone() {
+    let s = started();
+    let (token, _) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "t" })));
+    let cookie = cookie_of(&bearer(&s, &token, "GET", "ActiveUser", Value::Null));
+    let none = json!({ "Password": "taken" });
+    let wrong = json!({ "Password": "taken", "CurrentPassword": "taken" });
+    // (Three wrong ones: after five in a row the next is held off.)
+    for (body, paths) in [(&none, &["ActiveUser", "Users('u1')", "Users('U%201')"][..]), (&wrong, &["ActiveUser"])] {
+        for path in paths {
+            bearer(&s, &token, "PATCH", path, body.clone()).refused(403, "278");
+            s.with(&cookie, "PATCH", path, body.clone()).refused(403, "278");
+        }
+        let r = s.batch(&cookie, &[("g", "PATCH", "ActiveUser", body.clone())]);
+        assert_eq!((r[0].0, &r[0].1["error"]["code"]), (403, &json!("278")));
+        s.sign_in("u1", "pw").ok();
+    }
+    // What else is the user's own it changes, and other tokens it makes.
+    bearer(&s, &token, "PATCH", "ActiveUser", json!({ "FriendlyName": "Uno" })).ok();
+    made(&bearer(&s, &token, "POST", MAKE, json!({ "Name": "n" })));
+    s.with(&cookie, "PATCH", "ActiveUser", json!({ "Password": "second", "CurrentPassword": "pw" })).ok();
+    bearer(&s, &token, "PATCH", "ActiveUser", json!({ "Password": "third", "CurrentPassword": "second" })).ok();
+    // The password beside the cookie signs in anew; none is asked for then.
+    let both = [("Cookie", &*cookie), ("Authorization", &*basic("u1", "third"))];
+    s.plain("db", &both, "PATCH", "ActiveUser", json!({ "Password": "fourth" }).to_string().as_bytes()).ok();
+    s.with(&cookie, "PATCH", "ActiveUser", json!({ "Password": "fifth" })).ok();
+    s.sign_in("u1", "fifth").ok();
+}
+
+#[test]
+fn wrong_current_passwords_given_with_a_token_disable_its_user() {
+    let s = started_with(|d| d.security.maximum_login_attempts = 3);
+    let (token, _) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "t" })));
+    for _ in 0..3 {
+        assert_eq!(enabled(&s, "u1"), true);
+        bearer(&s, &token, "PATCH", "ActiveUser", json!({ "Password": "taken", "CurrentPassword": "x" }))
+            .refused(403, "278");
+    }
+    assert_eq!(enabled(&s, "u1"), false);
+}
+
+#[test]
+fn a_token_sets_the_password_of_others_as_its_user_may() {
+    let s = started();
+    s.admin("POST", "Users", json!({ "Name": "kim", "Groups@odata.bind": ["Groups('G1')"] }));
+    let (kims, _) = made(&s.by(ADMIN, "POST", "Users('kim')/saltydb.CreateApiToken", json!({ "Name": "t" })));
+    for given in [Value::Null, json!(""), json!("pw")] {
+        let body = json!({ "Password": "mine", "CurrentPassword": given });
+        bearer(&s, &kims, "PATCH", "ActiveUser", body).refused(403, "278");
+    }
+    let (token, _) = made(&s.by(ADMIN, "POST", MAKE, json!({ "Name": "t" })));
+    let password = |of: &str| json!({ "Password": of });
+    bearer(&s, &token, "PATCH", "Users('Admin')", password("taken")).refused(403, "278");
+    bearer(&s, &token, "PATCH", "Users('kim')", password("kims")).ok();
+    s.sign_in("kim", "kims").ok();
+    // Acting as the user, too.
+    let headers = [("Authorization", &*format!("Bearer {token}")), (saltydb_server::compat::IMPERSONATE_HEADER, "u1")];
+    s.plain("db", &headers, "PATCH", "ActiveUser", password("ones").to_string().as_bytes()).ok();
+    s.sign_in("u1", "ones").ok();
+}
+
+#[test]
+fn nor_does_a_process_or_a_chore_run_with_a_token_set_its_users_password() {
+    let s = started();
+    s.user("u2", &["G1"]);
+    let code = "AssignClientPassword(pUser, 'taken');";
+    let parameters = json!([{ "Name": "pUser", "Type": "String", "Value": "u 1" }]);
+    let process =
+        json!({ "Name": "Set", "PrologProcedure": code, "HasSecurityAccess": true, "Parameters": parameters });
+    s.admin("POST", "Processes", process);
+    let outer = "ExecuteProcess('Set', 'pUser', 'u1');";
+    s.admin("POST", "Processes", json!({ "Name": "Outer", "PrologProcedure": outer }));
+    s.rights("}ProcessSecurity", "G1", "Set:READ Outer:READ");
+    let (token, _) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "t" })));
+    let of = |user: &str| json!({ "Parameters": [{ "Name": "pUser", "Value": user }] });
+    let run = act("Processes('Set')", "ExecuteWithReturn");
+    let ends = |r: &Answer| r.ok().body["ProcessExecuteStatusCode"] == "CompletedSuccessfully";
+    assert!(!ends(&bearer(&s, &token, "POST", &run, of("u1"))));
+    assert!(!ends(&bearer(&s, &token, "POST", &run, of("U 1"))));
+    bearer(&s, &token, "POST", &act("Processes('Outer')", "ExecuteWithReturn"), Value::Null).ok();
+    s.sign_in("u1", "pw").ok();
+    // Another user's it sets, as the process may; the user by password both.
+    assert!(ends(&bearer(&s, &token, "POST", &run, of("u2"))));
+    s.sign_in("u2", "taken").ok();
+    assert!(ends(&s.by("u1", "POST", &run, of("u1"))));
+    s.sign_in("u1", "taken").ok();
+    // An administrator's by code of their own, and by a chore.
+    let (token, _) = made(&s.by(ADMIN, "POST", MAKE, json!({ "Name": "t" })));
+    let own = json!({ "Process": { "Name": "x", "PrologProcedure": "AssignClientPassword('Admin', 'taken');" } });
+    assert!(!ends(&bearer(&s, &token, "POST", "ExecuteProcessWithReturn", own)));
+    let chore = json!({ "Name": "Ch", "StartTime": "2020-01-01T00:00Z", "DSTSensitive": false, "Active": false,
+        "ExecutionMode": "MultipleCommit", "Frequency": "P01DT00H00M00S", "Tasks": [{ "Step": 0,
+        "Process@odata.bind": "Processes('Set')", "Parameters": [{ "Name": "pUser", "Value": "Admin" }] }] });
+    s.admin("POST", "Chores", chore);
+    bearer(&s, &token, "POST", &act("Chores('Ch')", "Execute"), Value::Null).refused(500, "278");
+    s.sign_in(ADMIN, "pw").ok();
+}
+
 // ----- a wrong current password is a wrong sign-in -----
 
 /// A password change by a session of `u1`, by the current password given.

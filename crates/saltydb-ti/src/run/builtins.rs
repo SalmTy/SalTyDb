@@ -743,6 +743,10 @@ impl<'db> Run<'db, '_> {
                 void
             }
             Builtin::AssignClientPassword => {
+                let kept = self.env.hooks.as_ref().is_some_and(|h| h.keeps_own_password());
+                if kept && names_equal(&s(0), &self.env.user) {
+                    return minor("Signed in with an application token, a user's password is not set by a process.");
+                }
                 let Some(hash) = self.env.hash_password else { return minor("Passwords cannot be set here") };
                 let min = self.tx.database().config().security.password_minimum_length;
                 if s(1).chars().count() < min {
