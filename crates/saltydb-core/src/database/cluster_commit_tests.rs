@@ -1454,19 +1454,28 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         db.move_cube("Costs", 1 - shard("Sales")).unwrap();
     }
     assert_ne!(shard("Costs"), shard("Sales"));
+    // (When each came to its steps: once, on a busy machine, the two took
+    // 24 s, and nothing said where.)
+    let steps = parking_lot::Mutex::new(Vec::new());
+    let began = std::time::Instant::now();
     let run = |mine: &str, theirs: &str, both: Option<&std::sync::Barrier>| {
+        let at_step = |step: &str| steps.lock().push(format!("{mine}: {step} at {:?}", began.elapsed()));
+        at_step("begins");
         let mut t = db.begin();
         t.lock_cube(mine).unwrap();
+        at_step("owned");
         let north = at(&t, mine, &["North", "Units"]);
         t.write_one(mine, north.clone(), CellValue::Number(1.0), false).unwrap();
         t.write_one(theirs, north, CellValue::Number(10.0), true).unwrap();
         if let Some(both) = both {
             both.wait();
         }
-        t.commit()
+        at_step("commits");
+        let committed = t.commit();
+        at_step(&format!("ended {committed:?}"));
+        committed
     };
     let both = std::sync::Barrier::new(2);
-    let began = std::time::Instant::now();
     let (a, b) = std::thread::scope(|s| {
         let a = s.spawn(|| run("Sales", "Costs", Some(&both)));
         let b = s.spawn(|| run("Costs", "Sales", Some(&both)));
@@ -1477,7 +1486,7 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     assert!(matches!(a, Ok(_) | Err(Error::LockTimeout(_))), "{a:?}");
     assert!(matches!(b, Ok(_) | Err(Error::LockTimeout(_))), "{b:?}");
     assert!(a.is_err() || b.is_err(), "both commits went through");
-    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}: {:#?}", began.elapsed(), steps.lock());
     assert_eq!(db.prepared_transactions(), 0);
     let north = |c: &str| db.read_cell(c, &["North".into(), "Units".into()]).unwrap().as_number().unwrap_or(0.0);
     let seen = match (a.is_ok(), b.is_ok()) {
