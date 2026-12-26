@@ -51,6 +51,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rights: a data administrator acting as another user set that user's password and made tokens for them, which outlast its own rights. Both are refused (`400`, code 63), in the session it opened too, unless it is in `SecurityAdmin` or `ADMIN` itself. The reference server lets it set the password.
 - Rights: a wrong `CurrentPassword` is a wrong sign-in of its user: held off after the fifth as those are, and counted towards `Security.MaximumLoginAttempts`, in a change set too. Guesses by an open session cost nothing before. An administrator's guesses while acting as a user disable nobody.
 - Rights: clearing `}ClientProperties` (`CubeClearData`, `ViewZeroOut`, `CubeSliceCopy` with `Clear`, the spreading code `C`) leaves `IsDisabled`, `ReadOnlyUser` and `PasswordLastTimeUpdated` as they are. A view or a total cleared enabled every disabled user in it, the cube cleared showed them enabled while they were not, and each let read-only users write. A cell written changes an account as before.
+- `ActiveUser/Groups`, and wherever else users are shown their own groups, include those the provider's token they signed in with gives them, which counted and were not listed. To others only the memberships of the database are shown.
 - Documentation: a change of a user's password revokes none of their application tokens, and how to revoke them ([security](docs/security.md#application-tokens)).
 
 ## 0.9.0-beta.27

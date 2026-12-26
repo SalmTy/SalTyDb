@@ -327,7 +327,11 @@ server: a client obtains the token from the provider and sends it.
   is not yet seen when the cube is made: on the reference server it is.)
 * Attribute values stay readable without a right on the attribute cube: element listings,
   `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the rights on the
-  dimension and its elements. A user reads their own groups through `ActiveUser/Groups`.
+  dimension and its elements. A user reads their own groups through `ActiveUser/Groups`: those the
+  database has them in and those the provider's token they signed in with gives them (also as
+  `Users('me')/Groups`, `$expand=Groups`, and among the `Users` of such a group). A security
+  administrator who lists another user's groups is shown those of the database alone, as
+  `}ClientGroups` and the access review have them.
 * Built-in groups: `ADMIN`, `DataAdmin`, `SecurityAdmin`, `OperationsAdmin`. They cannot be
   deleted. Their rights are fixed, as on the reference server: their cells in `}CubeSecurity`,
   `}ProcessSecurity` and `}ElementSecurity_<dim>` take no value, from anyone (a write is

@@ -501,7 +501,7 @@ may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, co
 | `DELETE Users(u)` | |
 | `GET Groups`, `GET Groups(g)` | `Name`; navigation `Users` |
 | `POST Groups`, `DELETE Groups(g)` | Built-in groups cannot be deleted |
-| `GET ActiveUser` | The authenticated user |
+| `GET ActiveUser` | The authenticated user; `Groups` include those the provider's token they signed in with gives (`GET Users(u)` of another user: those of the database) |
 | `POST ActiveUser/saltydb.CreateApiToken`, `POST Users(u)/saltydb.CreateApiToken` | `{"Name", "ExpiresInDays", "CurrentPassword"}`: an [application token](security.md#application-tokens). `Expires` in the answer is when it ends: no later than the token the request signed in with |
 | `GET ActiveSession`, `POST ActiveSession/tm1.Close` | The current session; `tm1.Close` ends it |
 

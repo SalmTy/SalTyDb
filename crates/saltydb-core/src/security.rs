@@ -628,6 +628,9 @@ pub struct ApiToken {
 pub struct Principal {
     pub user: String,
     pub groups: Vec<String>,
+    /// Those of `groups` that a provider's token gives with this sign-in
+    /// alone: they are not among the memberships of the database.
+    pub given: Vec<String>,
     /// Bypasses every check (ADMIN group, or security disabled).
     pub admin: bool,
     /// In `DataAdmin` (see `cube_rights`, `cell_security`).
@@ -701,6 +704,7 @@ impl Principal {
         Principal {
             user,
             groups,
+            given: Vec::new(),
             admin,
             data_admin,
             every_element,

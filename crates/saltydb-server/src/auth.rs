@@ -27,6 +27,9 @@ pub struct Identity {
     pub user: String,
     pub groups: Vec<String>,
     pub admin: bool,
+    /// Those of `groups` the provider's token gives (see
+    /// `Principal::given`).
+    pub given: Vec<String>,
 }
 
 /// What a session's user signed in with last, as far as it bounds what may
@@ -57,15 +60,17 @@ impl Acting {
 
 impl Identity {
     pub fn system() -> Identity {
-        Identity { user: "Admin".into(), groups: vec![ADMIN.into()], admin: true }
+        Identity { user: "Admin".into(), groups: vec![ADMIN.into()], admin: true, given: Vec::new() }
     }
 
     pub fn principal(&self) -> Principal {
-        Principal::new(self.user.clone(), self.groups.clone(), self.admin)
+        let mut p = Principal::new(self.user.clone(), self.groups.clone(), self.admin);
+        p.given.clone_from(&self.given);
+        p
     }
 
     fn from_principal(p: &Principal) -> Identity {
-        Identity { user: p.user.clone(), groups: p.groups.clone(), admin: p.admin }
+        Identity { user: p.user.clone(), groups: p.groups.clone(), admin: p.admin, given: p.given.clone() }
     }
 }
 
@@ -1676,6 +1681,7 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
     }
     // The reference server groups from }ClientGroups plus the token's groups that exist.
     let mut principal = Principal::for_user(&model, &user)?;
+    let mut given = Vec::new();
     for g in token_groups {
         // (A group given as a path, `/name`, as some providers give theirs:
         // by its name. By an alias none is found: see `group_named`.)
@@ -1686,11 +1692,12 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
         };
         if !principal.in_group(name) {
             principal.groups.push(name.to_string());
+            given.push(name.to_string());
         }
     }
     // (The configured administrator is one already.)
     principal.admin = principal.admin || principal.in_group(ADMIN);
-    Some(Identity::from_principal(&principal))
+    Some(Identity { given, ..Identity::from_principal(&principal) })
 }
 
 #[cfg(test)]
@@ -1790,7 +1797,7 @@ mod tests {
     }
 
     fn user(name: &str) -> Identity {
-        Identity { user: name.into(), groups: Vec::new(), admin: false }
+        Identity { user: name.into(), groups: Vec::new(), admin: false, given: Vec::new() }
     }
 
     #[test]

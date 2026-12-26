@@ -469,7 +469,11 @@ impl Node {
                     m.insert("Type".into(), def.kind.as_str().into());
                 }
             }
-            Node::User(u, groups, administrator) => {
+            Node::User(u, stored, administrator) => {
+                let who = principal();
+                let groups = &groups_shown(&who, u, stored);
+                let administrator = &(*administrator
+                    || own(&who, u) && who.given.iter().any(|g| g.eq_ignore_ascii_case(saltydb_core::security::ADMIN)));
                 if keep("Name") {
                     m.insert("Name".into(), u.name.clone().into());
                 }
@@ -946,7 +950,9 @@ impl Node {
                 }
                 None => Nav::Null("Level"),
             },
-            (Node::User(_, groups, _), "groups") => Nav::Many(groups.iter().cloned().map(Node::Group).collect()),
+            (Node::User(u, groups, _), "groups") => {
+                Nav::Many(groups_shown(&who, u, groups).into_iter().map(Node::Group).collect())
+            }
             // (The users a group has, as `Users` lists them: all of them to
             // those who manage security, oneself to everybody else.)
             (Node::Group(g), "users") => Nav::Many(
@@ -954,7 +960,7 @@ impl Node {
                     .users()
                     .filter(|u| who.can_manage_security() || u.name.eq_ignore_ascii_case(&who.user))
                     .filter_map(|u| user_node(model, &u.name))
-                    .filter(|n| matches!(n, Node::User(_, gs, _) if gs.iter().any(|x| x.eq_ignore_ascii_case(g))))
+                    .filter(|n| matches!(n, Node::User(u, gs, _) if groups_shown(&who, u, gs).iter().any(|x| x.eq_ignore_ascii_case(g))))
                     .collect(),
             ),
             (Node::Hierarchy(d, h), "elements") => {
@@ -1744,7 +1750,28 @@ fn user_type(groups: &[String], administrator: bool) -> &'static str {
     }
 }
 
-/// A user entity with its groups.
+/// Whether a user is the one who asks.
+fn own(who: &saltydb_core::security::Principal, u: &saltydb_core::security::UserInfo) -> bool {
+    u.name.eq_ignore_ascii_case(&who.user)
+}
+
+/// A user's groups as they are shown: those the database has them in and,
+/// to the user themselves, those the provider's token they signed in with
+/// gives them, whose rights they have too.
+fn groups_shown(
+    who: &saltydb_core::security::Principal,
+    u: &saltydb_core::security::UserInfo,
+    stored: &[String],
+) -> Vec<String> {
+    let mut groups = stored.to_vec();
+    if own(who, u) {
+        let new = |g: &&String| !stored.iter().any(|s| s.eq_ignore_ascii_case(g));
+        groups.extend(who.given.iter().filter(new).cloned());
+    }
+    groups
+}
+
+/// A user entity with the groups the database has them in.
 pub(super) fn user_node(model: &Model, name: &str) -> Option<Node> {
     let info = model.user(name)?.clone();
     let (groups, admin) =

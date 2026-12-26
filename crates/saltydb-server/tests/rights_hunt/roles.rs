@@ -99,6 +99,38 @@ fn a_providers_group_is_known_by_its_name_alone() {
 }
 
 #[test]
+fn a_user_is_told_the_groups_their_token_gives_and_nobody_else_is() {
+    let p = provided();
+    for g in ["Finance", "Stored"] {
+        p.s.group(g);
+    }
+    let groups = |r: Answer| names(&r.ok().body["value"]);
+    assert_eq!(groups(p.by_token("kim", &["Finance"], "ActiveUser/Groups")), ["Finance"]);
+    p.s.admin("PATCH", "Users('kim')", json!({ "Groups@odata.bind": ["Groups('Stored')"] }));
+    // (One both there and in the token once; one that is no group here not.)
+    let both = ["finance", "Stored", "Elsewhere"];
+    for path in ["ActiveUser/Groups", "Users('kim')/Groups"] {
+        assert_eq!(groups(p.by_token("kim", &both, path)), ["Stored", "Finance"], "{path}");
+    }
+    for path in ["ActiveUser?$expand=Groups", "Users('kim')?$expand=Groups"] {
+        let r = p.by_token("kim", &both, path);
+        assert_eq!(names(&r.body["Groups"]), ["Stored", "Finance"], "{path}: {}", r.text);
+    }
+    assert_eq!(groups(p.by_token("kim", &both, "Groups('Finance')/Users")), ["kim"]);
+    // By the session's cookie alone too; by a token without them no more.
+    let cookie = cookie_of(&p.by_token("kim", &both, "ActiveUser"));
+    assert_eq!(groups(p.s.with(&cookie, "GET", "ActiveUser/Groups", Value::Null)), ["Stored", "Finance"]);
+    assert_eq!(groups(p.by_token("kim", &[], "ActiveUser/Groups")), ["Stored"]);
+    // To an administrator, those the database has.
+    p.by_token("kim", &both, "ActiveUser").ok();
+    assert_eq!(groups_of(&p.s, "kim"), ["Stored"]);
+    assert_eq!(p.s.names(ADMIN, "Groups('Finance')/Users"), Vec::<String>::new());
+    let r = p.s.get(ADMIN, "Users?$expand=Groups");
+    let kim = r.body["value"].as_array().unwrap().iter().find(|u| u["Name"] == "kim").unwrap().clone();
+    assert_eq!(names(&kim["Groups"]), ["Stored"], "{}", r.text);
+}
+
+#[test]
 fn a_providers_token_gives_no_administrators_group_however_it_is_spelled() {
     let p = provided();
     p.s.rights("}CubeSecurity", "G1", "C:NONE");
