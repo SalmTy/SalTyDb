@@ -3452,6 +3452,14 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
 
 // --- links cut or stalled between the catalog's leader and a shard's -------
 
+/// Waits while `waits` says so, for `most` at most.
+fn wait_while(most: Duration, waits: impl Fn() -> bool) {
+    let until = Instant::now() + most;
+    while waits() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Elements made through the catalog's leader and written at once through
 /// the leader of K1's shard (a cube of a shard it leads), while the link
 /// between the two is changed by `fault` (and mended after): the ledger
@@ -3493,6 +3501,12 @@ fn across_a_faulty_link(fault: impl FnOnce(&Fleet, usize, usize)) {
         });
         std::thread::sleep(Duration::from_millis(200));
         fault(&fleet, cat, lead);
+        // (Mended once the elements are asked for, or after 35 s: where the
+        // shard's leader comes to lead the catalog too, the other node does
+        // not hear of what it asks for, and each of the 60 takes 30 s to be
+        // answered. The test took up to 24 minutes.)
+        wait_while(Duration::from_secs(35), || !h.is_finished());
+        fleet.mend_all();
         let made = h.join().unwrap();
         fleet.mend_all();
         made
@@ -5242,7 +5256,8 @@ fn a_request_through_a_node_that_stays_behind_is_answered_503() {
     let cat = fleet.leader(None);
     let (lag, third) = (fleet.others(cat)[0], fleet.others(cat)[1]);
     let (a, l) = (fleet.n(cat), fleet.n(lag));
-    let view = json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Look", "MDX": q("K0", "R0", "Sales") });
+    let view =
+        json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Look", "MDX": q("K0", "R0", "Sales") });
     soon(&a, "POST", "/Cubes('K0')/Views", view.clone());
     fleet.settle();
     // (No other leader comes to bring it up to date.)
