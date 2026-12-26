@@ -225,6 +225,8 @@ pub(super) enum Hello {
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Refusal {
     Config(String),
+    /// The node is not the one the connection is for.
+    NotThatNode(String),
 }
 
 impl Hello {
@@ -345,14 +347,20 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
             let proves = |to, mac: &[u8]| proven(secret, CLIENT_ROLE, &node, &ours, &theirs, Some(to), mac);
             match read_hello_by(s, deadline) {
                 Ok(Ok(Hello::Proof { mac, cluster: of, to })) if proves(Numbered { cluster: of, number: to }, &mac) => {
+                    let to = Numbered { cluster: of, number: to };
+                    // (Said at once: the node connecting looks for the one it
+                    // wants elsewhere. It is looked at again with each
+                    // request: see `Cluster::is_for_us`.)
+                    if let Some(why) = cluster.is_another(to) {
+                        let _ = write_hello(s, &Hello::Error(Refusal::NotThatNode(why)));
+                        return None;
+                    }
                     // (A member that told another version before speaks
                     // this one now: this node asks it again at once.)
                     for peer in cluster.peers.read().values().filter(|p| p.name == node) {
                         peer.wire.clear();
                     }
-                    write_hello(s, &Hello::Ok)
-                        .is_ok()
-                        .then_some(Caller { node, to: Numbered { cluster: of, number: to } })
+                    write_hello(s, &Hello::Ok).is_ok().then_some(Caller { node, to })
                 }
                 Ok(_) => refuse(s),
                 Err(_) => None,
@@ -384,6 +392,7 @@ pub(super) fn introduce_as(
     let answer = |s: &mut Wire| read_hello(s).map_err(Silent)?.map_err(Refused);
     let refused = |m: Hello| match m {
         Hello::Error(Refusal::Config(e)) => Refused(Error::Config(e)),
+        Hello::Error(Refusal::NotThatNode(e)) => Refused(io_err(e)),
         other => Refused(io_err(format!("unexpected handshake reply {}", other.kind()))),
     };
     let ours = nonce();

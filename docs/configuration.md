@@ -304,6 +304,14 @@ cluster any more, whatever its list says, the `CatalogNode` neither: remove it
 (`saltydb.RemoveNode`), start it with all its data folders empty, and add it again
 (`saltydb.AddNode`). A majority of the nodes must be up for that.
 
+**A node moves to another address** with all its data folders: stop it, move it, give the new
+address in every node's `Nodes` list, restart the nodes one after another, and ask any node to add
+it at the new address (`saltydb.AddNode` with the `Id` it has). It keeps its number; the cluster
+records the address. That request alone does too, without a change of the lists, where the node
+itself is configured at its new address. A node started at a new address asks at the one recorded
+first, and does not start where a node of its number answers: its data folder is a copy of one that
+runs.
+
 | Field | Default | Description |
 | --- | --- | --- |
 | `NodeId` | required | This node's id (must appear in `Nodes`). |
@@ -321,7 +329,7 @@ cluster any more, whatever its list says, the `CatalogNode` neither: remove it
 | `LogEntriesToKeep` | `1000` | Log entries kept behind a snapshot, so briefly lagging replicas catch up from the log instead of a snapshot. |
 | `Listen` | this node's `Address` | Address the peer protocol binds to. |
 | `Nodes[].Id` | required | Node id. |
-| `Nodes[].Address` | required | Peer protocol address (`host:port`). |
+| `Nodes[].Address` | required | Peer protocol address (`host:port`). A node is looked for at the address the cluster has recorded, and at the one in this list where it is not reached there. |
 | `Nodes[].Shards` | round robin | Shards this node is the first of, and leads at first; the next nodes in `Nodes` order hold the other copies. |
 
 ```json

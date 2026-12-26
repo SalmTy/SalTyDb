@@ -420,6 +420,8 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
         down_until: Mutex::new(None),
         wire: Refused::default(),
         resolver: resolve::Resolver::new("localhost:2", stalled),
+        listed: None,
+        moved: AtomicBool::new(false),
     });
     cluster.peers.write().insert(2, peer.clone());
     let began = Instant::now();

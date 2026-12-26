@@ -262,12 +262,28 @@ fn a_request_for_another_number_is_not_done() {
     let mut right = connected(addr, NODE_A);
     write_msg(&mut right, &Msg::Clock).unwrap();
     assert!(matches!(read_msg(&mut right), Ok(Msg::ClockAt(_))));
+    // (No connection is given for another.)
+    let refused = |to: Numbered| {
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        match introduce(&mut s, &handshake_config("b", WIRE_SECRET), to) {
+            Err(Introduced::Refused(Error::Cluster { message, .. })) => message,
+            _ => panic!("no refusal of {to:?}"),
+        }
+    };
     for number in [0, 2, 7] {
-        let e = refusal(&mut connected(addr, Numbered { number, ..NODE_A }), &Msg::Clock);
+        let e = refused(Numbered { number, ..NODE_A });
         assert!(e.contains(&format!("node a is number 1 of its cluster, not number {number}")), "{e}");
     }
-    let e = refusal(&mut connected(addr, Numbered { cluster: 2, ..NODE_A }), &Msg::Clock);
+    let e = refused(Numbered { cluster: 2, ..NODE_A });
     assert!(e.contains("node a is of another cluster"), "{e}");
+    // (Nor is a request done that comes for one all the same.)
+    for (to, why) in
+        [(Numbered { number: 2, ..NODE_A }, "not number 2"), (Numbered { cluster: 2, ..NODE_A }, "another cluster")]
+    {
+        let e = cluster.is_for_us(&Caller { node: "b".into(), to }, &Msg::Clock).unwrap_err().to_string();
+        assert!(e.contains(why) && e.contains("nothing was done with the request"), "{e}");
+    }
     // The node gets another number: the connection of before is for the old.
     cluster.held.write().number = 7;
     let e = refusal(&mut right, &Msg::Clock);
@@ -301,7 +317,7 @@ fn a_proof_is_for_the_node_it_was_made_for() {
     };
     let other = Numbered { number: 7, ..NODE_A };
     assert_eq!(let_in(NODE_A, NODE_A), (Some(NODE_A), "Ok"));
-    assert_eq!(let_in(other, other), (Some(other), "Ok"), "who it is for is looked at with each request");
+    assert_eq!(let_in(NO_NUMBER, NO_NUMBER), (Some(NO_NUMBER), "Ok"), "about numbers");
     for (made, said) in [(other, NODE_A), (Numbered { cluster: 2, ..NODE_A }, NODE_A)] {
         assert_eq!(let_in(made, said), (None, "Error"), "{made:?} said to be {said:?}");
     }

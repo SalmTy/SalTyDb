@@ -26,6 +26,7 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
             "the nodes of the cluster speak without TLS (Cluster.AllowUnencrypted): what they send each other, the cells and the model, is readable on the network between them; give every node Cluster.Tls"
         );
     }
+    cluster.refuse_a_copy(recorded.as_ref().unwrap_or(&cluster.membership()))?;
     let listener =
         TcpListener::bind(&listen).map_err(|e| Error::Config(format!("cannot bind peer address {listen}: {e}")))?;
     listener.set_nonblocking(true).map_err(io_err)?;
@@ -654,6 +655,39 @@ fn voter(msg: &Msg) -> Option<NodeId> {
 }
 
 impl Cluster {
+    /// Why this node is not the one a connection is for, if it is another (one
+    /// about numbers is for whichever node is there).
+    pub(super) fn is_another(&self, to: Numbered) -> Option<String> {
+        let (me, held) = (&self.config.node_id, self.held());
+        if to == NO_NUMBER || to == held {
+            return None;
+        }
+        Some(match to.cluster == held.cluster {
+            true => format!("node {me} is number {} of its cluster, not number {}", held.number, to.number),
+            false => format!("node {me} is of another cluster than the one asked for"),
+        })
+    }
+
+    /// Stops the start of a node whose data folder is a copy of one that runs:
+    /// a node that is configured at another address than the cluster has for
+    /// it asks there, and is answered by a node of its own number. (Two would
+    /// vote as one.) Before this node listens: the address may lead here, the
+    /// same machine under another name.
+    fn refuse_a_copy(&self, m: &ClusterMembership) -> Result<()> {
+        let me = &self.config.node_id;
+        let (Some(there), Some(here)) = (m.node(self.me()), self.config.node(me)) else { return Ok(()) };
+        if there.address == here.address {
+            return Ok(());
+        }
+        match self.ask_unnumbered(there, &Msg::Number) {
+            Ok(Msg::NumberIs(told)) if told.held == self.held() => Err(Error::Config(format!(
+                "node {me} runs already, as number {} of the cluster, at {} (this one is configured at {}): this data folder is a copy of the one it runs on. Stop that node first, or start this one on data folders of its own",
+                there.id, there.address, here.address
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether this node does what another asks: it is the number of the
     /// cluster it is taken for, the other is one of the cluster's, and a vote
     /// it sends is its own. Else nothing is done, and the other is told so:
@@ -664,17 +698,14 @@ impl Cluster {
     /// its empty log, gave that member the vote the number had given to
     /// others, and the member led without what they had committed.
     pub(super) fn is_for_us(&self, caller: &Caller, msg: &Msg) -> Result<()> {
-        let (me, held, to) = (&self.config.node_id, self.held(), caller.to);
+        let (me, to) = (&self.config.node_id, caller.to);
         let not_done = |why: String| Err(unsent(io_err(format!("{why}: nothing was done with the request"))));
         let about_numbers = matches!(msg, Msg::Number | Msg::TakeNumber { .. });
         if about_numbers != (to == NO_NUMBER) {
             return not_done(format!("node {me} is asked {} over a connection for number {}", msg.kind(), to.number));
         }
-        if !about_numbers && to.cluster != held.cluster {
-            return not_done(format!("node {me} is of another cluster than the one asked for"));
-        }
-        if !about_numbers && to.number != held.number {
-            return not_done(format!("node {me} is number {} of its cluster, not number {}", held.number, to.number));
+        if let Some(why) = self.is_another(to) {
+            return not_done(why);
         }
         // (A number not known here passes: a node added while this one was
         // away may lead, and brings it up to date.)

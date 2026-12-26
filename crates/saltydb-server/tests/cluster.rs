@@ -457,6 +457,28 @@ fn nodes_speak_tls_to_each_other() {
     for n in [&a, &b, &c] {
         wait_until("the writes everywhere", || n.mdx(q) == vec![json!(7)]);
     }
+    // Two that exchange their addresses in every list, though the one that
+    // answers where the cluster has the other shows its own certificate.
+    [a, b, c].into_iter().for_each(Node::stop);
+    cl.peer_ports.swap(1, 2);
+    let [a, b, c] = [0, 1, 2].map(|i| cl.start(i, dir.path()));
+    b.ok_again("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 6.0));
+    for n in [&a, &b, &c] {
+        wait_until("the write everywhere", || n.mdx(q) == vec![json!(8)]);
+    }
+    // One removed, emptied and added again gets its number over TLS too, and
+    // is asked under no other.
+    let (s, body) = a.call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "c" })));
+    assert_eq!(s, 204, "{body}");
+    c.stop();
+    let folder = dir.path().join("c");
+    wait_until("c's folder removed", || std::fs::remove_dir_all(&folder).is_ok() || !folder.exists());
+    let c = cl.start(2, dir.path());
+    let at = json!({ "Id": "c", "Address": format!("127.0.0.1:{}", cl.peer_ports[2]) });
+    let (s, body) = b.call("POST", "/saltydb.AddNode", Some(at));
+    assert_eq!(s, 204, "{body}");
+    assert!(c.registry.cluster().unwrap().held().number > 3);
+    wait_until("the cells on the node added", || c.mdx(q) == vec![json!(8)]);
     // Plain bytes on the peer port: no answer of the protocol.
     let mut plain = std::net::TcpStream::connect(("127.0.0.1", cl.peer_ports[0])).unwrap();
     plain.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

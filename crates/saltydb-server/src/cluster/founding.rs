@@ -80,7 +80,7 @@ impl Cluster {
             for db in &founded {
                 cluster.start_groups(db)?;
             }
-            let why = waits.as_ref().map(said).unwrap_or_default();
+            let why = waits.as_ref().map(text_of).unwrap_or_default();
             let was = std::mem::replace(&mut *cluster.waits.lock(), why.clone());
             if !why.is_empty() && why != was {
                 tracing::warn!("the cluster is not founded yet: {why}");
@@ -196,7 +196,7 @@ impl Cluster {
             .iter()
             .zip(&answers)
             .filter_map(|(n, a)| {
-                let (node, why) = (format!("node {}", n.name), said(a.as_ref().err()?));
+                let (node, why) = (format!("node {}", n.name), text_of(a.as_ref().err()?));
                 Some(if why.contains(&node) { why } else { format!("{node}: {why}") })
             })
             .collect();
@@ -209,7 +209,7 @@ impl Cluster {
     /// Asks a node about numbers, whichever it has, over a connection of its
     /// own.
     pub(super) fn ask_unnumbered(&self, node: &MemberNode, msg: &Msg) -> Result<Msg> {
-        let peer = Peer::new(&MemberNode { id: 0, ..node.clone() });
+        let peer = Peer::new(&MemberNode { id: 0, ..node.clone() }, None);
         let mut s = self.connect(&peer).map_err(unsent)?;
         write_msg(&mut s, msg).map_err(unsent)?;
         let until = Instant::now() + NUMBER_WAIT;
@@ -481,7 +481,7 @@ impl Cluster {
 }
 
 /// An error's text, without the kind where it is one between nodes.
-fn said(e: &Error) -> String {
+pub(super) fn text_of(e: &Error) -> String {
     match e {
         Error::Cluster { message, .. } => message.clone(),
         other => other.to_string(),

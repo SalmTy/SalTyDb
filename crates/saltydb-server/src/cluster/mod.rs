@@ -301,6 +301,7 @@ mod resolve;
 mod serve;
 mod version;
 mod wire;
+use founding::text_of;
 use frame::*;
 #[cfg(feature = "test-support")]
 pub use members::AddStep;
@@ -335,15 +336,23 @@ struct Peer {
     /// Where its address leads (looked up within the time a connection is
     /// given: see `resolve`).
     resolver: Arc<resolve::Resolver>,
+    /// The address this node's own list has for it, where that is another:
+    /// the node may have moved there (see `Cluster::reach`).
+    listed: Option<(String, Arc<resolve::Resolver>)>,
+    /// It was reached at that one last.
+    moved: AtomicBool,
 }
 
 impl Peer {
-    fn new(node: &MemberNode) -> Arc<Peer> {
+    fn new(node: &MemberNode, listed: Option<&str>) -> Arc<Peer> {
         let MemberNode { id, name, address } = node.clone();
+        let looked_up = |address: &str| resolve::Resolver::new(address, resolve::system_lookup);
         Arc::new(Peer {
             number: id,
             name,
-            resolver: resolve::Resolver::new(&address, resolve::system_lookup),
+            resolver: looked_up(&address),
+            listed: listed.filter(|a| *a != address).map(|a| (a.to_string(), looked_up(a))),
+            moved: AtomicBool::new(false),
             address,
             pool: Mutex::new(Vec::new()),
             down_until: Mutex::new(None),
@@ -797,14 +806,17 @@ impl Cluster {
     /// This node is `held` of the cluster `m` from now on: what it knew of
     /// one it was to be founded in before is forgotten.
     fn take_up(&self, held: Numbered, m: &ClusterMembership) {
-        // (Each where the list says it is by now.)
-        let at = |n: &MemberNode| self.config.node(&n.name).map_or(n.address.clone(), |c| c.address.clone());
-        let nodes: Vec<MemberNode> = m.nodes.iter().map(|n| MemberNode { address: at(n), ..n.clone() }).collect();
-        *self.peers.write() = nodes.iter().filter(|n| n.id != held.number).map(|n| (n.id, Peer::new(n))).collect();
-        *self.names.write() = nodes.iter().map(|n| (n.id, n.name.clone())).collect();
+        *self.peers.write() = m.nodes.iter().filter(|n| n.id != held.number).map(|n| (n.id, self.peer_at(n))).collect();
+        *self.names.write() = m.nodes.iter().map(|n| (n.id, n.name.clone())).collect();
         self.gone.write().clear();
-        *self.membership.write() = ClusterMembership { nodes, ..m.clone() };
+        self.membership.write().clone_from(m);
         *self.held.write() = held;
+    }
+
+    /// Another node, to be reached where the catalog has it, or where this
+    /// node's own list does.
+    fn peer_at(&self, node: &MemberNode) -> Arc<Peer> {
+        Peer::new(node, self.config.node(&node.name).map(|n| n.address.as_str()))
     }
 
     /// This node's number and the cluster it is one of (both 0: none yet).
@@ -913,16 +925,6 @@ impl Cluster {
     }
 
     fn connect(&self, peer: &Peer) -> Result<Wire> {
-        // (Checked at each connection, not only at the start and in
-        // `add_node`: a member the catalog saved, added while another node
-        // allowed it or before this one's configuration took
-        // `AllowUnencrypted` away, is not spoken to in clear either.)
-        if !self.config.may_speak_to(&peer.address) {
-            return Err(Error::invalid(format!(
-                "Node {} ({}) is reached from other machines and the cluster has no Cluster.Tls: nothing is sent to it in clear (give every node Cluster.Tls, or set Cluster.AllowUnencrypted on every node).",
-                peer.name, peer.address
-            )));
-        }
         // (A node of another wire version is not asked again at once, and
         // one whose version is not known is asked by one request at a
         // time: the others made meanwhile get what that one found.)
@@ -934,14 +936,52 @@ impl Cluster {
         reached
     }
 
-    /// A connection to a node opened and the handshake made.
+    /// A connection to a node, at the address the catalog has for it or, where
+    /// the node is not reached there, at the one this node's own list has: a
+    /// node that moved is found by the lists alone. Whatever it was that
+    /// failed: at the first another node may run by now (the nodes' addresses
+    /// were exchanged), which answers for a number of its own. Where it was
+    /// reached last is tried first.
     fn reach(&self, peer: &Peer) -> Result<Wire> {
         let timeout = if peer.is_down() { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
+        let recorded = || self.reach_at(peer, &peer.address, &peer.resolver, timeout);
+        let Some((address, resolver)) = &peer.listed else { return recorded() };
+        let listed = || self.reach_at(peer, address, resolver, timeout);
+        let moved = peer.moved.load(Ordering::Acquire);
+        let first = if moved { listed() } else { recorded() };
+        let Err(e) = first else { return first };
+        match if moved { recorded() } else { listed() } {
+            Ok(s) => {
+                peer.moved.store(!moved, Ordering::Release);
+                Ok(s)
+            }
+            Err(other) => Err(io_err(format!("{}; {}", text_of(&e), text_of(&other)))),
+        }
+    }
+
+    /// A connection to a node at one address opened and the handshake made.
+    fn reach_at(
+        &self,
+        peer: &Peer,
+        address: &str,
+        resolver: &Arc<resolve::Resolver>,
+        timeout: Duration,
+    ) -> Result<Wire> {
+        // (Checked at each connection, not only at the start and in
+        // `add_node`: a member the catalog saved, added while another node
+        // allowed it or before this one's configuration took
+        // `AllowUnencrypted` away, is not spoken to in clear either.)
+        if !self.config.may_speak_to(address) {
+            return Err(Error::invalid(format!(
+                "Node {} ({address}) is reached from other machines and the cluster has no Cluster.Tls: nothing is sent to it in clear (give every node Cluster.Tls, or set Cluster.AllowUnencrypted on every node).",
+                peer.name
+            )));
+        }
         // (The name looked up within the same time: a lookup has no limit
         // of its own, and one of a node gone from its network took 16 s.)
-        let opened = peer.resolver.resolve(timeout).map_err(|e| io_err(e.to_string())).and_then(|addr| {
+        let opened = resolver.resolve(timeout).map_err(|e| io_err(e.to_string())).and_then(|addr| {
             TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| io_err(format!("node {} ({}) unreachable: {e}", peer.name, peer.address)))
+                .map_err(|e| io_err(format!("node {} ({address}) unreachable: {e}", peer.name)))
         });
         let s = match opened {
             Ok(s) => s,
@@ -963,12 +1003,12 @@ impl Cluster {
                 Ok(wire) => wire,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     peer.mark_down();
-                    return Err(io_err(format!("node {} ({}) did not answer: {e}", peer.name, peer.address)));
+                    return Err(io_err(format!("node {} ({address}) did not answer: {e}", peer.name)));
                 }
                 Err(e) => {
                     return Err(io_err(format!(
-                        "node {} ({}) refused the TLS connection, or its certificate does not name it: {e}",
-                        peer.name, peer.address
+                        "node {} ({address}) refused the TLS connection, or its certificate does not name it: {e}",
+                        peer.name
                     )))
                 }
             },
@@ -983,7 +1023,7 @@ impl Cluster {
                 Ok(s)
             }
             Err(Introduced::Version(theirs)) => {
-                Err(peer.wire.refuse(Instant::now(), &peer.name, &peer.address, theirs, WIRE_VERSION))
+                Err(peer.wire.refuse(Instant::now(), &peer.name, address, theirs, WIRE_VERSION))
             }
             // A node that accepts connections and does not answer (frozen).
             Err(Introduced::Silent(e)) => {

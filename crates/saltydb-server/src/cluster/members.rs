@@ -101,7 +101,7 @@ impl Cluster {
             let mut peers = self.peers.write();
             for n in m.nodes.iter().filter(|n| n.id != self.me()) {
                 if peers.get(&n.id).is_none_or(|p| p.address != n.address || p.name != n.name) {
-                    peers.insert(n.id, Peer::new(n));
+                    peers.insert(n.id, self.peer_at(n));
                 }
             }
         }
@@ -515,7 +515,7 @@ impl Cluster {
             self.gone.write().remove(&told.id);
         }
         if !told.address.is_empty() {
-            self.peers.write().entry(told.id).or_insert_with(|| Peer::new(&told));
+            self.peers.write().entry(told.id).or_insert_with(|| self.peer_at(&told));
         }
         self.see_off();
         Some(told.id)

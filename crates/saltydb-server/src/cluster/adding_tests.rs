@@ -549,3 +549,99 @@ fn a_removed_node_is_not_added_with_its_old_folder() {
         running.into_iter().chain([d]).for_each(stopped);
     }
 }
+
+/// The address the cluster's record has for a node.
+fn recorded_at(node: &Node, me: &str) -> String {
+    let m = cluster(node).membership();
+    m.id_of(me).and_then(|id| m.node(id)).unwrap().address.clone()
+}
+
+/// Nodes whose addresses were exchanged in every list find each other, though
+/// at each address the cluster has recorded another one answers. Asked to add
+/// a node it has, at the address the node has now, the cluster records that
+/// one, and the node keeps its number.
+#[test]
+fn nodes_that_exchanged_their_addresses_find_each_other() {
+    let (mut nodes, running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    let list = ["a", "b", "c"];
+    let numbered: Vec<NodeId> = running.iter().map(number).collect();
+    let before = address(&nodes, "b");
+    running.into_iter().for_each(stopped);
+    let (b, c) = (nodes.ports["b"], nodes.ports["c"]);
+    nodes.ports.extend([("b", c), ("c", b)]);
+    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, &list)).collect();
+    let all: Vec<&Node> = running.iter().collect();
+    // (None is passed over: each has what every other wrote.)
+    for (i, node) in all.iter().enumerate() {
+        let (cube, value) = (format!("K{i}"), 10.0 + i as f64);
+        write(node, "P", &cube, value);
+        wait_cell(&all, &cube, value);
+    }
+    assert_eq!(recorded_at(all[0], "b"), before);
+    // (As a node just started: another one answers at the first address. The
+    // next connection goes to the right one at once.)
+    let asking = cluster(all[0]);
+    for id in [2, 3] {
+        let node = asking.membership().node(id).cloned().unwrap();
+        asking.peers.write().insert(id, asking.peer_at(&node));
+        let told = again(|| asking.call(id, &Msg::Clock, true, Wait::For(Duration::from_secs(5))));
+        assert!(matches!(told, Msg::ClockAt(_)), "{told:?}");
+        assert!(asking.peer(id).unwrap().moved.load(Ordering::Acquire), "looked for at the wrong address each time");
+    }
+    for me in ["b", "c"] {
+        add(&nodes, all[0], me);
+        let there = || all.iter().all(|n| recorded_at(n, me) == address(&nodes, me));
+        wait_long("the new address on every node", there, || said(&all));
+    }
+    assert_eq!(all.iter().map(|n| number(n)).collect::<Vec<_>>(), numbered);
+    let at = next(all[0]);
+    add(&nodes, all[1], "b");
+    assert_eq!(next(all[0]), at, "a change where there is none");
+    write(all[0], "P", "K0", 20.0);
+    wait_cell(&all, "K0", 20.0);
+    drop(all);
+    running.into_iter().for_each(stopped);
+}
+
+/// A node that is configured at an address the cluster does not have for it
+/// asks there before it listens: where a node of its own number answers, its
+/// folder is a copy of the one that runs, and it does not start. Where nobody
+/// does, the node has moved: it starts, reaches the others, and they reach it
+/// once it was added at its new address, under the number it had. A machine
+/// that has another name in the lists by now does not find itself there.
+#[test]
+fn a_copy_of_a_node_that_runs_does_not_start() {
+    let (mut nodes, mut running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    let list = ["a", "b", "c"];
+    wait_cell(&running.iter().collect::<Vec<_>>(), "K2", 7.0);
+    let before = address(&nodes, "c");
+    stopped(running.pop().unwrap());
+    let copy = tempfile::tempdir().unwrap();
+    copied(&nodes.folder("c", "P"), copy.path());
+    let c = nodes.start("c", &list);
+    let there = number(&c);
+    nodes.ports.insert("c", crate::testkit::free_port());
+    let mut config = nodes.listing("c", &list, "a", &["P"]);
+    config.databases[0].storage.data_directory = copy.path().to_path_buf();
+    let second = Arc::new(Registry::open(&config).unwrap());
+    let e = second.start_cluster().expect_err("two nodes of one number").to_string();
+    assert!(e.contains(&format!("node c runs already, as number {there} of the cluster, at {before}")), "{e}");
+    assert!(TcpListener::bind(address(&nodes, "c")).is_ok(), "it listens");
+    stopped(second);
+    stopped(c);
+
+    let c = started(&config);
+    wait_led(&[&running[0], &running[1]]);
+    add(&nodes, &running[0], "c");
+    assert_eq!(number(&c), there);
+    write(&running[1], "P", "K0", 9.0);
+    wait_cell(&[&c], "K0", 9.0);
+    running.into_iter().chain([c]).for_each(stopped);
+
+    // The same address, spelled in another way.
+    config.cluster.as_mut().unwrap().nodes[2].address = format!("127.0.0.1:0{}", nodes.ports["c"]);
+    let c = started(&config);
+    assert_eq!(number(&c), there);
+    assert_ne!(recorded_at(&c, "c"), config.cluster.unwrap().nodes[2].address);
+    stopped(c);
+}

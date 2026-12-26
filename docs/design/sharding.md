@@ -512,6 +512,13 @@ node left on another release stays out of the cluster until it runs the same one
   A node that is one of the cluster's already is told no number: where it holds the one the cluster
   knows it by, what is left of its adding is finished, and else it is refused (`400`): remove it,
   empty its data folders, add it again.
+  It is also how a node's new address is recorded. A node is connected to at the address the
+  catalog has for it, and where that fails, whatever it was that failed, at the one in the
+  connecting node's own list: another node may answer at the first by now, and says so in the
+  handshake, as the connection is for a number. The one that led to it last is tried first. A node
+  that starts at another address than the recorded one asks there for its own number before it
+  listens, and does not start where it is told: its folder is a copy of a node's that runs. (Not
+  seen: a copy at the same address, or one started while the other is stopped.)
   A change is worked out from what the catalog records, by a node that has the whole catalog and is
   named in it: what a node was told as it took its number may never have been recorded.
   One that failed halfway is finished by asking for it again, through any node: every catalog is
