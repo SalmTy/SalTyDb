@@ -174,6 +174,62 @@ fn a_groups_members_are_changed_to_what_the_catalog_has_only() {
     drop(registry);
 }
 
+/// A node is taken into a group once the change of its members before that is
+/// committed, as every other change is made. (Refused at once, `AddNode` and
+/// `RemoveNode` answered `503` where a group had changed its leader a moment
+/// before: "membership change is blocked".)
+#[test]
+fn a_node_joins_a_group_once_the_change_before_is_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 1, &["a"], WIRE_SECRET);
+    let db = registry.get("P").unwrap().clone();
+    [None, Some(0)].into_iter().for_each(|group| start_group(&cluster, &db, group, None).unwrap());
+    wait_for(|| [None, Some(0)].iter().all(|g| cluster.raft("P", *g).is_some_and(|raft| cluster.is_leader(&raft))));
+    let raft = cluster.raft("P", Some(0)).unwrap();
+    // Node b, which hears its leader and does not take the entries it sends
+    // until it is let go.
+    static TAKES: AtomicBool = AtomicBool::new(false);
+    let b = node_b_answering(|asked| match asked {
+        Msg::Append { req, .. } => {
+            while !req.entries.is_empty() && !TAKES.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Msg::AppendOk(net::Appended::Upto(req.entries.last().map(|e| e.log_id).or(req.prev_log_id)))
+        }
+        _ => Msg::Ok,
+    });
+    // The shard placed on it, then on node c too (which is not there).
+    let mut m = cluster.membership();
+    for (name, address) in [("b", b.peer(2).unwrap().address.clone()), ("c", "127.0.0.1:2".into())] {
+        let id = m.next;
+        m.next += 1;
+        m.nodes.push(MemberNode { id, name: name.into(), address });
+        m.shards[0].push(id);
+        db.execute(vec![Op::SetClusterMembership { membership: m.clone() }]).unwrap();
+    }
+    assert_eq!(m.shards[0], [1, 2, 3]);
+    let r = raft.clone();
+    cluster.run(async move { r.add_learner(2, BasicNode::default(), false).await }).unwrap().unwrap();
+    let r = raft.clone();
+    cluster.handle.spawn(async move { r.change_membership(BTreeSet::from([1, 2]), false).await });
+    let voters = || raft.metrics().borrow_watched().membership_config.membership().voter_ids().count();
+    wait_for(|| voters() == 2 && acknowledged_for(&raft.metrics().borrow_watched(), 1).is_some());
+    std::thread::scope(|s| {
+        let joins = s.spawn(|| cluster.change_group_local("P", Some(0), &m.nodes, true, db.last_lsn()));
+        std::thread::sleep(Duration::from_millis(700));
+        let early = joins.is_finished();
+        TAKES.store(true, Ordering::SeqCst);
+        let nodes = || raft.metrics().borrow_watched().membership_config.membership().nodes().count();
+        // (Taken in once the change before is made.)
+        if !early {
+            wait_for(|| nodes() == 3);
+        }
+        registry.shutdown();
+        let answer = joins.join().unwrap();
+        assert!(!early, "not waited for: {answer:?}");
+    });
+}
+
 /// The leader of the catalog that has yet to apply what it committed waits
 /// for that where a node catches up with the catalog, and tells the others
 /// that position: another node may have applied the change before. (It took

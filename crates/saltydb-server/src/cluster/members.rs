@@ -79,6 +79,14 @@ pub(super) fn newest(mut databases: Vec<Arc<Database>>) -> Option<ClusterMembers
     databases.iter().filter_map(|db| db.model().cluster.clone()).max_by_key(|m| m.next)
 }
 
+/// Whether a change of a group's members is refused for now: one before it
+/// is still committing, or the leader was just elected and its first entry
+/// has yet to commit.
+fn comes_too_soon(e: &RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> bool {
+    use openraft::errors::ChangeMembershipError::{InProgress, UncommittedLeaderLog};
+    matches!(e, RaftError::APIError(ClientWriteError::ChangeMembershipError(InProgress(_) | UncommittedLeaderLog(_))))
+}
+
 impl Cluster {
     /// Takes a membership the catalog applied: new peers become reachable,
     /// each database keeps the shards placed here, and the groups of shards
@@ -682,10 +690,20 @@ impl Cluster {
             });
         }
         for n in members.iter().filter(|n| !current.contains(&n.id)) {
-            let (r, id) = (raft.clone(), n.id);
-            let added = self.run(async move {
-                tokio::time::timeout(WRITE_TIMEOUT, r.add_learner(id, BasicNode::default(), true)).await
-            })?;
+            let id = n.id;
+            let deadline = Instant::now() + WRITE_TIMEOUT;
+            let added = loop {
+                let r = raft.clone();
+                let added = self.run(async move {
+                    tokio::time::timeout(WRITE_TIMEOUT, r.add_learner(id, BasicNode::default(), true)).await
+                })?;
+                match added {
+                    Ok(Err(e)) if comes_too_soon(&e) && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    added => break added,
+                }
+            };
             match added {
                 Ok(Ok(_)) => {}
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
@@ -734,12 +752,7 @@ impl Cluster {
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
                     Ok(Msg::NotLeader { leader: f.leader_id })
                 }
-                // (A change before this one still committing, or a leader
-                // just elected whose first entry has yet to commit.)
-                Ok(Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
-                    openraft::errors::ChangeMembershipError::InProgress(_)
-                    | openraft::errors::ChangeMembershipError::UncommittedLeaderLog(_),
-                )))) if Instant::now() < deadline => {
+                Ok(Err(e)) if comes_too_soon(&e) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
