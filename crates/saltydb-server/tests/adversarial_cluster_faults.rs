@@ -3454,12 +3454,30 @@ fn a_node_stopped_while_it_installs_a_snapshot_of_runs_starts_again() {
     // The node starts, and stops when it has begun to write run files
     // (the list of those no checkpoint names is written first, and removed
     // once a checkpoint names them).
+    // That list is there for some milliseconds: where this thread did not
+    // run in them the node is done, and is put back to where it was.
     let mark = fleet.folder(2).join("runs.unnamed");
-    fleet.start(2);
-    let began = Instant::now();
-    while !mark.exists() {
-        assert!(began.elapsed() < Duration::from_secs(30), "the node wrote no run file");
-        std::thread::yield_now();
+    let was = tempfile::tempdir().unwrap();
+    copy_dir(&fleet.folder(2), was.path()).unwrap();
+    let started_until_marked = || {
+        let node = fleet.start(2);
+        let began = Instant::now();
+        while !mark.exists() {
+            assert!(began.elapsed() < Duration::from_secs(30), "the node wrote no run file");
+            if node.db().model().cube("Grid").is_ok() && own(&node) == CellValue::Number(5005.0) && !mark.exists() {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    };
+    let mut tries = 1;
+    while !started_until_marked() {
+        tries += 1;
+        assert!(tries <= 20, "the node was done each time before it was seen to begin");
+        fleet.stop(2);
+        std::fs::remove_dir_all(fleet.folder(2)).unwrap();
+        copy_dir(was.path(), &fleet.folder(2)).unwrap();
     }
     fleet.slots[2].lock().unwrap().take().unwrap().halt();
     // (Whatever of the stopped node was still at work has ended.)
