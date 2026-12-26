@@ -436,7 +436,11 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
 * A cube of rights is made over the dimensions of the table, in that order (`}ProcessSecurity`,
   `}ChoreSecurity`, `}ClientGroups` and `}Capabilities` over theirs too): over others it is
   refused (`400`), as rights are read by position. So is a `}CellSecurity_<cube>` whose dimensions
-  are not some of the cube's followed by `}Groups`: it would restrict nothing.
+  are not some of the cube's followed by `}Groups`: it would restrict nothing. One made so by an
+  earlier version still opens and acts as it did: a warning in the server's log
+  (`MessageLogEntries`) names it each time its database opens, and what is wrong with it, and
+  `Problems` of [`saltydb.AccessReview`](rest-api.md) lists it. Delete it and make it again (in one
+  change set, as what a missing security cube would govern is open).
 * A user's right is the highest right of any of their groups.
 * While a security cube does not exist, everything it would govern is fully accessible. Once it
   exists, an object without an entry for any of the user's groups is `NONE`.

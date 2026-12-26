@@ -107,6 +107,10 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
     let finer = |prefix: &str| -> Vec<String> {
         model.cubes().filter_map(|c| c.name().strip_prefix(prefix).map(str::to_string)).collect()
     };
+    let problems: Vec<Value> = security::misshapen_cubes(model)
+        .into_iter()
+        .map(|(cube, what)| json!({ "Cube": cube, "Message": what }))
+        .collect();
     Ok(Reply::json(
         200,
         json!({
@@ -114,6 +118,7 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
             "Users": users,
             "ElementSecurity": finer(security::ELEMENT_SECURITY_PREFIX),
             "CellSecurity": finer(security::CELL_SECURITY_PREFIX),
+            "Problems": problems,
         }),
     ))
 }

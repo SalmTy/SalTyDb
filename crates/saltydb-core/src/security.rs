@@ -519,6 +519,34 @@ fn misshapen<'m>(
     (!fits).then(|| (format!("some of the cube's, then {last}"), false))
 }
 
+/// The security cubes of a model with other dimensions than they are read
+/// by, as they could be made before that was refused (see `keep_shape`):
+/// each one's name, and what is wrong with it. They stay as they are.
+pub fn misshapen_cubes(model: &Model) -> Vec<(String, String)> {
+    let dimensions = |c: &str| model.cube(c).ok().map(|c| c.dimensions());
+    let wrong = |cube: &std::sync::Arc<Cube>| {
+        let (wanted, misplaced) = misshapen(cube.name(), cube.dimensions(), dimensions)?;
+        let effect = match misplaced {
+            true => "rights are read by position, so what is written in it holds for other names or for none",
+            false => "it restricts nothing, whatever is written in it",
+        };
+        let (name, has) = (cube.name(), cube.dimensions().join(", "));
+        let what = format!(
+            "The dimensions of the security cube '{name}' are {has}, not {wanted}: {effect}. Delete it and make it again."
+        );
+        Some((name.to_string(), what))
+    };
+    model.cubes().filter(|c| is_security_cube(c.name())).filter_map(wrong).collect()
+}
+
+/// Says in the server's log which security cubes of a database just opened
+/// are misshapen (see `misshapen_cubes`).
+pub(crate) fn warn_of_misshapen(database: &str, model: &Model) {
+    for (cube, what) in misshapen_cubes(model) {
+        tracing::warn!(database, cube, "{what}");
+    }
+}
+
 /// Whether a cell of a cube of group rights (`}CubeSecurity`,
 /// `}ProcessSecurity`, `}ElementSecurity_<dim>`) is the right of one of the
 /// built-in groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,

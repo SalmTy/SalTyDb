@@ -819,6 +819,7 @@ impl Database {
         if left_out > 0 {
             tracing::warn!(records = left_out, "cell writes that were never acknowledged are left out: the catalog record they follow did not reach the disk");
         }
+        crate::security::warn_of_misshapen(db.name(), &db.model());
         if left_out > 0 || past_the_end > 0 {
             // Out of the log before anything is written: the catalog's next
             // records take the numbers those were tagged with, and a later

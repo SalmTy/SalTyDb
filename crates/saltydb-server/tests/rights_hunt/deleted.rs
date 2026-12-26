@@ -1,5 +1,6 @@
 //! What is deleted with an object and what a lock keeps from it: locked
-//! dimensions and cubes, the cubes that restrict a cube's cells.
+//! dimensions and cubes, the cubes that restrict a cube's cells, and those
+//! left from before that restrict nothing.
 
 use super::kit::*;
 use saltydb_core::ops::LockTarget;
@@ -288,4 +289,78 @@ fn a_log_of_deletions_that_are_refused_now_opens() {
     // Deleted now, its cell security goes with it.
     s.admin("DELETE", "Cubes('C')", Value::Null);
     assert_eq!(guards(&s), [false, false]);
+}
+
+// ----- security cubes of a wrong shape from before -----
+
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The server started again, and what it logged of each cube as it opened
+/// its databases (in the form of its event log, that `MessageLogEntries`
+/// reads: an operator of a database is shown the lines that name it).
+fn reopened(s: Server) -> (Server, Vec<Value>) {
+    let written = Logged::default();
+    let to = written.clone();
+    let subscriber = tracing_subscriber::fmt().json().with_writer(move || to.clone()).finish();
+    // (Two subscribers: see `logged` in `cluster/tests.rs`.)
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let s = tracing::subscriber::with_default(subscriber, || s.restarted());
+    let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+    let lines = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+    (s, lines.filter(|l| !l["fields"]["cube"].is_null()).collect())
+}
+
+#[test]
+fn a_security_cube_of_a_wrong_shape_is_reported_as_its_database_opens() {
+    let s = started();
+    s.cells("G1", &[("b", "v", "NONE")]);
+    let (s, lines) = reopened(s);
+    assert_eq!(lines, Vec::<Value>::new());
+    assert_eq!(s.admin("POST", "saltydb.AccessReview", json!({})).body["Problems"], json!([]));
+    // As a log of before holds them: applied, not asked about.
+    s.dim("Y", "y1 y2", "");
+    s.cube("D", &["A", "M"]);
+    let dims = |d: &[&str]| d.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+    {
+        let db = s.registry.databases().next().unwrap().clone();
+        let make = |name: &str, d: &[&str]| Op::CreateCube { name: name.into(), dimensions: dims(d) };
+        let ops = [make("}CubeSecurity", &["}Groups", "}Cubes"]), make("}CellSecurity_D", &["A", "Y", "}Groups"])];
+        db.apply_catalog_entry(db.last_lsn() + 1, 1_700_000_000_000_000, &ops).unwrap().unwrap();
+    }
+    let (s, lines) = reopened(s);
+    let of = |cube: &str| {
+        let line = lines.iter().find(|l| l["fields"]["cube"] == cube).unwrap_or_else(|| panic!("{cube}: {lines:?}"));
+        assert_eq!((&line["level"], &line["fields"]["database"]), (&json!("WARN"), &json!("db")));
+        line["fields"]["message"].as_str().unwrap().to_string()
+    };
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let (turned, unfit) = (of("}CubeSecurity"), of("}CellSecurity_D"));
+    assert!(turned.contains("are }Groups, }Cubes, not }Cubes, }Groups: rights are read by position"), "{turned}");
+    assert!(unfit.contains("are A, Y, }Groups") && unfit.contains("it restricts nothing"), "{unfit}");
+    // It is open as before, and an administrator's review names them.
+    assert_eq!(s.cell("a", "v"), 10);
+    let review = s.admin("POST", "saltydb.AccessReview", json!({}));
+    let problems = review.body["Problems"].as_array().unwrap();
+    let said: Vec<(&str, &str)> =
+        problems.iter().map(|p| (p["Cube"].as_str().unwrap(), p["Message"].as_str().unwrap())).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.contains(&("}CubeSecurity", &*turned)) && said.contains(&("}CellSecurity_D", &*unfit)), "{said:?}");
+    s.by("u1", "POST", "saltydb.AccessReview", json!({})).refused(400, "63");
+    // Deleted and made again as it says, nothing is left to report.
+    s.admin("DELETE", &at_cube("}CubeSecurity"), Value::Null);
+    s.admin("DELETE", &at_cube("}CellSecurity_D"), Value::Null);
+    s.cube("}CellSecurity_D", &["A", "}Groups"]);
+    let (_s, lines) = reopened(s);
+    assert_eq!(lines, Vec::<Value>::new());
 }
