@@ -591,6 +591,11 @@ fn readers_on_copies_never_see_half_a_transfer() {
         .map(|i| json!({ "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('R{i}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"], "Value": 100 }))
         .collect();
     nodes[0].ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
+    // (A replica may be a heartbeat behind the leader: read at once, one now
+    // and then had nothing of the first write yet, a total of 0 and no cell,
+    // which was taken for half a transfer.)
+    let total = "SELECT {[Region].[Region].[Total]} ON 0 FROM [K0] WHERE ([Measure].[Measure].[Units])";
+    wait_until("the first write on every node", || nodes.iter().all(|n| n.try_mdx(total) == Some(vec![json!(1000)])));
     let nodes = Arc::new(nodes);
     let n2 = nodes.clone();
     let bad = within(120, "transfers", move || {
