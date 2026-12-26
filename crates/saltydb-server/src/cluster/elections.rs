@@ -75,6 +75,26 @@ pub(super) struct Campaign {
     pub(super) ahead: tokio::sync::Notify,
     /// It is to call no elections (see `Cluster::hold`).
     pub(super) held: AtomicBool,
+    /// Nor is it here: the catalog has placed the group elsewhere, and a
+    /// leader was heard a moment ago (see `Cluster::retire_if_removed`).
+    pub(super) leaves: AtomicBool,
+}
+
+impl Campaign {
+    /// Whether the member is to call no elections for now.
+    pub(super) fn calls_none(&self) -> bool {
+        self.held.load(Ordering::Acquire) || self.leaves.load(Ordering::Acquire)
+    }
+
+    /// Has the library call the member's elections, unless it is to call
+    /// none.
+    pub(super) fn let_library_call(&self, raft: &Raft) {
+        raft.runtime_config().elect(!self.calls_none());
+        // (Told to call none in between.)
+        if self.calls_none() {
+            raft.runtime_config().elect(false);
+        }
+    }
 }
 
 /// Whether a vote was refused so that the member that asked for it is the
@@ -164,9 +184,8 @@ pub(super) async fn space_elections(
                         cluster.retire_later(&db, group);
                     }
                     let wait = pause(failed, timeout, saved, anywhere());
-                    // (Not one that is to call no election: see
-                    // `Cluster::hold`.)
-                    if next.is_some() || (!wait.is_zero() && !campaign.held.load(Ordering::Acquire)) {
+                    // (Not one that is to call no election.)
+                    if next.is_some() || (!wait.is_zero() && !campaign.calls_none()) {
                         raft.runtime_config().elect(false);
                         next = Some(if std::mem::take(&mut ahead) { soon() } else { Instant::now() + wait });
                     }
@@ -174,9 +193,9 @@ pub(super) async fn space_elections(
                 term = now;
             }
             // (By none until it is let go: that has the library call them.)
-            None if campaign.held.load(Ordering::Acquire) => next = None,
+            None if campaign.calls_none() => next = None,
             None if led_since.is_some() => {
-                raft.runtime_config().elect(true);
+                campaign.let_library_call(&raft);
                 next = None;
             }
             None => {

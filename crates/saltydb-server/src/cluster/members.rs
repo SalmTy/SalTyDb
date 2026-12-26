@@ -871,10 +871,29 @@ impl Cluster {
     /// elections nobody answers for good. (Numbers are not given twice: a
     /// group whose members were changed after the last this voter knows, and
     /// do not have it, is one it was taken out of.)
+    ///
+    /// A member that hears from a leader calls no election from the moment
+    /// the catalog places the group elsewhere until the others were asked
+    /// and none said that it is left out (the group has no leader then, and
+    /// may need this one). Left out, it hears of the leader no more and is
+    /// shut down a second or two later; by then it had called an election.
+    /// The others refused it, but the vote for itself in a later term was in
+    /// its folder: started again, as the group was placed here again
+    /// (`RemoveNode` right after `AddNode`), it refused the group's leader,
+    /// which stepped down, and the group elected another. With much to do
+    /// that took longer than the change waited for it.
     fn retire_if_removed(&self, db: &str, group: Group) -> bool {
         let placed = self.members(group).contains(&self.me());
         if placed && !self.raft(db, group).is_some_and(|raft| self.calls_in_vain(&raft)) {
             return true;
+        }
+        let heard = |raft: &Raft| {
+            use openraft::Instant as _;
+            let at = raft.metrics().borrow_watched().last_leader_contact;
+            at.is_some_and(|at| at.elapsed() < CONTACT_FRESH)
+        };
+        if !placed && self.raft(db, group).is_some_and(|raft| heard(&raft)) {
+            self.leaves(db, group, true);
         }
         #[cfg(feature = "test-support")]
         while self.retire_held.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
@@ -886,12 +905,11 @@ impl Cluster {
         // it, which it does to no node left out. Shut down for it, the change
         // of the group's members waited out its time. Nor while nobody
         // can be asked: cut off, it asks again.)
-        use openraft::Instant as _;
-        let heard = raft.metrics().borrow_watched().last_leader_contact;
-        if heard.is_some_and(|at| at.elapsed() < CONTACT_FRESH) {
+        if heard(&raft) {
             return false;
         }
         if !self.left_out_by_the_others(db, group) {
+            self.leaves(db, group, false);
             // (Placed here, it is asked again after its next election.)
             return placed;
         }
@@ -926,6 +944,16 @@ impl Cluster {
         true
     }
 
+    /// Has this node's member of a group call no elections as it is on its
+    /// way out, or call them again (see `retire_if_removed`).
+    fn leaves(&self, db: &str, group: Group, leaves: bool) {
+        let campaign = self.campaigns.lock().get(&(db.to_string(), group)).cloned();
+        let (Some(campaign), Some(raft)) = (campaign, self.raft(db, group)) else { return };
+        if campaign.leaves.swap(leaves, Ordering::AcqRel) != leaves {
+            campaign.let_library_call(&raft);
+        }
+    }
+
     /// Whether this node's member of a group is a voter that knows of no
     /// leader.
     fn calls_in_vain(&self, raft: &Raft) -> bool {
@@ -953,6 +981,7 @@ impl Cluster {
         let grace = Duration::from_millis(self.config.election_timeout_ms * 4);
         let started = std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || {
             if joint {
+                this.leaves(&db, group, true);
                 std::thread::sleep(grace);
             }
             // Asked again while the catalog places the group elsewhere and
@@ -962,6 +991,8 @@ impl Cluster {
             while !this.retire_if_removed(&db, group) && !this.stop.load(Ordering::Acquire) {
                 std::thread::sleep(grace);
             }
+            // (Kept, as the group is placed here again.)
+            this.leaves(&db, group, false);
             this.retiring.lock().remove(&(db, group));
         });
         if let Err(e) = started {

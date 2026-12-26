@@ -1228,9 +1228,29 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     assert_eq!(shard_of(&nodes[0], 0)["LedHere"], json!(true), "a leads shard 0 still");
     assert_eq!(shard_of(&nodes[2], 0)["Term"], json!(0), "c's member of shard 0 started again");
 
-    // d leaves: shard 1 is placed back on b, which takes it up again.
+    // d leaves: shard 1 is placed back on b, which takes it up again, and
+    // shard 0 on c. Neither group's leader is deposed for it. (c had called
+    // an election after it was left out, before it was shut down: started
+    // again with its vote for itself in a later term, it refused a, which
+    // stepped down. The change failed now and then on a busy machine, with
+    // "did not catch up" or "No leader".)
+    let led = |nodes: &[Node]| {
+        [0, 1].map(|s| {
+            let g = shard_of(&nodes[0], s);
+            (g["Leader"].clone(), g["Term"].clone())
+        })
+    };
+    let before_d_left = led(&nodes);
+    let d_led = before_d_left.each_ref().map(|(leader, _)| *leader == json!("d"));
     let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
     assert_eq!(s, 204, "{body}");
+    wait_until("c's member of shard 0 caught up", || {
+        let g = shard_of(&nodes[2], 0);
+        g["Term"] != json!(0) && g["AppliedIndex"] == shard_of(&nodes[0], 0)["AppliedIndex"]
+    });
+    for (s, was) in before_d_left.iter().enumerate().filter(|(s, _)| !d_led[*s]) {
+        assert_eq!(led(&nodes)[s], *was, "the leader of shard {s} was deposed as a node was taken back");
+    }
     let left = nodes[0].registry.cluster().unwrap().membership();
     assert!(left.shards[1].contains(&b), "shard 1 placed back on b: {left:?}");
     nodes.pop().unwrap().stop();

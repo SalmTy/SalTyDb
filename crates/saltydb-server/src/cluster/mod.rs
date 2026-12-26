@@ -882,10 +882,11 @@ impl Cluster {
         let raft =
             self.raft(db, group).ok_or_else(|| io_err(format!("no member of {} here", group_name(db, group))))?;
         raft.runtime_config().heartbeat(!held);
-        if let Some(campaign) = self.campaigns.lock().get(&(db.to_string(), group)) {
+        let campaign = self.campaigns.lock().get(&(db.to_string(), group)).cloned();
+        if let Some(campaign) = campaign {
             campaign.held.store(held, Ordering::Release);
+            campaign.let_library_call(&raft);
         }
-        raft.runtime_config().elect(!held);
         Ok(())
     }
 

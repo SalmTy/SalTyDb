@@ -328,9 +328,14 @@ fn a_member_placed_here_again_that_reads_of_its_removal_is_not_shut_down() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(raft().is_some(), "shut down while its leader writes to it");
+    // (Nor does it call elections on its way out; it does again where the
+    // others still count on it and there is no leader.)
+    let calls_none = || cluster.campaigns.lock().get(&("P".to_string(), Some(mine))).unwrap().calls_none();
+    assert!(calls_none(), "calls elections on its way out");
     *says.lock() = vec![1, 2];
     std::thread::sleep(Duration::from_millis(3000));
     assert!(raft().is_some(), "shut down while it is being taken in");
+    assert!(!calls_none(), "calls no election though the group may need it");
     with_b_at(&cluster, "127.0.0.1:1");
     std::thread::sleep(Duration::from_millis(3000));
     assert!(raft().is_some(), "shut down while it is cut off");
