@@ -200,7 +200,7 @@ impl<'a> Evaluator<'a> {
             ("levels", V::Hier(h)) => match arg(0) {
                 Some(a) => match self.eval_scalar(a, ctx)? {
                     V::Num(n) => {
-                        let deepest = self.h(h).level_count().saturating_sub(1);
+                        let deepest = self.levels_seen(h).saturating_sub(1);
                         // (A level the hierarchy does not have is an error, as on the
                         // reference server.)
                         if n < 0.0 || n as u32 > deepest {
@@ -217,7 +217,7 @@ impl<'a> Evaluator<'a> {
                 },
                 None => V::Levels(h),
             },
-            ("count", V::Levels(h)) => V::Num(f64::from(self.h(h).level_count())),
+            ("count", V::Levels(h)) => V::Num(f64::from(self.levels_seen(h))),
             // Runtime errors the reference server reports as the cell value.
             ("ordinal", V::Member(_)) => V::Str("ORDINAL: Object not a level (rte 160)".into()),
             ("membervalue", V::Member(_)) => V::Str("MEMBERVALUE: the member has no value of its own".into()),
@@ -657,6 +657,13 @@ impl<'a> Evaluator<'a> {
             .collect();
         let target = there.cube.clone();
         self.read_named(&target, ids)
+    }
+
+    /// How many levels a hierarchy has for the user: down to the deepest
+    /// with a member they may read.
+    fn levels_seen(&self, h: u16) -> u32 {
+        let (d, h) = (&self.hiers[h as usize].dim, self.h(h));
+        self.filter.deepest_level(d, h).unwrap_or_else(|| h.level_count())
     }
 
     /// Whether cells of a cube an expression names may be hidden from the

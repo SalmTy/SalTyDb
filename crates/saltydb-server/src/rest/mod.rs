@@ -1860,7 +1860,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
             if name == "Elements" && !count_only =>
         {
             let reply = get_collection(&model, Some(subset.clone()), &name, &call)?;
-            Ok(with_etag(reply, &subset))
+            Ok(with_etag(&model, reply, &subset))
         }
         ("GET", Target2::Collection { parent, name }) => get_collection(&model, parent, &name, &call),
         ("GET", Target2::ViewAxis { view: ref view @ Node::View(ref c, ref v, _), axis }) if !count_only => {
@@ -2080,10 +2080,10 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
     // the collection's first where a filter leaves nothing.
     if opts.select.is_some() {
         match items.first() {
-            Some(first) => check_select(first, opts)?,
+            Some(first) => check_select(model, first, opts)?,
             None => {
                 if let Some(first) = collection_iter(model, &parent, name).first() {
-                    check_select(&first, opts)?;
+                    check_select(model, &first, opts)?;
                 }
             }
         }
@@ -2102,8 +2102,10 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
     };
     // The reference server tags element collections with their hierarchy's entity tag.
     Ok(match &parent {
-        Some(Node::Hierarchy(d, h)) if name == "Elements" => with_etag(reply, &Node::Hierarchy(d.clone(), h.clone())),
-        Some(Node::Element(d, h, _)) => with_etag(reply, &Node::Hierarchy(d.clone(), h.to_string())),
+        Some(Node::Hierarchy(d, h)) if name == "Elements" => {
+            with_etag(model, reply, &Node::Hierarchy(d.clone(), h.clone()))
+        }
+        Some(Node::Element(d, h, _)) => with_etag(model, reply, &Node::Hierarchy(d.clone(), h.to_string())),
         _ => reply,
     })
 }
@@ -2143,7 +2145,7 @@ fn get_view_axis(
 
 /// A selected property that the entity does not have is an error, as on the
 /// reference server (asked of the entities of the model's own kinds).
-fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
+fn check_select(model: &Model, node: &Node, opts: &QueryOptions) -> R<()> {
     let Some(select) = &opts.select else { return Ok(()) };
     if !matches!(
         node,
@@ -2157,7 +2159,7 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
     ) {
         return Ok(());
     }
-    let props = node.props();
+    let props = node.props(model);
     for s in select {
         let head = s.split('/').next().unwrap_or(s);
         if head == "*" || head.starts_with('@') || head.contains('.') || head == "$ref" {
@@ -2179,7 +2181,7 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
 /// An entity read.
 fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
     let Call { opts, prefix, .. } = *call;
-    check_select(&node, opts)?;
+    check_select(model, &node, opts)?;
     check_names(node.type_name(), opts, false)?;
     let ctx_type = match &node {
         Node::View(..) => "NativeView",
@@ -2192,12 +2194,12 @@ fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
         }
     } else if !opts.expand.is_empty() {
         if let Some(reply) = stream_entity(model, &node, opts, ctx.clone())? {
-            return Ok(with_etag(reply, &node));
+            return Ok(with_etag(model, reply, &node));
         }
     }
     let mut v = render_entity(model, &node, opts)?;
     prepend_context(&mut v, ctx);
-    Ok(with_etag(Reply::json(200, v), &node))
+    Ok(with_etag(model, Reply::json(200, v), &node))
 }
 
 /// An entity created in a collection, answered with what was made.
@@ -2227,7 +2229,7 @@ fn post_create(db: &mut dyn Backend, parent: Option<Node>, name: &str, call: &Ca
     };
     let mut v = render_entity(&model, &node, &QueryOptions::default())?;
     prepend_context(&mut v, format!("{prefix}$metadata#{}/$entity", node.context_path()));
-    let reply = with_etag(Reply::json(201, v), &node);
+    let reply = with_etag(&model, Reply::json(201, v), &node);
     Ok(reply.with_header("Location", format!("{prefix}{}", node.entity_path())))
 }
 
@@ -2366,8 +2368,8 @@ fn bound_function(
 }
 
 /// Adds the entity's `ETag` header (the reference server sends it for single entities).
-fn with_etag(reply: Reply, node: &Node) -> Reply {
-    match node.etag(&node.props()) {
+fn with_etag(model: &Model, reply: Reply, node: &Node) -> Reply {
+    match node.etag(&node.props(model)) {
         Some(tag) => reply.with_header("ETag", tag),
         None => reply,
     }

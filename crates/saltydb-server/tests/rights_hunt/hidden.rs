@@ -269,3 +269,121 @@ fn the_attributes_of_a_hidden_dimension_are_hidden_with_it() {
     s.rights("}CubeSecurity", "G1", "}ElementAttributes_H:NONE");
     assert!(!s.names("u1", "Cubes?$select=Name").contains(&attributes.to_string()));
 }
+
+// ----- counts -----
+
+fn cardinality(s: &Server, who: &str, path: &str) -> Value {
+    s.get(who, &format!("{path}?$select=Cardinality")).ok().body["Cardinality"].clone()
+}
+
+fn levels(s: &Server, who: &str, path: &str) -> Vec<i64> {
+    let r = s.get(who, &format!("{path}/Levels?$select=Cardinality"));
+    r.ok().body["value"].as_array().unwrap().iter().map(|l| l["Cardinality"].as_i64().unwrap()).collect()
+}
+
+fn count(s: &Server, who: &str, path: &str) -> String {
+    s.get(who, &format!("{path}/$count")).ok().text.clone()
+}
+
+#[test]
+fn hidden_elements_are_counted_nowhere() {
+    let s = started();
+    // `y` is under both totals, `deep` alone on the last level.
+    s.dim("E", "T1:C T2:C mid:C x y z deep", "T1>x T1>y T2>y T2>mid mid>deep T2>z");
+    s.elements("E", "G1", "T1:READ mid:READ x:READ y:READ z:READ");
+    let e = hier("E");
+    // T2 and deep are hidden: `y` is under T1 alone then.
+    assert_eq!((cardinality(&s, "u1", &e), cardinality(&s, ADMIN, &e)), (json!(5), json!(8)));
+    assert_eq!(
+        (count(&s, "u1", &format!("{e}/Members")), count(&s, ADMIN, &format!("{e}/Members"))),
+        ("5".into(), "8".into())
+    );
+    assert_eq!(
+        (count(&s, "u1", &format!("{e}/Elements")), count(&s, ADMIN, &format!("{e}/Elements"))),
+        ("5".into(), "7".into())
+    );
+    assert_eq!((levels(&s, "u1", &e), levels(&s, ADMIN, &e)), (vec![1, 4], vec![2, 4, 1]));
+    assert_eq!(
+        (count(&s, "u1", &format!("{e}/Levels")), count(&s, ADMIN, &format!("{e}/Levels"))),
+        ("2".into(), "3".into())
+    );
+    s.get("u1", &format!("{e}/Levels(2)")).refused(404, "278");
+    s.get(ADMIN, &format!("{e}/Levels(2)")).ok();
+    // The same to a query, on the hierarchy of an axis and in a filter.
+    s.cube("Q", &["E", "M"]);
+    let q = "SELECT {[E].[E].Members} ON 0 FROM [Q]";
+    let seen = |who: &str| {
+        let r = s.mdx(
+            who,
+            "$expand=Axes($expand=Hierarchies($select=Cardinality),Tuples($expand=Members($select=Name)))",
+            q,
+        );
+        let axis = &r.ok().body["Axes"][0];
+        (axis["Hierarchies"][0]["Cardinality"].clone(), axis["Tuples"].as_array().unwrap().len())
+    };
+    assert_eq!((seen("u1"), seen(ADMIN)), ((json!(5), 5), (json!(8), 8)));
+    let filtered = |who: &str, n: i32| s.names(who, &format!("Dimensions('E')/Hierarchies?$filter=Cardinality eq {n}"));
+    assert_eq!((filtered("u1", 5).len(), filtered("u1", 8).len(), filtered(ADMIN, 8).len()), (1, 0, 1));
+    assert_eq!(
+        (s.formula("u1", "[E].[E].Levels.Count"), s.formula(ADMIN, "[E].[E].Levels.Count")),
+        (json!(2), json!(3))
+    );
+    assert!(!s.ask("u1", "[E].[E].Levels(2).Members.Count").text.contains("0 to 2"));
+    // A dimension without rights on its elements is counted as it is.
+    assert_eq!(cardinality(&s, "u1", &hier("A")), 4);
+}
+
+#[test]
+fn an_element_under_hidden_parents_alone_is_counted_once() {
+    let s = started();
+    s.dim("E", "T1:C T2:C T3:C S:C a b", "T1>S T2>S T3>b S>a T1>a");
+    s.elements("E", "G1", "S:READ a:READ b:READ");
+    let e = hier("E");
+    // (To an administrator S and what is under it twice, a once more.)
+    assert_eq!(cardinality(&s, ADMIN, &e), 9);
+    assert_eq!(cardinality(&s, "u1", &e), 3);
+    assert_eq!(s.names("u1", &format!("{e}/Members")), ["S", "a", "b"]);
+    assert_eq!(s.set("u1", "{[E].[E].Members}"), ["S", "a", "b"]);
+    s.put("}ElementSecurity_E", &["T1", "G1"], "READ");
+    s.put("}ElementSecurity_E", &["T2", "G1"], "READ");
+    // T1 of S (of a) and a, T2 of S (of a), then b.
+    assert_eq!(cardinality(&s, "u1", &e), 8);
+    for listed in [s.names("u1", &format!("{e}/Members")), s.set("u1", "{[E].[E].Members}")] {
+        assert_eq!(listed, ["T1", "S", "a", "a", "T2", "S", "a", "b"]);
+    }
+}
+
+#[test]
+fn a_hidden_dimension_in_a_kept_cellset_counts_nothing() {
+    let s = over_h();
+    let id = s.cellset("u1", K_BY_V);
+    let h = format!("Cellsets('{id}')/Axes(0)/Hierarchies('H')");
+    let counted = |who: &str| {
+        let expand =
+            "$expand=Hierarchies($select=Cardinality;$expand=Levels($select=Cardinality),Elements($select=Name))";
+        s.get(who, &format!("Cellsets('{id}')/Axes(0)?{expand}")).ok().body["Hierarchies"][0].clone()
+    };
+    assert_eq!(counted("u1")["Cardinality"], 3);
+    hide_h(&s);
+    let c = counted("u1");
+    assert_eq!((&c["Cardinality"], &c["Levels"], &c["Elements"]), (&json!(0), &json!([]), &json!([])), "{c}");
+    assert_eq!(cardinality(&s, "u1", &h), 0);
+    // Its level from a member of it.
+    let of_a_member = "$expand=Tuples($expand=Members($select=Name;$expand=Level($select=Cardinality)))";
+    let r = s.get("u1", &format!("Cellsets('{id}')/Axes(0)?{of_a_member}"));
+    assert_eq!(r.ok().body["Tuples"][1]["Members"][0]["Level"]["Cardinality"], 0, "{}", r.text);
+}
+
+#[test]
+fn a_kept_cellset_counts_the_elements_by_their_rights_now() {
+    // (By name: the dimension's elements are others at their ids since.)
+    let s = started();
+    s.elements("A", "G1", "Tot:READ a:READ b:READ c:READ");
+    let id = s.cellset("u1", "SELECT {[A].[A].Members} ON 0, {[M].[M].[v]} ON 1 FROM [C]");
+    let h = format!("Cellsets('{id}')/Axes(0)/Hierarchies('A')");
+    assert_eq!(cardinality(&s, "u1", &h), 4);
+    s.admin("DELETE", &format!("{}/Elements('a')", hier("A")), Value::Null);
+    s.put("}ElementSecurity_A", &["b", "G1"], "NONE");
+    assert_eq!(count(&s, "u1", &format!("{h}/Elements")), "2");
+    assert_eq!(cardinality(&s, "u1", &h), 2);
+}

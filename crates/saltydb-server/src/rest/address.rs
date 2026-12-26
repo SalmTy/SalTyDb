@@ -178,7 +178,7 @@ pub(super) fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Targ
             }
             (Some(Target2::Entity(n)), None) => {
                 let Some(canonical) = n.nav_props().iter().find(|p| p.eq_ignore_ascii_case(&seg.name)) else {
-                    let props = n.props();
+                    let props = n.props(model);
                     let Some((path, value)) = props.into_iter().find(|(p, _)| *p == seg.name && !p.contains('@'))
                     else {
                         return Err(unresolved(&seg.name, n.type_name()));

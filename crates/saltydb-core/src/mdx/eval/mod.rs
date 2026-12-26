@@ -59,6 +59,11 @@ pub trait MemberFilter: Send + Sync {
     fn dimension_readable(&self, _dimension: &str) -> bool {
         true
     }
+    /// How many levels of a hierarchy have a member the user may read, down
+    /// to the deepest that has one (`None`: nothing of it is hidden).
+    fn deepest_level(&self, _dimension: &Dimension, _hierarchy: &Hierarchy) -> Option<u32> {
+        None
+    }
     /// Whether cells of `cube` may be hidden from the user (cell security).
     fn hides_cells(&self, _cube: &Cube) -> bool {
         false

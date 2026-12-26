@@ -33,7 +33,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::cube::Cube;
-use crate::dimension::ElementId;
+use crate::dimension::{Dimension, ElementId, Hierarchy};
 use crate::model::Model;
 use crate::name::NameKey;
 use crate::value::CellValue;
@@ -582,6 +582,9 @@ pub struct Principal {
     /// `reads_cells`).
     whole: RefCell<HashMap<NameKey, bool>>,
     dimensions: RefCell<HashMap<NameKey, Level>>,
+    /// What the user sees of the hierarchies counted so far, each by its
+    /// members' depths, which are made anew when it changes (see `seen_in`).
+    counted: RefCell<Vec<(std::sync::Arc<Vec<u32>>, std::sync::Arc<Seen>)>>,
     /// The user's groups as elements of `}Groups`, for the `}Groups`
     /// dimension they were looked up in (by its address).
     group_ids: RefCell<Option<(usize, std::sync::Arc<[ElementId]>)>>,
@@ -591,6 +594,17 @@ pub struct Principal {
     /// checks its cells by them. (Taken out by the asker, put back when it
     /// is done.)
     cell_rights: RefCell<Vec<(std::sync::Arc<Cube>, Box<CellRights>)>>,
+}
+
+/// What a user sees of a hierarchy with elements hidden from them (see
+/// `Principal::seen_in`).
+#[derive(Default, Debug)]
+pub struct Seen {
+    /// The members they read, each counted once per place under parents
+    /// they read (once where they read none of its parents).
+    pub places: usize,
+    /// How many of them each level has, down to the deepest that has one.
+    pub levels: Vec<usize>,
 }
 
 /// One user's rights on the elements of one dimension, worked out as they
@@ -631,6 +645,7 @@ impl Principal {
             cubes: RefCell::new(HashMap::new()),
             whole: RefCell::new(HashMap::new()),
             dimensions: RefCell::new(HashMap::new()),
+            counted: RefCell::new(Vec::new()),
             group_ids: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
         }
@@ -1014,6 +1029,48 @@ impl Principal {
         };
         self.dimensions.borrow_mut().insert(NameKey::new(dim), level);
         level
+    }
+
+    /// The counts of a hierarchy as the user sees it: none of a dimension
+    /// they may not read, without the elements hidden from them elsewhere.
+    /// `None`: nothing of it is hidden (nor is anything counted then).
+    /// Counted once a request, from the rights as they are read for a
+    /// listing of the elements.
+    pub fn seen_in(&self, model: &Model, d: &Dimension, h: &Hierarchy) -> Option<std::sync::Arc<Seen>> {
+        if self.every_element {
+            return None;
+        }
+        if !self.dimension_level(model, d.name()).can_read() {
+            return Some(Default::default());
+        }
+        model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{}", d.name())).ok()?;
+        let depths = h.depth_table();
+        if let Some((_, seen)) = self.counted.borrow().iter().find(|(k, _)| std::sync::Arc::ptr_eq(k, &depths)) {
+            return Some(seen.clone());
+        }
+        // (A hierarchy as a kept cellset has it: each element as the one of
+        // its name now.)
+        let now = model.dimension(d.name()).ok().filter(|now| now.version() != d.version());
+        let readable: rustc_hash::FxHashSet<ElementId> = h
+            .members()
+            .filter(|&e| {
+                let id = now.map_or(Some(e), |now| d.element_in(e, now));
+                id.is_some_and(|id| self.element_allows(model, d.name(), id, Level::Read))
+            })
+            .collect();
+        let mut levels = Vec::new();
+        for e in &readable {
+            let Some(at) = depths.get(*e as usize).filter(|at| **at != u32::MAX).map(|at| *at as usize) else {
+                continue;
+            };
+            if levels.len() <= at {
+                levels.resize(at + 1, 0);
+            }
+            levels[at] += 1;
+        }
+        let seen = std::sync::Arc::new(Seen { places: h.places_among(&readable), levels });
+        self.counted.borrow_mut().push((depths, seen.clone()));
+        Some(seen)
     }
 
     /// Rights on an element of a dimension (shared by its hierarchies).
@@ -1570,6 +1627,11 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
     fn dimension_readable(&self, dimension: &str) -> bool {
         self.on_its_thread_when_asked();
         self.principal.dimension_level(self.model, dimension).can_read()
+    }
+
+    fn deepest_level(&self, d: &Dimension, h: &Hierarchy) -> Option<u32> {
+        self.on_its_thread_when_asked();
+        self.principal.seen_in(self.model, d, h).map(|s| s.levels.len() as u32)
     }
 
     fn cube_masked(&self, cube: &Cube) -> bool {

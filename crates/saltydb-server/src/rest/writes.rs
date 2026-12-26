@@ -1328,6 +1328,12 @@ impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
     fn dimension_readable(&self, dimension: &str) -> bool {
         self.own.dimension_readable(dimension)
     }
+    fn deepest_level(&self, d: &Dimension, h: &saltydb_core::Hierarchy) -> Option<u32> {
+        if self.public {
+            return None;
+        }
+        self.own.deepest_level(d, h)
+    }
     fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
         self.own.cube_masked(cube)
     }

@@ -255,8 +255,14 @@ impl<'a> Evaluator<'a> {
 
     /// Depth-first walk of a hierarchy (the reference server `.Members`): roots in index order,
     /// children in edge order; multi-parent elements appear under each parent.
+    /// (To a user under each parent they may read, once where they read
+    /// none: once more would be a parent hidden from them.)
     pub(super) fn dfs_members(&self, h: u16) -> Vec<Mem> {
         let hier = self.h(h);
+        let secured = self.secured && self.filter.restricts_dimension(self.hiers[h as usize].dim.name());
+        if secured && !hier.member_tables().is_single() {
+            return self.seen_members(h);
+        }
         let mut out = Vec::with_capacity(hier.len());
         let mut stack: Vec<Mem> = hier.roots().map(|e| Mem::el(h, e)).collect();
         stack.reverse();
@@ -265,6 +271,31 @@ impl<'a> Evaluator<'a> {
             let mut kids = self.children(m);
             kids.reverse();
             stack.extend(kids);
+        }
+        out
+    }
+
+    /// `dfs_members` as a user with elements hidden from them has them.
+    fn seen_members(&self, h: u16) -> Vec<Mem> {
+        let hier = self.h(h);
+        let seen: rustc_hash::FxHashSet<ElementId> = hier.members().filter(|e| self.visible(Mem::el(h, *e))).collect();
+        let mut out = Vec::with_capacity(seen.len());
+        // (A member, and whether it is met under one that is seen.)
+        let mut stack: Vec<(Mem, bool)> = hier.roots().map(|e| (Mem::el(h, e), false)).collect();
+        stack.reverse();
+        let mut met = rustc_hash::FxHashSet::default();
+        while let Some((m, under)) = stack.pop() {
+            let MId::Element(e) = m.id else { continue };
+            let there = seen.contains(&e);
+            // Under a hidden parent: not where it is under a seen one too,
+            // nor twice; a hidden one is gone through once.
+            if !(there && under) && (there && hier.parents(e).iter().any(|p| seen.contains(p)) || !met.insert(e)) {
+                continue;
+            }
+            if there {
+                out.push(m);
+            }
+            stack.extend(self.children(m).into_iter().rev().map(|c| (c, there)));
         }
         out
     }

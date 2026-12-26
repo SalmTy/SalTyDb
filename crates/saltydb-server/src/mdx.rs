@@ -202,6 +202,10 @@ impl mdx::MemberFilter for ForeignFilter {
         self.principal.lock().dimension_level(&self.model, dimension).can_read()
     }
 
+    fn deepest_level(&self, d: &saltydb_core::Dimension, h: &saltydb_core::Hierarchy) -> Option<u32> {
+        self.principal.lock().seen_in(&self.model, d, h).map(|s| s.levels.len() as u32)
+    }
+
     fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
         self.principal.lock().masks_values(&self.model, cube.name())
     }

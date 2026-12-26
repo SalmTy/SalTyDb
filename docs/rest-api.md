@@ -84,12 +84,12 @@ responses are streamed in this form too; it is about half the size of the named 
 | --- | --- |
 | `GET Dimensions('d')/Hierarchies` | List hierarchies |
 | `POST Dimensions('d')/Hierarchies` | Create an alternate hierarchy from a `<hierarchy>` body |
-| `GET .../Hierarchies('h')` | Properties: `Name`, `UniqueName`, `Cardinality` (members counted once per place in the hierarchy: an element under two parents counts twice, as in TM1), `Structure`, `Visible`, `Attributes`. Navigation: `Dimension`, `Elements`, `Edges`, `ElementAttributes` |
+| `GET .../Hierarchies('h')` | Properties: `Name`, `UniqueName`, `Cardinality` (members counted once per place in the hierarchy: an element under two parents counts twice, as in TM1; only the members the caller may read, under the parents they may read), `Structure`, `Visible`, `Attributes`. Navigation: `Dimension`, `Elements`, `Edges`, `ElementAttributes` |
 | `POST .../Hierarchies('h')/tm1.SetElement` | `{"Element@odata.bind": ".../Elements('e')"}`: the element (of any hierarchy of the dimension) is in this hierarchy too; `204` |
 | `POST .../Hierarchies('h')/tm1.SaveAs` | `{"Name": "copy", "Overwrite": bool}`: a copy of the hierarchy (elements and edges) in its dimension; `201` with the copy. An existing hierarchy of that name is replaced only with `Overwrite` |
 | `POST Dimensions('d')/tm1.SaveAs` | The same for a dimension: its hierarchies, attributes and attribute values |
 | `PATCH .../Hierarchies('h')` | `{"Elements": [...], "Edges": [...]}`: `Elements` replaces the element set (missing elements are deleted, types updated, order as listed) and `Edges` all edges; with `Elements` alone the hierarchy keeps no edges. The replacement is worked out on the hierarchy as it is when the change lands: what others added or took out meanwhile, through any node of a cluster, is replaced too. An edge naming an unknown element fails the whole request (`400`). As on the reference server, the answer shows the hierarchy as it was before (`Structure` 0). |
-| `GET .../Hierarchies('h')/Levels`, `.../Levels(n)` | `Number` (depth, root = 0), `Name`, `UniqueName`, `Cardinality`, `Type`; navigation `Hierarchy`, `Members`. A key that is not a number answers `400`. |
+| `GET .../Hierarchies('h')/Levels`, `.../Levels(n)` | `Number` (depth, root = 0), `Name`, `UniqueName`, `Cardinality` (the members the caller may read), `Type`; navigation `Hierarchy`, `Members`. The levels go down to the deepest with a member the caller may read. A key that is not a number answers `400`. |
 | `GET .../Hierarchies('h')/DefaultMember` | The default member (`}HierarchyProperties`, else the first root) |
 | `DELETE .../Hierarchies('h')` | The default hierarchy and `Leaves` cannot be deleted |
 

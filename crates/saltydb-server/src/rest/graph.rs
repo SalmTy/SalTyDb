@@ -319,15 +319,15 @@ impl Node {
         }
     }
 
-    pub(super) fn props(&self) -> Map<String, Value> {
-        self.props_for(None)
+    pub(super) fn props(&self, model: &Model) -> Map<String, Value> {
+        self.props_for(model, None)
     }
 
     /// The properties, for a request that selects `select` of them (`None`:
     /// all). Properties that cost something to work out and that nothing
     /// else needs (a member's attributes: a read per attribute, for every
     /// member of every tuple of an axis) are left out when not selected.
-    pub(super) fn props_for(&self, select: Option<&[String]>) -> Map<String, Value> {
+    pub(super) fn props_for(&self, model: &Model, select: Option<&[String]>) -> Map<String, Value> {
         let wants = |name: &str| {
             select.is_none_or(|s| {
                 s.iter().any(|x| {
@@ -378,7 +378,8 @@ impl Node {
                     m.insert("UniqueName".into(), format!("[{}].[{}]", d.name(), h.name()).into());
                 }
                 if keep("Cardinality") {
-                    m.insert("Cardinality".into(), h.instances().into());
+                    let seen = principal().seen_in(model, d, h);
+                    m.insert("Cardinality".into(), seen.map_or_else(|| h.instances(), |s| s.places).into());
                 }
                 if keep("Structure") {
                     m.insert("Structure".into(), h.structure().into());
@@ -425,7 +426,11 @@ impl Node {
                     m.insert("Name".into(), name.into());
                 }
                 if wants("Cardinality") {
-                    m.insert("Cardinality".into(), hh.depth_table().iter().filter(|x| **x == *n).count().into());
+                    let count = match principal().seen_in(model, d, hh) {
+                        Some(seen) => seen.levels.get(*n as usize).copied().unwrap_or(0),
+                        None => hh.depth_table().iter().filter(|x| **x == *n).count(),
+                    };
+                    m.insert("Cardinality".into(), count.into());
                 }
                 if keep("Type") {
                     m.insert("Type".into(), 1.into());
@@ -678,20 +683,10 @@ impl Node {
                 model.dimension(d.name()).ok().filter(|_| secured).cloned()
             });
             let id = match now {
-                Some(now) if now.version() != d.version() => {
-                    if d.element(id).is_none() {
-                        return false;
-                    }
-                    let name = d.element_name(id);
-                    if now.element(id).is_some_and(|_| now.element_name(id) == name) {
-                        id
-                    } else {
-                        match now.hierarchies().find_map(|h| now.try_lookup_in(h, name)) {
-                            Some(id) if now.element_name(id) == name => id,
-                            _ => return false,
-                        }
-                    }
-                }
+                Some(now) if now.version() != d.version() => match d.element_in(id, now) {
+                    Some(id) => id,
+                    None => return false,
+                },
                 _ => id,
             };
             who.element_allows(model, d.name(), id, saltydb_core::security::Level::Read)
@@ -736,7 +731,7 @@ impl Node {
             },
             (Node::Hierarchy(d, _), "dimension") => Nav::One(Node::Dimension(d.clone())),
             (Node::Hierarchy(d, h), "levels") => {
-                let levels = hier(d, h).level_count();
+                let levels = levels_seen(model, d, hier(d, h));
                 Nav::Many((0..levels).map(|n| Node::Level(d.clone(), h.clone(), n)).collect())
             }
             (Node::Hierarchy(d, h), "defaultmember") => {
@@ -764,11 +759,22 @@ impl Node {
                 let total = hh.members().map(|e| tables.ordinal(e)).max().unwrap_or(0);
                 let every = total <= MEMBER_OCCURRENCES;
                 let mut seen = std::collections::HashSet::new();
+                // (To a reader some elements are hidden from: under each
+                // parent they read, once where they read none, as they are
+                // counted. Once more would be a hidden parent.)
+                let several = !who.sees_every_element() && !tables.is_single();
                 let mut order: Vec<(ElementId, Option<ElementId>)> = Vec::with_capacity(hh.len());
                 let mut stack: Vec<(ElementId, Option<ElementId>)> = hh.roots().map(|r| (r, None)).collect();
                 stack.reverse();
                 while let Some((e, p)) = stack.pop() {
+                    let hidden_parent = several && p.is_some_and(|p| !readable(d, p));
+                    if hidden_parent && hh.parents(e).iter().any(|p| readable(d, *p)) && readable(d, e) {
+                        continue;
+                    }
                     let first = seen.insert(e);
+                    if !first && several && (hidden_parent || !readable(d, e)) {
+                        continue;
+                    }
                     if !first && !every {
                         continue;
                     }
@@ -1109,7 +1115,7 @@ impl Node {
                     .trim()
                     .parse()
                     .map_err(|_| bad_request("Invalid level number specified. Non negative integer value expected."))?;
-                if n >= hier(d, h).level_count() {
+                if n >= levels_seen(model, d, hier(d, h)) {
                     return Err(Error::not_found("Level", n.to_string()).into());
                 }
                 Ok(Node::Level(d.clone(), h.clone(), n))
@@ -1176,6 +1182,12 @@ fn tuple_member(axis: &Arc<AxisResult>, tuple: usize, member: usize) -> Node {
 /// A member of a hierarchy outside any axis (no display info).
 pub(crate) fn plain_member(model: &Model, d: &Arc<Dimension>, h: &str, e: ElementId) -> AxisMember {
     plain_member_with(model, d, h, e, &mut std::collections::HashMap::new())
+}
+
+/// How many levels of a hierarchy the caller sees: down to the deepest with
+/// a member they may read.
+fn levels_seen(model: &Model, d: &Dimension, h: &saltydb_core::Hierarchy) -> u32 {
+    principal().seen_in(model, d, h).map_or_else(|| h.level_count(), |s| s.levels.len() as u32)
 }
 
 /// [`plain_member`] for many members: each parent's children are indexed
@@ -1549,12 +1561,12 @@ impl Target for FilterNode<'_> {
         if let (Node::Member(..), [level, part]) = (&self.node, path) {
             if level.eq_ignore_ascii_case("Level") {
                 if let Some(Nav::One(l @ Node::Level(..))) = self.node.nav(self.model, "level") {
-                    let props = l.props();
+                    let props = l.props(self.model);
                     return props.iter().find(|(k, _)| k.eq_ignore_ascii_case(part)).map(|(_, v)| v.clone());
                 }
             }
         }
-        let props = self.props.get_or_init(|| self.node.props());
+        let props = self.props.get_or_init(|| self.node.props(self.model));
         let mut v = props
             .get(&path[0])
             .cloned()
