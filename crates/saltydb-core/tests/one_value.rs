@@ -504,3 +504,31 @@ fn hidden_cells_and_elements_are_shown_empty() {
     assert_eq!(got[&("b".to_string(), "x".to_string())], None);
     assert_eq!(got[&("a".to_string(), "x".to_string())].as_deref(), Some("1"));
 }
+
+/// A count, a place or a distance read from a cell is each row's own, in a
+/// set written out too. (Such a set was kept from the second row on: every
+/// later row had the head of the second.)
+#[test]
+fn a_count_read_from_a_cell_is_each_rows_own() {
+    let db = build();
+    for (e, n) in [("a", 1.0), ("b", 2.0), ("c", 0.0), ("d", 3.0)] {
+        write(&db.db, "C", [e, "v"], n);
+    }
+    let four = "{[P].[P].[a],[P].[P].[b],[P].[P].[c],[P].[P].[d]}";
+    // Rows a, b, c, d: v is 1, 2, 0, 3. (c's rests on no value at all.)
+    for (x, want) in [
+        ("Count(Head({4}, [M].[M].[v])) + 10", ["11", "12", "10", "13"]),
+        ("Count(Tail({4}, ([M].[M].[v]))) + 10", ["11", "12", "10", "13"]),
+        ("Count(Subset({4}, [M].[M].[v])) + 10", ["13", "12", "14", "11"]),
+        ("Sum({{4}.Item([M].[M].[v]).Item(0)}, ([M].[M].[w]))", ["3", "5", "2", "9"]),
+        ("Sum({[P].[P].[a].Lead([M].[M].[v])}, ([M].[M].[w]))", ["3", "5", "2", "9"]),
+    ] {
+        let x = x.replace("{4}", four);
+        let q = format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {four} ON 1 FROM [C]");
+        for cell_by_cell in [false, true] {
+            let got = shown(&db, &q, cell_by_cell, &AllowAll);
+            let row = |e: &str| got[&(e.to_string(), "x".to_string())].clone().unwrap_or_default();
+            assert_eq!(LEAVES.map(row), want, "{x} (cell by cell: {cell_by_cell})");
+        }
+    }
+}

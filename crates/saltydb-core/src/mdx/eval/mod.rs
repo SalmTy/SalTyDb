@@ -1697,8 +1697,23 @@ impl<'a> Evaluator<'a> {
                 if !name.func().is_some_and(|f| SET_FUNCTIONS_OF_THEIR_ARGUMENTS.contains(&f)) {
                     return Ok(false);
                 }
-                for a in args {
-                    if !self.same_everywhere(a)? {
+                // (Past the first, what these take is a number, a text or a
+                // level: see `fixed`.)
+                let of_sets = matches!(
+                    name.func(),
+                    Some(
+                        Func::Hierarchize
+                            | Func::Distinct
+                            | Func::Union
+                            | Func::Except
+                            | Func::Intersect
+                            | Func::Crossjoin
+                            | Func::Drilldownmember
+                            | Func::ExtDrilldownmember
+                    )
+                );
+                for (i, a) in args.iter().enumerate() {
+                    if !(if i == 0 || of_sets { self.same_everywhere(a)? } else { self.fixed(a)? }) {
                         return Ok(false);
                     }
                 }
@@ -1711,12 +1726,27 @@ impl<'a> Evaluator<'a> {
                     return Ok(false);
                 }
                 for a in args.iter().flatten() {
-                    if !self.same_everywhere(a)? {
+                    if !self.fixed(a)? {
                         return Ok(false);
                     }
                 }
                 true
             }
+            _ => false,
+        })
+    }
+
+    /// Whether an argument that is no set (a count, a place, a level) is
+    /// the same everywhere. A member or a tuple there is read for its
+    /// cell, which is each row's own. (`Head(s, [M].[v])` was the head of
+    /// the row evaluated second for every row after it.)
+    fn fixed(&mut self, e: &Expr) -> Result<bool> {
+        Ok(match e {
+            Expr::Id(parts) => !self.members_by_id.contains_key(parts.as_slice()) && self.same_everywhere(e)?,
+            Expr::Method { name, .. } => {
+                matches!(name.to_ascii_lowercase().as_str(), "levels" | "level") && self.same_everywhere(e)?
+            }
+            Expr::Number(_) | Expr::Str(_) => true,
             _ => false,
         })
     }
