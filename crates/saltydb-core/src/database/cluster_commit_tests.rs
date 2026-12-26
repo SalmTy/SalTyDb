@@ -1454,8 +1454,9 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         db.move_cube("Costs", 1 - shard("Sales")).unwrap();
     }
     assert_ne!(shard("Costs"), shard("Sales"));
-    // (When each came to its steps: once, on a busy machine, the two took
-    // 24 s, and nothing said where.)
+    // (When each came to its steps. The commits alone are timed: on a busy
+    // machine the threads began 1.3 s late, and this one went on 5.3 s after
+    // the last of them had ended.)
     let steps = parking_lot::Mutex::new(Vec::new());
     let began = std::time::Instant::now();
     let run = |mine: &str, theirs: &str, both: Option<&std::sync::Barrier>| {
@@ -1471,8 +1472,11 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
             both.wait();
         }
         at_step("commits");
+        let since = std::time::Instant::now();
         let committed = t.commit();
+        let took = since.elapsed();
         at_step(&format!("ended {committed:?}"));
+        assert!(took < Duration::from_secs(10), "{took:?}: {:#?}", steps.lock());
         committed
     };
     let both = std::sync::Barrier::new(2);
@@ -1486,7 +1490,6 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     assert!(matches!(a, Ok(_) | Err(Error::LockTimeout(_))), "{a:?}");
     assert!(matches!(b, Ok(_) | Err(Error::LockTimeout(_))), "{b:?}");
     assert!(a.is_err() || b.is_err(), "both commits went through");
-    assert!(began.elapsed() < Duration::from_secs(10), "{:?}: {:#?}", began.elapsed(), steps.lock());
     assert_eq!(db.prepared_transactions(), 0);
     let north = |c: &str| db.read_cell(c, &["North".into(), "Units".into()]).unwrap().as_number().unwrap_or(0.0);
     let seen = match (a.is_ok(), b.is_ok()) {
