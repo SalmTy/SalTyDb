@@ -759,8 +759,14 @@ impl Fleet {
         found.unwrap()
     }
 
+    /// The shard of a cube, of whichever node has the cube already (made
+    /// through another node, it is not on every one at once).
+    #[track_caller]
     fn shard(&self, cube: &str) -> u32 {
-        self.up()[0].db().model().cube(cube).unwrap().shard()
+        let up = self.up();
+        let known = || up.iter().find_map(|n| n.db().model().cube(cube).ok().map(|c| c.shard()));
+        wait_until("a node that has the cube", || known().is_some());
+        known().unwrap()
     }
 
     /// The running nodes that are not `me`.
@@ -4660,6 +4666,12 @@ fn every_node_killed_at_once_under_runs_that_change_the_model() {
     insert_fleet(&fleet);
     let told = inserts_while(&fleet, &[0, 1, 2], 0, || {
         std::thread::sleep(Duration::from_millis(1500));
+        // (Some of the runs done, on a busy machine too: of six elements
+        // there, three may be of runs not answered yet.)
+        let n = fleet.n(0);
+        let ids = || (0..3).flat_map(|me| (1..20).map(move |i| me * 1000 + i));
+        wait_until("some runs", || ids().filter(|id| n.has_element("Region", &format!("P{id}"))).count() >= 6);
+        drop(n);
         fleet.crash_all();
     });
     for i in [1, 2, 0] {

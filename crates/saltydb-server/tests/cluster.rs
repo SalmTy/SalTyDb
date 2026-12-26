@@ -1112,7 +1112,22 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
                 nodes[*i].registry.cluster().unwrap().hold("SalTyDB", Some(shard), held).unwrap();
             }
         };
-        hold(true);
+        // (With all of the log the others have: they are held, and a node
+        // with less gets no vote, however often it asks.)
+        let last = |i: usize| shard_of(&nodes[i], shard)["LastLogIndex"].as_u64();
+        let has = || last(leader).is_some() && others.iter().all(|i| last(*i) <= last(leader));
+        wait_until("the chosen node to have the others' log", || {
+            if !has() {
+                return false;
+            }
+            hold(true);
+            // (An entry may have come before they were held.)
+            let still = has();
+            if !still {
+                hold(false);
+            }
+            still
+        });
         wait_until("the chosen node leads the shard", || shard_of(&nodes[leader], shard)["LedHere"] == json!(true));
         hold(false);
         let name = json!(["a", "b", "c"][leader]);
