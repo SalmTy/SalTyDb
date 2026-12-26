@@ -500,8 +500,10 @@ node left on another release stays out of the cluster until it runs the same one
   every member of every group has applied members without it, and answers it no more from then
   (but for the members of its groups, by which it shuts its own members down), unless its own
   configuration names it. Which nodes are on their way out, with their numbers and addresses, is
-  kept in `raft/node`: a node started again reaches them and answers them until then, and none
-  that had left before. A node that is refused as a stranger, being neither in the configuration
+  kept in `raft/node`: a node started again reaches them and answers them until then. Those that
+  have left are kept there too, by number and name: a node that was down as it was removed, and
+  comes back after the others were started again, is told the members of its groups by them, and
+  nothing else (a node added after it left does not know it). A node that is refused as a stranger, being neither in the configuration
   nor in the catalog of the one it speaks to, is asked for among the others (`Nodes`), and let in as
   it tries again where one of them knows it: a node on its way out that is unknown to one that
   started meanwhile, and a node added, which may lead the catalog, that is unknown to one that was

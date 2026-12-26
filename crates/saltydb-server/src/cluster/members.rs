@@ -712,8 +712,7 @@ impl Cluster {
     }
 
     /// A node has left every group: it is answered no more (see `counted`).
-    /// The node's folders keep that too: started again, it does not answer
-    /// that one until every other node has told once more that it is gone.
+    /// The node's folders keep that too, for a start after this one.
     pub(super) fn gone_for_good(&self, id: NodeId) {
         {
             let m = self.membership.read();

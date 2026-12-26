@@ -964,22 +964,54 @@ fn a_removal_that_stopped_is_finished_though_the_others_were_started_again() {
     running.into_iter().chain([d]).for_each(stopped);
 }
 
-/// A node that has left the cluster is answered no more by one that is
-/// started again, though the others do not run and cannot say so: one of
-/// those the cluster was founded with too. (It was known from the founding
-/// again, and answered until every member of every group had said that it was
-/// gone.)
+/// A node that was down as it was removed, and comes back after every other
+/// node was started again without it in the lists, learns from them that it
+/// is out, and shuts its members of the groups down once its catalog says so.
+/// They tell it the members of its groups and do nothing else it asks for,
+/// though it is one of those the cluster was founded with. (They kept who was
+/// on the way out only: a node that had left was refused before it could ask.)
 #[test]
-fn a_node_that_left_is_not_let_in_by_one_started_again() {
-    let (nodes, running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+fn a_node_that_left_is_told_so_by_those_started_again_and_nothing_else() {
+    let (nodes, mut running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    stopped(running.pop().unwrap());
     remove(&running[0], "c");
     let seen_off = |n: &Node| cluster(n).leaving().is_empty() && cluster(n).membership().nodes.len() == 2;
-    wait_long("the node gone", || running[..2].iter().all(seen_off), || said(&running.iter().collect::<Vec<_>>()));
+    wait_long("the node gone", || running.iter().all(seen_off), || said(&running.iter().collect::<Vec<_>>()));
     running.into_iter().for_each(stopped);
+    let c = nodes.start("c", &["a", "b", "c"]);
+    // (Twice: what a folder keeps is not lost by the start after.)
+    stopped(nodes.start("b", &["a", "b"]));
     let b = nodes.start("b", &["a", "b"]);
     assert_eq!((numbering(&b).len(), number(&b)), (2, 2));
-    assert!(!cluster(&b).counted("c") && cluster(&b).node_name(3).is_none(), "{:?}", cluster(&b).leaving());
-    stopped(b);
+    assert!(!cluster(&b).counted("c") && cluster(&b).leaving().is_empty(), "{:?}", cluster(&b).leaving());
+    let (cc, all) = (cluster(&c), [&b, &c]);
+    let groups = [None, Some(0), Some(1), Some(2)];
+    let told = || groups.iter().all(|g| cc.left_out_by_the_others("P", *g));
+    wait_long("node c told that it is out of every group", told, || said(&all));
+    let vote = VoteRequest::new(openraft::Vote::new(1000, 3), None);
+    for msg in [
+        Msg::Clock,
+        Msg::Nodes,
+        Msg::Vote { db: "P".into(), group: None, req: vote },
+        Msg::CubeCount { db: "P".into(), cube: "K0".into() },
+        Msg::Execute {
+            db: "P".into(),
+            group: None,
+            ops: vec![Op::CreateDimension { name: "Late".into() }],
+            holder: 0,
+            owns: Vec::new(),
+            user: None,
+            catalog: 0,
+        },
+    ] {
+        let e = cc.call(2, &msg, true, Wait::For(CATALOG_ASK)).expect_err("done for a node that left").to_string();
+        assert!(e.contains("node c has left the cluster"), "{}: {e}", msg.kind());
+    }
+    assert!(cluster(&b).raft("P", None).unwrap().metrics().borrow_watched().current_term < 1000);
+    // (Its catalog has the removal.)
+    cc.apply_membership(&cluster(&b).membership());
+    wait_long("its members of the groups to be shut down", || cc.groups.read().is_empty(), || said(&all));
+    [b, c].into_iter().for_each(stopped);
 }
 
 /// A node that is to be added and whose own list lacks the node the request

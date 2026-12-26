@@ -378,6 +378,7 @@ impl Cluster {
                     started: BTreeSet::new(),
                     caught_up: false,
                     counted: m.nodes.clone(),
+                    gone: BTreeMap::new(),
                     had: BTreeSet::new(),
                 };
                 place.write(db)?;
