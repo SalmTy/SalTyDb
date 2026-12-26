@@ -483,9 +483,13 @@ fn a_total_rests_on_what_its_leaves_rest_on() {
                         let (v, told) = tell(total);
                         listed += stats::take().undefined_leaves;
                         assert!(first.is_none_or(|f| f.1 == told), "{round}: {name} {item} {total}: told again");
+                        // (A total without a value is one itself: a rule whose
+                        // condition alone keeps it from a circle can have it
+                        // over leaves that have theirs.)
+                        let shown = matches!(v, CellValue::Number(n) if n.is_finite());
                         assert_eq!(
                             told,
-                            rests,
+                            rests || !shown,
                             "{round}: {name} {item} {total} = {v:?}\nLog:\n{}\nMid:\n{}",
                             model.cube_rules(model.cube("Log").unwrap()).unwrap().text,
                             model.cube_rules(model.cube("Mid").unwrap()).unwrap().text

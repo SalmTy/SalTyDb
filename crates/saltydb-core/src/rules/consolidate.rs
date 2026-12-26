@@ -1132,6 +1132,11 @@ pub(super) fn piecewise_plan(
         let v = read(model, cube, compiled, dims, k)?.0.as_number().unwrap_or(0.0);
         let ctx = Ctx { model, cube, compiled, dims, coords: k, leaf: true, totals: None };
         let b = eval(&ctx, &pw.base_expr)?.num();
+        // (No value where the condition keeps it from being read: it cannot
+        // be taken out of the base's total again. Summed from the leaves.)
+        if !b.is_finite() {
+            return Err(Error::invalid("no value to leave out"));
+        }
         correction.add(w * wk * (v - b));
         Ok(())
     };
