@@ -705,3 +705,69 @@ fn a_later_database_is_founded_with_a_node_its_founder_missed() {
     drop(all);
     others.into_iter().chain([a]).for_each(stopped);
 }
+
+/// A node that lost the folder of one database, and still has another's,
+/// neither changes the cluster's nodes, which would leave those of the lost
+/// one as they were with nobody told so, nor founds that one again once it is
+/// the only node left: it is number 1 in the groups of that one already, and
+/// what they had committed is on the other node. (`RemoveNode` of the other was
+/// answered 204, and the database was served empty a moment later.) Nor are
+/// the nodes changed through one that never had a database the others have.
+#[test]
+fn a_node_that_lost_a_database_changes_no_nodes_and_founds_it_no_more() {
+    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let start = |me: &str, databases: &[&str]| started(&nodes.listing(me, &["a", "b", "c"], "a", databases));
+    let first: Vec<Node> = ["a", "b", "c"].iter().map(|me| start(me, &["P", "Q"])).collect();
+    let all: Vec<&Node> = first.iter().collect();
+    for db in ["P", "Q"] {
+        wait_long("a leader of every group", || led(&all, db), || said(&all));
+    }
+    model(all[1], "Q", 1);
+    let refused = |node: &Node, why: &str| {
+        let at = address(&nodes, "b");
+        for change in [cluster(node).remove_node("b"), cluster(node).add_node("b", &at)] {
+            let e = change.expect_err("the nodes changed in one database of two");
+            assert!(is_transport(&e) && e.to_string().contains(why), "{e}");
+        }
+    };
+    drop(all);
+    let [a, b, c] = <[Node; 3]>::try_from(first).ok().unwrap();
+    stopped(a);
+    std::fs::remove_dir_all(nodes.folder("a", "Q")).unwrap();
+    let a = start("a", &["P", "Q"]);
+    wait_long("the others to lead", || led(&[&a, &b, &c], "P") && led(&[&a, &b, &c], "Q"), || said(&[&a, &b, &c]));
+    refused(&a, "node a has lost the data folder of database 'Q'");
+    stopped(c);
+    let c = start("c", &["P"]);
+    wait_long("a leader of P", || led(&[&a, &b, &c], "P"), || said(&[&a, &b, &c]));
+    refused(&c, "node b has database 'Q' of the cluster");
+
+    // Node a is the only one of P.
+    let alone = without_node(&without_node(&cluster(&b).membership(), 2), 3);
+    assert!(again(|| cluster(&b).propose_nodes(b.get("P").unwrap(), &alone)));
+    wait_long("the only member", || numbering(&a).len() == 1, || said(&[&a, &b, &c]));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!cluster(&a).has_place("Q") && !groups_in(&nodes.folder("a", "Q")), "founded a second time");
+    assert!(closed(&a, "Q").unwrap().contains("has lost the data folder"));
+    [a, b, c].into_iter().for_each(stopped);
+}
+
+/// A database that is taken out of the configuration, and put back with an
+/// empty folder once the node ran without it, is a new one, and is founded.
+#[test]
+fn a_database_taken_away_and_put_back_is_founded_again() {
+    let nodes = Nodes::new(&["a"], 1);
+    let start = |databases: &[&str]| started(&nodes.listing("a", &["a"], "a", databases));
+    let a = start(&["P", "Q"]);
+    wait_long("a leader of every group", || led(&[&a], "Q"), || said(&[&a]));
+    stopped(a);
+    std::fs::remove_dir_all(nodes.folder("a", "Q")).unwrap();
+    let a = start(&["P", "Q"]);
+    assert!(closed(&a, "Q").unwrap().contains("put back once each node was started without it"));
+    stopped(a);
+    stopped(start(&["P"]));
+    let a = start(&["P", "Q"]);
+    wait_long("the database founded", || led(&[&a], "Q"), || said(&[&a]));
+    wait_long("it to be served", || closed(&a, "Q").is_none(), || said(&[&a]));
+    stopped(a);
+}

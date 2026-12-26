@@ -526,7 +526,9 @@ node left on another release stays out of the cluster until it runs the same one
   One that failed halfway is finished by asking for it again, through any node: every catalog is
   brought to the newest membership recorded, one that has yet to get the change before it
   included, and every group to its members. The next change of the nodes does so too. Databases
-  that are not founded yet are left out.
+  that are not founded yet are left out. A node that lost the folder of one of its databases (the
+  folders of the others say that it had it), or that does not have one another node has, refuses a
+  change of the nodes (`503`): that database would go on with the nodes of before.
   A membership says which cluster it is and
   the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
   takes a membership of its own cluster with a higher counter only, and no number goes from one

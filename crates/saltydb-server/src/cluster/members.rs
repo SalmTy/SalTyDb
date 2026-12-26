@@ -154,6 +154,7 @@ impl Cluster {
         let _one = self.reshaping.lock();
         loop {
             let m = self.recorded()?;
+            self.refuse_in_part(&m)?;
             let done = match m.nodes.iter().find(|n| n.name == name) {
                 Some(there) => self.add_member(&m, there, address)?,
                 None => self.add_new(&m, name, address)?,
@@ -252,6 +253,7 @@ impl Cluster {
         let _one = self.reshaping.lock();
         loop {
             let m = self.recorded()?;
+            self.refuse_in_part(&m)?;
             let Some(id) = m.id_of(name) else {
                 let known = self.leaving().iter().any(|n| n.name == name) || self.learn_of(name).is_some();
                 return match self.settle(&m)? && known {
@@ -306,6 +308,12 @@ impl Cluster {
             return Err(io_err("the node stops"));
         }
         let databases = self.databases()?;
+        if let Some(db) = self.serving().iter().flat_map(|r| r.databases()).find(|db| self.has_lost(db.name())) {
+            return Err(io_err(format!(
+                "the cluster's nodes are not changed through this node: {}",
+                self.lost(db.name())
+            )));
+        }
         for db in &databases {
             if let Some(why) = self.closed(db) {
                 return Err(io_err(format!("the cluster's nodes are not changed through this node: {why}")));
@@ -319,6 +327,33 @@ impl Cluster {
             )));
         }
         Ok(m)
+    }
+
+    /// Refuses a change of the nodes through this one where another node has a
+    /// database of the cluster's that this one has not: it would go on with
+    /// the nodes of before, and nobody be told so. (One that does not answer
+    /// may be the one to be removed, and keeps nothing from being changed.)
+    fn refuse_in_part(&self, m: &ClusterMembership) -> Result<()> {
+        let here = self.databases()?;
+        let has = |name: &String| here.iter().any(|db| db.name().eq_ignore_ascii_case(name));
+        let ask = |n: &MemberNode| match self.call(n.id, &Msg::Number, true, Wait::For(CATALOG_ASK)) {
+            Ok(Msg::NumberIs(told)) => told.founded.into_iter().find(|name| !has(name)),
+            _ => None,
+        };
+        let (me, ask) = (self.me(), &ask);
+        let missing = std::thread::scope(|s| {
+            let others = m.nodes.iter().filter(|n| n.id != me);
+            let asked: Vec<_> = others.map(|n| (n, s.spawn(move || ask(n)))).collect();
+            let told: Vec<_> = asked.into_iter().map(|(n, a)| (n, a.join().ok().flatten())).collect();
+            told.into_iter().find_map(|(n, db)| Some((n, db?)))
+        });
+        match missing {
+            None => Ok(()),
+            Some((node, db)) => Err(io_err(format!(
+                "the cluster's nodes are not changed through node {}: node {} has database '{db}' of the cluster, and this node has not (yet). Send the request to a node that has every database",
+                self.config.node_id, node.name
+            ))),
+        }
     }
 
     /// The databases the cluster is founded in, by name: two nodes that

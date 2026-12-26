@@ -296,7 +296,9 @@ be started is taken off the `CatalogNode`'s list first, and added later. After t
 no longer says who is in the cluster: nodes added or removed (`saltydb.AddNode`,
 `saltydb.RemoveNode`) are recorded in the catalog, and each node keeps its number in its data
 folders ([storage](storage-and-recovery.md#transaction-log-txlog-first-lsnsdtl)). A database
-configured later is founded with the first start at which every node of the cluster has it.
+configured later is founded with the first start at which every node of the cluster has it. To begin
+a database again, empty, take it out of every node's configuration, start each node once without it,
+delete its data folders and put it back.
 
 A joining node is started with empty data directories and the existing nodes and itself in its own
 `Nodes`, then added from any running node. **A node that lost its data folders** is not one of the

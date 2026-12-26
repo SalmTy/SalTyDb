@@ -114,7 +114,9 @@ impl Cluster {
     /// another database is founded already: those founded, and why others
     /// are not.
     fn found(&self, registry: &Registry) -> (Vec<Arc<Database>>, Option<Error>) {
-        let without: Vec<&Arc<Database>> = registry.databases().filter(|db| !self.has_place(db.name())).collect();
+        // (Not one that was, and is lost here.)
+        let without: Vec<&Arc<Database>> =
+            registry.databases().filter(|db| !self.has_place(db.name()) && !self.has_lost(db.name())).collect();
         if without.is_empty() {
             return (Vec::new(), None);
         }
@@ -228,7 +230,8 @@ impl Cluster {
         let places = self.places.lock();
         let used = places.values().find(|p| p.used()).map(|p| p.number);
         let without = names.filter(|name| !places.contains_key(name)).collect();
-        Msg::NumberIs(NumberTold { held: self.held(), used, without })
+        let founded = places.iter().filter(|(_, p)| p.used()).map(|(name, _)| name.clone()).collect();
+        Msg::NumberIs(NumberTold { held: self.held(), used, without, founded })
     }
 
     /// Takes the number another node gives this one in these databases (see
@@ -266,6 +269,9 @@ impl Cluster {
                 self.config.shards,
                 m.shards.len()
             ));
+        }
+        if let Some(db) = databases.iter().find(|db| self.has_lost(db)) {
+            return refused(self.lost(db));
         }
         let (new, held) = (Numbered { cluster: m.cluster, number }, self.held());
         let mut given = Vec::new();
@@ -337,6 +343,7 @@ impl Cluster {
                     founds: founds.clone(),
                     started: BTreeSet::new(),
                     caught_up: false,
+                    had: BTreeSet::new(),
                 };
                 place.write(db)?;
                 places.insert(db.name().to_string(), place);
@@ -398,6 +405,7 @@ impl Cluster {
     pub(crate) fn closed(&self, db: &Database) -> Option<String> {
         let place = self.places.lock().get(db.name()).map(|p| (p.caught_up, p.number));
         let number = match place {
+            None if self.has_lost(db.name()) => return Some(self.lost(db.name())),
             None => return Some(self.waiting()),
             Some((true, _)) => return None,
             Some((false, number)) => number,

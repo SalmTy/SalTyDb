@@ -10,6 +10,10 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     // what counts.
     let recorded = members::newest(registry.databases().cloned().collect());
     cluster.refuse_old_data(registry)?;
+    cluster.keep_known();
+    for db in registry.databases().filter(|db| cluster.has_lost(db.name())) {
+        tracing::error!("{}", cluster.lost(db.name()));
+    }
     let listen = match &cfg.listen {
         Some(l) => l.clone(),
         None => cfg.node(&cfg.node_id).map(|n| n.address.clone()).unwrap_or_default(),
@@ -204,6 +208,7 @@ pub(super) fn start_group(
     #[cfg(test)]
     let dir = crate::raft::group_dir(db, group);
     let (log, first) = cluster.open_log(db, group)?;
+    cluster.keep_known();
     if log.is_empty() && db.applied_lsn(group) > 0 {
         return Err(Error::Config(format!(
             "database '{}' holds data from before it joined the cluster; start cluster nodes with empty data directories",
@@ -701,9 +706,8 @@ impl Cluster {
     pub(super) fn is_for_us(&self, caller: &Caller, msg: &Msg) -> Result<()> {
         let (me, to) = (&self.config.node_id, caller.to);
         let not_done = |why: String| Err(unsent(io_err(format!("{why}: nothing was done with the request"))));
-        let about_numbers = matches!(msg, Msg::Number | Msg::TakeNumber { .. });
-        if about_numbers != (to == NO_NUMBER) {
-            return not_done(format!("node {me} is asked {} over a connection for number {}", msg.kind(), to.number));
+        if to == NO_NUMBER && !matches!(msg, Msg::Number | Msg::TakeNumber { .. }) {
+            return not_done(format!("node {me} is asked {} over a connection for no number", msg.kind()));
         }
         if let Some(why) = self.is_another(to) {
             return not_done(why);

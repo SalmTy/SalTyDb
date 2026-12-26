@@ -277,8 +277,8 @@ enum Msg {
     /// out of it (see `Cluster::learn_of`).
     Nodes,
     NodesAre(Vec<MemberNode>),
-    /// Which number the node asked has. Asked, as `TakeNumber` is, over a
-    /// connection for no number.
+    /// Which number the node asked has. A node that may have none is asked
+    /// it, and told `TakeNumber`, over a connection for no number.
     Number,
     NumberIs(NumberTold),
     /// The node asked is `number` of the cluster in these databases from

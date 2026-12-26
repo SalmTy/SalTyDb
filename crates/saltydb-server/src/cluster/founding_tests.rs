@@ -299,8 +299,15 @@ fn takes_its_number_and_dies(nodes: &Nodes, me: &str, list: &[&str]) {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         match read_msg(&mut s) {
             Ok(Msg::Number) => {
-                let _ =
-                    write_msg(&mut s, &Msg::NumberIs(NumberTold { held: NO_NUMBER, used: None, without: Vec::new() }));
+                let _ = write_msg(
+                    &mut s,
+                    &Msg::NumberIs(NumberTold {
+                        held: NO_NUMBER,
+                        used: None,
+                        without: Vec::new(),
+                        founded: Vec::new(),
+                    }),
+                );
             }
             Ok(Msg::TakeNumber { .. }) => {
                 let _ = write_msg(&mut s, &Msg::Ok);
@@ -698,8 +705,9 @@ fn a_database_configured_later_is_founded_with_the_nodes_of_now() {
     std::fs::remove_dir_all(nodes.folder("a", "Budget")).unwrap();
     some.insert(0, start("a", &["Budget", "P"]));
     let refs: Vec<&Arc<Registry>> = some.iter().collect();
-    let says = || cluster(refs[0]).waiting().contains("database 'Budget' is in a cluster there");
-    wait_long("the reason", says, || said(&refs));
+    let why = closed(refs[0], "Budget").unwrap();
+    assert!(why.contains("node a has lost the data folder of database 'Budget'"), "{why}");
+    std::thread::sleep(Duration::from_millis(1000));
     assert!(cluster(refs[0]).raft("Budget", None).is_none() && !groups_in(&nodes.folder("a", "Budget")));
     assert_eq!(cluster(refs[0]).held(), numbered[0]);
     write(refs[0], "P", "K0", 8.0);

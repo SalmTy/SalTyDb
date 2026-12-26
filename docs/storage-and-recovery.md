@@ -239,7 +239,7 @@ that names both, in the event log of each ([sharding](design/sharding.md#inter-n
 
 **A cluster node's folder is that node's.** `DataDirectory/raft/node` keeps the node's `NodeId`, the
 number it is counted under in the consensus groups, the cluster as it was when the number was
-taken, and the groups that ever ran in the folder. The node gets it as the cluster is founded, or
+taken, the groups that ever ran in the folder, and which databases the node has. The node gets it as the cluster is founded, or
 as it is added ([sharding](design/sharding.md#inter-node-protocol)). A node votes under the number of its folder,
 whatever its `Nodes` list has become since. A start is refused, with nothing written to the
 folder, where:
