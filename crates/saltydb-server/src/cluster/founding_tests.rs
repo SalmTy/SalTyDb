@@ -516,6 +516,9 @@ fn a_number_is_taken_only_where_none_counts() {
     give("c", &["Q".into()], 6, &joined, false).unwrap();
     let late = with(|m| (m.cluster, m.next, m.nodes[1].id, m.shards[1]) = (12, 6, 5, vec![5]));
     refused(give("c", &p, 5, &late, false), "it was given a later one");
+    // Nor does a founding take the place of that: node a lost its folders.
+    refused(give("a", &p, 2, &with(|m| m.cluster = 13), true), "it is being added to a cluster that runs");
+    assert_eq!((b.held(), kept(dir.path(), "P")), (held(12, 6), Some(held(12, 6))));
 
     // Once a group ran in the folder of P the number stays.
     let db = registry.get("P").unwrap().clone();
@@ -629,7 +632,7 @@ fn a_membership_of_before_is_passed_over() {
 /// back, under a number no node had.
 #[test]
 fn a_node_whose_folder_was_emptied_waits_to_be_added_again() {
-    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let nodes = Nodes::new(&["a", "b", "c", "d"], 3);
     let list = ["a", "b", "c"];
     let mut running: Vec<(&str, Arc<Registry>)> = list.iter().map(|me| (*me, nodes.start(me, &list))).collect();
     let all = |running: &[(&str, Arc<Registry>)]| {
@@ -642,7 +645,11 @@ fn a_node_whose_folder_was_emptied_waits_to_be_added_again() {
         let at = running.iter().position(|(n, _)| *n == me).unwrap();
         stopped(running.remove(at).1);
         std::fs::remove_dir_all(nodes.folder(me, "P")).unwrap();
-        let wiped = nodes.start(me, &list);
+        // (The founder tells nobody a number: node d, which is new and may
+        // be about to be added, among them.)
+        let with_new = ["a", "b", "c", "d"];
+        let new = (me == "a").then(|| nodes.start("d", &with_new));
+        let wiped = nodes.start(me, if me == "a" { &with_new } else { &list });
         std::thread::sleep(Duration::from_millis(1200));
         let refs: Vec<&Arc<Registry>> = running.iter().map(|(_, n)| n).chain([&wiped]).collect();
         assert_eq!(cluster(&wiped).held(), NO_NUMBER, "{}", said(&refs));
@@ -650,6 +657,12 @@ fn a_node_whose_folder_was_emptied_waits_to_be_added_again() {
         assert!(!groups_in(&nodes.folder(me, "P")) && cluster(&wiped).raft("P", None).is_none());
         let why = cluster(&wiped).waiting();
         assert!(why.contains("RemoveNode") && why.contains("AddNode"), "{why}");
+        if let Some(new) = new {
+            let says = || cluster(&wiped).waiting().contains("of a cluster already");
+            wait_long("every node to answer", says, || said(&refs));
+            assert_eq!(cluster(&new).held(), NO_NUMBER, "a number of a second cluster");
+            stopped(new);
+        }
         let through = cluster(&running[0].1);
         again(|| through.remove_node(me));
         again(|| through.add_node(me, &format!("127.0.0.1:{}", nodes.ports[me])));

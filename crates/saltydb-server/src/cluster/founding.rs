@@ -146,10 +146,16 @@ impl Cluster {
         }
         let mut m = if used { self.membership() } else { self.listed(0) };
         let mut above = self.held().cluster;
-        for told in self.each_other(&m, |_| Msg::Number)? {
+        for (node, told) in self.each_other(&m, |_| Msg::Number)? {
             let Msg::NumberIs(told) = told else {
                 return Err(io_err(format!("unexpected reply {}", told.kind())));
             };
+            // (No first start: the others are told nothing. Told their
+            // numbers all the same, a node that was just being added to the
+            // cluster that runs, and was not in it yet, took this one.)
+            if let Some(number) = told.used.filter(|_| !used) {
+                return Err(io_err(format!("node {} is number {number} of a cluster already. {AFRESH}", node.name)));
+            }
             above = above.max(told.held.cluster);
         }
         if !used {
@@ -187,7 +193,11 @@ impl Cluster {
 
     /// Asks every node of `m` but this one, all at once: what each answered,
     /// or what those that did not failed with.
-    fn each_other(&self, m: &ClusterMembership, msg: impl Fn(&MemberNode) -> Msg + Sync) -> Result<Vec<Msg>> {
+    fn each_other<'a>(
+        &self,
+        m: &'a ClusterMembership,
+        msg: impl Fn(&MemberNode) -> Msg + Sync,
+    ) -> Result<Vec<(&'a MemberNode, Msg)>> {
         let others: Vec<&MemberNode> = m.nodes.iter().filter(|n| n.name != self.config.node_id).collect();
         let msg = &msg;
         let answers: Vec<Result<Msg>> = std::thread::scope(|s| {
@@ -203,7 +213,7 @@ impl Cluster {
             })
             .collect();
         match failed.is_empty() {
-            true => answers.into_iter().collect(),
+            true => others.into_iter().zip(answers).map(|(n, a)| Ok((n, a?))).collect(),
             false => Err(io_err(failed.join("; "))),
         }
     }
@@ -285,6 +295,8 @@ impl Cluster {
                 if founding && m.next != next {
                     return refused(format!("the cluster's nodes were changed since ({next}, not {})", m.next));
                 }
+            } else if founding && places.values().any(|p| p.joined) {
+                return refused("it is being added to a cluster that runs".into());
             } else if (founding && new.cluster < held.cluster)
                 || (new.cluster == held.cluster && new.number < held.number)
             {
