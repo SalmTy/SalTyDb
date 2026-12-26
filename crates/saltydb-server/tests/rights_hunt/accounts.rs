@@ -396,6 +396,58 @@ fn a_data_administrator_acting_as_a_writer_of_users_attributes_writes_none() {
 }
 
 #[test]
+fn the_first_attribute_of_users_or_groups_gives_no_group_a_right() {
+    let s = started();
+    s.user("sa", &["SecurityAdmin"]);
+    s.rights("}CubeSecurity", "G1", "C:WRITE");
+    for (d, element, by) in [("}Clients", "u1", "a request"), ("}Groups", "G1", "a process")] {
+        match by {
+            "a request" => s.attribute(d, "Desk", "String"),
+            _ => s.run(&format!("AttrInsert('{d}', '', 'Desk', 'S');")),
+        }
+        let cube = format!("}}ElementAttributes_{d}");
+        assert_eq!(s.cell_of(ADMIN, "}CubeSecurity", &[("}Cubes", &cube), ("}Groups", "G1")]), "", "{d}");
+        s.put(&cube, &[element, "Desk"], "first floor");
+        let at = format!("[{d}].[{d}].[{element}]");
+        let q = format!("SELECT {{{at}}} ON 0 FROM [{cube}] WHERE ([{cube}].[{cube}].[Desk])");
+        assert_eq!(s.get("u1", &at_cube(&cube)).status, 404);
+        s.mdx("u1", "", &q).refused(400, "65");
+        assert_eq!(s.write("u1", &cube, &[element, "Desk"], "mine").status, 404, "{d}");
+        assert_eq!(s.grid(ADMIN, &q), ["first floor"]);
+        // What an administrator writes there holds, another attribute made
+        // since or not.
+        s.put("}CubeSecurity", &[&cube, "G1"], "READ");
+        s.write("u1", &cube, &[element, "Desk"], "mine").refused(400, "285");
+        s.put("}CubeSecurity", &[&cube, "G1"], "WRITE");
+        s.attribute(d, "Floor", "String");
+        s.write("u1", &cube, &[element, "Desk"], "mine").ok();
+        assert_eq!(s.grid("u1", &q), ["mine"]);
+    }
+    // Any other dimension's are the groups' to write, as before.
+    s.attribute("A", "Desk", "String");
+    s.write("u1", "}ElementAttributes_A", &["a", "Desk"], "mine").ok();
+}
+
+/// What the documentation says of them (security.md, users and groups).
+#[test]
+fn attributes_of_users_are_read_by_all_until_element_security_hides_the_users() {
+    let s = started();
+    s.user("u2", &["G1"]);
+    s.rights("}CubeSecurity", "G1", "C:WRITE");
+    s.rights("}DimensionSecurity", "G1", "A:READ M:READ");
+    s.attribute("}Clients", "Desk", "String");
+    s.put("}ElementAttributes_}Clients", &["u2", "Desk"], "first floor");
+    let element = format!("{}/Elements('u2')", hier("}Clients"));
+    let property = "{FILTER([}Clients].[}Clients].Members, [}Clients].[}Clients].CurrentMember.Properties(\"Desk\") = \"first floor\")}";
+    assert_eq!(s.get("u1", &element).body["Attributes"]["Desk"], "first floor");
+    assert_eq!(s.set("u1", property), ["u2"]);
+    s.elements("}Clients", "G1", "u1:READ");
+    assert_eq!(s.get("u1", &element).status, 404);
+    assert_eq!(s.set("u1", property), Vec::<String>::new());
+    assert_eq!(s.names("u1", &format!("{}/Elements", hier("}Clients"))), ["u1"]);
+}
+
+#[test]
 fn a_process_without_security_access_makes_no_security_cube_and_no_users_attribute() {
     let s = with_data_admin();
     s.user("da2", &["DataAdmin", "G1"]);

@@ -320,7 +320,9 @@ server: a client obtains the token from the provider and sends it.
 * Rights written when a control cube is made, once, as on the reference server (only where
   `}CubeSecurity` exists then): an attribute cube (`}ElementAttributes_<dim>`, made with a
   dimension's first attribute) gets `WRITE` for every group that exists then but the built-in
-  ones; a cube of picklists (`}PickList_<cube>`) gets `READ` for the groups whose right on
+  ones, but for the attributes of `}Clients` and `}Groups`, whose cubes get none (an attribute of a
+  user may say who they are): no ordinary user finds those cubes or writes in them
+  until an administrator writes a right there, which holds. A cube of picklists (`}PickList_<cube>`) gets `READ` for the groups whose right on
   `<cube>` is `WRITE` or more then. A group made later gets nothing, a later attribute writes
   nothing, and later changes of the cube's rights do not reach its picklists' cube. An attribute
   cube goes, with its row of rights, when its dimension's last attribute goes; made again, it is
@@ -328,7 +330,15 @@ server: a client obtains the token from the provider and sends it.
   is not yet seen when the cube is made: on the reference server it is.)
 * Attribute values stay readable without a right on the attribute cube: element listings,
   `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the rights on the
-  dimension and its elements. A user reads their own groups through `ActiveUser/Groups`: those the
+  dimension and its elements.
+* **The attributes of users are readable by every user**, as the names of all users are: `}Clients` and
+  `}Groups` are control dimensions, so the elements and their attributes are listed and queried by
+  everybody whatever `}DimensionSecurity` and `}CubeSecurity` say. The reference server finds no
+  `}Clients` for an ordinary user, and shows them in a query themselves alone. To close it, make
+  `}ElementSecurity_}Clients` and give each group the users it may know of (a user below `READ` is
+  not listed, found nor read an attribute of); until then keep nothing in an attribute of a user
+  that the others may not read.
+* A user reads their own groups through `ActiveUser/Groups`: those the
   database has them in and those the provider's token they signed in with gives them (also as
   `Users('me')/Groups`, `$expand=Groups`, and among the `Users` of such a group). A security
   administrator who lists another user's groups is shown those of the database alone, as
